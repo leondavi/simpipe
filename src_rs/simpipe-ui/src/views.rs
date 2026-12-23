@@ -315,11 +315,11 @@ impl App {
             self.send(Cmd::Kanata);
         }
         ui.add_space(6.0);
-        let (recs, key) = match &self.snap {
+        let (recs, now) = match &self.snap {
             Some(s) => (s.pipeview.as_slice(), s.cycle),
             None => (&[][..], 0),
         };
-        self.pipeline.ui(ui, recs, &self.symbols, key);
+        self.pipeline.ui(ui, recs, &self.symbols, now);
     }
 
     pub(crate) fn code_tab(&mut self, ui: &mut egui::Ui) {

@@ -25,6 +25,10 @@ const LONG_LAT: u32 = 20;
 /// How long a stage change stays highlighted after a step.
 const GLOW_SECS: f32 = 1.6;
 
+/// Identifies a record within a window: out-of-order cores reuse the id of
+/// a squashed micro-op for its replay, which is fetched later.
+pub type RecKey = (u64, u64);
+
 /// What changed in the last single step (or slow-speed tick).
 #[derive(Clone, Debug)]
 pub struct StepChange {
@@ -32,16 +36,16 @@ pub struct StepChange {
     pub to_cycle: u64,
     pub committed: u64,
     /// Micro-ops that completed (appeared in the record) or changed.
-    pub ids: HashSet<u64>,
+    pub ids: HashSet<RecKey>,
     pub at: Instant,
 }
 
-/// Ids of records that are new or whose stage timestamps changed.
-pub fn changed_ids(prev: &[PipeRecord], now: &[PipeRecord]) -> HashSet<u64> {
-    let old: HashMap<u64, (&[u64; 6], bool)> = prev.iter().map(|r| (r.id, (&r.stages, r.squashed))).collect();
+/// Records that are new or whose stage timestamps changed.
+pub fn changed_ids(prev: &[PipeRecord], now: &[PipeRecord]) -> HashSet<RecKey> {
+    let old: HashMap<RecKey, (&[u64; 6], bool)> = prev.iter().map(|r| (r.key(), (&r.stages, r.squashed))).collect();
     now.iter()
-        .filter(|r| old.get(&r.id).is_none_or(|(st, sq)| **st != r.stages || *sq != r.squashed))
-        .map(|r| r.id)
+        .filter(|r| old.get(&r.key()).is_none_or(|(st, sq)| **st != r.stages || *sq != r.squashed))
+        .map(|r| r.key())
         .collect()
 }
 
@@ -70,8 +74,8 @@ pub struct PipelineView {
     pub show_squashed: bool,
     t_right: f64,
     fit_pending: bool,
-    pinned: Option<u64>,
-    cache_key: (u64, usize, bool),
+    pinned: Option<RecKey>,
+    cache_key: (u64, usize, bool, Option<RecKey>),
     rows: Vec<usize>,
     span: (u64, u64),
     /// Scripted hover for demo recordings (row index from the end).
@@ -101,7 +105,7 @@ impl Default for PipelineView {
             t_right: 0.0,
             fit_pending: true,
             pinned: None,
-            cache_key: (u64::MAX, 0, true),
+            cache_key: (u64::MAX, 0, true, None),
             rows: Vec::new(),
             span: (0, 0),
             demo_hover: None,
@@ -125,7 +129,7 @@ fn span_of<'a>(recs: impl Iterator<Item = &'a PipeRecord>) -> (u64, u64) {
     let mut lo = u64::MAX;
     let mut hi = 0;
     for r in recs {
-        for &c in r.stages.iter().filter(|&&c| c > 0) {
+        for (_, c) in r.reached_stages() {
             lo = lo.min(c);
             hi = hi.max(c);
         }
@@ -145,19 +149,41 @@ pub fn visible_rows(y0: f32, h: f32, row_h: f32, n: usize) -> Range<usize> {
 }
 
 /// Coloured segments (stage index, start cycle, end cycle) of a record.
-/// Stage `i` spans from its own timestamp to the next reached stage.
-pub fn segments(stages: &[u64; 6]) -> Vec<(usize, u64, u64)> {
-    let reached: Vec<(usize, u64)> = stages.iter().copied().enumerate().filter(|&(_, c)| c > 0).collect();
+/// Stage `i` occupies the cycles from its own timestamp up to (excluding)
+/// the next reached stage; stages left in the cycle they were entered are
+/// omitted. The last reached stage (retire, or the flush of a squashed
+/// micro-op) occupies its one cycle.
+pub fn segments(r: &PipeRecord) -> Vec<(usize, u64, u64)> {
+    let reached: Vec<(usize, u64)> = r.reached_stages().collect();
     let mut out = Vec::with_capacity(reached.len());
     for w in reached.windows(2) {
         let (s, a) = w[0];
         let (_, b) = w[1];
-        out.push((s, a, b.max(a)));
+        if b > a {
+            out.push((s, a, b));
+        }
     }
     if let Some(&(s, c)) = reached.last() {
         out.push((s, c, c + 1));
     }
     out
+}
+
+/// The segment a micro-op entered during a step that simulated cycles
+/// `[from, to)`: the latest one starting in that range.
+pub fn entered_segment(r: &PipeRecord, from: u64, to: u64) -> Option<(usize, u64, u64)> {
+    segments(r).into_iter().rev().find(|&(_, a, _)| a >= from && a < to)
+}
+
+/// Horizontal pixel extent of a segment `[a, b)` for `x_of(cycle)` mapping
+/// cycle starts to pixels: exactly `b - a` cycles wide (minus a hairline
+/// gap), at least `min_w` so short stages stay visible. Retire is a tick.
+pub fn segment_px(s: usize, a: u64, b: u64, x_of: impl Fn(u64) -> f32, min_w: f32) -> (f32, f32) {
+    let xa = x_of(a);
+    if s == 5 {
+        return (xa, xa + 3.0);
+    }
+    (xa, (x_of(b) - 0.5).max(xa + min_w))
 }
 
 /// Tick step (1, 2, 5, 10, 20, 50, ... cycles) so labels are at least `min_px` apart.
@@ -344,6 +370,49 @@ impl InstrFilter {
             hit != t.neg
         })
     }
+}
+
+/// Rows of the diagram after filtering.
+#[derive(Debug, Default, PartialEq)]
+pub struct FilteredRows {
+    /// Index into the records of each row, top to bottom.
+    pub rows: Vec<usize>,
+    /// Per row: shown dimmed (dim mode, no match).
+    pub dimmed: Vec<bool>,
+    /// Records passing the filter.
+    pub matched: usize,
+    /// Hardware threads present in the records.
+    pub tids: Vec<u32>,
+}
+
+/// Apply `filter` to `recs`: hide mode keeps only matching records, dim mode
+/// keeps every record and marks the others. `sym_of` names the function
+/// containing a PC.
+pub fn filter_rows<'s>(
+    recs: &[PipeRecord],
+    filter: &InstrFilter,
+    show_squashed: bool,
+    sym_of: impl Fn(u64) -> Option<&'s str>,
+) -> FilteredRows {
+    let active = filter.is_active();
+    let terms = filter.terms();
+    let mut out = FilteredRows::default();
+    for (i, r) in recs.iter().enumerate() {
+        if !out.tids.contains(&r.tid) {
+            out.tids.push(r.tid);
+        }
+        if !show_squashed && r.squashed {
+            continue;
+        }
+        let m = !active || filter.matches(r, &terms, if terms.is_empty() { None } else { sym_of(r.pc) });
+        out.matched += usize::from(m);
+        if m || filter.dim {
+            out.rows.push(i);
+            out.dimmed.push(!m);
+        }
+    }
+    out.tids.sort_unstable();
+    out
 }
 
 /// A rounded toggle chip with an optional colour dot.
@@ -534,38 +603,19 @@ impl PipelineView {
         });
     }
 
-    /// Draw the diagram for `recs` (oldest first).
-    pub fn ui(&mut self, ui: &mut egui::Ui, recs: &[PipeRecord], symbols: &BTreeMap<u64, String>, key: u64) {
+    /// Draw the diagram for `recs` (in fetch order) of a simulation whose
+    /// next cycle to simulate is `now`.
+    pub fn ui(&mut self, ui: &mut egui::Ui, recs: &[PipeRecord], symbols: &BTreeMap<u64, String>, now: u64) {
         // Cache the filtered row list per snapshot.
-        let ck = (key, recs.len(), self.show_squashed);
+        let ck = (now, recs.len(), self.show_squashed, recs.last().map(|r| r.key()));
         if ck != self.cache_key || self.filter != self.applied {
             let refit = self.filter != self.applied && !self.filter.dim;
             self.cache_key = ck;
             self.applied = self.filter.clone();
-            let active = self.filter.is_active();
-            let terms = self.filter.terms();
             let sym_of =
                 |pc: u64| symbols.range(..=pc).next_back().filter(|(a, _)| pc - **a < 0x4000).map(|(_, s)| s.as_str());
-            self.rows.clear();
-            self.dimmed.clear();
-            self.matched = 0;
-            let mut tids: Vec<u32> = Vec::new();
-            for (i, r) in recs.iter().enumerate() {
-                if !tids.contains(&r.tid) {
-                    tids.push(r.tid);
-                }
-                if !self.show_squashed && r.squashed {
-                    continue;
-                }
-                let m = !active || self.filter.matches(r, &terms, if terms.is_empty() { None } else { sym_of(r.pc) });
-                self.matched += usize::from(m);
-                if m || self.filter.dim {
-                    self.rows.push(i);
-                    self.dimmed.push(!m);
-                }
-            }
-            tids.sort_unstable();
-            self.tids = tids;
+            let f = filter_rows(recs, &self.filter, self.show_squashed, sym_of);
+            (self.rows, self.dimmed, self.matched, self.tids) = (f.rows, f.dimmed, f.matched, f.tids);
             self.span = span_of(self.rows.iter().map(|&i| &recs[i]));
             if refit && !self.rows.is_empty() {
                 self.fit_pending = true;
@@ -596,7 +646,9 @@ impl PipelineView {
             return;
         }
         let row_h = self.density.row_h();
-        let (lo, hi) = self.span;
+        // The view extends to the current cycle so the "now" line stays in
+        // sight while following.
+        let (lo, hi) = (self.span.0, self.span.1.max(now));
         let full_w = ui.available_width();
         let plot_w = (full_w - self.label_w - GUTTER).max(60.0);
 
@@ -757,7 +809,7 @@ impl PipelineView {
                             Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
                         );
                     }
-                    if self.pinned == Some(r.id) {
+                    if self.pinned == Some(r.key()) {
                         painter.rect_stroke(
                             band.shrink(0.5),
                             CornerRadius::ZERO,
@@ -771,7 +823,7 @@ impl PipelineView {
                 let letters = px >= 12.0 && bar_h >= 11.0;
                 let glow = self.change.as_ref().and_then(|c| {
                     let age = c.at.elapsed().as_secs_f32();
-                    (age < GLOW_SECS && !c.ids.is_empty()).then(|| (&c.ids, 1.0 - age / GLOW_SECS))
+                    (age < GLOW_SECS && !c.ids.is_empty()).then(|| (c, 1.0 - age / GLOW_SECS))
                 });
                 if glow.is_some() {
                     ui.ctx().request_repaint();
@@ -780,8 +832,8 @@ impl PipelineView {
                     let r = &recs[rows[i]];
                     let y = rect.top() + i as f32 * row_h;
                     let top = y + (row_h - bar_h) / 2.0;
-                    if let Some((ids, a)) = glow {
-                        if ids.contains(&r.id) {
+                    if let Some((ch, a)) = glow {
+                        if ch.ids.contains(&r.key()) {
                             let ease = a * a * (3.0 - 2.0 * a);
                             let band = Rect::from_min_size(pos2(x0, y), vec2(vis.right() - x0, row_h));
                             painter.rect_filled(
@@ -789,13 +841,11 @@ impl PipelineView {
                                 CornerRadius::ZERO,
                                 Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (48.0 * ease) as u8),
                             );
-                            // Outline the stage the micro-op just entered.
-                            if let Some((s, a0, b0)) = segments(&r.stages).last().copied() {
-                                let xa = x_of(a0);
-                                let xb = if s == 5 { xa + 3.0 } else { x_of(b0).max(xa + 2.0) };
+                            // Outline the stage the micro-op entered during the step.
+                            if let Some((s, a0, b0)) = entered_segment(r, ch.from_cycle, ch.to_cycle) {
+                                let (xa, xb) = segment_px(s, a0, b0, x_of, 2.0);
                                 if xb >= x0 && xa <= vis.right() {
-                                    let seg =
-                                        Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
+                                    let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb, top + bar_h));
                                     for (grow, alpha, width) in [(5.0, 60.0, 2.0), (2.0, 180.0, 1.5)] {
                                         painter.rect_stroke(
                                             seg.expand(grow),
@@ -811,13 +861,12 @@ impl PipelineView {
                             }
                         }
                     }
-                    for (s, a, b) in segments(&r.stages) {
-                        let xa = x_of(a);
-                        let xb = if s == 5 { xa + 3.0 } else { x_of(b).max(xa + 2.0) };
+                    for (s, a, b) in segments(r) {
+                        let (xa, xb) = segment_px(s, a, b, x_of, 1.5);
                         if xb < x0 || xa > vis.right() {
                             continue;
                         }
-                        let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
+                        let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb, top + bar_h));
                         let long = s == 3 && r.mem_latency >= LONG_LAT;
                         if r.squashed {
                             painter.rect_filled(seg, CornerRadius::same(2), Color32::from_rgb(0x3A, 0x1F, 0x26));
@@ -853,7 +902,7 @@ impl PipelineView {
                             );
                         }
                     }
-                    if r.mispredicted && r.stages[0] > 0 {
+                    if r.mispredicted {
                         let x = x_of(r.stages[0]) - 4.0;
                         if x >= x0 - GUTTER {
                             let cy = y + row_h / 2.0;
@@ -864,9 +913,9 @@ impl PipelineView {
                                 Stroke::NONE,
                             ));
                         }
-                        let done = r.stages[4].max(r.stages[3]);
-                        if done > 0 {
-                            let xd = x_of(done);
+                        // Fetch was redirected when the branch resolved.
+                        if r.resolve > 0 {
+                            let xd = x_of(r.resolve);
                             if xd >= x0 && xd <= vis.right() {
                                 let y1 = y + row_h * 7.0;
                                 dashed_vline(&painter, xd, y, y1, Stroke::new(1.5, theme::ERROR));
@@ -874,8 +923,9 @@ impl PipelineView {
                         }
                     }
                 }
-                // "Now" line at the newest cycle.
-                let xn = x_of(hi);
+                // "Now" line: everything left of it has been simulated
+                // (in-order cores schedule completion and retire ahead).
+                let xn = x_of(now);
                 if xn >= x0 && xn <= vis.right() {
                     painter
                         .line_segment([pos2(xn, vis.top()), pos2(xn, vis.bottom())], Stroke::new(1.0, theme::ACCENT));
@@ -907,8 +957,8 @@ impl PipelineView {
                             Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
                         );
                     }
-                    if let Some((ids, a)) = glow {
-                        if ids.contains(&r.id) {
+                    if let Some((ch, a)) = glow {
+                        if ch.ids.contains(&r.key()) {
                             let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w + GUTTER, row_h));
                             painter.rect_filled(
                                 band,
@@ -964,8 +1014,8 @@ impl PipelineView {
                 }
                 if resp.clicked() {
                     if let Some(i) = hover_row {
-                        let id = recs[rows[i]].id;
-                        new_pin = Some(if self.pinned == Some(id) { None } else { Some(id) });
+                        let k = recs[rows[i]].key();
+                        new_pin = Some(if self.pinned == Some(k) { None } else { Some(k) });
                     }
                 }
                 if let Some(i) = tip_row {
@@ -1160,20 +1210,25 @@ fn dashed_vline(p: &egui::Painter, x: f32, y0: f32, y1: f32, st: Stroke) {
 fn record_tooltip(ui: &mut egui::Ui, r: &PipeRecord) {
     ui.set_max_width(360.0);
     ui.label(RichText::new(format!("{:#x}   {}", r.pc, r.disasm)).monospace().color(theme::TEXT));
-    ui.label(theme::hint(format!("uop #{} · seq {} · thread {} · {}", r.id, r.seq, r.tid, r.class.replace('_', " "))));
+    let part = if r.uop_idx > 0 { format!(" · part {} of the instruction", r.uop_idx + 1) } else { String::new() };
+    ui.label(theme::hint(format!(
+        "uop #{} · seq {} · thread {} · {}{part}",
+        r.id,
+        r.seq,
+        r.tid,
+        r.class.replace('_', " ")
+    )));
     ui.add_space(4.0);
     egui::Grid::new("tt").num_columns(3).spacing([10.0, 3.0]).show(ui, |ui| {
         for (i, n) in theme::STAGE_LABEL.iter().enumerate() {
             let (rr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
             ui.painter().rect_filled(rr, CornerRadius::same(2), theme::STAGE[i]);
-            ui.label(theme::dim(*n));
-            ui.label(
-                RichText::new(if r.stages[i] > 0 { widgets::fmt_sep(r.stages[i]) } else { "-".into() }).monospace(),
-            );
+            ui.label(theme::dim(if i == 5 && r.squashed { "Flushed" } else { n }));
+            ui.label(RichText::new(if r.reached(i) { widgets::fmt_sep(r.stages[i]) } else { "-".into() }).monospace());
             ui.end_row();
         }
     });
-    if r.stages[3] > 0 && r.stages[4] > 0 {
+    if r.reached(3) && r.reached(4) {
         ui.label(format!("Execute latency: {} cycles", r.stages[4].saturating_sub(r.stages[3])));
     }
     if r.mem_latency > 0 {
@@ -1181,7 +1236,8 @@ fn record_tooltip(ui: &mut egui::Ui, r: &PipeRecord) {
         ui.colored_label(c, format!("Memory latency: {} cycles", r.mem_latency));
     }
     if r.mispredicted {
-        ui.colored_label(theme::ERROR, "Mispredicted branch: fetch stalled until it resolved");
+        let when = if r.resolve > 0 { format!(" at cycle {}", widgets::fmt_sep(r.resolve)) } else { String::new() };
+        ui.colored_label(theme::ERROR, format!("Mispredicted branch: fetch stalled until it resolved{when}"));
     }
     if r.squashed {
         ui.colored_label(theme::ERROR, "Squashed by a memory-order violation, then re-fetched");
@@ -1193,11 +1249,57 @@ fn record_tooltip(ui: &mut egui::Ui, r: &PipeRecord) {
 mod tests {
     use super::*;
 
+    fn rec(stages: [u64; 6]) -> PipeRecord {
+        PipeRecord { stages, class: "int_alu".into(), ..Default::default() }
+    }
+
     #[test]
     fn segments_skip_unreached_stages() {
-        let s = segments(&[10, 11, 0, 14, 15, 18]);
+        let s = segments(&rec([10, 11, 0, 14, 15, 18]));
         assert_eq!(s, vec![(0, 10, 11), (1, 11, 14), (3, 14, 15), (4, 15, 18), (5, 18, 19)]);
-        assert!(segments(&[0; 6]).is_empty());
+        // Fetch in cycle 0 is a real stage (it is never "unreached").
+        let s = segments(&rec([0, 3, 0, 3, 4, 7]));
+        assert_eq!(s, vec![(0, 0, 3), (3, 3, 4), (4, 4, 7), (5, 7, 8)], "decode left in its cycle is omitted");
+        assert_eq!(segments(&rec([0; 6])), vec![(0, 0, 1)]);
+        // A squashed micro-op ends at the flush.
+        let s = segments(&rec([5, 6, 9, 10, 0, 12]));
+        assert_eq!(s, vec![(0, 5, 6), (1, 6, 9), (2, 9, 10), (3, 10, 12), (5, 12, 13)]);
+        // Every cycle from fetch to retire is covered exactly once.
+        let r = rec([3, 4, 8, 9, 13, 13]);
+        let segs = segments(&r);
+        for w in segs.windows(2) {
+            assert_eq!(w[0].2, w[1].1);
+        }
+        assert_eq!((segs[0].1, segs.last().unwrap().1), (3, 13));
+    }
+
+    #[test]
+    fn stage_bars_are_exactly_their_cycles_wide() {
+        let (x0, t_left, px) = (100.0f32, 37.25f64, 14.0f64);
+        let x_of = |c: u64| x0 + ((c as f64 - t_left) * px) as f32;
+        for (a, b) in [(40u64, 41u64), (40, 45), (100, 300)] {
+            let (xa, xb) = segment_px(3, a, b, x_of, 1.5);
+            assert!((xa - x_of(a)).abs() < 1e-3);
+            assert!(((xb - xa) - ((b - a) as f32 * px as f32 - 0.5)).abs() < 1e-3, "[{a},{b})");
+            // The next stage starts where this one's cycles end.
+            assert!((x_of(b) - xb - 0.5).abs() < 1e-3);
+        }
+        // Retire is a fixed tick at the start of its cycle.
+        assert_eq!(segment_px(5, 40, 41, x_of, 1.5), (x_of(40), x_of(40) + 3.0));
+        // At tiny zoom a one-cycle stage stays visible.
+        let tiny = |c: u64| c as f32;
+        assert_eq!(segment_px(1, 10, 11, tiny, 1.5), (10.0, 11.5));
+    }
+
+    #[test]
+    fn step_glow_outlines_the_stage_entered_in_the_step() {
+        // Out-of-order record that appeared when it retired at cycle 20.
+        let r = rec([10, 11, 15, 16, 17, 20]);
+        assert_eq!(entered_segment(&r, 20, 21), Some((5, 20, 21)));
+        // In-order record (written at issue, retire scheduled ahead).
+        let r = rec([10, 12, 0, 14, 15, 18]);
+        assert_eq!(entered_segment(&r, 14, 15), Some((3, 14, 15)));
+        assert_eq!(entered_segment(&r, 30, 31), None);
     }
 
     #[test]
@@ -1232,23 +1334,99 @@ mod tests {
 
     #[test]
     fn changed_ids_detects_stage_moves() {
-        let mk = |id: u64, st: [u64; 6]| PipeRecord {
-            id,
-            tid: 0,
-            seq: id,
-            pc: 0,
-            uop_idx: 0,
-            class: "int_alu".into(),
-            stages: st,
-            squashed: false,
-            mispredicted: false,
-            mem_latency: 0,
-            disasm: String::new(),
-        };
+        let mk = |id: u64, st: [u64; 6]| PipeRecord { id, seq: id, ..rec(st) };
         let prev = vec![mk(1, [1, 2, 3, 0, 0, 0]), mk(2, [2, 3, 0, 0, 0, 0])];
         let now = vec![mk(1, [1, 2, 3, 0, 0, 0]), mk(2, [2, 3, 4, 0, 0, 0]), mk(3, [4, 0, 0, 0, 0, 0])];
         let c = changed_ids(&prev, &now);
-        assert_eq!(c, [2, 3].into_iter().collect());
+        assert_eq!(c, [(2, 2), (3, 4)].into_iter().collect());
+    }
+
+    /// Stepping one cycle at a time, the glow marks exactly the micro-ops
+    /// whose record appeared in that cycle: those that retired (out-of-order
+    /// cores record at retire) or issued (in-order cores record at issue).
+    #[test]
+    fn single_step_changes_are_the_records_of_that_cycle() {
+        use simpipe_core::sim::{Program, Simulation};
+        let src =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/riscv/branchy.s")).unwrap();
+        for (name, stage) in [("ooo-medium", 5), ("inorder-dual", 3)] {
+            let mut cfg = simpipe_core::config::preset(name).unwrap();
+            cfg.sim.pipeview_capacity = 1 << 16;
+            let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap();
+            let mut prev = sim.pipeview(0);
+            let mut marked = 0;
+            for _ in 0..3000 {
+                let from = sim.now;
+                if !sim.step(1).unwrap() {
+                    break;
+                }
+                let (to, now) = (sim.now, sim.pipeview(0));
+                let changed = changed_ids(&prev, &now);
+                let want: HashSet<RecKey> = now
+                    .iter()
+                    .filter(|r| !r.squashed && r.stages[stage] >= from && r.stages[stage] < to)
+                    .map(|r| r.key())
+                    .collect();
+                assert_eq!(changed, want, "{name}: step {from}..{to}");
+                for r in now.iter().filter(|r| changed.contains(&r.key())) {
+                    assert_eq!(entered_segment(r, from, to).map(|s| s.0), Some(stage), "{name}: {r:?}");
+                }
+                marked += changed.len();
+                prev = now;
+            }
+            assert!(marked > 1000, "{name}: {marked}");
+        }
+    }
+
+    #[test]
+    fn a_replay_does_not_mark_its_squashed_attempt() {
+        // Out-of-order cores give the replay the squashed micro-op's id.
+        let squashed = PipeRecord { id: 7, squashed: true, ..rec([5, 6, 9, 10, 0, 12]) };
+        let replay = PipeRecord { id: 7, ..rec([15, 16, 20, 21, 22, 23]) };
+        let prev = vec![squashed.clone()];
+        let now = vec![squashed.clone(), replay.clone()];
+        let c = changed_ids(&prev, &now);
+        assert!(c.contains(&replay.key()) && !c.contains(&squashed.key()), "{c:?}");
+    }
+
+    #[test]
+    fn hide_and_dim_rows_point_at_the_right_records() {
+        let mk = |pc: u64, dis: &str, class: &str, tid: u32| PipeRecord {
+            pc,
+            disasm: dis.into(),
+            class: class.into(),
+            tid,
+            ..rec([1, 2, 3, 4, 5, 6])
+        };
+        let recs = vec![
+            mk(0x100, "addi a0, a0, 1", "int_alu", 0),
+            mk(0x104, "ld a1, 0(a0)", "load", 1),
+            PipeRecord { squashed: true, ..mk(0x108, "ld a2, 8(a0)", "load", 0) },
+            mk(0x108, "ld a2, 8(a0)", "load", 0),
+            mk(0x10c, "add a3, a1, a2", "int_alu", 1),
+        ];
+        let none = |_: u64| None;
+        let mut f = InstrFilter { text: "ld".into(), ..Default::default() };
+        let hide = filter_rows(&recs, &f, true, none);
+        assert_eq!((hide.rows.clone(), hide.matched, hide.tids.clone()), (vec![1, 2, 3], 3, vec![0, 1]));
+        assert!(hide.rows.iter().all(|&i| recs[i].disasm.starts_with("ld")));
+        assert_eq!(hide.dimmed, [false; 3]);
+        let hide_sq = filter_rows(&recs, &f, false, none);
+        assert_eq!(hide_sq.rows, [1, 3]);
+        f.dim = true;
+        let dim = filter_rows(&recs, &f, true, none);
+        assert_eq!(dim.rows, [0, 1, 2, 3, 4]);
+        assert_eq!(dim.dimmed, [true, false, false, false, true]);
+        assert_eq!(dim.matched, 3);
+        // Row i of the view (hover, tooltip, pin) is record rows[i].
+        for (i, &k) in dim.rows.iter().enumerate() {
+            assert_eq!(dim.dimmed[i], !recs[k].disasm.starts_with("ld"));
+        }
+        // No filter: every record, nothing dimmed.
+        let all = filter_rows(&recs, &InstrFilter::default(), true, none);
+        assert_eq!((all.rows.len(), all.matched), (5, 5));
+        let th = filter_rows(&recs, &InstrFilter { thread: Some(1), ..Default::default() }, true, none);
+        assert_eq!(th.rows, [1, 4]);
     }
 
     #[test]
@@ -1305,6 +1483,10 @@ mod tests {
     fn span_of_records() {
         let r = PipeRecord { stages: [5, 6, 7, 9, 12, 14], ..Default::default() };
         let r2 = PipeRecord { stages: [3, 4, 0, 0, 0, 20], ..Default::default() };
-        assert_eq!(time_span(&[r, r2]), (3, 20));
+        assert_eq!(time_span(&[r.clone(), r2]), (3, 20));
+        // A fetch in cycle 0 starts the window.
+        let r0 = PipeRecord { stages: [0, 2, 0, 2, 3, 6], ..Default::default() };
+        assert_eq!(time_span(&[r0, r]), (0, 14));
+        assert_eq!(time_span(&[]), (0, 0));
     }
 }
