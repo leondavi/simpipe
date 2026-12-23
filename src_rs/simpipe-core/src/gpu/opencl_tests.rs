@@ -457,6 +457,7 @@ fn fbits(v: &[f32]) -> Vec<u32> {
 }
 
 #[test]
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::double_comparisons)] // NaN semantics are the point
 fn opencl_ordered_and_unordered_float_comparisons() {
     if !have_compiler() {
         return;
@@ -528,7 +529,12 @@ fn opencl_math_builtins_edge_cases() {
     for (c, g) in cases.iter().zip(&got) {
         let want = c.0 % c.1; // Rust's % on floats is the exact fmod
         let g = f32::from_bits(*g);
-        assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "fmod({}, {}) = {g}, want {want}", c.0, c.1);
+        assert!(
+            g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(),
+            "fmod({}, {}) = {g}, want {want}",
+            c.0,
+            c.1
+        );
     }
 }
 
@@ -574,8 +580,15 @@ fn opencl_integer_builtins_on_narrow_and_wide_values() {
         let got = run1(src, &inp, 7, 1);
         let p = inp[0] as u64 * inp[1] as u64;
         let q = inp[2] as i32 as i64 * inp[3] as i32 as i64;
-        let want =
-            vec![(p >> 32) as u32, (p >> 40) as u32, (p >> 3) as u32, p as u32, (q >> 32) as u32, (q >> 33) as u32, (inp[0] as u64 * 1000 >> 32) as u32];
+        let want = vec![
+            (p >> 32) as u32,
+            (p >> 40) as u32,
+            (p >> 3) as u32,
+            p as u32,
+            (q >> 32) as u32,
+            (q >> 33) as u32,
+            ((inp[0] as u64 * 1000) >> 32) as u32,
+        ];
         assert_eq!(got, want, "{inp:x?}");
     }
 }
@@ -624,14 +637,20 @@ fn opencl_saturating_and_rounding_conversions() {
     assert_eq!(got, want.iter().map(|&v| v as u32).collect::<Vec<_>>());
     // Integer-to-integer saturation arrives without its source signedness
     // from clang's SPIR-V backend: rejected rather than guessed.
-    let e = Kernel::from_opencl("__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat(in[0]); }", None)
-        .unwrap_err()
-        .to_string();
+    let e = Kernel::from_opencl(
+        "__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat(in[0]); }",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("saturating integer-to-integer"), "{e}");
     // So are int-to-float conversions with a directed rounding mode.
-    let e = Kernel::from_opencl("__kernel void k(__global float *o, __global const int *in) { o[0] = convert_float_rtz(in[0]); }", None)
-        .unwrap_err()
-        .to_string();
+    let e = Kernel::from_opencl(
+        "__kernel void k(__global float *o, __global const int *in) { o[0] = convert_float_rtz(in[0]); }",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
     assert!(e.contains("round to nearest"), "{e}");
 }
 
@@ -728,19 +747,37 @@ mod fuzz {
             }
             let b = |g: &mut Gen| Box::new(g.u(d - 1));
             match self.r(10) {
-                0..=2 => U::Bin(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%"][self.r(10) as usize], b(self), b(self)),
+                0..=2 => {
+                    U::Bin(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%"][self.r(10) as usize], b(self), b(self))
+                }
                 3 => U::Signed(["shr", "div", "rem", "min", "max"][self.r(5) as usize], b(self), b(self)),
                 4 => U::Narrow(["char", "uchar", "short", "ushort"][self.r(4) as usize], b(self)),
                 5 => {
-                    let f = ["abs_c", "min_s", "max_c", "clamp_uc", "abs_diff_i", "abs_diff_u", "mul_hi_u", "mul_hi_i", "mul_hi_c", "abs_diff_s"]
-                        [self.r(10) as usize];
+                    let f = [
+                        "abs_c",
+                        "min_s",
+                        "max_c",
+                        "clamp_uc",
+                        "abs_diff_i",
+                        "abs_diff_u",
+                        "mul_hi_u",
+                        "mul_hi_i",
+                        "mul_hi_c",
+                        "abs_diff_s",
+                    ][self.r(10) as usize];
                     let n = if f == "clamp_uc" { 3 } else { 2 };
                     U::Call(f, (0..n).map(|_| self.u(d - 1)).collect())
                 }
                 6 => U::Sel(Box::new(self.c(d - 1)), b(self), b(self)),
                 7 => U::FromF(
-                    ["convert_int_sat", "convert_uint_sat", "convert_int_sat_rte", "convert_uchar_sat", "convert_char_sat_rtn", "convert_short_sat_rtp"]
-                        [self.r(6) as usize],
+                    [
+                        "convert_int_sat",
+                        "convert_uint_sat",
+                        "convert_int_sat_rte",
+                        "convert_uchar_sat",
+                        "convert_char_sat_rtn",
+                        "convert_short_sat_rtp",
+                    ][self.r(6) as usize],
                     Box::new(self.f(d - 1)),
                 ),
                 8 => U::Cmp(Box::new(self.c(d - 1))),
@@ -758,8 +795,9 @@ mod fuzz {
             match self.r(7) {
                 0..=2 => F::Bin(["+", "-", "*", "/"][self.r(4) as usize], b(self), b(self)),
                 3 => {
-                    let f = ["fabs", "floor", "ceil", "trunc", "rint", "round", "sqrt", "fmin", "fmax", "copysign", "fma"]
-                        [self.r(11) as usize];
+                    let f =
+                        ["fabs", "floor", "ceil", "trunc", "rint", "round", "sqrt", "fmin", "fmax", "copysign", "fma"]
+                            [self.r(11) as usize];
                     let n = match f {
                         "fmin" | "fmax" | "copysign" => 2,
                         "fma" => 3,
@@ -807,7 +845,9 @@ mod fuzz {
                 10 if in_loop => S::Break(self.c(1)),
                 11 if in_loop => S::Continue(self.c(1)),
                 12 if !top && self.returns => S::Return(self.c(1)),
-                13 if top && !self.returns => S::Exchange(self.r(NU as u32) as usize, self.r(NU as u32) as usize, 1 + 2 * self.r(8), self.r(LS)),
+                13 if top && !self.returns => {
+                    S::Exchange(self.r(NU as u32) as usize, self.r(NU as u32) as usize, 1 + 2 * self.r(8), self.r(LS))
+                }
                 14 if top => {
                     // One operation per counter, so the order of the
                     // work-items does not matter.
@@ -816,7 +856,11 @@ mod fuzz {
                 }
                 15 => {
                     let us: Vec<U> = (0..8).map(|_| self.u(1)).collect();
-                    S::Vec4(self.r(NU as u32) as usize, ["+", "*", "^", "-"][self.r(4) as usize], us.try_into().ok().unwrap())
+                    S::Vec4(
+                        self.r(NU as u32) as usize,
+                        ["+", "*", "^", "-"][self.r(4) as usize],
+                        us.try_into().ok().unwrap(),
+                    )
                 }
                 _ => S::SetU(self.r(NU as u32) as usize, self.u(e)),
             }
@@ -848,7 +892,9 @@ mod fuzz {
                     "abs_c" => format!("(uint)abs((char){})", s[0]),
                     "min_s" => format!("(uint)min((short){}, (short){})", s[0], s[1]),
                     "max_c" => format!("(uint)max((char){}, (char){})", s[0], s[1]),
-                    "clamp_uc" => format!("(uint)clamp((uchar){}, (uchar)({} & 0x7fu), (uchar)({} | 0x80u))", s[0], s[1], s[2]),
+                    "clamp_uc" => {
+                        format!("(uint)clamp((uchar){}, (uchar)({} & 0x7fu), (uchar)({} | 0x80u))", s[0], s[1], s[2])
+                    }
                     "abs_diff_i" => format!("abs_diff((int){}, (int){})", s[0], s[1]),
                     "abs_diff_u" => format!("abs_diff({}, {})", s[0], s[1]),
                     "abs_diff_s" => format!("(uint)abs_diff((short){}, (short){})", s[0], s[1]),
@@ -1137,7 +1183,7 @@ mod fuzz {
                     "!=" => x != y,
                     ">" => x > y,
                     ">=" | "isgreaterequal" => x >= y,
-                    "islessgreater" => x < y || x > y,
+                    "islessgreater" => !x.is_nan() && !y.is_nan() && x != y,
                     _ => x.is_nan() || y.is_nan(),
                 }
             }
@@ -1241,8 +1287,16 @@ fn opencl_random_kernels_match_cpu_interpreter() {
     let groups = 2u32;
     let n = (groups * LS) as usize;
     let nw = NU + NF;
-    let specials =
-        [0u32, 1, 0x8000_0000, 0xffff_ffff, f32::NAN.to_bits(), f32::INFINITY.to_bits(), (-0.0f32).to_bits(), 0x7f7f_ffff];
+    let specials = [
+        0u32,
+        1,
+        0x8000_0000,
+        0xffff_ffff,
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        (-0.0f32).to_bits(),
+        0x7f7f_ffff,
+    ];
     let rounds: u64 = std::env::var("SIMPIPE_OPENCL_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
     for round in 0..rounds {
         // Several kernels per compilation (clang start-up dominates).
@@ -1310,10 +1364,11 @@ fn opencl_random_kernels_match_cpu_interpreter() {
                 .unwrap_or_else(|e| panic!("round {round} {name}: {e}"));
             let got = dev.read_u32s(o, n * nw);
             let same = |a: u32, b: u32, float: bool| {
-                a == b || float && {
-                    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
-                    x.is_nan() && y.is_nan() || x == y
-                }
+                a == b
+                    || float && {
+                        let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+                        x.is_nan() && y.is_nan() || x == y
+                    }
             };
             for idx in 0..n * nw {
                 let float = idx % nw >= NU;
@@ -1331,7 +1386,12 @@ fn opencl_random_kernels_match_cpu_interpreter() {
                     );
                 }
             }
-            assert_eq!(dev.read_u32s(c, 6), cnt.to_vec(), "round {round} {name}: atomic counters\n{}", program(&name, p));
+            assert_eq!(
+                dev.read_u32s(c, 6),
+                cnt.to_vec(),
+                "round {round} {name}: atomic counters\n{}",
+                program(&name, p)
+            );
         }
     }
 }

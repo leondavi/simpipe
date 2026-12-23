@@ -574,7 +574,10 @@ fn cmp(c: Cmp, ty: Ty, a: u32, bb: u32) -> bool {
             // `setp.ne` would be false; it spells this one `neu`), and so are
             // the unordered `u` forms and `nan`.
             None => {
-                return matches!(c, Cmp::Ne | Cmp::Equ | Cmp::Neu | Cmp::Ltu | Cmp::Leu | Cmp::Gtu | Cmp::Geu | Cmp::Nan)
+                return matches!(
+                    c,
+                    Cmp::Ne | Cmp::Equ | Cmp::Neu | Cmp::Ltu | Cmp::Leu | Cmp::Gtu | Cmp::Geu | Cmp::Nan
+                )
             }
         }
     } else if ty.is_signed() {

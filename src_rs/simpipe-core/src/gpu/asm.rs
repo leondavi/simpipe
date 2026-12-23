@@ -256,7 +256,8 @@ const UNSUPPORTED_TYPES: [&str; 12] =
 
 const SPACES: &[&str] = &["global", "shared", "param"];
 
-const SETP_CMPS: &[&str] = &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
+const SETP_CMPS: &[&str] =
+    &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
 
 /// Instruction-specific modifiers, in groups of which at most one may appear.
 fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {

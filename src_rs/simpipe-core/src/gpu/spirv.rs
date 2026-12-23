@@ -1126,10 +1126,9 @@ impl<'m> Tr<'m> {
                 // between integer types by destination signedness alone
                 // (convert_char_sat(int) becomes OpSatConvertUToS), so the
                 // source signedness is lost and the result could be wrong.
-                return Err(self.e(
-                    "saturating integer-to-integer conversions (convert_T_sat on an integer) are not supported; \
-                     clamp explicitly with min/max/clamp",
-                ));
+                return Err(self
+                    .e("saturating integer-to-integer conversions (convert_T_sat on an integer) are not supported; \
+                     clamp explicitly with min/max/clamp"));
             }
             op::U_CONVERT | op::S_CONVERT => {
                 let st = self.rty(w[2])?;
@@ -1578,7 +1577,10 @@ impl<'m> Tr<'m> {
         }
         // `x & 0xffffffff` on 64 bits (how clang writes zext(trunc(x))) is a
         // zero-extended 32-bit value.
-        if sk == Sk::I(64) && o == op::BITWISE_AND && [w[2], w[3]].iter().any(|&v| matches!(self.const_u64(v), Some(c) if c <= u32::MAX as u64)) {
+        if sk == Sk::I(64)
+            && o == op::BITWISE_AND
+            && [w[2], w[3]].iter().any(|&v| matches!(self.const_u64(v), Some(c) if c <= u32::MAX as u64))
+        {
             self.ext64.insert(w[1], false);
         }
         self.set(w[1], Val::C(out));
@@ -1700,10 +1702,7 @@ impl<'m> Tr<'m> {
                             (None, None) => Some(false),
                             _ => None,
                         };
-                        match signed {
-                            Some(signed) => Some(Val::Wide { a: x, b: y, signed }),
-                            None => None,
-                        }
+                        signed.map(|signed| Val::Wide { a: x, b: y, signed })
                     }
                     _ => None,
                 }
@@ -2256,9 +2255,8 @@ impl<'m> Tr<'m> {
             'j' => "u32",
             'f' => "f32",
             _ if base.starts_with("atom") => {
-                return Err(self.e(format!(
-                    "`{base}` on this type is not supported: atomics work on 32-bit int, uint and float"
-                )))
+                return Err(self
+                    .e(format!("`{base}` on this type is not supported: atomics work on 32-bit int, uint and float")))
             }
             _ => "s32",
         };

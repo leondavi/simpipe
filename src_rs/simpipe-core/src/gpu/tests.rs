@@ -1436,7 +1436,14 @@ fn gen_cf_kernel(seed: u64) -> String {
 }
 
 /// Execute one thread of `k` sequentially.
-fn scalar_run(k: &Kernel, params: &[u32], tid: u32, ntid: u32, ctaid: u32, mem: &mut std::collections::HashMap<u32, u32>) {
+fn scalar_run(
+    k: &Kernel,
+    params: &[u32],
+    tid: u32,
+    ntid: u32,
+    ctaid: u32,
+    mem: &mut std::collections::HashMap<u32, u32>,
+) {
     let mut r = [0u32; 256];
     let mut p = [false; 8];
     let mut pc = 0usize;
@@ -1682,7 +1689,12 @@ fn narrow_loads_and_stores_extend_and_preserve_neighbours() {
     // Shared memory is bounded by `.shared`; a negative offset wraps around
     // the 32-bit address space and is out of bounds too.
     let mut g = gpu("edu-small");
-    for (ld, ok) in [("ld.shared.u32 r1, [12]", true), ("ld.shared.u32 r1, [16]", false), ("ld.shared.u8 r1, [15]", true), ("mov r2, 0\nld.shared.u8 r1, [r2-1]", false)] {
+    for (ld, ok) in [
+        ("ld.shared.u32 r1, [12]", true),
+        ("ld.shared.u32 r1, [16]", false),
+        ("ld.shared.u8 r1, [15]", true),
+        ("mov r2, 0\nld.shared.u8 r1, [r2-1]", false),
+    ] {
         let k = Gpu::assemble(&format!(".shared 16\n{ld}")).unwrap();
         let r = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]);
         assert_eq!(r.is_ok(), ok, "{ld}: {r:?}");

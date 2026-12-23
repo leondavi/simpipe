@@ -134,7 +134,7 @@ patterns (`x.to_bits()`).
 | `atom.{global,shared}.OP.T d, [addr], b [, c]` | OP is `add min max exch cas and or xor`; d = old value; `cas` stores c if old == b | LDST |
 | `vote.{any,all}.pred pD, [!]p` | warp-wide OR / AND over the active lanes | ALU |
 | `vote.ballot.b32 d, [!]p` | bit mask of active lanes with p true | ALU |
-| `shfl.{idx,up,down,xor}.b32 d, a, b` | read `a` from another lane (`idx`: lane b, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range or inactive source lane gives the caller's own value | ALU |
+| `shfl.{idx,up,down,xor}.b32 d, a, b` | read `a` from another lane (`idx`: lane b modulo the warp size, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range (`up`/`down`/`xor`) or inactive source lane gives the caller's own value | ALU |
 | `bra label` | branch (diverges when guarded and lanes disagree) | CTRL |
 | `bar.sync [id]` | block-wide barrier (the id is ignored) | CTRL |
 | `membar` | wait until this warp's outstanding memory operations are done | CTRL |
