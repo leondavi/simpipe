@@ -809,3 +809,27 @@ fn gpu_streaming_copy_scales_with_size() {
         prev = s.cycles;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the out-of-order core validation.
+// ---------------------------------------------------------------------------
+
+/// Independent ALU operations on a wide back end with a minimal fetch
+/// buffer: instructions in flight through the frontend pipeline occupy its
+/// latches, not the fetch buffer, so throughput is the fetch width.
+#[test]
+fn ooo_fetch_buffer_excludes_the_frontend_pipeline() {
+    let regs = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+    let body: String = (0..4).flat_map(|_| regs.iter()).map(|r| format!("  addi {r}, {r}, 1\n")).collect();
+    let mut cfg = perfect("ooo-medium");
+    let o = &mut cfg.ooo;
+    (o.fetch_width, o.fetch_buffer, o.frontend_latency, o.fetch_block_bytes, o.max_taken_per_cycle) =
+        (4, 4, 5, 1024, 4);
+    (o.rename_width, o.issue_width, o.commit_width) = (8, 8, 8);
+    o.fus[0].count = 8;
+    // Before the fix the fetch buffer also held the 5 frontend stages:
+    // IPC = fetch_buffer / frontend_latency = 0.8.
+    let per_iter = |n: u32| run(cfg.clone(), &looped(&body, n, "")).cycles as f64;
+    let ipc = 66.0 * 1000.0 / (per_iter(1500) - per_iter(500));
+    assert!((ipc - 4.0).abs() < 0.02, "ipc {ipc}, expected the fetch width (4)");
+}

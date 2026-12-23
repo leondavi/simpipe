@@ -1004,8 +1004,13 @@ impl OooCore {
         let mut blocks = 0u32;
         let mut cur_block = u64::MAX;
         let ready = now + self.cfg.frontend_latency as u64;
+        // The fetch buffer holds instructions that have left the frontend
+        // pipeline and wait for rename; those still in flight through the
+        // `frontend_latency` stages occupy pipeline latches instead (`ready`
+        // never decreases along the queue).
+        let buffered = self.fetch_q.partition_point(|f| f.ready <= now);
         while macros < self.cfg.fetch_width as usize {
-            if self.fetch_q.len() >= self.cfg.fetch_buffer as usize {
+            if buffered >= self.cfg.fetch_buffer as usize {
                 break;
             }
             let Some(u) = self.thread.peek() else { break };
