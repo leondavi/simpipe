@@ -151,9 +151,13 @@ enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Sweep configuration parameters (cartesian product) in parallel; writes CSV.
+    /// Simulate several programs and/or configurations in parallel; writes CSV.
+    /// Every program runs at every point of the cartesian product of the
+    /// --param axes (with no --param, each program runs once: a batch run).
     Sweep {
-        program: String,
+        /// Programs to simulate.
+        #[arg(required = true, num_args = 1..)]
+        programs: Vec<String>,
         #[command(flatten)]
         cfg: CfgArgs,
         /// Parameter to sweep: KEY=V1,V2,... (repeatable).
@@ -162,7 +166,7 @@ enum Cmd {
         /// Output CSV path (stdout if omitted).
         #[arg(long)]
         csv: Option<String>,
-        /// Parallel jobs (default: number of CPUs).
+        /// Parallel jobs (default: number of CPUs). Results do not depend on it.
         #[arg(short, long)]
         jobs: Option<usize>,
     },
@@ -383,9 +387,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             );
             Ok(ExitCode::from(fe.exit_code().unwrap_or(0).clamp(0, 255) as u8))
         }
-        Cmd::Sweep { program, cfg, params, csv, jobs } => {
+        Cmd::Sweep { programs, cfg, params, csv, jobs } => {
             let base = cfg.build()?;
-            let prog = load_program(&program)?;
+            let progs = programs.iter().map(|p| load_program(p)).collect::<Result<Vec<_>, _>>()?;
             let mut axes: Vec<(String, Vec<String>)> = vec![];
             for p in &params {
                 let (k, vs) = p
@@ -406,40 +410,44 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     })
                     .collect();
             }
-            let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
-            eprintln!("sweeping {} configurations on {} threads", points.len(), jobs);
-            let results = std::sync::Mutex::new(vec![None; points.len()]);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..jobs.min(points.len()).max(1) {
-                    s.spawn(|| loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= points.len() {
-                            break;
-                        }
-                        let mut c = base.clone();
-                        let r = (|| {
-                            for (k, v) in &points[i] {
-                                c.set(k, v)?;
-                            }
-                            Simulation::new(c, &prog, std::slice::from_ref(&program))?.run()
-                        })();
-                        results.lock().unwrap()[i] = Some(r);
-                    });
+            // One run per (program, point), program-major.
+            let runs: Vec<(usize, usize)> =
+                (0..progs.len()).flat_map(|pi| (0..points.len()).map(move |i| (pi, i))).collect();
+            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads).max(1);
+            eprintln!("simulating {} runs on {} threads", runs.len(), jobs.min(runs.len()));
+            let results = simpipe_core::par::map_indexed(runs.len(), jobs, |r| {
+                let (pi, i) = runs[r];
+                let mut c = base.clone();
+                for (k, v) in &points[i] {
+                    c.set(k, v)?;
                 }
+                Simulation::new(c, &progs[pi], std::slice::from_ref(&programs[pi]))?.run()
             });
+            let multi = progs.len() > 1;
             let mut out = String::new();
-            let keys: Vec<&str> = axes.iter().map(|a| a.0.as_str()).collect();
+            let mut keys: Vec<&str> = axes.iter().map(|a| a.0.as_str()).collect();
+            if multi {
+                keys.insert(0, "program");
+            }
             out.push_str(&keys.join(","));
-            out.push_str(",cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error\n");
-            for (p, r) in points.iter().zip(results.into_inner().unwrap()) {
-                let vals: Vec<&str> = p.iter().map(|x| x.1.as_str()).collect();
+            if !keys.is_empty() {
+                out.push(',');
+            }
+            out.push_str("cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error\n");
+            for (&(pi, i), r) in runs.iter().zip(results) {
+                let mut vals: Vec<&str> = points[i].iter().map(|x| x.1.as_str()).collect();
+                if multi {
+                    vals.insert(0, programs[pi].as_str());
+                }
                 out.push_str(&vals.join(","));
-                match r.unwrap() {
+                if !vals.is_empty() {
+                    out.push(',');
+                }
+                match r {
                     Ok(st) => {
                         let mr = |n: &str| st.caches.iter().find(|c| c.name == n).map(|c| c.miss_rate).unwrap_or(0.0);
                         out.push_str(&format!(
-                            ",{},{},{:.5},{:.3},{:.5},{:.5},{:.0},\n",
+                            "{},{},{:.5},{:.3},{:.5},{:.5},{:.0},\n",
                             st.cycles,
                             st.insts,
                             st.ipc,
@@ -449,7 +457,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                             st.kips
                         ));
                     }
-                    Err(e) => out.push_str(&format!(",,,,,,,,\"{e}\"\n")),
+                    Err(e) => out.push_str(&format!(",,,,,,,\"{e}\"\n")),
                 }
             }
             match csv {
