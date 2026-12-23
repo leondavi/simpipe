@@ -1576,6 +1576,11 @@ impl<'m> Tr<'m> {
             self.emit(ins(mn, vec![Arg::D(d), Arg::U(x), Arg::U(y)]));
             out.push(Opnd::V(d));
         }
+        // `x & 0xffffffff` on 64 bits (how clang writes zext(trunc(x))) is a
+        // zero-extended 32-bit value.
+        if sk == Sk::I(64) && o == op::BITWISE_AND && [w[2], w[3]].iter().any(|&v| matches!(self.const_u64(v), Some(c) if c <= u32::MAX as u64)) {
+            self.ext64.insert(w[1], false);
+        }
         self.set(w[1], Val::C(out));
         Ok(())
     }
@@ -1674,6 +1679,15 @@ impl<'m> Tr<'m> {
                 let d = self.nv();
                 self.emit(ins("mul.u32", vec![Arg::D(d), Arg::U(v.clone()), Arg::U(Opnd::Imm(k as u32))]));
                 Some(Val::Shl64(Opnd::V(d), *c))
+            }
+            (op::I_MUL, Val::C(_), Some(k)) if k != 0 && k & 0xffff_ffff == 0 => {
+                // x * (m << 32), how clang folds a sign extension into a
+                // multiply (`(long)(int)(gid * m) << 2` becomes
+                // `ashr(gid * (m << 32), 30)`): the low half is 0.
+                let v = self.mat(&a)?;
+                let d = self.nv();
+                self.emit(ins("mul.u32", vec![Arg::D(d), Arg::U(v), Arg::U(Opnd::Imm((k >> 32) as u32))]));
+                Some(Val::Shl64(Opnd::V(d), 32))
             }
             (op::I_MUL, Val::C(_), _) => {
                 // The product of two 32-bit extensions: keep its operands so a
