@@ -11,10 +11,9 @@
 //! that arrive out of time order (common in a latency-returning model, e.g.
 //! a miss that waited for an MSHR) are handled correctly.
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 
+use super::calendar::Calendar;
 use crate::types::{Addr, Cycle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,114 +203,6 @@ pub struct DramStats {
 }
 
 const INVALID: u64 = u64::MAX;
-
-/// Ring-buffer reservation calendar with `cap` units of capacity per cycle.
-///
-/// Reservations further than the ring window from an existing one spill into
-/// an ordered map, so long backlogs never double-book a cycle.
-#[derive(Clone)]
-struct Calendar {
-    epoch: Vec<Cycle>,
-    used: Vec<u32>,
-    overflow: BTreeMap<Cycle, u32>,
-    cap: u32,
-}
-
-const CAL_WINDOW: usize = 4096;
-/// Reservations older than this (relative to the newest query) are dropped.
-const PRUNE_AGE: Cycle = 1 << 22;
-
-impl Calendar {
-    fn new(cap: u32) -> Self {
-        Calendar {
-            epoch: vec![Cycle::MAX; CAL_WINDOW],
-            used: vec![0; CAL_WINDOW],
-            overflow: BTreeMap::new(),
-            cap: cap.max(1),
-        }
-    }
-
-    #[inline]
-    fn used(&mut self, c: Cycle) -> &mut u32 {
-        let i = (c as usize) & (CAL_WINDOW - 1);
-        let e = self.epoch[i];
-        if e == c {
-            return &mut self.used[i];
-        }
-        if e == Cycle::MAX || e < c {
-            // The ring holds the newest window; an older live entry spills
-            // into the overflow map instead of being discarded.
-            if e != Cycle::MAX && self.used[i] > 0 && e + PRUNE_AGE > c {
-                self.overflow.insert(e, self.used[i]);
-            }
-            self.epoch[i] = c;
-            self.used[i] = self.overflow.remove(&c).unwrap_or(0);
-            if self.overflow.len() > 1 << 16 {
-                let keep = c.saturating_sub(PRUNE_AGE);
-                self.overflow = self.overflow.split_off(&keep);
-            }
-            return &mut self.used[i];
-        }
-        // The slot holds a newer cycle: `c` lives in the overflow map.
-        self.overflow.entry(c).or_insert(0)
-    }
-
-    /// First cycle >= `now` with spare capacity (no reservation).
-    fn first_free(&mut self, now: Cycle) -> Cycle {
-        let mut c = now;
-        while *self.used(c) >= self.cap {
-            c += 1;
-        }
-        c
-    }
-
-    /// Reserve one unit at the first cycle >= `now` with spare capacity.
-    #[inline]
-    fn reserve_one(&mut self, now: Cycle) -> Cycle {
-        let cap = self.cap;
-        let mut c = now;
-        loop {
-            let u = self.used(c);
-            if *u < cap {
-                *u += 1;
-                return c;
-            }
-            c += 1;
-        }
-    }
-
-    /// Reserve `amount` units greedily from `now` on; returns the cycle after
-    /// the last unit was granted.
-    fn reserve_amount(&mut self, now: Cycle, mut amount: u32) -> Cycle {
-        let cap = self.cap;
-        let mut c = now;
-        while amount > 0 {
-            let u = self.used(c);
-            let take = (cap - (*u).min(cap)).min(amount);
-            *u += take;
-            amount -= take;
-            c += 1;
-        }
-        c
-    }
-
-    /// Reserve `len` consecutive fully free cycles starting at or after `now`.
-    fn reserve_span(&mut self, now: Cycle, len: u32) -> Cycle {
-        let mut start = now;
-        'search: loop {
-            for k in 0..len.max(1) as u64 {
-                if *self.used(start + k) >= self.cap {
-                    start += k + 1;
-                    continue 'search;
-                }
-            }
-            for k in 0..len.max(1) as u64 {
-                *self.used(start + k) = self.cap;
-            }
-            return start;
-        }
-    }
-}
 
 #[derive(Clone, Copy)]
 struct Line {
@@ -789,6 +680,13 @@ impl Dram {
         }
     }
 
+    /// Declare that no future request arrives before `floor`.
+    fn set_floor(&mut self, floor: Cycle) {
+        for c in self.bank_cal.iter_mut().chain(self.bus.iter_mut()) {
+            c.set_floor(floor);
+        }
+    }
+
     pub fn reset_timing(&mut self) {
         let bw = self.cfg.bytes_per_cycle.max(1.0).round() as u32;
         for c in self.bank_cal.iter_mut() {
@@ -812,7 +710,12 @@ impl Dram {
 pub struct MemSystem {
     pub caches: Vec<Cache>,
     pub dram: Dram,
+    /// No request will arrive before this cycle (see [`MemSystem::advance`]).
+    floor: Cycle,
 }
+
+/// Granularity (cycles) at which [`MemSystem::advance`] propagates its floor.
+const FLOOR_STEP: Cycle = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessKind {
@@ -823,7 +726,22 @@ pub enum AccessKind {
 
 impl MemSystem {
     pub fn new(dram: DramConfig) -> Self {
-        MemSystem { caches: Vec::new(), dram: Dram::new(dram) }
+        MemSystem { caches: Vec::new(), dram: Dram::new(dram), floor: 0 }
+    }
+
+    /// Promise that no future access is made at a cycle earlier than `now`.
+    /// Reservation calendars then forget their past, which keeps them small
+    /// and fast. Timing results do not depend on it as long as the promise
+    /// holds; simulators call it once per simulated cycle.
+    #[inline]
+    pub fn advance(&mut self, now: Cycle) {
+        if now >= self.floor + FLOOR_STEP {
+            self.floor = now;
+            for c in &mut self.caches {
+                c.ports.set_floor(now);
+            }
+            self.dram.set_floor(now);
+        }
     }
 
     /// Add a cache whose misses go to `next` (None => DRAM). Returns its index.
@@ -1076,6 +994,7 @@ impl MemSystem {
             c.ports = Calendar::new(c.cfg.ports);
         }
         self.dram.reset_timing();
+        self.floor = 0;
     }
 }
 
@@ -1167,16 +1086,6 @@ mod tests {
         let conf_bw = 100.0 * 64.0 / last2 as f64;
         assert!(seq_bw > 4.0 * conf_bw, "row hits {seq_bw:.2} B/cyc vs conflicts {conf_bw:.2} B/cyc");
         assert!(seq_bw <= cfg.bytes_per_cycle + 1e-9);
-    }
-
-    #[test]
-    fn calendar_long_backlog_never_double_books() {
-        let mut cal = Calendar::new(1);
-        let mut last = 0;
-        for _ in 0..5000 {
-            last = cal.reserve_one(0);
-        }
-        assert_eq!(last, 4999);
     }
 
     #[test]

@@ -1492,6 +1492,8 @@ impl<'a> Engine<'a> {
                     self.k.name, self.cfg.max_cycles
                 )));
             }
+            // Every memory request of this cycle is made at `t` or later.
+            self.ms.advance(t);
             let mut progress = false;
             let mut next_event = u64::MAX;
             for (smi, slot) in per_sm.iter_mut().enumerate() {

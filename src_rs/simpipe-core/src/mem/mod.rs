@@ -1,5 +1,6 @@
 //! Memory: functional guest memory and the timing memory hierarchy.
 pub mod cache;
+mod calendar;
 pub mod guest;
 
 pub use cache::{
