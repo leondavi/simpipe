@@ -36,8 +36,8 @@ Each is built for both ISAs, in `examples/bin/riscv/` and `examples/bin/x86/`:
 ```
 
 ```output
-ooo-medium: cycles=74716 insts=214224 ipc=2.8672 kips=7781
-inorder-dual: cycles=5088158 insts=2806763 ipc=0.5516 kips=3238
+ooo-medium: cycles=77362 insts=214122 ipc=2.7678 kips=7686
+inorder-dual: cycles=4037192 insts=2806673 ipc=0.6952 kips=3879
 ```
 
 For Dhrystone and Embench, **exit code 0 means the program computed the right answer**. CoreMark prints CRCs instead; the [quick start](quick-start.html#3-run-your-first-benchmark) shows the expected values. Sources, licenses and the build script are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
@@ -191,7 +191,7 @@ Three options select which part of a long program is simulated in detail:
 | `--max-insts N` | Stop after N committed instructions (per thread) |
 | `--max-cycles N` | Stop after N cycles |
 
-For example, skip 1 million instructions, warm up for 2 million, then measure 5 million:
+For example, skip 1 million instructions, warm up for 2 million, then measure 5 million of the bundled C kernel suite (the programs in `examples/riscv/build/` are built with `examples/riscv/build.sh`, as shown in [compiling C with zig](#compiling-c-with-zig)):
 
 ```shell
 ./target/release/simpipe run examples/riscv/build/kernels --fast-forward 1000000 --warmup 2000000 --max-insts 5000000 -q
@@ -201,14 +201,14 @@ For very long programs, statistical sampling (`--sample`) is usually better: see
 
 ## Program arguments
 
-Everything after `--` is passed to the program. `argv[0]` is the program path as you typed it.
+Everything after `--` is passed to the program. `argv[0]` is the program's file name without its directories, so a program's results do not depend on where it is stored.
 
 ```shell
 ./target/release/simpipe run examples/riscv/build/hello -- one two
 ```
 
 ```output
-Hello from simpipe! argc=3 argv[0]=examples/riscv/build/hello
+Hello from simpipe! argc=3 argv[0]=hello
 ```
 
 The bundled kernel suite takes the kernel name and a scale as arguments, which is handy for quick experiments:
@@ -231,7 +231,7 @@ In Python, pass the complete argument vector, including `argv[0]`: `sp.run(prog,
 ```
 
 ```output
-ooo-medium: cycles=2109538 insts=5433601 ipc=2.5757 kips=1244
+ooo-medium: cycles=2109991 insts=5433499 ipc=2.5751 kips=3688
 exit code: 0
 ```
 
@@ -244,7 +244,7 @@ exit code: 0
 ```
 
 ```output
-ooo-medium: cycles=22307 insts=80010 ipc=3.5868 kips=12141
+ooo-medium: cycles=22164 insts=80010 ipc=3.6099 kips=11660
 ```
 
 The in-order core can also run several hardware threads on one core (`inorder.threads`, or the `simpipe-mt` preset); each thread runs its own copy of the program. See the [multithreading lab](teaching.html#lab-7-multithreading).

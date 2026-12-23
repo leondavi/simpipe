@@ -28,6 +28,9 @@ maturin develop --release && pytest
 | Independent operations on small, medium and large out-of-order cores | Fetch-block, width and ALU bound computed from the configuration | within 2% |
 | Dependent `mul` and non-pipelined `div` chains | 1/3 and 1/18 op/cycle | within 6 to 8% |
 | Load-to-use chain | AGU plus L1 latency per load | within 6%; measured latency exact |
+| In-order load-to-use chain | 2 cycles per load (scalar), 3 (dual-issue) | within 0.05 cycles |
+| Store-to-load forwarding latency | AGU plus `store_forward_latency` plus one ALU op per iteration | within 0.5 cycles |
+| Store-buffer drain and fetch buffer | `store_drain_width` stores per cycle; IPC of 4 (the fetch width) on independent operations | within 0.02 |
 | In-order scalar and dual-issue width, no-bypass chain | at most 1, at most 2, and 1/(stages) | pass |
 | Fine-grained multithreading hides dependency stalls | 4 threads more than 2.5 times one thread | pass |
 | Random versus perfect branch prediction | About 50% mispredictions; perfect at least 1.3 times faster | pass |
@@ -36,6 +39,7 @@ maturin develop --release && pytest
 | DRAM latency and memory-level parallelism | Misses above 80 cycles; 16 MSHRs much faster than 1 | pass |
 | Row-buffer locality | Sequential access much faster than conflicting rows | pass |
 | SMARTS sampling on a two-phase program | Full-detail IPC | within 6% (0.2% on the kernel suite) |
+| GPU streaming copy, 64K to 1M elements | DRAM bandwidth bound | at least the bound, at most 1.75 times it plus 2,000 cycles |
 
 You can reproduce several of these effects in a few seconds with the [teaching labs](teaching.html): branch predictors (Lab 3), MSHRs (Lab 5), store sets (Lab 6) and multithreading (Lab 7).
 
@@ -53,7 +57,7 @@ The GPU suite checks closed-form results:
 
 ## Sampling accuracy
 
-SMARTS-style sampling measures short units in detail with functionally warmed caches and predictors in between. On the bundled kernel suite (35 million instructions), sampling 10,000-instruction units every 200,000 instructions estimates an IPC of 1.2652, against 1.2651 for the full detailed run. The reported 95% confidence interval (plus or minus 15.6% of CPI here) is a conservative statistical bound driven by strong program phases; take more units to tighten it.
+SMARTS-style sampling measures short units in detail with functionally warmed caches and predictors in between; each unit is preceded by 5,000 instructions of detailed, unmeasured warm-up that refills the pipeline. On the bundled kernel suite (35 million instructions), sampling 10,000-instruction units every 200,000 instructions estimates an IPC of 1.3068, against 1.3089 for the full detailed run (0.2% low). The reported 95% confidence interval (plus or minus 15.9% of CPI here) is a conservative statistical bound driven by strong program phases; take more units to tighten it.
 
 ## Determinism
 

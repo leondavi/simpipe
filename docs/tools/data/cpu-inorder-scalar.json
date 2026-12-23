@@ -409,7 +409,7 @@
     "strict_syscalls": false,
     "sampling": {
       "unit_insts": 10000,
-      "detail_warmup_insts": 2000,
+      "detail_warmup_insts": 5000,
       "interval_insts": 1000000
     }
   }

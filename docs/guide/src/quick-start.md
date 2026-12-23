@@ -58,34 +58,37 @@ Errors detected
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1476789
-instructions  : 3553506
-IPC           : 2.4062
-host time     : 0.762s (4661.8 KIPS)
+cycles        : 1395147
+instructions  : 3553404
+IPC           : 2.5470
+host time     : 0.821s (4325.9 KIPS)
 --- core 0 [ooo]
-  IPC 2.4062  CPI 0.4156  uops 3553506  squashed 711
-  branches 750550  mispredicts 5541  MPKI 1.56  accuracy 99.26%
-  top-down: retiring 60.2%  bad-spec 7.1%  frontend 13.8%  backend-mem 13.4%  backend-core 5.5%
-  avg ROB occ 66.9  IQ occ 36.2  avg load latency 5.0  store->load forwards 24841
-l1i   accesses     421323  miss rate   0.03%  MPKI    0.04  mshr-merge 77  prefetch 210/192 useful
-l1d   accesses     807315  miss rate   0.06%  MPKI    0.14  mshr-merge 385  prefetch 49/35 useful
-l2    accesses        406  miss rate  67.24%  MPKI    0.08  mshr-merge 172  prefetch 335/305 useful
-l3    accesses        436  miss rate 100.00%  MPKI    0.12  mshr-merge 0  prefetch 0/0 useful
-dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
+  IPC 2.5470  CPI 0.3926  uops 3553404  squashed 2955
+  branches 750483  mispredicts 5676  MPKI 1.60  accuracy 99.24%
+  top-down: retiring 63.7%  bad-spec 6.9%  frontend 15.1%  backend-mem 8.7%  backend-core 5.7%
+  avg ROB occ 59.3  IQ occ 32.0  avg load latency 4.0  store->load forwards 37793
+l1i   accesses     421763  miss rate   0.03%  MPKI    0.04  mshr-merge 94  prefetch 210/192 useful
+l1d   accesses     794454  miss rate   0.07%  MPKI    0.16  mshr-merge 484  prefetch 46/33 useful
+l2    accesses        148  miss rate  86.49%  MPKI    0.04  mshr-merge 20  prefetch 106/40 useful
+l3    accesses        108  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
+dram  reads 417  writes 0  row-hit 93.5%  avg latency 90.4
+warning: unimplemented syscalls returned -ENOSYS: 123 (x1) (stop instead with -s sim.strict_syscalls=true)
 ```
 
 :::warning "ERROR! Must execute for at least 10 secs" is expected
 CoreMark refuses to publish an official score for a run shorter than ten seconds. The bundled build runs only 10 iterations so that detailed simulation stays fast. The run is correct when the four CRCs read `0xe9f5`, `0xe714`, `0x1fd7` and `0x8e3a`, as above.
 :::
 
+The last line is a warning, not an error: the program made one system call that simpipe does not implement (number 123, `sched_getaffinity`), which returned `-ENOSYS` to the program and is counted in `unknown_syscalls` in the JSON statistics; add `-s sim.strict_syscalls=true` to stop the run there instead.
+
 Here is how to read the most important lines. The [understanding results](results.html) page explains all of them.
 
 | Line | Meaning |
 |---|---|
-| `cycles`, `instructions`, `IPC` | 3.55 million instructions in 1.48 million cycles: 2.41 instructions per cycle |
-| `branches ... MPKI 1.56` | 1.56 branch mispredictions per thousand instructions; TAGE predicts 99.26% of branches correctly |
-| `top-down` | Where the issue slots went: 60% did useful work, 14% were lost waiting for the front end, 13% waiting for memory |
-| `l1d ... miss rate 0.06%` | CoreMark's data fits in the 32 KiB L1 data cache |
+| `cycles`, `instructions`, `IPC` | 3.55 million instructions in 1.40 million cycles: 2.55 instructions per cycle |
+| `branches ... MPKI 1.60` | 1.60 branch mispredictions per thousand instructions; TAGE predicts 99.24% of branches correctly |
+| `top-down` | Where the issue slots went: 64% did useful work, 15% were lost waiting for the front end, 9% waiting for memory |
+| `l1d ... miss rate 0.07%` | CoreMark's data fits in the 32 KiB L1 data cache |
 
 Now change one thing and run again. Try the scalar in-order core, or give the out-of-order core a smaller window:
 
@@ -156,11 +159,11 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 ```
 
 ```output
-inorder-scalar  IPC 0.99  cycles 40221
-inorder-dual    IPC 1.32  cycles 30308
-ooo-small       IPC 1.51  cycles 26427
-ooo-medium      IPC 1.80  cycles 22169
-ooo-large       IPC 1.98  cycles 20170
+inorder-scalar  IPC 1.00  cycles 40161
+inorder-dual    IPC 1.32  cycles 30248
+ooo-small       IPC 1.52  cycles 26367
+ooo-medium      IPC 1.81  cycles 22148
+ooo-large       IPC 1.99  cycles 20150
 ```
 
 Half of `dep_chain.s` is one long chain of dependent adds that no machine can speed up; the other half has eight independent chains that a wider out-of-order core can overlap. The [Python guide](python.html) covers configurations, sweeps and statistics in depth.

@@ -71,11 +71,11 @@ Forwarding removes 36,000 cycles, 41% of the run. Ask students to account for th
 
 | Preset | Cycles | IPC |
 |---|---|---|
-| `inorder-scalar` | 40,221 | 0.99 |
-| `inorder-dual` | 30,308 | 1.32 |
-| `ooo-small` | 26,427 | 1.51 |
-| `ooo-medium` | 22,169 | 1.80 |
-| `ooo-large` | 20,170 | 1.98 |
+| `inorder-scalar` | 40,161 | 1.00 |
+| `inorder-dual` | 30,248 | 1.32 |
+| `ooo-small` | 26,367 | 1.52 |
+| `ooo-medium` | 22,148 | 1.81 |
+| `ooo-large` | 20,150 | 1.99 |
 | `ideal` | 17,803 | 2.25 |
 
 Even the `ideal` machine, with 16-wide everything and perfect memory, stays far below its width. The dependent loop runs at one add per cycle on every machine; only the independent loop speeds up.
@@ -142,10 +142,10 @@ History-based predictors learn the periodic branch; nothing can learn the random
 
 | L1D prefetcher | Cycles | IPC | Average load latency |
 |---|---|---|---|
-| stride (default) | 2,232,938 | 0.045 | 97.9 cycles |
-| none | 3,093,874 | 0.033 | 141.0 cycles |
+| stride (default) | 2,206,946 | 0.046 | 96.4 cycles |
+| none | 3,075,330 | 0.033 | 141.0 cycles |
 
-Top-down shows 98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 28% of the cycles and cut the average load latency from 141 to 98 cycles. But almost every useful prefetch is *late* (12,183 of 12,185 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
+Top-down shows 98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 28% of the cycles and cut the average load latency from 141 to 96 cycles. But almost every useful prefetch is *late* (5,743 of 5,746 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
 
 **Discussion questions.**
 
@@ -172,22 +172,22 @@ Top-down shows 98% *backend memory*, and the L1D misses almost every access. The
 
 | ROB | MSHRs | Cycles | IPC |
 |---|---|---|---|
-| 64 | 1 | 4,372,574 | 0.041 |
-| 64 | 4 | 1,166,295 | 0.154 |
-| 64 | 16 | 782,973 | 0.230 |
-| 256 | 1 | 4,372,574 | 0.041 |
-| 256 | 4 | 1,166,285 | 0.154 |
-| 256 | 16 | 752,421 | 0.239 |
+| 64 | 1 | 4,351,587 | 0.041 |
+| 64 | 4 | 1,130,600 | 0.159 |
+| 64 | 16 | 708,311 | 0.254 |
+| 256 | 1 | 4,351,587 | 0.041 |
+| 256 | 4 | 1,130,600 | 0.159 |
+| 256 | 16 | 473,630 | 0.380 |
 
 | ROB (16 MSHRs) | 32 | 64 | 128 | 256 | 512 |
 |---|---|---|---|---|---|
-| IPC | 0.149 | 0.230 | 0.239 | 0.239 | 0.239 |
+| IPC | 0.151 | 0.254 | 0.353 | 0.380 | 0.380 |
 
-With one MSHR the window is useless: misses go one at a time. With 16 MSHRs, a 64-entry ROB already captures most of the parallelism and the curve flattens: the next bottleneck is DRAM and the L2.
+With one or four MSHRs the window does not matter: the MSHRs limit how many misses are in flight. With 16 MSHRs the window becomes the limit: IPC grows 2.5 times from a 32-entry to a 256-entry ROB, then flattens at 512, where the MSHRs and DRAM are the bottleneck again.
 
 **Discussion questions.**
 
-1. Why do 1, 4 and 16 MSHRs give almost exactly 1x, 3.7x and 5.6x the performance? What limits the last step?
+1. With a 256-entry ROB, 1, 4 and 16 MSHRs give 1x, 3.8x and 9.2x the performance. Why is the first step almost linear, and what limits the last one?
 2. Which structure fills first in the 32-entry case? Check the dispatch stalls (`--json` or the Dashboard).
 3. Combine with Lab 4: what kind of programs benefit from a 512-entry ROB?
 
@@ -211,7 +211,7 @@ Memory-bound programs simulate more slowly because every miss is modelled. Add `
    ```
 2. **Inspect** `cores[0].stalls.memory_order_violations`, `squashed_uops` and `store_forwards` in each JSON file (or `st.core.stalls` in Python).
 
-**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 32 squashed micro-ops. The predictor then learns the pair, and from then on every load receives its data by store-to-load forwarding (2,999 forwards in 3,000 iterations). The three policies end within 22 cycles of each other (54,236 against 54,214), because the divide dominates. Top-down shows 68% *backend core*.
+**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 32 squashed micro-ops. The predictor then learns the pair, and from then on every load receives its data by store-to-load forwarding (3,000 forwards in 3,000 iterations, the replayed load included). The three policies end within 22 cycles of each other (54,215 against 54,193), because the divide dominates. Top-down shows 73% *backend core*.
 
 **Discussion questions.**
 
@@ -276,8 +276,8 @@ Four threads do four times the work in 1.5 times the cycles: while one thread wa
 
 | Kernel | Warp instructions | SIMD efficiency | Cycles |
 |---|---|---|---|
-| `divergence_demo` | 120 | 71.7% | 223 |
-| `parity_select` | 48 | 100.0% | 161 |
+| `divergence_demo` | 120 | 71.7% | 423 |
+| `parity_select` | 48 | 100.0% | 361 |
 
 The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instruction paths run with half the lanes masked. Both kernels write 40 for even and 24 for odd threads.
 
@@ -315,14 +315,14 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 
 | Stride | Load transactions | Coalescing | Cycles |
 |---|---|---|---|
-| 1 | 512 | 100.0% | 1,034 |
-| 2 | 1,024 | 66.7% | 1,206 |
-| 32 | 4,096 | 22.2% | 3,336 |
+| 1 | 512 | 100.0% | 1,234 |
+| 2 | 1,024 | 66.7% | 1,406 |
+| 32 | 4,096 | 22.2% | 3,356 |
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
-| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,414 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,369 |
+| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,614 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,521 |
 
 Every result element is 64 (a row of ones times a column of ones), in both versions.
 
