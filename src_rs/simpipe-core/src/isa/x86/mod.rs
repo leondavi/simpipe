@@ -1342,8 +1342,8 @@ impl X86Frontend {
                 // runtimes assume them; executing one fails with a clear error.
                 let (a, b, c, d) = match leaf {
                     0 => (1u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32), // "GenuineIntel"-style
-                    // family 6: FPU TSC CMOV MMX FXSR SSE SSE2 (edx), POPCNT (ecx); no SSE3+.
-                    1 => (0x0006_06a0, 0, 1 << 23, 0x0780_8011 | (1 << 25) | (1 << 26)),
+                    // family 6: FPU TSC CX8 CMOV MMX FXSR SSE SSE2 (edx), CX16 POPCNT (ecx); no SSE3+.
+                    1 => (0x0006_06a0, 0, (1 << 13) | (1 << 23), 0x0780_8111 | (1 << 25) | (1 << 26)),
                     0x8000_0000 => (0x8000_0001, 0, 0, 0),
                     // LAHF/SAHF and LZCNT (ecx); SYSCALL, NX and long mode (edx).
                     0x8000_0001 => (0, 0, 1 | (1 << 5), (1 << 11) | (1 << 20) | (1 << 29)),
@@ -1783,6 +1783,93 @@ impl X86Frontend {
                 } else {
                     e.uop(FpCvt, &[op_reg(&i.src)], &[d]);
                 }
+            }
+            Op::SseCmp { packed, dbl } => {
+                let a = self.read128(&i.dst);
+                let b = if packed || !i.src.is_mem() {
+                    self.read128(&i.src)
+                } else {
+                    self.read(&i.src, if dbl { 8 } else { 4 }) as u128
+                };
+                let pred = self.read(&i.src2, 1) as u8;
+                let (lanes, w) = match (packed, dbl) {
+                    (false, _) => (1, if dbl { 64 } else { 32 }),
+                    (true, true) => (2, 64),
+                    (true, false) => (4, 32),
+                };
+                let lm: u128 = if w == 64 { u64::MAX as u128 } else { u32::MAX as u128 };
+                let mut r = a;
+                for l in 0..lanes {
+                    let (x, y) = if dbl {
+                        (f64::from_bits((a >> (64 * l)) as u64), f64::from_bits((b >> (64 * l)) as u64))
+                    } else {
+                        (f32::from_bits((a >> (32 * l)) as u32) as f64, f32::from_bits((b >> (32 * l)) as u32) as f64)
+                    };
+                    let un = x.is_nan() || y.is_nan();
+                    let t = match pred {
+                        0 => x == y,
+                        1 => x < y,
+                        2 => x <= y,
+                        3 => un,
+                        4 => x != y,
+                        5 => un || x >= y, // nlt
+                        6 => un || x > y,  // nle
+                        _ => !un,
+                    };
+                    r = (r & !(lm << (w * l))) | if t { lm << (w * l) } else { 0 };
+                }
+                self.write128(&i.dst, r);
+                let msz = if packed {
+                    16
+                } else if dbl {
+                    8
+                } else {
+                    4
+                };
+                self.crack_xmm(e, FpAdd, i, msz);
+            }
+            Op::Pinsrw => {
+                let v = self.read(&i.src, 2) as u128;
+                let sh = 16 * (self.read(&i.src2, 1) & 7) as u32;
+                let a = self.read128(&i.dst);
+                self.write128(&i.dst, (a & !(0xffffu128 << sh)) | (v << sh));
+                let d = op_reg(&i.dst);
+                if let Some((m, a, s)) = self.mem_of(&i.src, 2) {
+                    Self::crack(e, SimdAlu, Role::Read, Some((&m, a, s)), &[d], &[d]);
+                } else {
+                    e.uop(SimdAlu, &[d, op_reg(&i.src)], &[d]);
+                }
+            }
+            Op::Pextrw => {
+                let sh = 16 * (self.read(&i.src2, 1) & 7) as u32;
+                let v = (self.read128(&i.src) >> sh) as u64 & 0xffff;
+                self.write(&i.dst, 4, v);
+                e.uop(SimdAlu, &[op_reg(&i.src)], &[op_reg(&i.dst)]);
+            }
+            Op::CmpxchgWide => {
+                let (m, a, s) = self.mem_of(&i.dst, sz).unwrap();
+                if sz == 16 && a % 16 != 0 {
+                    return Err(SimError::Other(format!("x86 #GP: misaligned cmpxchg16b operand at pc 0x{pc:x}")));
+                }
+                let h = sz / 2;
+                let lo = self.mem.read_sized(a, h);
+                let hi = self.mem.read_sized(a + h as u64, h);
+                let (rax, rdx) = (self.get_reg(0, h), self.get_reg(2, h));
+                if lo == rax && hi == rdx {
+                    self.set_flags(ZF, ZF);
+                    let (nl, nh) = (self.get_reg(3, h), self.get_reg(1, h));
+                    self.mem.write_sized(a, h, nl);
+                    self.mem.write_sized(a + h as u64, h, nh);
+                } else {
+                    self.set_flags(ZF, 0);
+                    // The destination is always written back (locked RMW).
+                    self.mem.write_sized(a, h, lo);
+                    self.mem.write_sized(a + h as u64, h, hi);
+                    self.set_reg(0, h, lo);
+                    self.set_reg(2, h, hi);
+                }
+                Self::atomic(e, &m, a, s, &[3, 1], &[REG_TMP0, REG_RFLAGS]);
+                e.uop(IntAlu, &[REG_TMP0, 0, 2], &[0, 2]);
             }
             Op::Pmovmskb | Op::Movmsk { .. } => {
                 let v = self.read128(&i.src);

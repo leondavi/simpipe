@@ -200,6 +200,17 @@ pub enum Op {
     Mxcsr {
         store: bool,
     },
+    /// cmpps/cmppd/cmpss/cmpsd with the predicate (0..7) in `src2`.
+    SseCmp {
+        packed: bool,
+        dbl: bool,
+    },
+    /// pinsrw xmm, r32/m16, imm8
+    Pinsrw,
+    /// pextrw r32, xmm, imm8
+    Pextrw,
+    /// cmpxchg8b m64 (size 8) / cmpxchg16b m128 (size 16)
+    CmpxchgWide,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,7 +743,7 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
     if pf.lock {
         let lockable = match i.op {
             Op::Alu(k) => k != 7,
-            Op::Inc | Op::Dec | Op::Not | Op::Neg | Op::Xchg | Op::Cmpxchg | Op::Xadd => true,
+            Op::Inc | Op::Dec | Op::Not | Op::Neg | Op::Xchg | Op::Cmpxchg | Op::Xadd | Op::CmpxchgWide => true,
             Op::Bt(k) => k != 0,
             _ => false,
         };
@@ -1024,6 +1035,74 @@ fn decode_0f(
         0xc6 => {
             i = x_xm!(Op::Shufp { dbl: pf.opsize }, 16);
             i.src2 = Operand::Imm(c.u8()? as i64);
+        }
+        0xc2 => {
+            let packed = pf.rep == 0;
+            let dbl = if packed { pf.opsize } else { pf.rep == 2 };
+            let sz = if packed {
+                16
+            } else if dbl {
+                8
+            } else {
+                4
+            };
+            i = x_xm!(Op::SseCmp { packed, dbl }, sz);
+            let imm = c.u8()?;
+            if imm > 7 {
+                return Err(ud(pc, bytes)); // AVX-only predicates
+            }
+            i.src2 = Operand::Imm(imm as i64);
+        }
+        0xc4 | 0xc5 => {
+            if !pf.opsize {
+                return Err(unsupported(pc, "mmx pinsrw/pextrw".into()));
+            }
+            let m = modrm(c, pf, false)?;
+            *rip_rel = m.rip_rel;
+            if op == 0xc4 {
+                i = Inst::new(Op::Pinsrw);
+                i.dst = Operand::Xmm(m.reg);
+                i.src = m.rm_op;
+            } else {
+                i = Inst::new(Op::Pextrw);
+                i.dst = Operand::Reg(m.reg);
+                i.src = match m.rm_op {
+                    Operand::Reg(r) => Operand::Xmm(r),
+                    _ => return Err(ud(pc, bytes)),
+                };
+            }
+            i.size = 2;
+            i.src2 = Operand::Imm(c.u8()? as i64);
+        }
+        // Non-temporal stores (movntps/movntpd, movntdq, movnti): ordinary stores here.
+        0x2b | 0xe7 | 0xc3 => {
+            if op == 0xe7 && !pf.opsize {
+                return Err(unsupported(pc, "mmx movntq".into()));
+            }
+            if op == 0xc3 {
+                let m = modrm(c, pf, false)?;
+                *rip_rel = m.rip_rel;
+                i = Inst::new(Op::Mov);
+                i.size = vsize;
+                i.dst = m.rm_op;
+                i.src = Operand::Reg(m.reg);
+            } else {
+                i = x_xm!(Op::SseMov(SseMov::Vec128), 16);
+                std::mem::swap(&mut i.dst, &mut i.src);
+            }
+            if !i.dst.is_mem() || pf.rep != 0 {
+                return Err(ud(pc, bytes));
+            }
+        }
+        0xc7 => {
+            let m = modrm(c, pf, false)?;
+            *rip_rel = m.rip_rel;
+            if m.ext != 1 || !m.rm_op.is_mem() {
+                return Err(unsupported(pc, format!("opcode 0f c7 /{}", m.ext)));
+            }
+            i = Inst::new(Op::CmpxchgWide);
+            i.size = if pf.w() { 16 } else { 8 };
+            i.dst = m.rm_op;
         }
         0xe6 => {
             let k = match (pf.opsize, pf.rep) {

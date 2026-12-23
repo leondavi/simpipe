@@ -315,6 +315,23 @@ pub fn format(i: &Inst, pc: u64) -> String {
         Op::Fence(k) => ["lfence", "mfence", "sfence"][(k as usize).saturating_sub(5).min(2)].into(),
         Op::Mxcsr { store: true } => one("stmxcsr", &i.dst),
         Op::Mxcsr { store: false } => one("ldmxcsr", &i.src),
+        Op::SseCmp { packed, dbl } => {
+            let pred = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
+            let p = match i.src2 {
+                Operand::Imm(v) => pred[(v & 7) as usize],
+                _ => "",
+            };
+            let t = match (packed, dbl) {
+                (true, true) => "pd",
+                (true, false) => "ps",
+                (false, true) => "sd",
+                _ => "ss",
+            };
+            format!("cmp{p}{t} {}, {}", opnd(&i.dst, sz), opnd(&i.src, sz))
+        }
+        Op::Pinsrw => format!("pinsrw {}, {}, {}", opnd(&i.dst, 16), opnd(&i.src, 2), opnd(&i.src2, 1)),
+        Op::Pextrw => format!("pextrw {}, {}, {}", opnd(&i.dst, 4), opnd(&i.src, 16), opnd(&i.src2, 1)),
+        Op::CmpxchgWide => one(if sz == 16 { "cmpxchg16b" } else { "cmpxchg8b" }, &i.dst),
     };
     format!("{lock}{rep}{body}")
 }

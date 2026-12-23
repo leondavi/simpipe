@@ -1133,3 +1133,107 @@ fn fetch_from_unmapped_page_faults() {
     assert_eq!(e, SimError::MemoryFault { pc: 0x7000_0000, addr: 0x7000_0000 });
     assert_eq!(fe.pc(), 0x7000_0000);
 }
+
+#[test]
+fn sse_compare_predicates() {
+    let d = |x: f64| x.to_bits() as u128;
+    let f = |x: f32| x.to_bits() as u128;
+    let hi = 0x5555u128 << 64;
+    let ones64 = u64::MAX as u128;
+    // cmpltpd: [1 < 2, NaN < 0] = [true, false]
+    let fe = x86(&[0x66, 0x0f, 0xc2, 0xc1, 0x01], |fe| {
+        fe.xmm[0] = d(1.0) | (d(f64::NAN) << 64);
+        fe.xmm[1] = d(2.0) | (d(0.0) << 64);
+    });
+    assert_eq!(fe.xmm[0], ones64);
+    // cmpunordsd: low lane only, upper lane kept.
+    let fe = x86(&[0xf2, 0x0f, 0xc2, 0xc1, 0x03], |fe| {
+        fe.xmm[0] = hi | d(1.0);
+        fe.xmm[1] = d(f64::NAN);
+    });
+    assert_eq!(fe.xmm[0], hi | ones64);
+    // cmpneqss is true for unordered operands.
+    let fe = x86(&[0xf3, 0x0f, 0xc2, 0xc1, 0x04], |fe| {
+        fe.xmm[0] = hi | f(1.0);
+        fe.xmm[1] = f(f32::NAN);
+    });
+    assert_eq!(fe.xmm[0], hi | 0xffff_ffff);
+    // cmpnleps: !(x <= y) per lane.
+    let fe = x86(&[0x0f, 0xc2, 0xc1, 0x06], |fe| {
+        fe.xmm[0] = f(3.0) | (f(1.0) << 32) | (f(f32::NAN) << 64) | (f(2.0) << 96);
+        fe.xmm[1] = f(2.0) | (f(1.0) << 32) | (f(0.0) << 64) | (f(5.0) << 96);
+    });
+    assert_eq!(fe.xmm[0], 0xffff_ffff | (0xffff_ffff << 64));
+    // cmpeqsd with a memory operand.
+    let fe = x86(&[0xf2, 0x0f, 0xc2, 0x03, 0x00], |fe| {
+        fe.xmm[0] = hi | d(2.0);
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, 2.0f64.to_bits());
+    });
+    assert_eq!(fe.xmm[0], hi | ones64);
+    // Predicates above 7 are AVX-only.
+    let e = x86_err(&[0xf2, 0x0f, 0xc2, 0xc1, 0x08], |_| {});
+    assert!(matches!(e, SimError::IllegalInstruction { .. }), "{e}");
+}
+
+#[test]
+fn pinsrw_pextrw_and_nontemporal_stores() {
+    let mut fe = x86(
+        &[
+            0x66, 0x0f, 0xc4, 0xc0, 0x03, // pinsrw xmm0, eax, 3
+            0x66, 0x0f, 0xc4, 0x03, 0x07, // pinsrw xmm0, word [rbx], 7
+            0x66, 0x0f, 0xc5, 0xc8, 0x03, // pextrw ecx, xmm0, 3
+            0x66, 0x0f, 0xe7, 0x43, 0x10, // movntdq [rbx+16], xmm0
+            0x48, 0x0f, 0xc3, 0x4b, 0x20, // movnti [rbx+32], rcx
+        ],
+        |fe| {
+            fe.gpr[0] = 0x1_beef;
+            fe.gpr[1] = u64::MAX;
+            fe.gpr[3] = DATA;
+            fe.mem.write_u64(DATA, 0x1234);
+        },
+    );
+    let want = (0xbeefu128 << 48) | (0x1234u128 << 112);
+    assert_eq!(fe.xmm[0], want);
+    assert_eq!(fe.gpr[1], 0xbeef);
+    assert_eq!(fe.mem.read_u64(DATA + 16) as u128 | ((fe.mem.read_u64(DATA + 24) as u128) << 64), want);
+    assert_eq!(fe.mem.read_u64(DATA + 32), 0xbeef);
+    // Approximate reciprocals are model-specific: reported, not guessed.
+    let e = x86_err(&[0xf3, 0x0f, 0x52, 0xc0], |_| {});
+    assert!(matches!(e, SimError::Unsupported { .. }), "{e}");
+}
+
+#[test]
+fn cmpxchg16b_and_cmpxchg8b() {
+    let code = [0xf0, 0x48, 0x0f, 0xc7, 0x0b]; // lock cmpxchg16b [rbx]
+    let setup = |eq: bool| {
+        move |fe: &mut X86Frontend| {
+            fe.gpr[0] = 0xa;
+            fe.gpr[2] = if eq { 0xb } else { 0xc };
+            fe.gpr[3] = DATA; // rbx is both the address and the new low half
+            fe.gpr[1] = 0x11;
+            fe.mem.write_u64(DATA, 0xa);
+            fe.mem.write_u64(DATA + 8, 0xb);
+        }
+    };
+    // Success: memory = rcx:rbx, ZF=1.
+    let (mut fe, per) = x86_uops(&code, setup(true));
+    assert_eq!((fe.mem.read_u64(DATA), fe.mem.read_u64(DATA + 8)), (DATA, 0x11));
+    assert_eq!(fe.rflags & ZF, ZF);
+    assert_eq!(per[0][0].class, OpClass::Atomic);
+    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 16 }));
+    // Failure: rdx:rax = memory, ZF=0.
+    let fe = x86(&code, setup(false));
+    assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0xa, 0xb, 0));
+    // Misaligned cmpxchg16b raises #GP.
+    let e = x86_err(&code, |fe| fe.gpr[3] = DATA + 8);
+    assert!(format!("{e}").contains("#GP"), "{e}");
+    // cmpxchg8b failure loads edx:eax (zero-extended).
+    let fe = x86(&[0x0f, 0xc7, 0x0b], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[0] = u64::MAX;
+        fe.gpr[2] = u64::MAX;
+        fe.mem.write_u64(DATA, 0x2222_2222_1111_1111);
+    });
+    assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0x1111_1111, 0x2222_2222, 0));
+}
