@@ -283,11 +283,18 @@ struct Stmt {
 }
 
 enum StmtKind {
-    Inst { mnem: String, ops: Vec<String> },
-    Data { size: u8, exprs: Vec<String> },
+    Inst {
+        mnem: String,
+        ops: Vec<String>,
+    },
+    Data {
+        size: u8,
+        exprs: Vec<String>,
+    },
     Bytes(Vec<u8>),
     Zero(u64),
-    Align,
+    /// Alignment padding of the given size.
+    Align(u64),
 }
 
 /// Result of assembling a program.
@@ -666,7 +673,7 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                         asm.eval(ops.first().ok_or_else(|| err(line, "missing alignment"))?, 0, 0, line, true)? as u64;
                     let a = if d == "balign" { n.max(1) } else { 1u64 << n.min(16) };
                     let pad = (a - (*off % a)) % a;
-                    push(StmtKind::Align, pad, off);
+                    push(StmtKind::Align(pad), pad, off);
                 }
                 "byte" | "half" | "short" | "2byte" | "word" | "long" | "4byte" | "dword" | "quad" | "8byte" => {
                     let size: u8 = match d {
@@ -754,7 +761,24 @@ pub fn assemble(src: &str) -> SimResult<Program> {
             buf.resize(st.offset as usize, 0);
         }
         match &st.kind {
-            StmtKind::Align => {}
+            StmtKind::Align(pad) if st.sec == Sec::Text => {
+                // Code may fall through the padding: fill it with nops
+                // (c.nop for a 2-byte gap), as GNU as does.
+                let (mut p, end) = (st.offset, st.offset + pad);
+                while p < end {
+                    if p % 4 == 0 && end - p >= 4 {
+                        buf.extend_from_slice(&enc_i(0x13, 0, 0, 0, 0).to_le_bytes());
+                        p += 4;
+                    } else if p % 2 == 0 && end - p >= 2 {
+                        buf.extend_from_slice(&1u16.to_le_bytes());
+                        p += 2;
+                    } else {
+                        buf.push(0);
+                        p += 1;
+                    }
+                }
+            }
+            StmtKind::Align(_) => {}
             StmtKind::Zero(n) => buf.extend(std::iter::repeat_n(0u8, *n as usize)),
             StmtKind::Bytes(b) => buf.extend_from_slice(b),
             StmtKind::Data { size, exprs } => {
@@ -1240,6 +1264,23 @@ mod tests {
         let d = &p.sections[0].1;
         assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), 0x3f80_0001);
         assert_eq!(f64::from_le_bytes(d[4..12].try_into().unwrap()), 0.1);
+    }
+
+    #[test]
+    fn text_alignment_is_padded_with_nops() {
+        let w = words("li a0, 3\n.align 4\nloop: addi a0, a0, -1\nbnez a0, loop\nebreak");
+        assert_eq!(&w[1..4], &[0x13; 3]);
+        // Execution falls through the padding into the loop.
+        let p = assemble("li a0, 3\n.align 4\nloop: addi a0, a0, -1\nbnez a0, loop\nebreak").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = super::super::RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        crate::isa::run_functional(&mut fe, 100).unwrap();
+        assert_eq!(fe.x[10], 0);
+        // A 2-byte gap gets a c.nop; data sections stay zero-filled.
+        let p = assemble(".byte 1, 2\n.balign 4\nnop\n.data\n.byte 7\n.align 3\n.byte 8").unwrap();
+        assert_eq!(&p.text()[..4], &[1, 2, 1, 0]);
+        assert_eq!(&p.sections[1].1[..9], &[7, 0, 0, 0, 0, 0, 0, 0, 8]);
     }
 
     #[test]
