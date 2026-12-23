@@ -13,6 +13,8 @@ use super::config::{GpuConfig, SchedPolicy};
 use super::isa::*;
 use super::stats::*;
 use crate::mem::{AccessKind, GuestMemory, MemSystem};
+use crate::par;
+use std::sync::Mutex;
 
 /// Memory-coalescing segment size (bytes).
 const COALESCE_BYTES: u64 = 128;
@@ -94,6 +96,104 @@ struct Sm {
     wake: u64,
     /// Slot reasons computed at the last evaluated cycle (valid until `wake`).
     cached: StallBreakdown,
+    /// Instruction counters of this SM (summed into the launch statistics).
+    cnt: Counters,
+    /// Global memory instructions issued this cycle, applied after the cycle.
+    ops: Vec<MemOp>,
+    op_lanes: Vec<MemLane>,
+    /// Coalesced segments (segment, sector mask) of `ops`.
+    op_lines: Vec<(u64, u64)>,
+    /// Result of this cycle when it was simulated by a worker thread.
+    outcome: Option<SimResult<(u32, u64, StallBreakdown)>>,
+}
+
+/// Per-SM instruction counters; field names match [`LaunchStats`].
+#[derive(Clone, Default)]
+struct Counters {
+    warp_insts: u64,
+    thread_insts: u64,
+    lane_sum: u64,
+    unit_mix: UnitMix,
+    branches: u64,
+    divergent_branches: u64,
+    global_load_insts: u64,
+    global_store_insts: u64,
+    global_load_transactions: u64,
+    global_store_transactions: u64,
+    global_atomic_transactions: u64,
+    global_requested_bytes: u64,
+    global_transferred_bytes: u64,
+    shared_insts: u64,
+    shared_bank_conflicts: u64,
+    atomic_insts: u64,
+    barriers: u64,
+}
+
+impl Counters {
+    fn add_to(&self, st: &mut LaunchStats) {
+        st.warp_insts += self.warp_insts;
+        st.thread_insts += self.thread_insts;
+        st.unit_mix.alu += self.unit_mix.alu;
+        st.unit_mix.sfu += self.unit_mix.sfu;
+        st.unit_mix.ldst += self.unit_mix.ldst;
+        st.unit_mix.ctrl += self.unit_mix.ctrl;
+        st.branches += self.branches;
+        st.divergent_branches += self.divergent_branches;
+        st.global_load_insts += self.global_load_insts;
+        st.global_store_insts += self.global_store_insts;
+        st.global_load_transactions += self.global_load_transactions;
+        st.global_store_transactions += self.global_store_transactions;
+        st.global_atomic_transactions += self.global_atomic_transactions;
+        st.global_requested_bytes += self.global_requested_bytes;
+        st.global_transferred_bytes += self.global_transferred_bytes;
+        st.shared_insts += self.shared_insts;
+        st.shared_bank_conflicts += self.shared_bank_conflicts;
+        st.atomic_insts += self.atomic_insts;
+        st.barriers += self.barriers;
+    }
+}
+
+/// One active lane of a deferred global memory instruction.
+#[derive(Clone, Copy)]
+struct MemLane {
+    lane: u8,
+    addr: u64,
+    /// Store value, or atomic operands b and c.
+    v1: u32,
+    v2: u32,
+}
+
+/// A global memory instruction issued by an SM. Its functional effect and
+/// timing are applied after the cycle, SM by SM in order, which is exactly
+/// the order a sequential simulation of the SMs would use.
+#[derive(Clone)]
+struct MemOp {
+    wi: usize,
+    pc: u32,
+    t: u64,
+    d: Option<u8>,
+    /// Most lanes hitting one address (atomic serialization).
+    maxsame: u64,
+    lanes: std::ops::Range<usize>,
+    lines: std::ops::Range<usize>,
+}
+
+/// With `host_threads = 0`, launches on GPUs with at least this many SMs
+/// simulate the SMs in parallel.
+const AUTO_PARALLEL_MIN_SMS: usize = 16;
+
+/// Read-only launch state shared by all SMs during a cycle.
+struct Ctx<'c> {
+    cfg: &'c GpuConfig,
+    k: &'c Kernel,
+    deps: &'c [Deps],
+    params: &'c [u32],
+    allocs: &'c [(u64, u64)],
+    grid: [u32; 3],
+    block: [u32; 3],
+    ws: usize,
+    /// Blocks remain to be dispatched.
+    more_blocks: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -182,9 +282,7 @@ pub(crate) struct Engine<'a> {
     warps_per_block: u32,
     blocks_per_sm: u32,
     age: u64,
-    lane_sum: u64,
     stats: LaunchStats,
-    lines: Vec<(u64, u64)>,
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
@@ -550,6 +648,11 @@ impl<'a> Engine<'a> {
                     tl: TimelineAcc { next_boundary: cfg.timeline_interval, ..Default::default() },
                     wake: 0,
                     cached: StallBreakdown::default(),
+                    cnt: Counters::default(),
+                    ops: Vec::new(),
+                    op_lanes: Vec::new(),
+                    op_lines: Vec::new(),
+                    outcome: None,
                 }
             })
             .collect();
@@ -585,15 +688,13 @@ impl<'a> Engine<'a> {
             warps_per_block: wpb,
             blocks_per_sm: bps,
             age: 0,
-            lane_sum: 0,
             stats,
-            lines: Vec::with_capacity(64),
         })
     }
 
     /// Dispatch pending blocks round-robin over the SMs, one block per SM per
     /// round and at most `cta_dispatch_per_cycle` rounds (0 = until full).
-    fn dispatch(&mut self, t: u64) -> bool {
+    fn dispatch(&mut self, sms: &[Mutex<Sm>], t: u64) -> bool {
         let rounds = match self.cfg.cta_dispatch_per_cycle {
             0 => u32::MAX,
             n => n,
@@ -601,9 +702,10 @@ impl<'a> Engine<'a> {
         let mut any = false;
         for _ in 0..rounds {
             let mut this_round = false;
-            for smi in 0..self.sms.len() {
-                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-                    self.dispatch_one(smi, t);
+            for cell in sms {
+                let mut sm = cell.lock().unwrap();
+                if self.next_block < self.total_blocks && sm.nblocks < self.blocks_per_sm {
+                    self.dispatch_one(&mut sm, t);
                     this_round = true;
                 }
             }
@@ -615,7 +717,7 @@ impl<'a> Engine<'a> {
         any
     }
 
-    fn dispatch_one(&mut self, smi: usize, t: u64) {
+    fn dispatch_one(&mut self, sm: &mut Sm, t: u64) {
         let id = self.next_block;
         self.next_block += 1;
         let (gx, gy) = (self.grid[0], self.grid[1]);
@@ -627,7 +729,6 @@ impl<'a> Engine<'a> {
         let shared = self.k.shared_bytes as usize;
         let start = t + self.cfg.block_launch_latency as u64;
         let nsched = self.cfg.schedulers_per_sm as usize;
-        let sm = &mut self.sms[smi];
         let bslot = sm.blocks.iter().position(|b| !b.live).expect("block slot");
         let mut warps = Vec::with_capacity(wpb as usize);
         let mut search = 0;
@@ -730,22 +831,335 @@ impl<'a> Engine<'a> {
         Check::Stall(Reason::Pipeline, earliest)
     }
 
-    /// Simulate one cycle of SM `smi`. Returns (issued, next event, slot reasons).
-    fn sm_cycle(&mut self, smi: usize, t: u64) -> SimResult<(u32, u64, StallBreakdown)> {
-        let nsched = self.cfg.schedulers_per_sm as usize;
-        let width = self.cfg.issue_width;
+    /// Apply the deferred global memory instructions of an SM in issue
+    /// order: functional effect on global memory, then cache/DRAM timing.
+    fn apply_mem_ops(&mut self, sm: &mut Sm) {
+        let (cfg, k, ws, l2) = (self.cfg, self.k, self.ws, self.l2);
+        if sm.ops.is_empty() {
+            return;
+        }
+        let l1 = sm.l1;
+        let line_bytes = COALESCE_BYTES;
+        let sector = (cfg.sector_bytes as u64).clamp(4, COALESCE_BYTES);
+        let serialize = cfg.atomic_serialize_cycles as u64;
+        for op in &sm.ops {
+            let ins = &k.instrs[op.pc as usize];
+            let size = ins.ty.bytes() as u64;
+            let is_store = matches!(ins.op, Opcode::St(_));
+            let is_atom = matches!(ins.op, Opcode::Atom(..));
+            let w = &mut sm.warps[op.wi];
+            let lanes = &sm.op_lanes[op.lanes.clone()];
+            // Functional effect, lane order.
+            if let Opcode::Atom(_, aop) = ins.op {
+                for l in lanes {
+                    let old = self.gmem.read_u32(l.addr);
+                    let new = atom_apply(aop, ins.ty, old, l.v1, l.v2);
+                    self.gmem.write_u32(l.addr, new);
+                    if let Some(d) = op.d {
+                        w.regs[d as usize * ws + l.lane as usize] = old;
+                    }
+                }
+            } else if is_store {
+                for l in lanes {
+                    self.gmem.write_sized(l.addr, size as u8, l.v1 as u64);
+                }
+            } else {
+                let d = op.d.expect("load has a destination") as usize;
+                for l in lanes {
+                    let raw = self.gmem.read_sized(l.addr, size as u8) as u32;
+                    w.regs[d * ws + l.lane as usize] = fit(
+                        match ins.ty {
+                            Ty::S8 => raw as u8 as i8 as i64,
+                            Ty::S16 => raw as u16 as i16 as i64,
+                            _ => raw as i64,
+                        },
+                        ins.ty,
+                    );
+                }
+            }
+            // Timing: one segment per cycle through the LD/ST path.
+            let mut done = op.t + 1;
+            for (i, &(line, bits)) in sm.op_lines[op.lines.clone()].iter().enumerate() {
+                let when = op.t + i as u64;
+                let mut b = bits;
+                while b != 0 {
+                    let kk = b.trailing_zeros() as u64;
+                    b &= b - 1;
+                    let a = line * line_bytes + kk * sector;
+                    let c = if is_atom {
+                        // Read-modify-write at the L2; same-sector atomics
+                        // from all warps/SMs serialize there.
+                        let c = self.ms.access(l2, a, AccessKind::Read, op.pc as u64, when);
+                        let ops = lanes.iter().filter(|l| l.addr / sector == a / sector).count() as u64;
+                        let free = self.atom_free.entry(a / sector).or_insert(0);
+                        let fin = c.max(*free) + ops.max(1) * serialize;
+                        *free = fin;
+                        fin
+                    } else if is_store {
+                        // L1 is write-through / no-write-allocate: stores go to L2.
+                        self.ms.access(l2, a, AccessKind::Write, op.pc as u64, when)
+                    } else {
+                        self.ms.access(l1, a, AccessKind::Read, op.pc as u64, when)
+                    };
+                    done = done.max(c);
+                }
+            }
+            let done_at = if is_atom { done } else { done + (op.maxsame - 1) * serialize };
+            if let Some(d) = op.d {
+                w.reg_ready[d as usize] = done_at;
+                w.reg_mem[d as usize] = true;
+            }
+            w.drain_ready = w.drain_ready.max(done_at);
+        }
+        sm.ops.clear();
+        sm.op_lanes.clear();
+        sm.op_lines.clear();
+    }
+
+    /// Account statistics for `n` cycles starting at `t` with per-cycle reasons.
+    fn account(&mut self, sm: &mut Sm, t: u64, n: u64, r: &StallBreakdown, issued: u64) {
+        let interval = self.cfg.timeline_interval;
+        let nw = sm.nwarps as u64;
+        if nw > 0 {
+            sm.active_cycles += n;
+            sm.warp_cycles += nw * n;
+        }
+        self.stats.stalls.add_scaled(r, n);
+        if interval == 0 {
+            return;
+        }
+        let mut t0 = t;
+        let mut left = n;
+        let mut first = true;
+        while left > 0 {
+            let until = (t0 + left).min(sm.tl.next_boundary);
+            let kk = until - t0;
+            sm.tl.warp_cycles += nw * kk;
+            sm.tl.cycles += kk;
+            sm.tl.stalls.add_scaled(r, kk);
+            if first {
+                sm.tl.issued += issued;
+                first = false;
+            }
+            if until == sm.tl.next_boundary {
+                let acc = std::mem::take(&mut sm.tl);
+                self.stats.timeline.push(TimelineSample {
+                    cycle: until,
+                    sm: sm.id,
+                    active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
+                    issued: acc.issued,
+                    stalls: acc.stalls,
+                });
+                sm.tl.next_boundary = until + interval;
+            }
+            t0 = until;
+            left -= kk;
+        }
+    }
+
+    /// Host threads to use for `nsm` SMs.
+    fn host_threads(&self, nsm: usize) -> usize {
+        let n = match self.cfg.host_threads {
+            // Threads synchronize every simulated cycle, which only pays off
+            // with several SMs per thread; beyond ~4 threads the sequential
+            // part (memory system, block dispatch) dominates.
+            0 if nsm >= AUTO_PARALLEL_MIN_SMS => (nsm / 8).clamp(2, 4).min(par::available_threads() / 2),
+            0 => 1,
+            n => n as usize,
+        };
+        n.clamp(1, nsm.max(1))
+    }
+
+    pub(crate) fn run(mut self) -> SimResult<LaunchStats> {
+        let cells: Vec<Mutex<Sm>> = std::mem::take(&mut self.sms).into_iter().map(Mutex::new).collect();
+        let deps = std::mem::take(&mut self.deps);
+        let threads = self.host_threads(cells.len());
+        let res = if threads <= 1 {
+            self.run_cycles(&cells, &deps, None)
+        } else {
+            // SMs only touch their own state during a cycle (global memory
+            // is deferred, see `MemOp`), so the SMs that have work in a cycle
+            // are simulated in parallel; their memory instructions are then
+            // applied sequentially in SM order.
+            let (cfg, k, params, allocs, grid, block, ws) =
+                (self.cfg, self.k, self.params, self.allocs, self.grid, self.block, self.ws);
+            // A round per cycle; its tag carries the cycle and `more_blocks`.
+            let task = |smi: usize, tag: u64| {
+                let t = tag >> 1;
+                let c = Ctx { cfg, k, deps: &deps, params, allocs, grid, block, ws, more_blocks: tag & 1 == 1 };
+                let mut sm = cells[smi].lock().unwrap();
+                if sm.nwarps > 0 && t >= sm.wake {
+                    let r = sm.cycle(&c, t);
+                    sm.outcome = Some(r);
+                }
+            };
+            par::with_rounds(threads - 1, cells.len(), &task, |rounds| self.run_cycles(&cells, &deps, Some(rounds)))
+        };
+        self.sms = cells.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let t = res?;
+        self.finish(t)
+    }
+
+    /// The cycle loop; returns the final cycle.
+    fn run_cycles(&mut self, cells: &[Mutex<Sm>], deps: &[Deps], par: Option<&par::Rounds>) -> SimResult<u64> {
+        let nsm = cells.len();
+        // Blocks are dispatched round-robin over the SMs, at most
+        // `cta_dispatch_per_cycle` per SM per cycle, starting after the
+        // kernel launch overhead.
+        let launch = self.cfg.kernel_launch_latency as u64;
+        let mut t: u64 = 0;
+        let mut per_sm: Vec<(StallBreakdown, u32)> = vec![(StallBreakdown::default(), 0); nsm];
+        loop {
+            if self.next_block >= self.total_blocks && cells.iter().all(|s| s.lock().unwrap().nwarps == 0) {
+                break;
+            }
+            if self.cfg.max_cycles > 0 && t >= self.cfg.max_cycles {
+                return Err(SimError::Other(format!(
+                    "kernel `{}` exceeded max_cycles = {}",
+                    self.k.name, self.cfg.max_cycles
+                )));
+            }
+            // Every memory request of this cycle is made at `t` or later.
+            self.ms.advance(t);
+            let more_blocks = self.next_block < self.total_blocks;
+            if let Some(rounds) = par {
+                rounds.run((t << 1) | more_blocks as u64);
+            }
+            let mut progress = false;
+            let mut next_event = u64::MAX;
+            for (cell, slot) in cells.iter().zip(per_sm.iter_mut()) {
+                let mut sm = cell.lock().unwrap();
+                let r = match sm.outcome.take() {
+                    Some(r) => r,
+                    None => {
+                        let c = Ctx {
+                            cfg: self.cfg,
+                            k: self.k,
+                            deps,
+                            params: self.params,
+                            allocs: self.allocs,
+                            grid: self.grid,
+                            block: self.block,
+                            ws: self.ws,
+                            more_blocks,
+                        };
+                        sm.cycle(&c, t)
+                    }
+                };
+                self.apply_mem_ops(&mut sm);
+                let (issued, ne, reasons) = r?;
+                progress |= issued > 0;
+                next_event = next_event.min(ne);
+                *slot = (reasons, issued);
+            }
+            if self.next_block < self.total_blocks {
+                if t < launch {
+                    next_event = next_event.min(launch);
+                } else {
+                    progress |= self.dispatch(cells, t);
+                }
+            }
+            let skip = if progress {
+                0
+            } else if next_event == u64::MAX {
+                return Err(SimError::Other(format!(
+                    "kernel `{}` deadlocked at cycle {t} (warps waiting at a barrier that can never complete?)",
+                    self.k.name
+                )));
+            } else {
+                next_event.saturating_sub(t + 1)
+            };
+            for (cell, (r, issued)) in cells.iter().zip(per_sm.iter()) {
+                let mut sm = cell.lock().unwrap();
+                self.account(&mut sm, t, 1, r, *issued as u64);
+                if skip > 0 {
+                    let mut rr = *r;
+                    rr.issued = 0;
+                    self.account(&mut sm, t + 1, skip, &rr, 0);
+                }
+            }
+            t += 1 + skip;
+        }
+        Ok(t)
+    }
+
+    /// Final statistics of a launch that ended at cycle `t`.
+    fn finish(mut self, t: u64) -> SimResult<LaunchStats> {
+        // Flush partial timeline windows.
+        if self.cfg.timeline_interval > 0 {
+            for sm in &mut self.sms {
+                if sm.tl.cycles > 0 {
+                    let acc = std::mem::take(&mut sm.tl);
+                    self.stats.timeline.push(TimelineSample {
+                        cycle: t,
+                        sm: sm.id,
+                        active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
+                        issued: acc.issued,
+                        stalls: acc.stalls,
+                    });
+                }
+            }
+        }
+        for sm in &self.sms {
+            sm.cnt.add_to(&mut self.stats);
+        }
+        let lane_sum: u64 = self.sms.iter().map(|s| s.cnt.lane_sum).sum();
+        let st = &mut self.stats;
+        st.cycles = t;
+        st.ipc = st.warp_insts as f64 / t.max(1) as f64;
+        st.ipc_per_sm = self.sms.iter().map(|s| s.warp_insts as f64 / t.max(1) as f64).collect();
+        st.sm_active_cycles = self.sms.iter().map(|s| s.active_cycles).collect();
+        st.sm_warp_insts = self.sms.iter().map(|s| s.warp_insts).collect();
+        let wc: u64 = self.sms.iter().map(|s| s.warp_cycles).sum();
+        let ac: u64 = self.sms.iter().map(|s| s.active_cycles).sum();
+        st.achieved_occupancy = wc as f64 / (ac.max(1) as f64 * self.cfg.max_warps_per_sm as f64);
+        st.simd_efficiency = lane_sum as f64 / (st.warp_insts.max(1) as f64 * self.ws as f64);
+        st.coalescing_efficiency = if st.global_transferred_bytes == 0 {
+            1.0
+        } else {
+            st.global_requested_bytes as f64 / st.global_transferred_bytes as f64
+        };
+        let mut l1 = crate::mem::CacheStats::default();
+        for sm in &self.sms {
+            let c = &self.ms.caches[sm.l1].stats;
+            l1.accesses += c.accesses;
+            l1.reads += c.reads;
+            l1.writes += c.writes;
+            l1.hits += c.hits;
+            l1.misses += c.misses;
+            l1.mshr_merges += c.mshr_merges;
+            l1.mshr_stall_cycles += c.mshr_stall_cycles;
+            l1.port_stall_cycles += c.port_stall_cycles;
+            l1.writebacks += c.writebacks;
+            l1.prefetches += c.prefetches;
+            l1.useful_prefetches += c.useful_prefetches;
+        }
+        st.l1_hit_rate = if l1.accesses == 0 { 0.0 } else { l1.hits as f64 / l1.accesses as f64 };
+        st.l1 = l1;
+        st.l2 = self.ms.caches[self.l2].stats.clone();
+        st.l2_hit_rate = if st.l2.accesses == 0 { 0.0 } else { st.l2.hits as f64 / st.l2.accesses as f64 };
+        st.dram = self.ms.dram.stats.clone();
+        Ok(self.stats)
+    }
+}
+
+impl Sm {
+    /// Simulate one cycle of this SM. Returns (issued, next event, slot reasons).
+    fn cycle(&mut self, c: &Ctx, t: u64) -> SimResult<(u32, u64, StallBreakdown)> {
+        let nsched = c.cfg.schedulers_per_sm as usize;
+        let width = c.cfg.issue_width;
         {
             // Event skipping: if no warp on this SM can become eligible before
             // `wake`, this cycle looks exactly like the last evaluated one.
-            let sm = &self.sms[smi];
+            let sm = &*self;
             if t < sm.wake && sm.nwarps > 0 {
                 return Ok((0, sm.wake, sm.cached));
             }
         }
         let mut reasons = StallBreakdown::default();
-        if self.sms[smi].nwarps == 0 {
+        if self.nwarps == 0 {
             let slots = (nsched as u64) * width as u64;
-            if self.next_block >= self.total_blocks {
+            if !c.more_blocks {
                 reasons.drained = slots;
             } else {
                 reasons.idle = slots;
@@ -755,14 +1169,14 @@ impl<'a> Engine<'a> {
         let mut issued_total = 0;
         let mut next_event = u64::MAX;
         for s in 0..nsched {
-            let mut order = std::mem::take(&mut self.sms[smi].sched[s].order);
+            let mut order = std::mem::take(&mut self.sched[s].order);
             order.clear();
             {
-                let sc = &self.sms[smi].sched[s];
+                let sc = &self.sched[s];
                 let n = sc.warps.len();
-                match self.cfg.scheduler {
+                match c.cfg.scheduler {
                     SchedPolicy::Gto => {
-                        let warps = &self.sms[smi].warps;
+                        let warps = &self.warps;
                         if let Some(l) = sc.last.filter(|&l| warps[l].live && l % nsched == s) {
                             order.push(l);
                         }
@@ -778,8 +1192,8 @@ impl<'a> Engine<'a> {
                     SchedPolicy::TwoLevel => {
                         // The active set is the first `two_level_active` *live*
                         // warps; exited warps never occupy active slots.
-                        let warps = &self.sms[smi].warps;
-                        let lim = self.cfg.two_level_active.max(1) as usize;
+                        let warps = &self.warps;
+                        let lim = c.cfg.two_level_active.max(1) as usize;
                         let active: Vec<usize> =
                             sc.warps.iter().copied().filter(|&w| warps[w].live).take(lim).collect();
                         let m = active.len();
@@ -799,7 +1213,7 @@ impl<'a> Engine<'a> {
                     next_event = next_event.min(t + 1);
                     break;
                 }
-                let sm = &self.sms[smi];
+                let sm = &*self;
                 let w = &sm.warps[wi];
                 if !w.live {
                     continue;
@@ -812,30 +1226,29 @@ impl<'a> Engine<'a> {
                     next_event = next_event.min(w.wake);
                     continue;
                 }
-                match Self::check(self.cfg, &self.deps, w, &sm.units, s, t) {
+                match Engine::check(c.cfg, c.deps, w, &sm.units, s, t) {
                     Check::Ready(unit) => {
-                        self.issue(smi, wi, unit, t)?;
+                        self.issue(c, wi, unit, t)?;
                         issued += 1;
-                        self.sms[smi].sched[s].last = Some(wi);
+                        self.sched[s].last = Some(wi);
                     }
                     Check::Stall(r, e) => {
                         first_reason.get_or_insert(r);
                         next_event = next_event.min(e);
-                        let w = &mut self.sms[smi].warps[wi];
+                        let w = &mut self.warps[wi];
                         w.wake = e;
                         w.wreason = Some(r);
                         // Two-level: warps waiting on long-latency events (memory,
                         // barriers) leave the active set so pending warps can run.
-                        if matches!(r, Reason::Memory | Reason::Barrier) && self.cfg.scheduler == SchedPolicy::TwoLevel
-                        {
+                        if matches!(r, Reason::Memory | Reason::Barrier) && c.cfg.scheduler == SchedPolicy::TwoLevel {
                             demote.push(wi);
                         }
                     }
                 }
             }
             if !demote.is_empty() {
-                let sc = &mut self.sms[smi].sched[s];
-                if sc.warps.len() > self.cfg.two_level_active as usize {
+                let sc = &mut self.sched[s];
+                if sc.warps.len() > c.cfg.two_level_active as usize {
                     for d in demote {
                         if let Some(p) = sc.warps.iter().position(|&w| w == d) {
                             sc.warps.remove(p);
@@ -847,7 +1260,7 @@ impl<'a> Engine<'a> {
                     next_event = next_event.min(t + 1);
                 }
             }
-            self.sms[smi].sched[s].order = order;
+            self.sched[s].order = order;
             reasons.issued += issued as u64;
             let rest = (width - issued) as u64;
             if rest > 0 {
@@ -864,17 +1277,17 @@ impl<'a> Engine<'a> {
         if issued_total > 0 {
             next_event = next_event.min(t + 1);
         }
-        let sm = &mut self.sms[smi];
+        let sm = &mut *self;
         sm.wake = next_event;
         sm.cached = reasons;
         Ok((issued_total, next_event, reasons))
     }
 
-    fn issue(&mut self, smi: usize, wi: usize, unit: Option<usize>, t: u64) -> SimResult<()> {
-        let ex = self.exec(smi, wi, t)?;
-        let ws = self.ws as u64;
-        let cfg = self.cfg;
-        let sm = &mut self.sms[smi];
+    fn issue(&mut self, c: &Ctx, wi: usize, unit: Option<usize>, t: u64) -> SimResult<()> {
+        let ex = self.exec(c, wi, t)?;
+        let ws = c.ws as u64;
+        let cfg = c.cfg;
+        let sm = &mut *self;
         sm.warp_insts += 1;
         if let (Some(u), Some(kind)) = (unit, ex.kind) {
             let lanes = match kind {
@@ -895,17 +1308,17 @@ impl<'a> Engine<'a> {
             let blk = &mut sm.blocks[bslot];
             blk.waiting += 1;
             if blk.waiting == blk.live_warps {
-                self.release_barrier(smi, bslot, t);
+                self.release_barrier(bslot, t);
             }
         }
         if ex.done {
-            self.retire_warp(smi, wi, t);
+            self.retire_warp(c, wi, t);
         }
         Ok(())
     }
 
-    fn release_barrier(&mut self, smi: usize, bslot: usize, t: u64) {
-        let sm = &mut self.sms[smi];
+    fn release_barrier(&mut self, bslot: usize, t: u64) {
+        let sm = &mut *self;
         let warps = std::mem::take(&mut sm.blocks[bslot].warps);
         for &w in &warps {
             let wp = &mut sm.warps[w];
@@ -917,12 +1330,12 @@ impl<'a> Engine<'a> {
         }
         sm.blocks[bslot].warps = warps;
         sm.blocks[bslot].waiting = 0;
-        self.stats.barriers += 1;
+        self.cnt.barriers += 1;
     }
 
-    fn retire_warp(&mut self, smi: usize, wi: usize, t: u64) {
-        let nsched = self.cfg.schedulers_per_sm as usize;
-        let sm = &mut self.sms[smi];
+    fn retire_warp(&mut self, c: &Ctx, wi: usize, t: u64) {
+        let nsched = c.cfg.schedulers_per_sm as usize;
+        let sm = &mut *self;
         sm.warps[wi].live = false;
         sm.nwarps -= 1;
         let sc = &mut sm.sched[wi % nsched];
@@ -936,24 +1349,24 @@ impl<'a> Engine<'a> {
             blk.live = false;
             sm.nblocks -= 1;
         } else if blk.waiting > 0 && blk.waiting == blk.live_warps {
-            self.release_barrier(smi, bslot, t);
+            self.release_barrier(bslot, t);
         }
     }
 
     /// Execute the next instruction of warp `wi` functionally and compute
     /// its timing effects.
-    fn exec(&mut self, smi: usize, wi: usize, t: u64) -> SimResult<Exec> {
-        let cfg = self.cfg;
-        let k = self.k;
-        let ws = self.ws;
-        let sm = &mut self.sms[smi];
+    fn exec(&mut self, c: &Ctx, wi: usize, t: u64) -> SimResult<Exec> {
+        let cfg = c.cfg;
+        let k = c.k;
+        let ws = c.ws;
+        let sm = &mut *self;
         let sm_id = sm.id;
-        let l1 = sm.l1;
         let bslot = sm.warps[wi].block;
         let ctaid = sm.blocks[bslot].ctaid;
         let (warps, blocks) = (&mut sm.warps, &mut sm.blocks);
         let w = &mut warps[wi];
         let shared = &mut blocks[bslot].shared;
+        let (ops, op_lanes, op_lines) = (&mut sm.ops, &mut sm.op_lanes, &mut sm.op_lines);
         let top = *w.stack.last().unwrap();
         let pc = top.pc as usize;
         let ins = &k.instrs[pc];
@@ -962,15 +1375,15 @@ impl<'a> Engine<'a> {
             Some((p, neg)) => mask & if neg { !w.preds[p as usize] } else { w.preds[p as usize] },
             None => mask,
         };
-        let st = &mut self.stats;
+        let st = &mut sm.cnt;
         st.warp_insts += 1;
         st.thread_insts += gmask.count_ones() as u64;
-        self.lane_sum += mask.count_ones() as u64;
+        st.lane_sum += mask.count_ones() as u64;
         let sp = Specials {
             wib: w.wib,
             ws: ws as u32,
-            block: self.block,
-            grid: self.grid,
+            block: c.block,
+            grid: c.grid,
             ctaid,
             warp_slot: wi as u32,
             sm: sm_id,
@@ -1148,7 +1561,7 @@ impl<'a> Engine<'a> {
                     Operand::Mem { off, .. } => off as usize,
                     _ => 0,
                 };
-                let v = self.params[idx];
+                let v = c.params[idx];
                 let mut m = gmask;
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
@@ -1187,7 +1600,7 @@ impl<'a> Engine<'a> {
                         return Err(thread_err(lane, format!("misaligned {}-byte access at 0x{a:x}", size)));
                     }
                     let ok = match space {
-                        Space::Global => in_alloc(self.allocs, a, size),
+                        Space::Global => in_alloc(c.allocs, a, size),
                         _ => a + size <= shared.len() as u64,
                     };
                     if !ok {
@@ -1195,105 +1608,55 @@ impl<'a> Engine<'a> {
                         return Err(thread_err(lane, format!("out-of-bounds {sp_name} access at 0x{a:x}")));
                     }
                 }
-                // Functional effect, lane order.
                 let d = ins.dst_reg();
-                let mut maxsame = 1u64;
-                if is_atom {
-                    st.atomic_insts += 1;
-                    let aop = match ins.op {
-                        O::Atom(_, a) => a,
-                        _ => unreachable!(),
-                    };
-                    let mut addrs: Vec<u64> = Vec::with_capacity(nact as usize);
+                if space == Space::Global && nact > 0 {
+                    // Global memory is shared by all SMs: the functional effect
+                    // and the memory timing are applied by the engine after this
+                    // cycle, in SM order (`Engine::apply_mem_ops`). Nothing on
+                    // this SM reads their results before the next cycle.
+                    let first_lane = op_lanes.len();
                     let mut m = gmask;
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = lane_addr[lane];
-                        addrs.push(a);
-                        let bv = opv(w, &ins.srcs[1], lane, ws, &sp);
-                        let cv = opv(w, &ins.srcs[2], lane, ws, &sp);
-                        let old = match space {
-                            Space::Global => self.gmem.read_u32(a),
-                            _ => u32::from_le_bytes(shared[a as usize..a as usize + 4].try_into().unwrap()),
+                        let (v1, v2) = if is_atom {
+                            (opv(w, &ins.srcs[1], lane, ws, &sp), opv(w, &ins.srcs[2], lane, ws, &sp))
+                        } else if is_store {
+                            (opv(w, &ins.srcs[1], lane, ws, &sp), 0)
+                        } else {
+                            (0, 0)
                         };
-                        let new = atom_apply(aop, ins.ty, old, bv, cv);
-                        match space {
-                            Space::Global => self.gmem.write_u32(a, new),
-                            _ => shared[a as usize..a as usize + 4].copy_from_slice(&new.to_le_bytes()),
-                        }
-                        if let Some(d) = d {
-                            w.regs[d as usize * ws + lane] = old;
-                        }
+                        op_lanes.push(MemLane { lane: lane as u8, addr: lane_addr[lane], v1, v2 });
                     }
-                    addrs.sort_unstable();
-                    let mut run = 1u64;
-                    for i in 1..addrs.len() {
-                        if addrs[i] == addrs[i - 1] {
-                            run += 1;
-                            maxsame = maxsame.max(run);
-                        } else {
-                            run = 1;
-                        }
-                    }
-                } else {
-                    let mut m = gmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let a = lane_addr[lane];
-                        if is_store {
-                            let v = opv(w, &ins.srcs[1], lane, ws, &sp);
-                            match space {
-                                Space::Global => self.gmem.write_sized(a, size as u8, v as u64),
-                                _ => {
-                                    let bytes = v.to_le_bytes();
-                                    shared[a as usize..(a + size) as usize].copy_from_slice(&bytes[..size as usize]);
-                                }
+                    let mut maxsame = 1u64;
+                    if is_atom {
+                        st.atomic_insts += 1;
+                        let mut addrs: Vec<u64> = op_lanes[first_lane..].iter().map(|l| l.addr).collect();
+                        addrs.sort_unstable();
+                        let mut run = 1u64;
+                        for i in 1..addrs.len() {
+                            if addrs[i] == addrs[i - 1] {
+                                run += 1;
+                                maxsame = maxsame.max(run);
+                            } else {
+                                run = 1;
                             }
-                        } else {
-                            let raw = match space {
-                                Space::Global => self.gmem.read_sized(a, size as u8) as u32,
-                                _ => {
-                                    let mut bytes = [0u8; 4];
-                                    bytes[..size as usize].copy_from_slice(&shared[a as usize..(a + size) as usize]);
-                                    u32::from_le_bytes(bytes)
-                                }
-                            };
-                            w.regs[d.unwrap() as usize * ws + lane] = fit(
-                                match ins.ty {
-                                    Ty::S8 => raw as u8 as i8 as i64,
-                                    Ty::S16 => raw as u16 as i16 as i64,
-                                    _ => raw as i64,
-                                },
-                                ins.ty,
-                            );
                         }
                     }
-                }
-                // Timing.
-                let done_at: u64;
-                if nact == 0 {
-                    done_at = t + 1;
-                } else if space == Space::Global {
                     // Coalescing groups lanes by 128-byte segment; caches and
                     // DRAM then move only the touched 32-byte sectors.
                     let line_bytes = COALESCE_BYTES;
                     let sector = (cfg.sector_bytes as u64).clamp(4, COALESCE_BYTES);
-                    self.lines.clear();
-                    let mut m = gmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let a = lane_addr[lane];
-                        let line = a / line_bytes;
-                        let bit = 1u64 << (((a % line_bytes) / sector) & 63);
-                        match self.lines.iter_mut().find(|(l, _)| *l == line) {
+                    let first_line = op_lines.len();
+                    for l in &op_lanes[first_lane..] {
+                        let line = l.addr / line_bytes;
+                        let bit = 1u64 << (((l.addr % line_bytes) / sector) & 63);
+                        match op_lines[first_line..].iter_mut().find(|(x, _)| *x == line) {
                             Some(e) => e.1 |= bit,
-                            None => self.lines.push((line, bit)),
+                            None => op_lines.push((line, bit)),
                         }
                     }
-                    let sectors: u64 = self.lines.iter().map(|(_, b)| b.count_ones() as u64).sum();
+                    let sectors: u64 = op_lines[first_line..].iter().map(|(_, b)| b.count_ones() as u64).sum();
                     st.global_requested_bytes += nact * size;
                     st.global_transferred_bytes += sectors * sector;
                     if is_store {
@@ -1305,75 +1668,112 @@ impl<'a> Engine<'a> {
                     } else {
                         st.global_atomic_transactions += sectors;
                     }
-                    let mut done = t + 1;
-                    let serialize = cfg.atomic_serialize_cycles as u64;
-                    for i in 0..self.lines.len() {
-                        let (line, bits) = self.lines[i];
-                        // One segment per cycle through the LD/ST path.
-                        let when = t + i as u64;
-                        let mut b = bits;
-                        while b != 0 {
-                            let k = b.trailing_zeros() as u64;
-                            b &= b - 1;
-                            let a = line * line_bytes + k * sector;
-                            let c = if is_atom {
-                                // Read-modify-write at the L2; same-sector atomics
-                                // from all warps/SMs serialize there.
-                                let c = self.ms.access(self.l2, a, AccessKind::Read, pc as u64, when);
-                                let mut ops = 0u64;
-                                let mut mm = gmask;
-                                while mm != 0 {
-                                    let lane = mm.trailing_zeros() as usize;
-                                    mm &= mm - 1;
-                                    if lane_addr[lane] / sector == a / sector {
-                                        ops += 1;
-                                    }
-                                }
-                                let free = self.atom_free.entry(a / sector).or_insert(0);
-                                let fin = c.max(*free) + ops.max(1) * serialize;
-                                *free = fin;
-                                fin
-                            } else if is_store {
-                                // L1 is write-through / no-write-allocate: stores go to L2.
-                                self.ms.access(self.l2, a, AccessKind::Write, pc as u64, when)
+                    busy = (op_lines.len() - first_line) as u64;
+                    ops.push(MemOp {
+                        wi,
+                        pc: pc as u32,
+                        t,
+                        d,
+                        maxsame,
+                        lanes: first_lane..op_lanes.len(),
+                        lines: first_line..op_lines.len(),
+                    });
+                } else {
+                    // Shared memory (block-local), or a global access with no
+                    // active lane.
+                    let mut maxsame = 1u64;
+                    if is_atom {
+                        st.atomic_insts += 1;
+                        let aop = match ins.op {
+                            O::Atom(_, a) => a,
+                            _ => unreachable!(),
+                        };
+                        let mut addrs: Vec<u64> = Vec::with_capacity(nact as usize);
+                        let mut m = gmask;
+                        while m != 0 {
+                            let lane = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let a = lane_addr[lane];
+                            addrs.push(a);
+                            let bv = opv(w, &ins.srcs[1], lane, ws, &sp);
+                            let cv = opv(w, &ins.srcs[2], lane, ws, &sp);
+                            let old = u32::from_le_bytes(shared[a as usize..a as usize + 4].try_into().unwrap());
+                            let new = atom_apply(aop, ins.ty, old, bv, cv);
+                            shared[a as usize..a as usize + 4].copy_from_slice(&new.to_le_bytes());
+                            if let Some(d) = d {
+                                w.regs[d as usize * ws + lane] = old;
+                            }
+                        }
+                        addrs.sort_unstable();
+                        let mut run = 1u64;
+                        for i in 1..addrs.len() {
+                            if addrs[i] == addrs[i - 1] {
+                                run += 1;
+                                maxsame = maxsame.max(run);
                             } else {
-                                self.ms.access(l1, a, AccessKind::Read, pc as u64, when)
-                            };
-                            done = done.max(c);
+                                run = 1;
+                            }
+                        }
+                    } else {
+                        let mut m = gmask;
+                        while m != 0 {
+                            let lane = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let a = lane_addr[lane];
+                            if is_store {
+                                let v = opv(w, &ins.srcs[1], lane, ws, &sp);
+                                let bytes = v.to_le_bytes();
+                                shared[a as usize..(a + size) as usize].copy_from_slice(&bytes[..size as usize]);
+                            } else {
+                                let mut bytes = [0u8; 4];
+                                bytes[..size as usize].copy_from_slice(&shared[a as usize..(a + size) as usize]);
+                                let raw = u32::from_le_bytes(bytes);
+                                w.regs[d.unwrap() as usize * ws + lane] = fit(
+                                    match ins.ty {
+                                        Ty::S8 => raw as u8 as i8 as i64,
+                                        Ty::S16 => raw as u16 as i16 as i64,
+                                        _ => raw as i64,
+                                    },
+                                    ins.ty,
+                                );
+                            }
                         }
                     }
-                    done_at = if is_atom { done } else { done + (maxsame - 1) * serialize };
-                    busy = self.lines.len() as u64;
-                } else {
-                    st.shared_insts += 1;
-                    let bank_bytes = cfg.shared_bank_bytes as u64;
-                    let banks = cfg.shared_banks as u64;
-                    let mut words: Vec<u64> = Vec::with_capacity(nact as usize);
-                    let mut m = gmask;
-                    while m != 0 {
-                        let lane = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        words.push(lane_addr[lane] / bank_bytes);
+                    // Timing.
+                    let done_at: u64;
+                    if nact == 0 {
+                        done_at = t + 1;
+                    } else {
+                        st.shared_insts += 1;
+                        let bank_bytes = cfg.shared_bank_bytes as u64;
+                        let banks = cfg.shared_banks as u64;
+                        let mut words: Vec<u64> = Vec::with_capacity(nact as usize);
+                        let mut m = gmask;
+                        while m != 0 {
+                            let lane = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            words.push(lane_addr[lane] / bank_bytes);
+                        }
+                        words.sort_unstable();
+                        words.dedup();
+                        let mut per_bank = vec![0u32; banks as usize];
+                        for &wd in &words {
+                            per_bank[(wd % banks) as usize] += 1;
+                        }
+                        let degree = per_bank.iter().copied().max().unwrap_or(1).max(1) as u64;
+                        st.shared_bank_conflicts += degree - 1;
+                        done_at = t
+                            + cfg.shared_latency as u64
+                            + (degree - 1)
+                            + (maxsame - 1) * cfg.atomic_serialize_cycles as u64;
+                        busy = degree;
                     }
-                    words.sort_unstable();
-                    words.dedup();
-                    let mut per_bank = vec![0u32; banks as usize];
-                    for &wd in &words {
-                        per_bank[(wd % banks) as usize] += 1;
+                    if let Some(d) = d {
+                        w.reg_ready[d as usize] = done_at;
+                        w.reg_mem[d as usize] = true;
                     }
-                    let degree = per_bank.iter().copied().max().unwrap_or(1).max(1) as u64;
-                    st.shared_bank_conflicts += degree - 1;
-                    done_at = t
-                        + cfg.shared_latency as u64
-                        + (degree - 1)
-                        + (maxsame - 1) * cfg.atomic_serialize_cycles as u64;
-                    busy = degree;
+                    w.drain_ready = w.drain_ready.max(done_at);
                 }
-                if let Some(d) = d {
-                    w.reg_ready[d as usize] = done_at;
-                    w.reg_mem[d as usize] = true;
-                }
-                w.drain_ready = w.drain_ready.max(done_at);
             }
             O::Bra => {
                 st.branches += 1;
@@ -1430,154 +1830,6 @@ impl<'a> Engine<'a> {
         res.done = w.stack.is_empty();
         res.busy = busy;
         Ok(res)
-    }
-
-    /// Account statistics for `n` cycles starting at `t` with per-cycle reasons.
-    fn account(&mut self, smi: usize, t: u64, n: u64, r: &StallBreakdown, issued: u64) {
-        let interval = self.cfg.timeline_interval;
-        let sm = &mut self.sms[smi];
-        let nw = sm.nwarps as u64;
-        if nw > 0 {
-            sm.active_cycles += n;
-            sm.warp_cycles += nw * n;
-        }
-        self.stats.stalls.add_scaled(r, n);
-        if interval == 0 {
-            return;
-        }
-        let mut t0 = t;
-        let mut left = n;
-        let mut first = true;
-        while left > 0 {
-            let until = (t0 + left).min(sm.tl.next_boundary);
-            let kk = until - t0;
-            sm.tl.warp_cycles += nw * kk;
-            sm.tl.cycles += kk;
-            sm.tl.stalls.add_scaled(r, kk);
-            if first {
-                sm.tl.issued += issued;
-                first = false;
-            }
-            if until == sm.tl.next_boundary {
-                let acc = std::mem::take(&mut sm.tl);
-                self.stats.timeline.push(TimelineSample {
-                    cycle: until,
-                    sm: sm.id,
-                    active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
-                    issued: acc.issued,
-                    stalls: acc.stalls,
-                });
-                sm.tl.next_boundary = until + interval;
-            }
-            t0 = until;
-            left -= kk;
-        }
-    }
-
-    pub(crate) fn run(mut self) -> SimResult<LaunchStats> {
-        let nsm = self.sms.len();
-        // Blocks are dispatched round-robin over the SMs, at most
-        // `cta_dispatch_per_cycle` per SM per cycle, starting after the
-        // kernel launch overhead.
-        let launch = self.cfg.kernel_launch_latency as u64;
-        let mut t: u64 = 0;
-        let mut per_sm: Vec<(StallBreakdown, u32)> = vec![(StallBreakdown::default(), 0); nsm];
-        loop {
-            if self.next_block >= self.total_blocks && self.sms.iter().all(|s| s.nwarps == 0) {
-                break;
-            }
-            if self.cfg.max_cycles > 0 && t >= self.cfg.max_cycles {
-                return Err(SimError::Other(format!(
-                    "kernel `{}` exceeded max_cycles = {}",
-                    self.k.name, self.cfg.max_cycles
-                )));
-            }
-            let mut progress = false;
-            let mut next_event = u64::MAX;
-            for (smi, slot) in per_sm.iter_mut().enumerate() {
-                let (issued, ne, reasons) = self.sm_cycle(smi, t)?;
-                progress |= issued > 0;
-                next_event = next_event.min(ne);
-                *slot = (reasons, issued);
-            }
-            if self.next_block < self.total_blocks {
-                if t < launch {
-                    next_event = next_event.min(launch);
-                } else {
-                    progress |= self.dispatch(t);
-                }
-            }
-            let skip = if progress {
-                0
-            } else if next_event == u64::MAX {
-                return Err(SimError::Other(format!(
-                    "kernel `{}` deadlocked at cycle {t} (warps waiting at a barrier that can never complete?)",
-                    self.k.name
-                )));
-            } else {
-                next_event.saturating_sub(t + 1)
-            };
-            for (smi, (r, issued)) in per_sm.iter().enumerate() {
-                self.account(smi, t, 1, r, *issued as u64);
-                if skip > 0 {
-                    let mut rr = *r;
-                    rr.issued = 0;
-                    self.account(smi, t + 1, skip, &rr, 0);
-                }
-            }
-            t += 1 + skip;
-        }
-        // Flush partial timeline windows.
-        if self.cfg.timeline_interval > 0 {
-            for sm in &mut self.sms {
-                if sm.tl.cycles > 0 {
-                    let acc = std::mem::take(&mut sm.tl);
-                    self.stats.timeline.push(TimelineSample {
-                        cycle: t,
-                        sm: sm.id,
-                        active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
-                        issued: acc.issued,
-                        stalls: acc.stalls,
-                    });
-                }
-            }
-        }
-        let st = &mut self.stats;
-        st.cycles = t;
-        st.ipc = st.warp_insts as f64 / t.max(1) as f64;
-        st.ipc_per_sm = self.sms.iter().map(|s| s.warp_insts as f64 / t.max(1) as f64).collect();
-        st.sm_active_cycles = self.sms.iter().map(|s| s.active_cycles).collect();
-        st.sm_warp_insts = self.sms.iter().map(|s| s.warp_insts).collect();
-        let wc: u64 = self.sms.iter().map(|s| s.warp_cycles).sum();
-        let ac: u64 = self.sms.iter().map(|s| s.active_cycles).sum();
-        st.achieved_occupancy = wc as f64 / (ac.max(1) as f64 * self.cfg.max_warps_per_sm as f64);
-        st.simd_efficiency = self.lane_sum as f64 / (st.warp_insts.max(1) as f64 * self.ws as f64);
-        st.coalescing_efficiency = if st.global_transferred_bytes == 0 {
-            1.0
-        } else {
-            st.global_requested_bytes as f64 / st.global_transferred_bytes as f64
-        };
-        let mut l1 = crate::mem::CacheStats::default();
-        for sm in &self.sms {
-            let c = &self.ms.caches[sm.l1].stats;
-            l1.accesses += c.accesses;
-            l1.reads += c.reads;
-            l1.writes += c.writes;
-            l1.hits += c.hits;
-            l1.misses += c.misses;
-            l1.mshr_merges += c.mshr_merges;
-            l1.mshr_stall_cycles += c.mshr_stall_cycles;
-            l1.port_stall_cycles += c.port_stall_cycles;
-            l1.writebacks += c.writebacks;
-            l1.prefetches += c.prefetches;
-            l1.useful_prefetches += c.useful_prefetches;
-        }
-        st.l1_hit_rate = if l1.accesses == 0 { 0.0 } else { l1.hits as f64 / l1.accesses as f64 };
-        st.l1 = l1;
-        st.l2 = self.ms.caches[self.l2].stats.clone();
-        st.l2_hit_rate = if st.l2.accesses == 0 { 0.0 } else { st.l2.hits as f64 / st.l2.accesses as f64 };
-        st.dram = self.ms.dram.stats.clone();
-        Ok(self.stats)
     }
 }
 

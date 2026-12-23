@@ -20,6 +20,7 @@ pub mod gpu;
 pub mod isa;
 pub mod loader;
 pub mod mem;
+pub mod par;
 pub mod pipeview;
 pub mod sim;
 pub mod stats;

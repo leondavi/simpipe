@@ -125,9 +125,9 @@ These programs work straight away, with no compiler needed.
 simpipe run <program> [-p preset] [-c config.toml] [-s key=value]... [--json stats.json]
                       [--kanata pipeline.log] [--profile N] [--warmup N] [--max-insts N]
                       [--sample UNIT:INTERVAL] [-- program args...]
-simpipe sweep <program> --param ooo.rob_size=64,128,256 --param bpred.kind=gshare,tage
+simpipe sweep <program>... --param ooo.rob_size=64,128,256 --param bpred.kind=gshare,tage [-j N]
 simpipe exec <program>                       functional only, reports MIPS
-simpipe gpu kernel.simt --grid 64 --block 256 --buffer f32:16384:iota --scalar 2.0
+simpipe gpu kernel.simt --grid 64 --block 256 --buffer f32:16384:iota --scalar 2.0 [-t N]
 simpipe trace <csv|dir>                      legacy simpipe v1 / gem5 traces
 simpipe asm prog.s | simpipe disasm prog.elf --addr main
 simpipe presets | simpipe config ooo-medium --toml
@@ -241,8 +241,73 @@ The engine is fast because:
   bitmap;
 - the load/store queues are indexed by address;
 - TAGE histories are folded incrementally;
-- idle cycles are skipped, with statistics replicated exactly;
+- idle cycles are skipped per core, with statistics replicated exactly;
+- resource calendars (cache ports, DRAM banks and buses) and MSHRs answer
+  queries in logarithmic time, however long the backlog;
 - steady state allocates nothing.
+
+## Performance and parallelism
+
+Results never depend on how many host threads are used: every statistic is
+bit-identical for any thread count, and the test suite checks it.
+
+| What | How | Parallelism |
+|---|---|---|
+| Design-space sweeps and batches | `simpipe sweep a.elf b.elf --param k=v1,v2 -j N` | one simulation per thread; `-j` defaults to all cores |
+| Python sweeps | `sp.sweep(..., jobs=N)` | thread pool; `run`, `step`, `run_sampled` and GPU `launch` release the GIL |
+| One GPU launch | `simpipe gpu ... -t N`, `-s host_threads=N`, `GpuConfig.host_threads` | SMs simulated in parallel every cycle; `0` (default) uses 2-4 threads on GPUs with 16+ SMs, `1` is sequential |
+| One CPU simulation | | single host thread (see below) |
+
+How the GPU stays exact: during a cycle an SM only touches its own state.
+Global loads, stores and atomics are recorded, and after the cycle they are
+applied SM by SM in issue order (functional effect, then L1/L2/DRAM timing),
+which is the order a sequential simulation uses. Each host thread keeps the
+same SMs for cache locality and takes over unfinished SMs from slower
+threads.
+
+What does not run in parallel, and why:
+
+- **A multi-core CPU simulation** stays on one host thread. Its cores share
+  the L3 and DRAM, and the result of every shared access depends on the
+  accesses made before it in simulated order. Exact parallel cores would need
+  a conservative scheme: each core runs ahead freely between accesses to the
+  shared levels and waits at each such access until every other core has
+  passed that cycle, with global stop conditions (`--max-insts`, sampling,
+  deadlock detection) bounding how far a core may run ahead. Idle cores do
+  skip their idle cycles independently, which already makes multi-core runs
+  about twice as fast as before.
+- **SMARTS sampling windows** depend on each other: every window starts from
+  the cache and predictor state left by the previous window and the
+  functional warming that follows it. Run independent sampled simulations in
+  parallel with `sweep` instead.
+
+Measured speedups (Apple M4, 4 performance + 6 efficiency cores, on a shared
+machine; wall time, best of 3; "before" is the engine before this work):
+
+| Workload | Before | After | Speedup |
+|---|---:|---:|---:|
+| CoreMark RV64, `ooo-medium` | 0.59 s | 0.34 s | 1.7x |
+| CoreMark RV64, `inorder-dual` | 0.76 s | 0.23 s | 3.3x |
+| CoreMark x86-64, `ooo-medium` | 0.63 s | 0.39 s | 1.6x |
+| `mlp.s` (memory-level parallelism), `ooo-medium` | 0.62 s | 0.044 s | 14x |
+| `pointer_chase.s`, `ooo-medium` | 0.56 s | 0.037 s | 15x |
+| CoreMark RV64, 4 cores `ooo-medium` | 2.75 s | 1.43 s | 1.9x |
+| CoreMark RV64, 4 cores `inorder-dual` | 3.60 s | 1.06 s | 3.4x |
+| CoreMark RV64, 3.5M-instruction warm-up | 0.23 s | 0.12 s | 1.9x |
+| GPU reduction, 512K elements, `research-large` | 4.76 s | 0.49 s | 9.7x |
+| GPU `vector_add`, 1M elements, `edu-small` | 3.41 s | 0.58 s | 5.9x |
+| GPU `matmul_tiled` 256x256, `research-large` | 1.04 s | 0.72 s | 1.4x |
+
+Host threads for one GPU launch (same machine): `matmul_tiled` on
+`research-medium` (16 SMs) 1.38 s with 1 thread, 0.79 s with 2; on
+`research-large` (80 SMs) 1.16 s with 1 thread, 0.80 s with 4. Beyond about
+4 threads the sequential part (memory system, block dispatch) dominates.
+A sweep of 16 runs (4 programs x 4 ROB sizes) takes 5.7 s with `-j 1`,
+3.0 s with `-j 2`, 2.3 s with `-j 4` and 1.3 s with `-j 8`.
+
+`scripts/bench.sh [path/to/simpipe]` prints host time and simulation rate
+(KIPS, MIPS or warp instructions per second) for a fixed set of CPU and GPU
+workloads, to track speed across versions.
 
 ## Accuracy and validation
 

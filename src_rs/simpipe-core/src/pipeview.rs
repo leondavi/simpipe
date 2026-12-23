@@ -59,22 +59,25 @@ impl PipeView {
         if self.capacity == 0 {
             return;
         }
-        if self.records.len() == self.capacity {
-            self.records.pop_front();
-        }
-        self.records.push_back(PipeRecord {
-            id,
-            tid,
-            seq,
-            pc,
-            uop_idx,
-            class: class.name().to_string(),
-            stages,
-            squashed,
-            mispredicted,
-            mem_latency,
-            disasm: String::new(),
-        });
+        // Recycle the oldest record (and its string buffers) once the ring is full.
+        let mut r = if self.records.len() == self.capacity {
+            self.records.pop_front().unwrap_or_default()
+        } else {
+            PipeRecord::default()
+        };
+        r.id = id;
+        r.tid = tid;
+        r.seq = seq;
+        r.pc = pc;
+        r.uop_idx = uop_idx;
+        r.class.clear();
+        r.class.push_str(class.name());
+        r.stages = stages;
+        r.squashed = squashed;
+        r.mispredicted = mispredicted;
+        r.mem_latency = mem_latency;
+        r.disasm.clear();
+        self.records.push_back(r);
     }
 
     /// Export as a Kanata 0004 log (open with Konata).

@@ -218,11 +218,13 @@ impl Core {
             Core::InOrder(c) => c.stats.insts,
         }
     }
-    fn threads(&mut self) -> Vec<&mut ThreadCtx> {
-        match self {
-            Core::Ooo(c) => vec![&mut c.thread],
-            Core::InOrder(c) => c.threads_mut().collect(),
-        }
+    /// Hardware threads of this core (no allocation: called every cycle).
+    fn threads(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {
+        let (one, many) = match self {
+            Core::Ooo(c) => (Some(&mut c.thread), None),
+            Core::InOrder(c) => (None, Some(c.threads_mut())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
     }
     fn pipeview(&self) -> &crate::pipeview::PipeView {
         match self {
@@ -259,6 +261,10 @@ pub struct Simulation {
     samples: Vec<Sample>,
     sample_last: (Cycle, u64, u64, u64, u64),
     l1d_nodes: Vec<usize>,
+    /// Per core: next cycle at which it must be ticked (it is idle before).
+    wake: Vec<Cycle>,
+    /// Per core: first cycle not yet ticked or accounted as idle.
+    acct: Vec<Cycle>,
 }
 
 impl Simulation {
@@ -363,6 +369,7 @@ impl Simulation {
             };
             cores.push(core);
         }
+        let cfg_cores = cores.len();
         let mut sim = Simulation {
             cfg,
             mem,
@@ -377,6 +384,8 @@ impl Simulation {
             samples: Vec::new(),
             sample_last: (0, 0, 0, 0, 0),
             l1d_nodes,
+            wake: vec![0; cfg_cores],
+            acct: vec![0; cfg_cores],
         };
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
@@ -452,9 +461,22 @@ impl Simulation {
                 break;
             }
             let now = self.now;
-            let mut progress = false;
-            for c in self.cores.iter_mut() {
-                progress |= c.tick(now, &mut self.mem);
+            self.mem.advance(now);
+            // Each core is ticked only when it can make progress. Cores are
+            // independent between their own memory accesses, so an idle core
+            // skips its idle cycles even while other cores are busy; the
+            // skipped cycles are accounted lazily (`skip_idle`) exactly as
+            // idle ticks would have been.
+            for (i, c) in self.cores.iter_mut().enumerate() {
+                if now < self.wake[i] || c.done() {
+                    continue;
+                }
+                let idle = now.saturating_sub(self.acct[i]);
+                if idle > 0 {
+                    c.skip_idle(self.acct[i].saturating_sub(1), idle);
+                }
+                self.acct[i] = now + 1;
+                self.wake[i] = if c.tick(now, &mut self.mem) { now + 1 } else { c.next_event(now).max(now + 1) };
             }
             // Thread errors (illegal instruction, unsupported feature...).
             for c in self.cores.iter_mut() {
@@ -489,30 +511,40 @@ impl Simulation {
                 self.stop_reason = Some(msg.clone());
                 return Err(SimError::Other(msg));
             }
-            if !progress {
-                let next = self.cores.iter_mut().map(|c| c.next_event(now)).min().unwrap_or(now + 1);
-                let mut next = next.min(limit);
-                if let Some(q) = now.checked_div(interval) {
-                    next = next.min((q + 1) * interval);
-                }
-                if max_cyc > 0 {
-                    next = next.min(max_cyc.saturating_sub(1));
-                }
-                if next > now + 1 {
-                    let k = next - now - 1;
-                    for c in self.cores.iter_mut() {
-                        c.skip_idle(now, k);
-                    }
-                    self.now += k;
-                }
+            // Jump to the next cycle at which some core has work.
+            let next = self.cores.iter().zip(&self.wake).filter(|(c, _)| !c.done()).map(|(_, &w)| w).min();
+            let mut next = next.unwrap_or(now + 1).min(limit);
+            if let Some(q) = now.checked_div(interval) {
+                next = next.min((q + 1) * interval);
             }
-            self.now += 1;
+            if max_cyc > 0 {
+                next = next.min(max_cyc.saturating_sub(1));
+            }
+            self.now = next.max(now + 1);
         }
+        self.flush_idle();
         if self.cores.iter().all(|c| c.done()) && self.stop_reason.is_none() {
             self.stop_reason = Some("program exited".into());
         }
         self.host_elapsed += t0.elapsed().as_secs_f64();
         Ok(!self.is_done())
+    }
+
+    /// Account the idle cycles of cores that skipped up to `self.now`.
+    fn flush_idle(&mut self) {
+        let now = self.now;
+        for (i, c) in self.cores.iter_mut().enumerate() {
+            if self.acct[i] < now && self.acct[i] > 0 && !c.done() {
+                c.skip_idle(self.acct[i] - 1, now - self.acct[i]);
+            }
+            self.acct[i] = self.acct[i].max(now);
+        }
+    }
+
+    /// Tick every core at the current cycle again (after a resume).
+    fn rewake(&mut self) {
+        self.wake.fill(self.now);
+        self.acct.fill(self.now);
     }
 
     fn total_threads(&self) -> usize {
@@ -563,8 +595,7 @@ impl Simulation {
         loop {
             // Threads still running: sampling continues until all have ended.
             let nthreads =
-                self.cores.iter_mut().map(|c| c.threads().iter().filter(|t| !t.program_ended()).count()).sum::<usize>()
-                    as u64;
+                self.cores.iter_mut().map(|c| c.threads().filter(|t| !t.program_ended()).count()).sum::<usize>() as u64;
             if nthreads == 0 {
                 break;
             }
@@ -576,6 +607,7 @@ impl Simulation {
                 }
                 c.resume();
             }
+            self.rewake();
             let start_commit = self.committed_insts();
             let target = start_commit + wu * nthreads;
             let mut measuring: Option<(Cycle, u64)> = if wu == 0 { Some((self.now, start_commit)) } else { None };
@@ -598,7 +630,7 @@ impl Simulation {
                     windows.push((insts, cycles));
                 }
             }
-            let ended = self.cores.iter_mut().all(|c| c.threads().iter().all(|t| t.program_ended()));
+            let ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
             if ended || self.stop_reason.is_some() {
                 break;
             }
@@ -630,7 +662,7 @@ impl Simulation {
             }
             self.mem.dram.stats = dram_stats;
             self.mem.reset_timing();
-            let ended = self.cores.iter_mut().all(|c| c.threads().iter().all(|t| t.program_ended()));
+            let ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
             if ended {
                 break;
             }
@@ -638,7 +670,7 @@ impl Simulation {
         if self.stop_reason.is_none() {
             self.stop_reason = Some("program exited".into());
         }
-        let total_insts: u64 = self.cores.iter_mut().map(|c| c.threads().iter().map(|t| t.pulled()).sum::<u64>()).sum();
+        let total_insts: u64 = self.cores.iter_mut().map(|c| c.threads().map(|t| t.pulled()).sum::<u64>()).sum();
         let n = windows.len() as f64;
         let cpis: Vec<f64> = windows.iter().map(|&(i, c)| c as f64 / i as f64).collect();
         let mean = if n > 0.0 { cpis.iter().sum::<f64>() / n } else { 0.0 };
@@ -709,8 +741,7 @@ impl Simulation {
             let order = ["l1i", "l1d", "l2", "l3"];
             (order.iter().position(|o| c.name.starts_with(o)).unwrap_or(9), c.name.clone())
         });
-        let exit_code =
-            self.cores.iter_mut().next().and_then(|c| c.threads().into_iter().next().and_then(|t| t.fe.exit_code()));
+        let exit_code = self.cores.iter_mut().next().and_then(|c| c.threads().next().and_then(|t| t.fe.exit_code()));
         let host = self.host_elapsed;
         let mut unknown_syscalls = BTreeMap::new();
         for c in self.cores.iter_mut() {
@@ -744,22 +775,19 @@ impl Simulation {
     pub fn output(&mut self) -> String {
         self.cores
             .first_mut()
-            .and_then(|c| c.threads().into_iter().next().map(|t| String::from_utf8_lossy(t.fe.output()).into_owned()))
+            .and_then(|c| c.threads().next().map(|t| String::from_utf8_lossy(t.fe.output()).into_owned()))
             .unwrap_or_default()
     }
 
     /// Architectural registers of a hardware thread.
     pub fn regs(&mut self, core: usize, thread: usize) -> Vec<RegValue> {
-        self.cores
-            .get_mut(core)
-            .and_then(|c| c.threads().into_iter().nth(thread).map(|t| t.fe.regs()))
-            .unwrap_or_default()
+        self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.regs())).unwrap_or_default()
     }
 
     /// Disassemble `n` instructions starting at `pc` (using core 0 / thread 0 memory).
     pub fn disasm(&mut self, pc: Addr, n: usize) -> Vec<(Addr, String)> {
         let Some(core) = self.cores.first_mut() else { return vec![] };
-        let Some(th) = core.threads().into_iter().next() else { return vec![] };
+        let Some(th) = core.threads().next() else { return vec![] };
         let mut out = Vec::with_capacity(n);
         let mut a = pc;
         for _ in 0..n {
@@ -775,7 +803,7 @@ impl Simulation {
         let Some(c) = self.cores.get_mut(core) else { return vec![] };
         let mut recs: Vec<PipeRecord> = c.pipeview().records.iter().cloned().collect();
         let mut cache: std::collections::HashMap<(u32, Addr), String> = Default::default();
-        let mut ths = c.threads();
+        let mut ths: Vec<&mut ThreadCtx> = c.threads().collect();
         let base_tid = ths.first().map(|t| t.tid).unwrap_or(0);
         for r in recs.iter_mut() {
             let key = (r.tid, r.pc);
@@ -807,7 +835,7 @@ impl Simulation {
 
     /// Current PC of a hardware thread.
     pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
-        self.cores.get_mut(core).and_then(|c| c.threads().into_iter().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
+        self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
     }
 }
 
@@ -823,6 +851,8 @@ fn warm_thread(
     let mut last_line = u64::MAX;
     while done < n {
         let Some(u) = th.pop() else { break };
+        // Warming accesses are made in increasing clock order.
+        mem.advance(*clock);
         if u.first_uop() && u.pc >> 6 != last_line {
             last_line = u.pc >> 6;
             *clock += 200;

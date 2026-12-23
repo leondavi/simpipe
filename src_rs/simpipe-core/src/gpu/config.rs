@@ -94,6 +94,10 @@ pub struct GpuConfig {
     pub timeline_interval: u64,
     /// Abort after this many cycles (0 = unlimited).
     pub max_cycles: u64,
+    /// Host threads used to simulate the SMs of one launch (0 = automatic:
+    /// 2-4 threads for GPUs with 16 or more SMs, else sequential; 1 =
+    /// sequential). Results are identical for every value.
+    pub host_threads: u32,
 }
 
 impl Default for GpuConfig {
@@ -196,6 +200,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         dram: gddr(4, 16.0, 16, 80),
         timeline_interval: 0,
         max_cycles: 0,
+        host_threads: 0,
     };
     Some(match name {
         "edu-tiny" => GpuConfig {
