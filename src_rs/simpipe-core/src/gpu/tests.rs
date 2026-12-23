@@ -315,8 +315,9 @@ fn dependent_chain_timing() {
     let k = Gpu::assemble(&src).unwrap();
     let mut g = gpu("edu-small");
     let lat = g.cfg.alu.latency as u64;
+    let launch = g.cfg.kernel_launch_latency as u64;
     let s = g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap();
-    let expect = n as u64 * lat;
+    let expect = launch + n as u64 * lat;
     assert!(s.cycles >= expect && s.cycles <= expect + 40, "cycles {} expected ~{}", s.cycles, expect);
     assert!(s.stalls.scoreboard > s.stalls.memory);
     // Independent ops are limited by pipeline throughput instead.
@@ -327,7 +328,8 @@ fn dependent_chain_timing() {
     let k = Gpu::assemble(&src).unwrap();
     let s2 = g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap();
     let ii = (g.cfg.warp_size / g.cfg.alu.lanes) as u64;
-    assert!(s2.cycles >= n as u64 * ii && s2.cycles <= n as u64 * ii + 40, "{}", s2.cycles);
+    let expect = launch + n as u64 * ii;
+    assert!(s2.cycles >= expect && s2.cycles <= expect + 40, "{}", s2.cycles);
 }
 
 #[test]
@@ -512,4 +514,42 @@ fn memory_timing_uses_addresses_read_before_the_access() {
     // 32-word stride in shared memory: every lane hits bank 0 (31 extra cycles).
     let k = Gpu::assemble(".shared 4096\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nld.shared.u32 r1, [r1]\n").unwrap();
     assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().shared_bank_conflicts, 31);
+}
+
+#[test]
+fn cta_dispatch_rate_and_launch_overhead() {
+    // An empty kernel of B blocks on S SMs takes at least
+    // kernel_launch_latency + ceil(B / S) cycles: one block per SM per cycle.
+    let k = Gpu::assemble("exit\n").unwrap();
+    for p in PRESETS {
+        for b in [1u32, 7, 100, 10_000] {
+            let mut g = gpu(p);
+            let c = g.cfg.clone();
+            let s = g.launch(&k, [b, 1, 1], [32, 1, 1], &[]).unwrap();
+            let lower = c.kernel_launch_latency as u64 + (b as u64).div_ceil(c.num_sms as u64);
+            assert!(s.cycles >= lower, "{p} B={b}: {} cycles < {lower}", s.cycles);
+            let slots = s.cycles * (c.num_sms * c.schedulers_per_sm * c.issue_width) as u64;
+            assert_eq!(s.stalls.total(), slots, "{p} B={b}");
+        }
+    }
+    // One-warp blocks on many SMs are dispatch bound: the last block is
+    // dispatched at launch + ceil(B / (S * rate)) - 1, its warp issues `exit`
+    // block_launch_latency cycles later and the kernel ends one cycle after.
+    for (p, rate) in [("research-medium", 1u32), ("research-large", 1), ("research-large", 2)] {
+        let mut cfg = preset(p).unwrap();
+        cfg.cta_dispatch_per_cycle = rate;
+        let (l, bl) = (cfg.kernel_launch_latency as u64, cfg.block_launch_latency as u64);
+        let per_cycle = (cfg.num_sms * rate) as u64;
+        let mut g = Gpu::new(cfg).unwrap();
+        let s = g.launch(&k, [10_000, 1, 1], [32, 1, 1], &[]).unwrap();
+        assert_eq!(s.cycles, l + 10_000u64.div_ceil(per_cycle) + bl, "{p} rate {rate}");
+        assert!(s.stalls.idle >= l * (g.cfg.num_sms * g.cfg.schedulers_per_sm) as u64);
+    }
+    // 0 = unlimited: all free block slots fill at once.
+    let mut cfg = preset("research-large").unwrap();
+    cfg.cta_dispatch_per_cycle = 0;
+    cfg.kernel_launch_latency = 0;
+    let mut g = Gpu::new(cfg).unwrap();
+    assert!(g.launch(&k, [10_000, 1, 1], [32, 1, 1], &[]).unwrap().cycles < 125);
+    assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().cycles, g.cfg.block_launch_latency as u64 + 1);
 }

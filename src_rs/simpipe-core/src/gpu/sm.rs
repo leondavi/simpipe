@@ -589,11 +589,26 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn dispatch(&mut self, smi: usize, t: u64) -> bool {
+    /// Dispatch pending blocks round-robin over the SMs, one block per SM per
+    /// round and at most `cta_dispatch_per_cycle` rounds (0 = until full).
+    fn dispatch(&mut self, t: u64) -> bool {
+        let rounds = match self.cfg.cta_dispatch_per_cycle {
+            0 => u32::MAX,
+            n => n,
+        };
         let mut any = false;
-        while self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-            self.dispatch_one(smi, t);
-            any = true;
+        for _ in 0..rounds {
+            let mut this_round = false;
+            for smi in 0..self.sms.len() {
+                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
+                    self.dispatch_one(smi, t);
+                    this_round = true;
+                }
+            }
+            any |= this_round;
+            if !this_round {
+                break;
+            }
         }
         any
     }
@@ -1456,14 +1471,10 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn run(mut self) -> SimResult<LaunchStats> {
         let nsm = self.sms.len();
-        // Initial round-robin block distribution, one block per SM per round.
-        for _ in 0..self.blocks_per_sm {
-            for smi in 0..nsm {
-                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-                    self.dispatch_one(smi, 0);
-                }
-            }
-        }
+        // Blocks are dispatched round-robin over the SMs, at most
+        // `cta_dispatch_per_cycle` per SM per cycle, starting after the
+        // kernel launch overhead.
+        let launch = self.cfg.kernel_launch_latency as u64;
         let mut t: u64 = 0;
         let mut per_sm: Vec<(StallBreakdown, u32)> = vec![(StallBreakdown::default(), 0); nsm];
         loop {
@@ -1484,9 +1495,11 @@ impl<'a> Engine<'a> {
                 next_event = next_event.min(ne);
                 *slot = (reasons, issued);
             }
-            for smi in 0..nsm {
-                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-                    progress |= self.dispatch(smi, t);
+            if self.next_block < self.total_blocks {
+                if t < launch {
+                    next_event = next_event.min(launch);
+                } else {
+                    progress |= self.dispatch(t);
                 }
             }
             let skip = if progress {

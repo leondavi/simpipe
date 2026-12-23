@@ -75,6 +75,18 @@ pub struct GpuConfig {
     pub atomic_serialize_cycles: u32,
     /// Cycles from block dispatch until its warps may issue.
     pub block_launch_latency: u32,
+    /// Thread blocks (CTAs) the block scheduler may dispatch to *each SM*
+    /// per cycle, as a block retires or at launch (default 1). A grid of `B`
+    /// blocks on `S` SMs therefore needs at least `ceil(B / S)` cycles to
+    /// dispatch. 0 means unlimited: every free block slot is filled at once.
+    pub cta_dispatch_per_cycle: u32,
+    /// Kernel launch overhead in cycles (default 200): the first block is
+    /// dispatched this many cycles after the launch, modelling the front end
+    /// that sets up the grid. It is part of `LaunchStats::cycles`; the issue
+    /// slots of those cycles are counted as `idle`. An empty kernel of `B`
+    /// blocks on `S` SMs takes at least `kernel_launch_latency + ceil(B / S)`
+    /// cycles.
+    pub kernel_launch_latency: u32,
     pub l1: CacheConfig,
     pub l2: CacheConfig,
     pub dram: DramConfig,
@@ -176,6 +188,8 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         sector_bytes: 32,
         atomic_serialize_cycles: 4,
         block_launch_latency: 10,
+        cta_dispatch_per_cycle: 1,
+        kernel_launch_latency: 200,
         l1: l1(32, 28, 32),
         l2: l2(512, 120, 256, 4),
         // 4 channels x 16 B/cycle = 64 B/cycle peak.
