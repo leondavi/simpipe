@@ -1,7 +1,7 @@
 //! Statistics reported by timing models.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::bpred::BpredStats;
 use crate::mem::{CacheStats, DramStats};
@@ -88,7 +88,7 @@ pub struct CoreStats {
     pub branch_mpki: f64,
     pub topdown: TopDown,
     pub stalls: DispatchStalls,
-    pub op_mix: HashMap<String, u64>,
+    pub op_mix: BTreeMap<String, u64>,
     pub squashed_uops: u64,
     pub loads: u64,
     pub stores: u64,
@@ -96,7 +96,7 @@ pub struct CoreStats {
     pub avg_rob_occupancy: f64,
     pub avg_iq_occupancy: f64,
     pub avg_load_latency: f64,
-    pub fu_busy: HashMap<String, u64>,
+    pub fu_busy: BTreeMap<String, u64>,
 }
 
 impl CoreStats {
