@@ -468,6 +468,9 @@ impl OooCore {
                     self.stats.store_forwards += 1;
                 }
             }
+            if uop.branch.is_some() && uop.class.is_ctrl() {
+                self.bpred.commit(0, uop.pc);
+            }
             if uop.is_store() {
                 self.stats.stores += 1;
                 self.sq.pop_front();
@@ -1115,11 +1118,8 @@ impl OooCore {
                             Some(true) => Outcome::Mispredict,
                             Some(false) => Outcome::Correct,
                             None => {
-                                let o = self.bpred.predict_and_train(u.pc, &b);
-                                if b.kind.is_call() {
-                                    self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
-                                }
-                                o
+                                let ret = u.pc + u.inst_bytes as u64;
+                                self.bpred.predict(0, u.pc, ret, &b).outcome
                             }
                         };
                         match o {

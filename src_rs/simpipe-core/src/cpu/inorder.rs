@@ -289,6 +289,11 @@ impl InOrderCore {
                 th.sb[d as usize] = avail;
                 th.sb_load[d as usize] = u.is_load();
             }
+            if self.cfg.branch_prediction && u.branch.is_some() && u.class.is_ctrl() {
+                // With `update_at = commit` the predictor learns the outcome
+                // when the branch resolves (in-order issue is program order).
+                self.bpred.commit(t, u.pc);
+            }
             if f.mispredicted {
                 let resolve = now + self.cfg.branch_resolve_stage as u64;
                 th.fetch_stall_until = resolve + self.cfg.mispredict_penalty as u64;
@@ -391,11 +396,7 @@ impl InOrderCore {
                 if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
                         let o = if self.cfg.branch_prediction {
-                            let o = self.bpred.predict_and_train(u.pc, &b);
-                            if b.kind.is_call() {
-                                self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
-                            }
-                            o
+                            self.bpred.predict(t, u.pc, u.pc + u.inst_bytes as u64, &b).outcome
                         } else {
                             self.bpred.stats.branches += 1;
                             if b.kind == BranchKind::Cond {

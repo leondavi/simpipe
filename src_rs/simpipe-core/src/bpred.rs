@@ -2,11 +2,18 @@
 //! tournament, TAGE, perfect), a set-associative BTB, a return address
 //! stack and a path-history indirect target predictor.
 //!
-//! The frontend model asks [`BranchUnit::predict_and_train`] for every
-//! control micro-op at fetch time with the *actual* outcome known
+//! The frontend model asks [`BranchUnit::predict`] for every control
+//! micro-op at fetch time with the *actual* outcome known
 //! (functional-first), and receives the resulting [`Outcome`]: correct,
 //! a cheap decode-time redirect (BTB miss on a direct branch) or a full
 //! misprediction resolved at execute.
+//!
+//! The tables are trained either at prediction time (`update_at = fetch`)
+//! or when the branch commits (`update_at = commit`). In the latter case
+//! the table indices computed at prediction time travel with the branch,
+//! so the update uses the history the prediction saw, as hardware does.
+//! Global and path histories are always updated at prediction time (the
+//! stream is the correct path, so speculative history is exact).
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +54,19 @@ pub struct BpredConfig {
     pub tage_table_bits: u32,
     pub tage_tag_bits: u32,
     pub tage_max_history: u32,
+    /// When the direction and indirect-target tables are trained.
+    pub update_at: UpdateAt,
+}
+
+/// When the predictor tables learn a branch's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateAt {
+    /// Immediately at prediction (an idealisation: younger in-flight
+    /// branches already see the outcome).
+    Fetch,
+    /// When the branch commits (in-order cores: when it resolves).
+    Commit,
 }
 
 impl Default for BpredConfig {
@@ -63,6 +83,7 @@ impl Default for BpredConfig {
             tage_table_bits: 10,
             tage_tag_bits: 10,
             tage_max_history: 200,
+            update_at: UpdateAt::Fetch,
         }
     }
 }
@@ -178,6 +199,16 @@ struct TageEntry {
     useful: u8,
 }
 
+const MAX_TAGE_TABLES: usize = 16;
+
+/// Table indices and tags of one branch, computed at prediction time.
+#[derive(Clone, Copy)]
+struct TageIdx {
+    base: u32,
+    idx: [u32; MAX_TAGE_TABLES],
+    tag: [u16; MAX_TAGE_TABLES],
+}
+
 #[derive(Clone)]
 struct Tage {
     base: Vec<u8>,
@@ -194,7 +225,7 @@ struct Tage {
 
 impl Tage {
     fn new(cfg: &BpredConfig) -> Self {
-        let n = cfg.tage_tables.clamp(1, 16) as usize;
+        let n = cfg.tage_tables.clamp(1, MAX_TAGE_TABLES as u32) as usize;
         let min_h = 4.0f64;
         let max_h = cfg.tage_max_history.max(8) as f64;
         let hist_len: Vec<usize> = (0..n)
@@ -245,14 +276,28 @@ impl Tage {
         ((p ^ self.folds[t][1].comp ^ (self.folds[t][2].comp << 1)) & ((1 << self.tag_bits) - 1)) as u16
     }
 
+    /// Indices and tags of `pc` under the current history.
+    fn indices(&self, pc: Addr) -> TageIdx {
+        let mut x = TageIdx {
+            base: (pc_index(pc, self.base_bits) as u32),
+            idx: [0; MAX_TAGE_TABLES],
+            tag: [0; MAX_TAGE_TABLES],
+        };
+        for t in 0..self.tables.len() {
+            x.idx[t] = self.index(t, pc) as u32;
+            x.tag[t] = self.tag(t, pc);
+        }
+        x
+    }
+
     /// Returns (prediction, provider, alt prediction, provider weak?).
-    fn lookup(&self, pc: Addr) -> (bool, Option<usize>, bool, bool) {
-        let base_pred = self.base[((pc >> 1) as usize) & ((1 << self.base_bits) - 1)] >= 2;
+    fn lookup(&self, x: &TageIdx) -> (bool, Option<usize>, bool, bool) {
+        let base_pred = self.base[x.base as usize] >= 2;
         let mut provider = None;
         let mut alt = None;
         for t in (0..self.tables.len()).rev() {
-            let e = &self.tables[t][self.index(t, pc)];
-            if e.valid && e.tag == self.tag(t, pc) {
+            let e = &self.tables[t][x.idx[t] as usize];
+            if e.valid && e.tag == x.tag[t] {
                 if provider.is_none() {
                     provider = Some(t);
                 } else {
@@ -262,12 +307,12 @@ impl Tage {
             }
         }
         let alt_pred = match alt {
-            Some(a) => self.tables[a][self.index(a, pc)].ctr >= 0,
+            Some(a) => self.tables[a][x.idx[a] as usize].ctr >= 0,
             None => base_pred,
         };
         match provider {
             Some(p) => {
-                let e = &self.tables[p][self.index(p, pc)];
+                let e = &self.tables[p][x.idx[p] as usize];
                 let weak = e.ctr == 0 || e.ctr == -1;
                 let pred = if weak && e.useful == 0 && self.use_alt_on_na >= 0 { alt_pred } else { e.ctr >= 0 };
                 (pred, Some(p), alt_pred, weak)
@@ -276,10 +321,12 @@ impl Tage {
         }
     }
 
-    fn update(&mut self, pc: Addr, taken: bool) {
-        let (pred, provider, alt_pred, weak) = self.lookup(pc);
+    /// Train with the indices the prediction used (the tables may have
+    /// changed since, as in hardware that updates at commit).
+    fn update(&mut self, x: &TageIdx, taken: bool) {
+        let (pred, provider, alt_pred, weak) = self.lookup(x);
         if let Some(p) = provider {
-            let idx = self.index(p, pc);
+            let idx = x.idx[p] as usize;
             let provider_pred = self.tables[p][idx].ctr >= 0;
             if weak && self.tables[p][idx].useful == 0 && provider_pred != alt_pred {
                 let delta = if alt_pred == taken { 1 } else { -1 };
@@ -299,8 +346,7 @@ impl Tage {
                 }
             }
         } else {
-            let bi = ((pc >> 1) as usize) & ((1 << self.base_bits) - 1);
-            ctr_update(&mut self.base[bi], taken, 3);
+            ctr_update(&mut self.base[x.base as usize], taken, 3);
         }
         // Allocate on misprediction in a longer-history table.
         if pred != taken {
@@ -311,19 +357,16 @@ impl Tage {
             self.rng ^= self.rng << 5;
             let skip = (self.rng & 1) as usize;
             for t in (start + skip.min(self.tables.len().saturating_sub(start + 1)))..self.tables.len() {
-                let idx = self.index(t, pc);
-                let tag = self.tag(t, pc);
-                let e = &mut self.tables[t][idx];
+                let e = &mut self.tables[t][x.idx[t] as usize];
                 if e.useful == 0 {
-                    *e = TageEntry { valid: true, tag, ctr: if taken { 0 } else { -1 }, useful: 0 };
+                    *e = TageEntry { valid: true, tag: x.tag[t], ctr: if taken { 0 } else { -1 }, useful: 0 };
                     allocated = true;
                     break;
                 }
             }
             if !allocated {
                 for t in start..self.tables.len() {
-                    let idx = self.index(t, pc);
-                    let e = &mut self.tables[t][idx];
+                    let e = &mut self.tables[t][x.idx[t] as usize];
                     e.useful = e.useful.saturating_sub(1);
                 }
             }
@@ -341,12 +384,85 @@ impl Tage {
     }
 }
 
+/// Direct-mapped table index of a branch PC. Instructions are at least 2
+/// bytes apart, so bit 0 is dropped; the bits above the index are folded in
+/// so code aligned to 4 bytes (RISC-V without C, x86 jump targets) still
+/// uses every entry.
+#[inline]
+fn pc_index(pc: Addr, bits: u32) -> usize {
+    let p = pc >> 1;
+    (p as usize) & ((1usize << bits) - 1)
+}
+
 // ---------------------------------------------------------------- the unit
 #[derive(Clone)]
 struct BtbEntry {
     tag: Addr,
     target: Addr,
     lru: u32,
+}
+
+/// Direction-predictor state a prediction read, for training it later.
+#[derive(Clone, Copy)]
+enum DirMeta {
+    None,
+    /// Bimodal or gshare counter.
+    Pht(u32),
+    Tournament {
+        li: u32,
+        lh: u32,
+        gi: u32,
+        ci: u32,
+    },
+    Tage(TageIdx),
+}
+
+/// A predicted branch whose table update is still due.
+#[derive(Clone, Copy)]
+struct Pending {
+    pc: Addr,
+    taken: bool,
+    target: Addr,
+    dir: DirMeta,
+    /// Indirect-target table slot (`u32::MAX` = none).
+    ind: u32,
+}
+
+/// Per-hardware-thread return address stack.
+#[derive(Clone)]
+struct Ras {
+    stack: Vec<Addr>,
+    top: usize,
+    count: usize,
+}
+
+impl Ras {
+    fn new(n: usize) -> Self {
+        Ras { stack: vec![0; n.max(1)], top: 0, count: 0 }
+    }
+    fn push(&mut self, ret: Addr) {
+        self.top = (self.top + 1) % self.stack.len();
+        self.stack[self.top] = ret;
+        self.count = (self.count + 1).min(self.stack.len());
+    }
+    fn pop(&mut self) -> Option<Addr> {
+        if self.count == 0 {
+            return None;
+        }
+        let r = self.stack[self.top];
+        self.top = (self.top + self.stack.len() - 1) % self.stack.len();
+        self.count -= 1;
+        Some(r)
+    }
+}
+
+/// What the frontend experiences for one control micro-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prediction {
+    pub outcome: Outcome,
+    /// Fetch bubble cycles after a correctly predicted taken branch (the
+    /// target came from a slower BTB level).
+    pub bubble: u32,
 }
 
 #[derive(Clone)]
@@ -365,11 +481,11 @@ pub struct BranchUnit {
     btb_sets: usize,
     btb_ways: usize,
     btb_clock: u32,
-    ras: Vec<Addr>,
-    ras_top: usize,
-    ras_count: usize,
+    ras: Vec<Ras>,
     indirect: Vec<(Addr, Addr)>,
     path_hist: u64,
+    /// Updates waiting for their branch to commit, per hardware thread.
+    pending: Vec<std::collections::VecDeque<Pending>>,
     pub stats: BpredStats,
 }
 
@@ -392,11 +508,10 @@ impl BranchUnit {
             btb_sets: sets,
             btb_ways: ways,
             btb_clock: 0,
-            ras: vec![0; cfg.ras_entries.max(1) as usize],
-            ras_top: 0,
-            ras_count: 0,
+            ras: vec![Ras::new(cfg.ras_entries as usize)],
             indirect: vec![(Addr::MAX, 0); 1 << cfg.indirect_bits.clamp(2, 20)],
             path_hist: 0,
+            pending: Vec::new(),
             stats: BpredStats::default(),
             cfg,
         }
@@ -419,51 +534,47 @@ impl BranchUnit {
             folded ^= h & ((1u64 << bits) - 1);
             h >>= bits;
         }
-        (((pc >> 1) ^ folded) as usize) & (self.pht.len() - 1)
+        (pc_index(pc, bits) ^ folded as usize) & (self.pht.len() - 1)
     }
 
-    fn predict_dir(&self, pc: Addr, info: &BranchInfo) -> bool {
+    /// Direction prediction and the table state it read.
+    fn predict_dir(&self, pc: Addr, info: &BranchInfo) -> (bool, DirMeta) {
         match self.cfg.kind {
-            DirKind::StaticNotTaken => false,
-            DirKind::StaticBtfn => info.target < pc,
-            DirKind::Perfect => info.taken,
-            DirKind::Bimodal => self.pht[self.pht_idx(pc, 0)] >= 2,
-            DirKind::Gshare => self.pht[self.pht_idx(pc, self.ghist_bits())] >= 2,
-            DirKind::Tournament => {
-                let li = ((pc >> 1) as usize) & (self.local_hist.len() - 1);
-                let lh = self.local_hist[li] as usize & (self.local_pht.len() - 1);
-                let local = self.local_pht[lh] >= 2;
-                let g = self.ghist_bits();
-                let global = self.pht[self.pht_idx(0, g)] >= 2;
-                let ci = (g as usize) & (self.chooser.len() - 1);
-                if self.chooser[ci] >= 2 {
-                    global
-                } else {
-                    local
-                }
-            }
-            DirKind::Tage => self.tage.as_ref().unwrap().lookup(pc).0,
-        }
-    }
-
-    fn train_dir(&mut self, pc: Addr, taken: bool) {
-        match self.cfg.kind {
-            DirKind::Bimodal => {
-                let i = self.pht_idx(pc, 0);
-                ctr_update(&mut self.pht[i], taken, 3);
-            }
-            DirKind::Gshare => {
-                let i = self.pht_idx(pc, self.ghist_bits());
-                ctr_update(&mut self.pht[i], taken, 3);
+            DirKind::StaticNotTaken => (false, DirMeta::None),
+            DirKind::StaticBtfn => (info.target < pc, DirMeta::None),
+            DirKind::Perfect => (info.taken, DirMeta::None),
+            DirKind::Bimodal | DirKind::Gshare => {
+                let h = if self.cfg.kind == DirKind::Gshare { self.ghist_bits() } else { 0 };
+                let i = self.pht_idx(pc, h);
+                (self.pht[i] >= 2, DirMeta::Pht(i as u32))
             }
             DirKind::Tournament => {
-                let li = ((pc >> 1) as usize) & (self.local_hist.len() - 1);
+                let li = pc_index(pc, self.local_hist.len().trailing_zeros());
                 let lh = self.local_hist[li] as usize & (self.local_pht.len() - 1);
                 let local = self.local_pht[lh] >= 2;
                 let g = self.ghist_bits();
                 let gi = self.pht_idx(0, g);
                 let global = self.pht[gi] >= 2;
                 let ci = (g as usize) & (self.chooser.len() - 1);
+                let pred = if self.chooser[ci] >= 2 { global } else { local };
+                (pred, DirMeta::Tournament { li: li as u32, lh: lh as u32, gi: gi as u32, ci: ci as u32 })
+            }
+            DirKind::Tage => {
+                let t = self.tage.as_ref().unwrap();
+                let x = t.indices(pc);
+                (t.lookup(&x).0, DirMeta::Tage(x))
+            }
+        }
+    }
+
+    fn train_dir(&mut self, meta: &DirMeta, taken: bool) {
+        match *meta {
+            DirMeta::None => {}
+            DirMeta::Pht(i) => ctr_update(&mut self.pht[i as usize], taken, 3),
+            DirMeta::Tournament { li, lh, gi, ci } => {
+                let (li, lh, gi, ci) = (li as usize, lh as usize, gi as usize, ci as usize);
+                let local = self.local_pht[lh] >= 2;
+                let global = self.pht[gi] >= 2;
                 if local != global {
                     ctr_update(&mut self.chooser[ci], global == taken, 3);
                 }
@@ -471,8 +582,14 @@ impl BranchUnit {
                 ctr_update(&mut self.pht[gi], taken, 3);
                 self.local_hist[li] = (self.local_hist[li] << 1) | taken as u16;
             }
-            DirKind::Tage => self.tage.as_mut().unwrap().update(pc, taken),
-            _ => {}
+            DirMeta::Tage(ref x) => self.tage.as_mut().unwrap().update(x, taken),
+        }
+    }
+
+    fn train(&mut self, p: &Pending) {
+        self.train_dir(&p.dir, p.taken);
+        if p.ind != u32::MAX {
+            self.indirect[p.ind as usize] = (p.pc, p.target);
         }
     }
 
@@ -507,17 +624,51 @@ impl BranchUnit {
         self.btb[victim] = BtbEntry { tag: pc, target, lru: clock };
     }
 
-    /// Predict a control-flow micro-op at fetch and immediately train the
-    /// predictor with the actual outcome. Returns what the frontend
-    /// experiences.
+    /// Predict a control-flow micro-op of hardware thread `tid` at fetch.
+    /// `ret` is the return address a call pushes. The tables are trained at
+    /// once or, with `update_at = commit`, by [`BranchUnit::commit`].
+    pub fn predict(&mut self, tid: usize, pc: Addr, ret: Addr, info: &BranchInfo) -> Prediction {
+        let defer = self.cfg.update_at == UpdateAt::Commit;
+        self.predict_inner(tid, pc, ret, info, defer)
+    }
+
+    /// Train the update a prediction of thread `tid` left pending, when the
+    /// branch at `pc` commits. A no-op unless `update_at = commit`.
+    #[inline]
+    pub fn commit(&mut self, tid: usize, pc: Addr) {
+        let Some(q) = self.pending.get_mut(tid) else { return };
+        // Pending updates are in program order; entries that never commit
+        // (a stream cut short by a limit) are dropped when the queue resyncs.
+        while let Some(p) = q.pop_front() {
+            if p.pc == pc {
+                self.train(&p);
+                return;
+            }
+        }
+    }
+
+    /// Predict and immediately train (functional warming, tests).
     pub fn predict_and_train(&mut self, pc: Addr, info: &BranchInfo) -> Outcome {
+        self.predict_inner(0, pc, pc.wrapping_add(4), info, false).outcome
+    }
+
+    /// Functional warming of thread `tid`: predict and train at once.
+    pub fn warm(&mut self, tid: usize, pc: Addr, ret: Addr, info: &BranchInfo) {
+        self.predict_inner(tid, pc, ret, info, false);
+    }
+
+    fn predict_inner(&mut self, tid: usize, pc: Addr, ret: Addr, info: &BranchInfo, defer: bool) -> Prediction {
         self.stats.branches += 1;
+        if tid >= self.ras.len() {
+            self.ras.resize(tid + 1, Ras::new(self.cfg.ras_entries as usize));
+        }
         let btb = self.btb_lookup(pc);
+        let mut pend = Pending { pc, taken: info.taken, target: info.target, dir: DirMeta::None, ind: u32::MAX };
         let outcome = match info.kind {
             BranchKind::Cond => {
                 self.stats.cond_branches += 1;
-                let pred = self.predict_dir(pc, info);
-                self.train_dir(pc, info.taken);
+                let (pred, meta) = self.predict_dir(pc, info);
+                pend.dir = meta;
                 if btb.is_none() {
                     // Fetch does not know this is a branch and falls through.
                     // Decode identifies it: a taken prediction redirects there
@@ -548,11 +699,7 @@ impl BranchUnit {
             }
             BranchKind::Return | BranchKind::ReturnCall => {
                 self.stats.returns += 1;
-                let pred = if self.ras_count > 0 { Some(self.ras[self.ras_top]) } else { btb };
-                if self.ras_count > 0 {
-                    self.ras_top = (self.ras_top + self.ras.len() - 1) % self.ras.len();
-                    self.ras_count -= 1;
-                }
+                let pred = self.ras[tid].pop().or(btb);
                 if pred == Some(info.target) {
                     Outcome::Correct
                 } else {
@@ -566,7 +713,7 @@ impl BranchUnit {
                 let idx = (((pc >> 1) ^ self.path_hist) as usize) & (n - 1);
                 let e = self.indirect[idx];
                 let pred = if e.0 == pc { Some(e.1) } else { btb };
-                self.indirect[idx] = (pc, info.target);
+                pend.ind = idx as u32;
                 if pred == Some(info.target) {
                     Outcome::Correct
                 } else {
@@ -575,11 +722,16 @@ impl BranchUnit {
                 }
             }
         };
+        if defer {
+            if tid >= self.pending.len() {
+                self.pending.resize_with(tid + 1, Default::default);
+            }
+            self.pending[tid].push_back(pend);
+        } else {
+            self.train(&pend);
+        }
         if info.kind.is_call() {
-            let ret = pc.wrapping_add(4); // corrected by caller via push_return when length differs
-            self.ras_top = (self.ras_top + 1) % self.ras.len();
-            self.ras[self.ras_top] = ret;
-            self.ras_count = (self.ras_count + 1).min(self.ras.len());
+            self.ras[tid].push(ret);
         }
         if info.taken {
             self.btb_insert(pc, info.target);
@@ -600,14 +752,7 @@ impl BranchUnit {
             Outcome::DecodeRedirect => self.stats.decode_redirects += 1,
             Outcome::Correct => {}
         }
-        outcome
-    }
-
-    /// Fix up the return address pushed for a call whose length is not 4.
-    pub fn set_call_return(&mut self, ret: Addr) {
-        if self.ras_count > 0 {
-            self.ras[self.ras_top] = ret;
-        }
+        Prediction { outcome, bubble: 0 }
     }
 }
 
@@ -646,6 +791,48 @@ mod tests {
         assert!(gsh < 0.02, "gshare {gsh}");
         assert!(tage < 0.02, "tage {tage}");
         assert_eq!(run(DirKind::Perfect, &pat, 10), 0.0);
+    }
+
+    #[test]
+    fn commit_time_update_trains_late_with_prediction_time_indices() {
+        let taken = BranchInfo { kind: BranchKind::Cond, taken: true, target: 0x800 };
+        for (update_at, want) in [(UpdateAt::Fetch, 1), (UpdateAt::Commit, 3)] {
+            for kind in [DirKind::Bimodal, DirKind::Gshare, DirKind::Tournament, DirKind::Tage] {
+                let mut b = BranchUnit::new(BpredConfig { kind, update_at, ..Default::default() });
+                // Three in-flight instances of a branch whose counters start
+                // weakly not-taken: deferred training cannot help the younger ones.
+                for _ in 0..3 {
+                    b.predict(0, 0x1000, 0x1004, &taken);
+                }
+                let n = b.stats.cond_mispredicts;
+                if kind == DirKind::Bimodal {
+                    assert_eq!(n, want, "{kind:?} {update_at:?}");
+                }
+                for _ in 0..3 {
+                    b.commit(0, 0x1000);
+                }
+                if update_at == UpdateAt::Commit {
+                    assert!(b.pending[0].is_empty(), "{kind:?}: every pending update trained");
+                }
+            }
+        }
+        // Commits out of step with predictions resynchronise on the PC.
+        let mut b = BranchUnit::new(BpredConfig { update_at: UpdateAt::Commit, ..Default::default() });
+        b.predict(0, 0x1000, 0x1004, &taken);
+        b.predict(0, 0x2000, 0x2004, &taken);
+        b.commit(0, 0x2000);
+        assert!(b.pending[0].is_empty());
+    }
+
+    #[test]
+    fn return_stacks_are_per_thread() {
+        let mut b = BranchUnit::new(BpredConfig::default());
+        let call = |pc| BranchInfo { kind: BranchKind::Call, taken: true, target: 0x9000 };
+        let ret = |to| BranchInfo { kind: BranchKind::Return, taken: true, target: to };
+        b.predict(0, 0x1000, 0x1004, &call(0x1000));
+        b.predict(1, 0x2000, 0x2004, &call(0x2000));
+        assert_eq!(b.predict(0, 0x9010, 0, &ret(0x1004)).outcome, Outcome::Correct);
+        assert_eq!(b.predict(1, 0x9010, 0, &ret(0x2004)).outcome, Outcome::Correct);
     }
 
     #[test]

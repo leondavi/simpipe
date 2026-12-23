@@ -71,6 +71,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "bpred.tage_table_bits": ("int", "TAGE: log2 entries per tagged table.", "9 to 12"),
     "bpred.tage_tag_bits": ("int", "TAGE: tag width in bits.", "8 to 12"),
     "bpred.tage_max_history": ("int", "TAGE: longest global history length (geometric series up to this).", "100 to 1000"),
+    "bpred.update_at": ("enum", "When the direction and indirect-target tables learn a branch's outcome: `commit` (when the branch commits, using the history its prediction saw; in-order cores train when the branch resolves) or `fetch` (at once, an idealisation). The return stack, BTB and histories are always updated at prediction.", "`fetch`, `commit`"),
     # mem
     "mem.perfect": ("bool", "Every access hits with L1 latency. Isolates the core from the memory system.", "`true`, `false`"),
     "mem.l1i": ("cache", "Level-1 instruction cache.", "see cache table"),
