@@ -50,7 +50,7 @@ dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
 **IPC** (instructions per cycle) is committed instructions divided by cycles; **CPI** (cycles per instruction) is its inverse. Higher IPC is better. The ceiling is the narrowest width of the machine: a 4-wide core cannot sustain more than 4.
 
 - Compare IPC only between runs of **the same binary**. A different compiler flag or ISA changes the instruction count, and then cycles (or time) is the fair comparison.
-- With several cores or hardware threads, `instructions` sums all of them, so IPC is the aggregate throughput.
+- With several cores or hardware threads, `instructions` sums all of them and `cycles` is the cycle the last core finished, so IPC is the aggregate throughput. Each `--- core` line, and `cores[i]` in the JSON, gives that core's own IPC over its own cycles; `cores[i].threads` splits a multithreaded core's instructions per hardware thread. The GUI dashboard shows all cores combined (CPI as the inverse of the aggregate IPC) and the per-core split in its *Cores and hardware threads* table.
 - simpipe also counts **micro-ops**. On RISC-V they usually equal instructions; on x86-64 an instruction with a memory operand becomes several micro-ops, so the uop rate can exceed the instruction rate.
 
 ## Top-down analysis
@@ -102,7 +102,7 @@ Two examples from this documentation show the method at work:
 - **store_forward.s**: retiring 10%, backend core 68%. The [dispatch stalls](#dispatch-stalls) show *issue queue full* in almost every cycle: a slow divide feeds every store address, and everything behind it waits.
 
 :::note Slots, not cycles
-Categories are fractions of slots. With a 4-wide core, one cycle in which 3 micro-ops dispatch counts 3 retiring slots and 1 lost slot. The JSON statistics contain the raw slot counts under `cores[i].topdown` (for example `slots = 4 x cycles` on `ooo-medium`).
+Categories are fractions of slots. With a 4-wide core, one cycle in which 3 micro-ops dispatch counts 3 retiring slots and 1 lost slot. The JSON statistics contain the raw slot counts under `cores[i].topdown` (for example `slots = 4 x cycles` on `ooo-medium`). When a run stops at `--max-cycles` (or the GUI shows a live snapshot), the micro-ops still in flight have not retired yet: their slots count as backend core until they commit, so `retiring` never exceeds the committed micro-ops.
 :::
 
 ### Dispatch stalls
@@ -131,6 +131,8 @@ l1d   accesses     807315  miss rate   0.06%  MPKI    0.14  mshr-merge 385  pref
 
 - Miss rate describes the cache: how well it holds the accesses it sees.
 - MPKI describes the cost to the program: how often an instruction has to wait for the next level.
+
+With several cores each core has private `l1i.N`, `l1d.N` and `l2.N` caches and shares the `l3`. A private cache's MPKI is per instruction of its own core; the shared L3's is per instruction of all cores. The `l1d_miss_rate` and `l2_miss_rate` columns of `simpipe sweep` (and of the Python and GUI sweeps) cover every core's caches of that level.
 
 Lower levels only see the misses of the levels above, so their miss rates are often high and harmless. In the report above, the L2 misses 67% and the L3 misses 100% of their accesses, but there are only a few hundred accesses each: the MPKI is about 0.1, and CoreMark's data lives in the L1. Look at MPKI first, then at miss rates.
 
@@ -206,6 +208,21 @@ Each scheduler, each cycle, either issues an instruction or records why it could
 | **drained** | The scheduler's warps have finished while others are still running |
 
 `vector_add` spends 75% of its slots waiting for memory: it is a memory-bound kernel, as expected for one addition per 12 bytes moved. The [GPU guide](gpu-simt.html#profiling-with-the-gpu-dashboard) works through examples.
+
+## Reproducing a result
+
+The JSON statistics (`--json`, `Stats` in Python) end with a `meta` block that records what produced them:
+
+| Field | Meaning |
+|---|---|
+| `simpipe_version` | Version of the simulator |
+| `git_hash` | Source revision it was built from (empty when built outside a git checkout) |
+| `command` | The command line, when run from the CLI (`simpipe` followed by the arguments as typed) |
+| `programs` | Each program's file name (without directories), kind (`elf`, `riscv-asm`, `x86-code`, `gem5-trace`) and SHA-256 |
+| `config_sha256` | SHA-256 of the configuration as compact JSON |
+| `config` | The complete configuration, every parameter included: save it as a file and pass it to `-c` to rerun |
+
+A simulation is deterministic: the same binary, configuration, arguments, standard input and environment give bit-identical statistics on every host and with any number of host threads, so there is no random seed to record. Nothing in `meta` depends on the host, the date or the working directory, and the program sees its file name as `argv[0]`, so moving a program to another directory does not change its results either. `host_seconds` and `kips` are the only fields that vary between runs.
 
 ## A short checklist
 

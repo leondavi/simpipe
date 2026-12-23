@@ -102,7 +102,7 @@ After 100 cycles nothing has committed yet: the first instruction fetches miss a
 
 | Member | What it does |
 |---|---|
-| `Simulator(program, config=None, args=(), **overrides)` | Build a simulation. `args` is the full argument vector, `argv[0]` included |
+| `Simulator(program, config=None, args=(), stdin=None, env=None, **overrides)` | Build a simulation. `args` is the full argument vector, `argv[0]` included; when empty, the program gets its file name (without directories) as `argv[0]`. `stdin` is bytes or text the program reads; `env` is a dict or `KEY=VALUE` list extending the default environment |
 | `run()` | Run to completion or a stop condition; returns `Stats` |
 | `step(cycles=1)` | Advance up to `cycles` cycles; `True` while running |
 | `run_until(insts, chunk=10000)` | Run until at least `insts` instructions have committed |
@@ -154,14 +154,17 @@ print(st.dram)
 | `cycles`, `insts`, `ipc`, `exit_code`, `stop_reason` | Whole-run results |
 | `host_seconds`, `kips` | Host time and simulation speed |
 | `core` | Core 0 (shortcut for `cores[0]`) |
+| `branch_mpki()` | Branch mispredictions per 1000 instructions over all cores |
+| `level_miss_rate("l1d")` | Miss rate of a cache level over all cores' instances (`l1d.0`, `l1d.1`, ...); `None` if the level does not exist |
+| `meta` | What produced the result: version, command, program digests, the full configuration ([details](results.html#reproducing-a-result)) |
 | `cores[i]` | Per core: `ipc`, `cpi`, `uops`, `bpred`, `branch_mpki`, `topdown`, `stalls`, `op_mix`, `squashed_uops`, `loads`, `stores`, `store_forwards`, `avg_rob_occupancy`, `avg_iq_occupancy`, `avg_load_latency`, `fu_busy` |
-| `caches` | List of cache levels; `cache("l1d")` finds one by name |
+| `caches` | List of cache levels; `cache("l1d")` finds one by exact name (with several cores, private caches are `l1d.0`, `l1d.1`, ...) |
 | `dram` | Reads, writes, row hits/misses/conflicts, latency, bytes |
 | `samples` | Time series (needs `sim.sample_interval`) |
 | `profile` | Hot PCs (needs `sim.profile`) |
 | `topdown(core=0)` | Top-down fractions of issue slots |
 | `summary()` | One-line summary |
-| `flat()` | All numeric leaves as `{"a.b.c": value}`, handy for DataFrames |
+| `flat()` | All numeric leaves as `{"a.b.c": value}` (without `meta`), handy for DataFrames |
 | `to_pandas_samples()` | Time series as a DataFrame |
 | `plot_topdown(ax=None)` | Stacked top-down bar (matplotlib) |
 
@@ -197,7 +200,7 @@ tage        1.143   27.61
 perfect     1.842   0
 ```
 
-Each row holds the parameters, the metrics (by default `cycles`, `insts`, `ipc`, `branch_mpki`, `l1d_miss_rate`, `l2_miss_rate`), and `error` (`None` when the run succeeded). Several parameters give their cartesian product; pass your own metrics as dotted paths into the statistics or as functions:
+Each row holds the parameters, the metrics (by default `cycles`, `insts`, `ipc`, `branch_mpki`, `l1d_miss_rate`, `l2_miss_rate`, all over every core like the CLI's `simpipe sweep` columns), and `error` (`None` when the run succeeded). Several parameters give their cartesian product; pass your own metrics as dotted paths into the statistics or as functions:
 
 ```python
 rows = sp.sweep("examples/riscv/dep_chain.s", "ooo-medium",
@@ -271,6 +274,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 | `cpi_mean`, `cpi_stddev` | Mean and standard deviation of the per-unit CPI |
 | `cpi_ci95`, `rel_error_95` | Half-width of the 95% confidence interval, absolute and relative to the mean |
 | `units`, `unit_insts`, `interval_insts` | How many units were measured, and their spacing |
+| `detail_warmup_insts` | Detailed, unmeasured instructions before each unit (`warmup=`, default 5000; see the [bias note](cli.html#statistical-sampling)) |
 | `total_insts`, `measured_insts`, `measured_cycles` | Coverage |
 | `unit_samples` | `(instructions, cycles)` of every unit |
 | `detailed` | Full statistics of the measured units |

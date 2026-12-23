@@ -172,7 +172,9 @@ int main(void) {
 ./target/release/simpipe run roi-prog -s sim.roi_only=true
 ```
 
-Outside the region the program still executes, functionally, so its output and exit code are unchanged. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too.
+Outside the region the program still executes, functionally, so its output and exit code are unchanged. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region. The bundled Embench binaries mark their benchmark loop; CoreMark and Dhrystone do not.
+
+With `--warmup N`, the warm-up starts at the region's first instruction: the first N instructions of the region warm the caches and predictors and are not timed. `--fast-forward N` is applied before the search for the region starts.
 
 :::note ROI markers are RISC-V only
 The header emits the marker (`ecall` with `a7 = 0x5150`) on RISC-V. On x86-64 `simpipe_roi()` compiles to nothing; use `--fast-forward` and `--max-insts` to select a region instead.

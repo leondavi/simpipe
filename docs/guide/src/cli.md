@@ -27,7 +27,7 @@ Options:
   -V, --version  Print version
 ```
 
-When simpipe itself fails it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit code, and the other commands with 0.
+When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0.
 
 ## Configuration options
 
@@ -35,8 +35,8 @@ When simpipe itself fails it prints `simpipe: <error>` on stderr and exits with 
 
 | Option | Default | Meaning |
 |---|---|---|
-| `-p, --preset NAME` | `ooo-medium` | Start from a preset (see `simpipe presets`) |
-| `-c, --config FILE` | | Load a TOML or JSON file. It may name a `preset` and override any subset of fields |
+| `-p, --preset NAME` | `ooo-medium` (`simpipe-mt` for `trace`) | Start from a preset (see `simpipe presets`) |
+| `-c, --config FILE` | | Load a TOML or JSON file that overrides any subset of fields. It applies over the `preset` it names, else over `--preset`, else over the default |
 | `-s, --set KEY=VALUE` | | Override one value by dotted path. Repeatable |
 | `--max-insts N` | 0 (no limit) | Stop after N committed instructions per thread |
 | `--max-cycles N` | 0 (no limit) | Stop after N cycles |
@@ -73,14 +73,18 @@ simpipe run [OPTIONS] <PROGRAM> [-- <ARGS>...]
 | Option | Meaning |
 |---|---|
 | *configuration options* | `-p`, `-c`, `-s`, `--max-insts`, `--max-cycles`, `--warmup`, `--fast-forward` (above) |
-| `--json FILE` | Write the full statistics as JSON |
+| `--json FILE` | Write the full statistics as JSON, with a [`meta` block](results.html#reproducing-a-result) describing the run. With `--sample`, the sampled estimate instead, its detailed statistics under `detailed` |
 | `--kanata FILE` | Record the last micro-ops and write a Kanata pipeline log (open it with Konata) |
 | `--pipeview N` | Window size for `--kanata`, in micro-ops (default 20000) |
 | `--profile N` | Print the N hottest PCs: commit count and cycles spent stalling retirement |
 | `--echo` | Stream the program's output while simulating |
 | `-q, --quiet` | Print one summary line instead of the report (program output is hidden unless `--echo` is given) |
-| `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` |
+| `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` (not with `--kanata` or `--profile`) |
+| `--stdin FILE` | Bytes the program reads from standard input (default: none, reads return end of file) |
+| `--env KEY=VALUE` | Add or replace a guest environment entry. Repeatable. The default environment is `PATH=/usr/bin:/bin HOME=/ LANG=C` on every host |
 | `-- ARGS...` | Arguments passed to the program |
+
+The program sees its file name, without directories, as `argv[0]`, so results do not depend on where the program lives or which directory simpipe runs from.
 
 ```shell
 simpipe run examples/bin/riscv/coremark                          # ooo-medium, full report
@@ -122,7 +126,11 @@ Open the file in [Konata](https://github.com/shioyadan/Konata), an open-source p
 
 ### Statistical sampling
 
-`--sample UNIT:INTERVAL` measures `UNIT` instructions in detail out of every `INTERVAL`, warming caches and predictors functionally in between, and reports CPI with a 95% confidence interval. Each unit is preceded by a short detailed warm-up, set with `-s sim.sampling.detail_warmup_insts=N` (default 2000).
+`--sample UNIT:INTERVAL` measures `UNIT` instructions in detail out of every `INTERVAL`, warming caches and predictors functionally in between, and reports CPI with a 95% confidence interval. Each unit is preceded by a detailed, unmeasured warm-up that refills the pipeline and the speculative state that functional warming does not cover, set with `-s sim.sampling.detail_warmup_insts=N` (default 5000).
+
+:::note Detailed warm-up and bias
+The confidence interval covers the variation between units, not systematic bias. Without detailed warm-up, every unit starts with an empty pipeline and the estimate is biased low: on CoreMark and five Embench programs, IPC came out 1-2% low on the in-order presets and 5% low on `ooo-medium` with `detail_warmup_insts=0`, while the reported interval looked tight. With the default 5000 the mean error is about 0.5%. simpipe prints a warning when the detailed warm-up is below 2000 instructions.
+:::
 
 ```shell
 simpipe run examples/riscv/build/kernels --sample 10000:200000
@@ -172,7 +180,7 @@ The columns are the swept parameters followed by cycles, instructions, IPC, bran
 Run a program functionally, with no timing model, and report the host speed. Useful to check that a binary runs at all, and to measure its instruction count.
 
 ```text
-simpipe exec [--max-insts N] <PROGRAM> [-- <ARGS>...]
+simpipe exec [--max-insts N] [--stdin FILE] [--env KEY=VALUE] <PROGRAM> [-- <ARGS>...]
 ```
 
 ```shell
@@ -185,7 +193,7 @@ simpipe exec examples/bin/riscv/coremark > /dev/null
 
 ## simpipe trace
 
-Replay legacy simpipe v1 gem5 traces: one CSV file, or a directory of `histtab_tid_*.csv` files (one per hardware thread). Without `-p` or `-c`, the `simpipe-mt` preset is used.
+Replay legacy simpipe v1 gem5 traces: one CSV file, or a directory of `histtab_tid_*.csv` files (one per hardware thread). The default preset is `simpipe-mt` (a `-c` file without a `preset` of its own also applies over it).
 
 ```text
 simpipe trace [OPTIONS] <PATH>
@@ -322,23 +330,26 @@ GPU presets:
 
 ## simpipe config
 
-Print a complete preset configuration: every parameter with its value.
+Print a complete configuration, every parameter with its value: a preset, or what a configuration file and `-s` overrides resolve to.
 
 ```text
-simpipe config [PRESET] [--toml] [--gpu]
+simpipe config [PRESET] [-c FILE] [-s KEY=VALUE]... [--toml] [--gpu]
 ```
 
 | Option | Meaning |
 |---|---|
-| `PRESET` | Preset name (default `ooo-medium`) |
-| `--toml` | Print TOML instead of JSON (CPU presets) |
-| `--gpu` | Treat `PRESET` as a GPU preset (JSON output) |
+| `PRESET`, `-p, --preset NAME` | Preset name (default `ooo-medium`, or `edu-small` with `--gpu`) |
+| `-c, --config FILE` | Resolve a TOML or JSON file, as `run -c` would (CPU only) |
+| `-s, --set KEY=VALUE` | Override a value by dotted path. Repeatable |
+| `--toml` | Print TOML instead of JSON (CPU configurations) |
+| `--gpu` | A GPU preset (JSON output) |
 
 The output is a valid configuration file, so a good way to write your own is to start from a dump:
 
 ```shell
 simpipe config ooo-medium --toml > my-core.toml   # edit, then:
 simpipe run prog -c my-core.toml
+simpipe config -c my-core.toml -s cores=4        # check what a run would use
 ```
 
 ## The Python command line
