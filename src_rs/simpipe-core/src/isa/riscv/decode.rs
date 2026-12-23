@@ -893,4 +893,114 @@ mod tests {
         let b = decode(0xfeb5_0ce3);
         assert_eq!((b.op, b.imm), (Op::BEQ, -8));
     }
+
+    /// Scatter the instruction bits `(inst bit, value bit)` of `h` into a value.
+    fn gather(h: u32, map: &[(u32, u32)]) -> u32 {
+        map.iter().fold(0, |acc, &(ib, vb)| acc | (((h >> ib) & 1) << vb))
+    }
+
+    /// Independent RV64C expansion written from the spec's opcode tables
+    /// (None: reserved). HINTs expand to their base instruction.
+    fn expand(h: u32) -> Option<u32> {
+        let r = |f7: u32, rs2: u32, rs1: u32, f3: u32, rd: u32, op: u32| {
+            (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+        };
+        let i = |imm: i64, rs1: u32, f3: u32, rd: u32, op: u32| r(0, 0, rs1, f3, rd, op) | ((imm as u32 & 0xfff) << 20);
+        let s = |imm: i64, rs2: u32, rs1: u32, f3: u32, op: u32| {
+            let v = imm as u32;
+            r((v >> 5) & 0x7f, rs2, rs1, f3, v & 0x1f, op)
+        };
+        let sx = |v: u32, w: u32| ((v as i64) << (64 - w)) >> (64 - w);
+        let (rd, rs2, f3) = ((h >> 7) & 31, (h >> 2) & 31, (h >> 13) & 7);
+        let (rdp, rs1p) = (((h >> 2) & 7) + 8, ((h >> 7) & 7) + 8);
+        let ci = gather(h, &[(2, 0), (3, 1), (4, 2), (5, 3), (6, 4), (12, 5)]);
+        let ud = gather(h, &[(10, 3), (11, 4), (12, 5), (5, 6), (6, 7)]) as i64;
+        let uw = gather(h, &[(6, 2), (10, 3), (11, 4), (12, 5), (5, 6)]) as i64;
+        let sp_d = gather(h, &[(5, 3), (6, 4), (12, 5), (2, 6), (3, 7), (4, 8)]) as i64;
+        let ss_d = gather(h, &[(10, 3), (11, 4), (12, 5), (7, 6), (8, 7), (9, 8)]) as i64;
+        Some(match (h & 3, f3) {
+            (0, 0) => match gather(h, &[(6, 2), (5, 3), (11, 4), (12, 5), (7, 6), (8, 7), (9, 8), (10, 9)]) {
+                0 => return None,
+                imm => i(imm as i64, 2, 0, rdp, 0x13),
+            },
+            (0, 1) => i(ud, rs1p, 3, rdp, 0x07),
+            (0, 2) => i(uw, rs1p, 2, rdp, 0x03),
+            (0, 3) => i(ud, rs1p, 3, rdp, 0x03),
+            (0, 5) => s(ud, rdp, rs1p, 3, 0x27),
+            (0, 6) => s(uw, rdp, rs1p, 2, 0x23),
+            (0, 7) => s(ud, rdp, rs1p, 3, 0x23),
+            (1, 0) => i(sx(ci, 6), rd, 0, rd, 0x13),
+            (1, 1) if rd != 0 => i(sx(ci, 6), rd, 0, rd, 0x1b),
+            (1, 2) => i(sx(ci, 6), 0, 0, rd, 0x13),
+            (1, 3) if rd == 2 => match sx(gather(h, &[(6, 4), (2, 5), (5, 6), (3, 7), (4, 8), (12, 9)]), 10) {
+                0 => return None,
+                imm => i(imm, 2, 0, 2, 0x13),
+            },
+            (1, 3) => match sx(gather(h, &[(2, 12), (3, 13), (4, 14), (5, 15), (6, 16), (12, 17)]), 18) {
+                0 => return None,
+                imm => (imm as u32 & 0xffff_f000) | (rd << 7) | 0x37,
+            },
+            (1, 4) => match ((h >> 10) & 3, (h >> 12) & 1, (h >> 5) & 3) {
+                (0, ..) => i(ci as i64, rs1p, 5, rs1p, 0x13),
+                (1, ..) => i(ci as i64 | 0x400, rs1p, 5, rs1p, 0x13),
+                (2, ..) => i(sx(ci, 6), rs1p, 7, rs1p, 0x13),
+                (_, 0, k) => r(if k == 0 { 0x20 } else { 0 }, rdp, rs1p, [0, 4, 6, 7][k as usize], rs1p, 0x33),
+                (_, _, k @ (0 | 1)) => r(if k == 0 { 0x20 } else { 0 }, rdp, rs1p, 0, rs1p, 0x3b),
+                _ => return None,
+            },
+            (1, 5) => {
+                let map = [(3, 1), (4, 2), (5, 3), (11, 4), (2, 5), (7, 6), (6, 7), (9, 8), (10, 9), (8, 10), (12, 11)];
+                let v = sx(gather(h, &map), 12) as u32;
+                (((v >> 20) & 1) << 31)
+                    | (((v >> 1) & 0x3ff) << 21)
+                    | (((v >> 11) & 1) << 20)
+                    | (((v >> 12) & 0xff) << 12)
+                    | 0x6f
+            }
+            (1, 6 | 7) => {
+                let v = sx(gather(h, &[(3, 1), (4, 2), (10, 3), (11, 4), (2, 5), (5, 6), (6, 7), (12, 8)]), 9) as u32;
+                let hi = (((v >> 12) & 1) << 6) | ((v >> 5) & 0x3f);
+                r(hi, 0, rs1p, f3 - 6, (v & 0x1e) | ((v >> 11) & 1), 0x63)
+            }
+            (2, 0) => i(ci as i64, rd, 1, rd, 0x13),
+            (2, 1) => i(sp_d, 2, 3, rd, 0x07),
+            (2, 2) if rd != 0 => {
+                i(gather(h, &[(4, 2), (5, 3), (6, 4), (12, 5), (2, 6), (3, 7)]) as i64, 2, 2, rd, 0x03)
+            }
+            (2, 3) if rd != 0 => i(sp_d, 2, 3, rd, 0x03),
+            (2, 4) => match ((h >> 12) & 1, rd, rs2) {
+                (0, 0, 0) => return None,
+                (0, _, 0) => i(0, rd, 0, 0, 0x67),
+                (0, ..) => r(0, rs2, 0, 0, rd, 0x33),
+                (1, 0, 0) => 0x0010_0073,
+                (1, _, 0) => i(0, rd, 0, 1, 0x67),
+                _ => r(0, rs2, rd, 0, rd, 0x33),
+            },
+            (2, 5) => s(ss_d, rs2, 2, 3, 0x27),
+            (2, 6) => s(gather(h, &[(9, 2), (10, 3), (11, 4), (12, 5), (7, 6), (8, 7)]) as i64, rs2, 2, 2, 0x23),
+            (2, 7) => s(ss_d, rs2, 2, 3, 0x23),
+            _ => return None,
+        })
+    }
+
+    #[test]
+    fn compressed_matches_expansion_exhaustively() {
+        for h in (0u32..0x10000).filter(|h| h & 3 != 3) {
+            let c = decode16(h as u16);
+            match expand(h) {
+                None => assert_eq!(c.op, Op::Illegal, "{h:#06x}"),
+                Some(w) => {
+                    let e = decode32(w);
+                    let (fd, f1, f2, _) = e.op.reg_files();
+                    assert!(e.op != Op::Illegal && c.op == e.op && c.len == 2, "{h:#06x}: {c:?} vs {e:?}");
+                    assert!(fd == RegFile::None || c.rd == e.rd, "{h:#06x}: rd");
+                    assert!(f1 == RegFile::None || c.rs1 == e.rs1, "{h:#06x}: rs1");
+                    assert!(f2 == RegFile::None || c.rs2 == e.rs2, "{h:#06x}: rs2");
+                    if (!matches!(fd, RegFile::X) || f2 == RegFile::None) && e.op != Op::EBREAK {
+                        assert_eq!(c.imm, e.imm, "{h:#06x}: imm");
+                    }
+                }
+            }
+        }
+    }
 }

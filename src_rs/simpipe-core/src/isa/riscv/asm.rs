@@ -238,7 +238,7 @@ fn csr_num(s: &str) -> Option<u32> {
         "instret" => 0xc02,
         "mhartid" => 0xf14,
         "misa" => 0x301,
-        other => return parse_int(other).map(|v| v as u32),
+        other => return parse_int(other).filter(|v| (0..=0xfff).contains(v)).map(|v| v as u32),
     })
 }
 
@@ -283,11 +283,18 @@ struct Stmt {
 }
 
 enum StmtKind {
-    Inst { mnem: String, ops: Vec<String> },
-    Data { size: u8, exprs: Vec<String> },
+    Inst {
+        mnem: String,
+        ops: Vec<String>,
+    },
+    Data {
+        size: u8,
+        exprs: Vec<String>,
+    },
     Bytes(Vec<u8>),
     Zero(u64),
-    Align,
+    /// Alignment padding of the given size.
+    Align(u64),
 }
 
 /// Result of assembling a program.
@@ -478,9 +485,11 @@ impl Asm {
         if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
+        // A label defined just before statement `idx` (on its own line or
+        // in front of it, as in `1: j 1b`) is behind statement `idx`.
         let pick = match dir {
-            "f" => self.numeric.iter().find(|(n, idx, _, _)| n == num && *idx >= stmt),
-            "b" => self.numeric.iter().rev().find(|(n, idx, _, _)| n == num && *idx < stmt),
+            "f" => self.numeric.iter().find(|(n, idx, _, _)| n == num && *idx > stmt),
+            "b" => self.numeric.iter().rev().find(|(n, idx, _, _)| n == num && *idx <= stmt),
             _ => None,
         }?;
         Some(self.bases.get(&pick.2).copied().unwrap_or(0) + pick.3)
@@ -513,29 +522,35 @@ impl Asm {
                 });
             }
         }
-        // Binary + / - (rightmost operator outside parentheses, not leading).
+        // Binary operators outside parentheses: split at the rightmost `+`/`-`
+        // first (lowest precedence, left-associative), then at `*`. A sign
+        // that follows another operator or `(` is unary, not a split point.
         let bytes = s.as_bytes();
-        let mut depth = 0;
-        for i in (1..bytes.len()).rev() {
-            match bytes[i] {
-                b')' => depth += 1,
-                b'(' => depth -= 1,
-                b'+' | b'-' if depth == 0 => {
-                    let prev = bytes[i - 1];
-                    if prev == b'e' || prev == b'E' {
-                        continue;
+        for ops in [&b"+-"[..], &b"*"[..]] {
+            let mut depth = 0;
+            for i in (1..bytes.len()).rev() {
+                match bytes[i] {
+                    b')' => depth += 1,
+                    b'(' => depth -= 1,
+                    c if depth == 0 && ops.contains(&c) => {
+                        let prev = s[..i].trim_end().bytes().last();
+                        if c != b'*' && matches!(prev, None | Some(b'+' | b'-' | b'*' | b'(')) {
+                            continue;
+                        }
+                        let l = self.eval(&s[..i], pc, stmt, line, final_pass)?;
+                        let r = self.eval(&s[i + 1..], pc, stmt, line, final_pass)?;
+                        return Ok(match c {
+                            b'+' => l.wrapping_add(r),
+                            b'-' => l.wrapping_sub(r),
+                            _ => l.wrapping_mul(r),
+                        });
                     }
-                    let l = self.eval(&s[..i], pc, stmt, line, final_pass)?;
-                    let r = self.eval(&s[i + 1..], pc, stmt, line, final_pass)?;
-                    return Ok(if bytes[i] == b'+' { l.wrapping_add(r) } else { l.wrapping_sub(r) });
+                    _ => {}
                 }
-                b'*' if depth == 0 => {
-                    let l = self.eval(&s[..i], pc, stmt, line, final_pass)?;
-                    let r = self.eval(&s[i + 1..], pc, stmt, line, final_pass)?;
-                    return Ok(l.wrapping_mul(r));
-                }
-                _ => {}
             }
+        }
+        if let Some(rest) = s.strip_prefix('-') {
+            return Ok(self.eval(rest, pc, stmt, line, final_pass)?.wrapping_neg());
         }
         if s.starts_with('(') && s.ends_with(')') {
             return self.eval(&s[1..s.len() - 1], pc, stmt, line, final_pass);
@@ -658,7 +673,7 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                         asm.eval(ops.first().ok_or_else(|| err(line, "missing alignment"))?, 0, 0, line, true)? as u64;
                     let a = if d == "balign" { n.max(1) } else { 1u64 << n.min(16) };
                     let pad = (a - (*off % a)) % a;
-                    push(StmtKind::Align, pad, off);
+                    push(StmtKind::Align(pad), pad, off);
                 }
                 "byte" | "half" | "short" | "2byte" | "word" | "long" | "4byte" | "dword" | "quad" | "8byte" => {
                     let size: u8 = match d {
@@ -688,11 +703,12 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                 "float" | "double" => {
                     let mut bytes = vec![];
                     for o in &ops {
-                        let v: f64 = o.trim().parse().map_err(|_| err(line, format!("bad float `{o}`")))?;
+                        let bad = |_| err(line, format!("bad float `{o}`"));
+                        // Parse in the target precision: f64 then f32 would round twice.
                         if d == "float" {
-                            bytes.extend((v as f32).to_le_bytes());
+                            bytes.extend(o.trim().parse::<f32>().map_err(bad)?.to_le_bytes());
                         } else {
-                            bytes.extend(v.to_le_bytes());
+                            bytes.extend(o.trim().parse::<f64>().map_err(bad)?.to_le_bytes());
                         }
                     }
                     let n = bytes.len() as u64;
@@ -745,7 +761,24 @@ pub fn assemble(src: &str) -> SimResult<Program> {
             buf.resize(st.offset as usize, 0);
         }
         match &st.kind {
-            StmtKind::Align => {}
+            StmtKind::Align(pad) if st.sec == Sec::Text => {
+                // Code may fall through the padding: fill it with nops
+                // (c.nop for a 2-byte gap), as GNU as does.
+                let (mut p, end) = (st.offset, st.offset + pad);
+                while p < end {
+                    if p % 4 == 0 && end - p >= 4 {
+                        buf.extend_from_slice(&enc_i(0x13, 0, 0, 0, 0).to_le_bytes());
+                        p += 4;
+                    } else if p % 2 == 0 && end - p >= 2 {
+                        buf.extend_from_slice(&1u16.to_le_bytes());
+                        p += 2;
+                    } else {
+                        buf.push(0);
+                        p += 1;
+                    }
+                }
+            }
+            StmtKind::Align(_) => {}
             StmtKind::Zero(n) => buf.extend(std::iter::repeat_n(0u8, *n as usize)),
             StmtKind::Bytes(b) => buf.extend_from_slice(b),
             StmtKind::Data { size, exprs } => {
@@ -851,7 +884,10 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
     let enc = |name: &str| asm.enc.get(name).copied().unwrap();
     // ------------------------------------------------ pseudo-instructions
     match mnem {
-        "nop" => return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]),
+        "nop" => {
+            need(0)?;
+            return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]);
+        }
         "fence" => {
             // `fence` alone is `fence iorw, iorw`.
             let (pred, succ) = match ops.len() {
@@ -956,7 +992,10 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             return Ok(vec![enc_i(0x67, 0, 0, reg_x(&ops[0], line)?, 0)]);
         }
         "jalr" if ops.len() == 1 => return Ok(vec![enc_i(0x67, 0, 1, reg_x(&ops[0], line)?, 0)]),
-        "ret" => return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]),
+        "ret" => {
+            need(0)?;
+            return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]);
+        }
         "fmv.s" | "fmv.d" | "fabs.s" | "fabs.d" | "fneg.s" | "fneg.d" => {
             need(2)?;
             let (d, s) = (reg_f(&ops[0], line)?, reg_f(&ops[1], line)?);
@@ -1077,6 +1116,9 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
         Fmt::U => {
             need(2)?;
             let v = ev(&ops[1])?;
+            if !(0..=0xfffff).contains(&v) {
+                return Err(err(line, format!("immediate {v} does not fit in 20 bits (use %hi/%pcrel_hi)")));
+            }
             enc_u(en.opcode, reg_x(&ops[0], line)?, v as u32)
         }
         Fmt::J => {
@@ -1090,7 +1132,15 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
         Fmt::Csr | Fmt::CsrI => {
             need(3)?;
             let c = csr_num(&ops[1]).ok_or_else(|| err(line, format!("bad CSR `{}`", ops[1])))?;
-            let src = if en.fmt == Fmt::Csr { reg_x(&ops[2], line)? as u32 } else { (ev(&ops[2])? as u32) & 31 };
+            let src = if en.fmt == Fmt::Csr {
+                reg_x(&ops[2], line)? as u32
+            } else {
+                let v = ev(&ops[2])?;
+                if !(0..32).contains(&v) {
+                    return Err(err(line, format!("CSR immediate {v} out of range [0, 31]")));
+                }
+                v as u32
+            };
             (c << 20) | (src << 15) | (en.f3 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73
         }
         Fmt::Lr => {
@@ -1183,6 +1233,90 @@ mod tests {
             let d = decode32(w);
             assert_eq!(d.op, en.op, "encoding 0x{w:08x} for {:?}", en.op);
         }
+    }
+
+    /// Text words of an assembled program.
+    fn words(src: &str) -> Vec<u32> {
+        let p = assemble(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        p.text().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn expressions() {
+        let li = |e: &str| decode32(words(&format!("li a0, {e}"))[0]).imm;
+        // `*` binds tighter than `+`/`-`, which associate to the left.
+        assert_eq!(li("1+2*3"), 7);
+        assert_eq!(li("2*3+1"), 7);
+        assert_eq!(li("10-2-3"), 5);
+        assert_eq!(li("2*-3"), -6);
+        assert_eq!(li("-(2+3)*2"), -10);
+        assert_eq!(li("- 4 + 1"), -3);
+        // An `e` before `+`/`-` is part of a number or a name, not an exponent.
+        assert_eq!(li("0x1e+2"), 32);
+        assert_eq!(li("0x1E-0x1e"), 0);
+        // Symbols ending in `e`, with an offset.
+        let p = assemble("la a0, line+4\n.data\nline: .word 1, 2").unwrap();
+        let w = words("la a0, line+4\n.data\nline: .word 1, 2");
+        let target = TEXT_BASE as i64 + decode32(w[0]).imm + decode32(w[1]).imm;
+        assert_eq!(target as u64, p.symbols["line"] + 4);
+        assert_eq!(decode32(words(".equ base, 16\nli a0, base-1")[0]).imm, 15);
+    }
+
+    #[test]
+    fn numeric_local_labels() {
+        // `1b` includes a label on the same line; `1f` never does.
+        let w = words("nop\n1: j 1b\n2:\naddi a0, a0, 1\nbnez a0, 2b\n1: j 1f\n1: nop");
+        assert_eq!(decode32(w[1]).imm, 0); // j 1b: itself
+        assert_eq!(decode32(w[3]).imm, -4); // bnez 2b
+        assert_eq!(decode32(w[4]).imm, 4); // j 1f: the next `1:`
+        let w = words("j 1f\n1: j 1b\n1: nop");
+        assert_eq!((decode32(w[0]).imm, decode32(w[1]).imm), (4, 0));
+    }
+
+    #[test]
+    fn float_directive_rounds_once() {
+        // Just above 1 + 2^-24 (the midpoint between 1 and the next float):
+        // rounding to f64 first would land on the midpoint and then tie to 1.0.
+        let p = assemble(".data\nx: .float 1.00000005960464477539062500001\n.double 0.1").unwrap();
+        let d = &p.sections[0].1;
+        assert_eq!(u32::from_le_bytes(d[0..4].try_into().unwrap()), 0x3f80_0001);
+        assert_eq!(f64::from_le_bytes(d[4..12].try_into().unwrap()), 0.1);
+    }
+
+    #[test]
+    fn text_alignment_is_padded_with_nops() {
+        let w = words("li a0, 3\n.align 4\nloop: addi a0, a0, -1\nbnez a0, loop\nebreak");
+        assert_eq!(&w[1..4], &[0x13; 3]);
+        // Execution falls through the padding into the loop.
+        let p = assemble("li a0, 3\n.align 4\nloop: addi a0, a0, -1\nbnez a0, loop\nebreak").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = super::super::RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        crate::isa::run_functional(&mut fe, 100).unwrap();
+        assert_eq!(fe.x[10], 0);
+        // A 2-byte gap gets a c.nop; data sections stay zero-filled.
+        let p = assemble(".byte 1, 2\n.balign 4\nnop\n.data\n.byte 7\n.align 3\n.byte 8").unwrap();
+        assert_eq!(&p.text()[..4], &[1, 2, 1, 0]);
+        assert_eq!(&p.sections[1].1[..9], &[7, 0, 0, 0, 0, 0, 0, 0, 8]);
+    }
+
+    #[test]
+    fn operand_range_errors() {
+        for bad in [
+            "lui a0, 0x100000",
+            "lui a0, -1",
+            "auipc a0, 0x123456",
+            "csrrwi a0, fcsr, 32",
+            "csrr a0, 0x1000",
+            "ret a0",
+            "nop 1",
+        ] {
+            assert!(assemble(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            words("lui a0, 0xfffff\ncsrrwi a0, fcsr, 31\ncsrr a1, 0xc00"),
+            [0xffff_f537, 0x003f_d573, 0xc000_25f3]
+        );
     }
 
     #[test]

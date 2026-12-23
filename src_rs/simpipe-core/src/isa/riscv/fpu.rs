@@ -296,7 +296,9 @@ pub fn add(a: f64, b: f64, snan: bool, fmt: Fmt, rm: u8) -> (u64, u32) {
         return (s.to_bits(), if e != 0.0 { FLAG_NX } else { 0 });
     }
     let mut k = 0;
-    if s.is_infinite() {
+    // Near the top of the range the sum or the intermediate `s - a` of
+    // two_sum can overflow (the residual is then NaN): rescale instead.
+    if !s.is_finite() || !e.is_finite() {
         (s, e) = two_sum(a * 0.25, b * 0.25);
         k = 2;
     }
@@ -609,6 +611,43 @@ mod tests {
         assert_eq!(add(0.0, -0.0, false, Fmt::D, 2).0, (-0.0f64).to_bits());
         assert_eq!(add(-0.0, -0.0, false, Fmt::D, 0).0, (-0.0f64).to_bits());
         assert_eq!(add(0.0, -0.0, false, Fmt::D, 0).0, 0);
+    }
+
+    #[test]
+    fn add_near_the_top_of_the_range() {
+        // -MAX + a with a ~ 2^1022 and odd: the exact sum is a tie, and the
+        // two_sum residual overflowed (NaN), which used to flip the rounding.
+        let a = f64::from_bits(0x7fda_4e44_c8d0_382b);
+        let s = a - f64::MAX; // RNE result
+        let lo = f64::from_bits(0xffe2_d8dd_9b97_e3e9);
+        let hi = f64::from_bits(0xffe2_d8dd_9b97_e3ea); // larger magnitude
+        assert!(s == lo || s == hi);
+        for (rm, want) in [(0, s), (1, lo), (2, hi), (3, lo), (4, hi)] {
+            assert_eq!(add(a, -f64::MAX, false, Fmt::D, rm), (want.to_bits(), FLAG_NX), "rm {rm}");
+            assert_eq!(
+                add(-a, f64::MAX, false, Fmt::D, rm).0,
+                (-[s, lo, lo, hi, hi][rm as usize]).to_bits(),
+                "rm {rm}"
+            );
+        }
+        // Directed results must bracket the host sum for operands near ±MAX.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let a = f64::from_bits(0x7fd0_0000_0000_0000 | (x & 0x001f_ffff_ffff_ffff));
+            let b = -f64::from_bits(0x7fef_ffff_ffff_ffff - (x >> 54));
+            let host = a + b;
+            let r = |rm| add(a, b, false, Fmt::D, rm).0;
+            let (dn, up, tz, mm) = (f64::from_bits(r(2)), f64::from_bits(r(3)), r(1), r(4));
+            if dn != up {
+                assert_eq!(dn.next_up(), up, "a={a:e} b={b:e}");
+            }
+            assert!(dn <= host && host <= up, "a={a:e} b={b:e}");
+            assert_eq!(f64::from_bits(tz), if host < 0.0 { up } else { dn }, "rtz a={a:e} b={b:e}");
+            assert!(mm == dn.to_bits() || mm == up.to_bits(), "rmm a={a:e} b={b:e}");
+        }
     }
 
     #[test]

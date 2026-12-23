@@ -51,6 +51,7 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
     }
     let tgt = pc.wrapping_add(i.imm as u64);
     match i.op {
+        Illegal if i.len == 2 => format!(".half 0x{:04x}", i.raw),
         Illegal => format!(".word 0x{:08x}", i.raw),
         LUI | AUIPC => format!("{m} {}, 0x{:x}", x(i.rd), (i.imm as u64 >> 12) & 0xfffff),
         JAL if i.rd == 0 => format!("j 0x{tgt:x}"),
@@ -184,6 +185,12 @@ mod tests {
         assert_eq!(rt("lr.d.aq a0, (a1)").1, "lr.d.aq a0, (a1)");
         assert_eq!(rt("sc.w.rl a0, a2, (a1)").1, "sc.w.rl a0, a2, (a1)");
         assert_eq!(rt("amoswap.d a0, a1, (a2)").1, "amoswap.d a0, a1, (a2)");
+    }
+
+    #[test]
+    fn illegal_shows_its_own_width() {
+        assert_eq!(disasm(&decode(0x0000), 0), ".half 0x0000");
+        assert_eq!(disasm(&decode(0x0000_607f), 0), ".word 0x0000607f");
     }
 
     #[test]

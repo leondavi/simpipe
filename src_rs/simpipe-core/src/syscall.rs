@@ -73,6 +73,7 @@ const EFAULT: i64 = 14;
 const ENOMEM: i64 = 12;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
+const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
 
 /// Result of a syscall that the frontend must act upon.
@@ -387,8 +388,13 @@ impl LinuxEnv {
             DUP => a[0] as i64,
             FCNTL => 0,
             GETCWD => {
-                mem.write_bytes(a[0], b"/\0");
-                a[0] as i64
+                // The raw syscall returns the length written, including the NUL.
+                if a[1] < 2 {
+                    -ERANGE
+                } else {
+                    mem.write_bytes(a[0], b"/\0");
+                    2
+                }
             }
             SET_TID_ADDRESS | GETPID | GETTID => 1000,
             GETPPID => 1,
@@ -667,6 +673,18 @@ mod tests {
         assert_eq!(env.take_strict_error(), None);
         assert_eq!(env.unknown_syscalls().iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), vec![(77, 1), (4242, 2)]);
         assert_eq!(call(&mut env, &mut mem, RISCV_FLUSH_ICACHE, &[0, 0, 0]), 0);
+    }
+
+    #[test]
+    fn getcwd_returns_length_and_checks_size() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, u64::MAX);
+        // Too small a buffer: ERANGE, and nothing is written.
+        assert_eq!(call(&mut env, &mut mem, GETCWD, &[0x1000, 1]), -ERANGE);
+        assert_eq!(mem.read_u64(0x1000), u64::MAX);
+        // The raw syscall returns the length including the terminating NUL.
+        assert_eq!(call(&mut env, &mut mem, GETCWD, &[0x1000, 64]), 2);
+        assert_eq!(mem.read_u16(0x1000), u16::from_le_bytes(*b"/\0"));
     }
 
     #[test]
