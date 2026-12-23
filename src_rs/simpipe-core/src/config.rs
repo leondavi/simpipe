@@ -103,6 +103,8 @@ pub struct OooConfig {
     pub lq_size: u32,
     pub sq_size: u32,
     pub store_buffer: u32,
+    /// Committed stores the store buffer writes to the L1D per cycle.
+    pub store_drain_width: u32,
     pub int_phys_regs: u32,
     pub fp_phys_regs: u32,
     /// Extra cycles to redirect fetch after a branch resolves as mispredicted.
@@ -130,6 +132,7 @@ impl Default for OooConfig {
             lq_size: 64,
             sq_size: 48,
             store_buffer: 16,
+            store_drain_width: 1,
             int_phys_regs: 180,
             fp_phys_regs: 160,
             mispredict_penalty: 3,
@@ -428,6 +431,7 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 lq_size: 192,
                 sq_size: 114,
                 store_buffer: 32,
+                store_drain_width: 2,
                 int_phys_regs: 280,
                 fp_phys_regs: 332,
                 fus: default_fus(5, 2, 4, 3, 2),
@@ -462,6 +466,7 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 lq_size: 1024,
                 sq_size: 1024,
                 store_buffer: 256,
+                store_drain_width: 8,
                 int_phys_regs: 4096,
                 fp_phys_regs: 4096,
                 mispredict_penalty: 0,
@@ -656,6 +661,7 @@ impl SimConfig {
             ("lq_size", o.lq_size),
             ("sq_size", o.sq_size),
             ("store_buffer", o.store_buffer),
+            ("store_drain_width", o.store_drain_width),
             ("max_taken_per_cycle", o.max_taken_per_cycle),
         ] {
             need(v >= 1, format!("ooo.{k} must be >= 1"));

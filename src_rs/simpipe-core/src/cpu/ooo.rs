@@ -218,8 +218,11 @@ pub struct OooCore {
     unissued_stores: usize,
     lq: VecDeque<u64>,
     sq: VecDeque<u64>,
-    store_buf: VecDeque<Cycle>,
+    /// Committed stores waiting to write the L1D: (write done, address).
+    store_buf: VecDeque<(Cycle, MemInfo)>,
     sb_last: Cycle,
+    /// Stores started in cycle `sb_last` (at most `store_drain_width`).
+    sb_started: u32,
     rat: Vec<u64>,
     int_inflight: u32,
     fp_inflight: u32,
@@ -291,6 +294,7 @@ impl OooCore {
             sq: VecDeque::with_capacity(cfg.sq_size as usize),
             store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
             sb_last: 0,
+            sb_started: 0,
             rat: vec![NONE; MAX_ARCH_REGS],
             int_inflight: 0,
             fp_inflight: 0,
@@ -400,7 +404,7 @@ impl OooCore {
     fn commit(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
         let mut n = 0;
         let mut sb_full = false;
-        while let Some(&t) = self.store_buf.front() {
+        while let Some(&(t, _)) = self.store_buf.front() {
             if t <= now {
                 self.store_buf.pop_front();
             } else {
@@ -426,10 +430,18 @@ impl OooCore {
                 let e = self.entry(id);
                 let m = e.uop.mem.unwrap_or(MemInfo { addr: 0, size: 8 });
                 let pc = e.uop.pc;
-                let start = now.max(self.sb_last + 1);
-                self.sb_last = start;
+                // The store buffer writes up to `store_drain_width` stores
+                // to the L1D per cycle, in program order.
+                let start = if self.sb_last >= now && self.sb_started < self.cfg.store_drain_width.max(1) {
+                    self.sb_started += 1;
+                    self.sb_last
+                } else {
+                    self.sb_started = 1;
+                    self.sb_last = now.max(self.sb_last + 1);
+                    self.sb_last
+                };
                 let done = self.ports.store(mem, m.addr, pc, start);
-                self.store_buf.push_back(done);
+                self.store_buf.push_back((done, m));
             }
             self.head_id += 1;
             let e = &self.rob[(id & self.mask) as usize];
@@ -557,14 +569,25 @@ impl OooCore {
             // An atomic performs at the head once every older store has left
             // the store buffer (a locked RMW / AMO is a full barrier for
             // stores on x86-TSO and in common RISC-V implementations).
-            if class == OpClass::Atomic && self.store_buf.iter().any(|&t| t > now) {
+            if class == OpClass::Atomic && self.store_buf.iter().any(|&(t, _)| t > now) {
                 continue;
             }
             let mut fwd = NONE;
+            let mut sb_fwd = false;
             if is_load && class != OpClass::Atomic {
                 match self.disambiguate(id) {
                     Some(f) => fwd = f,
                     None => continue,
+                }
+                // No older store in the window: committed stores still in the
+                // store buffer forward their data, or block a partially
+                // overlapping load until they have written the L1D.
+                if fwd == NONE && !self.store_buf.is_empty() {
+                    match self.store_buffer_lookup(id, now) {
+                        Some(true) => sb_fwd = true,
+                        Some(false) => continue,
+                        None => {}
+                    }
                 }
             }
             let Some(lat) = self.fus.try_issue(class, now) else { continue };
@@ -578,6 +601,8 @@ impl OooCore {
                         // exists.
                         let sc = self.entry(fwd).complete;
                         (now + lat as u64 + self.cfg.store_forward_latency as u64).max(sc + 1)
+                    } else if sb_fwd {
+                        now + lat as u64 + self.cfg.store_forward_latency as u64
                     } else {
                         self.ports.load(mem, m.addr, uop.pc, now + lat as u64)
                     }
@@ -609,13 +634,16 @@ impl OooCore {
                 }
                 _ => now + lat as u64,
             };
+            let head = self.head_id;
             let e = self.entry_mut(id);
             e.issued = true;
             e.complete = complete;
             e.stages[3] = now;
             e.stages[4] = complete;
             if is_load {
-                e.fwd_from = fwd;
+                // A store-buffer forward is from a committed store, older
+                // than every store in the window.
+                e.fwd_from = if sb_fwd { head - 1 } else { fwd };
                 e.mem_lat = (complete - now) as u32;
                 if let Some(m) = uop.mem {
                     self.ld_index.add(m, id);
@@ -691,6 +719,19 @@ impl OooCore {
             // Partial overlap: wait for the store to drain.
             None
         }
+    }
+
+    /// Youngest committed store still in the store buffer that overlaps the
+    /// load: `Some(true)` if it covers the load (forward), `Some(false)` if it
+    /// overlaps only partially (wait until it has written the L1D), `None`
+    /// if there is none.
+    fn store_buffer_lookup(&self, load_id: u64, now: Cycle) -> Option<bool> {
+        let lm = self.entry(load_id).uop.mem.unwrap();
+        self.store_buf
+            .iter()
+            .rev()
+            .find(|&&(t, sm)| t > now && overlaps(sm.addr, sm.size, lm.addr, lm.size))
+            .map(|&(_, sm)| covers(sm.addr, sm.size, lm.addr, lm.size))
     }
 
     /// A store just resolved its address: find the oldest younger load that
@@ -1190,9 +1231,18 @@ impl OooCore {
         if let Some(&Reverse((c, _))) = self.wake_heap.peek() {
             t = t.min(c.max(now + 1));
         }
-        if let Some(&s) = self.store_buf.front() {
+        if let Some(&(s, _)) = self.store_buf.front() {
             if s > now {
                 t = t.min(s);
+            }
+        }
+        // A load blocked by a partially overlapping store-buffer entry
+        // retries when that entry (not necessarily the oldest) drains.
+        if self.ready_count > 0 {
+            for &(s, _) in &self.store_buf {
+                if s > now {
+                    t = t.min(s);
+                }
             }
         }
         if self.ready_count > 0 {
