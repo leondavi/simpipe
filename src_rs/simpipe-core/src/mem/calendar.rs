@@ -470,7 +470,7 @@ mod tests {
                 now += rng(&mut s) % 3;
                 cal.set_floor(now);
                 let at = now + rng(&mut s) % 100;
-                if rng(&mut s) % 2 == 0 {
+                if rng(&mut s).is_multiple_of(2) {
                     let l = 1 + (rng(&mut s) % 100) as u32;
                     assert_eq!(cal.reserve_span(at, l), r.reserve_span(at, l));
                 } else {
