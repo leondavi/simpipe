@@ -1923,6 +1923,22 @@ impl<'m> Tr<'m> {
         Opnd::V(r4)
     }
 
+    /// Number of set bits (SWAR; the ISA has no popc instruction).
+    fn popcount(&mut self, x: Opnd) -> Opnd {
+        let t = self.bin("shr.u32", x.clone(), Opnd::Imm(1));
+        let t = self.bin("and.u32", t, Opnd::Imm(0x5555_5555));
+        let v = self.bin("sub.u32", x, t);
+        let lo = self.bin("and.u32", v.clone(), Opnd::Imm(0x3333_3333));
+        let hi = self.bin("shr.u32", v, Opnd::Imm(2));
+        let hi = self.bin("and.u32", hi, Opnd::Imm(0x3333_3333));
+        let v = self.bin("add.u32", lo, hi);
+        let t = self.bin("shr.u32", v.clone(), Opnd::Imm(4));
+        let v = self.bin("add.u32", v, t);
+        let v = self.bin("and.u32", v, Opnd::Imm(0x0f0f_0f0f));
+        let v = self.bin("mul.u32", v, Opnd::Imm(0x0101_0101));
+        self.bin("shr.u32", v, Opnd::Imm(24))
+    }
+
     /// Floating-point remainder with the sign of `x` (OpenCL `fmod`, OpFRem).
     /// The residual x - trunc(x / y) * y is computed with one fma and then
     /// corrected by one |y| if the quotient was rounded up; the result is
@@ -1964,7 +1980,7 @@ impl<'m> Tr<'m> {
         // 32 bits: sign-extended for the signed forms, zero-extended otherwise.
         let int_sign = match num {
             141 | 142 | 149 | 156 | 158 | 160 => Some(true),
-            150 | 157 | 159 | 202 | 203 => Some(false),
+            150 | 151 | 152 | 157 | 159 | 166 | 202 | 203 => Some(false),
             _ => None,
         };
         let iw = match w.get(4) {
@@ -1974,8 +1990,8 @@ impl<'m> Tr<'m> {
             },
             None => 32,
         };
-        if iw > 32 && matches!(num, 160 | 203) {
-            return Err(self.e("mul_hi on 64-bit integers is not supported"));
+        if iw > 32 && matches!(num, 160 | 203 | 151 | 152 | 166) {
+            return Err(self.e(format!("{} on 64-bit integers is not supported", ocl_name(num))));
         }
         let mut args: Vec<Vec<Opnd>> = vec![];
         for a in &w[4..] {
@@ -2097,6 +2113,30 @@ impl<'m> Tr<'m> {
                 150 => {
                     let t = self.bin("max.u32", a(0), a(1));
                     self.bin("min.u32", t, a(2))
+                }
+                166 => self.popcount(a(0)),
+                151 => {
+                    // Smear the leading one to the right, then count the zeros
+                    // above it (on the zero-extended value, minus the bits the
+                    // narrow type does not have).
+                    let mut x = a(0);
+                    for sh in [1, 2, 4, 8, 16] {
+                        let t = self.bin("shr.u32", x.clone(), Opnd::Imm(sh));
+                        x = self.bin("or.u32", x, t);
+                    }
+                    let ones = self.popcount(x);
+                    self.bin("sub.u32", Opnd::Imm(iw.min(32)), ones)
+                }
+                152 => {
+                    // popcount((x & -x) - 1); a narrow zero gives its width.
+                    let mut x = a(0);
+                    if iw < 32 {
+                        x = self.bin("or.u32", x, Opnd::Imm(1 << iw));
+                    }
+                    let n = self.bin("sub.u32", Opnd::Imm(0), x.clone());
+                    let low = self.bin("and.u32", x, n);
+                    let m = self.bin("sub.u32", low, Opnd::Imm(1));
+                    self.popcount(m)
                 }
                 160 | 203 if iw < 32 => {
                     // The full product of normalized narrow operands fits in

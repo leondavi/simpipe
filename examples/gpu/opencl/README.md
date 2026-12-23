@@ -92,7 +92,7 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 | Arithmetic | integer and float operators, ordered and unordered comparisons (`isnan`, `isordered`, `isunordered`, `islessgreater`), `?:`, bitwise operators, shifts, conversions, `as_T` reinterpretation |
 | Conversions | implicit and `convert_T`, including `_sat` and `_rte/_rtz/_rtp/_rtn` from float to integer |
 | Math | `sqrt`, `rsqrt`, `fabs`, `fmin`, `fmax`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, `floor`, `ceil`, `trunc`, `rint`, `round`, `clamp`, `mix`, `copysign`, `fmod`, plus their `native_` and `half_` variants |
-| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff` (also on `char` and `short`) |
+| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff`, `clz`, `ctz`, `popcount` (also on `char` and `short`) |
 | Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
 | Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
 | Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `mem_fence` |
@@ -109,7 +109,7 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
   `__local` memory, or arrays that the compiler can keep in registers.
 - `__constant` program-scope arrays and `__local` pointer kernel arguments.
 - Images, samplers, `printf`, generic address-space pointers (OpenCL 2.0),
-  calls that cannot be inlined, and `clz`, `popcount`, `rotate`, `add_sat`.
+  calls that cannot be inlined, and `rotate`, `add_sat`.
 
 Approximations to keep in mind:
 
