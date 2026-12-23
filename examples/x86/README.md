@@ -59,7 +59,9 @@ useful when you add new programs.
   Their entry point is `_start` or `main`. When the entry is `main`,
   returning from it exits the program with `main`'s return value.
 * The x86 frontend is a research tool. It covers the 64-bit integer ISA,
-  SSE/SSE2 and string instructions. x87, AVX and system instructions are
-  reported as `Unsupported`. musl's `printf("%f")` uses x87 (`long
-  double`), so avoid floating-point formatting in hosted programs, or
-  format numbers yourself as `sp_putf` does.
+  SSE/SSE2 (with every MXCSR mode), the x87 FPU and string instructions.
+  musl's `printf("%f")`, `strtod` and C++ stream formatting use x87
+  `long double` arithmetic and run exactly. The x87 transcendentals (`fsin`,
+  `fyl2x`, `f2xm1`...), MMX, AVX and system instructions are reported as
+  `Unsupported`; musl's `long double` math functions `expl`, `logl`, `powl`
+  and the like use those transcendentals.

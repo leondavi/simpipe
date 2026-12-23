@@ -36,6 +36,7 @@ fn ptr(sz: u8) -> &'static str {
         4 => "dword ptr ",
         8 => "qword ptr ",
         16 => "xmmword ptr ",
+        10 => "tbyte ptr ",
         _ => "",
     }
 }
@@ -258,8 +259,9 @@ pub fn format(i: &Inst, pc: u64) -> String {
         Op::CvtF2F { to_dbl } => {
             format!("{} {}, {}", if to_dbl { "cvtss2sd" } else { "cvtsd2ss" }, opnd(&i.dst, sz), opnd(&i.src, sz))
         }
-        Op::Ucomi { dbl } => {
-            format!("ucomis{} {}, {}", if dbl { "d" } else { "s" }, opnd(&i.dst, sz), opnd(&i.src, sz))
+        Op::Ucomi { dbl, signal } => {
+            let u = if signal { "" } else { "u" };
+            format!("{u}comis{} {}, {}", if dbl { "d" } else { "s" }, opnd(&i.dst, sz), opnd(&i.src, sz))
         }
         Op::Padd(l) => format!("padd{} {}, {}", sfx(l), opnd(&i.dst, 16), opnd(&i.src, 16)),
         Op::Psub(l) => format!("psub{} {}, {}", sfx(l), opnd(&i.dst, 16), opnd(&i.src, 16)),
@@ -342,6 +344,16 @@ pub fn format(i: &Inst, pc: u64) -> String {
         ),
         Op::Pextrw => format!("pextrw {}, {}, {}", opnd(&i.dst, 4), opnd(&i.src, 16), opnd(&i.src2, 1)),
         Op::CmpxchgWide => one(if sz == 16 { "cmpxchg16b" } else { "cmpxchg8b" }, &i.dst),
+        Op::X87 { esc, modrm } => {
+            let m = i.src.mem().map(|m| mem(m, if sz > 10 { 0 } else { sz })).unwrap_or_default();
+            super::x87::disasm(esc, modrm, &m)
+        }
+        Op::Fwait => "fwait".into(),
+        Op::Fxsave { store } => {
+            let name = if store { "fxsave" } else { "fxrstor" };
+            let m = if store { &i.dst } else { &i.src };
+            format!("{name}{} {}", if i.size2 == 8 { "64" } else { "" }, opnd(m, 0))
+        }
     };
     format!("{lock}{rep}{body}")
 }

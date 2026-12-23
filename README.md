@@ -471,7 +471,12 @@ These are listed so results are interpreted correctly:
   and no shared memory between cores.
 - **RISC-V floating point:** arithmetic uses round-to-nearest-even;
   conversions honour every rounding mode. The inexact flag is approximate.
-- **x86-64:** no x87, AVX or SSE3+ opcodes. The decoder front end (uop cache,
+- **x86-64:** no MMX, AVX or SSE3+ opcodes. The x87 FPU is modelled exactly
+  except its transcendental instructions (`fsin`, `fcos`, `fsincos`, `fptan`,
+  `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`) and BCD loads/stores, so `long double`
+  functions built on them (musl's `expl`, `logl`, `powl`, `atan2l`...) stop
+  with an `Unsupported` error. Unmasked x87/SSE exceptions stop the simulation
+  (signal delivery is not modelled). The decoder front end (uop cache,
   macro-fusion) is simplified to fetch/decode width parameters.
 - **GPU:** instruction fetch is ideal, there is no constant cache, it uses a
   classic SIMT stack, and it has a single L2 without an interconnect model.

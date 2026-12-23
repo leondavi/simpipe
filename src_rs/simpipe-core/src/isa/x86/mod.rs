@@ -1,7 +1,8 @@
 //! x86-64 functional frontend (research-grade, 64-bit user mode).
 //!
 //! The emulator executes Linux user-mode x86-64 code (integer ISA, common
-//! SSE/SSE2 scalar and packed operations, string instructions) and cracks
+//! SSE/SSE2 scalar and packed operations under every MXCSR mode, the x87
+//! FPU except its transcendentals, string instructions) and cracks
 //! every CISC instruction into RISC-like micro-ops the way a modern x86
 //! decoder does, so the out-of-order model sees a realistic uop stream:
 //!
@@ -23,10 +24,14 @@
 //! * `lock` RMW, `xchg r,m`     → 1 Atomic uop (like a RISC-V AMO)
 //!
 //! Unified register numbering: RAX..R15 = 0..15, RFLAGS = 16,
-//! XMM0..XMM15 = 32..47, internal temporaries = 64..71.
+//! XMM0..XMM15 = 32..47, x87 registers = 48..55 (renamed stack slots, see
+//! [`x87`]), x87 status/control = 56, internal temporaries = 64..71.
 
 pub mod decode;
 pub mod disasm;
+pub mod f80;
+mod sse;
+mod x87;
 
 use crate::isa::{Frontend, RegValue};
 use crate::loader::LoadedImage;
@@ -55,6 +60,8 @@ const ARITH_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
 
 const DCACHE_SIZE: usize = 4096;
 const MXCSR_RESET: u32 = 0x1f80;
+/// Writable MXCSR bits (DAZ included).
+const MXCSR_MASK: u32 = 0xffff;
 
 pub const GPR_NAMES: [&str; 16] =
     ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
@@ -208,6 +215,8 @@ pub struct X86Frontend {
     dc_inst: Vec<Inst>,
     tsc: u64,
     pub mxcsr: u32,
+    /// x87 FPU state.
+    pub fpu: x87::X87,
     /// Effective address of the current instruction's explicit memory
     /// operand, computed before any of its register writes.
     cur_ea: u64,
@@ -244,6 +253,7 @@ impl X86Frontend {
             dc_inst: vec![nop; DCACHE_SIZE],
             tsc: 0,
             mxcsr: MXCSR_RESET,
+            fpu: x87::X87::default(),
             cur_ea: 0,
         }
     }
@@ -718,6 +728,26 @@ impl X86Frontend {
         if let Some(num) = self.env.take_strict_error() {
             return Err(SimError::Unsupported { pc: self.rip, what: format!("syscall {num}") });
         }
+        Ok(())
+    }
+
+    /// Write MXCSR (reserved bits already checked). Every mode is modelled:
+    /// rounding control, exception masks, flush-to-zero and DAZ.
+    fn set_mxcsr(&mut self, v: u32, _pc: u64) -> SimResult<()> {
+        self.mxcsr = v;
+        Ok(())
+    }
+
+    /// Record the SSE exception flags an instruction raised; an unmasked one
+    /// is a SIMD floating-point exception (#XM), which stops the simulation.
+    fn sse_flags(&mut self, flags: u16, pc: u64) -> SimResult<()> {
+        let unmasked = flags as u32 & !(self.mxcsr >> 7) & 0x3f;
+        if unmasked != 0 {
+            return Err(SimError::Other(format!(
+                "x86 SIMD floating-point exception (#XM, MXCSR flags {unmasked:#x}) at pc 0x{pc:x}; signal delivery is not modelled"
+            )));
+        }
+        self.mxcsr |= flags as u32 & 0x3f;
         Ok(())
     }
 
@@ -1402,9 +1432,10 @@ impl X86Frontend {
             }
             Op::Cpuid => {
                 let leaf = self.gpr[0] as u32;
-                // Only features the model implements are advertised. x87 (FPU),
-                // MMX and FXSR stay set: they are architectural in x86-64 and
-                // runtimes assume them; executing one fails with a clear error.
+                // Only features the model implements are advertised: x87 (FPU,
+                // with CMOV's fcmov), FXSR and SSE/SSE2 are implemented. MMX
+                // stays set because it is architectural in x86-64 and runtimes
+                // assume it; executing an MMX instruction fails with a clear error.
                 let (a, b, c, d) = match leaf {
                     0 => (1u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32), // "GenuineIntel"-style
                     // family 6: FPU TSC CX8 CMOV MMX FXSR SSE SSE2 (edx), CX16 POPCNT (ecx); no SSE3+.
@@ -1445,21 +1476,19 @@ impl X86Frontend {
                     e.uop(Store, &ar, &[]).mem = Some(MemInfo { addr: a, size: s });
                 } else {
                     let v = self.read(mo, 4) as u32;
-                    if v & !0xffff != 0 {
+                    if v & !MXCSR_MASK != 0 {
                         return Err(SimError::Other(format!("x86 #GP: reserved MXCSR bits {v:#x} at pc 0x{pc:x}")));
                     }
-                    // Only round-to-nearest with all exceptions masked and no
-                    // FTZ/DAZ is modelled; the sticky flags are kept as written.
-                    if v & 0xffc0 != MXCSR_RESET {
-                        return Err(SimError::Unsupported { pc, what: format!("MXCSR mode {v:#x}") });
-                    }
-                    self.mxcsr = v;
+                    self.set_mxcsr(v, pc)?;
                     e.uop(Load, &addr_regs(&m), &[]).mem = Some(MemInfo { addr: a, size: s });
                 }
             }
             Op::Movs | Op::Stos | Op::Lods | Op::Cmps | Op::Scas => {
                 self.exec_string(i, pc, next, e);
             }
+            Op::X87 { esc, modrm } => self.exec_x87(i, pc, esc, modrm, e)?,
+            Op::Fwait => self.exec_fwait(pc, e)?,
+            Op::Fxsave { store } => self.exec_fxsave(i, pc, store, e)?,
             Op::Cld | Op::Std | Op::Clc | Op::Stc | Op::Cmc => {
                 match i.op {
                     Op::Cld => self.rflags &= !DF,
@@ -1526,20 +1555,16 @@ impl X86Frontend {
                 } else {
                     4
                 };
+                let (w, lm) = if dbl { (64, u64::MAX as u128) } else { (32, u32::MAX as u128) };
+                let mut mx = sse::Mx::new(self.mxcsr);
                 let mut r = a;
                 for l in 0..lanes {
-                    if dbl {
-                        let x = f64::from_bits((a >> (64 * l)) as u64);
-                        let y = f64::from_bits((b >> (64 * l)) as u64);
-                        let z = sse_f64(op, x, y);
-                        r = (r & !((u64::MAX as u128) << (64 * l))) | ((z.to_bits() as u128) << (64 * l));
-                    } else {
-                        let x = f32::from_bits((a >> (32 * l)) as u32);
-                        let y = f32::from_bits((b >> (32 * l)) as u32);
-                        let z = sse_f32(op, x, y);
-                        r = (r & !((u32::MAX as u128) << (32 * l))) | ((z.to_bits() as u128) << (32 * l));
-                    }
+                    let x = ((a >> (w * l)) & lm) as u64;
+                    let y = ((b >> (w * l)) & lm) as u64;
+                    let z = sse::arith(op, x, y, dbl, &mut mx) as u128;
+                    r = (r & !(lm << (w * l))) | ((z & lm) << (w * l));
                 }
+                self.sse_flags(mx.flags, pc)?;
                 self.write128(&i.dst, r);
                 let class = match op {
                     0 | 2 | 5 | 6 => FpAdd,
@@ -1559,11 +1584,11 @@ impl X86Frontend {
             Op::CvtSi2F { dbl } => {
                 let v = sext(self.read(&i.src, i.size2), i.size2);
                 let a = self.read128(&i.dst);
-                let r = if dbl {
-                    (a & !(u64::MAX as u128)) | (v as f64).to_bits() as u128
-                } else {
-                    (a & !(u32::MAX as u128)) | (v as f32).to_bits() as u128
-                };
+                let mut mx = sse::Mx::new(self.mxcsr);
+                let z = sse::from_int(v, dbl, &mut mx) as u128;
+                self.sse_flags(mx.flags, pc)?;
+                let lm: u128 = if dbl { u64::MAX as u128 } else { u32::MAX as u128 };
+                let r = (a & !lm) | z;
                 self.write128(&i.dst, r);
                 let d = op_reg(&i.dst);
                 if let Some((m, a, s)) = self.mem_of(&i.src, i.size2) {
@@ -1573,15 +1598,10 @@ impl X86Frontend {
                 }
             }
             Op::CvtF2Si { dbl, trunc } => {
-                let x = if dbl {
-                    f64::from_bits(self.read(&i.src, 8))
-                } else {
-                    f32::from_bits(self.read(&i.src, 4) as u32) as f64
-                };
-                let x = if trunc { x.trunc() } else { x.round_ties_even() };
-                let indefinite = if sz == 8 { 1u64 << 63 } else { 1u64 << 31 };
-                let lim = if sz == 8 { 9.223_372_036_854_776e18 } else { 2_147_483_648.0 };
-                let r = if x.is_nan() || x >= lim || x < -lim { indefinite } else { (x as i64) as u64 & mask(sz) };
+                let x = self.read(&i.src, if dbl { 8 } else { 4 });
+                let mut mx = sse::Mx::new(self.mxcsr);
+                let r = sse::to_int(x, dbl, trunc, sz as u32 * 8, &mut mx);
+                self.sse_flags(mx.flags, pc)?;
                 self.write(&i.dst, sz, r);
                 if let Some((m, a, s)) = self.mem_of(&i.src, i.size2) {
                     Self::crack(e, FpCvt, Role::Read, Some((&m, a, s)), &[], &[op_reg(&i.dst)]);
@@ -1591,33 +1611,25 @@ impl X86Frontend {
             }
             Op::CvtF2F { to_dbl } => {
                 let a = self.read128(&i.dst);
-                let r = if to_dbl {
-                    let x = f32::from_bits(self.read(&i.src, 4) as u32) as f64;
-                    (a & !(u64::MAX as u128)) | x.to_bits() as u128
-                } else {
-                    let x = f64::from_bits(self.read(&i.src, 8)) as f32;
-                    (a & !(u32::MAX as u128)) | x.to_bits() as u128
-                };
-                self.write128(&i.dst, r);
+                let x = self.read(&i.src, if to_dbl { 4 } else { 8 });
+                let mut mx = sse::Mx::new(self.mxcsr);
+                let z = sse::convert(x, to_dbl, &mut mx) as u128;
+                self.sse_flags(mx.flags, pc)?;
+                let lm: u128 = if to_dbl { u64::MAX as u128 } else { u32::MAX as u128 };
+                self.write128(&i.dst, (a & !lm) | z);
                 self.crack_xmm(e, FpCvt, i, if to_dbl { 4 } else { 8 });
             }
-            Op::Ucomi { dbl } => {
-                let (x, y) = if dbl {
-                    (f64::from_bits(self.read(&i.dst, 8)), f64::from_bits(self.read(&i.src, 8)))
-                } else {
-                    (
-                        f32::from_bits(self.read(&i.dst, 4) as u32) as f64,
-                        f32::from_bits(self.read(&i.src, 4) as u32) as f64,
-                    )
-                };
-                let f = if x.is_nan() || y.is_nan() {
-                    ZF | PF | CF
-                } else if x > y {
-                    0
-                } else if x < y {
-                    CF
-                } else {
-                    ZF
+            Op::Ucomi { dbl, signal } => {
+                let w = if dbl { 8 } else { 4 };
+                let (x, y) = (self.read(&i.dst, w), self.read(&i.src, w));
+                let mut mx = sse::Mx::new(self.mxcsr);
+                let c = sse::compare(x, y, dbl, signal, &mut mx);
+                self.sse_flags(mx.flags, pc)?;
+                let f = match c {
+                    f80::Cmp::Unordered => ZF | PF | CF,
+                    f80::Cmp::Greater => 0,
+                    f80::Cmp::Less => CF,
+                    f80::Cmp::Equal => ZF,
                 };
                 self.set_flags(ARITH_FLAGS, f);
                 let d = op_reg(&i.dst);
@@ -1809,42 +1821,25 @@ impl X86Frontend {
                 // cvtdq2pd and cvtps2pd read only 64 bits (m64).
                 let half = matches!(k, 0 | 6);
                 let b = if half && i.src.is_mem() { self.read(&i.src, 8) as u128 } else { self.read128(&i.src) };
-                let d32 = |v: u128, n: u32| (v >> (32 * n)) as u32;
+                let d32 = |v: u128, n: u32| (v >> (32 * n)) as u32 as u64;
                 let d64 = |v: u128, n: u32| (v >> (64 * n)) as u64;
-                let to_i32 = |x: f64, trunc: bool| -> u32 {
-                    let x = if trunc { x.trunc() } else { x.round_ties_even() };
-                    if x.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&x) {
-                        0x8000_0000
-                    } else {
-                        x as i32 as u32
-                    }
-                };
+                let mut mx = sse::Mx::new(self.mxcsr);
+                let mx = &mut mx;
                 let r: u128 = match k {
-                    0 => {
-                        let x = d32(b, 0) as i32 as f64;
-                        let y = d32(b, 1) as i32 as f64;
-                        x.to_bits() as u128 | ((y.to_bits() as u128) << 64)
-                    }
-                    1 | 2 => {
-                        let x = to_i32(f64::from_bits(d64(b, 0)), k == 1);
-                        let y = to_i32(f64::from_bits(d64(b, 1)), k == 1);
-                        x as u128 | ((y as u128) << 32)
-                    }
-                    3 => (0..4).fold(0u128, |acc, n| acc | (((d32(b, n) as i32 as f32).to_bits() as u128) << (32 * n))),
-                    4 | 5 => (0..4).fold(0u128, |acc, n| {
-                        acc | ((to_i32(f32::from_bits(d32(b, n)) as f64, k == 4) as u128) << (32 * n))
+                    0 => (0..2)
+                        .fold(0, |acc, n| acc | (sse::from_int(d32(b, n) as i32 as i64, true, mx) as u128) << (64 * n)),
+                    1 | 2 => (0..2)
+                        .fold(0, |acc, n| acc | (sse::to_int(d64(b, n), true, k == 1, 32, mx) as u128) << (32 * n)),
+                    3 => (0..4).fold(0, |acc, n| {
+                        acc | (sse::from_int(d32(b, n) as i32 as i64, false, mx) as u128) << (32 * n)
                     }),
-                    6 => {
-                        let x = f32::from_bits(d32(b, 0)) as f64;
-                        let y = f32::from_bits(d32(b, 1)) as f64;
-                        x.to_bits() as u128 | ((y.to_bits() as u128) << 64)
-                    }
-                    _ => {
-                        let x = f64::from_bits(d64(b, 0)) as f32;
-                        let y = f64::from_bits(d64(b, 1)) as f32;
-                        x.to_bits() as u128 | ((y.to_bits() as u128) << 32)
-                    }
+                    4 | 5 => (0..4)
+                        .fold(0, |acc, n| acc | (sse::to_int(d32(b, n), false, k == 4, 32, mx) as u128) << (32 * n)),
+                    6 => (0..2).fold(0, |acc, n| acc | (sse::convert(d32(b, n), true, mx) as u128) << (64 * n)),
+                    _ => (0..2).fold(0, |acc, n| acc | (sse::convert(d64(b, n), false, mx) as u128) << (32 * n)),
                 };
+                let flags = mx.flags;
+                self.sse_flags(flags, pc)?;
                 self.write128(&i.dst, r);
                 let d = op_reg(&i.dst);
                 if let Some((m, a, s)) = self.mem_of(&i.src, if half { 8 } else { 16 }) {
@@ -1867,26 +1862,28 @@ impl X86Frontend {
                     (true, false) => (4, 32),
                 };
                 let lm: u128 = if w == 64 { u64::MAX as u128 } else { u32::MAX as u128 };
+                let mut mx = sse::Mx::new(self.mxcsr);
                 let mut r = a;
                 for l in 0..lanes {
-                    let (x, y) = if dbl {
-                        (f64::from_bits((a >> (64 * l)) as u64), f64::from_bits((b >> (64 * l)) as u64))
-                    } else {
-                        (f32::from_bits((a >> (32 * l)) as u32) as f64, f32::from_bits((b >> (32 * l)) as u32) as f64)
-                    };
-                    let un = x.is_nan() || y.is_nan();
-                    let t = match pred {
-                        0 => x == y,
-                        1 => x < y,
-                        2 => x <= y,
+                    let x = ((a >> (w * l)) & lm) as u64;
+                    let y = ((b >> (w * l)) & lm) as u64;
+                    // lt, le, nlt and nle signal on quiet NaNs.
+                    let signal = matches!(pred & 7, 1 | 2 | 5 | 6);
+                    let c = sse::compare(x, y, dbl, signal, &mut mx);
+                    let (lt, eq, un) = (c == f80::Cmp::Less, c == f80::Cmp::Equal, c == f80::Cmp::Unordered);
+                    let t = match pred & 7 {
+                        0 => eq,
+                        1 => lt,
+                        2 => lt || eq,
                         3 => un,
-                        4 => x != y,
-                        5 => un || x >= y, // nlt
-                        6 => un || x > y,  // nle
+                        4 => !eq,
+                        5 => !lt,
+                        6 => !(lt || eq),
                         _ => !un,
                     };
                     r = (r & !(lm << (w * l))) | if t { lm << (w * l) } else { 0 };
                 }
+                self.sse_flags(mx.flags, pc)?;
                 self.write128(&i.dst, r);
                 let msz = if packed {
                     16
@@ -2160,96 +2157,6 @@ impl X86Frontend {
     }
 }
 
-/// x86 NaN result of an SSE arithmetic op (`op` as in [`sse_f64`]) whose
-/// host result was NaN: the first NaN operand quietened (the destination
-/// before the source; sqrt has only the source), else the default NaN,
-/// which on x86 has the sign bit set.
-#[inline]
-fn sse_nan(op: u8, x: u64, y: u64, x_nan: bool, y_nan: bool, quiet: u64, default: u64) -> u64 {
-    if op != 4 && x_nan {
-        x | quiet
-    } else if y_nan {
-        y | quiet
-    } else {
-        default
-    }
-}
-
-#[inline]
-fn sse_f64(op: u8, x: f64, y: f64) -> f64 {
-    let r = match op {
-        0 => x + y,
-        1 => x * y,
-        2 => x - y,
-        3 => x / y,
-        4 => y.sqrt(),
-        _ => return sse_minmax_f64(op, x, y),
-    };
-    if r.is_nan() {
-        f64::from_bits(sse_nan(op, x.to_bits(), y.to_bits(), x.is_nan(), y.is_nan(), 1 << 51, 0xfff8 << 48))
-    } else {
-        r
-    }
-}
-
-#[inline]
-fn sse_minmax_f64(op: u8, x: f64, y: f64) -> f64 {
-    match op {
-        5 => {
-            if x < y {
-                x
-            } else {
-                y
-            }
-        }
-        _ => {
-            if x > y {
-                x
-            } else {
-                y
-            }
-        }
-    }
-}
-
-#[inline]
-fn sse_f32(op: u8, x: f32, y: f32) -> f32 {
-    let r = match op {
-        0 => x + y,
-        1 => x * y,
-        2 => x - y,
-        3 => x / y,
-        4 => y.sqrt(),
-        _ => return sse_minmax_f32(op, x, y),
-    };
-    if r.is_nan() {
-        let n = sse_nan(op, x.to_bits() as u64, y.to_bits() as u64, x.is_nan(), y.is_nan(), 1 << 22, 0xffc0_0000);
-        f32::from_bits(n as u32)
-    } else {
-        r
-    }
-}
-
-#[inline]
-fn sse_minmax_f32(op: u8, x: f32, y: f32) -> f32 {
-    match op {
-        5 => {
-            if x < y {
-                x
-            } else {
-                y
-            }
-        }
-        _ => {
-            if x > y {
-                x
-            } else {
-                y
-            }
-        }
-    }
-}
-
 impl Frontend for X86Frontend {
     fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
         self.env.unknown_syscalls().clone()
@@ -2331,6 +2238,8 @@ impl Frontend for X86Frontend {
             0..=15 => GPR_NAMES[r as usize].to_string(),
             16 => "rflags".into(),
             32..=47 => format!("xmm{}", r - 32),
+            48..=55 => format!("fpr{}", r - 48),
+            56 => "fpsw".into(),
             64..=71 => format!("tmp{}", r - 64),
             _ => format!("r{r}"),
         }
