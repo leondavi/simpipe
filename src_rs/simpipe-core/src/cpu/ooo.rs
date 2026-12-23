@@ -73,6 +73,9 @@ struct Entry {
     ready_at: Cycle,
     waiters: [u64; NWAIT],
     nwait: u8,
+    /// Conditional branch macro-fused with the flag-setting instruction
+    /// before it: the pair uses one rename and one commit slot.
+    fused: bool,
 }
 
 impl Entry {
@@ -92,6 +95,7 @@ impl Entry {
             ready_at: 0,
             waiters: [0; NWAIT],
             nwait: 0,
+            fused: false,
         }
     }
 }
@@ -413,6 +417,7 @@ impl OooCore {
     // ------------------------------------------------------------- commit
     fn commit(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
         let mut n = 0;
+        let mut slots = 0;
         let mut sb_full = false;
         while let Some(&(t, _)) = self.store_buf.front() {
             if t <= now {
@@ -421,8 +426,13 @@ impl OooCore {
                 break;
             }
         }
-        while n < self.cfg.commit_width as usize && self.head_id < self.next_id {
+        while self.head_id < self.next_id {
             let id = self.head_id;
+            // A fused branch retires in the slot of the instruction before it.
+            let fused = self.entry(id).fused && n > 0;
+            if slots >= self.cfg.commit_width as usize && !fused {
+                break;
+            }
             let (issued, complete, is_store) = {
                 let e = self.entry(id);
                 // An atomic performed its write at the head (see `issue`).
@@ -502,6 +512,9 @@ impl OooCore {
                 self.pipeview.push(id, self.thread.tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
             }
             n += 1;
+            if !fused {
+                slots += 1;
+            }
         }
         if n > 0 {
             self.last_commit = now;
@@ -877,11 +890,13 @@ impl OooCore {
     }
 
     // ------------------------------------------------------------- rename
-    /// Returns (dispatched, blocked by a backend resource).
+    /// Returns (rename slots used, blocked by a backend resource).
     fn rename(&mut self, now: Cycle) -> (usize, bool) {
         let mut n = 0;
         let mut backend_block = false;
-        while n < self.cfg.rename_width as usize {
+        // The next micro-op is a branch fused with the one just renamed.
+        let mut fuse_next = false;
+        while n < self.cfg.rename_width as usize || fuse_next {
             let Some(f) = self.fetch_q.front() else { break };
             if f.ready > now {
                 break;
@@ -1032,9 +1047,41 @@ impl OooCore {
             if f.mispredicted {
                 self.fetch_block_on = id;
             }
-            n += 1;
+            if fuse_next {
+                self.entry_mut(id).fused = true;
+                fuse_next = false;
+            } else {
+                n += 1;
+                fuse_next = self.cfg.macro_fusion && self.fuses_with_next(&u, now);
+            }
         }
         (n, backend_block)
+    }
+
+    /// x86 macro-fusion: a single-micro-op ALU instruction that sets the
+    /// flags (cmp, test, add, sub, and, inc, dec ...) followed by a
+    /// conditional branch on them decodes, renames and retires as one
+    /// micro-op, as on Intel and AMD cores. RISC-V needs no fusion here:
+    /// compare-and-branch is already one instruction.
+    fn fuses_with_next(&self, u: &MicroOp, now: Cycle) -> bool {
+        let flags = self.flags_reg;
+        if flags == REG_NONE
+            || u.class != OpClass::IntAlu
+            || !(u.first_uop() && u.last_uop)
+            || u.mem.is_some()
+            || !u.dsts.contains(&flags)
+        {
+            return false;
+        }
+        self.fetch_q.front().is_some_and(|f| {
+            let b = &f.uop;
+            f.ready <= now
+                && b.class == OpClass::Branch
+                && b.first_uop()
+                && b.last_uop
+                && b.branch.is_some_and(|i| i.kind == BranchKind::Cond)
+                && b.srcs.contains(&flags)
+        })
     }
 
     // -------------------------------------------------------------- fetch

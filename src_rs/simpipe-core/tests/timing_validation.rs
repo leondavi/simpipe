@@ -1391,3 +1391,25 @@ fn coarse_threads_share_the_core_with_a_quantum() {
     let loss = 1.0 - (paid[0] + paid[1]) / (fair[0] + fair[1]);
     assert!(loss > 0.01 && loss < 0.02, "switch penalty costs {loss}");
 }
+
+/// x86 macro-fusion: `dec ecx; jnz` renames and retires as one micro-op.
+/// A rename-bound loop of 12 `inc` + `dec` + `jnz` (14 micro-ops) on a
+/// 4-wide renamer takes 13 / 4 cycles per iteration with fusion and 14 / 4
+/// without (2000 iterations).
+#[test]
+fn x86_macro_fusion_saves_a_rename_slot() {
+    let per_iter = |fusion: bool| {
+        let mut cfg = preset("ooo-large").unwrap();
+        cfg.mem.perfect = true;
+        cfg.ooo.rename_width = 4;
+        cfg.ooo.fus[0].count = 8;
+        cfg.ooo.macro_fusion = fusion;
+        let st = run_x86(cfg, X86_INC);
+        (st.cycles as f64, st.cores[0].uops)
+    };
+    let (on, uops_on) = per_iter(true);
+    let (off, uops_off) = per_iter(false);
+    assert_eq!(uops_on, uops_off, "fusion changes slots, not micro-ops");
+    assert!((on / 2000.0 - 3.25).abs() < 0.05, "fused: {} cycles per iteration", on / 2000.0);
+    assert!((off / 2000.0 - 3.5).abs() < 0.05, "unfused: {} cycles per iteration", off / 2000.0);
+}

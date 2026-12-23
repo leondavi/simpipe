@@ -126,6 +126,9 @@ pub struct OooConfig {
     pub decode_redirect_penalty: u32,
     pub mem_dep: MemDepPolicy,
     pub store_forward_latency: u32,
+    /// x86: fuse a flag-setting ALU instruction with the conditional branch
+    /// that follows it into one rename and commit slot.
+    pub macro_fusion: bool,
     pub fus: Vec<FuPool>,
 }
 
@@ -157,6 +160,7 @@ impl Default for OooConfig {
             // Store-to-load forwarding latency after address generation; about
             // the L1D hit latency, as on contemporary cores.
             store_forward_latency: 4,
+            macro_fusion: true,
             fus: default_fus(4, 1, 2, 2, 1),
         }
     }
