@@ -9,7 +9,7 @@
 //! kernels fast to simulate.
 
 use super::asm::Kernel;
-use super::config::{GpuConfig, SchedPolicy};
+use super::config::{ExecModel, GpuConfig, SchedPolicy};
 use super::isa::*;
 use super::stats::*;
 use crate::mem::{AccessKind, GuestMemory, MemSystem};
@@ -19,6 +19,11 @@ use std::sync::Mutex;
 /// Memory-coalescing segment size (bytes).
 const COALESCE_BYTES: u64 = 128;
 use crate::types::{SimError, SimResult};
+
+// Execution-model front ends (ITS, MIMD) and their statistics.
+mod its;
+mod mimd;
+mod models;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -47,6 +52,8 @@ struct Warp {
     /// Lower bound on the next cycle this warp can issue (from its last check).
     wake: u64,
     wreason: Option<Reason>,
+    /// Execution-model state (unused under SIMT).
+    x: models::WarpExt,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +112,8 @@ struct Sm {
     op_lines: Vec<(u64, u64)>,
     /// Result of this cycle when it was simulated by a worker thread.
     outcome: Option<SimResult<(u32, u64, StallBreakdown)>>,
+    /// Execution-model statistics and state.
+    mx: models::ModelState,
 }
 
 /// Per-SM instruction counters; field names match [`LaunchStats`].
@@ -192,6 +201,9 @@ struct Ctx<'c> {
     grid: [u32; 3],
     block: [u32; 3],
     ws: usize,
+    /// Warp size seen by `%laneid`, `%warpsize` and warp collectives (the
+    /// configured warp size; differs from `ws` only under MIMD).
+    lws: u32,
     /// Blocks remain to be dispatched.
     more_blocks: bool,
 }
@@ -283,6 +295,7 @@ pub(crate) struct Engine<'a> {
     blocks_per_sm: u32,
     age: u64,
     stats: LaunchStats,
+    lws: u32,
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
@@ -358,6 +371,7 @@ fn gather(w: &Warp, o: &Operand, mask: u64, ws: usize, sp: &Specials, out: &mut 
 struct Specials {
     wib: u32,
     ws: u32,
+    lws: u32,
     block: [u32; 3],
     grid: [u32; 3],
     ctaid: [u32; 3],
@@ -377,11 +391,11 @@ impl Specials {
             Sreg::Ntid(d) => self.block[d as usize],
             Sreg::Ctaid(d) => self.ctaid[d as usize],
             Sreg::Nctaid(d) => self.grid[d as usize],
-            Sreg::LaneId => lane as u32,
+            Sreg::LaneId => lin % self.lws,
             Sreg::WarpId => self.warp_slot,
             Sreg::SmId => self.sm,
             Sreg::Clock => self.clock,
-            Sreg::WarpSize => self.ws,
+            Sreg::WarpSize => self.lws,
         }
     }
 }
@@ -564,6 +578,29 @@ fn atom_apply(op: AtomOp, ty: Ty, old: u32, bv: u32, cv: u32) -> u32 {
     }
 }
 
+/// Source lane of a shuffle for `lane` with operand `bv` (out of range or
+/// inactive sources return the lane's own value).
+#[inline]
+fn shfl_source(mode: ShflMode, lane: i64, bv: i64, ws: i64) -> i64 {
+    match mode {
+        ShflMode::Idx => bv.rem_euclid(ws),
+        ShflMode::Up => lane - bv,
+        ShflMode::Down => lane + bv,
+        ShflMode::Xor => lane ^ bv,
+    }
+}
+
+/// Result of `vote.any` / `vote.all` given the lanes whose predicate is true
+/// (`pv`) among the active lanes (`gmask`).
+#[inline]
+fn vote_any_all(mode: VoteMode, pv: u64, gmask: u64) -> bool {
+    if mode == VoteMode::Any {
+        pv != 0
+    } else {
+        pv == gmask
+    }
+}
+
 #[inline]
 fn advance(stack: &mut Vec<Entry>) {
     if let Some(top) = stack.last_mut() {
@@ -653,6 +690,7 @@ impl<'a> Engine<'a> {
                     op_lanes: Vec::new(),
                     op_lines: Vec::new(),
                     outcome: None,
+                    mx: models::ModelState::new(nsched, ws),
                 }
             })
             .collect();
@@ -689,7 +727,14 @@ impl<'a> Engine<'a> {
             blocks_per_sm: bps,
             age: 0,
             stats,
+            lws: cfg.warp_size,
         })
+    }
+
+    /// Warp size of `%laneid`, `%warpsize` and warp collectives, when it
+    /// differs from the simulated one (MIMD simulates one-thread warps).
+    pub(crate) fn set_logical_warp(&mut self, lws: u32) {
+        self.lws = lws;
     }
 
     /// Dispatch pending blocks round-robin over the SMs, one block per SM per
@@ -765,6 +810,7 @@ impl<'a> Engine<'a> {
             w.at_barrier = false;
             w.wake = 0;
             w.wreason = None;
+            w.x.reset(self.cfg.exec_model, mask);
             sm.sched[slot % nsched].warps.push(slot);
             warps.push(slot);
         }
@@ -877,9 +923,13 @@ impl<'a> Engine<'a> {
                     );
                 }
             }
-            // Timing: one segment per cycle through the LD/ST path.
-            let mut done = op.t + 1;
-            for (i, &(line, bits)) in sm.op_lines[op.lines.clone()].iter().enumerate() {
+            // Timing: one segment per cycle through the LD/ST path. Under
+            // MIMD, a request may merge into a recent one (coalescing window).
+            let key = mimd::window_key(cfg, is_atom, &sm.op_lines[op.lines.clone()], line_bytes, sector);
+            let merged = key.and_then(|a| mimd::window_hit(cfg, &mut sm.mx, &mut sm.cnt, a, is_store, op.t, sector));
+            let lines = if merged.is_some() { 0..0 } else { op.lines.clone() };
+            let mut done = merged.unwrap_or(op.t + 1);
+            for (i, &(line, bits)) in sm.op_lines[lines].iter().enumerate() {
                 let when = op.t + i as u64;
                 let mut b = bits;
                 while b != 0 {
@@ -905,6 +955,9 @@ impl<'a> Engine<'a> {
                 }
             }
             let done_at = if is_atom { done } else { done + (op.maxsame - 1) * serialize };
+            if let (Some(a), None) = (key, merged) {
+                mimd::window_insert(&mut sm.mx, a, is_store, op.t, done_at);
+            }
             if let Some(d) = op.d {
                 w.reg_ready[d as usize] = done_at;
                 w.reg_mem[d as usize] = true;
@@ -925,6 +978,7 @@ impl<'a> Engine<'a> {
             sm.warp_cycles += nw * n;
         }
         self.stats.stalls.add_scaled(r, n);
+        sm.mx.account(n);
         if interval == 0 {
             return;
         }
@@ -981,12 +1035,12 @@ impl<'a> Engine<'a> {
             // is deferred, see `MemOp`), so the SMs that have work in a cycle
             // are simulated in parallel; their memory instructions are then
             // applied sequentially in SM order.
-            let (cfg, k, params, allocs, grid, block, ws) =
-                (self.cfg, self.k, self.params, self.allocs, self.grid, self.block, self.ws);
+            let (cfg, k, params, allocs, grid, block, ws, lws) =
+                (self.cfg, self.k, self.params, self.allocs, self.grid, self.block, self.ws, self.lws);
             // A round per cycle; its tag carries the cycle and `more_blocks`.
             let task = |smi: usize, tag: u64| {
                 let t = tag >> 1;
-                let c = Ctx { cfg, k, deps: &deps, params, allocs, grid, block, ws, more_blocks: tag & 1 == 1 };
+                let c = Ctx { cfg, k, deps: &deps, params, allocs, grid, block, ws, lws, more_blocks: tag & 1 == 1 };
                 let mut sm = cells[smi].lock().unwrap();
                 if sm.nwarps > 0 && t >= sm.wake {
                     let r = sm.cycle(&c, t);
@@ -1041,6 +1095,7 @@ impl<'a> Engine<'a> {
                             grid: self.grid,
                             block: self.block,
                             ws: self.ws,
+                            lws: self.lws,
                             more_blocks,
                         };
                         sm.cycle(&c, t)
@@ -1139,6 +1194,7 @@ impl<'a> Engine<'a> {
         st.l2 = self.ms.caches[self.l2].stats.clone();
         st.l2_hit_rate = if st.l2.accesses == 0 { 0.0 } else { st.l2.hits as f64 / st.l2.accesses as f64 };
         st.dram = self.ms.dram.stats.clone();
+        models::finish(self.cfg, self.lws, &self.sms, st);
         Ok(self.stats)
     }
 }
@@ -1164,11 +1220,13 @@ impl Sm {
             } else {
                 reasons.idle = slots;
             }
+            self.mx.set_idle(&reasons, nsched as u64);
             return Ok((0, u64::MAX, reasons));
         }
         let mut issued_total = 0;
         let mut next_event = u64::MAX;
         for s in 0..nsched {
+            let before = reasons;
             let mut order = std::mem::take(&mut self.sched[s].order);
             order.clear();
             {
@@ -1226,7 +1284,11 @@ impl Sm {
                     next_event = next_event.min(w.wake);
                     continue;
                 }
-                match Engine::check(c.cfg, c.deps, w, &sm.units, s, t) {
+                let chk = match c.cfg.exec_model {
+                    ExecModel::Simt => Engine::check(c.cfg, c.deps, w, &sm.units, s, t),
+                    _ => models::check(self, c, wi, s, t),
+                };
+                match chk {
                     Check::Ready(unit) => {
                         self.issue(c, wi, unit, t)?;
                         issued += 1;
@@ -1272,6 +1334,7 @@ impl Sm {
                     None => reasons.idle += rest,
                 }
             }
+            self.mx.set_sched(s, &reasons, &before);
             issued_total += issued;
         }
         if issued_total > 0 {
@@ -1284,7 +1347,9 @@ impl Sm {
     }
 
     fn issue(&mut self, c: &Ctx, wi: usize, unit: Option<usize>, t: u64) -> SimResult<()> {
-        let ex = self.exec(c, wi, t)?;
+        let group = models::issuing_group(&self.warps[wi]);
+        let mut ex = self.exec(c, wi, t)?;
+        models::after_exec(self, c, wi, group, &mut ex, t);
         let ws = c.ws as u64;
         let cfg = c.cfg;
         let sm = &mut *self;
@@ -1326,6 +1391,7 @@ impl Sm {
                 wp.at_barrier = false;
                 wp.next_issue = wp.next_issue.max(t + 1);
                 wp.wake = 0;
+                wp.x.release_barrier();
             }
         }
         sm.blocks[bslot].warps = warps;
@@ -1382,6 +1448,7 @@ impl Sm {
         let sp = Specials {
             wib: w.wib,
             ws: ws as u32,
+            lws: c.lws,
             block: c.block,
             grid: c.grid,
             ctaid,
@@ -1521,7 +1588,7 @@ impl Sm {
                     }
                     VoteMode::Any | VoteMode::All => {
                         let d = ins.dst_pred().unwrap() as usize;
-                        let r = if mode == VoteMode::Any { pv != 0 } else { pv == gmask };
+                        let r = vote_any_all(mode, pv, gmask);
                         w.preds[d] = (w.preds[d] & !gmask) | if r { gmask } else { 0 };
                         w.pred_ready[d] = t + lat;
                     }
@@ -1538,13 +1605,7 @@ impl Sm {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
                     let bv = opv(w, &ins.srcs[1], lane, ws, &sp) as i64;
-                    let l = lane as i64;
-                    let sl = match mode {
-                        ShflMode::Idx => bv.rem_euclid(ws as i64),
-                        ShflMode::Up => l - bv,
-                        ShflMode::Down => l + bv,
-                        ShflMode::Xor => l ^ bv,
-                    };
+                    let sl = shfl_source(mode, lane as i64, bv, ws as i64);
                     let v = if sl >= 0 && (sl as usize) < ws && (gmask >> sl) & 1 == 1 {
                         col[sl as usize]
                     } else {
