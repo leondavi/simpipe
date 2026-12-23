@@ -395,7 +395,8 @@ impl Cache {
 
     /// Reserve a port at or after `now`; returns the cycle the access starts.
     #[inline]
-    fn reserve_port(&mut self, now: Cycle) -> Cycle {
+    fn reserve_port(&mut self, now: Cycle, floor: Cycle) -> Cycle {
+        self.ports.set_floor(floor);
         let start = self.ports.reserve_one(now);
         self.stats.port_stall_cycles += start - now;
         start
@@ -480,6 +481,8 @@ pub struct Dram {
     act_pos: Vec<usize>,
     /// Posted writes per channel.
     write_q: Vec<Vec<(Addr, u32)>>,
+    /// No request arrives before this cycle (see [`MemSystem::advance`]).
+    floor: Cycle,
     pub stats: DramStats,
 }
 
@@ -495,6 +498,7 @@ impl Dram {
             acts: vec![[NO_ACT; ACT_HISTORY]; ch],
             act_pos: vec![0; ch],
             write_q: vec![Vec::new(); ch],
+            floor: 0,
             stats: DramStats::default(),
             cfg,
         }
@@ -583,6 +587,8 @@ impl Dram {
         let st = self.banks[b];
         let in_order = now >= st.state_time;
         let hit = st.open_row == Some(row);
+        self.bank_cal[b].set_floor(self.floor);
+        self.bus[ch].set_floor(self.floor);
         // Commands start once the bank is free.
         let s0 = self.bank_cal[b].first_free(now);
         let col = t_ccd.max(xfer as u64).max(1);
@@ -680,13 +686,6 @@ impl Dram {
         }
     }
 
-    /// Declare that no future request arrives before `floor`.
-    fn set_floor(&mut self, floor: Cycle) {
-        for c in self.bank_cal.iter_mut().chain(self.bus.iter_mut()) {
-            c.set_floor(floor);
-        }
-    }
-
     pub fn reset_timing(&mut self) {
         let bw = self.cfg.bytes_per_cycle.max(1.0).round() as u32;
         for c in self.bank_cal.iter_mut() {
@@ -714,9 +713,6 @@ pub struct MemSystem {
     floor: Cycle,
 }
 
-/// Granularity (cycles) at which [`MemSystem::advance`] propagates its floor.
-const FLOOR_STEP: Cycle = 256;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessKind {
     Read,
@@ -735,13 +731,9 @@ impl MemSystem {
     /// holds; simulators call it once per simulated cycle.
     #[inline]
     pub fn advance(&mut self, now: Cycle) {
-        if now >= self.floor + FLOOR_STEP {
-            self.floor = now;
-            for c in &mut self.caches {
-                c.ports.set_floor(now);
-            }
-            self.dram.set_floor(now);
-        }
+        // Calendars pick the floor up lazily when they are next used.
+        self.floor = self.floor.max(now);
+        self.dram.floor = self.floor;
     }
 
     /// Add a cache whose misses go to `next` (None => DRAM). Returns its index.
@@ -774,9 +766,10 @@ impl MemSystem {
     ) -> Cycle {
         let write = kind == AccessKind::Write;
         let demand = !is_prefetch && !upper_prefetch;
+        let floor = self.floor;
         let c = &mut self.caches[node];
         let line = c.line_addr(addr);
-        let start = if is_prefetch { now } else { c.reserve_port(now) };
+        let start = if is_prefetch { now } else { c.reserve_port(now, floor) };
         let hit_lat = c.cfg.hit_latency as u64;
         if upper_prefetch {
             c.stats.prefetch_requests += 1;
@@ -899,7 +892,7 @@ impl MemSystem {
     /// critical path).
     fn writeback(&mut self, node: usize, addr: Addr, now: Cycle) {
         let c = &mut self.caches[node];
-        let start = c.reserve_port(now);
+        let start = c.reserve_port(now, self.floor);
         c.stats.writes += 1;
         c.stats.accesses += 1;
         let line = c.line_addr(addr);
@@ -995,6 +988,7 @@ impl MemSystem {
         }
         self.dram.reset_timing();
         self.floor = 0;
+        self.dram.floor = 0;
     }
 }
 

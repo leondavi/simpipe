@@ -44,6 +44,9 @@ pub(crate) struct Calendar {
     floor: Cycle,
     /// Newest cycle booked.
     newest: Cycle,
+    /// Window cycles that may hold bookings: `[dirty_lo, dirty_hi)`.
+    dirty_lo: Cycle,
+    dirty_hi: Cycle,
     cap: u16,
 }
 
@@ -63,15 +66,31 @@ impl Calendar {
             far_part: BTreeMap::new(),
             floor: 0,
             newest: 0,
+            dirty_lo: 0,
+            dirty_hi: 0,
             cap,
         }
     }
 
-    /// Declare that no future query asks for a cycle below `floor`.
+    /// Declare that no future query asks for a cycle below `floor`. Cheap:
+    /// the window only moves once the floor is half a window ahead of it.
+    #[inline]
     pub(crate) fn set_floor(&mut self, floor: Cycle) {
         if floor > self.floor {
             self.floor = floor;
-            self.follow();
+            if floor >= self.base + CAL_WINDOW / 2 {
+                self.follow();
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn mark_dirty(&mut self, a: Cycle, b: Cycle) {
+        if self.dirty_lo >= self.dirty_hi {
+            (self.dirty_lo, self.dirty_hi) = (a, b);
+        } else {
+            self.dirty_lo = self.dirty_lo.min(a);
+            self.dirty_hi = self.dirty_hi.max(b);
         }
     }
 
@@ -91,9 +110,22 @@ impl Calendar {
     #[cold]
     fn slide(&mut self, new_base: Cycle) {
         let old_end = self.end();
+        // Clear the ring slots of dropped cycles that may hold bookings.
+        let mut c = self.dirty_lo & !63;
+        let stop = self.dirty_hi.min(new_base);
+        while c < stop {
+            self.full[slot(c) >> 6] = 0;
+            if !self.used.is_empty() {
+                let s = slot(c);
+                self.used[s..s + 64].fill(0);
+            }
+            c += 64;
+        }
+        self.dirty_lo = self.dirty_lo.max(new_base);
+        if self.dirty_lo >= self.dirty_hi {
+            (self.dirty_lo, self.dirty_hi) = (new_base, new_base);
+        }
         if new_base >= old_end {
-            self.full.fill(0);
-            self.used.fill(0);
             // Far bookings now below the window are dead.
             let mut keep = self.far_runs.split_off(&new_base);
             if let Some((_, &e)) = self.far_runs.iter().next_back() {
@@ -107,15 +139,6 @@ impl Calendar {
             self.materialize(new_base, self.end());
         } else {
             // Ring slots of [base, new_base) are reused for [old_end, new_end).
-            let mut c = self.base;
-            while c < new_base {
-                self.full[slot(c) >> 6] = 0;
-                if !self.used.is_empty() {
-                    let s = slot(c);
-                    self.used[s..s + 64].fill(0);
-                }
-                c += 64;
-            }
             self.base = new_base;
             self.materialize(old_end, self.end());
         }
@@ -137,6 +160,7 @@ impl Calendar {
             for (c, v) in moved {
                 if c >= lo {
                     self.used[slot(c)] = v;
+                    self.mark_dirty(c, c + 1);
                 }
             }
         }
@@ -144,6 +168,7 @@ impl Calendar {
 
     /// Mark `[a, b)` (inside the window) fully booked.
     fn fill_dense(&mut self, a: Cycle, b: Cycle) {
+        self.mark_dirty(a, b);
         let mut c = a;
         while c < b {
             let lo = c & 63;
@@ -191,6 +216,7 @@ impl Calendar {
         debug_assert!(c >= self.base);
         self.newest = self.newest.max(c);
         if c < self.end() {
+            self.mark_dirty(c, c + 1);
             let bit = 1u64 << (c & 63);
             if v >= self.cap {
                 self.full[slot(c) >> 6] |= bit;
