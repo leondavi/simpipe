@@ -303,9 +303,18 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
                 sym.name
             ))),
             0xfff1 => Ok(sym.value),
+            0xfff2 => Err(SimError::Load(format!(
+                "common symbol `{}` in relocatable object (compile with -fno-common)",
+                sym.name
+            ))),
             idx => Ok(sec_addr.get(idx as usize).copied().unwrap_or(0) + sym.value),
         }
     };
+    // GOT for GOTPCREL relocations (-fPIC / -fPIE code): one slot per symbol,
+    // placed after the data and holding the symbol's absolute address.
+    let got_base = cursor;
+    let mut got: Vec<u64> = Vec::new();
+    let mut got_slot: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for s in secs.iter().filter(|s| s.sh_type == SHT_RELA) {
         let target = s.info as usize;
         if secs.get(target).map(|t| t.flags & SHF_ALLOC == 0).unwrap_or(true) {
@@ -317,7 +326,8 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
             let off = r.u64(o)?;
             let info = r.u64(o + 8)?;
             let addend = r.u64(o + 16)? as i64;
-            let sym = &syms[(info >> 32) as usize];
+            let sym_idx = (info >> 32) as usize;
+            let sym = &syms[sym_idx];
             let rtype = (info & 0xffff_ffff) as u32;
             let p = sec_addr[target] + off;
             let sv = sym_addr(sym)? as i64;
@@ -327,10 +337,23 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
                 2 | 4 => mem.write_u32(p, (sv + addend - p as i64) as u32),
                 10 | 11 => mem.write_u32(p, (sv + addend) as u32),
                 24 => mem.write_u64(p, (sv + addend - p as i64) as u64),
+                // GOTPCREL, GOTPCRELX, REX_GOTPCRELX: G + GOT + A - P.
+                9 | 41 | 42 => {
+                    let k = *got_slot.entry(sym_idx).or_insert_with(|| {
+                        got.push(sv as u64);
+                        got.len() - 1
+                    });
+                    let g = (got_base + 8 * k as u64) as i64;
+                    mem.write_u32(p, (g + addend - p as i64) as u32);
+                }
                 t => return Err(SimError::Load(format!("unsupported x86-64 relocation type {t}"))),
             }
         }
     }
+    for (k, &v) in got.iter().enumerate() {
+        mem.write_u64(got_base + 8 * k as u64, v);
+    }
+    let cursor = (got_base + 8 * got.len() as u64).div_ceil(0x1000) * 0x1000;
     let symbols: Vec<Symbol> = syms
         .iter()
         .filter(|s| s.shndx != 0 && s.shndx < 0xff00 && !s.name.is_empty())

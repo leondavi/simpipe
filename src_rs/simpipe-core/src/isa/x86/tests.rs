@@ -354,6 +354,7 @@ fn unsupported_reports_error() {
     let mut v = Vec::new();
     let err = fe.step(&mut v).unwrap_err();
     assert!(matches!(err, SimError::Unsupported { .. }), "{err}");
+    assert!(format!("{err}").contains("x87"), "{err}");
     assert!(v.is_empty());
 }
 
@@ -1222,8 +1223,16 @@ fn cmpxchg16b_and_cmpxchg8b() {
     let (mut fe, per) = x86_uops(&code, setup(true));
     assert_eq!((fe.mem.read_u64(DATA), fe.mem.read_u64(DATA + 8)), (DATA, 0x11));
     assert_eq!(fe.rflags & ZF, ZF);
-    assert_eq!(per[0][0].class, OpClass::Atomic);
-    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 16 }));
+    let classes: Vec<OpClass> = per[0].iter().map(|u| u.class).collect();
+    assert_eq!(classes, [OpClass::IntAlu, OpClass::IntAlu, OpClass::Atomic, OpClass::IntAlu]);
+    let at = per[0][2];
+    assert_eq!(at.mem, Some(MemInfo { addr: DATA, size: 16 }));
+    // The atomic depends on the compare value rdx:rax and the new value rcx:rbx.
+    let gathered: Vec<ArchReg> = per[0][..2].iter().flat_map(|u| u.src_iter()).collect();
+    for r in [0, 1, 2, 3] {
+        assert!(gathered.contains(&r), "cmpxchg16b must read {r}: {:?}", per[0]);
+    }
+    assert!(at.src_iter().any(|r| r == 3) && at.src_iter().any(|r| r == REG_TMP1));
     // Failure: rdx:rax = memory, ZF=0.
     let fe = x86(&code, setup(false));
     assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0xa, 0xb, 0));
@@ -1238,4 +1247,1443 @@ fn cmpxchg16b_and_cmpxchg8b() {
         fe.mem.write_u64(DATA, 0x2222_2222_1111_1111);
     });
     assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0x1111_1111, 0x2222_2222, 0));
+}
+
+/// Addresses of the memory uops of one instruction.
+fn mem_addrs(u: &[MicroOp]) -> Vec<u64> {
+    u.iter().filter_map(|u| u.mem.map(|m| m.addr)).collect()
+}
+
+#[test]
+fn memory_uops_use_the_address_before_writeback() {
+    // The destination register is also an address register: the uop must carry
+    // the address the instruction actually accessed, not one computed from the
+    // updated register (pointer chasing, `mov rax, [rax+8]`).
+    let cases: &[(&[u8], u64)] = &[
+        (&[0x48, 0x8b, 0x40, 0x08], DATA + 8),        // mov rax, [rax+8]
+        (&[0x0f, 0xb6, 0x40, 0x10], DATA + 16),       // movzx eax, byte [rax+16]
+        (&[0x48, 0x63, 0x40, 0x18], DATA + 24),       // movsxd rax, dword [rax+24]
+        (&[0x48, 0x03, 0x00], DATA),                  // add rax, [rax]
+        (&[0x48, 0x0f, 0x44, 0x00], DATA),            // cmove rax, [rax]
+        (&[0x48, 0x0f, 0xaf, 0x00], DATA),            // imul rax, [rax]
+        (&[0x48, 0xf7, 0x20], DATA),                  // mul qword [rax]
+        (&[0x48, 0x0f, 0xbc, 0x00], DATA),            // bsf rax, [rax]
+        (&[0xf2, 0x48, 0x0f, 0x2c, 0x00], DATA),      // cvttsd2si rax, [rax]
+        (&[0x48, 0x87, 0x04, 0x40], DATA + DATA * 2), // xchg [rax+rax*2], rax
+        (&[0xf0, 0x48, 0x0f, 0xc1, 0x00], DATA),      // lock xadd [rax], rax
+    ];
+    for &(code, addr) in cases {
+        let (_, per) = x86_uops(code, |fe| {
+            fe.gpr[0] = DATA;
+            fe.gpr[2] = 0;
+            fe.rflags |= ZF;
+            fe.mem.write_u64(DATA, 3);
+            fe.mem.write_u64(DATA + 8, 0x1234_5678);
+        });
+        let a = mem_addrs(&per[0]);
+        assert!(!a.is_empty() && a.iter().all(|&x| x == addr), "{code:02x?}: {a:x?}, expected {addr:#x}");
+    }
+    // push qword [rsp+8]: the load uses rsp before the decrement.
+    let mut rsp0 = 0;
+    let (_, per) = x86_uops(&[0xff, 0x74, 0x24, 0x08, 0x58], |fe| rsp0 = fe.gpr[4]);
+    assert_eq!(mem_addrs(&per[0]), vec![rsp0 + 8, rsp0 - 8]);
+}
+
+#[test]
+fn xadd_to_memory_addressed_by_its_source_register() {
+    // xadd [rcx], rcx: the store goes to the original rcx, then rcx = old memory.
+    let mut fe = x86(&[0x48, 0x0f, 0xc1, 0x09], |fe| {
+        fe.gpr[1] = DATA;
+        fe.mem.write_u64(DATA, 5);
+    });
+    assert_eq!(fe.mem.read_u64(DATA), DATA + 5);
+    assert_eq!(fe.gpr[1], 5);
+    // xadd eax, eax still ends with the sum.
+    let fe = x86(&[0x0f, 0xc1, 0xc0], |fe| fe.gpr[0] = 21);
+    assert_eq!(fe.gpr[0], 42);
+}
+
+#[test]
+fn partial_register_writes_depend_on_the_old_register() {
+    // (code, register that must be a source of the uop writing it)
+    let cases: &[(&[u8], ArchReg)] = &[
+        (&[0x8a, 0x03], 0),                   // mov al, [rbx]
+        (&[0x8a, 0x23], 0),                   // mov ah, [rbx]
+        (&[0x66, 0x8b, 0x0b], 1),             // mov cx, [rbx]
+        (&[0x66, 0x8d, 0x43, 0x04], 0),       // lea ax, [rbx+4]
+        (&[0x66, 0x6b, 0xc1, 0x03], 0),       // imul ax, cx, 3
+        (&[0x66, 0xf3, 0x0f, 0xb8, 0x03], 0), // popcnt ax, [rbx]
+        (&[0x66, 0xf7, 0xe1], 2),             // mul cx: dx is merged
+        (&[0x66, 0x99], 2),                   // cwd
+        (&[0xac], 0),                         // lodsb
+        (&[0x30, 0xc0], 0),                   // xor al, al is not a zero idiom
+        (&[0x66, 0x29, 0xc0], 0),             // sub ax, ax neither
+    ];
+    for &(code, r) in cases {
+        let (_, per) = x86_uops(code, |fe| {
+            fe.gpr[3] = DATA;
+            fe.gpr[6] = DATA;
+            fe.gpr[1] = 7;
+        });
+        let w = per[0].iter().find(|u| u.dst_iter().any(|d| d == r)).expect("writer");
+        assert!(w.src_iter().any(|s| s == r), "{code:02x?}: {:?}", per[0]);
+    }
+    // xor eax, eax stays a dependency-breaking zero idiom.
+    let (_, per) = x86_uops(&[0x31, 0xc0], |_| {});
+    assert_eq!(per[0][0].src_iter().count(), 0);
+}
+
+#[test]
+fn cmpxchg_uops_read_the_accumulator() {
+    // lock cmpxchg [rbx+rcx*8], rdx: base, index, data and rax do not fit in
+    // one uop; the address is folded first and the atomic reads rax.
+    let (fe, per) = x86_uops(&[0xf0, 0x48, 0x0f, 0xb1, 0x14, 0xcb], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[1] = 1;
+        fe.gpr[0] = 9;
+        fe.gpr[2] = 77;
+        fe.mem.write_u64(DATA + 8, 9);
+    });
+    assert_eq!(fe.mem.clone().read_u64(DATA + 8), 77);
+    let at = per[0].iter().find(|u| u.class == OpClass::Atomic).unwrap();
+    assert_eq!(at.mem, Some(MemInfo { addr: DATA + 8, size: 8 }));
+    assert!(at.src_iter().any(|r| r == 0) && at.src_iter().any(|r| r == 2), "{:?}", per[0]);
+    let srcs: Vec<ArchReg> = per[0].iter().flat_map(|u| u.src_iter()).collect();
+    assert!(srcs.contains(&3) && srcs.contains(&1), "{:?}", per[0]);
+    // Register form: the uop that may write rax also reads it (kept on success).
+    let (_, per) = x86_uops(&[0x48, 0x0f, 0xb1, 0xd1], |_| {}); // cmpxchg rcx, rdx
+    for u in per[0].iter().filter(|u| u.dst_iter().any(|d| d == 0)) {
+        assert!(u.src_iter().any(|s| s == 0), "{:?}", per[0]);
+    }
+}
+
+#[test]
+fn syscall_and_cpuid_list_every_written_register() {
+    let (_, per) = x86_uops(&[0x0f, 0x05], |fe| fe.gpr[0] = 39); // getpid
+    let d: Vec<ArchReg> = per[0].iter().flat_map(|u| u.dst_iter()).collect();
+    for r in [0, 1, 11] {
+        assert!(d.contains(&r), "syscall: {:?}", per[0]);
+    }
+    let (_, per) = x86_uops(&[0x0f, 0xa2], |fe| fe.gpr[0] = 1);
+    let d: Vec<ArchReg> = per[0].iter().flat_map(|u| u.dst_iter()).collect();
+    for r in [0, 1, 2, 3] {
+        assert!(d.contains(&r), "cpuid: {:?}", per[0]);
+    }
+}
+
+#[test]
+fn bit_test_and_zero_count_shift_dependencies() {
+    // bt [rbx], rcx: the bit offset register selects the address.
+    let (_, per) = x86_uops(&[0x48, 0x0f, 0xa3, 0x0b], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[1] = 200;
+    });
+    assert_eq!(per[0][0].mem.unwrap().addr, DATA + 24);
+    assert!(per[0][0].src_iter().any(|r| r == 1), "{:?}", per[0]);
+    // shl eax, 0 keeps the flags: it reads rflags.
+    let (_, per) = x86_uops(&[0xc1, 0xe0, 0x00], |_| {});
+    assert!(per[0][0].src_iter().any(|r| r == REG_RFLAGS));
+    let (_, per) = x86_uops(&[0xc1, 0xe0, 0x01], |_| {});
+    assert!(!per[0][0].src_iter().any(|r| r == REG_RFLAGS));
+}
+
+#[test]
+fn cvtdq2pd_and_cvtps2pd_read_a_64_bit_operand() {
+    let (fe, per) = x86_uops(&[0xf3, 0x0f, 0xe6, 0x03, 0x0f, 0x5a, 0x4b, 0x08], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, (-3i32 as u32 as u64) | (7u64 << 32));
+        fe.mem.write_u64(DATA + 8, (1.5f32.to_bits() as u64) | ((-2.0f32).to_bits() as u64) << 32);
+    });
+    assert_eq!(fe.xmm[0], (-3.0f64).to_bits() as u128 | (7.0f64.to_bits() as u128) << 64);
+    assert_eq!(fe.xmm[1], 1.5f64.to_bits() as u128 | ((-2.0f64).to_bits() as u128) << 64);
+    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 8 }));
+    assert_eq!(per[1][0].mem, Some(MemInfo { addr: DATA + 8, size: 8 }));
+    let i = decode::decode(&[0xf3, 0x0f, 0xe6, 0x03], BASE).unwrap();
+    assert_eq!(disasm::format(&i, BASE), "cvtdq2pd xmm0, qword ptr [rbx]");
+}
+
+/// Compile C to an x86-64 relocatable object with SIMPIPE_CLANG (skipped when unset).
+fn compile_x86_object(src: &str, flags: &[&str]) -> Option<Vec<u8>> {
+    let cc = std::env::var("SIMPIPE_CLANG").ok()?;
+    let parts: Vec<&str> = cc.split_whitespace().collect();
+    let dir = std::env::temp_dir().join(format!("simpipe-x86-obj-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, o) = (dir.join("t.c"), dir.join(format!("t{}.o", flags.join("").replace('-', "_"))));
+    std::fs::write(&c, src).unwrap();
+    let st = std::process::Command::new(parts[0])
+        .args(&parts[1..])
+        .args(["-target", "x86_64-linux-musl", "-O2", "-c", "-ffreestanding", "-fno-stack-protector"])
+        .args(flags)
+        .arg(&c)
+        .arg("-o")
+        .arg(&o)
+        .status()
+        .expect("SIMPIPE_CLANG runs");
+    assert!(st.success(), "compiling the test object failed");
+    let obj = std::fs::read(&o).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(obj)
+}
+
+#[test]
+fn relocatable_objects_with_got_relocations_link() {
+    let src = r#"
+        int counter = 5;
+        int table[4] = {1, 2, 3, 4};
+        static long sys_exit(long c) {
+            long r;
+            __asm__ volatile("syscall" : "=a"(r) : "a"(60), "D"(c) : "rcx", "r11", "memory");
+            return r;
+        }
+        int compute(int n) { int s = 0; for (int i = 0; i < n; i++) s += table[i & 3] * counter; return s; }
+        void _start(void) { sys_exit(compute(10) == 115 ? 42 : 1); }
+    "#;
+    // -fPIC/-fPIE code reaches globals through the GOT (R_X86_64_REX_GOTPCRELX).
+    for flags in [&[][..], &["-fPIC"], &["-fPIE"]] {
+        let Some(obj) = compile_x86_object(src, flags) else { return };
+        let mut mem = GuestMemory::new();
+        let img = crate::loader::load_elf(&obj, &mut mem).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let mut fe = X86Frontend::new(mem, &img, &["t".to_string()], &[]).unwrap();
+        let mut v = Vec::new();
+        while fe.step(&mut v).unwrap() {
+            v.clear();
+        }
+        assert_eq!(fe.exit_code(), Some(42), "{flags:?}");
+    }
+    // Common symbols (-fcommon) are reported instead of being placed at address 0.
+    let Some(obj) = compile_x86_object("int x; void _start(void) { x = 1; for (;;); }", &["-fcommon"]) else { return };
+    let e = crate::loader::load_elf(&obj, &mut GuestMemory::new()).unwrap_err();
+    assert!(format!("{e}").contains("common symbol"), "{e}");
+}
+
+#[test]
+fn prefix_and_encoding_edge_cases() {
+    // A REX prefix followed by a legacy prefix is ignored: 48 66 89 c8 = mov ax, cx.
+    let fe = x86(&[0x48, 0x66, 0x89, 0xc8], |fe| {
+        fe.gpr[0] = 0x1111_1111_1111_1111;
+        fe.gpr[1] = 0x2222_2222_2222_3333;
+    });
+    assert_eq!(fe.gpr[0], 0x1111_1111_1111_3333);
+    // With two REX prefixes the last one counts: 41 48 89 c8 = mov rax, rcx.
+    let fe = x86(&[0x41, 0x48, 0x89, 0xc8], |fe| fe.gpr[1] = 0xabcd_0000_0000_0001);
+    assert_eq!(fe.gpr[0], 0xabcd_0000_0000_0001);
+    // The last segment prefix wins: 64 2e 8b 03 = mov eax, [rbx] without fs.
+    let fe = x86(&[0x64, 0x2e, 0x8b, 0x03], |fe| {
+        fe.fs_base = 0x1000;
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, 0x55);
+        fe.mem.write_u64(DATA + 0x1000, 0x66);
+    });
+    assert_eq!(fe.gpr[0], 0x55);
+    // moffs forms: mov rax, [abs64]; mov [abs64], al.
+    let mut code = vec![0x48, 0xa1];
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.push(0xa2);
+    code.extend_from_slice(&(DATA + 16).to_le_bytes());
+    let (mut fe, per) = x86_uops(&code, |fe| fe.mem.write_u64(DATA, 0x0102_0304_0506_0708));
+    assert_eq!(fe.gpr[0], 0x0102_0304_0506_0708);
+    assert_eq!(fe.mem.read_u64(DATA + 16), 0x08);
+    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 8 }));
+    assert_eq!(decode::decode(&code, BASE).unwrap().len, 10);
+    // Illegal or unmodelled encodings fail instead of executing as something else.
+    for (code, illegal) in [
+        (&[0x8f, 0xc8][..], true),         // XOP escape, not pop
+        (&[0x0f, 0x17, 0xc1], true),       // movhps with a register destination
+        (&[0x66, 0x0f, 0x16, 0xc1], true), // movhpd xmm, xmm
+        (&[0x66, 0x0f, 0xc3, 0x03], true), // movnti has no 16-bit form
+        (&[0x66, 0x50], false),            // push ax
+        (&[0x66, 0x6a, 0x01], false),      // push imm16
+        (&[0x66, 0x9c], false),            // pushf (16-bit)
+    ] {
+        let e = x86_err(code, |fe| fe.gpr[3] = DATA);
+        let ok = if illegal {
+            matches!(e, SimError::IllegalInstruction { .. })
+        } else {
+            matches!(e, SimError::Unsupported { .. })
+        };
+        assert!(ok, "{code:02x?}: {e}");
+    }
+    // movlhps (0F 16 with a register source) is still valid.
+    let fe = x86(&[0x0f, 0x16, 0xc1], |fe| {
+        fe.xmm[0] = 1;
+        fe.xmm[1] = 2;
+    });
+    assert_eq!(fe.xmm[0], 1 | 2 << 64);
+}
+
+#[test]
+fn disassembly_of_less_common_forms() {
+    let f = |code: &[u8]| disasm::format(&decode::decode(code, BASE).unwrap(), BASE);
+    assert_eq!(f(&[0x63, 0xc1]), "movsxd eax, ecx");
+    assert_eq!(f(&[0x48, 0x63, 0xc1]), "movsxd rax, ecx");
+    assert_eq!(f(&[0x67, 0x8b, 0x04, 0x8b]), "mov eax, dword ptr [ebx+ecx*4]");
+    assert_eq!(f(&[0x66, 0x0f, 0xc4, 0xc0, 0x01]), "pinsrw xmm0, eax, 0x1");
+    assert_eq!(f(&[0x66, 0x0f, 0xc4, 0x03, 0x01]), "pinsrw xmm0, word ptr [rbx], 0x1");
+}
+
+// ----- randomized differential tests against an SDM reference model ------------
+//
+// Each case runs one register-form instruction with random operands and random
+// input flags and compares the destination registers and the *defined* flags
+// with an independent model written from the SDM pseudocode. Flags the SDM
+// leaves unaffected must keep their input value; undefined flags are ignored.
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let x = self.0;
+        (x ^ (x >> 29)).wrapping_mul(0xbf58476d1ce4e5b9) ^ (x >> 32)
+    }
+    /// Operand biased toward edge values.
+    fn operand(&mut self) -> u64 {
+        match self.next() % 8 {
+            0 => [0, 1, 2, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff][(self.next() % 9) as usize],
+            1 => {
+                [0x7fff_ffff, 0x8000_0000, 0xffff_ffff, i64::MAX as u64, 1 << 63, u64::MAX][(self.next() % 6) as usize]
+            }
+            2 => self.next() % 70,
+            3 => self.next().wrapping_neg() % 70,
+            _ => self.next(),
+        }
+    }
+}
+
+/// Write `v` to a register of `size` bytes holding `old` (8/16-bit merge, 32-bit zero-extend).
+fn ref_write(old: u64, size: u8, v: u64) -> u64 {
+    match size {
+        1 => (old & !0xff) | (v & 0xff),
+        2 => (old & !0xffff) | (v & 0xffff),
+        4 => v & 0xffff_ffff,
+        _ => v,
+    }
+}
+
+fn ref_szp(r: u64, size: u8) -> u64 {
+    let bits = size as u32 * 8;
+    let m = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+    let r = r & m;
+    let mut f = 0;
+    if r == 0 {
+        f |= ZF;
+    }
+    if (r >> (bits - 1)) & 1 == 1 {
+        f |= SF;
+    }
+    if (r & 0xff).count_ones().is_multiple_of(2) {
+        f |= PF;
+    }
+    f
+}
+
+/// Reference state: rax, rcx, rdx and rflags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct St {
+    a: u64,
+    c: u64,
+    d: u64,
+    f: u64,
+}
+
+/// Outcome of the reference model: new state, mask of flags the SDM defines
+/// (and the instruction writes), mask of flags it leaves unaffected, and
+/// which registers have a defined result.
+struct Want {
+    st: St,
+    defined: u64,
+    kept: u64,
+    check_a: bool,
+    check_c: bool,
+    check_d: bool,
+    fault: bool,
+}
+
+impl Want {
+    fn new(st: St) -> Self {
+        Want { st, defined: 0, kept: ALL_FLAGS, check_a: true, check_c: true, check_d: true, fault: false }
+    }
+    fn flags(mut self, defined: u64, value: u64, undefined: u64) -> Self {
+        self.st.f = (self.st.f & !defined) | (value & defined);
+        self.defined = defined;
+        self.kept = ALL_FLAGS & !defined & !undefined;
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RefOp {
+    Alu(u8),
+    AluImm8(u8),
+    Test,
+    Inc,
+    Dec,
+    Neg,
+    Not,
+    ShiftCl(u8),
+    ShiftImm(u8),
+    ShldCl,
+    ShrdCl,
+    Mul,
+    Imul1,
+    Div,
+    Idiv,
+    Imul2,
+    Imul3,
+    Bt(u8),
+    BtImm(u8),
+    Bsf,
+    Bsr,
+    Tzcnt,
+    Lzcnt,
+    Popcnt,
+    Xadd,
+    Cmpxchg,
+    Xchg,
+    Cmov(u8),
+    Setcc(u8),
+    Cbw,
+    Cwd,
+    Bswap,
+}
+
+/// Encode `op` at `size` with rax as destination and rcx (or rdx) as source.
+/// Returns the code and the immediate it embeds (if any).
+fn ref_encode(op: RefOp, size: u8, imm: u8, mem: bool) -> Vec<u8> {
+    let mut c = Vec::new();
+    // ModRM with rm = rax, or rm = [rbx] for the memory form.
+    let rm = |x: u8| if mem { x & 0x38 | 3 } else { x };
+    if size == 2 {
+        c.push(0x66);
+    }
+    let mand_f3 = matches!(op, RefOp::Tzcnt | RefOp::Lzcnt | RefOp::Popcnt);
+    if mand_f3 {
+        c.push(0xf3);
+    }
+    if size == 8 {
+        c.push(0x48);
+    }
+    let w = (size != 1) as u8;
+    match op {
+        RefOp::Alu(k) => c.extend([(k << 3) | w, rm(0xc8)]),
+        RefOp::AluImm8(k) => c.extend([if size == 1 { 0x80 } else { 0x83 }, rm(0xc0 | (k << 3)), imm]),
+        RefOp::Test => c.extend([0x84 | w, rm(0xc8)]),
+        RefOp::Inc => c.extend([0xfe | w, rm(0xc0)]),
+        RefOp::Dec => c.extend([0xfe | w, rm(0xc8)]),
+        RefOp::Neg => c.extend([0xf6 | w, rm(0xd8)]),
+        RefOp::Not => c.extend([0xf6 | w, rm(0xd0)]),
+        RefOp::ShiftCl(k) => c.extend([0xd2 | w, rm(0xc0 | (k << 3))]),
+        RefOp::ShiftImm(k) => c.extend([0xc0 | w, rm(0xc0 | (k << 3)), imm]),
+        RefOp::ShldCl => c.extend([0x0f, 0xa5, rm(0xd0)]),
+        RefOp::ShrdCl => c.extend([0x0f, 0xad, rm(0xd0)]),
+        RefOp::Mul => c.extend([0xf6 | w, 0xe1]),
+        RefOp::Imul1 => c.extend([0xf6 | w, 0xe9]),
+        RefOp::Div => c.extend([0xf6 | w, 0xf1]),
+        RefOp::Idiv => c.extend([0xf6 | w, 0xf9]),
+        RefOp::Imul2 => c.extend([0x0f, 0xaf, 0xc1]),
+        RefOp::Imul3 => c.extend([0x6b, 0xc1, imm]),
+        RefOp::Bt(k) => c.extend([0x0f, 0xa3 | (k << 3), 0xc8]),
+        RefOp::BtImm(k) => c.extend([0x0f, 0xba, rm(0xe0 | (k << 3)), imm]),
+        RefOp::Bsf | RefOp::Tzcnt => c.extend([0x0f, 0xbc, 0xc1]),
+        RefOp::Bsr | RefOp::Lzcnt => c.extend([0x0f, 0xbd, 0xc1]),
+        RefOp::Popcnt => c.extend([0x0f, 0xb8, 0xc1]),
+        RefOp::Xadd => c.extend([0x0f, 0xc0 | w, rm(0xc8)]),
+        RefOp::Cmpxchg => c.extend([0x0f, 0xb0 | w, 0xca]),
+        RefOp::Xchg => c.extend([0x86 | w, rm(0xc8)]),
+        RefOp::Cmov(cc) => c.extend([0x0f, 0x40 | cc, 0xc1]),
+        RefOp::Setcc(cc) => c.extend([0x0f, 0x90 | cc, rm(0xc0)]),
+        RefOp::Cbw => c.push(0x98),
+        RefOp::Cwd => c.push(0x99),
+        RefOp::Bswap => c.extend([0x0f, 0xc8]),
+    }
+    c
+}
+
+/// Ops whose ModRM r/m operand is the rax destination (so a memory form exists).
+fn ref_has_mem_form(op: RefOp) -> bool {
+    matches!(
+        op,
+        RefOp::Alu(_)
+            | RefOp::AluImm8(_)
+            | RefOp::Test
+            | RefOp::Inc
+            | RefOp::Dec
+            | RefOp::Neg
+            | RefOp::Not
+            | RefOp::ShiftCl(_)
+            | RefOp::ShiftImm(_)
+            | RefOp::ShldCl
+            | RefOp::ShrdCl
+            | RefOp::BtImm(_)
+            | RefOp::Xadd
+            | RefOp::Xchg
+            | RefOp::Setcc(_)
+    )
+}
+
+fn ref_cond(f: u64, cc: u8) -> bool {
+    let (cf, zf, sf, of, pf) = (f & CF != 0, f & ZF != 0, f & SF != 0, f & OF != 0, f & PF != 0);
+    let t = match cc >> 1 {
+        0 => of,
+        1 => cf,
+        2 => zf,
+        3 => cf | zf,
+        4 => sf,
+        5 => pf,
+        6 => sf ^ of,
+        _ => zf | (sf ^ of),
+    };
+    t ^ (cc & 1 == 1)
+}
+
+/// The SDM reference model.
+fn ref_model(op: RefOp, size: u8, imm: u8, s: St) -> Want {
+    let bits = size as u32 * 8;
+    let m: u64 = if bits == 64 { u64::MAX } else { (1 << bits) - 1 };
+    let msb = |v: u64| (v >> (bits - 1)) & 1;
+    let sx = |v: u64| -> i128 { (((v & m) as i128) << (128 - bits)) >> (128 - bits) };
+    let (a, c, d) = (s.a & m, s.c & m, s.d & m);
+    let cin = s.f & CF;
+    let mut w = Want::new(s);
+    let b2f = |b: u64, flag: u64| if b != 0 { flag } else { 0 };
+    // add/sub with full flags.
+    let addf = |x: u64, y: u64, ci: u64| -> (u64, u64) {
+        let full = x as u128 + y as u128 + ci as u128;
+        let r = full as u64 & m;
+        let cf = b2f(((full >> bits) & 1) as u64, CF);
+        let of = b2f(msb(!(x ^ y) & (x ^ r)), OF);
+        let af = b2f(((x ^ y ^ r) >> 4) & 1, AF);
+        (r, cf | of | af | ref_szp(r, size))
+    };
+    let subf = |x: u64, y: u64, bi: u64| -> (u64, u64) {
+        let r = x.wrapping_sub(y).wrapping_sub(bi) & m;
+        let cf = b2f(((x as u128) < y as u128 + bi as u128) as u64, CF);
+        let of = b2f(msb((x ^ y) & (x ^ r)), OF);
+        let af = b2f(((x ^ y ^ r) >> 4) & 1, AF);
+        (r, cf | of | af | ref_szp(r, size))
+    };
+    match op {
+        RefOp::Alu(k) | RefOp::AluImm8(k) => {
+            let y = if matches!(op, RefOp::AluImm8(_)) { (imm as i8 as i64 as u64) & m } else { c };
+            let (r, f, und) = match k {
+                0 => (addf(a, y, 0).0, addf(a, y, 0).1, 0),
+                2 => (addf(a, y, cin).0, addf(a, y, cin).1, 0),
+                3 => (subf(a, y, cin).0, subf(a, y, cin).1, 0),
+                5 | 7 => (subf(a, y, 0).0, subf(a, y, 0).1, 0),
+                1 => (a | y, ref_szp(a | y, size), AF),
+                4 => (a & y, ref_szp(a & y, size), AF),
+                _ => (a ^ y, ref_szp(a ^ y, size), AF),
+            };
+            if k != 7 {
+                w.st.a = ref_write(s.a, size, r);
+            }
+            w = w.flags(ALL_FLAGS & !und, f, und);
+        }
+        RefOp::Test => w = w.flags(ALL_FLAGS & !AF, ref_szp(a & c, size), AF),
+        RefOp::Inc | RefOp::Dec => {
+            let (r, f) = if matches!(op, RefOp::Inc) { addf(a, 1, 0) } else { subf(a, 1, 0) };
+            w.st.a = ref_write(s.a, size, r);
+            w = w.flags(ALL_FLAGS & !CF, f, 0);
+        }
+        RefOp::Neg => {
+            let (r, f) = subf(0, a, 0);
+            w.st.a = ref_write(s.a, size, r);
+            w = w.flags(ALL_FLAGS, f, 0);
+        }
+        RefOp::Not => w.st.a = ref_write(s.a, size, !a),
+        RefOp::ShiftCl(k) | RefOp::ShiftImm(k) => {
+            let raw = if matches!(op, RefOp::ShiftImm(_)) { imm as u64 } else { s.c & 0xff };
+            let count = (raw & if size == 8 { 0x3f } else { 0x1f }) as u32;
+            if count == 0 {
+                // Operand and flags unchanged (a 32-bit register is still zero-extended).
+                w.st.a = ref_write(s.a, size, a);
+                return w;
+            }
+            let mut r = a;
+            let mut f = s.f;
+            match k {
+                0 | 1 => {
+                    let t = count % bits;
+                    for _ in 0..t {
+                        r = if k == 0 { ((r << 1) | msb(r)) & m } else { (r >> 1) | (r & 1) << (bits - 1) };
+                    }
+                    let cf = if k == 0 { r & 1 } else { msb(r) };
+                    let of = if k == 0 { msb(r) ^ cf } else { msb(r) ^ ((r >> (bits - 2)) & 1) };
+                    f = (f & !(CF | OF)) | b2f(cf, CF) | b2f(of, OF);
+                    w.st.a = ref_write(s.a, size, r);
+                    let und = if count == 1 { 0 } else { OF };
+                    w = w.flags((CF | OF) & !und, f, und);
+                }
+                2 | 3 => {
+                    let t = match size {
+                        1 => count % 9,
+                        2 => count % 17,
+                        _ => count,
+                    };
+                    let mut cf = cin;
+                    let of_rcr = msb(r) ^ cf;
+                    for _ in 0..t {
+                        if k == 2 {
+                            let out = msb(r);
+                            r = ((r << 1) | cf) & m;
+                            cf = out;
+                        } else {
+                            let out = r & 1;
+                            r = (r >> 1) | (cf << (bits - 1));
+                            cf = out;
+                        }
+                    }
+                    let of = if k == 2 { msb(r) ^ cf } else { of_rcr };
+                    f = (f & !(CF | OF)) | b2f(cf, CF) | b2f(of, OF);
+                    w.st.a = ref_write(s.a, size, r);
+                    let und = if count == 1 { 0 } else { OF };
+                    w = w.flags((CF | OF) & !und, f, und);
+                }
+                _ => {
+                    // shl/sal (4, 6), shr (5), sar (7)
+                    let (res, cf) = match k {
+                        5 => {
+                            let res = if count >= bits { 0 } else { a >> count };
+                            (res, if count > bits { 0 } else { (a >> (count - 1)) & 1 })
+                        }
+                        7 => {
+                            let v = sx(a);
+                            ((v >> count.min(127)) as u64 & m, ((v >> (count - 1).min(127)) & 1) as u64)
+                        }
+                        _ => {
+                            let res = if count >= bits { 0 } else { (a << count) & m };
+                            (res, if count > bits { 0 } else { (a >> (bits - count)) & 1 })
+                        }
+                    };
+                    let of = match k {
+                        5 => msb(a),
+                        7 => 0,
+                        _ => msb(res) ^ cf,
+                    };
+                    w.st.a = ref_write(s.a, size, res);
+                    let mut und = AF;
+                    if count != 1 {
+                        und |= OF;
+                    }
+                    if count >= bits {
+                        und |= CF;
+                    }
+                    w = w.flags(ALL_FLAGS & !und, b2f(cf, CF) | b2f(of, OF) | ref_szp(res, size), und);
+                }
+            }
+        }
+        RefOp::ShldCl | RefOp::ShrdCl => {
+            let count = ((s.c & 0xff) & if size == 8 { 0x3f } else { 0x1f }) as u32;
+            if count == 0 {
+                w.st.a = ref_write(s.a, size, a);
+                return w;
+            }
+            if count > bits {
+                // 16-bit operand with count > 16: result and flags undefined.
+                w.check_a = false;
+                return w.flags(0, 0, ALL_FLAGS);
+            }
+            let (r, cf) = if matches!(op, RefOp::ShldCl) {
+                let mut r = a;
+                let mut cf = 0;
+                for i in 0..count {
+                    cf = msb(r);
+                    r = ((r << 1) | ((d >> (bits - 1 - i)) & 1)) & m;
+                }
+                (r, cf)
+            } else {
+                let mut r = a;
+                let mut cf = 0;
+                for i in 0..count {
+                    cf = r & 1;
+                    r = (r >> 1) | (((d >> i) & 1) << (bits - 1));
+                }
+                (r, cf)
+            };
+            w.st.a = ref_write(s.a, size, r);
+            let mut und = AF;
+            if count != 1 {
+                und |= OF;
+            }
+            w = w.flags(ALL_FLAGS & !und, b2f(cf, CF) | b2f(msb(r) ^ msb(a), OF) | ref_szp(r, size), und);
+        }
+        RefOp::Mul | RefOp::Imul1 => {
+            let (lo, hi, ovf) = if matches!(op, RefOp::Mul) {
+                let p = a as u128 * c as u128;
+                (p as u64 & m, (p >> bits) as u64 & m, (p >> bits) != 0)
+            } else {
+                let p = sx(a) * sx(c);
+                (p as u64 & m, (p >> bits) as u64 & m, p != sx(p as u64))
+            };
+            if size == 1 {
+                w.st.a = ref_write(s.a, 2, lo | hi << 8);
+            } else {
+                w.st.a = ref_write(s.a, size, lo);
+                w.st.d = ref_write(s.d, size, hi);
+            }
+            w = w.flags(CF | OF, if ovf { CF | OF } else { 0 }, SF | ZF | AF | PF);
+        }
+        RefOp::Div | RefOp::Idiv => {
+            let (nlo, nhi) = if size == 1 { (s.a & 0xff, (s.a >> 8) & 0xff) } else { (a, d) };
+            let n = (nhi as u128) << bits | nlo as u128;
+            let fault = if matches!(op, RefOp::Div) {
+                if c == 0 || n / c as u128 > m as u128 {
+                    true
+                } else {
+                    let (q, r) = ((n / c as u128) as u64, (n % c as u128) as u64);
+                    if size == 1 {
+                        w.st.a = ref_write(s.a, 2, q | r << 8);
+                    } else {
+                        w.st.a = ref_write(s.a, size, q);
+                        w.st.d = ref_write(s.d, size, r);
+                    }
+                    false
+                }
+            } else {
+                let nn = ((n as i128) << (128 - 2 * bits)) >> (128 - 2 * bits);
+                let dv = sx(c);
+                if dv == 0 {
+                    true
+                } else {
+                    // |n| < 2^127 here except for the 64-bit case n = -2^127.
+                    match nn.checked_div(dv) {
+                        Some(q) if q >= -(1i128 << (bits - 1)) && q < (1i128 << (bits - 1)) => {
+                            let r = nn - q * dv;
+                            let (q, r) = (q as u64 & m, r as u64 & m);
+                            if size == 1 {
+                                w.st.a = ref_write(s.a, 2, q | r << 8);
+                            } else {
+                                w.st.a = ref_write(s.a, size, q);
+                                w.st.d = ref_write(s.d, size, r);
+                            }
+                            false
+                        }
+                        _ => true,
+                    }
+                }
+            };
+            w.fault = fault;
+            w = w.flags(0, 0, ALL_FLAGS);
+        }
+        RefOp::Imul2 | RefOp::Imul3 => {
+            let y = if matches!(op, RefOp::Imul3) { imm as i8 as i128 } else { sx(c) };
+            let x = if matches!(op, RefOp::Imul3) { sx(c) } else { sx(a) };
+            let p = x * y;
+            w.st.a = ref_write(s.a, size, p as u64 & m);
+            let ovf = p != sx(p as u64);
+            w = w.flags(CF | OF, if ovf { CF | OF } else { 0 }, SF | ZF | AF | PF);
+        }
+        RefOp::Bt(k) | RefOp::BtImm(k) => {
+            let off = if matches!(op, RefOp::BtImm(_)) { imm as u64 } else { c };
+            let bit = off % bits as u64;
+            let cf = (a >> bit) & 1;
+            let r = match k {
+                1 => a | 1 << bit,
+                2 => a & !(1 << bit),
+                3 => a ^ 1 << bit,
+                _ => a,
+            };
+            w.st.a = if k == 0 { s.a } else { ref_write(s.a, size, r) };
+            w = w.flags(CF, b2f(cf, CF), OF | SF | AF | PF);
+        }
+        RefOp::Bsf | RefOp::Bsr => {
+            if c == 0 {
+                // Destination undefined (unchanged on current processors).
+                w.check_a = false;
+                w = w.flags(ZF, ZF, CF | OF | SF | AF | PF);
+            } else {
+                let r = if matches!(op, RefOp::Bsf) { c.trailing_zeros() } else { 63 - c.leading_zeros() };
+                w.st.a = ref_write(s.a, size, r as u64);
+                w = w.flags(ZF, 0, CF | OF | SF | AF | PF);
+            }
+        }
+        RefOp::Tzcnt | RefOp::Lzcnt => {
+            let mut r = 0u64;
+            if matches!(op, RefOp::Tzcnt) {
+                while r < bits as u64 && (c >> r) & 1 == 0 {
+                    r += 1;
+                }
+            } else {
+                while r < bits as u64 && (c >> (bits as u64 - 1 - r)) & 1 == 0 {
+                    r += 1;
+                }
+            }
+            w.st.a = ref_write(s.a, size, r);
+            w = w.flags(CF | ZF, b2f((c == 0) as u64, CF) | b2f((r == 0) as u64, ZF), OF | SF | AF | PF);
+        }
+        RefOp::Popcnt => {
+            w.st.a = ref_write(s.a, size, c.count_ones() as u64);
+            w = w.flags(ALL_FLAGS, b2f((c == 0) as u64, ZF), 0);
+        }
+        RefOp::Xadd => {
+            let (r, f) = addf(a, c, 0);
+            w.st.c = ref_write(s.c, size, a);
+            w.st.a = ref_write(s.a, size, r);
+            w = w.flags(ALL_FLAGS, f, 0);
+        }
+        RefOp::Cmpxchg => {
+            // cmpxchg dl/dx/edx/rdx, cl/cx/ecx/rcx with the accumulator al/ax/eax/rax.
+            let (_, f) = subf(a, d, 0);
+            if a == d {
+                w.st.d = ref_write(s.d, size, c);
+            } else {
+                // A register destination is not written when the compare fails.
+                w.st.a = ref_write(s.a, size, d);
+            }
+            w = w.flags(ALL_FLAGS, f, 0);
+        }
+        RefOp::Xchg => {
+            w.st.a = ref_write(s.a, size, c);
+            w.st.c = ref_write(s.c, size, a);
+        }
+        RefOp::Cmov(cc) => {
+            // A 32-bit cmov writes (zero-extends) its destination even when the condition is false.
+            w.st.a = ref_write(s.a, size, if ref_cond(s.f, cc) { c } else { a });
+        }
+        RefOp::Setcc(cc) => w.st.a = ref_write(s.a, 1, ref_cond(s.f, cc) as u64),
+        RefOp::Cbw => {
+            let half = size / 2;
+            let hm = (1u64 << (half as u32 * 8)) - 1;
+            let v = (((s.a & hm) as i128) << (128 - half as u32 * 8)) >> (128 - half as u32 * 8);
+            w.st.a = ref_write(s.a, size, v as u64);
+        }
+        RefOp::Cwd => w.st.d = ref_write(s.d, size, if msb(a) == 1 { u64::MAX } else { 0 }),
+        RefOp::Bswap => {
+            let r = if size == 8 { a.swap_bytes() } else { (a as u32).swap_bytes() as u64 };
+            w.st.a = ref_write(s.a, size, r);
+        }
+    }
+    w
+}
+
+fn ref_ops() -> Vec<(RefOp, &'static [u8])> {
+    let all: &'static [u8] = &[1, 2, 4, 8];
+    let wide: &'static [u8] = &[2, 4, 8];
+    let mut v = Vec::new();
+    for k in 0..8 {
+        v.push((RefOp::Alu(k), all));
+        v.push((RefOp::AluImm8(k), all));
+        v.push((RefOp::ShiftCl(k), all));
+        v.push((RefOp::ShiftImm(k), all));
+    }
+    for k in 0..4 {
+        v.push((RefOp::Bt(k), wide));
+        v.push((RefOp::BtImm(4 + k), wide));
+    }
+    for cc in 0..16 {
+        v.push((RefOp::Cmov(cc), wide));
+        v.push((RefOp::Setcc(cc), &[1u8][..]));
+    }
+    v.extend([
+        (RefOp::Test, all),
+        (RefOp::Inc, all),
+        (RefOp::Dec, all),
+        (RefOp::Neg, all),
+        (RefOp::Not, all),
+        (RefOp::ShldCl, wide),
+        (RefOp::ShrdCl, wide),
+        (RefOp::Mul, all),
+        (RefOp::Imul1, all),
+        (RefOp::Div, all),
+        (RefOp::Idiv, all),
+        (RefOp::Imul2, wide),
+        (RefOp::Imul3, wide),
+        (RefOp::Bsf, wide),
+        (RefOp::Bsr, wide),
+        (RefOp::Tzcnt, wide),
+        (RefOp::Lzcnt, wide),
+        (RefOp::Popcnt, wide),
+        (RefOp::Xadd, all),
+        (RefOp::Cmpxchg, all),
+        (RefOp::Xchg, all),
+        (RefOp::Cbw, wide),
+        (RefOp::Cwd, wide),
+        (RefOp::Bswap, &[4u8, 8][..]),
+    ]);
+    v
+}
+
+#[test]
+fn fuzz_integer_ops_against_sdm_model() {
+    let mut rng = Lcg(0x5eed_1234_abcd_0001);
+    let mut cases = 0usize;
+    for (op, sizes) in ref_ops() {
+        for &size in sizes {
+            // BtImm encodes its sub-opcode as 4..7; the model wants 0..3.
+            let op = match op {
+                RefOp::BtImm(k) if k >= 4 => RefOp::BtImm(k - 4),
+                o => o,
+            };
+            let enc_op = match op {
+                RefOp::BtImm(k) => RefOp::BtImm(k + 4),
+                o => o,
+            };
+            for n in 0..400 {
+                let imm = rng.next() as u8;
+                let mem = ref_has_mem_form(op) && n % 2 == 1;
+                let code = ref_encode(enc_op, size, imm, mem);
+                // Mostly small counts for the shift family, random otherwise.
+                let mut st =
+                    St { a: rng.operand(), c: rng.operand(), d: rng.operand(), f: 0x202 | (rng.next() & ALL_FLAGS) };
+                if matches!(op, RefOp::ShiftCl(_) | RefOp::ShldCl | RefOp::ShrdCl) && rng.next().is_multiple_of(2) {
+                    st.c = rng.next() % 72;
+                }
+                if matches!(op, RefOp::Cmpxchg) && rng.next().is_multiple_of(2) {
+                    st.d = st.a;
+                }
+                if matches!(op, RefOp::Div | RefOp::Idiv) && !rng.next().is_multiple_of(4) {
+                    // Mostly non-faulting dividends.
+                    st.d = if rng.next().is_multiple_of(2) { 0 } else { u64::MAX };
+                    if size == 1 {
+                        st.a &= !0xff00;
+                    }
+                }
+                let want = ref_model(op, size, imm, st);
+                let mut fe = X86Frontend::from_code(&code, BASE);
+                fe.gpr[0] = st.a;
+                fe.gpr[1] = st.c;
+                fe.gpr[2] = st.d;
+                fe.rflags = st.f;
+                // Memory form: the destination lives in the qword at DATA, rax holds a canary.
+                let canary = 0x0bad_cafe_dead_beef;
+                if mem {
+                    fe.gpr[3] = DATA;
+                    fe.mem.write_u64(DATA, st.a);
+                    fe.gpr[0] = canary;
+                }
+                let mut uops = Vec::new();
+                let res = fe.step(&mut uops);
+                if mem {
+                    let v = fe.mem.read_u64(DATA);
+                    // Memory writes are exactly `size` bytes: no 32-bit zero extension.
+                    let m = if size == 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+                    let want_mem = (st.a & !m) | (want.st.a & m);
+                    if want.check_a {
+                        assert_eq!(v, want_mem, "{op:?} size {size} code {code:02x?}: memory");
+                    }
+                    assert_eq!(fe.gpr[0], canary, "{op:?} size {size} code {code:02x?}: rax must be untouched");
+                    fe.gpr[0] = want.st.a;
+                    assert!(uops.iter().any(|u| u.mem.is_some_and(|mi| mi.addr == DATA && mi.size == size)));
+                    let writes = !matches!(op, RefOp::Test | RefOp::BtImm(0) | RefOp::Alu(7) | RefOp::AluImm8(7));
+                    let stores = uops.iter().filter(|u| u.is_store()).count();
+                    assert_eq!(stores, writes as usize, "{op:?} {code:02x?}: store uops {uops:?}");
+                }
+                let ctx = format!(
+                    "{op:?} size {size} mem {mem} code {code:02x?} a={:#x} c={:#x} d={:#x} f={:#x}",
+                    st.a, st.c, st.d, st.f
+                );
+                if want.fault {
+                    assert!(res.is_err(), "{ctx}: expected #DE");
+                    continue;
+                }
+                res.unwrap_or_else(|e| panic!("{ctx}: {e}"));
+                assert_eq!(fe.rip, BASE + code.len() as u64, "{ctx}: rip");
+                if want.check_a {
+                    assert_eq!(fe.gpr[0], want.st.a, "{ctx}: rax");
+                }
+                if want.check_c {
+                    assert_eq!(fe.gpr[1], want.st.c, "{ctx}: rcx");
+                }
+                if want.check_d {
+                    assert_eq!(fe.gpr[2], want.st.d, "{ctx}: rdx");
+                }
+                assert_eq!(fe.rflags & want.defined, want.st.f & want.defined, "{ctx}: defined flags");
+                assert_eq!(fe.rflags & want.kept, st.f & want.kept, "{ctx}: unaffected flags");
+                assert!(uops.last().is_some_and(|u| u.last_uop), "{ctx}: last_uop");
+                assert!(uops.iter().all(|u| u.pc == BASE), "{ctx}: uop pc");
+                cases += 1;
+            }
+        }
+    }
+    eprintln!("{cases} randomized integer cases");
+}
+
+/// Lanes of `v` as signed or unsigned integers of `bits`.
+fn lanes(v: u128, bits: u32, signed: bool) -> Vec<i128> {
+    (0..128 / bits)
+        .map(|k| {
+            let x = (v >> (k * bits)) & ((1u128 << bits) - 1);
+            if signed {
+                ((x as i128) << (128 - bits)) >> (128 - bits)
+            } else {
+                x as i128
+            }
+        })
+        .collect()
+}
+
+fn pack_lanes(l: &[i128], bits: u32) -> u128 {
+    l.iter().enumerate().fold(0u128, |acc, (k, &x)| acc | (((x as u128) & ((1u128 << bits) - 1)) << (k as u32 * bits)))
+}
+
+/// SDM reference for `66 0F op xmm0, xmm1` packed-integer instructions.
+fn ref_sse_int(op: u8, a: u128, b: u128) -> Option<u128> {
+    let bin = |bits: u32, signed: bool, f: &dyn Fn(i128, i128) -> i128| -> u128 {
+        let (x, y) = (lanes(a, bits, signed), lanes(b, bits, signed));
+        pack_lanes(&x.iter().zip(&y).map(|(&p, &q)| f(p, q)).collect::<Vec<_>>(), bits)
+    };
+    let sat = |v: i128, lo: i128, hi: i128| v.clamp(lo, hi);
+    let shift_count = b as u64;
+    let shl = |bits: u32, kind: u8| -> u128 {
+        let x = lanes(a, bits, kind == 1);
+        let r: Vec<i128> = x
+            .iter()
+            .map(|&v| match kind {
+                0 => {
+                    if shift_count >= bits as u64 {
+                        0
+                    } else {
+                        v >> shift_count
+                    }
+                }
+                1 => v >> shift_count.min(bits as u64 - 1),
+                _ => {
+                    if shift_count >= bits as u64 {
+                        0
+                    } else {
+                        v << shift_count
+                    }
+                }
+            })
+            .collect();
+        pack_lanes(&r, bits)
+    };
+    Some(match op {
+        0xfc => bin(8, false, &|x, y| x + y),
+        0xfd => bin(16, false, &|x, y| x + y),
+        0xfe => bin(32, false, &|x, y| x + y),
+        0xd4 => bin(64, false, &|x, y| x + y),
+        0xf8 => bin(8, false, &|x, y| x - y),
+        0xf9 => bin(16, false, &|x, y| x - y),
+        0xfa => bin(32, false, &|x, y| x - y),
+        0xfb => bin(64, false, &|x, y| x - y),
+        0xec => bin(8, true, &|x, y| sat(x + y, -128, 127)),
+        0xed => bin(16, true, &|x, y| sat(x + y, -32768, 32767)),
+        0xe8 => bin(8, true, &|x, y| sat(x - y, -128, 127)),
+        0xe9 => bin(16, true, &|x, y| sat(x - y, -32768, 32767)),
+        0xdc => bin(8, false, &|x, y| sat(x + y, 0, 255)),
+        0xdd => bin(16, false, &|x, y| sat(x + y, 0, 65535)),
+        0xd8 => bin(8, false, &|x, y| sat(x - y, 0, 255)),
+        0xd9 => bin(16, false, &|x, y| sat(x - y, 0, 65535)),
+        0xd5 => bin(16, true, &|x, y| x * y),
+        0xe5 => bin(16, true, &|x, y| (x * y) >> 16),
+        0xe4 => bin(16, false, &|x, y| (x * y) >> 16),
+        0xe0 => bin(8, false, &|x, y| (x + y + 1) >> 1),
+        0xe3 => bin(16, false, &|x, y| (x + y + 1) >> 1),
+        0xda => bin(8, false, &|x, y| x.min(y)),
+        0xde => bin(8, false, &|x, y| x.max(y)),
+        0xea => bin(16, true, &|x, y| x.min(y)),
+        0xee => bin(16, true, &|x, y| x.max(y)),
+        0x74 => bin(8, false, &|x, y| if x == y { -1 } else { 0 }),
+        0x75 => bin(16, false, &|x, y| if x == y { -1 } else { 0 }),
+        0x76 => bin(32, false, &|x, y| if x == y { -1 } else { 0 }),
+        0x64 => bin(8, true, &|x, y| if x > y { -1 } else { 0 }),
+        0x65 => bin(16, true, &|x, y| if x > y { -1 } else { 0 }),
+        0x66 => bin(32, true, &|x, y| if x > y { -1 } else { 0 }),
+        0xdb => a & b,
+        0xdf => !a & b,
+        0xeb => a | b,
+        0xef => a ^ b,
+        0xf4 => {
+            let (x, y) = (lanes(a, 32, false), lanes(b, 32, false));
+            pack_lanes(&[x[0] * y[0], x[2] * y[2]], 64)
+        }
+        0xf5 => {
+            let (x, y) = (lanes(a, 16, true), lanes(b, 16, true));
+            pack_lanes(&(0..4).map(|k| x[2 * k] * y[2 * k] + x[2 * k + 1] * y[2 * k + 1]).collect::<Vec<_>>(), 32)
+        }
+        0xf6 => {
+            let (x, y) = (lanes(a, 8, false), lanes(b, 8, false));
+            let s = |h: usize| (0..8).map(|k| (x[h * 8 + k] - y[h * 8 + k]).abs()).sum::<i128>();
+            pack_lanes(&[s(0), s(1)], 64)
+        }
+        0x63 | 0x67 | 0x6b => {
+            let (bits, lo, hi) = match op {
+                0x63 => (16, -128, 127),
+                0x67 => (16, 0, 255),
+                _ => (32, -32768, 32767),
+            };
+            let all: Vec<i128> =
+                lanes(a, bits, true).into_iter().chain(lanes(b, bits, true)).map(|v| sat(v, lo, hi)).collect();
+            pack_lanes(&all, bits / 2)
+        }
+        0x60..=0x62 | 0x68..=0x6a | 0x6c | 0x6d => {
+            let (bits, high) = match op {
+                0x60 => (8, false),
+                0x61 => (16, false),
+                0x62 => (32, false),
+                0x6c => (64, false),
+                0x68 => (8, true),
+                0x69 => (16, true),
+                0x6a => (32, true),
+                _ => (64, true),
+            };
+            let (x, y) = (lanes(a, bits, false), lanes(b, bits, false));
+            let n = x.len() / 2;
+            let base = if high { n } else { 0 };
+            pack_lanes(&(0..n).flat_map(|k| [x[base + k], y[base + k]]).collect::<Vec<_>>(), bits)
+        }
+        0xd1 => shl(16, 0),
+        0xd2 => shl(32, 0),
+        0xd3 => shl(64, 0),
+        0xe1 => shl(16, 1),
+        0xe2 => shl(32, 1),
+        0xf1 => shl(16, 2),
+        0xf2 => shl(32, 2),
+        0xf3 => shl(64, 2),
+        _ => return None,
+    })
+}
+
+#[test]
+fn fuzz_sse2_integer_ops_against_sdm_model() {
+    let mut rng = Lcg(0x55e2_0000_0000_0042);
+    let mut cases = 0;
+    let wide = |r: &mut Lcg| (r.operand() as u128) | ((r.operand() as u128) << 64);
+    for op in 0x60u8..=0xff {
+        if ref_sse_int(op, 0, 0).is_none() {
+            continue;
+        }
+        for n in 0..300 {
+            let a = wide(&mut rng);
+            let mut b = wide(&mut rng);
+            if matches!(op, 0xd1..=0xd3 | 0xe1 | 0xe2 | 0xf1..=0xf3) && n % 2 == 0 {
+                b = (b & !(u64::MAX as u128)) | (rng.next() % 70) as u128;
+            }
+            let want = ref_sse_int(op, a, b).unwrap();
+            // Register form and memory form.
+            let mem = n % 3 == 0;
+            let code = [0x66, 0x0f, op, if mem { 0x03 } else { 0xc1 }];
+            let fe = x86(&code, |fe| {
+                fe.xmm[0] = a;
+                fe.xmm[1] = b;
+                fe.gpr[3] = DATA;
+                fe.mem.write_u64(DATA, b as u64);
+                fe.mem.write_u64(DATA + 8, (b >> 64) as u64);
+            });
+            assert_eq!(fe.xmm[0], want, "66 0f {op:02x} mem={mem} a={a:#034x} b={b:#034x}");
+            cases += 1;
+        }
+    }
+    // Shifts by immediate (66 0F 71/72/73 /r ib), including counts >= the lane width.
+    for (op, ext, bits, kind) in [
+        (0x71u8, 2u8, 16u32, 0u8),
+        (0x72, 2, 32, 0),
+        (0x73, 2, 64, 0),
+        (0x71, 4, 16, 1),
+        (0x72, 4, 32, 1),
+        (0x71, 6, 16, 2),
+        (0x72, 6, 32, 2),
+        (0x73, 6, 64, 2),
+        (0x73, 3, 128, 3),
+        (0x73, 7, 128, 4),
+    ] {
+        for _ in 0..200 {
+            let a = wide(&mut rng);
+            let cnt = (rng.next() % 80) as u8;
+            let c = cnt as u32;
+            let want = match kind {
+                3 => {
+                    if c >= 16 {
+                        0
+                    } else {
+                        a >> (8 * c)
+                    }
+                }
+                4 => {
+                    if c >= 16 {
+                        0
+                    } else {
+                        a << (8 * c)
+                    }
+                }
+                _ => {
+                    let x = lanes(a, bits, kind == 1);
+                    let r: Vec<i128> = x
+                        .iter()
+                        .map(|&v| match kind {
+                            0 => {
+                                if c >= bits {
+                                    0
+                                } else {
+                                    v >> c
+                                }
+                            }
+                            1 => v >> c.min(bits - 1),
+                            _ => {
+                                if c >= bits {
+                                    0
+                                } else {
+                                    v << c
+                                }
+                            }
+                        })
+                        .collect();
+                    pack_lanes(&r, bits)
+                }
+            };
+            let fe = x86(&[0x66, 0x0f, op, 0xc0 | (ext << 3) | 2, cnt], |fe| fe.xmm[2] = a);
+            assert_eq!(fe.xmm[2], want, "66 0f {op:02x} /{ext} {cnt} a={a:#034x}");
+            cases += 1;
+        }
+    }
+    // pshufd / pshuflw / pshufhw / shufps / shufpd / pmovmskb / movmskps / movmskpd.
+    for _ in 0..300 {
+        let (a, b) = (wide(&mut rng), wide(&mut rng));
+        let imm = rng.next() as u8;
+        let d = lanes(b, 32, false);
+        let sel = |k: u32| ((imm >> (2 * k)) & 3) as usize;
+        let want_d = pack_lanes(&(0..4).map(|k| d[sel(k)]).collect::<Vec<_>>(), 32);
+        assert_eq!(x86(&[0x66, 0x0f, 0x70, 0xc1, imm], |fe| fe.xmm[1] = b).xmm[0], want_d, "pshufd {imm:#x}");
+        let w = lanes(b, 16, false);
+        let lo: Vec<i128> = (0..4).map(|k| w[sel(k)]).chain(w[4..].iter().copied()).collect();
+        let hi: Vec<i128> = w[..4].iter().copied().chain((0..4).map(|k| w[4 + sel(k)])).collect();
+        assert_eq!(x86(&[0xf2, 0x0f, 0x70, 0xc1, imm], |fe| fe.xmm[1] = b).xmm[0], pack_lanes(&lo, 16), "pshuflw");
+        assert_eq!(x86(&[0xf3, 0x0f, 0x70, 0xc1, imm], |fe| fe.xmm[1] = b).xmm[0], pack_lanes(&hi, 16), "pshufhw");
+        let da = lanes(a, 32, false);
+        let ps = pack_lanes(&[da[sel(0)], da[sel(1)], d[sel(2)], d[sel(3)]], 32);
+        let fe = x86(&[0x0f, 0xc6, 0xc1, imm], |fe| {
+            fe.xmm[0] = a;
+            fe.xmm[1] = b;
+        });
+        assert_eq!(fe.xmm[0], ps, "shufps {imm:#x}");
+        let (qa, qb) = (lanes(a, 64, false), lanes(b, 64, false));
+        let pd = pack_lanes(&[qa[(imm & 1) as usize], qb[((imm >> 1) & 1) as usize]], 64);
+        let fe = x86(&[0x66, 0x0f, 0xc6, 0xc1, imm], |fe| {
+            fe.xmm[0] = a;
+            fe.xmm[1] = b;
+        });
+        assert_eq!(fe.xmm[0], pd, "shufpd {imm:#x}");
+        let msk = |bits: u32| {
+            lanes(b, bits, false).iter().enumerate().fold(0u64, |m, (k, &v)| m | ((v >> (bits - 1)) as u64) << k)
+        };
+        for (code, want) in [
+            ([0x66, 0x0f, 0xd7, 0xc1], msk(8)),
+            ([0x00, 0x0f, 0x50, 0xc1], msk(32)),
+            ([0x66, 0x0f, 0x50, 0xc1], msk(64)),
+        ] {
+            let c: &[u8] = if code[0] == 0 { &code[1..] } else { &code };
+            let fe = x86(c, |fe| {
+                fe.xmm[1] = b;
+                fe.gpr[0] = u64::MAX;
+            });
+            assert_eq!(fe.gpr[0], want, "{c:02x?}");
+        }
+        cases += 8;
+    }
+    eprintln!("{cases} randomized SSE2 integer cases");
+}
+
+#[test]
+fn fuzz_sse2_float_ops_against_sdm_model() {
+    let mut rng = Lcg(0xf10a_7000_0000_0007);
+    let special = [
+        0.0f64,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        1.5,
+        2.5,
+        -2.5,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MIN_POSITIVE,
+        5e-324,
+        2147483647.5,
+        -2147483648.5,
+        2147483648.0,
+        -2147483649.0,
+        9.223372036854775e18,
+        -9.223372036854776e18,
+        f64::from_bits(0x7ff8_0000_0000_1234), // QNaN with payload
+        f64::from_bits(0x7ff0_0000_0000_0042), // SNaN
+        f64::from_bits(0xfff8_0000_0000_0000), // default NaN
+    ];
+    let val = |r: &mut Lcg| -> f64 {
+        match r.next() % 4 {
+            0 => special[(r.next() % special.len() as u64) as usize],
+            1 => (r.next() as i64 >> (r.next() % 64)) as f64 * if r.next().is_multiple_of(2) { 0.25 } else { 1.0 },
+            _ => f64::from_bits(r.next()),
+        }
+    };
+    let quiet64 = |x: f64| f64::from_bits(x.to_bits() | 1 << 51);
+    let quiet32 = |x: f32| f32::from_bits(x.to_bits() | 1 << 22);
+    // SDM table 4-7: the first NaN operand (quieted), else the default NaN.
+    let nan64 = |a: f64, b: f64, r: f64| -> u64 {
+        if a.is_nan() {
+            quiet64(a).to_bits()
+        } else if b.is_nan() {
+            quiet64(b).to_bits()
+        } else if r.is_nan() {
+            0xfff8_0000_0000_0000
+        } else {
+            r.to_bits()
+        }
+    };
+    let nan32 = |a: f32, b: f32, r: f32| -> u32 {
+        if a.is_nan() {
+            quiet32(a).to_bits()
+        } else if b.is_nan() {
+            quiet32(b).to_bits()
+        } else if r.is_nan() {
+            0xffc0_0000
+        } else {
+            r.to_bits()
+        }
+    };
+    let hi_canary = 0x0123_4567_89ab_cdefu128 << 64;
+    let mut cases = 0;
+    for _ in 0..3000 {
+        let (a, b) = (val(&mut rng), val(&mut rng));
+        let (af, bf) = (a as f32, b as f32);
+        let (af, bf) = (if rng.next().is_multiple_of(5) { f32::from_bits(rng.next() as u32) } else { af }, bf);
+        // Scalar double: add mul sub div sqrt min max.
+        for (op, want) in [
+            (0x58u8, nan64(a, b, a + b)),
+            (0x59, nan64(a, b, a * b)),
+            (0x5c, nan64(a, b, a - b)),
+            (0x5e, nan64(a, b, a / b)),
+            (
+                0x51,
+                if b.is_nan() {
+                    quiet64(b).to_bits()
+                } else if b < 0.0 {
+                    0xfff8_0000_0000_0000
+                } else {
+                    b.sqrt().to_bits()
+                },
+            ),
+            (0x5d, if a < b { a.to_bits() } else { b.to_bits() }),
+            (0x5f, if a > b { a.to_bits() } else { b.to_bits() }),
+        ] {
+            let fe = x86(&[0xf2, 0x0f, op, 0xc1], |fe| {
+                fe.xmm[0] = hi_canary | a.to_bits() as u128;
+                fe.xmm[1] = b.to_bits() as u128;
+            });
+            assert_eq!(fe.xmm[0], hi_canary | want as u128, "f2 0f {op:02x} {a:e} {b:e}");
+            // Packed double: both lanes.
+            let fe = x86(&[0x66, 0x0f, op, 0xc1], |fe| {
+                fe.xmm[0] = (a.to_bits() as u128) << 64 | b.to_bits() as u128;
+                fe.xmm[1] = (b.to_bits() as u128) << 64 | a.to_bits() as u128;
+            });
+            let lo = match op {
+                0x58 => nan64(b, a, b + a),
+                0x59 => nan64(b, a, b * a),
+                0x5c => nan64(b, a, b - a),
+                0x5e => nan64(b, a, b / a),
+                0x51 => {
+                    if a.is_nan() {
+                        quiet64(a).to_bits()
+                    } else if a < 0.0 {
+                        0xfff8_0000_0000_0000
+                    } else {
+                        a.sqrt().to_bits()
+                    }
+                }
+                0x5d => (if b < a { b } else { a }).to_bits(),
+                _ => (if b > a { b } else { a }).to_bits(),
+            };
+            assert_eq!(fe.xmm[0], (want as u128) << 64 | lo as u128, "66 0f {op:02x} {a:e} {b:e}");
+            cases += 2;
+        }
+        // Scalar single.
+        for (op, want) in [
+            (0x58u8, nan32(af, bf, af + bf)),
+            (0x59, nan32(af, bf, af * bf)),
+            (0x5c, nan32(af, bf, af - bf)),
+            (0x5e, nan32(af, bf, af / bf)),
+            (0x5d, if af < bf { af.to_bits() } else { bf.to_bits() }),
+            (0x5f, if af > bf { af.to_bits() } else { bf.to_bits() }),
+        ] {
+            let fe = x86(&[0xf3, 0x0f, op, 0xc1], |fe| {
+                fe.xmm[0] = hi_canary | 0xdead_0000_0000 | af.to_bits() as u128;
+                fe.xmm[1] = bf.to_bits() as u128;
+            });
+            assert_eq!(fe.xmm[0], hi_canary | 0xdead_0000_0000 | want as u128, "f3 0f {op:02x} {af:e} {bf:e}");
+            cases += 1;
+        }
+        // cvt(t)sd2si / cvt(t)ss2si, 32 and 64 bit: out of range and NaN give the indefinite integer.
+        for trunc in [true, false] {
+            for wide in [false, true] {
+                let ind: u64 = if wide { 1 << 63 } else { 0x8000_0000 };
+                let conv = |x: f64| -> u64 {
+                    if x.is_nan() {
+                        return ind;
+                    }
+                    let r = if trunc { x.trunc() } else { x.round_ties_even() };
+                    let (lo, hi) =
+                        if wide { (-(2f64.powi(63)), 2f64.powi(63)) } else { (-(2f64.powi(31)), 2f64.powi(31)) };
+                    if r < lo || r >= hi {
+                        ind
+                    } else if wide {
+                        r as i64 as u64
+                    } else {
+                        r as i64 as u32 as u64
+                    }
+                };
+                let op = if trunc { 0x2c } else { 0x2d };
+                let mut code = vec![0xf2];
+                if wide {
+                    code.push(0x48);
+                }
+                code.extend([0x0f, op, 0xc1]);
+                let fe = x86(&code, |fe| {
+                    fe.xmm[1] = hi_canary | b.to_bits() as u128;
+                    fe.gpr[0] = u64::MAX;
+                });
+                assert_eq!(fe.gpr[0], conv(b), "{code:02x?} {b:e}");
+                code[0] = 0xf3;
+                let fe = x86(&code, |fe| {
+                    fe.xmm[1] = bf.to_bits() as u128;
+                    fe.gpr[0] = u64::MAX;
+                });
+                assert_eq!(fe.gpr[0], conv(bf as f64), "{code:02x?} {bf:e}");
+                cases += 2;
+            }
+        }
+        // cvtsd2ss / cvtss2sd keep the destination's upper bits.
+        let fe = x86(&[0xf2, 0x0f, 0x5a, 0xc1], |fe| {
+            fe.xmm[0] = u128::MAX;
+            fe.xmm[1] = b.to_bits() as u128;
+        });
+        let s = if b.is_nan() {
+            quiet32(f32::from_bits(
+                ((b.to_bits() >> 63) as u32) << 31 | 0x7f80_0000 | ((b.to_bits() >> 29) as u32 & 0x7f_ffff),
+            ))
+        } else {
+            b as f32
+        };
+        assert_eq!(fe.xmm[0], (u128::MAX << 32) | s.to_bits() as u128, "cvtsd2ss {b:e}");
+        let fe = x86(&[0xf3, 0x0f, 0x5a, 0xc1], |fe| {
+            fe.xmm[0] = u128::MAX;
+            fe.xmm[1] = bf.to_bits() as u128;
+        });
+        let dd = if bf.is_nan() {
+            quiet64(f64::from_bits(
+                ((bf.to_bits() >> 31) as u64) << 63 | 0x7ff0_0000_0000_0000 | ((bf.to_bits() as u64 & 0x7f_ffff) << 29),
+            ))
+        } else {
+            bf as f64
+        };
+        assert_eq!(fe.xmm[0], (u128::MAX << 64) | dd.to_bits() as u128, "cvtss2sd {bf:e}");
+        // ucomisd: ZF PF CF; OF SF AF cleared.
+        let fe = x86(&[0x66, 0x0f, 0x2e, 0xc1], |fe| {
+            fe.xmm[0] = a.to_bits() as u128;
+            fe.xmm[1] = b.to_bits() as u128;
+            fe.rflags = 0x202 | ALL_FLAGS;
+        });
+        let f = if a.is_nan() || b.is_nan() {
+            ZF | PF | CF
+        } else if a < b {
+            CF
+        } else if a == b {
+            ZF
+        } else {
+            0
+        };
+        assert_eq!(fe.rflags & ALL_FLAGS, f, "ucomisd {a:e} {b:e}");
+        cases += 3;
+    }
+    eprintln!("{cases} randomized SSE float cases");
 }

@@ -42,6 +42,7 @@ pub const REG_RFLAGS: ArchReg = 16;
 pub const REG_XMM0: ArchReg = 32;
 pub const REG_TMP0: ArchReg = 64;
 pub const REG_TMP1: ArchReg = 65;
+pub const REG_TMP2: ArchReg = 66;
 
 const CF: u64 = 1;
 const PF: u64 = 1 << 2;
@@ -207,6 +208,9 @@ pub struct X86Frontend {
     dc_inst: Vec<Inst>,
     tsc: u64,
     pub mxcsr: u32,
+    /// Effective address of the current instruction's explicit memory
+    /// operand, computed before any of its register writes.
+    cur_ea: u64,
 }
 
 impl X86Frontend {
@@ -240,6 +244,7 @@ impl X86Frontend {
             dc_inst: vec![nop; DCACHE_SIZE],
             tsc: 0,
             mxcsr: MXCSR_RESET,
+            cur_ea: 0,
         }
     }
 
@@ -558,10 +563,24 @@ impl X86Frontend {
         }
     }
 
-    /// Emit a locked read-modify-write of `m` as one Atomic uop. The address
-    /// registers come first; at most three sources fit.
-    fn atomic(e: &mut Emit, m: &MemRef, addr: u64, size: u8, srcs: &[ArchReg], dsts: &[ArchReg]) {
+    /// Address registers of `m`. When base and index together would leave
+    /// fewer than `room` of a uop's three source slots, an extra uop first
+    /// folds them into a temporary.
+    fn fit_addr(e: &mut Emit, m: &MemRef, room: usize) -> [ArchReg; 2] {
         let ar = addr_regs(m);
+        let n = ar.iter().filter(|&&r| r != REG_NONE).count();
+        if n + room <= 3 {
+            return ar;
+        }
+        e.uop(OpClass::IntAlu, &ar, &[REG_TMP2]);
+        [REG_TMP2, REG_NONE]
+    }
+
+    /// Emit a locked read-modify-write of `m` as one Atomic uop. The address
+    /// registers come first, folded if needed so that all sources fit.
+    fn atomic(e: &mut Emit, m: &MemRef, addr: u64, size: u8, srcs: &[ArchReg], dsts: &[ArchReg]) {
+        let room = srcs.iter().filter(|&&r| r != REG_NONE).count();
+        let ar = Self::fit_addr(e, m, room);
         let mut all = [ar[0], ar[1], REG_NONE, REG_NONE, REG_NONE];
         for (k, s) in srcs.iter().take(3).enumerate() {
             all[2 + k] = *s;
@@ -570,9 +589,13 @@ impl X86Frontend {
         u.mem = Some(MemInfo { addr, size });
     }
 
+    /// Memory operand info for the uops. The address is the one computed
+    /// before the instruction executed (`cur_ea`): by the time the uops are
+    /// emitted the destination register may already hold its new value, and
+    /// it can be one of the address registers (`mov rax, [rax]`).
     #[inline]
     fn mem_of(&self, o: &Operand, size: u8) -> Option<(MemRef, u64, u8)> {
-        o.mem().map(|m| (*m, self.ea(m), size))
+        o.mem().map(|m| (*m, self.cur_ea, size))
     }
 
     // ----- syscalls --------------------------------------------------------
@@ -703,6 +726,9 @@ impl X86Frontend {
     fn exec(&mut self, i: &Inst, pc: u64, e: &mut Emit) -> SimResult<()> {
         let next = pc.wrapping_add(i.len as u64);
         self.rip = next;
+        if let Some(m) = i.dst.mem().or(i.src.mem()).or(i.src2.mem()) {
+            self.cur_ea = self.ea(m);
+        }
         let sz = i.size;
         use OpClass::*;
         match i.op {
@@ -712,12 +738,13 @@ impl X86Frontend {
             Op::Mov => {
                 let v = self.read(&i.src, if i.size2 != 0 { i.size2 } else { sz });
                 self.write(&i.dst, sz, v);
+                // An 8/16-bit register write merges into the old register value.
+                let merge = if sz < 4 { op_reg(&i.dst) } else { REG_NONE };
                 if let Some((m, a, s)) = self.mem_of(&i.src, sz) {
-                    Self::crack(e, Load, Role::Read, Some((&m, a, s)), &[], &[op_reg(&i.dst)]);
+                    Self::crack(e, Load, Role::Read, Some((&m, a, s)), &[merge], &[op_reg(&i.dst)]);
                 } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     Self::crack(e, Store, Role::Write, Some((&m, a, s)), &[op_reg(&i.src)], &[]);
                 } else {
-                    let merge = if sz < 4 { op_reg(&i.dst) } else { REG_NONE };
                     e.uop(IntAlu, &[op_reg(&i.src), merge], &[op_reg(&i.dst)]);
                 }
             }
@@ -746,7 +773,8 @@ impl X86Frontend {
                 }
                 self.write(&i.dst, sz, a);
                 let ar = addr_regs(&m);
-                e.uop(IntAlu, &ar, &[op_reg(&i.dst)]);
+                let merge = if sz < 4 { op_reg(&i.dst) } else { REG_NONE };
+                e.uop(IntAlu, &[ar[0], ar[1], merge], &[op_reg(&i.dst)]);
             }
             Op::Alu(k) => {
                 let a = self.read(&i.dst, sz);
@@ -756,8 +784,9 @@ impl X86Frontend {
                     self.write(&i.dst, sz, r);
                 }
                 let rf = if k == 2 || k == 3 { REG_RFLAGS } else { REG_NONE };
-                // xor/sub reg,reg is a dependency-breaking zero idiom.
-                let zero_idiom = (k == 6 || k == 5) && i.dst == i.src && !i.dst.is_mem();
+                // xor/sub reg,reg is a dependency-breaking zero idiom; an 8/16-bit
+                // form still merges into the rest of the register.
+                let zero_idiom = (k == 6 || k == 5) && i.dst == i.src && !i.dst.is_mem() && sz >= 4;
                 if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&i.dst, sz)) {
                     Self::atomic(e, &m, a, s, &[op_reg(&i.src), rf], &[REG_RFLAGS]);
                 } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
@@ -850,7 +879,9 @@ impl X86Frontend {
                 if sz == 1 {
                     e.uop(IntMul, &[0, src], &[0, REG_RFLAGS]);
                 } else {
-                    e.uop(IntMul, &[0, src], &[2, REG_RFLAGS]);
+                    // A 16-bit result merges into rdx.
+                    let merge = if sz == 2 { 2 } else { REG_NONE };
+                    e.uop(IntMul, &[0, src, merge], &[2, REG_RFLAGS]);
                     e.uop(IntMul, &[0, src], &[0]);
                 }
             }
@@ -864,17 +895,18 @@ impl X86Frontend {
                 self.write(&i.dst, sz, lo);
                 let memop = if i.src.is_mem() { &i.src } else { &i.src2 };
                 let other = if i.src.is_mem() { &i.src2 } else { &i.src };
+                let merge = if sz < 4 { op_reg(&i.dst) } else { REG_NONE };
                 if let Some((m, a, s)) = self.mem_of(memop, sz) {
                     Self::crack(
                         e,
                         IntMul,
                         Role::Read,
                         Some((&m, a, s)),
-                        &[op_reg(other)],
+                        &[op_reg(other), merge],
                         &[op_reg(&i.dst), REG_RFLAGS],
                     );
                 } else {
-                    e.uop(IntMul, &[op_reg(&i.src), op_reg(&i.src2)], &[op_reg(&i.dst), REG_RFLAGS]);
+                    e.uop(IntMul, &[op_reg(&i.src), op_reg(&i.src2), merge], &[op_reg(&i.dst), REG_RFLAGS]);
                 }
             }
             Op::Div | Op::Idiv => {
@@ -1002,7 +1034,13 @@ impl X86Frontend {
                     self.write(&i.dst, 4, a);
                 }
                 let cnt_reg = op_reg(&i.src);
-                let rf_src = if matches!(i.src, Operand::Reg(_)) || k == 2 || k == 3 { REG_RFLAGS } else { REG_NONE };
+                // Flags are read by rcl/rcr and kept when the count is 0 (always
+                // possible with cl, known at decode for an immediate).
+                let rf_src = if matches!(i.src, Operand::Reg(_)) || k == 2 || k == 3 || cnt == 0 {
+                    REG_RFLAGS
+                } else {
+                    REG_NONE
+                };
                 if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     Self::crack(e, IntAlu, Role::Rmw, Some((&m, a, s)), &[cnt_reg, rf_src], &[REG_RFLAGS]);
                 } else {
@@ -1057,6 +1095,9 @@ impl X86Frontend {
                     }
                     _ => (i.dst, off % bits),
                 };
+                if let Some(m) = dst.mem() {
+                    self.cur_ea = self.ea(m);
+                }
                 let v = self.read(&dst, sz);
                 let cf = (v >> bit) & 1;
                 self.set_flags(CF, cf);
@@ -1069,6 +1110,14 @@ impl X86Frontend {
                 if k != 0 {
                     self.write(&dst, sz, nv);
                 }
+                // With a register bit offset the address also depends on that register.
+                let dst = match (dst, &i.src) {
+                    (Operand::Mem(mut m), Operand::Reg(r)) if m.index == NO_REG => {
+                        m.index = *r;
+                        Operand::Mem(m)
+                    }
+                    (d, _) => d,
+                };
                 if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&dst, sz)) {
                     Self::atomic(e, &m, a, s, &[op_reg(&i.src)], &[REG_RFLAGS]);
                 } else if let Some((m, a, s)) = self.mem_of(&dst, sz) {
@@ -1109,7 +1158,8 @@ impl X86Frontend {
                         self.set_flags(ARITH_FLAGS, if v == 0 { ZF } else { 0 });
                     }
                 }
-                let keep = if matches!(i.op, Op::Bsf | Op::Bsr) { op_reg(&i.dst) } else { REG_NONE };
+                // bsf/bsr keep the destination for a zero source; 16-bit forms merge.
+                let keep = if matches!(i.op, Op::Bsf | Op::Bsr) || sz < 4 { op_reg(&i.dst) } else { REG_NONE };
                 if let Some((m, a, s)) = self.mem_of(&i.src, sz) {
                     Self::crack(e, IntAlu, Role::Read, Some((&m, a, s)), &[keep], &[op_reg(&i.dst), REG_RFLAGS]);
                 } else {
@@ -1152,13 +1202,15 @@ impl X86Frontend {
                     self.set_reg(0, sz, d);
                 }
                 if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
-                    let ar = addr_regs(&m);
-                    let u = e.uop(Atomic, &[ar[0], ar[1], op_reg(&i.src)], &[REG_TMP0]);
-                    u.mem = Some(MemInfo { addr: a, size: s });
+                    // The locked compare reads the accumulator.
+                    Self::atomic(e, &m, a, s, &[op_reg(&i.src), 0], &[REG_TMP0]);
                     e.uop(IntAlu, &[REG_TMP0, 0], &[0, REG_RFLAGS]);
                 } else {
-                    e.uop(IntAlu, &[0, op_reg(&i.dst)], &[REG_RFLAGS]);
-                    e.uop(IntAlu, &[op_reg(&i.dst), op_reg(&i.src), REG_RFLAGS], &[op_reg(&i.dst), 0]);
+                    // flags = acc - dst; dst = ZF ? src : dst; acc = ZF ? acc : dst.
+                    let d = op_reg(&i.dst);
+                    e.uop(IntAlu, &[0, d], &[REG_RFLAGS]);
+                    e.uop(IntAlu, &[d, op_reg(&i.src), REG_RFLAGS], &[d]);
+                    e.uop(IntAlu, &[0, d, REG_RFLAGS], &[0]);
                 }
             }
             Op::Xadd => {
@@ -1166,8 +1218,15 @@ impl X86Frontend {
                 let s = self.read(&i.src, sz);
                 let (r, f) = Self::add_flags(d, s, 0, sz);
                 self.set_flags(ARITH_FLAGS, f);
-                self.write(&i.src, sz, d);
-                self.write(&i.dst, sz, r);
+                if i.dst.is_mem() {
+                    // Store before updating the source register: it may be an address register.
+                    self.write(&i.dst, sz, r);
+                    self.write(&i.src, sz, d);
+                } else {
+                    // xadd r,r with the same register ends with the sum.
+                    self.write(&i.src, sz, d);
+                    self.write(&i.dst, sz, r);
+                }
                 if let Some((m, a, msz)) = self.mem_of(&i.dst, sz) {
                     let ar = addr_regs(&m);
                     let u = e.uop(Atomic, &[ar[0], ar[1], op_reg(&i.src)], &[op_reg(&i.src), REG_RFLAGS]);
@@ -1330,7 +1389,7 @@ impl X86Frontend {
             Op::Cwd => {
                 let v = sext(self.get_reg(0, sz), sz);
                 self.set_reg(2, sz, if v < 0 { u64::MAX } else { 0 });
-                e.uop(IntAlu, &[0], &[2]);
+                e.uop(IntAlu, &[0, if sz == 2 { 2 } else { REG_NONE }], &[2]);
             }
             Op::Syscall => {
                 self.do_syscall()?;
@@ -1338,6 +1397,8 @@ impl X86Frontend {
                 self.gpr[11] = self.rflags;
                 let u = e.uop(System, &[0, 7, 6], &[0, 1]);
                 u.serialize = true;
+                // r11 = rflags (a uop has room for two destinations).
+                e.uop(System, &[REG_RFLAGS], &[11]).serialize = true;
             }
             Op::Cpuid => {
                 let leaf = self.gpr[0] as u32;
@@ -1357,8 +1418,10 @@ impl X86Frontend {
                 self.gpr[3] = b as u64;
                 self.gpr[1] = c as u64;
                 self.gpr[2] = d as u64;
-                let u = e.uop(System, &[0], &[0, 3]);
+                let u = e.uop(System, &[0, 1], &[0, 3]);
                 u.serialize = true;
+                // cpuid writes all of eax, ebx, ecx and edx.
+                e.uop(System, &[0], &[1, 2]).serialize = true;
             }
             Op::Rdtsc => {
                 self.tsc = self.instret;
@@ -1743,7 +1806,9 @@ impl X86Frontend {
                 self.crack_xmm(e, SimdAlu, i, 16);
             }
             Op::Cvtp(k) => {
-                let b = self.read128(&i.src);
+                // cvtdq2pd and cvtps2pd read only 64 bits (m64).
+                let half = matches!(k, 0 | 6);
+                let b = if half && i.src.is_mem() { self.read(&i.src, 8) as u128 } else { self.read128(&i.src) };
                 let d32 = |v: u128, n: u32| (v >> (32 * n)) as u32;
                 let d64 = |v: u128, n: u32| (v >> (64 * n)) as u64;
                 let to_i32 = |x: f64, trunc: bool| -> u32 {
@@ -1782,7 +1847,7 @@ impl X86Frontend {
                 };
                 self.write128(&i.dst, r);
                 let d = op_reg(&i.dst);
-                if let Some((m, a, s)) = self.mem_of(&i.src, 16) {
+                if let Some((m, a, s)) = self.mem_of(&i.src, if half { 8 } else { 16 }) {
                     Self::crack(e, FpCvt, Role::Read, Some((&m, a, s)), &[], &[d]);
                 } else {
                     e.uop(FpCvt, &[op_reg(&i.src)], &[d]);
@@ -1872,7 +1937,11 @@ impl X86Frontend {
                     self.set_reg(0, h, lo);
                     self.set_reg(2, h, hi);
                 }
-                Self::atomic(e, &m, a, s, &[3, 1], &[REG_TMP0, REG_RFLAGS]);
+                // The compare value rdx:rax and the new value rcx:rbx are
+                // gathered into a temporary: an atomic uop has room for three sources.
+                e.uop(IntAlu, &[0, 2, 3], &[REG_TMP1]);
+                e.uop(IntAlu, &[REG_TMP1, 1], &[REG_TMP1]);
+                Self::atomic(e, &m, a, s, &[REG_TMP1], &[REG_TMP0, REG_RFLAGS]);
                 e.uop(IntAlu, &[REG_TMP0, 0, 2], &[0, 2]);
             }
             Op::Pmovmskb | Op::Movmsk { .. } => {
@@ -2050,7 +2119,8 @@ impl X86Frontend {
                 let v = self.mem.read_sized(rsi, sz);
                 self.set_reg(0, sz, v);
                 self.gpr[6] = rsi.wrapping_add(step);
-                let u = e.uop(Load, &[6], &[0, 6]);
+                let merge = if sz < 4 { 0 } else { REG_NONE };
+                let u = e.uop(Load, &[6, merge], &[0, 6]);
                 u.mem = Some(MemInfo { addr: rsi, size: sz });
             }
             Op::Cmps => {

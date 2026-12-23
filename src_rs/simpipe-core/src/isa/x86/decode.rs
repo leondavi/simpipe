@@ -408,18 +408,21 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
             0xf2 => pf.rep = 2,
             0xf3 => pf.rep = 1,
             0xf0 => pf.lock = true,
-            0x2e | 0x36 | 0x3e | 0x26 => {}
+            // CS/SS/DS/ES overrides are null in 64-bit mode; the last segment prefix wins.
+            0x2e | 0x36 | 0x3e | 0x26 => pf.seg = Seg::None,
             0x64 => pf.seg = Seg::Fs,
             0x65 => pf.seg = Seg::Gs,
+            // REX: only the one immediately before the opcode counts.
+            0x40..=0x4f => pf.rex = op,
             _ => break,
+        }
+        if !(0x40..=0x4f).contains(&op) {
+            // A REX prefix followed by a legacy prefix is ignored.
+            pf.rex = 0;
         }
         if c.p >= 15 {
             return Err(ud(pc, bytes));
         }
-    }
-    if (0x40..=0x4f).contains(&op) {
-        pf.rex = op;
-        op = c.u8()?;
     }
     let has_rex = pf.rex != 0;
     let vsize: u8 = if pf.w() {
@@ -551,6 +554,10 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
         0x8f => {
             let m = modrm(&mut c, &pf, false)?;
             rip_rel = m.rip_rel;
+            if m.ext != 0 {
+                // 8F /1-/7 is the AMD XOP escape, not POP.
+                return Err(ud(pc, bytes));
+            }
             i = Inst::new(Op::Pop);
             i.size = 8;
             i.dst = m.rm_op;
@@ -571,6 +578,20 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
         0x99 => {
             i = Inst::new(Op::Cwd);
             i.size = vsize;
+        }
+        0xa0..=0xa3 => {
+            // mov al/eAX, moffs and mov moffs, al/eAX: a 64-bit absolute address.
+            let addr = if pf.addr32 { c.i32()? as u32 as i64 } else { c.i64()? };
+            let mr = MemRef { base: NO_REG, index: NO_REG, scale: 1, disp: addr, seg: pf.seg, addr32: pf.addr32 };
+            i = Inst::new(Op::Mov);
+            i.size = if op & 1 == 0 { 1 } else { vsize };
+            if op < 0xa2 {
+                i.dst = Operand::Reg(0);
+                i.src = Operand::Mem(mr);
+            } else {
+                i.dst = Operand::Mem(mr);
+                i.src = Operand::Reg(0);
+            }
         }
         0x9c => i = Inst::new(Op::Pushf),
         0x9d => i = Inst::new(Op::Popf),
@@ -734,7 +755,17 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
                 _ => return Err(unsupported(pc, format!("opcode {op:#04x} /{}", m.ext))),
             }
         }
+        0x9b | 0xd8..=0xdf => {
+            return Err(unsupported(
+                pc,
+                format!("x87 FPU instruction (opcode {op:#04x}); only SSE/SSE2 floating point is modelled"),
+            ))
+        }
         _ => return Err(unsupported(pc, format!("opcode {op:#04x}"))),
+    }
+    if pf.opsize && matches!(i.op, Op::Push | Op::Pop | Op::Pushf | Op::Popf) {
+        // 16-bit stack operations (66 prefix) are not modelled.
+        return Err(unsupported(pc, "16-bit push/pop".into()));
     }
     i.len = c.p as u8;
     i.lock = pf.lock;
@@ -818,6 +849,10 @@ fn decode_0f(
             let high = op >= 0x16;
             let store = op & 1 == 1;
             i = x_xm!(Op::SseMov(SseMov::Half { high, store }), 8);
+            // Register forms exist only as movhlps/movlhps (0F 12/16, no 66 prefix).
+            if !i.src.is_mem() && (store || pf.opsize) {
+                return Err(ud(pc, bytes));
+            }
             if store {
                 std::mem::swap(&mut i.dst, &mut i.src);
             }
@@ -1078,6 +1113,9 @@ fn decode_0f(
         0x2b | 0xe7 | 0xc3 => {
             if op == 0xe7 && !pf.opsize {
                 return Err(unsupported(pc, "mmx movntq".into()));
+            }
+            if op == 0xc3 && pf.opsize {
+                return Err(ud(pc, bytes)); // movnti has no 16-bit form
             }
             if op == 0xc3 {
                 let m = modrm(c, pf, false)?;
