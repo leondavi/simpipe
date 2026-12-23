@@ -39,14 +39,16 @@ mod exec_model_tests;
 mod opencl_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing_tests;
 
 pub use asm::{assemble, assemble_all, Kernel};
 pub use config::{
-    preset, ExecModel, GpuConfig, ItsConfig, MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
+    preset, AtomicUnit, ExecModel, GpuConfig, ItsConfig, MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
 };
 pub use stats::{LaunchStats, StallBreakdown, TimelineSample, UnitMix};
 
-use crate::mem::GuestMemory;
+use crate::mem::{GuestMemory, MemSystem};
 use crate::types::{SimError, SimResult};
 
 /// Base of the device global address space (addresses are 32-bit).
@@ -107,12 +109,22 @@ pub struct Gpu {
     allocations: Vec<(u64, u64)>,
     /// Statistics of the most recent launch.
     pub last_stats: Option<LaunchStats>,
+    /// Memory system of the last launch and the configuration that built
+    /// it, kept with `warm_caches`.
+    warm: Option<(GpuConfig, MemSystem)>,
 }
 
 impl Gpu {
     pub fn new(cfg: GpuConfig) -> SimResult<Self> {
         cfg.validate()?;
-        Ok(Gpu { cfg, mem: GuestMemory::new(), alloc_top: GLOBAL_BASE, allocations: Vec::new(), last_stats: None })
+        Ok(Gpu {
+            cfg,
+            mem: GuestMemory::new(),
+            alloc_top: GLOBAL_BASE,
+            allocations: Vec::new(),
+            last_stats: None,
+            warm: None,
+        })
     }
 
     /// Create a device from a preset name.
@@ -201,14 +213,24 @@ impl Gpu {
 
     /// Launch `k` on a `grid` of `block`-sized thread blocks. `params` are
     /// the kernel's 32-bit parameters (read with `ld.param rN, [index]`);
-    /// pass device addresses as `addr as u32`. Caches start cold.
+    /// pass device addresses as `addr as u32`. Caches start cold unless
+    /// `cfg.warm_caches` is set.
     pub fn launch(&mut self, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> SimResult<LaunchStats> {
         // MIMD simulates a derived configuration (see `GpuConfig::effective`);
         // collectives still act on warps of the configured `warp_size`.
         let cfg = self.cfg.effective();
         let mut eng = sm::Engine::new(&cfg, k, params, grid, block, &mut self.mem, &self.allocations)?;
         eng.set_logical_warp(self.cfg.warp_size);
-        let stats = eng.run()?;
+        if let Some((c, ms)) = self.warm.take() {
+            let same_memory = (c.num_sms, &c.l1, &c.l2, &c.dram) == (cfg.num_sms, &cfg.l1, &cfg.l2, &cfg.dram);
+            if self.cfg.warm_caches && same_memory {
+                eng = eng.with_memory(ms);
+            }
+        }
+        let (stats, ms) = eng.run_keep()?;
+        if self.cfg.warm_caches {
+            self.warm = Some((cfg.into_owned(), ms));
+        }
         self.last_stats = Some(stats.clone());
         Ok(stats)
     }

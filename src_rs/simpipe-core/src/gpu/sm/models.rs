@@ -105,6 +105,7 @@ impl ModelState {
             scoreboard: after.scoreboard - before.scoreboard,
             memory: after.memory - before.memory,
             pipeline: after.pipeline - before.pipeline,
+            mem_throttle: after.mem_throttle - before.mem_throttle,
             barrier: after.barrier - before.barrier,
             idle: after.idle - before.idle,
             drained: after.drained - before.drained,
@@ -124,7 +125,7 @@ pub(super) fn check(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check 
     match c.cfg.exec_model {
         ExecModel::Its => its::select(sm, c, wi, s, t),
         ExecModel::Mimd => mimd::check(sm, c, wi, s, t),
-        ExecModel::Simt => Engine::check(c.cfg, c.deps, &sm.warps[wi], &sm.units, s, t),
+        ExecModel::Simt => Engine::check(c.cfg, c.deps, &sm.warps[wi], &sm.units, &sm.ldst_held, s, t),
     }
 }
 

@@ -88,7 +88,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "shared_banks" => ("Shared banks", "", "Shared-memory banks (conflicts serialize)."),
         "shared_bank_bytes" => ("Bank width", " B", "Bytes per shared-memory bank."),
         "sector_bytes" => ("Sector size", " B", "Global-memory transaction granularity."),
-        "atomic_serialize_cycles" => ("Atomic serialization", " cyc", "Cycles per same-sector atomic at the L2."),
+        "atomic_serialize_cycles" => {
+            ("Atomic serialization", " cyc", "Cycles of one atomic pass (one per lane on the same address).")
+        }
+        "atomic_unit" => ("Atomic unit", "", "sector: atomics to one sector take turns; address: per address."),
+        "warm_caches" => ("Warm caches", "", "Keep cache contents between launches (default: cold)."),
         "block_launch_latency" => ("Block launch", " cyc", "Cycles to launch a thread block."),
         "cta_dispatch_per_cycle" => ("Block dispatch rate", "/cyc", "New thread blocks each SM accepts per cycle."),
         "kernel_launch_latency" => ("Kernel launch", " cyc", "Fixed overhead paid by every kernel launch."),
@@ -189,6 +193,7 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
         (_, "replacement") => &["lru", "plru", "srrip", "random"],
         (_, "write_miss") => &["fetch", "validate", "no_allocate"],
         (_, "scheduler") => &["lrr", "gto", "two_level"],
+        (_, "atomic_unit") => &["sector", "address"],
         (_, "class") => &[
             "nop", "int_alu", "int_mul", "int_div", "fp_add", "fp_mul", "fp_fma", "fp_div", "fp_sqrt", "fp_cvt",
             "fp_misc", "simd_alu", "simd_mul", "load", "store", "atomic", "branch", "jump", "system", "fence",
