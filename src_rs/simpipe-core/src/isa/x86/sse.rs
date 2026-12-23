@@ -7,8 +7,15 @@
 //! NaN results follow the SSE rules: the first source operand's NaN wins
 //! (quieted), then the second's; invalid operations without a NaN operand
 //! return the negative default NaN.
+//!
+//! In the common modes (flush-to-zero off, underflow masked) arithmetic uses
+//! the exact binary32/binary64 routines shared with the RISC-V frontend,
+//! which have fast round-to-nearest paths; both detect tininess after
+//! rounding, as x86 does. The extended-precision path handles FTZ and
+//! unmasked underflow, which need tininess of exact results too.
 
 use super::f80::{self, Class, Cmp, Env, Fmt, F80};
+use crate::isa::riscv::fpu;
 
 const MXCSR_DAZ: u32 = 1 << 6;
 const MXCSR_FZ: u32 = 1 << 15;
@@ -20,6 +27,8 @@ pub struct Mx {
     daz: bool,
     ftz: bool,
     ue_masked: bool,
+    /// Use the extended-precision path for everything (tests).
+    exact_path: bool,
     pub flags: u16,
 }
 
@@ -30,8 +39,56 @@ impl Mx {
             daz: mxcsr & MXCSR_DAZ != 0,
             ftz: mxcsr & MXCSR_FZ != 0,
             ue_masked: mxcsr & (f80::UE as u32) << 7 != 0,
+            exact_path: false,
             flags: 0,
         }
+    }
+
+    /// The shared binary32/binary64 routines apply.
+    #[inline]
+    fn fast(&self) -> bool {
+        !self.ftz && self.ue_masked && !self.exact_path
+    }
+
+    /// RISC-V rounding mode for the x86 rounding control.
+    #[inline]
+    fn rm(&self) -> u8 {
+        [0, 2, 3, 1][self.rc as usize]
+    }
+
+    /// Fold RISC-V flags into the x86 ones.
+    #[inline]
+    fn add_rv_flags(&mut self, f: u32) {
+        let map = [
+            (fpu::FLAG_NX, f80::PE),
+            (fpu::FLAG_UF, f80::UE),
+            (fpu::FLAG_OF, f80::OE),
+            (fpu::FLAG_DZ, f80::ZE),
+            (fpu::FLAG_NV, f80::IE),
+        ];
+        for (rv, x) in map {
+            if f & rv != 0 {
+                self.flags |= x;
+            }
+        }
+    }
+}
+
+#[inline]
+fn to_f64(bits: u64, dbl: bool) -> f64 {
+    if dbl {
+        f64::from_bits(bits)
+    } else {
+        f32::from_bits(bits as u32) as f64
+    }
+}
+
+#[inline]
+fn rv_fmt(dbl: bool) -> fpu::Fmt {
+    if dbl {
+        fpu::Fmt::D
+    } else {
+        fpu::Fmt::S
     }
 }
 
@@ -169,6 +226,23 @@ pub fn arith(op: u8, x: u64, y: u64, dbl: bool, mx: &mut Mx) -> u64 {
         }
         return nan_result(x, y, xn, yn, dbl);
     }
+    if mx.fast() {
+        let (xd, yd) = (daz(x, dbl, mx), daz(y, dbl, mx));
+        if (op != 4 && is_denormal(xd, dbl)) || is_denormal(yd, dbl) {
+            mx.flags |= f80::DE;
+        }
+        let (a, b) = (to_f64(xd, dbl), to_f64(yd, dbl));
+        let (fm, rm) = (rv_fmt(dbl), mx.rm());
+        let (r, f) = match op {
+            0 => fpu::add(a, b, false, fm, rm),
+            1 => fpu::mul(a, b, false, fm, rm),
+            2 => fpu::add(a, -b, false, fm, rm),
+            3 => fpu::div(a, b, false, fm, rm),
+            _ => fpu::sqrt(b, false, fm, rm),
+        };
+        mx.add_rv_flags(f);
+        return if f & fpu::FLAG_NV != 0 { default_nan(dbl) } else { r };
+    }
     let b = widen(y, dbl, mx);
     let mut env = Env::with_fmt(mx.rc, fmt(dbl));
     let r = match op {
@@ -196,14 +270,32 @@ pub fn compare(x: u64, y: u64, dbl: bool, signal: bool, mx: &mut Mx) -> Cmp {
         }
         return Cmp::Unordered;
     }
-    let a = widen(x, dbl, mx);
-    let b = widen(y, dbl, mx);
-    let mut env = Env::new(0, 64);
-    f80::compare(a, b, false, &mut env)
+    let (xd, yd) = (daz(x, dbl, mx), daz(y, dbl, mx));
+    if is_denormal(xd, dbl) || is_denormal(yd, dbl) {
+        mx.flags |= f80::DE;
+    }
+    let (a, b) = (to_f64(xd, dbl), to_f64(yd, dbl));
+    if a < b {
+        Cmp::Less
+    } else if a > b {
+        Cmp::Greater
+    } else {
+        Cmp::Equal
+    }
 }
 
 /// Signed integer to floating point with the MXCSR rounding mode.
 pub fn from_int(v: i64, dbl: bool, mx: &mut Mx) -> u64 {
+    if !mx.exact_path {
+        // Small integers convert exactly.
+        let exact_bits = if dbl { 53 } else { 24 };
+        if v.unsigned_abs() >> exact_bits == 0 {
+            return if dbl { (v as f64).to_bits() } else { (v as f32).to_bits() as u64 };
+        }
+        let (r, f) = fpu::from_int(v as i128, rv_fmt(dbl), mx.rm());
+        mx.add_rv_flags(f);
+        return r;
+    }
     let mut env = Env::with_fmt(mx.rc, fmt(dbl));
     let r = f80::round_value(f80::from_int(v), fmt(dbl), &mut env);
     mx.flags |= env.flags;
@@ -217,6 +309,26 @@ pub fn to_int(x: u64, dbl: bool, trunc: bool, bits: u32, mx: &mut Mx) -> u64 {
     if is_nan(x, dbl) {
         mx.flags |= f80::IE;
         return indefinite;
+    }
+    if !mx.exact_path {
+        // Exact on the host: every binary32/binary64 value is an f64, and so
+        // is its rounded integer value.
+        let v = to_f64(daz(x, dbl, mx), dbl);
+        let r = match if trunc { 3 } else { mx.rc } {
+            0 => v.round_ties_even(),
+            1 => v.floor(),
+            2 => v.ceil(),
+            _ => v.trunc(),
+        };
+        let lim = if bits == 64 { 9_223_372_036_854_775_808.0 } else { 2_147_483_648.0 };
+        if !(r >= -lim && r < lim) {
+            mx.flags |= f80::IE;
+            return indefinite;
+        }
+        if r != v {
+            mx.flags |= f80::PE;
+        }
+        return if bits == 64 { r as i64 as u64 } else { r as i64 as u32 as u64 };
     }
     let mut env = Env::new(0, 64);
     let a = {
@@ -258,6 +370,11 @@ pub fn convert(x: u64, to_dbl: bool, mx: &mut Mx) -> u64 {
     }
     match a.class() {
         Class::Zero | Class::Inf => narrow(a, false),
+        _ if mx.fast() => {
+            let (r, f) = fpu::narrow(f64::from_bits(daz(x, true, mx)), false, mx.rm());
+            mx.add_rv_flags(f);
+            r
+        }
         _ => {
             let mut env = Env::with_fmt(mx.rc, Fmt::SINGLE);
             let r = f80::round_value(a, Fmt::SINGLE, &mut env);
@@ -342,5 +459,63 @@ mod tests {
         let mut m = Mx::new(0x1f80 | MXCSR_FZ);
         assert_eq!(convert(tiny, false, &mut m), 0);
         assert_eq!(m.flags, f80::UE | f80::PE);
+    }
+
+    /// The fast path (shared binary32/binary64 routines and host conversions)
+    /// and the extended-precision path agree bit for bit, flags included.
+    #[test]
+    fn fast_and_extended_paths_agree() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let pick = |dbl: bool, r: u64, r2: u64| -> u64 {
+            let sign = r >> 63;
+            if dbl {
+                let e = match r % 7 {
+                    0 => 0,
+                    1 => 1 + r % 4,
+                    2 => 2046 - r % 4,
+                    3 => 0x7ff,
+                    _ => 1023 - 60 + (r >> 8) % 120,
+                };
+                let frac = r2 & ((1 << 52) - 1);
+                let frac = if r % 11 == 0 { frac & !((1 << 40) - 1) } else { frac };
+                sign << 63 | e << 52 | frac
+            } else {
+                let e = match r % 7 {
+                    0 => 0,
+                    1 => 1 + r % 4,
+                    2 => 254 - r % 4,
+                    3 => 0xff,
+                    _ => 127 - 30 + (r >> 8) % 60,
+                };
+                let frac = r2 & ((1 << 23) - 1);
+                sign << 31 | e << 23 | frac
+            }
+        };
+        for n in 0..200_000u64 {
+            let dbl = n & 1 == 0;
+            let (x, y) = (pick(dbl, next(), next()), pick(dbl, next(), next()));
+            let mxcsr = (0x1f80 | ((n >> 1) % 4) << 13) as u32;
+            let mut fast = Mx::new(mxcsr);
+            let mut slow = Mx::new(mxcsr);
+            slow.exact_path = true;
+            let op = ((n >> 3) % 7) as u8;
+            let (a, b) = (arith(op, x, y, dbl, &mut fast), arith(op, x, y, dbl, &mut slow));
+            assert_eq!((a, fast.flags), (b, slow.flags), "op {op} {x:#x} {y:#x} dbl {dbl} mxcsr {mxcsr:#x}");
+            let v = next() as i64 >> (next() % 64);
+            assert_eq!(from_int(v, dbl, &mut fast), from_int(v, dbl, &mut slow), "{v}");
+            for (bits, trunc) in [(32, false), (64, true), (64, false)] {
+                assert_eq!(to_int(x, dbl, trunc, bits, &mut fast), to_int(x, dbl, trunc, bits, &mut slow), "{x:#x}");
+            }
+            if dbl {
+                assert_eq!(convert(x, false, &mut fast), convert(x, false, &mut slow), "{x:#x}");
+            }
+            assert_eq!(fast.flags, slow.flags, "conversions of {x:#x} {v}");
+        }
     }
 }
