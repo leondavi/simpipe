@@ -41,3 +41,8 @@ opt-level = 2
 [profile.release-py]
 inherits = "release"
 strip = "none"
+
+# Release build with debug symbols, for profilers (`cargo build --profile profiling`).
+[profile.profiling]
+inherits = "release"
+debug = true
