@@ -1302,7 +1302,7 @@ impl<'a> Engine<'a> {
                         st.global_load_insts += 1;
                         st.global_load_transactions += sectors;
                     } else {
-                        st.global_load_transactions += sectors;
+                        st.global_atomic_transactions += sectors;
                     }
                     let mut done = t + 1;
                     let serialize = cfg.atomic_serialize_cycles as u64;

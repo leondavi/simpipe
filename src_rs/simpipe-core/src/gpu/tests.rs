@@ -249,6 +249,19 @@ fn histogram_atomics() {
     }
     assert_eq!(g.read_u32s(db, nbins as usize), expect);
     assert_eq!(s.atomic_insts, (n.div_ceil(32)) as u64);
+    // Loads: contiguous 4-byte elements, 8 per 32-byte sector. Atomics: one
+    // transaction per distinct sector of bins touched by each warp.
+    assert_eq!(s.global_load_transactions, n.div_ceil(8) as u64);
+    let atom_sectors: u64 = data
+        .chunks(32)
+        .map(|w| {
+            let mut sec: Vec<u32> = w.iter().map(|v| (v % nbins) / 8).collect();
+            sec.sort_unstable();
+            sec.dedup();
+            sec.len() as u64
+        })
+        .sum();
+    assert_eq!(s.global_atomic_transactions, atom_sectors);
 }
 
 #[test]
@@ -510,7 +523,7 @@ fn memory_timing_uses_addresses_read_before_the_access() {
         [32, 1, 1],
         &[d as u32],
     );
-    assert_eq!(s.unwrap().global_load_transactions, 32);
+    assert_eq!(s.unwrap().global_atomic_transactions, 32);
     // 32-word stride in shared memory: every lane hits bank 0 (31 extra cycles).
     let k = Gpu::assemble(".shared 4096\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nld.shared.u32 r1, [r1]\n").unwrap();
     assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().shared_bank_conflicts, 31);
