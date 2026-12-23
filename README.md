@@ -248,7 +248,10 @@ The engine is fast because:
 
 1. **Functional correctness.**
    - CoreMark, Dhrystone and 17 Embench-IoT programs pass their own
-     self-checks on both ISAs.
+     self-checks on both ISAs. For CoreMark this means its CRCs match the
+     reference values; its `Errors detected` line only reflects CoreMark's
+     10-second minimum-runtime rule for official scores (see
+     [`examples/third_party`](examples/third_party/README.md)).
    - Compiled C programs using musl libc produce byte-identical output to
      native runs.
    - Every timing configuration commits exactly the functional instruction

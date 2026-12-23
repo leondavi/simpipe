@@ -31,3 +31,38 @@ fn bench_mix() {
         assert_eq!(code, 66);
     }
 }
+
+/// Every bundled benchmark (both ISAs) must pass its own self-check: exit
+/// code 0, and for CoreMark the reference CRCs of a 2K performance run. Its
+/// "Errors detected" line refers only to CoreMark's 10-second minimum-runtime
+/// rule for official scores, so it is not treated as a failure here.
+#[test]
+fn bundled_benchmarks_pass_their_self_checks() {
+    use simpipe_core::sim::Program;
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bin");
+    let mut ran = 0;
+    for isa in ["riscv", "x86"] {
+        let mut names: Vec<_> = std::fs::read_dir(format!("{root}/{isa}"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .collect();
+        names.sort();
+        for path in names {
+            let p = path.to_str().unwrap();
+            let prog = Program::from_file(p).unwrap();
+            let (mut fe, _) = prog.frontend(&["bench".to_string()], &[], false).unwrap();
+            run_functional(fe.as_mut(), 2_000_000_000).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert_eq!(fe.exit_code(), Some(0), "{p} failed its self-check");
+            if p.ends_with("coremark") {
+                let out = String::from_utf8_lossy(fe.output()).into_owned();
+                for crc in ["seedcrc          : 0xe9f5", "[0]crclist       : 0xe714", "[0]crcmatrix     : 0x1fd7"] {
+                    assert!(out.contains(crc), "{p}: missing `{crc}` in\n{out}");
+                }
+                assert!(out.contains("[0]crcstate      : 0x8e3a"), "{p}: wrong crcstate in\n{out}");
+            }
+            ran += 1;
+        }
+    }
+    assert!(ran >= 38, "only {ran} bundled programs found");
+}
