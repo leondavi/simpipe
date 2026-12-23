@@ -31,16 +31,41 @@ pub enum Program {
     Gem5Csv(String),
 }
 
+/// Environment every guest program starts with, identical on every host so
+/// runs are reproducible. Entries given by the user override or extend it.
+pub const DEFAULT_ENV: [&str; 3] = ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C"];
+
+/// The guest environment: [`DEFAULT_ENV`] with `extra` `KEY=VALUE` entries
+/// replacing same-named defaults or appended.
+pub fn guest_env(extra: &[String]) -> Vec<String> {
+    let mut env: Vec<String> = DEFAULT_ENV.iter().map(|s| s.to_string()).collect();
+    for kv in extra {
+        let key = kv.split('=').next().unwrap_or("");
+        match env.iter_mut().find(|e| e.split('=').next() == Some(key)) {
+            Some(e) => *e = kv.clone(),
+            None => env.push(kv.clone()),
+        }
+    }
+    env
+}
+
+/// Inputs of a run besides the program and its arguments.
+#[derive(Clone, Debug, Default)]
+pub struct RunIo {
+    /// Extra `KEY=VALUE` environment entries (see [`guest_env`]).
+    pub env: Vec<String>,
+    /// Bytes the program reads from standard input.
+    pub stdin: Vec<u8>,
+}
+
 impl Program {
     /// Guess the program kind from a file path.
     pub fn from_file(path: &str) -> SimResult<Program> {
         let p = std::path::Path::new(path);
         if p.is_dir() {
-            let t = Gem5CsvTrace::from_path(path, "")?;
-            let _ = t;
-            return Err(SimError::Load(
-                "use Program::Gem5Csv per file, or Simulation::from_trace_dir for directories".into(),
-            ));
+            return Err(SimError::Load(format!(
+                "{path} is a directory: use Simulation::from_trace_path (`simpipe trace`) for gem5 trace directories"
+            )));
         }
         let data = std::fs::read(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         if is_elf(&data) {
@@ -67,32 +92,46 @@ impl Program {
         })
     }
 
-    /// Build a functional frontend for this program.
+    /// Build a functional frontend for this program. `envs` extends the
+    /// default guest environment ([`DEFAULT_ENV`]).
     pub fn frontend(
         &self,
         args: &[String],
         envs: &[String],
         echo: bool,
     ) -> SimResult<(Box<dyn Frontend>, BTreeMap<Addr, String>)> {
+        self.frontend_io(args, &RunIo { env: envs.to_vec(), stdin: Vec::new() }, echo)
+    }
+
+    /// Build a functional frontend with an environment and standard input.
+    pub fn frontend_io(
+        &self,
+        args: &[String],
+        io: &RunIo,
+        echo: bool,
+    ) -> SimResult<(Box<dyn Frontend>, BTreeMap<Addr, String>)> {
+        let envs = guest_env(&io.env);
         match self {
             Program::Elf(data) => {
                 let mut mem = GuestMemory::new();
                 let img = load_elf(data, &mut mem)?;
                 let syms = img.symbol_map();
-                Ok((build_cpu_frontend(mem, &img, args, envs, echo)?, syms))
+                Ok((build_cpu_frontend(mem, &img, args, &envs, &io.stdin, echo)?, syms))
             }
             Program::RiscvAsm(src) => {
                 let prog = crate::isa::riscv::asm::assemble(src)?;
                 let mut mem = GuestMemory::new();
                 let img = prog.load(&mut mem);
                 let syms = img.symbol_map();
-                let mut fe = RiscvFrontend::new(mem, &img, args, envs)?;
+                let mut fe = RiscvFrontend::new(mem, &img, args, &envs)?;
                 fe.set_echo(echo);
+                fe.set_stdin(io.stdin.clone());
                 Ok((Box::new(fe), syms))
             }
             Program::X86Code(code) => {
                 let mut fe = X86Frontend::from_code(code, 0x40_0000);
                 fe.set_echo(echo);
+                fe.set_stdin(&io.stdin);
                 Ok((Box::new(fe), BTreeMap::new()))
             }
             Program::Gem5Csv(text) => Ok((Box::new(Gem5CsvTrace::from_csv(text)?), BTreeMap::new())),
@@ -105,17 +144,20 @@ fn build_cpu_frontend(
     img: &LoadedImage,
     args: &[String],
     envs: &[String],
+    stdin: &[u8],
     echo: bool,
 ) -> SimResult<Box<dyn Frontend>> {
     match img.isa {
         Isa::Riscv => {
             let mut fe = RiscvFrontend::new(mem, img, args, envs)?;
             fe.set_echo(echo);
+            fe.set_stdin(stdin.to_vec());
             Ok(Box::new(fe))
         }
         Isa::X86 => {
             let mut fe = X86Frontend::new(mem, img, args, envs)?;
             fe.set_echo(echo);
+            fe.set_stdin(stdin);
             Ok(Box::new(fe))
         }
         other => Err(SimError::Load(format!("ISA {} cannot run on a CPU core", other.name()))),
@@ -229,6 +271,12 @@ impl Simulation {
     /// Create a simulation with a list of programs assigned round-robin to
     /// hardware threads (multi-programmed workloads).
     pub fn new_multi(cfg: SimConfig, programs: &[Program], args: &[String]) -> SimResult<Self> {
+        Self::new_io(cfg, programs, args, &RunIo::default())
+    }
+
+    /// Like [`Simulation::new_multi`], with an environment and standard input
+    /// given to every hardware thread.
+    pub fn new_io(cfg: SimConfig, programs: &[Program], args: &[String], io: &RunIo) -> SimResult<Self> {
         cfg.validate()?;
         if programs.is_empty() {
             return Err(SimError::Config("no program given".into()));
@@ -273,7 +321,7 @@ impl Simulation {
                 let prog = &programs[prog_idx % programs.len()];
                 prog_idx += 1;
                 let tid = (core_id as usize * threads_per_core + t) as u32;
-                let (mut fe, syms) = prog.frontend(args, &[], cfg.sim.echo_stdout && tid == 0)?;
+                let (mut fe, syms) = prog.frontend_io(args, io, cfg.sim.echo_stdout && tid == 0)?;
                 if symbols.is_empty() {
                     symbols = syms;
                 }
@@ -336,28 +384,18 @@ impl Simulation {
 
     /// Simulate a legacy gem5 trace directory or file (`histtab_tid_*` files).
     pub fn from_trace_path(cfg: SimConfig, path: &str, max_insts: usize) -> SimResult<Self> {
-        let mut t =
-            Gem5CsvTrace::from_path(path, if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" })?;
+        let prefix = if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" };
+        // Parse once; every hardware thread replays its own copy.
+        let mut t = Gem5CsvTrace::from_path(path, prefix)?;
         if max_insts > 0 {
             t.truncate(max_insts);
         }
-        // Re-serialize rows is wasteful; build directly.
         let mut sim = Self::new(cfg, &Program::Gem5Csv("pc,m_inst\n".into()), &[])?;
         for core in sim.cores.iter_mut() {
-            let n = core.threads().len();
-            for (i, th) in core.threads().into_iter().enumerate() {
-                let mut copy = Gem5CsvTrace::from_path(
-                    path,
-                    if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" },
-                )?;
-                if max_insts > 0 {
-                    copy.truncate(max_insts);
-                }
-                let _ = (i, n);
-                *th = ThreadCtx::new(th.tid, Box::new(copy));
+            for th in core.threads() {
+                *th = ThreadCtx::new(th.tid, Box::new(t.clone()));
             }
         }
-        let _ = t;
         Ok(sim)
     }
 
@@ -519,9 +557,15 @@ impl Simulation {
         let detail = unit + wu;
         let interval = sc.interval_insts.max(detail);
         let t0 = Instant::now();
-        let nthreads = self.total_threads() as u64;
         let mut windows: Vec<(u64, u64)> = Vec::new();
         loop {
+            // Threads still running: sampling continues until all have ended.
+            let nthreads =
+                self.cores.iter_mut().map(|c| c.threads().iter().filter(|t| !t.program_ended()).count()).sum::<usize>()
+                    as u64;
+            if nthreads == 0 {
+                break;
+            }
             // ---- detailed window
             for c in self.cores.iter_mut() {
                 for th in c.threads() {
@@ -552,7 +596,7 @@ impl Simulation {
                     windows.push((insts, cycles));
                 }
             }
-            let ended = self.cores.iter_mut().any(|c| c.threads().iter().any(|t| t.program_ended()));
+            let ended = self.cores.iter_mut().all(|c| c.threads().iter().all(|t| t.program_ended()));
             if ended || self.stop_reason.is_some() {
                 break;
             }
@@ -584,7 +628,7 @@ impl Simulation {
             }
             self.mem.dram.stats = dram_stats;
             self.mem.reset_timing();
-            let ended = self.cores.iter_mut().any(|c| c.threads().iter().any(|t| t.program_ended()));
+            let ended = self.cores.iter_mut().all(|c| c.threads().iter().all(|t| t.program_ended()));
             if ended {
                 break;
             }

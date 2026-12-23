@@ -90,12 +90,20 @@ class Simulator:
         program: ProgramLike,
         config: Union[Config, str, Dict[str, Any], None] = None,
         args: Sequence[str] = (),
+        stdin: Union[bytes, str, None] = None,
+        env: Union[Dict[str, str], Sequence[str], None] = None,
         **overrides: Any,
     ):
         self.config = _cfg(config, overrides)
         self.program = Program.coerce(program)
         self._args = list(args)
-        self._sim = _core.Simulation(self.config.to_json(indent=None), args=list(args) or None, **self.program.kind)
+        self._io = _io_kwargs(stdin, env)
+        self._sim = self._build()
+
+    def _build(self) -> Any:
+        return _core.Simulation(
+            self.config.to_json(indent=None), args=list(self._args) or None, **self._io, **self.program.kind
+        )
 
     # ------------------------------------------------------------ control
     def run(self) -> Stats:
@@ -117,7 +125,7 @@ class Simulator:
                 self.config["sim.sampling.interval_insts"] = int(interval)
             if warmup is not None:
                 self.config["sim.sampling.detail_warmup_insts"] = int(warmup)
-            self._sim = _core.Simulation(self.config.to_json(indent=None), args=list(self._args) or None, **self.program.kind)
+            self._sim = self._build()
         return Record.wrap(json.loads(self._sim.run_sampled()))
 
     def step(self, cycles: int = 1) -> bool:
@@ -182,12 +190,36 @@ class Simulator:
         return f"Simulator({self.program!r}, config={self.config.name!r}, cycle={self.cycle})"
 
 
-def run(program: ProgramLike, config: Union[Config, str, Dict[str, Any], None] = None, args: Sequence[str] = (), **overrides: Any) -> Stats:
+def _io_kwargs(stdin: Union[bytes, str, None], env: Union[Dict[str, str], Sequence[str], None]) -> Dict[str, Any]:
+    """Standard input and extra environment (``KEY=VALUE`` entries extending
+    the default ``PATH=/usr/bin:/bin HOME=/ LANG=C``) for the core API."""
+    kw: Dict[str, Any] = {}
+    if stdin is not None:
+        kw["stdin"] = stdin.encode() if isinstance(stdin, str) else bytes(stdin)
+    if env is not None:
+        kw["env"] = [f"{k}={v}" for k, v in env.items()] if isinstance(env, dict) else [str(e) for e in env]
+    return kw
+
+
+def run(
+    program: ProgramLike,
+    config: Union[Config, str, Dict[str, Any], None] = None,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, None] = None,
+    env: Union[Dict[str, str], Sequence[str], None] = None,
+    **overrides: Any,
+) -> Stats:
     """Simulate ``program`` and return :class:`Stats` (one-liner)."""
-    return Simulator(program, config, args, **overrides).run()
+    return Simulator(program, config, args, stdin=stdin, env=env, **overrides).run()
 
 
-def execute(program: ProgramLike, max_insts: Optional[int] = None, args: Sequence[str] = ()) -> Tuple[int, Optional[int], str]:
+def execute(
+    program: ProgramLike,
+    max_insts: Optional[int] = None,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, None] = None,
+    env: Union[Dict[str, str], Sequence[str], None] = None,
+) -> Tuple[int, Optional[int], str]:
     """Run functionally (no timing): returns ``(instructions, exit_code, output)``."""
     p = Program.coerce(program)
     if "csv" in p.kind:
@@ -195,6 +227,7 @@ def execute(program: ProgramLike, max_insts: Optional[int] = None, args: Sequenc
     kw = dict(p.kind)
     if max_insts is not None:
         kw["max_insts"] = int(max_insts)
+    kw.update(_io_kwargs(stdin, env))
     return _core.run_functional(args=list(args) or None, **kw)
 
 

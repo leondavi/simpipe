@@ -43,6 +43,32 @@ struct CfgArgs {
     fast_forward: Option<u64>,
 }
 
+#[derive(clap::Args, Clone)]
+struct IoArgs {
+    /// File whose contents the program reads from standard input.
+    #[arg(long, value_name = "FILE")]
+    stdin: Option<String>,
+    /// Guest environment entry KEY=VALUE (repeatable); extends the default
+    /// PATH=/usr/bin:/bin HOME=/ LANG=C.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    env: Vec<String>,
+}
+
+impl IoArgs {
+    fn build(&self) -> Result<simpipe_core::sim::RunIo, SimError> {
+        for kv in &self.env {
+            if !kv.contains('=') {
+                return Err(SimError::Config(format!("--env expects KEY=VALUE, got `{kv}`")));
+            }
+        }
+        let stdin = match &self.stdin {
+            Some(p) => std::fs::read(p).map_err(|e| SimError::Load(format!("{p}: {e}")))?,
+            None => Vec::new(),
+        };
+        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin })
+    }
+}
+
 impl CfgArgs {
     fn build(&self) -> Result<SimConfig, SimError> {
         let mut c = match &self.config {
@@ -101,6 +127,8 @@ enum Cmd {
         /// Configure detailed warm-up with -s sim.sampling.detail_warmup_insts=N.
         #[arg(long, value_name = "UNIT:INTERVAL")]
         sample: Option<String>,
+        #[command(flatten)]
+        io: IoArgs,
         /// Program arguments.
         #[arg(last = true)]
         args: Vec<String>,
@@ -118,6 +146,8 @@ enum Cmd {
         program: String,
         #[arg(long, default_value_t = u64::MAX)]
         max_insts: u64,
+        #[command(flatten)]
+        io: IoArgs,
         #[arg(last = true)]
         args: Vec<String>,
     },
@@ -214,7 +244,7 @@ fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
 
 fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
     match cli.cmd {
-        Cmd::Run { program, cfg, json, kanata, pipeview, profile, echo, quiet, sample, args } => {
+        Cmd::Run { program, cfg, json, kanata, pipeview, profile, echo, quiet, sample, io, args } => {
             let mut c = cfg.build()?;
             if kanata.is_some() {
                 c.sim.pipeview_capacity = pipeview;
@@ -234,7 +264,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 c.sim.sampling.interval_insts =
                     i.parse().map_err(|_| SimError::Config(format!("bad sample interval `{i}`")))?;
             }
-            let mut sim = Simulation::new(c, &prog, &argv)?;
+            let mut sim = Simulation::new_io(c, std::slice::from_ref(&prog), &argv, &io.build()?)?;
             if sample.is_some() {
                 let st = sim.run_sampled()?;
                 if !echo && !quiet {
@@ -307,11 +337,11 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Exec { program, max_insts, args } => {
+        Cmd::Exec { program, max_insts, io, args } => {
             let prog = load_program(&program)?;
             let mut argv = vec![program.clone()];
             argv.extend(args);
-            let (mut fe, _) = prog.frontend(&argv, &[], true)?;
+            let (mut fe, _) = prog.frontend_io(&argv, &io.build()?, true)?;
             let t = Instant::now();
             let n = run_functional(fe.as_mut(), max_insts)?;
             let dt = t.elapsed().as_secs_f64();
