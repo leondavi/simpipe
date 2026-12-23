@@ -140,7 +140,7 @@ impl Lanes {
 /// is left in the warp's stack as a single entry, which is what `Sm::exec`
 /// executes.
 pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check {
-    let (warps, mx, units) = (&mut sm.warps, &mut sm.mx, &sm.units);
+    let (warps, mx, units, held) = (&mut sm.warps, &mut sm.mx, &sm.units, &sm.ldst_held);
     let w = &mut warps[wi];
     if w.at_barrier {
         return Check::Stall(Reason::Barrier, u64::MAX);
@@ -160,7 +160,7 @@ pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check
     for &g in &groups {
         w.stack.clear();
         w.stack.push(Entry { pc: g.0, rpc: NO_PC, mask: g.1 });
-        match Engine::check(c.cfg, c.deps, w, units, s, t) {
+        match Engine::check(c.cfg, c.deps, w, units, held, s, t) {
             Check::Ready(u) => {
                 ready = Some(u);
                 break;

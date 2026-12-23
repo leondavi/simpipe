@@ -36,7 +36,7 @@ pub(super) fn check(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check 
             }
         }
     }
-    Engine::check(c.cfg, c.deps, &sm.warps[wi], &sm.units, s, t)
+    Engine::check(c.cfg, c.deps, &sm.warps[wi], &sm.units, &sm.ldst_held, s, t)
 }
 
 /// Evaluate the pending collective of the logical warp of thread `wi` if no

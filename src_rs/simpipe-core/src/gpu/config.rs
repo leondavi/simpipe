@@ -102,6 +102,20 @@ impl Default for MimdConfig {
     }
 }
 
+/// Where global atomics serialize at the L2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AtomicUnit {
+    /// One atomic unit per 32-byte sector: atomics to any address of a
+    /// sector, from all warps and SMs, are processed one after another.
+    /// Within one warp instruction, distinct addresses of the sector share
+    /// a pass and lanes on the same address take one pass each.
+    Sector,
+    /// One serialization point per 4-byte address: only atomics to the same
+    /// address wait for each other (an upper bound on atomic throughput).
+    Address,
+}
+
 /// A SIMD execution pipeline (one per scheduler partition, `units` total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,8 +169,17 @@ pub struct GpuConfig {
     pub shared_bank_bytes: u32,
     /// Global-memory sector size used for coalescing.
     pub sector_bytes: u32,
-    /// Extra cycles per additional lane hitting the same address in an atomic.
+    /// Cycles of one atomic pass at its serialization point (default 4).
+    /// Lanes of a warp on the same address take one pass each; with
+    /// `atomic_unit = sector`, warps on the same sector also take turns. A
+    /// global atomic therefore costs `L2 latency + passes x this`, and one
+    /// contended address sustains one atomic per this many cycles. (Kepler
+    /// reached one same-address atomic per clock, Fermi about one per nine;
+    /// the default sits between them.) Shared-memory atomics serialize in
+    /// the bank array at the same rate.
     pub atomic_serialize_cycles: u32,
+    /// Granularity of the L2 atomic serialization points (default `sector`).
+    pub atomic_unit: AtomicUnit,
     /// Cycles from block dispatch until its warps may issue.
     pub block_launch_latency: u32,
     /// Thread blocks (CTAs) the block scheduler may dispatch to *each SM*
@@ -174,6 +197,12 @@ pub struct GpuConfig {
     pub l1: CacheConfig,
     pub l2: CacheConfig,
     pub dram: DramConfig,
+    /// Keep the contents of the caches (and the DRAM open rows) from one
+    /// launch to the next on the same `Gpu`, as on real hardware when
+    /// kernels run back to back (default false: every launch starts with
+    /// cold caches, so a launch's result does not depend on earlier ones).
+    /// Queues, MSHRs and statistics always start empty.
+    pub warm_caches: bool,
     /// Sample the timeline every N cycles (0 disables it).
     pub timeline_interval: u64,
     /// Abort after this many cycles (0 = unlimited).
@@ -279,6 +308,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         shared_bank_bytes: 4,
         sector_bytes: 32,
         atomic_serialize_cycles: 4,
+        atomic_unit: AtomicUnit::Sector,
         block_launch_latency: 10,
         cta_dispatch_per_cycle: 1,
         kernel_launch_latency: 200,
@@ -286,6 +316,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         l2: l2(512, 120, 256, 4),
         // 4 channels x 16 B/cycle = 64 B/cycle peak.
         dram: gddr(4, 16.0, 16, 80),
+        warm_caches: false,
         timeline_interval: 0,
         max_cycles: 0,
         host_threads: 0,

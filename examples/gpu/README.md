@@ -355,15 +355,40 @@ moment it issues. Its effects on time are then modelled:
   whole lines. Loads go through the per-SM L1. Stores go to the shared L2 (the
   L1 is write-through, no-write-allocate); the L2 is write-back and
   *write-validate*, so a store allocates its sector without reading DRAM.
-  Atomics are read-modify-write operations at the L2: same-sector atomics from
-  all warps and SMs serialize there at `atomic_serialize_cycles` per operation.
   Below the L2 sits a banked open-page DRAM model (tRCD/tRP/tCAS/tRAS/tRRD/
   tFAW, per-channel bandwidth, a write queue). The caches model MSHRs,
   hit-on-miss merging, port contention and replacement policies (the same
   `MemSystem` the CPU models use).
+* **Memory back-pressure**: each SM has `l1.mshrs` miss registers (one per
+  sector in flight). A load whose sector misses the L1 waits in the LDST unit
+  until one is free, and a request also waits there for a free port of the
+  first cache it uses (the L1 for loads, the L2 for stores and atomics).
+  While a request waits, the unit stays busy, so later memory instructions
+  of that scheduler cannot issue: those slots are counted as `mem_throttle`.
+  An SM therefore never has more than `l1.mshrs` misses in flight, and a
+  streaming kernel obeys Little's law: at most `l1.mshrs / L` sectors per
+  cycle per SM for a miss latency `L`.
+* **Atomics** are read-modify-write operations at the L2. Each one takes
+  passes of `atomic_serialize_cycles` at a serialization point: lanes of a
+  warp on the same address take one pass each, lanes on distinct addresses of
+  a sector share a pass. With `atomic_unit = "sector"` (default) there is one
+  point per 32-byte sector, so atomics from all warps and SMs to any address
+  of a sector take turns; `atomic_unit = "address"` gives every address its
+  own point, so only same-address atomics wait for each other. One contended
+  address sustains one atomic per `atomic_serialize_cycles` (default 4).
+  For comparison, NVIDIA quotes one same-address atomic per clock for Kepler
+  and about one per nine clocks for Fermi; real compilers also aggregate a
+  warp's same-address atomics, which this model does not do (write a warp
+  reduction, as `warp_shuffle_reduce.simt` does, to see the effect).
 * **Shared memory**: accesses are serialized by the worst-case number of
-  distinct words that map to the same bank. Lanes that read the same word get
-  a broadcast for free. Latency is `shared_latency + degree - 1`.
+  distinct words that map to the same bank (the conflict degree). Lanes that
+  read the same word get a broadcast for free. The banks are one per-SM
+  resource that serves one wavefront per cycle: an access of degree `d`
+  occupies them for `d` cycles, whichever scheduler issued it, and waits for
+  them if another access is in progress. Its latency is
+  `shared_latency + d - 1` from the cycle the banks take it. Shared atomics
+  add `atomic_serialize_cycles` per extra lane on the same address, both to
+  the latency and to the bank occupancy.
 * **Occupancy**: blocks per SM is the minimum allowed by warp slots, block
   slots, registers (allocated per thread in multiples of
   `reg_alloc_granularity`) and shared memory. New blocks are dispatched as soon
@@ -376,8 +401,15 @@ moment it issues. Its effects on time are then modelled:
   active lanes reach it, so a barrier inside divergent code releases once every
   warp of the block has arrived on some path.
 * **Speed**: per-warp and per-SM event caching lets the simulator skip cycles
-  in which nothing can change. Their statistics are replicated exactly, so
-  memory-bound kernels simulate quickly.
+  in which nothing can change, and SMs without warps are not visited. Their
+  statistics are replicated exactly (a test compares every statistic with a
+  run that evaluates every warp every cycle), so memory-bound kernels
+  simulate quickly. With several host threads, a cycle is simulated in
+  parallel only when enough SMs have work in it; results never depend on
+  the number of threads.
+* **Caches between launches**: every launch starts with cold caches by
+  default. Set `warm_caches = true` to keep the cache contents (and DRAM open
+  rows) between launches on the same `Gpu`, as when kernels run back to back.
 
 ### Statistics (`LaunchStats`)
 
@@ -387,9 +419,10 @@ The statistics include:
 * achieved vs. theoretical occupancy, with the limiting resource
 * SIMD efficiency, branches and divergent branches
 * a breakdown of every issue slot: issued, scoreboard, memory, pipeline,
-  barrier, idle, drained
-* global transactions and coalescing efficiency (atomics are counted
-  separately, as `global_atomic_transactions`)
+  mem_throttle, barrier, idle, drained
+* global transactions and coalescing efficiency of loads and stores
+  (atomics are counted separately, as `global_atomic_transactions`, and are
+  not part of the coalescing efficiency)
 * shared-memory bank conflicts, atomics and barriers
 * L1, L2 and DRAM statistics
 * an optional per-SM timeline, sampled every `timeline_interval` cycles
@@ -412,16 +445,33 @@ field can be changed from Rust, Python, JSON or TOML.
 
 ### Known simplifications
 
-* The instruction cache and instruction fetch are ideal, and there is no
-  constant cache. Parameters are read with ALU latency.
+* The instruction cache and instruction fetch are ideal: no instruction
+  cache misses, fetch bandwidth or branch redirect bubbles.
+* There is no constant cache. `ld.param` takes ALU latency, which matches
+  real code, where the compiler folds kernel parameters into instruction
+  operands from the constant bank; divergent constant-memory accesses are
+  not modelled.
 * The default execution model is the classic SIMT stack. Independent thread
   scheduling and MIMD execution are available as alternative models (see
   *Execution models* below).
 * The interconnect between the SMs and the L2 is not modelled beyond L2 port
   contention. The L2 is a single cache with `ports` accesses per cycle, not
-  sliced.
+  sliced into memory partitions, so partition camping and crossbar
+  contention do not appear. `research-large` has 256 L2 sector ports
+  (8 KB per cycle), about 1.6 times an A100's L2 bandwidth.
+* The L1 and shared memory are separate structures: there is no unified
+  L1/shared carve-out (`research-large` has both a 192 KB L1 and 164 KB of
+  shared memory per SM).
+* Stores and atomics do not take L1 miss registers; they are limited by the
+  L2 ports. A warp's `exit` and `membar` wait for its stores to be
+  acknowledged by the L2.
+* The DRAM serves requests in arrival order per bank (no FR-FCFS reordering
+  of reads), so several strided streams that share banks see more row
+  conflicts than on a real controller.
+* There are no register-file bank conflicts or operand collectors, and a
+  barrier costs only the issue slots of the `bar.sync` instructions.
 * The L1 is write-through and does not invalidate lines on stores. That only
   matters for timing, never for functional results.
-* Caches start cold at every launch, so results are deterministic and
-  reproducible.
+* Caches start cold at every launch unless `warm_caches` is set, so results
+  are deterministic and reproducible.
 * `vote.ballot` returns the low 32 lanes when `warp_size` is 64.
