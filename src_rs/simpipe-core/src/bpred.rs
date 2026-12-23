@@ -887,10 +887,10 @@ mod tests {
     #[test]
     fn return_stacks_are_per_thread() {
         let mut b = BranchUnit::new(BpredConfig::default());
-        let call = |pc| BranchInfo { kind: BranchKind::Call, taken: true, target: 0x9000 };
+        let call = BranchInfo { kind: BranchKind::Call, taken: true, target: 0x9000 };
         let ret = |to| BranchInfo { kind: BranchKind::Return, taken: true, target: to };
-        b.predict(0, 0x1000, 0x1004, &call(0x1000));
-        b.predict(1, 0x2000, 0x2004, &call(0x2000));
+        b.predict(0, 0x1000, 0x1004, &call);
+        b.predict(1, 0x2000, 0x2004, &call);
         assert_eq!(b.predict(0, 0x9010, 0, &ret(0x1004)).outcome, Outcome::Correct);
         assert_eq!(b.predict(1, 0x9010, 0, &ret(0x2004)).outcome, Outcome::Correct);
     }

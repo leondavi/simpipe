@@ -1304,7 +1304,10 @@ fn level0_btb_capacity_and_main_btb_bubble() {
             let spills = per_taken(64);
             assert!((fits - 1.0).abs() < 0.05, "{model} bubble {bubble}: {fits} cycles per taken branch within L0");
             let want = 1.0 + bubble as f64;
-            assert!((spills - want).abs() < 0.05, "{model} bubble {bubble}: {spills} cycles per taken branch beyond L0");
+            assert!(
+                (spills - want).abs() < 0.05,
+                "{model} bubble {bubble}: {spills} cycles per taken branch beyond L0"
+            );
         }
     }
     let st = run(preset("ideal").unwrap(), &jump_chain(300, 20));

@@ -240,11 +240,12 @@ impl InOrderCore {
                     other => other,
                 }
             }
-            // Fewest instructions in flight; ties go round-robin, starting
-            // after the thread that issued last.
-            ThreadPolicy::Icount => (0..n).filter(|&t| ready[t]).min_by_key(|&t| {
-                (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur - 1) % n)
-            }),
+            // Fewest instructions in flight. Ties favour the thread that
+            // issued last, then the threads after it in order: with equal
+            // counts ICOUNT keeps issuing from one thread, like COARSE.
+            ThreadPolicy::Icount => (0..n)
+                .filter(|&t| ready[t])
+                .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur) % n)),
         };
         if let Some(p) = pick {
             if p != self.cur && self.cfg.thread_policy == ThreadPolicy::Coarse {

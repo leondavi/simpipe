@@ -178,8 +178,8 @@ pub enum ThreadPolicy {
     /// Coarse-grained: switch when the current thread stalls or its
     /// `switch_quantum` expires; a switch costs `switch_penalty` cycles.
     Coarse,
-    /// ICOUNT: favour the thread with the fewest instructions in flight
-    /// (ties round-robin).
+    /// ICOUNT: favour the thread with the fewest instructions in flight.
+    /// Ties go to the thread that issued last (not round-robin).
     Icount,
 }
 
