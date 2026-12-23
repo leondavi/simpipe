@@ -125,7 +125,7 @@ patterns (`x.to_bits()`).
 | `shl d, a, b`, `shr.{u32,s32} d, a, b` | shifts (logical/arithmetic; shift >= 32 saturates) | ALU |
 | `setp.CMP.T pD, a, b` | CMP is `eq ne lt le gt ge`; f32 comparisons with NaN are false except `ne` | ALU |
 | `selp.T d, a, b, [!]p` | d = p ? a : b | ALU |
-| `rcp/sqrt/rsqrt/sin/cos/ex2/lg2.f32 d, a` | transcendental functions | SFU |
+| `rcp/sqrt/rsqrt/sin/cos/ex2/lg2.f32 d, a` | transcendental functions (see *Floating point*) | SFU |
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | convert between types (float to int truncates by default and saturates) | ALU |
 | `ld.{global,shared}.T d, [addr]` | load | LDST |
 | `st.{global,shared}.T [addr], a` | store | LDST |
@@ -143,6 +143,21 @@ patterns (`x.to_bits()`).
 Modifiers that only matter on real hardware (`.lo`, `.rn`, `.approx`,
 `.sync`, `.pred`) are accepted and ignored. Every kernel ends with an implicit
 `exit`.
+
+### Floating point
+
+`.f32` arithmetic is IEEE single precision with round-to-nearest-even and
+no flush of denormals. Results are bit-identical on every host:
+
+* `add sub mul div sqrt rcp fma mad` are correctly rounded (`rcp` is
+  `1 / a`, `rsqrt` is `1 / sqrt(a)`, two roundings).
+* `sin cos ex2 lg2` use a portable implementation (a Rust port of musl's
+  libm, not the host's), accurate to within 1 ulp.
+* Every operation that produces a NaN returns the canonical NaN
+  `0x7fffffff`, as NVIDIA GPUs do. `neg` and `abs` only change the sign
+  bit, also of a NaN.
+* `min`/`max` return the other operand when one is NaN and treat -0 as
+  smaller than +0.
 
 ### Reconvergence
 

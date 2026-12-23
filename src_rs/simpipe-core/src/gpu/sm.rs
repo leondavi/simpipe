@@ -439,9 +439,47 @@ impl Specials {
 fn f(v: u32) -> f32 {
     f32::from_bits(v)
 }
+/// Canonical NaN returned by every f32 operation that produces a NaN (the
+/// pattern NVIDIA GPUs use). Hosts differ in the NaN they generate (x86
+/// sets the sign bit, ARM does not), so this keeps results bit-identical on
+/// every platform.
+pub const CANONICAL_NAN: u32 = 0x7fff_ffff;
+
 #[inline]
 fn b(v: f32) -> u32 {
-    v.to_bits()
+    if v.is_nan() {
+        CANONICAL_NAN
+    } else {
+        v.to_bits()
+    }
+}
+
+/// IEEE minNum/maxNum: a NaN operand yields the other one, and -0 is below
+/// +0 (host `f32::min` leaves the sign of a zero result unspecified).
+fn fminmax(a: u32, bb: u32, min: bool) -> u32 {
+    let (x, y) = (f(a), f(bb));
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => CANONICAL_NAN,
+        (true, false) => bb,
+        (false, true) => a,
+        _ if x < y => {
+            if min {
+                a
+            } else {
+                bb
+            }
+        }
+        _ if y < x => {
+            if min {
+                bb
+            } else {
+                a
+            }
+        }
+        // Equal, or +0 and -0.
+        _ if min => a | bb,
+        _ => a & bb,
+    }
 }
 
 fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
@@ -459,9 +497,9 @@ fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
         MulHi if sg => ((a as i32 as i64 * bb as i32 as i64) >> 32) as u32,
         MulHi => ((a as u64 * bb as u64) >> 32) as u32,
         // PTX mad.rn.f32 (sm_20 and later) is a fused multiply-add.
-        Mad if fl => b(f(a).mul_add(f(bb), f(c))),
+        Mad if fl => b(libm::fmaf(f(a), f(bb), f(c))),
         Mad => a.wrapping_mul(bb).wrapping_add(c),
-        Fma => b(f(a).mul_add(f(bb), f(c))),
+        Fma => b(libm::fmaf(f(a), f(bb), f(c))),
         Div if fl => b(f(a) / f(bb)),
         Div if sg => {
             let (x, y) = (a as i32, bb as i32);
@@ -481,15 +519,16 @@ fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
             }
         }
         Rem => a.checked_rem(bb).unwrap_or(a),
-        Neg if fl => b(-f(a)),
+        // Sign-bit operations, also on NaN (as Rust's `-x` and `abs`).
+        Neg if fl => a ^ 0x8000_0000,
         Neg => a.wrapping_neg(),
-        Abs if fl => b(f(a).abs()),
+        Abs if fl => a & 0x7fff_ffff,
         Abs if sg => (a as i32).wrapping_abs() as u32,
         Abs => a,
-        Min if fl => b(f(a).min(f(bb))),
+        Min if fl => fminmax(a, bb, true),
         Min if sg => (a as i32).min(bb as i32) as u32,
         Min => a.min(bb),
-        Max if fl => b(f(a).max(f(bb))),
+        Max if fl => fminmax(a, bb, false),
         Max if sg => (a as i32).max(bb as i32) as u32,
         Max => a.max(bb),
         And => a & bb,
@@ -514,10 +553,14 @@ fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
         Rcp => b(1.0 / f(a)),
         Sqrt => b(f(a).sqrt()),
         Rsqrt => b(1.0 / f(a).sqrt()),
-        Sin => b(f(a).sin()),
-        Cos => b(f(a).cos()),
-        Ex2 => b(f(a).exp2()),
-        Lg2 => b(f(a).log2()),
+        // Transcendentals use portable implementations (the `libm` crate,
+        // a port of musl) instead of the host's libm, so results are
+        // bit-identical on every platform. sqrt, rcp and rsqrt above are
+        // IEEE operations and portable as they are.
+        Sin => b(libm::sinf(f(a))),
+        Cos => b(libm::cosf(f(a))),
+        Ex2 => b(libm::exp2f(f(a))),
+        Lg2 => b(libm::log2f(f(a))),
         _ => 0,
     }
 }
@@ -1783,7 +1826,7 @@ impl Sm {
                     O::Mov => apply(&|a, _, _| a),
                     O::Add if !ty.is_float() => apply(&|a, bv, _| a.wrapping_add(bv)),
                     O::Add => apply(&|a, bv, _| b(f(a) + f(bv))),
-                    O::Fma => apply(&|a, bv, c| b(f(a).mul_add(f(bv), f(c)))),
+                    O::Fma => apply(&|a, bv, c| b(libm::fmaf(f(a), f(bv), f(c)))),
                     O::Shl => apply(&|a, bv, _| if bv >= 32 { 0 } else { a << bv }),
                     _ => apply(&|a, bv, c| alu(op, ty, a, bv, c)),
                 }

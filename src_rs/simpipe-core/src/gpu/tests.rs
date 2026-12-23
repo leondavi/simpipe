@@ -976,3 +976,76 @@ fn mad_f32_is_fused() {
     assert!(want != 0.0);
     assert_eq!(g.read_f32s(d, 2), vec![want, want]);
 }
+
+/// Run `op d, a[, b[, c]]` on every row of `inputs` (one thread per row) and
+/// return the 32-bit results.
+fn run_op(op: &str, nsrc: usize, inputs: &[[u32; 3]]) -> Vec<u32> {
+    let n = inputs.len();
+    let srcs = ["r1", "r2", "r3"][..nsrc].join(", ");
+    let body = if op.starts_with("setp") {
+        format!("{op} p0, {srcs}\nselp.u32 r5, 1, 0, p0")
+    } else {
+        format!("{op} r5, {srcs}")
+    };
+    let src = format!(
+        "ld.param r0, [0]\nld.param r6, [1]\nmov r4, %tid.x\nmad.lo.u32 r4, %ctaid.x, %ntid.x, r4\n\
+         setp.ge.u32 p1, r4, r6\n@p1 exit\nmul.lo.u32 r4, r4, 16\nadd r4, r4, r0\n\
+         ld.global.u32 r1, [r4]\nld.global.u32 r2, [r4+4]\nld.global.u32 r3, [r4+8]\n{body}\nst.global.u32 [r4+12], r5\n"
+    );
+    let k = Gpu::assemble(&src).unwrap_or_else(|e| panic!("{op}: {e}"));
+    let mut g = gpu("edu-small");
+    let d = g.alloc(16 * n as u64);
+    let words: Vec<u32> = inputs.iter().flat_map(|r| [r[0], r[1], r[2], 0xdead_beef]).collect();
+    g.write_u32s(d, &words);
+    g.launch(&k, [(n as u32).div_ceil(64), 1, 1], [64, 1, 1], &[d as u32, n as u32]).unwrap();
+    g.read_u32s(d, 4 * n).chunks(4).map(|c| c[3]).collect()
+}
+
+#[test]
+fn sfu_results_are_portable_bit_patterns() {
+    // sin/cos/ex2/lg2 come from a portable implementation, not the host
+    // libm, so these bit patterns are the same on every platform. Each is
+    // also within 1 ulp of a double-precision reference.
+    let xs: [f32; 8] = [0.5, 1.0, -1.0, 3.0, 100.0, 1e-6, 12345.678, -2.5];
+    let want: [(&str, [u32; 8]); 4] = [
+        ("sin", [0x3ef57744, 0x3f576aa4, 0xbf576aa4, 0x3e1081c3, 0xbf01a12e, 0x358637bd, 0xbf344b08, 0xbf193578]),
+        ("cos", [0x3f60a940, 0x3f0a5140, 0x3f0a5140, 0xbf7d7026, 0x3f5cc0ee, 0x3f800000, 0x3f35be20, 0xbf4d17bf]),
+        ("ex2", [0x3fb504f3, 0x40000000, 0x3f000000, 0x41000000, 0x71800000, 0x3f800006, 0x7f800000, 0x3e3504f3]),
+        ("lg2", [0xbf800000, 0x00000000, 0x7fffffff, 0x3fcae00d, 0x40d49a78, 0xc19f73da, 0x415977ae, 0x7fffffff]),
+    ];
+    let rows: Vec<[u32; 3]> = xs.iter().map(|x| [x.to_bits(), 0, 0]).collect();
+    for (op, bits) in want {
+        let got = run_op(&format!("{op}.approx.f32"), 1, &rows);
+        assert_eq!(got, bits.to_vec(), "{op}: {got:08x?}");
+        for (i, &x) in xs.iter().enumerate() {
+            let x = x as f64;
+            let r = match op {
+                "sin" => x.sin(),
+                "cos" => x.cos(),
+                "ex2" => x.exp2(),
+                _ => x.log2(),
+            } as f32;
+            let g = f32::from_bits(got[i]);
+            if r.is_nan() || r.is_infinite() {
+                assert!(g.is_nan() == r.is_nan() && g == r || g.is_nan() && r.is_nan(), "{op}({x})");
+            } else {
+                assert!((g.to_bits() as i64 - r.to_bits() as i64).abs() <= 1, "{op}({x}): {g} vs {r}");
+            }
+        }
+    }
+    // Every f32 operation that produces a NaN returns the canonical NaN, and
+    // min/max order -0 below +0, whatever the host.
+    let (inf, nan) = (f32::INFINITY.to_bits(), f32::NAN.to_bits());
+    let neg_nan = nan | 0x8000_0000;
+    let rows = [[inf, inf, 0], [0, 0, 0], [neg_nan, 0, 0], [0x8000_0000, 0, 0], [0, 0x8000_0000, 0]];
+    assert_eq!(run_op("sub.f32", 2, &rows[..1]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("div.f32", 2, &rows[1..2]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("add.f32", 2, &rows[2..3]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("sqrt.f32", 1, &[[(-1.0f32).to_bits(), 0, 0]]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("min.f32", 2, &rows[3..]), vec![0x8000_0000, 0x8000_0000]);
+    assert_eq!(run_op("max.f32", 2, &rows[3..]), vec![0, 0]);
+    assert_eq!(run_op("min.f32", 2, &[[neg_nan, neg_nan, 0]]), vec![0x7fff_ffff]);
+    // neg/abs only touch the sign bit, also of a NaN.
+    assert_eq!(run_op("neg.f32", 1, &rows[2..3]), vec![nan]);
+    assert_eq!(run_op("abs.f32", 1, &rows[2..3]), vec![nan]);
+}
