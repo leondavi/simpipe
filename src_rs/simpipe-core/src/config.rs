@@ -171,9 +171,11 @@ pub enum ThreadPolicy {
     /// is an event instruction (load, branch, mul/div), so events issue
     /// back-to-back (classic simpipe EVENT policy, as in v1 `Issue.py`).
     Event,
-    /// Coarse-grained: switch only when the current thread stalls.
+    /// Coarse-grained: switch when the current thread stalls or its
+    /// `switch_quantum` expires; a switch costs `switch_penalty` cycles.
     Coarse,
-    /// ICOUNT: favour the thread with the fewest instructions in flight.
+    /// ICOUNT: favour the thread with the fewest instructions in flight
+    /// (ties round-robin).
     Icount,
 }
 
@@ -199,6 +201,11 @@ pub struct InOrderConfig {
     /// Bypass network: results usable after FU latency rather than at writeback.
     pub forwarding: bool,
     pub thread_policy: ThreadPolicy,
+    /// COARSE: cycles a thread may keep the core while others are ready
+    /// (0 = until it stalls).
+    pub switch_quantum: u32,
+    /// COARSE: issue cycles lost on a thread switch (pipeline drain).
+    pub switch_penalty: u32,
     /// Use the branch predictor; otherwise every taken branch flushes.
     pub branch_prediction: bool,
     /// Stage (cycles after issue) at which branches resolve.
@@ -222,6 +229,8 @@ impl Default for InOrderConfig {
             execute_stages: 4,
             forwarding: true,
             thread_policy: ThreadPolicy::Rr,
+            switch_quantum: 0,
+            switch_penalty: 0,
             branch_prediction: true,
             branch_resolve_stage: 2,
             mispredict_penalty: 1,
@@ -590,6 +599,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 execute_stages: 4,
                 forwarding: false,
                 thread_policy: ThreadPolicy::Event,
+                switch_quantum: 0,
+                switch_penalty: 0,
                 branch_prediction: false,
                 branch_resolve_stage: 3,
                 mispredict_penalty: 0,

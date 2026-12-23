@@ -4,8 +4,8 @@
 //! derived by hand from the configuration (latencies, widths, policies).
 //! These tests pin the models to those first-principles numbers.
 
-use simpipe_core::bpred::DirKind;
-use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig};
+use simpipe_core::bpred::{DirKind, UpdateAt};
+use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig, ThreadPolicy};
 use simpipe_core::isa::riscv::asm::assemble;
 use simpipe_core::isa::riscv::RiscvFrontend;
 use simpipe_core::isa::{run_functional, Frontend};
@@ -468,8 +468,22 @@ _start:
         ("store buffer overlap", SB_OVERLAP),
         ("violations", &violations()),
     ] {
-        for p in ["ooo-medium", "inorder-dual"] {
-            let cfg = preset(p).unwrap();
+        // Two coarse-grained threads exercise the switch quantum and penalty.
+        let mut coarse = preset("inorder-dual").unwrap();
+        coarse.inorder.threads = 2;
+        coarse.inorder.thread_policy = ThreadPolicy::Coarse;
+        coarse.inorder.switch_quantum = 50;
+        coarse.inorder.switch_penalty = 3;
+        let mut commit = preset("ooo-small").unwrap();
+        commit.bpred.update_at = UpdateAt::Commit;
+        let configs = [
+            ("ooo-medium", preset("ooo-medium").unwrap()),
+            ("ooo-large", preset("ooo-large").unwrap()),
+            ("ooo-small commit-time training", commit),
+            ("inorder-dual", preset("inorder-dual").unwrap()),
+            ("inorder-dual coarse MT", coarse),
+        ];
+        for (p, cfg) in configs {
             let skip = run(cfg.clone(), src);
             let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
             while sim.step(1).unwrap() {}
@@ -1348,4 +1362,32 @@ fn dividers_do_not_block_multipliers() {
         let f = per_iter(&format!("  fdiv.d f7, f1, f2\n{fadds}"));
         assert!((f - fp_ii).abs() < 0.05, "{name}: FP divide + 8 adds take {f} cycles per iteration");
     }
+}
+
+/// COARSE multithreading: a thread that never stalls kept the core until it
+/// finished. With a switch quantum the threads share it, and each switch
+/// costs `switch_penalty` issue cycles.
+#[test]
+fn coarse_threads_share_the_core_with_a_quantum() {
+    let body: String = (0..8).map(|i| format!("  addi x{}, x{}, 1\n", 5 + i, 5 + i)).collect();
+    let src = looped(&body, 20_000, "");
+    let insts = |quantum: u32, penalty: u32| {
+        let mut cfg = perfect("inorder-dual");
+        cfg.inorder.threads = 2;
+        cfg.inorder.thread_policy = ThreadPolicy::Coarse;
+        cfg.inorder.switch_quantum = quantum;
+        cfg.inorder.switch_penalty = penalty;
+        cfg.sim.max_cycles = 20_000;
+        let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap();
+        let st = sim.run().unwrap();
+        st.cores[0].threads.iter().map(|t| t.insts as f64).collect::<Vec<_>>()
+    };
+    let hog = insts(0, 0);
+    assert!(hog[1] < 0.01 * hog[0], "without a quantum thread 0 monopolises the core: {hog:?}");
+    let fair = insts(200, 0);
+    assert!((fair[0] - fair[1]).abs() < 0.02 * fair[0], "quantum 200 shares the core: {fair:?}");
+    // About one switch per 200 cycles, 3 cycles each: ~1.5% fewer instructions.
+    let paid = insts(200, 3);
+    let loss = 1.0 - (paid[0] + paid[1]) / (fair[0] + fair[1]);
+    assert!(loss > 0.01 && loss < 0.02, "switch penalty costs {loss}");
 }

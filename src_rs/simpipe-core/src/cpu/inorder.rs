@@ -58,6 +58,10 @@ pub struct InOrderCore {
     store_buf: VecDeque<(Cycle, MemInfo)>,
     fetch_rr: usize,
     cur: usize,
+    /// COARSE: cycle at which `cur` became the issuing thread.
+    cur_since: Cycle,
+    /// COARSE: no thread issues before this cycle (thread-switch penalty).
+    switch_until: Cycle,
     next_id: u64,
     pub pipeview: PipeView,
     pub stats: CoreStats,
@@ -124,6 +128,8 @@ impl InOrderCore {
             threads: hw,
             fetch_rr: 0,
             cur: 0,
+            cur_since: 0,
+            switch_until: 0,
             next_id: 0,
             pipeview: PipeView::new(pipeview_cap),
             stats: CoreStats { core: core_id, model: "inorder".into(), ..Default::default() },
@@ -201,12 +207,12 @@ impl InOrderCore {
         let mut ready = std::mem::take(&mut self.ready_scratch);
         ready.clear();
         ready.extend((0..n).map(|t| self.head_ready(t, now)));
-        let pick = self.pick_thread(&ready);
+        let pick = self.pick_thread(&ready, now);
         self.ready_scratch = ready;
         pick
     }
 
-    fn pick_thread(&mut self, ready: &[bool]) -> Option<usize> {
+    fn pick_thread(&mut self, ready: &[bool], now: Cycle) -> Option<usize> {
         let n = ready.len();
         if !ready.iter().any(|&r| r) {
             return None;
@@ -224,23 +230,42 @@ impl InOrderCore {
                 }
             }
             ThreadPolicy::Coarse => {
-                if ready[self.cur] {
-                    Some(self.cur)
-                } else {
-                    rr_from(self.cur)
+                // Switch when the current thread stalls, or when its quantum
+                // has expired and another thread is ready.
+                let q = self.cfg.switch_quantum as u64;
+                let expired = q > 0 && now >= self.cur_since + q;
+                match rr_from(self.cur) {
+                    Some(o) if !ready[self.cur] || (expired && o != self.cur) => Some(o),
+                    _ if ready[self.cur] => Some(self.cur),
+                    other => other,
                 }
             }
-            ThreadPolicy::Icount => (0..n)
-                .filter(|&t| ready[t])
-                .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur) % n)),
+            // Fewest instructions in flight; ties go round-robin, starting
+            // after the thread that issued last.
+            ThreadPolicy::Icount => (0..n).filter(|&t| ready[t]).min_by_key(|&t| {
+                (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur - 1) % n)
+            }),
         };
         if let Some(p) = pick {
+            if p != self.cur && self.cfg.thread_policy == ThreadPolicy::Coarse {
+                // A thread switch drains the pipeline: the new thread issues
+                // `switch_penalty` cycles later.
+                self.cur = p;
+                self.cur_since = now + self.cfg.switch_penalty as u64;
+                if self.cfg.switch_penalty > 0 {
+                    self.switch_until = self.cur_since;
+                    return None;
+                }
+            }
             self.cur = p;
         }
         pick
     }
 
     fn issue(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        if now < self.switch_until {
+            return 0;
+        }
         let Some(t) = self.select_thread(now) else { return 0 };
         let mut issued = 0;
         let stages = self.cfg.execute_stages.max(1) as u64;
@@ -550,6 +575,9 @@ impl InOrderCore {
 
     pub fn next_event(&self, now: Cycle) -> Cycle {
         let mut t = Cycle::MAX;
+        if self.switch_until > now {
+            t = self.switch_until;
+        }
         for th in &self.threads {
             for c in [th.fetch_busy_until, th.fetch_stall_until] {
                 if c > now {
