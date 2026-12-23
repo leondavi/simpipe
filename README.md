@@ -19,8 +19,6 @@ includes an open SIMT GPU for research and teaching.
 [Documentation](#documentation) ·
 [Cite simpipe](#citing-simpipe)
 
-Created, developed and maintained by **[David Leon](https://github.com/leondavi)**
-
 <img src="docs/assets/screenshots/02-cpu-pipeline.png" alt="simpipe GUI: pipeline view of an out-of-order core running a benchmark" width="900">
 
 </div>
@@ -436,3 +434,7 @@ licenses:
 - Embench-IoT (GPL-3.0-or-later)
 
 See [`examples/third_party`](examples/third_party/README.md) for details.
+
+---
+
+<p align="center"><sub>Created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.</sub></p>
