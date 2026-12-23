@@ -220,16 +220,25 @@ impl Ctx {
         if let Some(r) = parse_reg(&inner) {
             return Ok(Operand::Mem { base: Some(r), off: 0 });
         }
+        // Offsets wrap around the 32-bit address space, so any value that
+        // fits in 32 bits (signed or unsigned) is accepted.
+        let fit = |v: i64| -> SimResult<i32> {
+            if v < i32::MIN as i64 || v > u32::MAX as i64 {
+                Err(err(self.line, format!("offset in `{s}` does not fit in 32 bits")))
+            } else {
+                Ok(v as i32)
+            }
+        };
         let split = inner.char_indices().skip(1).find(|&(_, c)| c == '+' || c == '-').map(|(i, _)| i);
         if let Some(i) = split {
             let (b, o) = inner.split_at(i);
             if let Some(r) = parse_reg(b) {
                 let off = parse_int(o).ok_or_else(|| err(self.line, format!("bad offset in `{s}`")))?;
-                return Ok(Operand::Mem { base: Some(r), off: off as i32 });
+                return Ok(Operand::Mem { base: Some(r), off: fit(off)? });
             }
         }
         let off = parse_int(&inner).ok_or_else(|| err(self.line, format!("bad memory operand `{s}`")))?;
-        Ok(Operand::Mem { base: None, off: off as i32 })
+        Ok(Operand::Mem { base: None, off: fit(off)? })
     }
 }
 
@@ -247,13 +256,16 @@ const UNSUPPORTED_TYPES: [&str; 12] =
 
 const SPACES: &[&str] = &["global", "shared", "param"];
 
+const SETP_CMPS: &[&str] =
+    &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
+
 /// Instruction-specific modifiers, in groups of which at most one may appear.
 fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
     use Opcode as O;
     match op {
         O::Ld(_) | O::St(_) => &[SPACES],
         O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"]],
-        O::Setp(_) => &[&["eq", "ne", "lt", "le", "gt", "ge"]],
+        O::Setp(_) => &[SETP_CMPS],
         O::Mul | O::MulHi => &[&["hi"]],
         O::Cvt => &[&["rni", "rzi", "rmi", "rpi", "rn", "rz", "rm", "rp"]],
         O::Vote(_) => &[&["any", "all", "ballot"]],
@@ -381,7 +393,7 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
     let mut label_map: HashMap<String, u32> = HashMap::new();
     let mut pending: Vec<(usize, String, usize)> = Vec::new(); // (instr idx, label, line)
     let mut shared_bytes = 0u32;
-    let mut reg_override: Option<u32> = None;
+    let mut reg_override: Option<(u32, usize)> = None;
 
     for (line, text) in body {
         let line = *line;
@@ -424,7 +436,7 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
             };
             match dname {
                 "shared" => shared_bytes = num()?,
-                "reg" | "regs" => reg_override = Some(num()?),
+                "reg" | "regs" => reg_override = Some((num()?, line)),
                 "param" | "params" => {
                     num()?;
                 }
@@ -468,10 +480,10 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
     }
     let used = (max_reg + 1) as u32;
     let regs_used = match reg_override {
-        Some(r) if r < used => {
-            return Err(SimError::Asm(format!("kernel `{name}`: `.reg {r}` is smaller than the {used} registers used")))
+        Some((r, line)) if r < used => {
+            return Err(err(line, format!("kernel `{name}`: `.reg {r}` is smaller than the {used} registers used")))
         }
-        Some(r) => r,
+        Some((r, _)) => r,
         None => used.max(1),
     };
     Ok(Kernel { name: name.to_string(), instrs, regs_used, shared_bytes, params_used: (max_param + 1) as u32, labels })
@@ -506,17 +518,7 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     } else {
         None
     };
-    let cmp = mods.iter().find_map(|m| {
-        Some(match m.as_str() {
-            "eq" => Cmp::Eq,
-            "ne" => Cmp::Ne,
-            "lt" => Cmp::Lt,
-            "le" => Cmp::Le,
-            "gt" => Cmp::Gt,
-            "ge" => Cmp::Ge,
-            _ => return None,
-        })
-    });
+    let cmp = mods.iter().find_map(|m| Cmp::parse(m));
     let atom_op = mods.iter().find_map(|m| {
         Some(match m.as_str() {
             "add" => AtomOp::Add,
@@ -552,7 +554,9 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         "not" => O::Not,
         "shl" => O::Shl,
         "shr" => O::Shr,
-        "setp" => O::Setp(cmp.ok_or_else(|| err(line, "setp needs a comparison: .eq .ne .lt .le .gt .ge"))?),
+        "setp" => O::Setp(cmp.ok_or_else(|| {
+            err(line, "setp needs a comparison: .eq .ne .lt .le .gt .ge (and for .f32 .equ .neu .ltu .leu .gtu .geu .num .nan)")
+        })?),
         "selp" => O::Selp,
         "rcp" => O::Rcp,
         "sqrt" => O::Sqrt,
@@ -646,7 +650,12 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     if matches!(op, O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma) && ins.ty != Ty::F32 {
         return Err(err(line, format!("`{base}` only supports .f32")));
     }
-    if matches!(op, O::And | O::Or | O::Xor | O::Not | O::Shl | O::Rem | O::MulHi) && ins.ty.is_float() {
+    if let O::Setp(c) = op {
+        if c.float_only() && !ins.ty.is_float() {
+            return Err(err(line, format!("`{mn}`: unordered comparisons and .num/.nan need .f32")));
+        }
+    }
+    if matches!(op, O::And | O::Or | O::Xor | O::Not | O::Shl | O::Shr | O::Rem | O::MulHi) && ins.ty.is_float() {
         return Err(err(line, format!("`{base}` does not support .f32")));
     }
     if matches!(op, O::Ld(_) | O::St(_)) && !matches!(op, O::Ld(Space::Param)) && types.is_empty() {
@@ -757,8 +766,8 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             pending.push((idx, l.to_string(), line));
         }
         O::Bar => {
-            if n > 1 {
-                return Err(err(line, "bar.sync takes at most one (ignored) barrier id"));
+            if n > 1 || (n == 1 && parse_int(&ops[0]).is_none()) {
+                return Err(err(line, "bar.sync takes at most one (ignored) constant barrier id"));
             }
         }
         O::Membar | O::Exit | O::Nop => expect_n(&ops, 0, line, mn)?,
@@ -928,6 +937,13 @@ mod tests {
         bad("cvt.rz.f32.s32 r1, r2", &["only supports .rn"]);
         bad("cvt.rni.u32.s32 r1, r2", &["no rounding"]);
         bad("ld.global.volatile.u32 r1, [r2]", &["`.volatile`"]);
+        bad("shr.f32 r1, r2, 1", &["does not support .f32"]);
+        bad("setp.ltu.s32 p0, r1, r2", &["need .f32"]);
+        bad("setp.nan.u32 p0, r1, r2", &["need .f32"]);
+        bad("ld.global.u32 r1, [r2+0x100000000]", &["does not fit in 32 bits"]);
+        bad("st.shared.u32 [-0x80000001], r1", &["does not fit in 32 bits"]);
+        bad("bar.sync r1", &["constant barrier id"]);
+        bad(".reg 2\nadd r5, r1, r2", &["line 2", ".reg 2", "6 registers"]);
         // Accepted: everything the examples, tests and docs use, plus the
         // modifiers that are ignored on purpose.
         for ok in [
@@ -951,6 +967,9 @@ mod tests {
             "cvt.rn.f32.s32 r1, r2",
             "cvt.u8.u32 r1, r2",
             "atom.shared.cas.b32 r1, [r2], r3, r4",
+            "setp.geu.f32 p0, r1, r2",
+            "setp.num.f32 p0, r1, 0.5",
+            "ld.global.u32 r1, [r2+0xffffffff]",
         ] {
             assemble(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
         }

@@ -82,7 +82,8 @@ label:
 
 Immediates can be decimal, `0x` hex or `0b` binary. Float immediates
 (`1.5`, `2e-3`, `inf`) are accepted for `.f32` instructions. `0fXXXXXXXX` gives
-raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`.
+raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`;
+the offset must fit in 32 bits and the address wraps around 32 bits.
 
 The assembler is strict: a type or modifier an instruction does not support
 (for example `add.u64`, `add.f16` or `ld.global.v4.f32`) is an error that
@@ -119,13 +120,13 @@ patterns (`x.to_bits()`).
 | `mul.hi.{u32,s32} d, a, b` | high 32 bits of the 64-bit product | ALU |
 | `mad.T d, a, b, c` | d = a*b + c (`mad.lo` for integers) | ALU |
 | `fma.f32 d, a, b, c` | fused multiply-add, single rounding | ALU |
-| `div/rem.T d, a, b` | integer division by 0 gives all ones (div) or `a` (rem) | SFU |
+| `div/rem.T d, a, b` | integer division by 0 gives all ones (div) or `a` (rem); `INT_MIN / -1` wraps to `INT_MIN` (rem 0) | SFU |
 | `neg/abs.T d, a`, `min/max.T d, a, b` | | ALU |
 | `and/or/xor d, a, b`, `not d, a` | bitwise | ALU |
-| `shl d, a, b`, `shr.{u32,s32} d, a, b` | shifts (logical/arithmetic; shift >= 32 saturates) | ALU |
-| `setp.CMP.T pD, a, b` | CMP is `eq ne lt le gt ge`; f32 comparisons with NaN are false except `ne` | ALU |
+| `shl d, a, b`, `shr.{u32,s32} d, a, b` | shifts (logical/arithmetic; a shift of 32 or more gives 0, or all sign bits for `shr.s32`) | ALU |
+| `setp.CMP.T pD, a, b` | CMP is `eq ne lt le gt ge`; f32 comparisons with NaN are false except `ne`. For `.f32` only: the unordered `equ neu ltu leu gtu geu` (true when an operand is NaN), `num` (neither is NaN) and `nan` (either is) | ALU |
 | `selp.T d, a, b, [!]p` | d = p ? a : b | ALU |
-| `rcp/sqrt/rsqrt/sin/cos/ex2/lg2.f32 d, a` | transcendental functions | SFU |
+| `rcp/sqrt/rsqrt/sin/cos/ex2/lg2.f32 d, a` | transcendental functions (see *Floating point*) | SFU |
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | convert between types (float to int truncates by default and saturates) | ALU |
 | `ld.{global,shared}.T d, [addr]` | load | LDST |
 | `st.{global,shared}.T [addr], a` | store | LDST |
@@ -133,7 +134,7 @@ patterns (`x.to_bits()`).
 | `atom.{global,shared}.OP.T d, [addr], b [, c]` | OP is `add min max exch cas and or xor`; d = old value; `cas` stores c if old == b | LDST |
 | `vote.{any,all}.pred pD, [!]p` | warp-wide OR / AND over the active lanes | ALU |
 | `vote.ballot.b32 d, [!]p` | bit mask of active lanes with p true | ALU |
-| `shfl.{idx,up,down,xor}.b32 d, a, b` | read `a` from another lane (`idx`: lane b, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range or inactive source lane gives the caller's own value | ALU |
+| `shfl.{idx,up,down,xor}.b32 d, a, b` | read `a` from another lane (`idx`: lane b modulo the warp size, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range (`up`/`down`/`xor`) or inactive source lane gives the caller's own value | ALU |
 | `bra label` | branch (diverges when guarded and lanes disagree) | CTRL |
 | `bar.sync [id]` | block-wide barrier (the id is ignored) | CTRL |
 | `membar` | wait until this warp's outstanding memory operations are done | CTRL |
@@ -143,6 +144,21 @@ patterns (`x.to_bits()`).
 Modifiers that only matter on real hardware (`.lo`, `.rn`, `.approx`,
 `.sync`, `.pred`) are accepted and ignored. Every kernel ends with an implicit
 `exit`.
+
+### Floating point
+
+`.f32` arithmetic is IEEE single precision with round-to-nearest-even and
+no flush of denormals. Results are bit-identical on every host:
+
+* `add sub mul div sqrt rcp fma mad` are correctly rounded (`rcp` is
+  `1 / a`, `rsqrt` is `1 / sqrt(a)`, two roundings).
+* `sin cos ex2 lg2` use a portable implementation (a Rust port of musl's
+  libm, not the host's), accurate to within 1 ulp.
+* Every operation that produces a NaN returns the canonical NaN
+  `0x7fffffff`, as NVIDIA GPUs do. `neg` and `abs` only change the sign
+  bit, also of a NaN.
+* `min`/`max` return the other operand when one is NaN and treat -0 as
+  smaller than +0.
 
 ### Reconvergence
 

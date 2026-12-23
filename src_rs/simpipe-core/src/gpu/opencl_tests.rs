@@ -440,3 +440,1049 @@ fn opencl_errors_are_clear() {
     let e = Kernel::from_opencl(&example("vector_add.cl"), Some("missing")).unwrap_err();
     assert!(e.to_string().contains("not found"), "{e}");
 }
+
+/// Run an OpenCL kernel `k(__global uint *out, __global const uint *in)` on
+/// `threads` work-items of one work-group and return `nout` output words.
+fn run1(src: &str, input: &[u32], nout: usize, threads: u32) -> Vec<u32> {
+    let k = cl(src, None);
+    let mut g = dev();
+    let (o, i) = (g.alloc(4 * nout as u64), g.alloc(4 * input.len().max(1) as u64));
+    g.write_u32s(i, input);
+    g.launch(&k, [1, 1, 1], [threads, 1, 1], &[o as u32, i as u32]).unwrap();
+    g.read_u32s(o, nout)
+}
+
+fn fbits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::double_comparisons)] // NaN semantics are the point
+fn opencl_ordered_and_unordered_float_comparisons() {
+    if !have_compiler() {
+        return;
+    }
+    // Negated comparisons are unordered in C: !(a < b) is true for a NaN.
+    let src = "__kernel void k(__global uint *o, __global const float *in) {
+        float a = in[0], b = in[1];
+        o[0] = !(a < b); o[1] = !(a >= b); o[2] = islessgreater(a, b); o[3] = a == b;
+        o[4] = a != b; o[5] = !(a <= b) ? 10 : 20; o[6] = isunordered(a, b); o[7] = isordered(a, b);
+        uint r = 1; if (!(a > b)) r = 2; o[8] = r;
+        o[9] = (a < b) || (a > b);
+    }";
+    let nan = f32::NAN;
+    for (a, b) in [(nan, 1.0f32), (1.0, nan), (1.0, 2.0), (2.0, 1.0), (1.0, 1.0)] {
+        let un = a.is_nan() || b.is_nan();
+        let want = vec![
+            !(a < b) as u32,
+            !(a >= b) as u32,
+            (a < b || a > b) as u32,
+            (a == b) as u32,
+            (a != b) as u32,
+            if !(a <= b) { 10 } else { 20 },
+            un as u32,
+            !un as u32,
+            if !(a > b) { 2 } else { 1 },
+            (a < b || a > b) as u32,
+        ];
+        assert_eq!(run1(src, &fbits(&[a, b]), 10, 1), want, "a={a} b={b}");
+    }
+}
+
+#[test]
+fn opencl_math_builtins_edge_cases() {
+    if !have_compiler() {
+        return;
+    }
+    // round: half away from zero, exact for 0.49999997 and odd values above 2^23.
+    let xs = [0.49999997f32, 8388609.0, -2.5, 2.5, -0.3, 1e30, 0.5, -8388607.5];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[i] = round(in[i]); }";
+    let got = run1(src, &fbits(&xs), xs.len(), xs.len() as u32);
+    for (x, g) in xs.iter().zip(&got) {
+        let want = x.round();
+        assert_eq!(*g, want.to_bits(), "round({x}) = {} want {want}", f32::from_bits(*g));
+    }
+    // pow with a negative base, zero exponents and pown.
+    let cases = [(-2.0f32, 3.0f32, -8.0f32), (-2.0, 2.0, 4.0), (5.0, 0.0, 1.0), (0.0, 0.0, 1.0), (2.0, 10.0, 1024.0)];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[2 * i] = pow(in[2 * i], in[2 * i + 1]);
+        o[2 * i + 1] = pown(in[2 * i], (int)in[2 * i + 1]); }";
+    let inp: Vec<f32> = cases.iter().flat_map(|c| [c.0, c.1]).collect();
+    let got = run1(src, &fbits(&inp), 2 * cases.len(), cases.len() as u32);
+    for (k, c) in cases.iter().enumerate() {
+        for g in [got[2 * k], got[2 * k + 1]] {
+            let g = f32::from_bits(g);
+            assert!((g - c.2).abs() <= c.2.abs() * 1e-6, "pow({}, {}) = {g}, want {}", c.0, c.1, c.2);
+        }
+    }
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        o[0] = pow(in[0], in[1]); o[1] = pow(in[0], in[2]); }";
+    let got = run1(src, &fbits(&[-2.0, 0.5, f32::NAN]), 2, 1);
+    assert!(f32::from_bits(got[0]).is_nan() && f32::from_bits(got[1]).is_nan(), "{got:x?}");
+    // fmod is exact while the quotient is below 2^24, with the sign of x.
+    let cases = [(5.5f32, 1.1f32), (-7.0, 2.0), (-4.0, 2.0), (1e7, 3.0), (0.3, 0.1), (-1.25, -0.5), (7.0, 0.0)];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[i] = fmod(in[2 * i], in[2 * i + 1]); }";
+    let inp: Vec<f32> = cases.iter().flat_map(|c| [c.0, c.1]).collect();
+    let got = run1(src, &fbits(&inp), cases.len(), cases.len() as u32);
+    for (c, g) in cases.iter().zip(&got) {
+        let want = c.0 % c.1; // Rust's % on floats is the exact fmod
+        let g = f32::from_bits(*g);
+        assert!(
+            g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(),
+            "fmod({}, {}) = {g}, want {want}",
+            c.0,
+            c.1
+        );
+    }
+}
+
+#[test]
+fn opencl_integer_builtins_on_narrow_and_wide_values() {
+    if !have_compiler() {
+        return;
+    }
+    // Narrow (char/short) operands are normalized before the built-in.
+    let src = "__kernel void k(__global int *o, __global const int *in) {
+        char c = (char)in[0]; char d = (char)in[1]; uchar u = (uchar)in[2]; short s = (short)in[3];
+        o[0] = abs(c); o[1] = min(c, d); o[2] = max(c, d); o[3] = clamp(u, (uchar)10, (uchar)200);
+        o[4] = abs(s); o[5] = abs_diff(c, d); o[6] = mul_hi(c, d); o[7] = mul_hi(u, (uchar)in[1]);
+        o[8] = abs_diff(in[4], in[5]); o[9] = abs_diff((uint)in[6], (uint)in[7]);
+        o[10] = clamp(s, (short)-5, (short)5);
+    }";
+    let inp = [0x1ff, 0x105, 0x1ff, 0x18000, 2_000_000_000, (-1_000_000_000i32) as u32, 1, 0xffff_ffff];
+    let got = run1(src, &inp, 11, 1);
+    let (c, d, u, s) = (-1i32, 5i32, 255i32, -32768i32);
+    let want: Vec<u32> = vec![
+        1,
+        (-1i32) as u32,
+        5,
+        200,
+        32768,
+        6,
+        ((c * d) >> 8) as u32,
+        ((u * 5) >> 8) as u32,
+        3_000_000_000,
+        0xffff_fffe,
+        (s.clamp(-5, 5)) as u32,
+    ];
+    assert_eq!(got, want);
+    // The high half of a 64-bit product is exact when shifted right by a
+    // constant (the usual mul_hi idiom).
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint a = in[0], b = in[1]; int x = (int)in[2], y = (int)in[3];
+        ulong p = (ulong)a * (ulong)b; long q = (long)x * (long)y;
+        o[0] = (uint)(p >> 32); o[1] = (uint)(p >> 40); o[2] = (uint)(p >> 3); o[3] = (uint)p;
+        o[4] = (uint)(q >> 32); o[5] = (uint)(q >> 33); o[6] = (uint)((ulong)a * 1000u >> 32);
+    }";
+    for inp in [[0xffff_ffffu32, 0x10, 5, 7], [0x9e37_79b9, 0x7f4a_7c15, (-123456789i32) as u32, 987654321]] {
+        let got = run1(src, &inp, 7, 1);
+        let p = inp[0] as u64 * inp[1] as u64;
+        let q = inp[2] as i32 as i64 * inp[3] as i32 as i64;
+        let want = vec![
+            (p >> 32) as u32,
+            (p >> 40) as u32,
+            (p >> 3) as u32,
+            p as u32,
+            (q >> 32) as u32,
+            (q >> 33) as u32,
+            ((inp[0] as u64 * 1000) >> 32) as u32,
+        ];
+        assert_eq!(got, want, "{inp:x?}");
+    }
+}
+
+#[test]
+fn opencl_bit_counting_builtins() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0), x = in[i];
+        o[6 * i] = clz(x); o[6 * i + 1] = __builtin_ctz(x | 0x80000000u); o[6 * i + 2] = popcount(x);
+        o[6 * i + 3] = clz((uchar)x); o[6 * i + 4] = popcount((short)x); o[6 * i + 5] = popcount((char)x);
+    }";
+    let xs = [0u32, 1, 0x8000_0000, 0xffff_ffff, 0x0001_0000, 0x1234_5678, 0x80, 0x10_0000];
+    let got = run1(src, &xs, 6 * xs.len(), xs.len() as u32);
+    for (i, &x) in xs.iter().enumerate() {
+        let want = [
+            x.leading_zeros(),
+            (x | 0x8000_0000).trailing_zeros(),
+            x.count_ones(),
+            (x as u8).leading_zeros(),
+            (x as u16).count_ones(),
+            (x as u8).count_ones(),
+        ];
+        assert_eq!(got[6 * i..6 * i + 6], want, "x = {x:#x}");
+    }
+}
+
+#[test]
+fn opencl_saturating_and_rounding_conversions() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global int *o, __global const int *in) {
+        float f0 = as_float(in[0]), f1 = as_float(in[1]), f2 = as_float(in[2]);
+        o[0] = convert_uchar_sat(f0); o[1] = convert_int_rte(f1); o[2] = convert_int_rtz(f1);
+        o[3] = convert_int_rtp(f1); o[4] = convert_int_rtn(f1); o[5] = convert_char_sat(-f0);
+        o[6] = convert_int_sat(f2); o[7] = convert_uint_sat(-f0); o[8] = convert_short_sat_rte(f1 * 10000.0f);
+        o[9] = convert_ushort_sat(f2); o[10] = convert_int_sat(-f2); o[11] = convert_uchar_sat_rtp(as_float(in[3]));
+        o[12] = convert_uint(f1 * -2.0f); o[13] = convert_int_rte(as_float(in[4]));
+    }";
+    let inp = [300.0f32.to_bits(), (-3.5f32).to_bits(), 3e10f32.to_bits(), 254.2f32.to_bits(), 2.5f32.to_bits()];
+    let got = run1(src, &inp, 14, 1);
+    let want: Vec<i32> = vec![255, -4, -3, -3, -4, -128, i32::MAX, 0, -32768, 65535, i32::MIN, 255, 7, 2];
+    assert_eq!(got, want.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    // Integer-to-integer saturation arrives without its source signedness
+    // from clang's SPIR-V backend: rejected rather than guessed.
+    let e = Kernel::from_opencl(
+        "__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat(in[0]); }",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("saturating integer-to-integer"), "{e}");
+    // So are int-to-float conversions with a directed rounding mode.
+    let e = Kernel::from_opencl(
+        "__kernel void k(__global float *o, __global const int *in) { o[0] = convert_float_rtz(in[0]); }",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("round to nearest"), "{e}");
+}
+
+#[test]
+fn opencl_unsupported_64_bit_atomics_are_rejected() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
+        __kernel void k(__global long *a) { atom_add(a, 1L); }";
+    let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
+    assert!(e.contains("32-bit"), "{e}");
+}
+
+// ------------------------------------------------------------------
+// Random OpenCL C kernels against a CPU interpreter of the same program.
+// Integer arithmetic is done in `uint` (signed operations through casts) so
+// the C source has no undefined behaviour; float code avoids the
+// approximate SFU functions and contraction (FP_CONTRACT OFF).
+
+mod fuzz {
+    pub const NU: usize = 10; // uint variables v0..
+    pub const NF: usize = 3; // float variables f0..
+    pub const LS: u32 = 64; // work-group size
+
+    #[derive(Clone)]
+    pub enum U {
+        Var(usize),
+        Lid,
+        Gid,
+        K(u32),
+        Bin(&'static str, Box<U>, Box<U>),
+        /// signed op through casts: shr, div, rem, lt, min, max
+        Signed(&'static str, Box<U>, Box<U>),
+        Narrow(&'static str, Box<U>),
+        Call(&'static str, Vec<U>),
+        Sel(Box<C>, Box<U>, Box<U>),
+        FromF(&'static str, Box<F>),
+        Cmp(Box<C>),
+    }
+    #[derive(Clone)]
+    pub enum F {
+        Var(usize),
+        K(f32),
+        Bin(&'static str, Box<F>, Box<F>),
+        Call(&'static str, Vec<F>),
+        FromU(bool, Box<U>),
+        Sel(Box<C>, Box<F>, Box<F>),
+    }
+    #[derive(Clone)]
+    pub enum C {
+        U(&'static str, U, U),
+        S(&'static str, U, U),
+        F(&'static str, F, F),
+        Not(Box<C>),
+        And(Box<C>, Box<C>),
+        Or(Box<C>, Box<C>),
+    }
+    #[derive(Clone)]
+    pub enum S {
+        SetU(usize, U),
+        SetF(usize, F),
+        If(C, Vec<S>, Vec<S>),
+        /// for (uint i = 0; i < (bound & 7); i++)
+        For(U, Vec<S>),
+        Break(C),
+        Continue(C),
+        Return(C),
+        /// lm[lid] = v; barrier; dst ^= lm[(lid * mul + add) % LS]; barrier
+        Exchange(usize, usize, u32, u32),
+        Atomic(&'static str, usize, U),
+        Vec4(usize, &'static str, [U; 8]),
+    }
+
+    pub struct Gen {
+        pub seed: u64,
+        /// Early returns and barriers do not mix (a work-item that returned
+        /// never reaches the barrier): each program uses one or the other.
+        pub returns: bool,
+    }
+    impl Gen {
+        pub fn r(&mut self, n: u32) -> u32 {
+            self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.seed >> 33) as u32) % n
+        }
+        pub fn u(&mut self, d: u32) -> U {
+            if d == 0 || self.r(4) == 0 {
+                return match self.r(6) {
+                    0 => U::K([0, 1, 7, 31, 0x8000_0000, 0xffff_ffff, 1000, 0x7fff_ffff][self.r(8) as usize]),
+                    1 => U::Lid,
+                    2 => U::Gid,
+                    _ => U::Var(self.r(NU as u32) as usize),
+                };
+            }
+            let b = |g: &mut Gen| Box::new(g.u(d - 1));
+            match self.r(10) {
+                0..=2 => {
+                    U::Bin(["+", "-", "*", "&", "|", "^", "<<", ">>", "/", "%"][self.r(10) as usize], b(self), b(self))
+                }
+                3 => U::Signed(["shr", "div", "rem", "min", "max"][self.r(5) as usize], b(self), b(self)),
+                4 => U::Narrow(["char", "uchar", "short", "ushort"][self.r(4) as usize], b(self)),
+                5 => {
+                    let f = [
+                        "abs_c",
+                        "min_s",
+                        "max_c",
+                        "clamp_uc",
+                        "abs_diff_i",
+                        "abs_diff_u",
+                        "mul_hi_u",
+                        "mul_hi_i",
+                        "mul_hi_c",
+                        "abs_diff_s",
+                    ][self.r(10) as usize];
+                    let n = if f == "clamp_uc" { 3 } else { 2 };
+                    U::Call(f, (0..n).map(|_| self.u(d - 1)).collect())
+                }
+                6 => U::Sel(Box::new(self.c(d - 1)), b(self), b(self)),
+                7 => U::FromF(
+                    [
+                        "convert_int_sat",
+                        "convert_uint_sat",
+                        "convert_int_sat_rte",
+                        "convert_uchar_sat",
+                        "convert_char_sat_rtn",
+                        "convert_short_sat_rtp",
+                    ][self.r(6) as usize],
+                    Box::new(self.f(d - 1)),
+                ),
+                8 => U::Cmp(Box::new(self.c(d - 1))),
+                _ => U::Bin(["+", "^"][self.r(2) as usize], b(self), b(self)),
+            }
+        }
+        pub fn f(&mut self, d: u32) -> F {
+            if d == 0 || self.r(4) == 0 {
+                return match self.r(3) {
+                    0 => F::K([0.0, -0.0, 1.5, -2.5, 0.1, 1e20, 3.0][self.r(7) as usize]),
+                    _ => F::Var(self.r(NF as u32) as usize),
+                };
+            }
+            let b = |g: &mut Gen| Box::new(g.f(d - 1));
+            match self.r(7) {
+                0..=2 => F::Bin(["+", "-", "*", "/"][self.r(4) as usize], b(self), b(self)),
+                3 => {
+                    let f =
+                        ["fabs", "floor", "ceil", "trunc", "rint", "round", "sqrt", "fmin", "fmax", "copysign", "fma"]
+                            [self.r(11) as usize];
+                    let n = match f {
+                        "fmin" | "fmax" | "copysign" => 2,
+                        "fma" => 3,
+                        _ => 1,
+                    };
+                    F::Call(f, (0..n).map(|_| self.f(d - 1)).collect())
+                }
+                4 => F::FromU(self.r(2) == 0, Box::new(self.u(d - 1))),
+                5 => F::Sel(Box::new(self.c(d - 1)), b(self), b(self)),
+                _ => F::Var(self.r(NF as u32) as usize),
+            }
+        }
+        pub fn c(&mut self, d: u32) -> C {
+            match self.r(8) {
+                0 | 1 => C::U(["<", "<=", "==", "!=", ">", ">="][self.r(6) as usize], self.u(d), self.u(d)),
+                2 => C::S(["<", ">="][self.r(2) as usize], self.u(d), self.u(d)),
+                3 | 4 => C::F(
+                    ["<", "<=", "==", "!=", ">", ">=", "isless", "islessgreater", "isunordered", "isgreaterequal"]
+                        [self.r(10) as usize],
+                    self.f(d),
+                    self.f(d),
+                ),
+                5 if d > 0 => C::Not(Box::new(self.c(d - 1))),
+                6 if d > 0 => C::And(Box::new(self.c(d - 1)), Box::new(self.c(d - 1))),
+                7 if d > 0 => C::Or(Box::new(self.c(d - 1)), Box::new(self.c(d - 1))),
+                _ => C::U("<", self.u(0), U::K(self.r(100))),
+            }
+        }
+        pub fn stmts(&mut self, depth: u32, in_loop: bool, top: bool, n: u32) -> Vec<S> {
+            (0..n).map(|_| self.stmt(depth, in_loop, top)).collect()
+        }
+        fn stmt(&mut self, depth: u32, in_loop: bool, top: bool) -> S {
+            let e = 2 + self.r(2);
+            match self.r(16) {
+                0..=4 => S::SetU(self.r(NU as u32) as usize, self.u(e)),
+                5 | 6 => S::SetF(self.r(NF as u32) as usize, self.f(e)),
+                7 | 8 if depth < 3 => {
+                    let (a, b) = (1 + self.r(3), self.r(3));
+                    S::If(self.c(1), self.stmts(depth + 1, in_loop, false, a), self.stmts(depth + 1, in_loop, false, b))
+                }
+                9 if depth < 2 => {
+                    let n = 1 + self.r(4);
+                    S::For(self.u(1), self.stmts(depth + 1, true, false, n))
+                }
+                10 if in_loop => S::Break(self.c(1)),
+                11 if in_loop => S::Continue(self.c(1)),
+                12 if !top && self.returns => S::Return(self.c(1)),
+                13 if top && !self.returns => {
+                    S::Exchange(self.r(NU as u32) as usize, self.r(NU as u32) as usize, 1 + 2 * self.r(8), self.r(LS))
+                }
+                14 if top => {
+                    // One operation per counter, so the order of the
+                    // work-items does not matter.
+                    let k = self.r(6) as usize;
+                    S::Atomic(["add", "or", "xor", "min", "max", "and"][k], k, self.u(1))
+                }
+                15 => {
+                    let us: Vec<U> = (0..8).map(|_| self.u(1)).collect();
+                    S::Vec4(
+                        self.r(NU as u32) as usize,
+                        ["+", "*", "^", "-"][self.r(4) as usize],
+                        us.try_into().ok().unwrap(),
+                    )
+                }
+                _ => S::SetU(self.r(NU as u32) as usize, self.u(e)),
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- printing
+    pub fn pu(e: &U) -> String {
+        match e {
+            U::Var(i) => format!("v{i}"),
+            U::Lid => "(uint)get_local_id(0)".into(),
+            U::Gid => "(uint)get_global_id(0)".into(),
+            U::K(k) => format!("{k}u"),
+            U::Bin(o, a, b) => match *o {
+                "<<" | ">>" => format!("({} {o} ({} & 31u))", pu(a), pu(b)),
+                "/" | "%" => format!("({} {o} (({} & 0xffu) + 1u))", pu(a), pu(b)),
+                _ => format!("({} {o} {})", pu(a), pu(b)),
+            },
+            U::Signed(o, a, b) => match *o {
+                "shr" => format!("(uint)((int){} >> ({} & 31u))", pu(a), pu(b)),
+                "div" => format!("(uint)((int){} / (int)(({} & 0xffu) + 1u))", pu(a), pu(b)),
+                "rem" => format!("(uint)((int){} % (int)(({} & 0xffu) + 1u))", pu(a), pu(b)),
+                _ => format!("(uint){o}((int){}, (int){})", pu(a), pu(b)),
+            },
+            U::Narrow(t, a) => format!("(uint)({t}){}", pu(a)),
+            U::Call(f, a) => {
+                let s: Vec<String> = a.iter().map(pu).collect();
+                match *f {
+                    "abs_c" => format!("(uint)abs((char){})", s[0]),
+                    "min_s" => format!("(uint)min((short){}, (short){})", s[0], s[1]),
+                    "max_c" => format!("(uint)max((char){}, (char){})", s[0], s[1]),
+                    "clamp_uc" => {
+                        format!("(uint)clamp((uchar){}, (uchar)({} & 0x7fu), (uchar)({} | 0x80u))", s[0], s[1], s[2])
+                    }
+                    "abs_diff_i" => format!("abs_diff((int){}, (int){})", s[0], s[1]),
+                    "abs_diff_u" => format!("abs_diff({}, {})", s[0], s[1]),
+                    "abs_diff_s" => format!("(uint)abs_diff((short){}, (short){})", s[0], s[1]),
+                    "mul_hi_u" => format!("mul_hi({}, {})", s[0], s[1]),
+                    "mul_hi_i" => format!("(uint)mul_hi((int){}, (int){})", s[0], s[1]),
+                    _ => format!("(uint)mul_hi((char){}, (char){})", s[0], s[1]),
+                }
+            }
+            U::Sel(c, a, b) => format!("({} ? {} : {})", pc(c), pu(a), pu(b)),
+            U::FromF(f, x) => format!("(uint){f}({})", pf(x)),
+            U::Cmp(c) => format!("(uint)({})", pc(c)),
+        }
+    }
+    pub fn pf(e: &F) -> String {
+        match e {
+            F::Var(i) => format!("f{i}"),
+            F::K(k) => format!("{k:?}f"),
+            F::Bin(o, a, b) => format!("({} {o} {})", pf(a), pf(b)),
+            F::Call(f, a) => format!("{f}({})", a.iter().map(pf).collect::<Vec<_>>().join(", ")),
+            F::FromU(signed, u) => {
+                if *signed {
+                    format!("(float)(int){}", pu(u))
+                } else {
+                    format!("(float){}", pu(u))
+                }
+            }
+            F::Sel(c, a, b) => format!("({} ? {} : {})", pc(c), pf(a), pf(b)),
+        }
+    }
+    pub fn pc(c: &C) -> String {
+        match c {
+            C::U(o, a, b) => format!("({} {o} {})", pu(a), pu(b)),
+            C::S(o, a, b) => format!("((int){} {o} (int){})", pu(a), pu(b)),
+            C::F(o, a, b) if o.starts_with("is") => format!("{o}({}, {})", pf(a), pf(b)),
+            C::F(o, a, b) => format!("({} {o} {})", pf(a), pf(b)),
+            C::Not(a) => format!("!{}", pc(a)),
+            C::And(a, b) => format!("({} && {})", pc(a), pc(b)),
+            C::Or(a, b) => format!("({} || {})", pc(a), pc(b)),
+        }
+    }
+    fn store_all(out: &mut String, ind: &str) {
+        for i in 0..NU {
+            out.push_str(&format!("{ind}o[gid * {} + {i}] = v{i};\n", NU + NF));
+        }
+        for i in 0..NF {
+            out.push_str(&format!("{ind}o[gid * {} + {}] = as_uint(f{i});\n", NU + NF, NU + i));
+        }
+    }
+    pub fn ps(s: &S, out: &mut String, ind: &str) {
+        let deeper = format!("{ind}    ");
+        match s {
+            S::SetU(i, e) => out.push_str(&format!("{ind}v{i} = {};\n", pu(e))),
+            S::SetF(i, e) => out.push_str(&format!("{ind}f{i} = {};\n", pf(e))),
+            S::If(c, a, b) => {
+                out.push_str(&format!("{ind}if ({}) {{\n", pc(c)));
+                a.iter().for_each(|s| ps(s, out, &deeper));
+                out.push_str(&format!("{ind}}} else {{\n"));
+                b.iter().for_each(|s| ps(s, out, &deeper));
+                out.push_str(&format!("{ind}}}\n"));
+            }
+            S::For(n, body) => {
+                out.push_str(&format!("{ind}for (uint i = 0; i < ({} & 7u); i++) {{\n", pu(n)));
+                body.iter().for_each(|s| ps(s, out, &deeper));
+                out.push_str(&format!("{ind}}}\n"));
+            }
+            S::Break(c) => out.push_str(&format!("{ind}if ({}) break;\n", pc(c))),
+            S::Continue(c) => out.push_str(&format!("{ind}if ({}) continue;\n", pc(c))),
+            S::Return(c) => {
+                out.push_str(&format!("{ind}if ({}) {{\n", pc(c)));
+                store_all(out, &deeper);
+                out.push_str(&format!("{deeper}return;\n{ind}}}\n"));
+            }
+            S::Exchange(src, dst, m, a) => out.push_str(&format!(
+                "{ind}lm[lid] = v{src};\n{ind}barrier(CLK_LOCAL_MEM_FENCE);\n{ind}v{dst} ^= lm[(lid * {m}u + {a}u) % {LS}u];\n{ind}barrier(CLK_LOCAL_MEM_FENCE);\n"
+            )),
+            S::Atomic(o, k, e) => {
+                out.push_str(&format!("{ind}atomic_{o}(&cnt[{k}], {});\n", pu(e)));
+            }
+            S::Vec4(d, o, us) => {
+                let s: Vec<String> = us.iter().map(pu).collect();
+                out.push_str(&format!(
+                    "{ind}{{ uint4 t = (uint4)({}, {}, {}, {}) {o} (uint4)({}, {}, {}, {}).wzyx; v{d} = (t.x ^ t.y) + (t.z * t.w); }}\n",
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]
+                ));
+            }
+        }
+    }
+    pub fn program(name: &str, body: &[S]) -> String {
+        let mut out = format!(
+            "__kernel void {name}(__global uint *o, __global const uint *in, __global uint *cnt) {{\n\
+             \x20   __local uint lm[{LS}];\n    uint gid = get_global_id(0), lid = get_local_id(0);\n"
+        );
+        for i in 0..NU {
+            out.push_str(&format!("    uint v{i} = in[gid * {} + {i}];\n", NU + NF));
+        }
+        for i in 0..NF {
+            out.push_str(&format!("    float f{i} = as_float(in[gid * {} + {}]);\n", NU + NF, NU + i));
+        }
+        for s in body {
+            ps(s, &mut out, "    ");
+        }
+        store_all(&mut out, "    ");
+        out.push_str("}\n");
+        out
+    }
+
+    // ------------------------------------------------------ interpreter
+    pub struct T {
+        pub v: [u32; NU],
+        pub f: [f32; NF],
+        pub lid: u32,
+        pub gid: u32,
+        pub done: bool,
+        pub out: Option<Vec<u32>>,
+    }
+    pub enum Flow {
+        Normal,
+        Break,
+        Continue,
+        Return,
+    }
+    fn fsat<const LO: i64, const HI: i64>(x: f32) -> u32 {
+        if x.is_nan() {
+            0
+        } else {
+            (x as f64).clamp(LO as f64, HI as f64) as i64 as u32
+        }
+    }
+    pub fn eu(t: &T, e: &U) -> u32 {
+        match e {
+            U::Var(i) => t.v[*i],
+            U::Lid => t.lid,
+            U::Gid => t.gid,
+            U::K(k) => *k,
+            U::Bin(o, a, b) => {
+                let (x, y) = (eu(t, a), eu(t, b));
+                match *o {
+                    "+" => x.wrapping_add(y),
+                    "-" => x.wrapping_sub(y),
+                    "*" => x.wrapping_mul(y),
+                    "&" => x & y,
+                    "|" => x | y,
+                    "^" => x ^ y,
+                    "<<" => x << (y & 31),
+                    ">>" => x >> (y & 31),
+                    "/" => x / ((y & 0xff) + 1),
+                    _ => x % ((y & 0xff) + 1),
+                }
+            }
+            U::Signed(o, a, b) => {
+                let (x, y) = (eu(t, a) as i32, eu(t, b));
+                (match *o {
+                    "shr" => x >> (y & 31),
+                    "div" => x / ((y & 0xff) + 1) as i32,
+                    "rem" => x % ((y & 0xff) + 1) as i32,
+                    "min" => x.min(y as i32),
+                    _ => x.max(y as i32),
+                }) as u32
+            }
+            U::Narrow(ty, a) => {
+                let x = eu(t, a);
+                match *ty {
+                    "char" => x as i8 as i32 as u32,
+                    "uchar" => x as u8 as u32,
+                    "short" => x as i16 as i32 as u32,
+                    _ => x as u16 as u32,
+                }
+            }
+            U::Call(f, a) => {
+                let s: Vec<u32> = a.iter().map(|x| eu(t, x)).collect();
+                let c = |v: u32| v as i8 as i32;
+                let sh = |v: u32| v as i16 as i32;
+                match *f {
+                    "abs_c" => c(s[0]).unsigned_abs() as u8 as u32,
+                    "min_s" => sh(s[0]).min(sh(s[1])) as u32,
+                    "max_c" => c(s[0]).max(c(s[1])) as u32,
+                    "clamp_uc" => (s[0] as u8).clamp((s[1] & 0x7f) as u8, (s[2] | 0x80) as u8) as u32,
+                    "abs_diff_i" => (s[0] as i32 as i64 - s[1] as i32 as i64).unsigned_abs() as u32,
+                    "abs_diff_u" => s[0].abs_diff(s[1]),
+                    "abs_diff_s" => (sh(s[0]) - sh(s[1])).unsigned_abs() as u16 as u32,
+                    "mul_hi_u" => ((s[0] as u64 * s[1] as u64) >> 32) as u32,
+                    "mul_hi_i" => ((s[0] as i32 as i64 * s[1] as i32 as i64) >> 32) as u32,
+                    _ => ((c(s[0]) * c(s[1])) >> 8) as i8 as i32 as u32,
+                }
+            }
+            U::Sel(c, a, b) => {
+                if ec(t, c) {
+                    eu(t, a)
+                } else {
+                    eu(t, b)
+                }
+            }
+            U::FromF(f, x) => {
+                let x = ef(t, x);
+                match *f {
+                    "convert_int_sat" => fsat::<{ i32::MIN as i64 }, { i32::MAX as i64 }>(x.trunc()),
+                    "convert_uint_sat" => fsat::<0, { u32::MAX as i64 }>(x.trunc()),
+                    "convert_int_sat_rte" => fsat::<{ i32::MIN as i64 }, { i32::MAX as i64 }>(x.round_ties_even()),
+                    "convert_uchar_sat" => fsat::<0, 255>(x.trunc()),
+                    "convert_char_sat_rtn" => fsat::<-128, 127>(x.floor()),
+                    _ => fsat::<-32768, 32767>(x.ceil()),
+                }
+            }
+            U::Cmp(c) => ec(t, c) as u32,
+        }
+    }
+    fn canon(x: f32) -> f32 {
+        if x.is_nan() {
+            f32::from_bits(0x7fff_ffff)
+        } else {
+            x
+        }
+    }
+    pub fn ef(t: &T, e: &F) -> f32 {
+        match e {
+            F::Var(i) => t.f[*i],
+            F::K(k) => *k,
+            // Arithmetic NaNs are the model's canonical NaN (positive), which
+            // copysign can observe.
+            F::Bin(o, a, b) => {
+                let (x, y) = (ef(t, a), ef(t, b));
+                canon(match *o {
+                    "+" => x + y,
+                    "-" => x - y,
+                    "*" => x * y,
+                    _ => x / y,
+                })
+            }
+            F::Call(f, a) => {
+                let s: Vec<f32> = a.iter().map(|x| ef(t, x)).collect();
+                let r = match *f {
+                    "fabs" => return s[0].abs(),
+                    "copysign" => return s[0].copysign(s[1]),
+                    "floor" => s[0].floor(),
+                    "ceil" => s[0].ceil(),
+                    "trunc" => s[0].trunc(),
+                    "rint" => s[0].round_ties_even(),
+                    "round" => s[0].round(),
+                    "sqrt" => s[0].sqrt(),
+                    // The model orders -0 below +0 (OpenCL allows either).
+                    "fmin" if s[0] == s[1] => f32::from_bits(s[0].to_bits() | s[1].to_bits()),
+                    "fmax" if s[0] == s[1] => f32::from_bits(s[0].to_bits() & s[1].to_bits()),
+                    "fmin" => s[0].min(s[1]),
+                    "fmax" => s[0].max(s[1]),
+                    _ => s[0].mul_add(s[1], s[2]),
+                };
+                canon(r)
+            }
+            F::FromU(signed, u) => {
+                let x = eu(t, u);
+                if *signed {
+                    x as i32 as f32
+                } else {
+                    x as f32
+                }
+            }
+            F::Sel(c, a, b) => {
+                if ec(t, c) {
+                    ef(t, a)
+                } else {
+                    ef(t, b)
+                }
+            }
+        }
+    }
+    pub fn ec(t: &T, c: &C) -> bool {
+        match c {
+            C::U(o, a, b) | C::S(o, a, b) => {
+                let (x, y) = (eu(t, a), eu(t, b));
+                let ord = if matches!(c, C::S(..)) { (x as i32).cmp(&(y as i32)) } else { x.cmp(&y) };
+                match *o {
+                    "<" => ord.is_lt(),
+                    "<=" => ord.is_le(),
+                    "==" => ord.is_eq(),
+                    "!=" => ord.is_ne(),
+                    ">" => ord.is_gt(),
+                    _ => ord.is_ge(),
+                }
+            }
+            C::F(o, a, b) => {
+                let (x, y) = (ef(t, a), ef(t, b));
+                match *o {
+                    "<" | "isless" => x < y,
+                    "<=" => x <= y,
+                    "==" => x == y,
+                    "!=" => x != y,
+                    ">" => x > y,
+                    ">=" | "isgreaterequal" => x >= y,
+                    "islessgreater" => !x.is_nan() && !y.is_nan() && x != y,
+                    _ => x.is_nan() || y.is_nan(),
+                }
+            }
+            C::Not(a) => !ec(t, a),
+            C::And(a, b) => ec(t, a) && ec(t, b),
+            C::Or(a, b) => ec(t, a) || ec(t, b),
+        }
+    }
+    fn snapshot(t: &T) -> Vec<u32> {
+        t.v.iter().copied().chain(t.f.iter().map(|x| x.to_bits())).collect()
+    }
+    /// Execute `s` for one work-item (no barriers inside).
+    pub fn exec(t: &mut T, s: &[S], cnt: &mut [u32; 6]) -> Flow {
+        for st in s {
+            match st {
+                S::SetU(i, e) => t.v[*i] = eu(t, e),
+                S::SetF(i, e) => t.f[*i] = ef(t, e),
+                S::If(c, a, b) => {
+                    let f = if ec(t, c) { exec(t, a, cnt) } else { exec(t, b, cnt) };
+                    if !matches!(f, Flow::Normal) {
+                        return f;
+                    }
+                }
+                S::For(n, body) => {
+                    let mut i = 0u32;
+                    while i < (eu(t, n) & 7) {
+                        match exec(t, body, cnt) {
+                            Flow::Break => break,
+                            Flow::Return => return Flow::Return,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                S::Break(c) if ec(t, c) => return Flow::Break,
+                S::Continue(c) if ec(t, c) => return Flow::Continue,
+                S::Return(c) if ec(t, c) => {
+                    t.out = Some(snapshot(t));
+                    return Flow::Return;
+                }
+                S::Break(_) | S::Continue(_) | S::Return(_) => {}
+                S::Atomic(o, k, e) => {
+                    let (x, c) = (eu(t, e), &mut cnt[*k]);
+                    *c = match *o {
+                        "add" => c.wrapping_add(x),
+                        "or" => *c | x,
+                        "xor" => *c ^ x,
+                        "min" => (*c).min(x),
+                        "max" => (*c).max(x),
+                        _ => *c & x,
+                    };
+                }
+                S::Vec4(d, o, us) => {
+                    let s: Vec<u32> = us.iter().map(|u| eu(t, u)).collect();
+                    let bv = [s[7], s[6], s[5], s[4]];
+                    let r: Vec<u32> = (0..4)
+                        .map(|k| match *o {
+                            "+" => s[k].wrapping_add(bv[k]),
+                            "*" => s[k].wrapping_mul(bv[k]),
+                            "^" => s[k] ^ bv[k],
+                            _ => s[k].wrapping_sub(bv[k]),
+                        })
+                        .collect();
+                    t.v[*d] = (r[0] ^ r[1]).wrapping_add(r[2].wrapping_mul(r[3]));
+                }
+                S::Exchange(..) => unreachable!("exchange at top level only"),
+            }
+        }
+        Flow::Normal
+    }
+    /// Run a whole work-group (top-level exchanges synchronize it).
+    pub fn run_group(ts: &mut [T], body: &[S], cnt: &mut [u32; 6]) {
+        for st in body {
+            if let S::Exchange(src, dst, m, a) = st {
+                let lm: Vec<u32> = ts.iter().map(|t| t.v[*src]).collect();
+                for t in ts.iter_mut() {
+                    t.v[*dst] ^= lm[((t.lid.wrapping_mul(*m).wrapping_add(*a)) % LS) as usize];
+                }
+                continue;
+            }
+            for t in ts.iter_mut().filter(|t| !t.done) {
+                if let Flow::Return = exec(t, std::slice::from_ref(st), cnt) {
+                    t.done = true;
+                }
+            }
+        }
+        for t in ts.iter_mut() {
+            if t.out.is_none() {
+                t.out = Some(snapshot(t));
+            }
+        }
+    }
+}
+
+#[test]
+fn opencl_random_kernels_match_cpu_interpreter() {
+    if !have_compiler() {
+        return;
+    }
+    use fuzz::*;
+    let groups = 2u32;
+    let n = (groups * LS) as usize;
+    let nw = NU + NF;
+    let specials = [
+        0u32,
+        1,
+        0x8000_0000,
+        0xffff_ffff,
+        f32::NAN.to_bits(),
+        f32::INFINITY.to_bits(),
+        (-0.0f32).to_bits(),
+        0x7f7f_ffff,
+    ];
+    let rounds: u64 = std::env::var("SIMPIPE_OPENCL_FUZZ").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    for round in 0..rounds {
+        // Several kernels per compilation (clang start-up dominates).
+        let mut g = fuzz::Gen { seed: 0x5eed_0000 + round * 7919, returns: false };
+        let progs: Vec<Vec<S>> = (0..6)
+            .map(|i| {
+                g.returns = i % 2 == 1;
+                let n = 4 + g.r(6);
+                g.stmts(0, false, true, n)
+            })
+            .collect();
+        let src = format!(
+            "#pragma OPENCL FP_CONTRACT OFF\n{}",
+            progs.iter().enumerate().map(|(i, p)| program(&format!("k{i}"), p)).collect::<String>()
+        );
+        let mut seed = round as u32 + 1;
+        let input: Vec<u32> = (0..n * nw)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                match seed % 8 {
+                    0 => specials[(seed >> 8) as usize % specials.len()],
+                    1 => seed % 50,
+                    _ if i % nw >= NU => ((seed % 2000) as f32 / 16.0 - 60.0).to_bits(),
+                    _ => seed,
+                }
+            })
+            .collect();
+        for (i, p) in progs.iter().enumerate() {
+            let name = format!("k{i}");
+            let k = match Kernel::from_opencl(&src, Some(&name)) {
+                Ok(k) => k,
+                Err(e) => panic!("round {round} {name}: {e}\n{}", program(&name, p)),
+            };
+            // CPU reference.
+            let cnt0 = [5u32, 0x10, 7, 0x8000_0000, 3, 0xffff_ff0f];
+            let mut cnt = cnt0;
+            let mut want = vec![0u32; n * nw];
+            for grp in 0..groups {
+                let mut ts: Vec<T> = (0..LS)
+                    .map(|lid| {
+                        let gid = grp * LS + lid;
+                        let base = gid as usize * nw;
+                        T {
+                            v: input[base..base + NU].try_into().unwrap(),
+                            f: std::array::from_fn(|k| f32::from_bits(input[base + NU + k])),
+                            lid,
+                            gid,
+                            done: false,
+                            out: None,
+                        }
+                    })
+                    .collect();
+                run_group(&mut ts, p, &mut cnt);
+                for t in &ts {
+                    want[t.gid as usize * nw..][..nw].copy_from_slice(t.out.as_ref().unwrap());
+                }
+            }
+            let mut dev = dev();
+            let (o, inp, c) = (dev.alloc(4 * (n * nw) as u64), dev.alloc(4 * (n * nw) as u64), dev.alloc(24));
+            dev.write_u32s(inp, &input);
+            dev.write_u32s(c, &cnt0);
+            dev.launch(&k, [groups, 1, 1], [LS, 1, 1], &[o as u32, inp as u32, c as u32])
+                .unwrap_or_else(|e| panic!("round {round} {name}: {e}"));
+            let got = dev.read_u32s(o, n * nw);
+            let same = |a: u32, b: u32, float: bool| {
+                a == b
+                    || float && {
+                        let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+                        x.is_nan() && y.is_nan() || x == y
+                    }
+            };
+            for idx in 0..n * nw {
+                let float = idx % nw >= NU;
+                if !same(got[idx], want[idx], float) {
+                    let wi = idx / nw;
+                    panic!(
+                        "round {round} {name}: work-item {} (input {:#x?}) {}{}: got {:#x} want {:#x}\n{}",
+                        wi,
+                        &input[wi * nw..wi * nw + nw],
+                        if float { "f" } else { "v" },
+                        if float { idx % nw - NU } else { idx % nw },
+                        got[idx],
+                        want[idx],
+                        program(&name, p)
+                    );
+                }
+            }
+            assert_eq!(
+                dev.read_u32s(c, 6),
+                cnt.to_vec(),
+                "round {round} {name}: atomic counters\n{}",
+                program(&name, p)
+            );
+        }
+    }
+}
+
+#[test]
+fn opencl_phi_cycles_and_register_pressure() {
+    if !have_compiler() {
+        return;
+    }
+    // 24 values rotate every iteration (one big parallel-copy cycle on the
+    // back edge) while 8 more stay live across the loop.
+    let n = 24;
+    let decl: String = (0..n).map(|k| format!("uint a{k} = in[gid * {n} + {k}];\n")).collect();
+    let rot: String = (0..n - 1).map(|k| format!("a{k} = a{};\n", k + 1)).collect();
+    let keep: String = (0..8).map(|k| format!("uint b{k} = a{k} * {} + gid;\n", k + 3)).collect();
+    let sum: String = (0..n).map(|k| format!("o[gid * {} + {k}] = a{k};\n", n + 8)).collect();
+    let sumb: String = (0..8).map(|k| format!("o[gid * {} + {}] = b{k};\n", n + 8, n + k)).collect();
+    let src = format!(
+        "__kernel void k(__global uint *o, __global const uint *in) {{\nuint gid = get_global_id(0);\n{decl}{keep}\
+         for (uint i = 0; i < (gid & 15u) + 3u; i++) {{\nuint t = a0;\n{rot}a{} = t + i * b{};\n}}\n{sum}{sumb}}}",
+        n - 1,
+        3
+    );
+    let k = cl(&src, None);
+    let threads = 64usize;
+    let input = rnd(threads * n, 17);
+    let mut g = dev();
+    let (o, i) = (g.alloc((4 * threads * (n + 8)) as u64), g.alloc((4 * threads * n) as u64));
+    g.write_u32s(i, &input);
+    g.launch(&k, [1, 1, 1], [threads as u32, 1, 1], &[o as u32, i as u32]).unwrap();
+    let got = g.read_u32s(o, threads * (n + 8));
+    for gid in 0..threads {
+        let mut a: Vec<u32> = input[gid * n..][..n].to_vec();
+        let b: Vec<u32> = (0..8).map(|k| a[k].wrapping_mul(k as u32 + 3).wrapping_add(gid as u32)).collect();
+        for it in 0..(gid as u32 & 15) + 3 {
+            let t = a[0];
+            a.rotate_left(1);
+            a[n - 1] = t.wrapping_add(it.wrapping_mul(b[3]));
+        }
+        let want: Vec<u32> = a.into_iter().chain(b).collect();
+        assert_eq!(got[gid * (n + 8)..][..n + 8], want[..], "work-item {gid}");
+    }
+}
+
+#[test]
+fn opencl_pointer_offsets_structs_and_local_2d() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "typedef struct { char c; int i; float f; short s; } rec;
+        __kernel void k(__global int *o, __global const int *in, __global const rec *r) {
+            int gid = get_global_id(0), lid = get_local_id(0);
+            __global const int *q = in + 10;
+            __local int t[4][8];
+            t[lid / 8][lid % 8] = q[gid - 10] * 3;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            o[gid * 6 + 0] = t[3 - lid / 8][7 - lid % 8];
+            o[gid * 6 + 1] = q[-3] + (q + 5)[-7];
+            o[gid * 6 + 2] = r[gid].c;
+            o[gid * 6 + 3] = r[gid].i;
+            o[gid * 6 + 4] = (int)(r[gid].f * 2.0f);
+            o[gid * 6 + 5] = r[gid].s;
+        }";
+    let k = cl(src, None);
+    let n = 32usize;
+    let input: Vec<u32> = (0..n as u32).map(|v| v * 7 + 1).collect();
+    // struct layout: c@0, i@4, f@8, s@12, size 16
+    let mut recs = vec![0u8; 16 * n];
+    for g in 0..n {
+        let b = &mut recs[16 * g..16 * g + 16];
+        b[0] = (g as i8 - 16) as u8;
+        b[4..8].copy_from_slice(&(g as i32 * -1000).to_le_bytes());
+        b[8..12].copy_from_slice(&(g as f32 + 0.25).to_le_bytes());
+        b[12..14].copy_from_slice(&(-(g as i16) * 300).to_le_bytes());
+    }
+    let mut d = dev();
+    let (o, i, r) = (d.alloc(4 * 6 * n as u64), d.alloc(4 * n as u64), d.alloc(16 * n as u64));
+    d.write_u32s(i, &input);
+    d.write(r, &recs);
+    d.launch(&k, [1, 1, 1], [n as u32, 1, 1], &[o as u32, i as u32, r as u32]).unwrap();
+    let got = d.read_i32s(o, 6 * n);
+    for g in 0..n {
+        let mirror = 31 - g;
+        let want = [
+            input[mirror] as i32 * 3,
+            input[7] as i32 + input[8] as i32,
+            g as i32 - 16,
+            g as i32 * -1000,
+            ((g as f32 + 0.25) * 2.0) as i32,
+            -(g as i32) * 300,
+        ];
+        assert_eq!(got[6 * g..6 * g + 6], want, "work-item {g}");
+    }
+}

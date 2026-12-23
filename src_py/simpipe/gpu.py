@@ -15,6 +15,7 @@ NumPy arrays are accepted and returned when NumPy is installed.
 
 from __future__ import annotations
 
+import numbers
 import struct
 from typing import Any, List, Optional, Sequence, Tuple, Union
 
@@ -134,7 +135,9 @@ class Buffer:
         return self
 
     def read(self, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any:
-        n = self.count if n is None else n
+        n = self.count if n is None else int(n)
+        if not 0 <= n <= self.count:
+            raise ValueError(f"cannot read {n} values from a buffer of {self.count}")
         g = self.device._gpu
         vals = {"f32": g.read_f32, "u32": g.read_u32, "i32": g.read_i32}[self.dtype](self.addr, n)
         if numpy is not False:
@@ -178,10 +181,10 @@ class Device:
         if dtype is None:
             kind = getattr(getattr(values, "dtype", None), "kind", None)
             dtype = {"f": "f32", "u": "u32", "i": "i32"}.get(kind or "", None)
-            if dtype is None:
-                first = next(iter(values), 0.0)
-                dtype = "f32" if isinstance(first, float) else "i32"
         vals = values.tolist() if hasattr(values, "tolist") else list(values)
+        if dtype is None:
+            # Any float makes the buffer f32 (an int first must not truncate the rest).
+            dtype = "f32" if not vals or any(isinstance(v, float) for v in vals) else "i32"
         return self.alloc(len(vals), dtype).write(vals)
 
     def free_all(self) -> None:
@@ -195,15 +198,18 @@ class Device:
         """Launch ``kernel``; ``args`` may mix buffers, ints and floats."""
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
         params: List[int] = []
-        for a in args:
+        for i, a in enumerate(args):
             if isinstance(a, Buffer):
                 params.append(a.addr & 0xFFFFFFFF)
-            elif isinstance(a, float):
-                params.append(struct.unpack("<I", struct.pack("<f", a))[0])
-            elif isinstance(a, int):
-                params.append(a & 0xFFFFFFFF)
+            elif isinstance(a, numbers.Integral):  # int, bool, NumPy integers
+                v = int(a)
+                if not -(2**31) <= v < 2**32:
+                    raise ValueError(f"kernel argument {i} ({v}) does not fit in 32 bits")
+                params.append(v & 0xFFFFFFFF)
+            elif isinstance(a, numbers.Real):  # float, NumPy floats
+                params.append(struct.unpack("<I", struct.pack("<f", float(a)))[0])
             else:
-                raise TypeError(f"unsupported kernel argument {a!r}")
+                raise TypeError(f"unsupported kernel argument {i}: {a!r}")
         self.last_stats = GpuStats.from_json(self._gpu.launch(k._k, _dim3(grid), _dim3(block), params))
         return self.last_stats
 

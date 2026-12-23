@@ -63,6 +63,11 @@ impl Ty {
     }
 }
 
+/// `setp` comparison. With `.f32`, the plain comparisons are ordered (false
+/// when an operand is NaN) except `ne`, which is true for NaN as C's `!=`.
+/// The `u` forms are unordered (true when an operand is NaN), `num` is true
+/// when neither operand is NaN and `nan` when either is. The `u` forms,
+/// `num` and `nan` are float-only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cmp {
     Eq,
@@ -71,6 +76,41 @@ pub enum Cmp {
     Le,
     Gt,
     Ge,
+    Equ,
+    Neu,
+    Ltu,
+    Leu,
+    Gtu,
+    Geu,
+    Num,
+    Nan,
+}
+
+impl Cmp {
+    pub fn parse(s: &str) -> Option<Cmp> {
+        Some(match s {
+            "eq" => Cmp::Eq,
+            "ne" => Cmp::Ne,
+            "lt" => Cmp::Lt,
+            "le" => Cmp::Le,
+            "gt" => Cmp::Gt,
+            "ge" => Cmp::Ge,
+            "equ" => Cmp::Equ,
+            "neu" => Cmp::Neu,
+            "ltu" => Cmp::Ltu,
+            "leu" => Cmp::Leu,
+            "gtu" => Cmp::Gtu,
+            "geu" => Cmp::Geu,
+            "num" => Cmp::Num,
+            "nan" => Cmp::Nan,
+            _ => return None,
+        })
+    }
+
+    /// True for the comparisons that only exist for `.f32`.
+    pub fn float_only(self) -> bool {
+        matches!(self, Cmp::Equ | Cmp::Neu | Cmp::Ltu | Cmp::Leu | Cmp::Gtu | Cmp::Geu | Cmp::Num | Cmp::Nan)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

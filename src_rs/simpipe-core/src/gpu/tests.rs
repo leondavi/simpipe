@@ -1,5 +1,6 @@
 //! End-to-end tests of the SIMT GPU model (functional results and timing sanity).
 
+use super::isa::{Cmp, Opcode, Operand, Space, Sreg};
 use super::*;
 
 macro_rules! example {
@@ -975,4 +976,762 @@ fn mad_f32_is_fused() {
     let want = a.mul_add(b, c);
     assert!(want != 0.0);
     assert_eq!(g.read_f32s(d, 2), vec![want, want]);
+}
+
+/// Run `op d, a[, b[, c]]` on every row of `inputs` (one thread per row) and
+/// return the 32-bit results.
+fn run_op(op: &str, nsrc: usize, inputs: &[[u32; 3]]) -> Vec<u32> {
+    let n = inputs.len();
+    let srcs = ["r1", "r2", "r3"][..nsrc].join(", ");
+    let body = if op.starts_with("setp") {
+        format!("{op} p0, {srcs}\nselp.u32 r5, 1, 0, p0")
+    } else {
+        format!("{op} r5, {srcs}")
+    };
+    let src = format!(
+        "ld.param r0, [0]\nld.param r6, [1]\nmov r4, %tid.x\nmad.lo.u32 r4, %ctaid.x, %ntid.x, r4\n\
+         setp.ge.u32 p1, r4, r6\n@p1 exit\nmul.lo.u32 r4, r4, 16\nadd r4, r4, r0\n\
+         ld.global.u32 r1, [r4]\nld.global.u32 r2, [r4+4]\nld.global.u32 r3, [r4+8]\n{body}\nst.global.u32 [r4+12], r5\n"
+    );
+    let k = Gpu::assemble(&src).unwrap_or_else(|e| panic!("{op}: {e}"));
+    let mut g = gpu("edu-small");
+    let d = g.alloc(16 * n as u64);
+    let words: Vec<u32> = inputs.iter().flat_map(|r| [r[0], r[1], r[2], 0xdead_beef]).collect();
+    g.write_u32s(d, &words);
+    g.launch(&k, [(n as u32).div_ceil(64), 1, 1], [64, 1, 1], &[d as u32, n as u32]).unwrap();
+    g.read_u32s(d, 4 * n).chunks(4).map(|c| c[3]).collect()
+}
+
+#[test]
+fn sfu_results_are_portable_bit_patterns() {
+    // sin/cos/ex2/lg2 come from a portable implementation, not the host
+    // libm, so these bit patterns are the same on every platform. Each is
+    // also within 1 ulp of a double-precision reference.
+    let xs: [f32; 8] = [0.5, 1.0, -1.0, 3.0, 100.0, 1e-6, 12345.678, -2.5];
+    let want: [(&str, [u32; 8]); 4] = [
+        ("sin", [0x3ef57744, 0x3f576aa4, 0xbf576aa4, 0x3e1081c3, 0xbf01a12e, 0x358637bd, 0xbf344b08, 0xbf193578]),
+        ("cos", [0x3f60a940, 0x3f0a5140, 0x3f0a5140, 0xbf7d7026, 0x3f5cc0ee, 0x3f800000, 0x3f35be20, 0xbf4d17bf]),
+        ("ex2", [0x3fb504f3, 0x40000000, 0x3f000000, 0x41000000, 0x71800000, 0x3f800006, 0x7f800000, 0x3e3504f3]),
+        ("lg2", [0xbf800000, 0x00000000, 0x7fffffff, 0x3fcae00d, 0x40d49a78, 0xc19f73da, 0x415977ae, 0x7fffffff]),
+    ];
+    let rows: Vec<[u32; 3]> = xs.iter().map(|x| [x.to_bits(), 0, 0]).collect();
+    for (op, bits) in want {
+        let got = run_op(&format!("{op}.approx.f32"), 1, &rows);
+        assert_eq!(got, bits.to_vec(), "{op}: {got:08x?}");
+        for (i, &x) in xs.iter().enumerate() {
+            let x = x as f64;
+            let r = match op {
+                "sin" => x.sin(),
+                "cos" => x.cos(),
+                "ex2" => x.exp2(),
+                _ => x.log2(),
+            } as f32;
+            let g = f32::from_bits(got[i]);
+            if r.is_nan() || r.is_infinite() {
+                assert!(g.is_nan() == r.is_nan() && g == r || g.is_nan() && r.is_nan(), "{op}({x})");
+            } else {
+                assert!((g.to_bits() as i64 - r.to_bits() as i64).abs() <= 1, "{op}({x}): {g} vs {r}");
+            }
+        }
+    }
+    // Every f32 operation that produces a NaN returns the canonical NaN, and
+    // min/max order -0 below +0, whatever the host.
+    let (inf, nan) = (f32::INFINITY.to_bits(), f32::NAN.to_bits());
+    let neg_nan = nan | 0x8000_0000;
+    let rows = [[inf, inf, 0], [0, 0, 0], [neg_nan, 0, 0], [0x8000_0000, 0, 0], [0, 0x8000_0000, 0]];
+    assert_eq!(run_op("sub.f32", 2, &rows[..1]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("div.f32", 2, &rows[1..2]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("add.f32", 2, &rows[2..3]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("sqrt.f32", 1, &[[(-1.0f32).to_bits(), 0, 0]]), vec![0x7fff_ffff]);
+    assert_eq!(run_op("min.f32", 2, &rows[3..]), vec![0x8000_0000, 0x8000_0000]);
+    assert_eq!(run_op("max.f32", 2, &rows[3..]), vec![0, 0]);
+    assert_eq!(run_op("min.f32", 2, &[[neg_nan, neg_nan, 0]]), vec![0x7fff_ffff]);
+    // neg/abs only touch the sign bit, also of a NaN.
+    assert_eq!(run_op("neg.f32", 1, &rows[2..3]), vec![nan]);
+    assert_eq!(run_op("abs.f32", 1, &rows[2..3]), vec![nan]);
+}
+
+/// Independent reference for the documented semantics of the ALU/SFU
+/// instructions (see examples/gpu/README.md).
+fn isa_reference(op: &str, a: u32, b: u32, c: u32) -> u32 {
+    let (fa, fb, fc) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+    let canon = |x: f32| if x.is_nan() { 0x7fff_ffff } else { x.to_bits() };
+    let (sa, sb) = (a as i32, b as i32);
+    let unord = fa.is_nan() || fb.is_nan();
+    let fcmp = |ord: bool, unordered_result: bool| (if unord { unordered_result } else { ord }) as u32;
+    match op {
+        "add.u32" => a.wrapping_add(b),
+        "sub.s32" => a.wrapping_sub(b),
+        "mul.lo.u32" => a.wrapping_mul(b),
+        "mul.hi.u32" => ((a as u64 * b as u64) >> 32) as u32,
+        "mul.hi.s32" => ((sa as i64 * sb as i64) >> 32) as u32,
+        "mad.lo.s32" => a.wrapping_mul(b).wrapping_add(c),
+        "div.u32" => a.checked_div(b).unwrap_or(u32::MAX),
+        "div.s32" => {
+            if b == 0 {
+                u32::MAX
+            } else {
+                sa.wrapping_div(sb) as u32
+            }
+        }
+        "rem.u32" => a.checked_rem(b).unwrap_or(a),
+        "rem.s32" => {
+            if b == 0 {
+                a
+            } else {
+                sa.wrapping_rem(sb) as u32
+            }
+        }
+        "neg.s32" => sa.wrapping_neg() as u32,
+        "abs.s32" => sa.wrapping_abs() as u32,
+        "min.u32" => a.min(b),
+        "max.s32" => sa.max(sb) as u32,
+        "min.s32" => sa.min(sb) as u32,
+        "and.b32" => a & b,
+        "or.b32" => a | b,
+        "xor.b32" => a ^ b,
+        "not.b32" => !a,
+        "shl.b32" => {
+            if b >= 32 {
+                0
+            } else {
+                a << b
+            }
+        }
+        "shr.u32" => {
+            if b >= 32 {
+                0
+            } else {
+                a >> b
+            }
+        }
+        "shr.s32" => (sa >> b.min(31)) as u32,
+        "add.f32" => canon(fa + fb),
+        "sub.f32" => canon(fa - fb),
+        "mul.f32" => canon(fa * fb),
+        "div.f32" => canon(fa / fb),
+        "fma.rn.f32" | "mad.f32" => canon(fa.mul_add(fb, fc)),
+        "sqrt.f32" => canon(fa.sqrt()),
+        "rcp.f32" => canon(1.0 / fa),
+        "rsqrt.f32" => canon(1.0 / fa.sqrt()),
+        "setp.eq.u32" => (a == b) as u32,
+        "setp.ne.s32" => (a != b) as u32,
+        "setp.lt.u32" => (a < b) as u32,
+        "setp.lt.s32" => (sa < sb) as u32,
+        "setp.ge.s32" => (sa >= sb) as u32,
+        "setp.le.u32" => (a <= b) as u32,
+        "setp.gt.s32" => (sa > sb) as u32,
+        "setp.eq.f32" => fcmp(fa == fb, false),
+        "setp.ne.f32" => fcmp(fa != fb, true),
+        "setp.lt.f32" => fcmp(fa < fb, false),
+        "setp.le.f32" => fcmp(fa <= fb, false),
+        "setp.gt.f32" => fcmp(fa > fb, false),
+        "setp.ge.f32" => fcmp(fa >= fb, false),
+        "setp.equ.f32" => fcmp(fa == fb, true),
+        "setp.neu.f32" => fcmp(fa != fb, true),
+        "setp.ltu.f32" => fcmp(fa < fb, true),
+        "setp.leu.f32" => fcmp(fa <= fb, true),
+        "setp.gtu.f32" => fcmp(fa > fb, true),
+        "setp.geu.f32" => fcmp(fa >= fb, true),
+        "setp.num.f32" => !unord as u32,
+        "setp.nan.f32" => unord as u32,
+        // float -> int: truncate (or round), saturate, NaN -> 0
+        "cvt.s32.f32" => fa as i32 as u32,
+        "cvt.u32.f32" => fa as u32,
+        "cvt.rni.s32.f32" => fa.round_ties_even() as i32 as u32,
+        "cvt.rmi.s32.f32" => fa.floor() as i32 as u32,
+        "cvt.rpi.u32.f32" => fa.ceil() as u32,
+        "cvt.u8.f32" => fa as u8 as u32,
+        "cvt.s16.f32" => fa as i16 as i32 as u32,
+        "cvt.rni.f32.f32" => canon(fa.round_ties_even()),
+        "cvt.rzi.f32.f32" => canon(fa.trunc()),
+        "cvt.f32.s32" => (sa as f32).to_bits(),
+        "cvt.f32.u32" => (a as f32).to_bits(),
+        "cvt.f32.s8" => (a as u8 as i8 as f32).to_bits(),
+        "cvt.s32.s8" => a as u8 as i8 as i32 as u32,
+        "cvt.u32.u16" => a & 0xffff,
+        "cvt.u8.u32" => a & 0xff,
+        "cvt.s16.s32" => a as u16 as i16 as i32 as u32,
+        "cvt.u32.s16" => a as u16 as i16 as i32 as u32,
+        _ => panic!("no reference for {op}"),
+    }
+}
+
+#[test]
+fn isa_semantics_match_reference() {
+    let ints: [u32; 14] = [
+        0,
+        1,
+        2,
+        7,
+        31,
+        32,
+        33,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x8000_0001,
+        0xffff_ffff,
+        0xffff_fff9,
+        0x1_80ff,
+        0xdead_beef,
+    ];
+    let floats: Vec<u32> = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.5,
+        2.5,
+        3.5,
+        -2.5,
+        1e-40, // denormal
+        1e30,
+        -3e9,
+        4.3e9,
+        255.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MIN_POSITIVE,
+    ]
+    .iter()
+    .map(|x| x.to_bits())
+    .collect();
+    let int_ops: &[(&str, usize)] = &[
+        ("add.u32", 2),
+        ("sub.s32", 2),
+        ("mul.lo.u32", 2),
+        ("mul.hi.u32", 2),
+        ("mul.hi.s32", 2),
+        ("mad.lo.s32", 3),
+        ("div.u32", 2),
+        ("div.s32", 2),
+        ("rem.u32", 2),
+        ("rem.s32", 2),
+        ("neg.s32", 1),
+        ("abs.s32", 1),
+        ("min.u32", 2),
+        ("max.s32", 2),
+        ("min.s32", 2),
+        ("and.b32", 2),
+        ("or.b32", 2),
+        ("xor.b32", 2),
+        ("not.b32", 1),
+        ("shl.b32", 2),
+        ("shr.u32", 2),
+        ("shr.s32", 2),
+        ("setp.eq.u32", 2),
+        ("setp.ne.s32", 2),
+        ("setp.lt.u32", 2),
+        ("setp.lt.s32", 2),
+        ("setp.ge.s32", 2),
+        ("setp.le.u32", 2),
+        ("setp.gt.s32", 2),
+        ("cvt.f32.s32", 1),
+        ("cvt.f32.u32", 1),
+        ("cvt.f32.s8", 1),
+        ("cvt.s32.s8", 1),
+        ("cvt.u32.u16", 1),
+        ("cvt.u8.u32", 1),
+        ("cvt.s16.s32", 1),
+        ("cvt.u32.s16", 1),
+    ];
+    let float_ops: &[(&str, usize)] = &[
+        ("add.f32", 2),
+        ("sub.f32", 2),
+        ("mul.f32", 2),
+        ("div.f32", 2),
+        ("fma.rn.f32", 3),
+        ("mad.f32", 3),
+        ("sqrt.f32", 1),
+        ("rcp.f32", 1),
+        ("rsqrt.f32", 1),
+        ("setp.eq.f32", 2),
+        ("setp.ne.f32", 2),
+        ("setp.lt.f32", 2),
+        ("setp.le.f32", 2),
+        ("setp.gt.f32", 2),
+        ("setp.ge.f32", 2),
+        ("setp.equ.f32", 2),
+        ("setp.neu.f32", 2),
+        ("setp.ltu.f32", 2),
+        ("setp.leu.f32", 2),
+        ("setp.gtu.f32", 2),
+        ("setp.geu.f32", 2),
+        ("setp.num.f32", 2),
+        ("setp.nan.f32", 2),
+        ("cvt.s32.f32", 1),
+        ("cvt.u32.f32", 1),
+        ("cvt.rni.s32.f32", 1),
+        ("cvt.rmi.s32.f32", 1),
+        ("cvt.rpi.u32.f32", 1),
+        ("cvt.u8.f32", 1),
+        ("cvt.s16.f32", 1),
+        ("cvt.rni.f32.f32", 1),
+        ("cvt.rzi.f32.f32", 1),
+    ];
+    for (vals, ops) in [(&ints[..], int_ops), (&floats[..], float_ops)] {
+        // Every pair of values; the third operand cycles through the list.
+        let rows: Vec<[u32; 3]> = (0..vals.len() * vals.len())
+            .map(|i| [vals[i / vals.len()], vals[i % vals.len()], vals[(i * 7 + 3) % vals.len()]])
+            .collect();
+        for &(op, nsrc) in ops {
+            let got = run_op(op, nsrc, &rows);
+            for (r, g) in rows.iter().zip(&got) {
+                let want = isa_reference(op, r[0], r[1], r[2]);
+                assert_eq!(*g, want, "{op} {:#x} {:#x} {:#x}: got {g:#x}, want {want:#x}", r[0], r[1], r[2]);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// SIMT control flow vs. a scalar per-thread interpreter, on random
+// structured kernels (nested if/else, loops with data-dependent trip
+// counts, break/continue, early exits, guarded instructions, barriers).
+
+struct CfGen {
+    seed: u64,
+    out: String,
+    labels: u32,
+    sites: u32,
+}
+
+impl CfGen {
+    fn rnd(&mut self, n: u32) -> u32 {
+        lcg(&mut self.seed) % n
+    }
+    fn line(&mut self, s: &str) {
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+    fn label(&mut self) -> u32 {
+        self.labels += 1;
+        self.labels
+    }
+    /// Store the thread's data registers r0..r5 and a site marker.
+    fn store_state(&mut self, guard: &str) {
+        self.sites += 1;
+        for r in 0..6 {
+            self.line(&format!("{guard}st.global.u32 [r9+{}], r{r}", 4 * r));
+        }
+        let m = self.sites;
+        self.line(&format!("{guard}st.global.u32 [r9+24], {m}"));
+    }
+    /// A random condition into predicate `p`; returns the guard text.
+    fn cond(&mut self, p: u32) -> String {
+        let a = self.rnd(7);
+        let mask = [1, 3, 7, 0xf, 0x10, 0xff][self.rnd(6) as usize];
+        let k = self.rnd(mask + 1);
+        let cmp = ["eq", "ne", "lt", "ge"][self.rnd(4) as usize];
+        self.line(&format!("and r7, r{a}, {mask}"));
+        self.line(&format!("setp.{cmp}.u32 p{p}, r7, {k}"));
+        if self.rnd(2) == 0 {
+            format!("@p{p} ")
+        } else {
+            format!("@!p{p} ")
+        }
+    }
+    fn alu(&mut self, guard: &str) {
+        let d = self.rnd(6);
+        let a = self.rnd(7);
+        let ops = ["add", "sub", "mul.lo", "xor", "and", "or", "shl", "shr", "min", "max", "mad.lo"];
+        let op = ops[self.rnd(ops.len() as u32) as usize];
+        let b = if self.rnd(3) == 0 {
+            format!("{}", if op == "shl" || op == "shr" { self.rnd(40) } else { self.rnd(1000) })
+        } else {
+            format!("r{}", self.rnd(7))
+        };
+        if op == "mad.lo" {
+            let c = self.rnd(7);
+            self.line(&format!("{guard}mad.lo.u32 r{d}, r{a}, {b}, r{c}"));
+        } else {
+            self.line(&format!("{guard}{op}.u32 r{d}, r{a}, {b}"));
+        }
+    }
+    fn block(&mut self, depth: u32, loops: &[(u32, u32)], n: u32) {
+        for _ in 0..n {
+            self.stmt(depth, loops);
+        }
+    }
+    fn stmt(&mut self, depth: u32, loops: &[(u32, u32)]) {
+        let deep = depth >= 4;
+        match self.rnd(20) {
+            0..=6 => self.alu(""),
+            7 => {
+                let g = self.cond(0);
+                self.alu(&g);
+            }
+            8..=10 if !deep => {
+                // if / if-else
+                let g = self.cond(1);
+                let (le, lj) = (self.label(), self.label());
+                self.line(&format!("{g}bra L{le}"));
+                let n = 1 + self.rnd(3);
+                self.block(depth + 1, loops, n);
+                if self.rnd(2) == 0 {
+                    self.line(&format!("bra L{lj}"));
+                    self.line(&format!("L{le}:"));
+                    let n = 1 + self.rnd(3);
+                    self.block(depth + 1, loops, n);
+                    self.line(&format!("L{lj}:"));
+                } else {
+                    self.line(&format!("L{le}:"));
+                }
+            }
+            11 | 12 if !deep && loops.len() < 3 => {
+                // counted loop: counter = data & 7
+                let ctr = 10 + loops.len() as u32;
+                let (top, cont, end) = (self.label(), self.label(), self.label());
+                let a = self.rnd(7);
+                self.line(&format!("and r{ctr}, r{a}, 7"));
+                self.line(&format!("L{top}:"));
+                self.line(&format!("setp.eq.u32 p2, r{ctr}, 0"));
+                self.line(&format!("@p2 bra L{end}"));
+                let mut inner = loops.to_vec();
+                inner.push((cont, end));
+                let n = 1 + self.rnd(4);
+                self.block(depth + 1, &inner, n);
+                self.line(&format!("L{cont}:"));
+                self.line(&format!("sub.u32 r{ctr}, r{ctr}, 1"));
+                self.line(&format!("bra L{top}"));
+                self.line(&format!("L{end}:"));
+            }
+            13 | 14 if !loops.is_empty() => {
+                // break or continue of the innermost loop
+                let (cont, end) = *loops.last().unwrap();
+                let g = self.cond(3);
+                let t = if self.rnd(2) == 0 { cont } else { end };
+                self.line(&format!("{g}bra L{t}"));
+            }
+            15 => {
+                // early exit, branched or predicated
+                let g = self.cond(4);
+                if self.rnd(2) == 0 {
+                    let skip = self.label();
+                    let inv = if g.starts_with("@!") { g.replacen("@!", "@", 1) } else { g.replacen('@', "@!", 1) };
+                    self.line(&format!("{inv}bra L{skip}"));
+                    self.store_state("");
+                    self.line("exit");
+                    self.line(&format!("L{skip}:"));
+                } else {
+                    self.store_state(&g);
+                    self.line(&format!("{g}exit"));
+                }
+            }
+            16 => self.line("bar.sync"),
+            _ => self.alu(""),
+        }
+    }
+}
+
+fn gen_cf_kernel(seed: u64) -> String {
+    let mut g = CfGen { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, out: String::new(), labels: 0, sites: 0 };
+    g.line("ld.param r8, [0]\nld.param r7, [1]\nmov r6, %tid.x\nmad.lo.u32 r6, %ctaid.x, %ntid.x, r6");
+    g.line("shl r9, r6, 2\nadd r7, r7, r9\nld.global.u32 r0, [r7]\nshl r9, r6, 5\nadd r9, r9, r8");
+    g.line("mul.lo.u32 r1, r0, 2654435761\nxor r1, r1, r6\nshr.u32 r2, r0, 7\nadd r3, r6, 17\nmov r4, 0\nmov r5, 1");
+    let n = 4 + g.rnd(8);
+    g.block(0, &[], n);
+    g.store_state("");
+    g.out
+}
+
+/// Execute one thread of `k` sequentially.
+fn scalar_run(
+    k: &Kernel,
+    params: &[u32],
+    tid: u32,
+    ntid: u32,
+    ctaid: u32,
+    mem: &mut std::collections::HashMap<u32, u32>,
+) {
+    let mut r = [0u32; 256];
+    let mut p = [false; 8];
+    let mut pc = 0usize;
+    let val = |o: &Operand, r: &[u32; 256], p: &[bool; 8]| -> u32 {
+        match *o {
+            Operand::Reg(x) => r[x as usize],
+            Operand::Imm(v) => v,
+            Operand::Pred { idx, neg } => (p[idx as usize] != neg) as u32,
+            Operand::Sreg(s) => match s {
+                Sreg::Tid(0) => tid,
+                Sreg::Ntid(0) => ntid,
+                Sreg::Ctaid(0) => ctaid,
+                _ => panic!("sreg {s}"),
+            },
+            Operand::Mem { .. } | Operand::None => 0,
+        }
+    };
+    for _ in 0..1_000_000 {
+        let ins = &k.instrs[pc];
+        let on = ins.guard.map(|(g, neg)| p[g as usize] != neg).unwrap_or(true);
+        pc += 1;
+        if !on {
+            continue;
+        }
+        let a = val(&ins.srcs[0], &r, &p);
+        let b = val(&ins.srcs[1], &r, &p);
+        let c = val(&ins.srcs[2], &r, &p);
+        let res = match ins.op {
+            Opcode::Mov => a,
+            Opcode::Add => a.wrapping_add(b),
+            Opcode::Sub => a.wrapping_sub(b),
+            Opcode::Mul => a.wrapping_mul(b),
+            Opcode::Mad => a.wrapping_mul(b).wrapping_add(c),
+            Opcode::And => a & b,
+            Opcode::Or => a | b,
+            Opcode::Xor => a ^ b,
+            Opcode::Shl => a.checked_shl(b).unwrap_or(0),
+            Opcode::Shr => a.checked_shr(b).unwrap_or(0),
+            Opcode::Min => a.min(b),
+            Opcode::Max => a.max(b),
+            Opcode::Setp(cmp) => {
+                let t = match cmp {
+                    Cmp::Eq => a == b,
+                    Cmp::Ne => a != b,
+                    Cmp::Lt => a < b,
+                    Cmp::Ge => a >= b,
+                    _ => panic!("{cmp:?}"),
+                };
+                p[ins.dst_pred().unwrap() as usize] = t;
+                continue;
+            }
+            Opcode::Ld(Space::Param) => match ins.srcs[0] {
+                Operand::Mem { off, .. } => params[off as usize],
+                _ => unreachable!(),
+            },
+            Opcode::Ld(Space::Global) | Opcode::St(Space::Global) => {
+                let Operand::Mem { base, off } = ins.srcs[0] else { unreachable!() };
+                let addr = base.map(|x| r[x as usize]).unwrap_or(0).wrapping_add(off as u32);
+                if let Opcode::St(_) = ins.op {
+                    mem.insert(addr, b);
+                    continue;
+                }
+                *mem.get(&addr).unwrap_or(&0)
+            }
+            Opcode::Bra => {
+                pc = ins.target as usize;
+                continue;
+            }
+            Opcode::Exit => return,
+            Opcode::Bar | Opcode::Nop => continue,
+            o => panic!("scalar interpreter: {o:?}"),
+        };
+        r[ins.dst_reg().unwrap() as usize] = res;
+    }
+    panic!("thread {tid} did not terminate");
+}
+
+#[test]
+fn simt_random_control_flow_matches_scalar_interpreter() {
+    let mut cfgs: Vec<(String, GpuConfig)> =
+        ["edu-tiny", "edu-small"].iter().map(|p| (p.to_string(), preset(p).unwrap())).collect();
+    let mut wide = preset("edu-small").unwrap();
+    wide.warp_size = 64;
+    wide.max_warps_per_sm = 32;
+    cfgs.push(("warp64".into(), wide));
+    let (block, grid) = (72u32, 2u32); // partial last warp for every warp size
+    let n = block * grid;
+    let mut divergent = 0;
+    for seed in 0..150u64 {
+        let src = gen_cf_kernel(seed);
+        let k = Gpu::assemble(&src).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{src}"));
+        let mut s = seed + 1;
+        let input: Vec<u32> = (0..n).map(|_| lcg(&mut s)).collect();
+        // Reference: every thread on its own.
+        let (out_base, in_base) = (GLOBAL_BASE as u32, GLOBAL_BASE as u32 + (32 * n).div_ceil(256) * 256);
+        let mut mem = std::collections::HashMap::new();
+        for (i, v) in input.iter().enumerate() {
+            mem.insert(in_base + 4 * i as u32, *v);
+        }
+        for t in 0..n {
+            scalar_run(&k, &[out_base, in_base], t % block, block, t / block, &mut mem);
+        }
+        let want: Vec<u32> = (0..8 * n).map(|i| *mem.get(&(out_base + 4 * i)).unwrap_or(&0)).collect();
+        for (name, cfg) in &cfgs {
+            let mut g = Gpu::new(cfg.clone()).unwrap();
+            let out = g.alloc(32 * n as u64);
+            let inp = g.alloc(4 * n as u64);
+            assert_eq!((out as u32, inp as u32), (out_base, in_base));
+            g.write_u32s(inp, &input);
+            let st = g.launch(&k, [grid, 1, 1], [block, 1, 1], &[out as u32, inp as u32]).unwrap();
+            divergent += st.divergent_branches;
+            let got = g.read_u32s(out, 8 * n as usize);
+            if got != want {
+                let t = (0..n as usize).find(|&t| got[8 * t..8 * t + 8] != want[8 * t..8 * t + 8]).unwrap();
+                panic!(
+                    "seed {seed} on {name}: thread {t}: got {:x?} want {:x?}\n{}",
+                    &got[8 * t..8 * t + 8],
+                    &want[8 * t..8 * t + 8],
+                    k.disasm()
+                );
+            }
+        }
+    }
+    assert!(divergent > 1000, "the generator should produce divergent branches ({divergent})");
+}
+
+#[test]
+fn special_registers() {
+    // A 3-D block whose size is not a multiple of the warp size, in a 3-D grid.
+    let src = "ld.param r0, [0]
+        mov r1, %tid.x\nmov r2, %tid.y\nmov r3, %tid.z
+        mov r4, %ntid.x\nmov r5, %ntid.y\nmov r6, %ntid.z
+        mov r7, %ctaid.x\nmov r8, %ctaid.y\nmov r9, %ctaid.z
+        mov r10, %nctaid.x\nmov r11, %nctaid.y\nmov r12, %nctaid.z
+        mov r13, %laneid\nmov r14, %warpsize\nmov r15, %warpid\nmov r16, %smid\nmov r17, %clock
+        // linear block and thread index -> output slot of 20 words
+        mad.lo.u32 r20, r9, r11, r8\nmad.lo.u32 r20, r20, r10, r7
+        mad.lo.u32 r21, r3, r5, r2\nmad.lo.u32 r21, r21, r4, r1
+        mul.lo.u32 r22, r4, r5\nmul.lo.u32 r22, r22, r6\nmad.lo.u32 r20, r20, r22, r21
+        mul.lo.u32 r20, r20, 80\nadd r20, r20, r0
+        st.global.u32 [r20], r1\nst.global.u32 [r20+4], r2\nst.global.u32 [r20+8], r3
+        st.global.u32 [r20+12], r4\nst.global.u32 [r20+16], r5\nst.global.u32 [r20+20], r6
+        st.global.u32 [r20+24], r7\nst.global.u32 [r20+28], r8\nst.global.u32 [r20+32], r9
+        st.global.u32 [r20+36], r10\nst.global.u32 [r20+40], r11\nst.global.u32 [r20+44], r12
+        st.global.u32 [r20+48], r13\nst.global.u32 [r20+52], r14\nst.global.u32 [r20+56], r15
+        st.global.u32 [r20+60], r16\nst.global.u32 [r20+64], r17\nmov r18, %clock\nst.global.u32 [r20+68], r18";
+    let k = Gpu::assemble(src).unwrap();
+    for p in ["edu-tiny", "edu-small"] {
+        let mut g = gpu(p);
+        let (block, grid) = ([5u32, 3, 2], [2u32, 3, 2]);
+        let tpb = 30;
+        let nblocks = 12;
+        let d = g.alloc(80 * tpb * nblocks);
+        g.launch(&k, grid, block, &[d as u32]).unwrap();
+        let out = g.read_u32s(d, 20 * (tpb * nblocks) as usize);
+        let ws = g.cfg.warp_size;
+        for b in 0..nblocks as u32 {
+            for t in 0..tpb as u32 {
+                let o = &out[20 * (b * tpb as u32 + t) as usize..][..20];
+                let want = [t % 5, (t / 5) % 3, t / 15, 5, 3, 2, b % 2, (b / 2) % 3, b / 6, 2, 3, 2, t % ws, ws];
+                assert_eq!(o[..14], want, "{p} block {b} thread {t}");
+                assert!(o[14] < g.cfg.max_warps_per_sm && o[15] < g.cfg.num_sms, "{p}: warpid/smid {o:?}");
+                assert!(o[17] > o[16] && o[16] > 0, "{p}: %clock must advance: {} {}", o[16], o[17]);
+            }
+        }
+    }
+}
+
+#[test]
+fn shuffles_and_votes_with_inactive_lanes() {
+    // 20 threads in a 32-lane warp: lanes 20..31 do not exist. Inside the
+    // `if`, only even lanes are active. Shuffles from an inactive or
+    // out-of-range lane return the caller's own value; idx wraps modulo the
+    // warp size; votes only see active lanes.
+    let src = "ld.param r0, [0]
+        mov r1, %laneid
+        mul.lo.u32 r2, r1, 10            // value = 10 * lane
+        shl r3, r1, 5\nadd r3, r3, r0     // 8 words per lane
+        and r4, r1, 1\nsetp.eq.u32 p0, r4, 0
+        @!p0 bra SKIP
+        shfl.idx.b32 r5, r2, 35          // lane 3 (inactive: odd) -> own
+        shfl.idx.b32 r6, r2, 34          // lane 2 (active)
+        shfl.down.b32 r7, r2, 2          // lane+2 (active unless out of range)
+        shfl.up.b32 r8, r2, 1            // lane-1: odd, inactive -> own
+        shfl.bfly.b32 r9, r2, 2          // lane^2 (active)
+        setp.lt.u32 p1, r1, 8
+        vote.ballot.b32 r10, p1
+        vote.all.pred p2, p0\nselp.u32 r11, 1, 0, p2
+        vote.any.pred p3, !p0\nselp.u32 r12, 1, 0, p3
+        st.global.u32 [r3], r5\nst.global.u32 [r3+4], r6\nst.global.u32 [r3+8], r7
+        st.global.u32 [r3+12], r8\nst.global.u32 [r3+16], r9\nst.global.u32 [r3+20], r10
+        st.global.u32 [r3+24], r11\nst.global.u32 [r3+28], r12
+        SKIP:
+        vote.ballot.b32 r13, p0          // full warp again: 10 even lanes of 20
+        shfl.down.b32 r14, r2, 1         // lane 19 reads lane 20, which does not exist
+        @!p0 st.global.u32 [r3], r13\n@!p0 st.global.u32 [r3+4], r14";
+    let mut g = gpu("edu-small");
+    let d = g.alloc(32 * 20);
+    g.launch(&Gpu::assemble(src).unwrap(), [1, 1, 1], [20, 1, 1], &[d as u32]).unwrap();
+    let out = g.read_u32s(d, 8 * 20);
+    let evens = (0..20).filter(|l| l % 2 == 0).fold(0u32, |m, l| m | 1 << l);
+    for lane in 0..20u32 {
+        let o = &out[8 * lane as usize..][..8];
+        let v = |l: u32| 10 * l;
+        if lane % 2 == 0 {
+            let down = if lane + 2 < 20 { v(lane + 2) } else { v(lane) };
+            assert_eq!(o, [v(lane), v(2), down, v(lane), v(lane ^ 2), 0b1_0101_0101 & 0xff, 1, 0], "lane {lane}");
+        } else {
+            let down = if lane + 1 < 20 { v(lane + 1) } else { v(lane) };
+            assert_eq!(o[..2], [evens, down], "lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn narrow_loads_and_stores_extend_and_preserve_neighbours() {
+    for space in ["global", "shared"] {
+        let (setup, base, back) = if space == "global" {
+            ("", "mov r1, r0", "")
+        } else {
+            (
+                ".shared 16\nld.global.u32 r9, [r0]\nst.shared.u32 [0], r9\nld.global.u32 r9, [r0+4]\nst.shared.u32 [4], r9\n",
+                "mov r1, 0",
+                "ld.shared.u32 r9, [0]\nst.global.u32 [r0], r9\nld.shared.u32 r9, [4]\nst.global.u32 [r0+4], r9\n",
+            )
+        };
+        let src = format!(
+            "ld.param r0, [0]\n{setup}{base}
+             ld.{space}.u8 r2, [r1+1]\nld.{space}.s8 r3, [r1+1]\nld.{space}.u16 r4, [r1+2]\nld.{space}.s16 r5, [r1+2]
+             ld.{space}.s8 r6, [r1+0]\nld.{space}.u32 r7, [r1+4]
+             st.{space}.u8 [r1+5], 0x1ab\nst.{space}.s16 [r1+6], -2
+             {back}st.global.u32 [r0+8], r2\nst.global.u32 [r0+12], r3\nst.global.u32 [r0+16], r4
+             st.global.u32 [r0+20], r5\nst.global.u32 [r0+24], r6\nst.global.u32 [r0+28], r7"
+        );
+        let mut g = gpu("edu-small");
+        let d = g.alloc(32);
+        g.write(d, &[0x7f, 0x80, 0xfe, 0xff, 0x11, 0x22, 0x33, 0x44]);
+        g.launch(&Gpu::assemble(&src).unwrap(), [1, 1, 1], [1, 1, 1], &[d as u32]).unwrap();
+        let o = g.read_u32s(d, 8);
+        assert_eq!(o[1], 0xfffe_ab11, "{space}: narrow stores must keep the other bytes");
+        assert_eq!(o[2..], [0x80, 0xffff_ff80, 0xfffe, 0xffff_fffe, 0x7f, 0x4433_2211], "{space}");
+    }
+    // Shared memory is bounded by `.shared`; a negative offset wraps around
+    // the 32-bit address space and is out of bounds too.
+    let mut g = gpu("edu-small");
+    for (ld, ok) in [
+        ("ld.shared.u32 r1, [12]", true),
+        ("ld.shared.u32 r1, [16]", false),
+        ("ld.shared.u8 r1, [15]", true),
+        ("mov r2, 0\nld.shared.u8 r1, [r2-1]", false),
+    ] {
+        let k = Gpu::assemble(&format!(".shared 16\n{ld}")).unwrap();
+        let r = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]);
+        assert_eq!(r.is_ok(), ok, "{ld}: {r:?}");
+        if !ok {
+            assert!(r.unwrap_err().to_string().contains("out-of-bounds shared"));
+        }
+    }
+}
+
+#[test]
+fn global_atomics_under_contention_across_sms() {
+    // Every thread of 64 blocks takes a ticket from one counter and adds to
+    // a second; the tickets are a permutation, and the result does not
+    // depend on the number of host threads simulating the SMs.
+    let src = "ld.param r0, [0]\nld.param r1, [1]
+        mov r2, %tid.x\nmad.lo.u32 r2, %ctaid.x, %ntid.x, r2
+        atom.global.add.u32 r3, [r0], 1
+        atom.global.add.u32 r4, [r0+4], r2
+        atom.global.max.s32 r5, [r0+8], r2
+        atom.global.exch.b32 r6, [r0+12], r2
+        shl r7, r2, 2\nadd r7, r7, r1\nst.global.u32 [r7], r3";
+    let k = Gpu::assemble(src).unwrap();
+    let n = 64 * 128u32;
+    let mut results = vec![];
+    for threads in [1, 2, 4] {
+        let mut cfg = preset("research-medium").unwrap();
+        cfg.host_threads = threads;
+        let mut g = Gpu::new(cfg).unwrap();
+        let (c, t) = (g.alloc(16), g.alloc(4 * n as u64));
+        g.launch(&k, [64, 1, 1], [128, 1, 1], &[c as u32, t as u32]).unwrap();
+        let cnt = g.read_u32s(c, 4);
+        let mut tickets = g.read_u32s(t, n as usize);
+        assert_eq!(cnt[..3], [n, (0..n).sum::<u32>(), n - 1]);
+        assert!(cnt[3] < n);
+        results.push((cnt.clone(), tickets.clone()));
+        tickets.sort_unstable();
+        assert!(tickets.iter().enumerate().all(|(i, &v)| v == i as u32), "tickets are a permutation");
+    }
+    assert!(results.windows(2).all(|w| w[0] == w[1]), "independent of host threads");
 }
