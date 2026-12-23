@@ -301,8 +301,15 @@
       var p = video.play();
       if (p && p.catch) p.catch(function () {});
     });
-    video.addEventListener("play", function () { play.hidden = true; });
-    video.addEventListener("ended", function () { play.hidden = false; });
+    // Hide the overlay while the video plays; bring it back when paused or ended.
+    function setOverlay(show) {
+      play.hidden = !show;
+      fig.classList.toggle("is-playing", !show);
+    }
+    video.addEventListener("play", function () { setOverlay(false); });
+    video.addEventListener("playing", function () { setOverlay(false); });
+    video.addEventListener("pause", function () { if (!video.seeking) setOverlay(true); });
+    video.addEventListener("ended", function () { setOverlay(true); });
 
     function markMissing() {
       if (missing) return;

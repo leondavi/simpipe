@@ -380,6 +380,9 @@ strong { color: var(--text); font-weight: 650; }
 }
 .video__play:hover { transform: translate(-50%, -50%) scale(1.06); box-shadow: 0 0 0 14px rgba(94, 234, 212, .22), 0 20px 50px -10px rgba(0,0,0,.6); }
 .video__play .icon { width: 34px; height: 34px; margin-left: 4px; }
+/* The overlay sets its own display, so `hidden` must be enforced explicitly. */
+.video__play[hidden],
+.video.is-playing .video__play { display: none; }
 .video__pending {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px;
   background: #0d121b; border-top: 1px solid rgba(255,255,255,0.1);
