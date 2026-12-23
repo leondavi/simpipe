@@ -65,6 +65,8 @@ CPU: dict[str, tuple[str, str, str]] = {
     "bpred.history_bits": ("int", "Global history length in bits (gshare, tournament).", "8 to 20"),
     "bpred.btb_entries": ("int", "Branch-target-buffer entries.", "512 to 16384"),
     "bpred.btb_assoc": ("int", "BTB associativity.", "1 to 8"),
+    "bpred.btb_l0_entries": ("int", "Entries of a small fully associative level-0 BTB caching the most recent taken branches; its hits redirect fetch with no bubble. 0 = no level 0.", "0 to 128"),
+    "bpred.btb_bubble": ("int", "Fetch bubble cycles after a correctly predicted taken branch whose target comes from the main BTB (a level-0 miss). 0 = every BTB hit is bubble-free.", "0 to 3"),
     "bpred.ras_entries": ("int", "Return-address-stack entries.", "8 to 64"),
     "bpred.indirect_bits": ("int", "log2 of indirect-target predictor entries (path history).", "8 to 12"),
     "bpred.tage_tables": ("int", "TAGE: number of tagged tables.", "4 to 12"),

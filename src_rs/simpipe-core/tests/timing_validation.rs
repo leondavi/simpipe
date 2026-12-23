@@ -1257,3 +1257,39 @@ fn ooo_preset_load_to_use_latency() {
         assert!((per_load - want).abs() < 0.05, "{name}: load-to-use {per_load} cycles, expected {want}");
     }
 }
+
+/// A loop of `n` direct jumps, each in its own 8-byte slot (n + 1 taken
+/// branches per iteration with the back-edge).
+fn jump_chain(n: usize, iters: u32) -> String {
+    // The counter update leads, so no instruction waits on its neighbour.
+    let mut s = format!(".text\n_start:\n  li t6, {iters}\nloop:\n  addi t6, t6, -1\n");
+    for i in 0..n {
+        s.push_str(&format!("  j k{i}\n  .word 0\nk{i}:\n"));
+    }
+    s + "  bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n"
+}
+
+/// Two-level BTB timing: taken branches that fit the level-0 BTB follow one
+/// per cycle; beyond its capacity (LRU, cyclic access) every taken branch
+/// waits `btb_bubble` extra cycles. `ideal` never pays a bubble.
+#[test]
+fn level0_btb_capacity_and_main_btb_bubble() {
+    for (model, base) in [("ooo", "ooo-medium"), ("inorder", "inorder-dual")] {
+        for bubble in [1u32, 2] {
+            let mut cfg = perfect(base);
+            cfg.bpred.btb_l0_entries = 16;
+            cfg.bpred.btb_bubble = bubble;
+            let per_taken = |n: usize| {
+                let c = |it| run(cfg.clone(), &jump_chain(n, it)).cycles as f64;
+                (c(600) - c(200)) / 400.0 / (n + 1) as f64
+            };
+            let fits = per_taken(8);
+            let spills = per_taken(64);
+            assert!((fits - 1.0).abs() < 0.05, "{model} bubble {bubble}: {fits} cycles per taken branch within L0");
+            let want = 1.0 + bubble as f64;
+            assert!((spills - want).abs() < 0.05, "{model} bubble {bubble}: {spills} cycles per taken branch beyond L0");
+        }
+    }
+    let st = run(preset("ideal").unwrap(), &jump_chain(300, 20));
+    assert_eq!(st.cores[0].bpred.btb_bubbles, 0, "ideal has no BTB bubbles");
+}

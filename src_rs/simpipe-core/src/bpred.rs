@@ -46,6 +46,13 @@ pub struct BpredConfig {
     pub history_bits: u32,
     pub btb_entries: u32,
     pub btb_assoc: u32,
+    /// Entries of a small fully associative level-0 BTB holding the most
+    /// recent taken branches. Its hits redirect fetch with no bubble.
+    pub btb_l0_entries: u32,
+    /// Fetch bubble cycles after a correctly predicted taken branch whose
+    /// target comes from the main BTB (a level-0 miss). 0 = every BTB hit
+    /// is bubble-free.
+    pub btb_bubble: u32,
     pub ras_entries: u32,
     /// log2 of indirect-target predictor entries.
     pub indirect_bits: u32,
@@ -77,6 +84,8 @@ impl Default for BpredConfig {
             history_bits: 16,
             btb_entries: 4096,
             btb_assoc: 4,
+            btb_l0_entries: 0,
+            btb_bubble: 0,
             ras_entries: 32,
             indirect_bits: 10,
             tage_tables: 7,
@@ -110,6 +119,9 @@ pub struct BpredStats {
     pub btb_misses: u64,
     pub decode_redirects: u64,
     pub mispredicts: u64,
+    /// Correctly predicted taken branches that paid the main-BTB bubble.
+    #[serde(default)]
+    pub btb_bubbles: u64,
 }
 
 impl BpredStats {
@@ -481,6 +493,8 @@ pub struct BranchUnit {
     btb_sets: usize,
     btb_ways: usize,
     btb_clock: u32,
+    /// Level-0 BTB: (branch PC, last use), most recent taken branches.
+    l0: Vec<(Addr, u32)>,
     ras: Vec<Ras>,
     indirect: Vec<(Addr, Addr)>,
     path_hist: u64,
@@ -508,6 +522,7 @@ impl BranchUnit {
             btb_sets: sets,
             btb_ways: ways,
             btb_clock: 0,
+            l0: Vec::with_capacity(cfg.btb_l0_entries as usize),
             ras: vec![Ras::new(cfg.ras_entries as usize)],
             indirect: vec![(Addr::MAX, 0); 1 << cfg.indirect_bits.clamp(2, 20)],
             path_hist: 0,
@@ -624,6 +639,26 @@ impl BranchUnit {
         self.btb[victim] = BtbEntry { tag: pc, target, lru: clock };
     }
 
+    /// Look up and update the level-0 BTB for a taken branch; true on a hit.
+    fn l0_access(&mut self, pc: Addr) -> bool {
+        let cap = self.cfg.btb_l0_entries as usize;
+        if cap == 0 {
+            return false;
+        }
+        let clock = self.btb_clock;
+        if let Some(e) = self.l0.iter_mut().find(|e| e.0 == pc) {
+            e.1 = clock;
+            return true;
+        }
+        if self.l0.len() < cap {
+            self.l0.push((pc, clock));
+        } else {
+            let v = (0..self.l0.len()).max_by_key(|&i| clock.wrapping_sub(self.l0[i].1)).unwrap();
+            self.l0[v] = (pc, clock);
+        }
+        false
+    }
+
     /// Predict a control-flow micro-op of hardware thread `tid` at fetch.
     /// `ret` is the return address a call pushes. The tables are trained at
     /// once or, with `update_at = commit`, by [`BranchUnit::commit`].
@@ -733,7 +768,15 @@ impl BranchUnit {
         if info.kind.is_call() {
             self.ras[tid].push(ret);
         }
+        let mut bubble = 0;
         if info.taken {
+            // Taken branches found only in the main BTB redirect fetch a
+            // few cycles late; the level-0 BTB caches the recent ones.
+            let l0_hit = self.l0_access(pc);
+            if outcome == Outcome::Correct && !l0_hit && self.cfg.btb_bubble > 0 {
+                bubble = self.cfg.btb_bubble;
+                self.stats.btb_bubbles += 1;
+            }
             self.btb_insert(pc, info.target);
         }
         if info.kind == BranchKind::Cond {
@@ -752,7 +795,7 @@ impl BranchUnit {
             Outcome::DecodeRedirect => self.stats.decode_redirects += 1,
             Outcome::Correct => {}
         }
-        Prediction { outcome, bubble: 0 }
+        Prediction { outcome, bubble }
     }
 }
 

@@ -395,8 +395,9 @@ impl InOrderCore {
                 let mut mispredicted = false;
                 if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
-                        let o = if self.cfg.branch_prediction {
-                            self.bpred.predict(t, u.pc, u.pc + u.inst_bytes as u64, &b).outcome
+                        let (o, bubble) = if self.cfg.branch_prediction {
+                            let p = self.bpred.predict(t, u.pc, u.pc + u.inst_bytes as u64, &b);
+                            (p.outcome, p.bubble)
                         } else {
                             self.bpred.stats.branches += 1;
                             if b.kind == BranchKind::Cond {
@@ -407,9 +408,9 @@ impl InOrderCore {
                                 if b.kind == BranchKind::Cond {
                                     self.bpred.stats.cond_mispredicts += 1;
                                 }
-                                Outcome::Mispredict
+                                (Outcome::Mispredict, 0)
                             } else {
-                                Outcome::Correct
+                                (Outcome::Correct, 0)
                             }
                         };
                         match o {
@@ -419,12 +420,17 @@ impl InOrderCore {
                                 stop = true;
                             }
                             Outcome::DecodeRedirect => {
-                                th.fetch_stall_until = ready + 1;
+                                // Redirected at decode: a frontend bubble,
+                                // not a misprediction.
+                                th.fetch_busy_until = th.fetch_busy_until.max(ready + 1);
                                 stop = true;
                             }
                             Outcome::Correct => {
                                 if b.taken {
                                     stop = true;
+                                    // Target from the main BTB: the next
+                                    // fetch starts `bubble` cycles late.
+                                    th.fetch_busy_until = th.fetch_busy_until.max(now + 1 + bubble as u64);
                                 }
                             }
                         }

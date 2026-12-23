@@ -398,6 +398,11 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             // store-to-load forwarding is no slower than an L1D hit.
             c.mem.l1d.hit_latency = 3;
             c.ooo.store_forward_latency = 3;
+            // Cortex-A76 BTBs: a 16-entry nanoBTB redirects with no bubble;
+            // the 64-entry microBTB and 6K-entry main BTB are slower (AnandTech,
+            // "Arm's Cortex-A76 CPU Unveiled", 2018). One bubble models both.
+            c.bpred.btb_l0_entries = 16;
+            c.bpred.btb_bubble = 1;
         }
         "ooo-small" => {
             c.ooo = OooConfig {
@@ -419,6 +424,12 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 ..OooConfig::default()
             };
             c.bpred.kind = DirKind::Gshare;
+            // Efficiency-class BTBs: 32 entries with zero-bubble taken
+            // branches, then one taken branch every three cycles (SiFive P550,
+            // Chips and Cheese 2025; Cortex-A55 behaves alike beyond its
+            // 48-entry micro-BTB).
+            c.bpred.btb_l0_entries = 32;
+            c.bpred.btb_bubble = 2;
             c.mem.l2.as_mut().unwrap().size_kb = 256;
             c.mem.l3 = None;
         }
@@ -449,6 +460,11 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             c.bpred.tage_table_bits = 11;
             c.bpred.tage_max_history = 640;
             c.bpred.btb_entries = 8192;
+            // Golden Cove handles about 128 taken branches back to back; a
+            // miss there that hits the next BTB level costs one cycle
+            // (Chips and Cheese, "Popping the Hood on Golden Cove", 2021).
+            c.bpred.btb_l0_entries = 128;
+            c.bpred.btb_bubble = 1;
             c.mem.l1d.size_kb = 48;
             c.mem.l1d.assoc = 12;
             // Modern big-core class: 5-cycle load-to-use (1 AGU cycle + 4-cycle L1D).
@@ -511,6 +527,11 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             // (1 AGU cycle + 2-cycle L1D).
             c.mem.l1d.hit_latency = 2;
             c.bpred.kind = DirKind::Gshare;
+            // Cortex-A55: a 48-entry micro-BTB gives zero-bubble taken
+            // branches, others take 3 cycles (Chips and Cheese, "Arm's
+            // Cortex A55", 2024). The fetch queue hides most of these bubbles.
+            c.bpred.btb_l0_entries = 48;
+            c.bpred.btb_bubble = 2;
             c.mem.l3 = None;
         }
         "simpipe-mt" => {

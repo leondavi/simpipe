@@ -1,7 +1,8 @@
 //! Out-of-order superscalar core model.
 //!
-//! Pipeline: fetch (BTB/direction/RAS/indirect prediction, L1I, fetch
-//! blocks, taken-branch limits) → decode pipe (fixed latency) → rename /
+//! Pipeline: fetch (two-level BTB with a bubble for main-BTB targets,
+//! direction/RAS/indirect prediction, L1I, fetch blocks, taken-branch
+//! limits) → decode pipe (fixed latency) → rename /
 //! dispatch (ROB, unified issue queue, load/store queues, physical register
 //! pressure, serialization) → issue/select (oldest-first, functional-unit
 //! pools with latency/initiation interval) → execute (memory disambiguation
@@ -18,8 +19,9 @@
 //! execution; consumers of a load wake exactly when its data arrives (no
 //! load-hit speculation or replay); a store issues once both its address and
 //! its data are ready (no split store-address / store-data micro-ops); the
-//! branch predictor is trained with the outcome at fetch; taken branches that
-//! hit in the BTB cost no fetch bubble; functional units are pools without
+//! branch predictor and the fetch unit are coupled (no fetch target queue
+//! running ahead; the fetch buffer hides frontend bubbles); functional units
+//! are pools without
 //! issue ports, and a non-pipelined operation (divide, square root) blocks
 //! its whole unit; a load may issue in the same cycle as the older store it
 //! waits for.
@@ -1114,12 +1116,15 @@ impl OooCore {
                 let replayed = self.replay_flags.pop_front();
                 if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
-                        let o = match replayed {
-                            Some(true) => Outcome::Mispredict,
-                            Some(false) => Outcome::Correct,
+                        // A replayed branch keeps its outcome; its BTB bubble
+                        // is not charged again.
+                        let (o, bubble) = match replayed {
+                            Some(true) => (Outcome::Mispredict, 0),
+                            Some(false) => (Outcome::Correct, 0),
                             None => {
                                 let ret = u.pc + u.inst_bytes as u64;
-                                self.bpred.predict(0, u.pc, ret, &b).outcome
+                                let p = self.bpred.predict(0, u.pc, ret, &b);
+                                (p.outcome, p.bubble)
                             }
                         };
                         match o {
@@ -1133,7 +1138,12 @@ impl OooCore {
                                 stop = true;
                             }
                             Outcome::Correct => {
-                                if b.taken {
+                                if bubble > 0 {
+                                    // Target from the main BTB: fetch resumes
+                                    // `bubble` cycles later.
+                                    self.fetch_stall_until = now + 1 + bubble as u64;
+                                    stop = true;
+                                } else if b.taken {
                                     cur_block = u64::MAX;
                                 }
                             }
