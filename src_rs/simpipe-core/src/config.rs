@@ -136,7 +136,10 @@ impl Default for OooConfig {
             store_drain_width: 1,
             int_phys_regs: 180,
             fp_phys_regs: 160,
-            mispredict_penalty: 3,
+            // With the 5-stage frontend, a mispredicted branch's successor
+            // is fetched 11 cycles after the branch (Cortex-A76: 11 cycles,
+            // Arm; LLVM's Neoverse N1 model, copied from the A76, uses 11).
+            mispredict_penalty: 4,
             decode_redirect_penalty: 2,
             mem_dep: MemDepPolicy::StoreSets,
             // Store-to-load forwarding latency after address generation; about
@@ -409,6 +412,7 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_width: 2,
                 fetch_block_bytes: 16,
                 fetch_buffer: 16,
+                // 4 + 4 + 2 = 10-cycle mispredict loop (Silvermont: 10, LLVM).
                 frontend_latency: 4,
                 rename_width: 2,
                 issue_width: 3,
@@ -439,7 +443,12 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_block_bytes: 64,
                 max_taken_per_cycle: 2,
                 fetch_buffer: 64,
-                frontend_latency: 6,
+                // Deep x86-class frontend (fetch, predecode, decode, micro-op
+                // queue, allocate): with a 5-cycle redirect the successor of a
+                // mispredicted branch is fetched 17 cycles later (Golden Cove
+                // best case per Intel, AnandTech 2021).
+                frontend_latency: 10,
+                mispredict_penalty: 5,
                 rename_width: 6,
                 issue_width: 10,
                 commit_width: 8,
@@ -505,7 +514,9 @@ pub fn preset(name: &str) -> Option<SimConfig> {
         }
         "inorder-scalar" => {
             c.model = CoreModel::InOrder;
-            c.inorder = InOrderConfig { fetch_width: 1, ..InOrderConfig::default() };
+            // Branches resolve in EX and the target is fetched next: a
+            // 2-cycle misprediction bubble.
+            c.inorder = InOrderConfig { fetch_width: 1, branch_resolve_stage: 1, ..InOrderConfig::default() };
             // Classic 5-stage pipeline: address in EX, data in MEM, forwarded
             // to EX: a 2-cycle load-to-use (1 AGU cycle + 1-cycle L1D).
             c.mem.l1d.hit_latency = 1;
@@ -520,6 +531,10 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_queue: 16,
                 issue_width: 2,
                 execute_stages: 5,
+                // 6 lost fetch cycles per misprediction: SiFive U74 4 to 6
+                // (U74 manual, 3.2.6), Cortex-A55 8 (LLVM's A55 model).
+                branch_resolve_stage: 3,
+                mispredict_penalty: 3,
                 fus: default_fus(2, 1, 1, 1, 1),
                 ..InOrderConfig::default()
             };

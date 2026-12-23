@@ -1034,7 +1034,10 @@ fn inorder_store_buffer_forwards_covering_loads() {
     let setup = "  li s1, 0x40000000\n  li s2, 4096";
     let n = 400u64;
     for name in ["inorder-scalar", "inorder-dual"] {
-        let cfg = preset(name).unwrap();
+        let mut cfg = preset(name).unwrap();
+        // Without the stride prefetcher, whose timeliness on the page-stride
+        // loads depends on the pipeline's phase, every load really misses.
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
         let l2u = 1.0 + cfg.mem.l1d.hit_latency as f64;
         // Each store misses to DRAM (a new page every iteration).
         let full = run(
@@ -1292,4 +1295,35 @@ fn level0_btb_capacity_and_main_btb_bubble() {
     }
     let st = run(preset("ideal").unwrap(), &jump_chain(300, 20));
     assert_eq!(st.cores[0].bpred.btb_bubbles, 0, "ideal has no BTB bubbles");
+}
+
+/// Minimum misprediction cost: with a static not-taken predictor every taken
+/// branch mispredicts, and the loop `beq x0, x0` + `addi` + `bnez` takes
+/// 2 * P + 1 cycles per iteration, P being the cycles from fetching a
+/// mispredicted branch to fetching its correct successor (the `bnez` waits
+/// one cycle for the `addi`). P is pinned to each preset's core class:
+/// Silvermont 10 (LLVM scheduling model), Cortex-A76 11 (Arm), Golden Cove
+/// 17 (Intel, best case), and for in-order cores P - 1 lost fetch cycles:
+/// 2 for a classic 5-stage pipeline resolving in EX, 6 for the
+/// Cortex-A55 / SiFive U74 class (A55 8 in LLVM's model; U74 4 to 6 in its
+/// manual).
+#[test]
+fn mispredict_cost_matches_core_class() {
+    let src = |iters| looped("  beq x0, x0, 1f\n1:\n", iters, "");
+    for (name, want) in
+        [("ooo-small", 10.0), ("ooo-medium", 11.0), ("ooo-large", 17.0), ("inorder-scalar", 3.0), ("inorder-dual", 7.0)]
+    {
+        let mut cfg = perfect(name);
+        cfg.bpred.kind = DirKind::StaticNotTaken;
+        let c = |it| run(cfg.clone(), &src(it)).cycles as f64;
+        let period = ((c(3000) - c(1000)) / 2000.0 - 1.0) / 2.0;
+        let model = match cfg.model {
+            CoreModel::Ooo => cfg.ooo.frontend_latency + cfg.ooo.mispredict_penalty + 2,
+            CoreModel::InOrder => {
+                cfg.inorder.fetch_delay + cfg.inorder.branch_resolve_stage + cfg.inorder.mispredict_penalty + 1
+            }
+        } as f64;
+        assert!((period - model).abs() < 0.01, "{name}: mispredict period {period}, parameters give {model}");
+        assert!((period - want).abs() < 0.01, "{name}: mispredict period {period}, core class {want}");
+    }
 }
