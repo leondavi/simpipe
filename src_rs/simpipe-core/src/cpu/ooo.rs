@@ -442,6 +442,9 @@ impl OooCore {
                 // Counted at commit so squashed executions are excluded.
                 self.stats.loads += 1;
                 self.load_lat_acc += e.mem_lat as u64;
+                if e.fwd_from != NONE {
+                    self.stats.store_forwards += 1;
+                }
             }
             if uop.is_store() {
                 self.stats.stores += 1;
@@ -570,7 +573,6 @@ impl OooCore {
                 OpClass::Load => {
                     let m = uop.mem.unwrap();
                     if fwd != NONE {
-                        self.stats.store_forwards += 1;
                         // Forwarding from the store queue takes about as long as
                         // an L1 hit, and cannot finish before the store data
                         // exists.

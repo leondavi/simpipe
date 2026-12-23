@@ -413,7 +413,8 @@ fn inorder_mt_threads_do_not_block_each_other() {
 
 fn stats_fingerprint(st: &SimStats) -> String {
     let c = &st.cores[0];
-    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores)).unwrap()
+    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores, c.store_forwards))
+        .unwrap()
 }
 
 #[test]
@@ -460,7 +461,12 @@ _start:
     li a7, 93
     ecall
 "#;
-    for (name, src) in [("store stream", store_stream), ("miss chain", MISS_CHAIN), ("branchy", branchy)] {
+    for (name, src) in [
+        ("store stream", store_stream),
+        ("miss chain", MISS_CHAIN),
+        ("branchy", branchy),
+        ("violations", &violations()),
+    ] {
         for p in ["ooo-medium", "inorder-dual"] {
             let cfg = preset(p).unwrap();
             let skip = run(cfg.clone(), src);
@@ -814,6 +820,13 @@ fn gpu_streaming_copy_scales_with_size() {
 // Regression tests for the out-of-order core validation.
 // ---------------------------------------------------------------------------
 
+/// Twenty static store/load pairs that each violate once before the store
+/// sets learn them, with a forwarded load younger than every violating load.
+fn violations() -> String {
+    let pair = "  div t2, t3, t4\n  add t5, sp, t2\n  sd a1, 0(t5)\n  ld a2, 0(sp)\n  sd a3, 8(sp)\n  ld a4, 8(sp)\n";
+    looped(&pair.repeat(20), 50, "  addi sp, sp, -64\n  li t3, 0\n  li t4, 1")
+}
+
 /// Independent ALU operations on a wide back end with a minimal fetch
 /// buffer: instructions in flight through the frontend pipeline occupy its
 /// latches, not the fetch buffer, so throughput is the fetch width.
@@ -832,4 +845,17 @@ fn ooo_fetch_buffer_excludes_the_frontend_pipeline() {
     let per_iter = |n: u32| run(cfg.clone(), &looped(&body, n, "")).cycles as f64;
     let ipc = 66.0 * 1000.0 / (per_iter(1500) - per_iter(500));
     assert!((ipc - 4.0).abs() < 0.02, "ipc {ipc}, expected the fetch width (4)");
+}
+
+/// Store forwards are counted for committed loads only: loads squashed by a
+/// memory-order violation and re-executed used to be counted twice.
+#[test]
+fn store_forwards_are_counted_at_commit() {
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.ooo.mem_dep = MemDepPolicy::StoreSets;
+    let st = run(cfg, &violations());
+    let c = &st.cores[0];
+    assert!(c.stalls.memory_order_violations >= 20, "violations {}", c.stalls.memory_order_violations);
+    assert!(c.store_forwards <= c.loads, "forwards {} > committed loads {}", c.store_forwards, c.loads);
+    assert!(c.store_forwards >= c.loads * 9 / 10, "forwards {} of {} loads", c.store_forwards, c.loads);
 }
