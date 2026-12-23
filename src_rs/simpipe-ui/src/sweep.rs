@@ -183,14 +183,15 @@ fn run_point(base: &SimConfig, source: &Source, path: &str, value: &str, max_ins
         .and_then(|mut sim| sim.run().map_err(|e| e.to_string()));
     match r {
         Ok(st) => {
-            let mr = |n: &str| st.caches.iter().find(|c| c.name.starts_with(n)).map(|c| c.miss_rate).unwrap_or(0.0);
+            // Over all cores, like `simpipe sweep`.
+            let mr = |n: &str| st.level_miss_rate(n).unwrap_or(0.0);
             pt.ipc = st.ipc;
             pt.cycles = st.cycles;
             pt.insts = st.insts;
-            pt.branch_mpki = st.cores.first().map(|c| c.branch_mpki).unwrap_or(0.0);
+            pt.branch_mpki = st.branch_mpki();
             pt.l1d_miss = mr("l1d");
             pt.l2_miss = mr("l2");
-            pt.load_latency = st.cores.first().map(|c| c.avg_load_latency).unwrap_or(0.0);
+            pt.load_latency = st.all_cores().avg_load_latency;
         }
         Err(e) => pt.error = Some(e),
     }

@@ -55,31 +55,40 @@ impl App {
             return self.go_home_if(go);
         };
         let st = &snap.stats;
-        let core = st.cores.first().cloned().unwrap_or_default();
-        let cache = |n: &str| st.caches.iter().find(|c| c.name.starts_with(n));
+        // With several cores every figure covers all of them (the per-core
+        // split is in the table at the bottom).
+        let core = st.all_cores();
+        let multi = st.cores.len() > 1;
+        let all = if multi { format!(" (all {} cores)", st.cores.len()) } else { String::new() };
         let ipc_spark = self.ipc_history.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut tiles = vec![
-                Kpi::new("IPC", format!("{:.3}", st.ipc)).color(theme::ACCENT_2).hint("Committed instructions per cycle").spark(ipc_spark),
-                Kpi::new("CPI", format!("{:.3}", core.cpi)).hint("Cycles per instruction"),
+                Kpi::new("IPC", format!("{:.3}", st.ipc))
+                    .color(theme::ACCENT_2)
+                    .hint(format!("Committed instructions per cycle{all}"))
+                    .spark(ipc_spark),
+                Kpi::new("CPI", format!("{:.3}", core.cpi)).hint(format!("Cycles per instruction{all}")),
                 Kpi::new("Instructions", fmt_count(st.insts)).hint(fmt_sep(st.insts)),
                 Kpi::new("Cycles", fmt_count(st.cycles)).hint(fmt_sep(st.cycles)),
                 Kpi::new("Branch MPKI", format!("{:.2}", core.branch_mpki))
                     .color(if core.branch_mpki > 5.0 { theme::WARN } else { theme::TEXT })
-                    .hint("Branch mispredictions per 1000 instructions"),
+                    .hint(format!("Branch mispredictions per 1000 instructions{all}")),
                 Kpi::new("Prediction accuracy", format!("{:.2}%", core.bpred.accuracy() * 100.0)),
             ];
-            if let Some(c) = cache("l1d") {
+            if let (Some(r), Some(m)) = (st.level_miss_rate("l1d"), st.level_mpki("l1d")) {
                 tiles.push(
-                    Kpi::new("L1D miss rate", format!("{:.2}%", c.miss_rate * 100.0))
-                        .color(if c.miss_rate > 0.1 { theme::WARN } else { theme::TEXT })
-                        .hint(format!("MPKI {:.2}", c.mpki)),
+                    Kpi::new("L1D miss rate", format!("{:.2}%", r * 100.0))
+                        .color(if r > 0.1 { theme::WARN } else { theme::TEXT })
+                        .hint(format!("MPKI {m:.2}{all}")),
                 );
             }
-            if let Some(c) = cache("l2") {
-                tiles.push(Kpi::new("L2 miss rate", format!("{:.2}%", c.miss_rate * 100.0)).hint(format!("MPKI {:.2}", c.mpki)));
+            if let (Some(r), Some(m)) = (st.level_miss_rate("l2"), st.level_mpki("l2")) {
+                tiles.push(Kpi::new("L2 miss rate", format!("{:.2}%", r * 100.0)).hint(format!("MPKI {m:.2}{all}")));
             }
-            tiles.push(Kpi::new("Avg load latency", format!("{:.1} cyc", core.avg_load_latency)).hint("Issue to data, all loads"));
+            tiles.push(
+                Kpi::new("Avg load latency", format!("{:.1} cyc", core.avg_load_latency))
+                    .hint(format!("Issue to data, all loads{all}")),
+            );
             kpi_grid(ui, tiles);
             ui.add_space(4.0);
             let w = ui.available_width();
@@ -88,7 +97,11 @@ impl App {
             let left = |ui: &mut egui::Ui, me: &mut App| {
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(colw - 30.0);
-                    section_help(ui, "Top-down analysis", "Where the dispatch slots of every cycle went (Intel TMA level 1/2).");
+                    section_help(
+                        ui,
+                        "Top-down analysis",
+                        &format!("Where the dispatch slots of every cycle went (Intel TMA level 1/2){all}."),
+                    );
                     let td = &core.topdown;
                     if td.slots > 0 {
                         stacked_bar(
@@ -111,14 +124,15 @@ impl App {
                     ui.set_width(colw - 30.0);
                     ui.horizontal(|ui| {
                         ui.label(theme::h("Dispatch stalls"));
-                        ui.label(theme::hint("% of cycles"));
+                        ui.label(theme::hint(if multi { "% of core-cycles" } else { "% of cycles" }));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut me.show_zero_stalls, theme::hint("show zero"));
                         });
                     });
                     ui.add_space(6.0);
                     let s = &core.stalls;
-                    let cyc = st.cycles.max(1) as f64;
+                    // Core-cycles: with several cores, `core` sums them.
+                    let cyc = if multi { core.cycles } else { st.cycles }.max(1) as f64;
                     let mut items: Vec<(String, f64, Color32)> = [
                         ("ROB full", s.rob_full),
                         ("Issue queue full", s.iq_full),

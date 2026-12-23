@@ -1279,8 +1279,9 @@ impl App {
             match self.mode {
                 Mode::Cpu => {
                     let st = self.snap.as_ref().map(|s| &s.stats);
-                    let core = st.and_then(|s| s.cores.first());
-                    let cache = |name: &str| st.and_then(|s| s.caches.iter().find(|c| c.name == name));
+                    // All cores combined (the only core of a single-core run).
+                    let all = st.map(|s| s.all_cores());
+                    let core = all.as_ref();
                     let ipc = st.map(|s| s.ipc);
                     chip(ui, "IPC", ipc.map(|v| format!("{v:.3}")), theme::ACCENT, "Committed instructions per cycle");
                     chip(ui, "CPI", core.map(|c| format!("{:.3}", c.cpi)), theme::TEXT, "Cycles per instruction");
@@ -1302,13 +1303,13 @@ impl App {
                         theme::TEXT,
                         "Branch prediction accuracy",
                     );
-                    let l1 = cache("l1d").map(|c| c.miss_rate);
+                    let l1 = st.and_then(|s| s.level_miss_rate("l1d"));
                     let l1_c = if l1.unwrap_or(0.0) > 0.10 { theme::WARN } else { theme::TEXT };
                     chip(ui, "L1D miss", l1.map(pct), l1_c, "L1 data cache miss rate");
                     chip(
                         ui,
                         "L2 miss",
-                        cache("l2").map(|c| pct(c.miss_rate)),
+                        st.and_then(|s| s.level_miss_rate("l2")).map(pct),
                         theme::TEXT,
                         "L2 cache miss rate (of L2 accesses)",
                     );
@@ -1341,20 +1342,27 @@ impl App {
                 }
                 Mode::Gpu => {
                     let st = self.gpu_result.as_ref().map(|r| &r.stats);
+                    // Under MIMD every issue slot holds one thread: there are
+                    // no warp instructions and no SIMD lanes to be idle.
+                    let mimd = st.is_some_and(|s| s.exec_model == "mimd");
                     chip(
                         ui,
                         "IPC",
                         st.map(|s| format!("{:.2}", s.ipc)),
                         theme::ACCENT,
-                        "Warp instructions per cycle (all SMs)",
+                        if mimd {
+                            "Thread instructions issued per cycle (all SMs)"
+                        } else {
+                            "Warp instructions per cycle (all SMs)"
+                        },
                     );
                     chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Kernel cycles");
                     chip(
                         ui,
-                        "Warp insts",
+                        if mimd { "Issued" } else { "Warp insts" },
                         st.map(|s| widgets::fmt_count(s.warp_insts)),
                         theme::TEXT,
-                        "Warp instructions issued",
+                        if mimd { "Instructions issued by the MIMD cores" } else { "Warp instructions issued" },
                     );
                     chip(
                         ui,
@@ -1363,13 +1371,23 @@ impl App {
                         theme::TEXT,
                         "Achieved occupancy (average active warps / maximum)",
                     );
-                    chip(
-                        ui,
-                        "SIMD eff.",
-                        st.map(|s| pct(s.simd_efficiency)),
-                        theme::TEXT,
-                        "Average active lanes per warp instruction",
-                    );
+                    if mimd {
+                        chip(
+                            ui,
+                            "Core util.",
+                            st.map(|s| pct(s.issue_utilization)),
+                            theme::TEXT,
+                            "Issue slots of the MIMD cores that issued an instruction",
+                        );
+                    } else {
+                        chip(
+                            ui,
+                            "SIMD eff.",
+                            st.map(|s| pct(s.simd_efficiency)),
+                            theme::TEXT,
+                            "Average active lanes per warp instruction",
+                        );
+                    }
                     chip(
                         ui,
                         "Coalescing",
