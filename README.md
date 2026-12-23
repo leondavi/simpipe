@@ -435,7 +435,7 @@ stats = legacy.run("data/histtab_tid_0_ctr_0.csv", NUM_THREADS=4, ISSUE_POLICY="
 rows = legacy.regression("data/histtab_tid_0_ctr_0.csv")      # the original RGR permutations
 ```
 
-| v1 `Definitions.py` | v2 |
+| v1 `Definitions.py` | simpipe 0.1 |
 |---|---|
 | `NUM_THREADS`, `NUM_STAGES`, `ISSUE_POLICY` | `inorder.threads`, `inorder.execute_stages`, `inorder.thread_policy` |
 | `PREFETCH_DELAY`, `FETCH_SIZE`, `IQ_SIZE` | `inorder.fetch_delay`, `inorder.fetch_width`, `inorder.fetch_queue` |
@@ -483,7 +483,7 @@ research or teaching, please cite it. GitHub's "Cite this repository" button
 uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 2.0.0) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.0) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -491,7 +491,7 @@ uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {2.0.0},
+  version   = {0.1.0},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

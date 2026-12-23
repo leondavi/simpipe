@@ -1476,49 +1476,53 @@ impl App {
         }
         let Some(s) = &self.snap else { return };
         let st = &s.stats;
+        let cycle_now = s.cycle;
         let (c, fill, title, detail) = if let Some(e) = &self.last_error {
-            (theme::ERROR, theme::mix(theme::BG, theme::ERROR, 0.12), "Error".to_string(), e.clone())
+            (
+                theme::ERROR,
+                theme::mix(theme::BG, theme::ERROR, 0.12),
+                "Error".to_string(),
+                vec![BannerField::text(e.clone())],
+            )
         } else if self.running {
             (
                 theme::SUCCESS,
                 theme::mix(theme::BG, theme::SUCCESS, 0.08),
                 "Running".to_string(),
-                format!(
-                    "{:.1} s  ·  {} cycles  ·  {} instructions  ·  IPC {:.3}",
-                    self.elapsed_run(),
-                    widgets::fmt_sep(s.cycle),
-                    widgets::fmt_sep(st.insts),
-                    st.ipc
-                ),
+                vec![
+                    BannerField::num("", format!("{:.1}", self.elapsed_run()), " s"),
+                    BannerField::num("", widgets::fmt_sep(s.cycle), " cycles"),
+                    BannerField::num("", widgets::fmt_sep(st.insts), " instructions"),
+                    BannerField::num("IPC ", format!("{:.3}", st.ipc), ""),
+                ],
             )
         } else if s.done {
-            let exit = st.exit_code.map(|e| format!("exit {e}  ·  ")).unwrap_or_default();
-            (
-                theme::ACCENT,
-                theme::mix(theme::BG, theme::ACCENT, 0.10),
-                "Finished".to_string(),
-                format!(
-                    "{exit}{} cycles  ·  {} instructions  ·  IPC {:.3}  ·  {}",
-                    widgets::fmt_sep(st.cycles),
-                    widgets::fmt_sep(st.insts),
-                    st.ipc,
-                    st.stop_reason
-                ),
-            )
+            let mut fields = Vec::new();
+            if let Some(e) = st.exit_code {
+                fields.push(BannerField::num("exit ", e.to_string(), ""));
+            }
+            fields.extend([
+                BannerField::num("", widgets::fmt_sep(st.cycles), " cycles"),
+                BannerField::num("", widgets::fmt_sep(st.insts), " instructions"),
+                BannerField::num("IPC ", format!("{:.3}", st.ipc), ""),
+                BannerField::text(st.stop_reason.clone()),
+            ]);
+            (theme::ACCENT, theme::mix(theme::BG, theme::ACCENT, 0.10), "Finished".to_string(), fields)
         } else {
             (
                 theme::WARN,
                 theme::mix(theme::BG, theme::WARN, 0.07),
                 if s.cycle == 0 { "Ready".to_string() } else { "Paused".to_string() },
                 if s.cycle == 0 {
-                    "Press Run (Space) to start the simulation, or Step (S) to advance one cycle.".to_string()
+                    vec![BannerField::text(
+                        "Press Run (Space) to start the simulation, or Step (S) to advance one cycle.".into(),
+                    )]
                 } else {
-                    format!(
-                        "cycle {}  ·  {} instructions  ·  IPC {:.3}",
-                        widgets::fmt_sep(s.cycle),
-                        widgets::fmt_sep(st.insts),
-                        st.ipc
-                    )
+                    vec![
+                        BannerField::num("cycle ", widgets::fmt_sep(s.cycle), ""),
+                        BannerField::num("", widgets::fmt_sep(st.insts), " instructions"),
+                        BannerField::num("IPC ", format!("{:.3}", st.ipc), ""),
+                    ]
                 },
             )
         };
@@ -1550,8 +1554,8 @@ impl App {
                             c,
                         );
                     }
-                    ui.label(RichText::new(title).family(theme::semibold()).color(c));
-                    ui.label(RichText::new(detail).color(theme::TEXT_2));
+                    ui.label(RichText::new(&title).family(theme::semibold()).color(c));
+                    banner_fields(ui, &title, cycle_now, &detail);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if done && !has_err {
                             if widgets::button(ui, None, "Open pipeline", Kind::Ghost).clicked() {
@@ -1869,14 +1873,14 @@ impl App {
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
 const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.0) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {2.0.0},
+  version = {0.1.0},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
@@ -2090,4 +2094,69 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
+}
+
+/// One item of the status banner: a number shown in a fixed-width slot, or plain text.
+struct BannerField {
+    pre: &'static str,
+    value: String,
+    post: &'static str,
+    numeric: bool,
+}
+
+impl BannerField {
+    fn num(pre: &'static str, value: String, post: &'static str) -> Self {
+        BannerField { pre, value, post, numeric: true }
+    }
+    fn text(value: String) -> Self {
+        BannerField { pre: "", value, post: "", numeric: false }
+    }
+}
+
+/// Slot widths remembered between frames so the banner text never shifts.
+#[derive(Clone, Default)]
+struct BannerSlots {
+    title: String,
+    cycle: u64,
+    widths: Vec<f32>,
+}
+
+/// Lay out the banner fields. Numbers use the monospace font, right-aligned in
+/// slots that only grow, so labels and separators keep their place while the
+/// values change. The slots reset when the banner state changes or the run restarts.
+fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerField]) {
+    let size = egui::TextStyle::Body.resolve(ui.style()).size;
+    let mono = egui::FontId::monospace(size);
+    let id = egui::Id::unique("banner_slots");
+    let mut slots: BannerSlots = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    if slots.title != title || cycle < slots.cycle || slots.widths.len() != fields.len() {
+        slots = BannerSlots { title: title.to_string(), cycle, widths: vec![0.0; fields.len()] };
+    }
+    slots.cycle = cycle;
+    let row_h = ui.text_style_height(&egui::TextStyle::Body);
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            ui.label(RichText::new("·").color(theme::TEXT_3));
+        }
+        if !f.numeric {
+            ui.label(RichText::new(&f.value).color(theme::TEXT_2));
+            continue;
+        }
+        if !f.pre.is_empty() {
+            ui.add(egui::Label::new(RichText::new(f.pre.trim_end()).color(theme::TEXT_2)).selectable(false));
+        }
+        let galley = ui.painter().layout_no_wrap(f.value.clone(), mono.clone(), theme::TEXT);
+        let w = slots.widths[i].max(galley.size().x);
+        slots.widths[i] = w;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+        ui.painter().galley(
+            pos2(rect.right() - galley.size().x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            theme::TEXT,
+        );
+        if !f.post.is_empty() {
+            ui.add(egui::Label::new(RichText::new(f.post.trim_start()).color(theme::TEXT_2)).selectable(false));
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, slots));
 }

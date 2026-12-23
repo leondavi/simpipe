@@ -92,6 +92,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "block_launch_latency" => ("Block launch", " cyc", "Cycles to launch a thread block."),
         "cta_dispatch_per_cycle" => ("Block dispatch rate", "/cyc", "New thread blocks each SM accepts per cycle."),
         "kernel_launch_latency" => ("Kernel launch", " cyc", "Fixed overhead paid by every kernel launch."),
+        "host_threads" => (
+            "Host threads",
+            "",
+            "Host threads that simulate SMs in parallel (0 = automatic). Results are identical for any value.",
+        ),
         "timeline_interval" => ("Timeline interval", " cyc", "Sampling interval of the timeline (0 = off)."),
         "max_cycles" => ("Cycle limit", " cyc", "Stop after this many cycles (0 = none)."),
         "units" => ("Units", "", "Pipelines of this kind per SM."),

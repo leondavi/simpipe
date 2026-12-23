@@ -105,7 +105,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 2.0 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.0 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
@@ -707,7 +707,7 @@ maturin develop &amp;&amp; pytest</code></pre>
       <article class="teach__card">
         <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span>
         <h3>Compatible with simpipe v1</h3>
-        <p>The original Python model is kept verbatim in <code>src_py/legacy</code>, and its gem5 CSV traces replay on the new in-order pipeline with exact register dependencies. Every v1 parameter maps onto v2, and the original regression permutations still run.</p>
+        <p>The original Python model is kept verbatim in <code>src_py/legacy</code>, and its gem5 CSV traces replay on the new in-order pipeline with exact register dependencies. Every v1 parameter maps onto the new configuration, and the original regression permutations still run.</p>
         <div class="code code--flush code--compact">
 <pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> legacy
 stats = legacy.run(<span class="s">"data/histtab_tid_0_ctr_0.csv"</span>,
@@ -738,7 +738,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.0) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
     </div>
@@ -748,7 +748,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">2.0.0</span>},
+  version = {<span class="s">0.1.0</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>

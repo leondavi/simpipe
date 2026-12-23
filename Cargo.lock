@@ -3096,7 +3096,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "simpipe-cli"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "clap",
  "serde_json",
@@ -3105,7 +3105,7 @@ dependencies = [
 
 [[package]]
 name = "simpipe-core"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "simpipe-py"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "pyo3",
  "serde_json",
@@ -3123,7 +3123,7 @@ dependencies = [
 
 [[package]]
 name = "simpipe-ui"
-version = "2.0.0"
+version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_plot",

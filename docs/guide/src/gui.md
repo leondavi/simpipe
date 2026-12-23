@@ -161,7 +161,7 @@ The Registers tab shows the architectural register file of each thread in hexade
 The Memory tab draws the hierarchy as one tree per core: each core's L1 instruction and data caches feed its private L2, and the L2s feed the shared L3 (when configured) and DRAM. With many cores, each core's two L1 caches share one card so that the whole machine fits; beyond about six cores the diagram scrolls sideways. Each box shows the cache's size, associativity and latency. The bar in each box is green for hits and orange for misses, and the arrows carry the miss counts down to DRAM. The table below lists accesses, hits, misses, miss rate, MPKI, MSHR merges, MSHR and port stall cycles, writebacks, and prefetches issued and useful. DRAM shows reads, row-buffer hit rate and average latency.
 
 :::note A high L2 miss rate is not always bad
-In the CoreMark screenshot the L2 misses 67% of its accesses, yet the program barely notices: the L1 filters almost everything and the L2 sees only a few hundred accesses. Always read miss rates together with MPKI (misses per thousand instructions). See [understanding results](results.html#miss-rate-and-mpki).
+In the CoreMark screenshot the L2 misses most of its accesses (86%), yet the program barely notices: the L1 filters almost everything and the L2 sees only a few hundred accesses. Always read miss rates together with MPKI (misses per thousand instructions). See [understanding results](results.html#miss-rate-and-mpki).
 :::
 
 ## Console

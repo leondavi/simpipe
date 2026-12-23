@@ -679,318 +679,324 @@ impl PipelineView {
         let label_w = self.label_w;
         let rows = std::mem::take(&mut self.rows);
         let dimmed = std::mem::take(&mut self.dimmed);
-        let out = egui::ScrollArea::vertical()
-            .id_salt("pipeline_rows")
-            .auto_shrink([false, false])
-            .stick_to_bottom(follow)
-            .show_viewport(ui, |ui, viewport| {
-                let (rect, resp) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), rows_n as f32 * row_h + 4.0),
-                    Sense::click_and_drag(),
-                );
-                let vis = Rect::from_min_size(rect.min + viewport.min.to_vec2(), viewport.size());
-                let painter = ui.painter_at(vis);
-                painter.rect_filled(vis, CornerRadius::ZERO, theme::BG);
-                let x0 = rect.left() + label_w + GUTTER;
-                let x_of = |c: u64| x0 + ((c as f64 - t_left) * px) as f32;
-                let tl_rect = Rect::from_min_max(pos2(x0, vis.top()), vis.right_bottom());
+        // While following, keep the newest rows in view, also right after a run
+        // restarts (when the recorded window shrinks and the old offset is stale).
+        let mut area =
+            egui::ScrollArea::vertical().id_salt("pipeline_rows").auto_shrink([false, false]).stick_to_bottom(follow);
+        if follow {
+            let bottom = (rows_n as f32 * row_h + 4.0 - ui.available_height()).max(0.0);
+            area = area.vertical_scroll_offset(bottom);
+        }
+        let mut user_scrolled = false;
+        let out = area.show_viewport(ui, |ui, viewport| {
+            let (rect, resp) = ui
+                .allocate_exact_size(vec2(ui.available_width(), rows_n as f32 * row_h + 4.0), Sense::click_and_drag());
+            let vis = Rect::from_min_size(rect.min + viewport.min.to_vec2(), viewport.size());
+            let painter = ui.painter_at(vis);
+            painter.rect_filled(vis, CornerRadius::ZERO, theme::BG);
+            let x0 = rect.left() + label_w + GUTTER;
+            let x_of = |c: u64| x0 + ((c as f64 - t_left) * px) as f32;
+            let tl_rect = Rect::from_min_max(pos2(x0, vis.top()), vis.right_bottom());
 
-                // Interaction: drag pans, Ctrl+wheel zooms at the cursor, horizontal wheel pans.
-                let mut pan_cycles = 0.0f64;
-                let mut zoom = 1.0f32;
-                let mut zoom_anchor = None;
-                if let Some(pos) = resp.hover_pos() {
-                    if pos.x >= x0 {
-                        hover_cycle = Some(t_left + ((pos.x - x0) as f64) / px);
-                        let (zd, sd) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
-                        if (zd - 1.0).abs() > 1e-3 {
-                            zoom = zd;
-                            zoom_anchor = hover_cycle;
-                        } else if sd.x.abs() > 0.1 {
-                            pan_cycles -= sd.x as f64 / px;
-                        }
-                    }
-                    let idx = ((pos.y - rect.top()) / row_h).floor();
-                    if idx >= 0.0 && (idx as usize) < rows_n {
-                        hover_row = Some(idx as usize);
+            // Interaction: drag pans, Ctrl+wheel zooms at the cursor, horizontal wheel pans.
+            let mut pan_cycles = 0.0f64;
+            let mut zoom = 1.0f32;
+            let mut zoom_anchor = None;
+            if let Some(pos) = resp.hover_pos() {
+                if pos.x >= x0 {
+                    hover_cycle = Some(t_left + ((pos.x - x0) as f64) / px);
+                    let (zd, sd) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+                    if (zd - 1.0).abs() > 1e-3 {
+                        zoom = zd;
+                        zoom_anchor = hover_cycle;
+                    } else if sd.x.abs() > 0.1 {
+                        pan_cycles -= sd.x as f64 / px;
                     }
                 }
-                if resp.dragged() {
-                    pan_cycles -= resp.drag_delta().x as f64 / px;
+                let idx = ((pos.y - rect.top()) / row_h).floor();
+                if idx >= 0.0 && (idx as usize) < rows_n {
+                    hover_row = Some(idx as usize);
                 }
+            }
+            if resp.dragged() {
+                pan_cycles -= resp.drag_delta().x as f64 / px;
+            }
+            // Scrolling the rows by hand stops following.
+            if resp.hovered() && zoom == 1.0 && ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.5) {
+                user_scrolled = true;
+            }
 
-                // Grid lines.
-                let step = tick_step(px as f32, 80.0);
-                let mut c = (t_left.max(0.0) as u64) / step * step;
-                while (c as f64) < t_left + vis_cyc {
-                    let x = x_of(c);
-                    if x >= x0 {
-                        painter.line_segment(
-                            [pos2(x, vis.top()), pos2(x, vis.bottom())],
-                            Stroke::new(1.0, Color32::from_white_alpha(10)),
-                        );
-                    }
-                    c += step;
+            // Grid lines.
+            let step = tick_step(px as f32, 80.0);
+            let mut c = (t_left.max(0.0) as u64) / step * step;
+            while (c as f64) < t_left + vis_cyc {
+                let x = x_of(c);
+                if x >= x0 {
+                    painter.line_segment(
+                        [pos2(x, vis.top()), pos2(x, vis.bottom())],
+                        Stroke::new(1.0, Color32::from_white_alpha(10)),
+                    );
                 }
+                c += step;
+            }
 
-                let vr = visible_rows(viewport.min.y, viewport.height(), row_h, rows_n);
-                let hover_pc = hover_row.map(|i| recs[rows[i]].pc);
-                // Row backgrounds.
-                for i in vr.clone() {
-                    let r = &recs[rows[i]];
-                    let y = rect.top() + i as f32 * row_h;
-                    let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
-                    if i % 2 == 0 {
-                        painter.rect_filled(band, CornerRadius::ZERO, Color32::from_white_alpha(6));
-                    }
-                    if Some(r.pc) == hover_pc && hover_row != Some(i) {
+            let vr = visible_rows(viewport.min.y, viewport.height(), row_h, rows_n);
+            let hover_pc = hover_row.map(|i| recs[rows[i]].pc);
+            // Row backgrounds.
+            for i in vr.clone() {
+                let r = &recs[rows[i]];
+                let y = rect.top() + i as f32 * row_h;
+                let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
+                if i % 2 == 0 {
+                    painter.rect_filled(band, CornerRadius::ZERO, Color32::from_white_alpha(6));
+                }
+                if Some(r.pc) == hover_pc && hover_row != Some(i) {
+                    painter.rect_filled(
+                        band,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 14),
+                    );
+                }
+                if hover_row == Some(i) {
+                    painter.rect_filled(
+                        band,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
+                    );
+                }
+                if self.pinned == Some(r.id) {
+                    painter.rect_stroke(
+                        band.shrink(0.5),
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, theme::ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            // Bars.
+            let bar_h = (row_h - 2.0).max(4.0);
+            let letters = px >= 12.0 && bar_h >= 11.0;
+            let glow = self.change.as_ref().and_then(|c| {
+                let age = c.at.elapsed().as_secs_f32();
+                (age < GLOW_SECS && !c.ids.is_empty()).then(|| (&c.ids, 1.0 - age / GLOW_SECS))
+            });
+            if glow.is_some() {
+                ui.ctx().request_repaint();
+            }
+            for i in vr.clone() {
+                let r = &recs[rows[i]];
+                let y = rect.top() + i as f32 * row_h;
+                let top = y + (row_h - bar_h) / 2.0;
+                if let Some((ids, a)) = glow {
+                    if ids.contains(&r.id) {
+                        let ease = a * a * (3.0 - 2.0 * a);
+                        let band = Rect::from_min_size(pos2(x0, y), vec2(vis.right() - x0, row_h));
                         painter.rect_filled(
                             band,
                             CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 14),
+                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (48.0 * ease) as u8),
                         );
-                    }
-                    if hover_row == Some(i) {
-                        painter.rect_filled(
-                            band,
-                            CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
-                        );
-                    }
-                    if self.pinned == Some(r.id) {
-                        painter.rect_stroke(
-                            band.shrink(0.5),
-                            CornerRadius::ZERO,
-                            Stroke::new(1.0, theme::ACCENT),
-                            StrokeKind::Inside,
-                        );
-                    }
-                }
-                // Bars.
-                let bar_h = (row_h - 2.0).max(4.0);
-                let letters = px >= 12.0 && bar_h >= 11.0;
-                let glow = self.change.as_ref().and_then(|c| {
-                    let age = c.at.elapsed().as_secs_f32();
-                    (age < GLOW_SECS && !c.ids.is_empty()).then(|| (&c.ids, 1.0 - age / GLOW_SECS))
-                });
-                if glow.is_some() {
-                    ui.ctx().request_repaint();
-                }
-                for i in vr.clone() {
-                    let r = &recs[rows[i]];
-                    let y = rect.top() + i as f32 * row_h;
-                    let top = y + (row_h - bar_h) / 2.0;
-                    if let Some((ids, a)) = glow {
-                        if ids.contains(&r.id) {
-                            let ease = a * a * (3.0 - 2.0 * a);
-                            let band = Rect::from_min_size(pos2(x0, y), vec2(vis.right() - x0, row_h));
-                            painter.rect_filled(
-                                band,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (48.0 * ease) as u8),
-                            );
-                            // Outline the stage the micro-op just entered.
-                            if let Some((s, a0, b0)) = segments(&r.stages).last().copied() {
-                                let xa = x_of(a0);
-                                let xb = if s == 5 { xa + 3.0 } else { x_of(b0).max(xa + 2.0) };
-                                if xb >= x0 && xa <= vis.right() {
-                                    let seg =
-                                        Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
-                                    for (grow, alpha, width) in [(5.0, 60.0, 2.0), (2.0, 180.0, 1.5)] {
-                                        painter.rect_stroke(
-                                            seg.expand(grow),
-                                            CornerRadius::same(4),
-                                            Stroke::new(
-                                                width,
-                                                Color32::from_rgba_unmultiplied(0xB8, 0xD4, 0xFF, (alpha * ease) as u8),
-                                            ),
-                                            StrokeKind::Outside,
-                                        );
-                                    }
+                        // Outline the stage the micro-op just entered.
+                        if let Some((s, a0, b0)) = segments(&r.stages).last().copied() {
+                            let xa = x_of(a0);
+                            let xb = if s == 5 { xa + 3.0 } else { x_of(b0).max(xa + 2.0) };
+                            if xb >= x0 && xa <= vis.right() {
+                                let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
+                                for (grow, alpha, width) in [(5.0, 60.0, 2.0), (2.0, 180.0, 1.5)] {
+                                    painter.rect_stroke(
+                                        seg.expand(grow),
+                                        CornerRadius::same(4),
+                                        Stroke::new(
+                                            width,
+                                            Color32::from_rgba_unmultiplied(0xB8, 0xD4, 0xFF, (alpha * ease) as u8),
+                                        ),
+                                        StrokeKind::Outside,
+                                    );
                                 }
                             }
                         }
                     }
-                    for (s, a, b) in segments(&r.stages) {
-                        let xa = x_of(a);
-                        let xb = if s == 5 { xa + 3.0 } else { x_of(b).max(xa + 2.0) };
-                        if xb < x0 || xa > vis.right() {
-                            continue;
-                        }
-                        let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
-                        let long = s == 3 && r.mem_latency >= LONG_LAT;
-                        if r.squashed {
-                            painter.rect_filled(seg, CornerRadius::same(2), Color32::from_rgb(0x3A, 0x1F, 0x26));
-                            hatch(&painter, seg, Color32::from_rgba_unmultiplied(0xFF, 0x7A, 0x7A, 90));
-                            continue;
-                        }
-                        let (fill, border, letter_c) = match s {
-                            2 => (theme::STAGE[2], Some(Color32::from_rgb(0x3F, 0x7F, 0xA6)), theme::TEXT),
-                            4 => (theme::STAGE[4], Some(Color32::from_rgb(0x3E, 0x98, 0x6A)), theme::TEXT),
-                            3 if long => (theme::STAGE_LONG, None, theme::ON_LIGHT),
-                            5 => (theme::STAGE[5], None, theme::ON_LIGHT),
-                            _ => (theme::STAGE[s], None, theme::ON_LIGHT),
-                        };
-                        painter.rect_filled(seg, CornerRadius::same(2), fill);
-                        if let Some(bc) = border {
-                            painter.rect_stroke(seg, CornerRadius::same(2), Stroke::new(1.0, bc), StrokeKind::Inside);
-                        }
-                        if long && seg.width() > 30.0 && bar_h >= 10.0 {
-                            painter.text(
-                                seg.center(),
-                                Align2::CENTER_CENTER,
-                                format!("{}c", r.mem_latency),
-                                FontId::new(10.0, theme::semibold()),
-                                theme::ON_LIGHT,
-                            );
-                        } else if letters && s != 5 && seg.width() >= 11.0 {
-                            painter.text(
-                                pos2(seg.left() + 3.0, seg.center().y),
-                                Align2::LEFT_CENTER,
-                                theme::STAGE_LETTER[s],
-                                FontId::monospace(9.5),
-                                letter_c,
-                            );
-                        }
+                }
+                for (s, a, b) in segments(&r.stages) {
+                    let xa = x_of(a);
+                    let xb = if s == 5 { xa + 3.0 } else { x_of(b).max(xa + 2.0) };
+                    if xb < x0 || xa > vis.right() {
+                        continue;
                     }
-                    if r.mispredicted && r.stages[0] > 0 {
-                        let x = x_of(r.stages[0]) - 4.0;
-                        if x >= x0 - GUTTER {
-                            let cy = y + row_h / 2.0;
-                            let tri = (row_h * 0.35).max(3.5);
-                            painter.add(Shape::convex_polygon(
-                                vec![pos2(x - tri * 1.4, cy - tri), pos2(x, cy), pos2(x - tri * 1.4, cy + tri)],
-                                theme::ERROR,
-                                Stroke::NONE,
-                            ));
-                        }
-                        let done = r.stages[4].max(r.stages[3]);
-                        if done > 0 {
-                            let xd = x_of(done);
-                            if xd >= x0 && xd <= vis.right() {
-                                let y1 = y + row_h * 7.0;
-                                dashed_vline(&painter, xd, y, y1, Stroke::new(1.5, theme::ERROR));
-                            }
+                    let seg = Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
+                    let long = s == 3 && r.mem_latency >= LONG_LAT;
+                    if r.squashed {
+                        painter.rect_filled(seg, CornerRadius::same(2), Color32::from_rgb(0x3A, 0x1F, 0x26));
+                        hatch(&painter, seg, Color32::from_rgba_unmultiplied(0xFF, 0x7A, 0x7A, 90));
+                        continue;
+                    }
+                    let (fill, border, letter_c) = match s {
+                        2 => (theme::STAGE[2], Some(Color32::from_rgb(0x3F, 0x7F, 0xA6)), theme::TEXT),
+                        4 => (theme::STAGE[4], Some(Color32::from_rgb(0x3E, 0x98, 0x6A)), theme::TEXT),
+                        3 if long => (theme::STAGE_LONG, None, theme::ON_LIGHT),
+                        5 => (theme::STAGE[5], None, theme::ON_LIGHT),
+                        _ => (theme::STAGE[s], None, theme::ON_LIGHT),
+                    };
+                    painter.rect_filled(seg, CornerRadius::same(2), fill);
+                    if let Some(bc) = border {
+                        painter.rect_stroke(seg, CornerRadius::same(2), Stroke::new(1.0, bc), StrokeKind::Inside);
+                    }
+                    if long && seg.width() > 30.0 && bar_h >= 10.0 {
+                        painter.text(
+                            seg.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{}c", r.mem_latency),
+                            FontId::new(10.0, theme::semibold()),
+                            theme::ON_LIGHT,
+                        );
+                    } else if letters && s != 5 && seg.width() >= 11.0 {
+                        painter.text(
+                            pos2(seg.left() + 3.0, seg.center().y),
+                            Align2::LEFT_CENTER,
+                            theme::STAGE_LETTER[s],
+                            FontId::monospace(9.5),
+                            letter_c,
+                        );
+                    }
+                }
+                if r.mispredicted && r.stages[0] > 0 {
+                    let x = x_of(r.stages[0]) - 4.0;
+                    if x >= x0 - GUTTER {
+                        let cy = y + row_h / 2.0;
+                        let tri = (row_h * 0.35).max(3.5);
+                        painter.add(Shape::convex_polygon(
+                            vec![pos2(x - tri * 1.4, cy - tri), pos2(x, cy), pos2(x - tri * 1.4, cy + tri)],
+                            theme::ERROR,
+                            Stroke::NONE,
+                        ));
+                    }
+                    let done = r.stages[4].max(r.stages[3]);
+                    if done > 0 {
+                        let xd = x_of(done);
+                        if xd >= x0 && xd <= vis.right() {
+                            let y1 = y + row_h * 7.0;
+                            dashed_vline(&painter, xd, y, y1, Stroke::new(1.5, theme::ERROR));
                         }
                     }
                 }
-                // "Now" line at the newest cycle.
-                let xn = x_of(hi);
-                if xn >= x0 && xn <= vis.right() {
-                    painter
-                        .line_segment([pos2(xn, vis.top()), pos2(xn, vis.bottom())], Stroke::new(1.0, theme::ACCENT));
-                }
-                // Cycle cursor.
-                if let (Some(c), Some(pos)) = (hover_cycle, resp.hover_pos()) {
-                    let _ = c;
-                    painter.line_segment(
-                        [pos2(pos.x, vis.top()), pos2(pos.x, vis.bottom())],
-                        Stroke::new(1.0, theme::TEXT_3),
+            }
+            // "Now" line at the newest cycle.
+            let xn = x_of(hi);
+            if xn >= x0 && xn <= vis.right() {
+                painter.line_segment([pos2(xn, vis.top()), pos2(xn, vis.bottom())], Stroke::new(1.0, theme::ACCENT));
+            }
+            // Cycle cursor.
+            if let (Some(c), Some(pos)) = (hover_cycle, resp.hover_pos()) {
+                let _ = c;
+                painter
+                    .line_segment([pos2(pos.x, vis.top()), pos2(pos.x, vis.bottom())], Stroke::new(1.0, theme::TEXT_3));
+            }
+
+            // Label column (drawn last so bars scroll under it).
+            let col = Rect::from_min_size(vis.min, vec2(label_w + GUTTER, vis.height()));
+            painter.rect_filled(col, CornerRadius::ZERO, theme::SURFACE);
+            painter.line_segment(
+                [pos2(col.right(), col.top()), pos2(col.right(), col.bottom())],
+                Stroke::new(1.0, theme::BORDER),
+            );
+            for i in vr.clone() {
+                let r = &recs[rows[i]];
+                let y = rect.top() + i as f32 * row_h;
+                let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w, row_h));
+                if hover_row == Some(i) {
+                    painter.rect_filled(
+                        band,
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
                     );
                 }
-
-                // Label column (drawn last so bars scroll under it).
-                let col = Rect::from_min_size(vis.min, vec2(label_w + GUTTER, vis.height()));
-                painter.rect_filled(col, CornerRadius::ZERO, theme::SURFACE);
-                painter.line_segment(
-                    [pos2(col.right(), col.top()), pos2(col.right(), col.bottom())],
-                    Stroke::new(1.0, theme::BORDER),
-                );
-                for i in vr.clone() {
-                    let r = &recs[rows[i]];
-                    let y = rect.top() + i as f32 * row_h;
-                    let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w, row_h));
-                    if hover_row == Some(i) {
+                if let Some((ids, a)) = glow {
+                    if ids.contains(&r.id) {
+                        let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w + GUTTER, row_h));
                         painter.rect_filled(
                             band,
                             CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
-                        );
-                    }
-                    if let Some((ids, a)) = glow {
-                        if ids.contains(&r.id) {
-                            let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w + GUTTER, row_h));
-                            painter.rect_filled(
-                                band,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (40.0 * a) as u8),
-                            );
-                        }
-                    }
-                    let strip = Rect::from_min_size(pos2(col.left() + 2.0, y + 1.0), vec2(3.0, row_h - 2.0));
-                    painter.rect_filled(strip, CornerRadius::same(1), class_color(&r.class));
-                    if row_h < 10.5 {
-                        continue;
-                    }
-                    let fs = if row_h >= 18.0 { 12.5 } else { 11.5 };
-                    let job = label_job(r, fs, label_w - 110.0);
-                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    painter.galley(pos2(col.left() + 10.0, y + (row_h - galley.size().y) / 2.0), galley, theme::TEXT);
-                    if r.squashed {
-                        let ym = y + row_h / 2.0;
-                        painter.line_segment(
-                            [pos2(col.left() + 82.0, ym), pos2(col.left() + label_w - 110.0, ym)],
-                            Stroke::new(1.0, theme::ERROR),
-                        );
-                    }
-                    if let Some(sym) =
-                        symbols.range(..=r.pc).next_back().filter(|(a, _)| r.pc - **a < 0x4000).map(|(_, s)| s)
-                    {
-                        let short: String = sym.chars().take(16).collect();
-                        painter.text(
-                            pos2(col.left() + label_w - 4.0, y + row_h / 2.0),
-                            Align2::RIGHT_CENTER,
-                            short,
-                            FontId::proportional(11.0),
-                            theme::TEXT_3,
+                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (40.0 * a) as u8),
                         );
                     }
                 }
-                // Dim mode: fade the micro-ops that do not match the filter.
-                let fade = Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), 185);
-                for i in vr.clone() {
-                    if dimmed.get(i).copied().unwrap_or(false) && hover_row != Some(i) {
+                let strip = Rect::from_min_size(pos2(col.left() + 2.0, y + 1.0), vec2(3.0, row_h - 2.0));
+                painter.rect_filled(strip, CornerRadius::same(1), class_color(&r.class));
+                if row_h < 10.5 {
+                    continue;
+                }
+                let fs = if row_h >= 18.0 { 12.5 } else { 11.5 };
+                let job = label_job(r, fs, label_w - 110.0);
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                painter.galley(pos2(col.left() + 10.0, y + (row_h - galley.size().y) / 2.0), galley, theme::TEXT);
+                if r.squashed {
+                    let ym = y + row_h / 2.0;
+                    painter.line_segment(
+                        [pos2(col.left() + 82.0, ym), pos2(col.left() + label_w - 110.0, ym)],
+                        Stroke::new(1.0, theme::ERROR),
+                    );
+                }
+                if let Some(sym) =
+                    symbols.range(..=r.pc).next_back().filter(|(a, _)| r.pc - **a < 0x4000).map(|(_, s)| s)
+                {
+                    let short: String = sym.chars().take(16).collect();
+                    painter.text(
+                        pos2(col.left() + label_w - 4.0, y + row_h / 2.0),
+                        Align2::RIGHT_CENTER,
+                        short,
+                        FontId::proportional(11.0),
+                        theme::TEXT_3,
+                    );
+                }
+            }
+            // Dim mode: fade the micro-ops that do not match the filter.
+            let fade = Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), 185);
+            for i in vr.clone() {
+                if dimmed.get(i).copied().unwrap_or(false) && hover_row != Some(i) {
+                    let y = rect.top() + i as f32 * row_h;
+                    let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
+                    painter.rect_filled(band, CornerRadius::ZERO, fade);
+                }
+            }
+            // Scripted hover for demo recordings.
+            let mut tip_row = hover_row;
+            if let (None, Some(k)) = (tip_row, self.demo_hover) {
+                if rows_n > k {
+                    tip_row = Some(rows_n - 1 - k);
+                }
+            }
+            if resp.clicked() {
+                if let Some(i) = hover_row {
+                    let id = recs[rows[i]].id;
+                    new_pin = Some(if self.pinned == Some(id) { None } else { Some(id) });
+                }
+            }
+            if let Some(i) = tip_row {
+                if resp.hovered() || self.demo_hover.is_some() {
+                    let r = &recs[rows[i]];
+                    if resp.hovered() {
+                        resp.clone().on_hover_ui_at_pointer(|ui| record_tooltip(ui, r));
+                    } else {
+                        // Demo: draw a highlight band.
                         let y = rect.top() + i as f32 * row_h;
                         let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
-                        painter.rect_filled(band, CornerRadius::ZERO, fade);
+                        painter.rect_filled(
+                            band,
+                            CornerRadius::ZERO,
+                            Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 40),
+                        );
                     }
                 }
-                // Scripted hover for demo recordings.
-                let mut tip_row = hover_row;
-                if let (None, Some(k)) = (tip_row, self.demo_hover) {
-                    if rows_n > k {
-                        tip_row = Some(rows_n - 1 - k);
-                    }
-                }
-                if resp.clicked() {
-                    if let Some(i) = hover_row {
-                        let id = recs[rows[i]].id;
-                        new_pin = Some(if self.pinned == Some(id) { None } else { Some(id) });
-                    }
-                }
-                if let Some(i) = tip_row {
-                    if resp.hovered() || self.demo_hover.is_some() {
-                        let r = &recs[rows[i]];
-                        if resp.hovered() {
-                            resp.clone().on_hover_ui_at_pointer(|ui| record_tooltip(ui, r));
-                        } else {
-                            // Demo: draw a highlight band.
-                            let y = rect.top() + i as f32 * row_h;
-                            let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
-                            painter.rect_filled(
-                                band,
-                                CornerRadius::ZERO,
-                                Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 40),
-                            );
-                        }
-                    }
-                }
-                let _ = tl_rect;
-                (pan_cycles, zoom, zoom_anchor)
-            });
+            }
+            let _ = tl_rect;
+            (pan_cycles, zoom, zoom_anchor)
+        });
         self.rows = rows;
         self.dimmed = dimmed;
         let (pan, zoom, anchor) = out.inner;
+        if user_scrolled {
+            self.follow = false;
+        }
         if pan != 0.0 {
             self.t_right += pan;
             self.follow = false;
