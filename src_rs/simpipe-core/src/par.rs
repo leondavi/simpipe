@@ -58,6 +58,9 @@ fn backoff(spins: &mut u32) {
     }
 }
 
+/// Idle checks after which a rounds worker sleeps between checks.
+const IDLE_SLEEP_SPINS: u32 = 1 << 16;
+
 const IDX_BITS: u32 = 20;
 const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
 
@@ -184,7 +187,13 @@ pub(crate) fn with_rounds<R>(
                     if state.stop.load(Ordering::Acquire) {
                         return;
                     }
-                    backoff(&mut spins);
+                    // A caller may go long without rounds (it can do small
+                    // ones alone): stop burning a core after a while.
+                    if spins >= IDLE_SLEEP_SPINS {
+                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    } else {
+                        backoff(&mut spins);
+                    }
                 }
             });
         }
