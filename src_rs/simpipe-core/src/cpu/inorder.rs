@@ -69,6 +69,17 @@ pub struct InOrderCore {
     pub done: bool,
 }
 
+/// Address-space offset of hardware thread `t`: bits 56..63, above guest
+/// addresses (< 2^48) and the per-core offsets (bits 48..55).
+fn thread_space(t: usize) -> u64 {
+    (t as u64) << 56
+}
+
+#[inline]
+fn in_space(m: MemInfo, space: u64) -> MemInfo {
+    MemInfo { addr: m.addr.wrapping_add(space), ..m }
+}
+
 #[inline]
 fn is_event(u: &MicroOp) -> bool {
     matches!(u.class, OpClass::Load | OpClass::Branch | OpClass::Jump | OpClass::IntMul | OpClass::IntDiv)
@@ -86,6 +97,11 @@ impl InOrderCore {
     ) -> Self {
         let hw = threads
             .into_iter()
+            .enumerate()
+            .map(|(t, mut ctx)| {
+                ctx.addr_space = thread_space(t);
+                ctx
+            })
             .map(|ctx| HwThread {
                 ctx,
                 fq: VecDeque::with_capacity(cfg.fetch_queue as usize + 8),
@@ -144,7 +160,7 @@ impl InOrderCore {
         if f.uop.serialize && !th.commits.is_empty() {
             return false;
         }
-        if self.mem_blocked(&f.uop, now) {
+        if self.mem_blocked(&f.uop, th.ctx.addr_space, now) {
             return false;
         }
         self.fus.next_free(f.uop.class) <= now
@@ -171,11 +187,11 @@ impl InOrderCore {
     /// entry; fences and atomics wait until every buffered store has written
     /// the cache (as in the out-of-order core); a load partially overlapping
     /// a buffered store waits until that store has written the cache.
-    fn mem_blocked(&self, u: &MicroOp, now: Cycle) -> bool {
+    fn mem_blocked(&self, u: &MicroOp, space: u64, now: Cycle) -> bool {
         match u.class {
             OpClass::Store => self.store_buffer_full(now),
             OpClass::Fence | OpClass::Atomic => self.store_buf.iter().any(|&(t, _)| t > now),
-            OpClass::Load => u.mem.is_some_and(|m| self.store_buffer_lookup(m, now) == Some(false)),
+            OpClass::Load => u.mem.is_some_and(|m| self.store_buffer_lookup(in_space(m, space), now) == Some(false)),
             _ => false,
         }
     }
@@ -238,6 +254,8 @@ impl InOrderCore {
             let mut complete = now + lat as u64;
             let mut mem_lat = 0;
             if let Some(m) = u.mem {
+                // Addresses in this thread's private address space.
+                let m = in_space(m, self.threads[t].ctx.addr_space);
                 if u.class == OpClass::Load && self.store_buffer_lookup(m, now) == Some(true) {
                     // Forwarded from a buffered store, as fast as an L1 hit.
                     complete = now + lat as u64 + self.ports.l1d_latency as u64;
@@ -344,7 +362,7 @@ impl InOrderCore {
         let block_bytes = (fw * 4) as u64;
         let first_pc = self.threads[t].ctx.peek().unwrap().pc;
         let line = first_pc >> 6;
-        let t_line = self.ports.fetch(mem, first_pc, now);
+        let t_line = self.ports.fetch(mem, first_pc.wrapping_add(self.threads[t].ctx.addr_space), now);
         let ready = t_line.max(now + self.ports.l1i_latency as u64) + self.cfg.fetch_delay as u64;
         let block = first_pc / block_bytes;
         let th = &mut self.threads[t];
@@ -492,7 +510,7 @@ impl InOrderCore {
                     }
                     // Waiting for the store buffer (a free entry, or a drain
                     // before a fence, atomic or partially overlapping load).
-                    if self.mem_blocked(&f.uop, now) {
+                    if self.mem_blocked(&f.uop, th.ctx.addr_space, now) {
                         mem_wait = true;
                         sb_full |= f.uop.class == OpClass::Store;
                     }

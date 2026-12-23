@@ -1218,3 +1218,21 @@ fn inorder_fetch_group_stays_within_a_cache_line() {
     let l1i = st.caches.iter().find(|c| c.name == "l1i").unwrap();
     assert!(l1i.stats.accesses >= 2000, "L1I accesses {}", l1i.stats.accesses);
 }
+
+/// Hardware threads have private address spaces, like cores: four copies of
+/// a DRAM-bound program on one core make four times the misses. The threads'
+/// identical virtual addresses used to alias in the shared caches, so the
+/// copies merged into each other's misses (DRAM reads stayed at 1x).
+#[test]
+fn inorder_threads_do_not_alias_in_shared_caches() {
+    let stats = |threads: u32| {
+        let mut cfg = preset("inorder-dual").unwrap();
+        cfg.inorder.threads = threads;
+        cfg.sim.warmup_insts = 100;
+        run(cfg, MISS_CHAIN)
+    };
+    let (one, four) = (stats(1), stats(4));
+    let l1d = |st: &SimStats| st.caches.iter().find(|c| c.name == "l1d").unwrap().stats.misses;
+    assert_eq!(l1d(&four), 4 * l1d(&one), "L1D misses");
+    assert_eq!(four.dram.reads, 4 * one.dram.reads, "DRAM reads");
+}
