@@ -92,7 +92,9 @@ impl Default for BpredConfig {
             tage_table_bits: 10,
             tage_tag_bits: 10,
             tage_max_history: 200,
-            update_at: UpdateAt::Fetch,
+            // Hardware trains at retirement (or resolution); the delay costs
+            // up to ~1% more mispredictions on the bundled benchmarks.
+            update_at: UpdateAt::Commit,
         }
     }
 }

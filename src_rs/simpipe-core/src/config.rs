@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bpred::{BpredConfig, DirKind};
+use crate::bpred::{BpredConfig, DirKind, UpdateAt};
 use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement};
 use crate::types::{OpClass, SimError, SimResult};
 
@@ -548,6 +548,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             c.mem.l1i.ports = 16;
             c.mem.l1d.ports = 16;
             c.bpred.kind = DirKind::Perfect;
+            // Indirect targets learn at once (no training delay).
+            c.bpred.update_at = UpdateAt::Fetch;
             c.mem.perfect = true;
         }
         "inorder-scalar" => {
