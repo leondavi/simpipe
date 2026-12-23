@@ -206,6 +206,10 @@ enum Cmd {
         listing: bool,
         #[arg(long)]
         json: Option<String>,
+        /// Host threads simulating the SMs (0 = automatic, 1 = sequential).
+        /// Results do not depend on it.
+        #[arg(short = 't', long)]
+        threads: Option<u32>,
     },
     /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
     Opencl {
@@ -502,7 +506,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Gpu { kernel, kernel_name, preset, set, grid, block, buffers, scalars, show, listing, json } => {
+        Cmd::Gpu { kernel, kernel_name, preset, set, grid, block, buffers, scalars, show, listing, json, threads } => {
             let mut gcfg =
                 gpu::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
             if !set.is_empty() {
@@ -521,6 +525,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     *node = parsed;
                 }
                 gcfg = serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))?;
+            }
+            if let Some(n) = threads {
+                gcfg.host_threads = n;
             }
             let (k, _) = gpu::Kernel::from_file(&kernel, kernel_name.as_deref())?;
             if listing {
