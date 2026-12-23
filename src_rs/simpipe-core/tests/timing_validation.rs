@@ -947,6 +947,80 @@ fn store_forwards_are_counted_at_commit() {
 // Regression tests for the in-order and multithreaded core validation.
 // ---------------------------------------------------------------------------
 
+/// Cycles per block of `op` followed by `d - 1` independent ALU fillers, so
+/// `op` depends on itself at distance `d` (loop overhead cancels out).
+fn raw_block_cycles(cfg: &SimConfig, op: &str, d: usize, setup: &str) -> f64 {
+    let fill = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"];
+    let src = |m: usize| {
+        let mut body = String::new();
+        for k in 0..m {
+            body += &format!("  {op}\n");
+            for i in 0..d - 1 {
+                let r = fill[(k * (d - 1) + i) % fill.len()];
+                body += &format!("  addi {r}, {r}, 1\n");
+            }
+        }
+        looped(&body, 300, setup).replace(".text\n", ".data\ncell: .dword 0\n.text\n")
+    };
+    let c = |m| run(cfg.clone(), &src(m)).cycles as f64;
+    (c(16) - c(8)) / (8.0 * 300.0)
+}
+
+/// RAW hazards on the scalar in-order core: a consumer at distance `d` from
+/// its producer stalls exactly `latency - d` cycles (none when d >= latency).
+/// Without the bypass network results are read after `execute_stages`.
+#[test]
+fn inorder_raw_stalls_are_latency_minus_distance() {
+    let cfg = perfect("inorder-scalar");
+    let l2u = 1 + cfg.mem.l1d.hit_latency as usize;
+    let ops: [(&str, usize, &str); 5] = [
+        ("addi a0, a0, 1", 1, ""),
+        ("ld a0, 0(a0)", l2u, "  la a0, cell\n  sd a0, 0(a0)"),
+        ("mul a0, a0, a1", 3, "  li a1, 1"),
+        ("fadd.d fa0, fa0, fa1", 3, ""),
+        ("fmul.d fa0, fa0, fa1", 4, ""),
+    ];
+    let mut nofwd = cfg.clone();
+    nofwd.inorder.forwarding = false;
+    let stages = nofwd.inorder.execute_stages as usize;
+    for (op, lat, setup) in ops {
+        for d in 1..=5 {
+            let got = raw_block_cycles(&cfg, op, d, setup);
+            assert!(
+                (got - lat.max(d) as f64).abs() < 0.01,
+                "`{op}` at distance {d}: {got} cycles, expected {}",
+                lat.max(d)
+            );
+            let got = raw_block_cycles(&nofwd, op, d, setup);
+            let want = lat.max(stages).max(d) as f64;
+            assert!((got - want).abs() < 0.01, "no bypass: `{op}` at distance {d}: {got} cycles, expected {want}");
+        }
+    }
+    // The non-pipelined divider is a structural hazard at any distance.
+    for d in [1, 4] {
+        let got = raw_block_cycles(&cfg, "div a0, a0, a1", d, "  li a1, 1\n  li a0, 7");
+        assert!((got - 18.0).abs() < 0.01, "div at distance {d}: {got}");
+    }
+}
+
+/// Without prediction every taken branch waits for resolution: the next
+/// instruction issues `branch_resolve_stage + mispredict_penalty + L1I hit`
+/// cycles after the branch.
+#[test]
+fn inorder_taken_branch_cost_without_prediction() {
+    let body = "  addi s1, s1, 1\n  addi s2, s2, 1\n  addi s3, s3, 1\n  addi s4, s4, 1\n";
+    for (rs, pen) in [(1, 0), (2, 1), (4, 3)] {
+        let mut cfg = perfect("inorder-scalar");
+        cfg.inorder.branch_prediction = false;
+        cfg.inorder.branch_resolve_stage = rs;
+        cfg.inorder.mispredict_penalty = pen;
+        let c = |n| run(cfg.clone(), &looped(body, n, "")).cycles as f64;
+        let per_iter = (c(2000) - c(1000)) / 1000.0;
+        let want = 6.0 + (rs + pen + cfg.mem.l1i.hit_latency - 1) as f64;
+        assert!((per_iter - want).abs() < 0.01, "resolve {rs} penalty {pen}: {per_iter}, expected {want}");
+    }
+}
+
 /// A load fully covered by a store still in the store buffer receives its
 /// data by forwarding (load-to-use of an L1 hit) instead of waiting for the
 /// store's write-allocate miss; a partially overlapping load waits until the
@@ -1068,6 +1142,66 @@ fn max_insts_is_exact_per_thread() {
                 assert_eq!(t.insts, n, "{name}: thread {} committed {}", t.tid, t.insts);
             }
         }
+    }
+}
+
+/// Identical programs on RR and EVENT barrels get equal shares, and the
+/// per-thread counts add up to the core's.
+#[test]
+fn inorder_mt_policies_share_fairly() {
+    use simpipe_core::config::ThreadPolicy;
+    let body = "  ld a2, 0(sp)\n  add a3, a3, a2\n  mul a4, a4, a1\n  addi s1, s1, 1\n";
+    let src = looped(body, 100_000, "  addi sp, sp, -16\n  li a1, 1");
+    for (name, threads) in [("simpipe-mt", 4), ("inorder-dual", 3)] {
+        for pol in [ThreadPolicy::Rr, ThreadPolicy::Event] {
+            let mut cfg = preset(name).unwrap();
+            cfg.inorder.threads = threads;
+            cfg.inorder.thread_policy = pol;
+            cfg.sim.max_cycles = 30_000;
+            let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run().unwrap();
+            let ti: Vec<u64> = st.cores[0].threads.iter().map(|t| t.insts).collect();
+            assert_eq!(ti.iter().sum::<u64>(), st.cores[0].insts, "{name} {pol:?}");
+            let (lo, hi) = (*ti.iter().min().unwrap() as f64, *ti.iter().max().unwrap() as f64);
+            assert!(lo > 0.99 * hi, "{name} {pol:?}: per-thread instructions {ti:?}");
+        }
+    }
+}
+
+/// Idle skipping (per core, driven by `next_event`) is exact for in-order,
+/// multithreaded (multi-programmed) and multi-core runs.
+#[test]
+fn inorder_idle_skipping_is_exact() {
+    let progs = [
+        Program::RiscvAsm(MISS_CHAIN.into()),
+        Program::RiscvAsm(FENCE_LOOP.into()),
+        Program::RiscvAsm(SB_OVERLAP.into()),
+    ];
+    let cases: [(&str, u32, u32); 5] = [
+        ("inorder-scalar", 1, 1),
+        ("inorder-dual", 3, 1),
+        ("simpipe-mt", 4, 1),
+        ("inorder-scalar", 1, 3),
+        ("inorder-dual", 2, 2),
+    ];
+    for (name, threads, cores) in cases {
+        let mut cfg = preset(name).unwrap();
+        cfg.mem.perfect = false;
+        cfg.inorder.threads = threads;
+        cfg.cores = cores;
+        cfg.inorder.store_buffer = 2;
+        let mut sim = Simulation::new_multi(cfg.clone(), &progs, &[]).unwrap();
+        let skip = sim.run().unwrap();
+        let mut sim = Simulation::new_multi(cfg, &progs, &[]).unwrap();
+        while sim.step(1).unwrap() {}
+        let exact = sim.stats();
+        let key = |st: &SimStats| serde_json::to_string(&(st.cycles, &st.cores, &st.caches, &st.dram)).unwrap();
+        let strip = |st: &SimStats| {
+            let mut st = st.clone();
+            st.host_seconds = 0.0;
+            st.kips = 0.0;
+            st
+        };
+        assert_eq!(key(&strip(&skip)), key(&strip(&exact)), "{name} threads {threads} cores {cores}");
     }
 }
 
