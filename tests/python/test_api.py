@@ -159,6 +159,33 @@ def test_gpu_errors():
         gpu.Kernel(".kernel broken\n  addd r0, r1, r2\n")
 
 
+def test_gpu_buffers_and_launch_arguments():
+    dev = gpu.Device("edu-tiny")
+    # An int first must not turn the whole buffer into integers.
+    mixed = dev.array([1, 2.5, 3])
+    assert mixed.dtype == "f32" and mixed.read(numpy=False) == [1.0, 2.5, 3.0]
+    assert dev.array([1, 2, 3]).dtype == "i32"
+    # A generator is read once, completely.
+    assert dev.array(float(i) for i in range(3)).read(numpy=False) == [0.0, 1.0, 2.0]
+    with pytest.raises(ValueError):
+        mixed.read(4)  # past the end of the buffer
+    assert mixed.read(2, numpy=False) == [1.0, 2.5]
+    k = gpu.Kernel("ld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nst.global.u32 [r0], r1\nst.global.u32 [r0+4], r2\n")
+    out = dev.zeros(2, "u32")
+    dev.launch(k, grid=1, block=1, args=[out, -1, True])
+    assert out.read(numpy=False) == [0xFFFFFFFF, 1]
+    with pytest.raises(ValueError):
+        dev.launch(k, grid=1, block=1, args=[out, 2**32, 0])
+    with pytest.raises(TypeError):
+        dev.launch(k, grid=1, block=1, args=[out, "x", 0])
+    try:
+        import numpy as np
+    except ModuleNotFoundError:
+        return
+    dev.launch(k, grid=1, block=1, args=[out, np.int64(7), np.float32(1.5)])
+    assert out.read(numpy=False) == [7, 0x3FC00000]
+
+
 def test_sampled_simulation():
     src = (ROOT / "examples" / "riscv" / "dep_chain.s").read_text()
     sim = sp.Simulator(src, "ooo-medium")
