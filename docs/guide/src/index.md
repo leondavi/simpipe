@@ -100,7 +100,7 @@ You can override any field: `-s ooo.rob_size=256` on the command line, `cfg["ooo
 
 ### The SIMT GPU
 
-The GPU is a separate device model: an NVIDIA-like SIMT GPU with streaming multiprocessors, warps, warp schedulers, shared memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open, PTX-flavoured assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V.
+The GPU is a separate device model: an NVIDIA-like SIMT GPU with streaming multiprocessors, warps, warp schedulers, shared memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open, PTX-flavoured assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V. The same kernel can also run with independent thread scheduling (per-thread PCs, as on recent NVIDIA GPUs) or on an array of scalar MIMD cores per SM (`exec_model`), to compare the cost of each design.
 
 ## Three ways to use simpipe
 

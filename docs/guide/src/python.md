@@ -29,11 +29,11 @@ print(st.ipc, st.cycles, st.insts)
 ```
 
 ```output
-Stats(ooo-medium: 5433601 insts, 2109538 cycles, IPC 2.576, branch MPKI 0.04, L1D miss 0.0%)
-2.5757303257869735 2109538 5433601
+Stats(ooo-medium: 5433499 insts, 2109991 cycles, IPC 2.575, branch MPKI 0.04, L1D miss 0.0%)
+2.5751289934412043 2109991 5433499
 ```
 
-`sp.run(program, config, args=(), **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). Keyword overrides use double underscores for dots:
+`sp.run(program, config, args=(), stdin=None, env=None, **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). `args`, `stdin` and `env` are passed to the program as for `Simulator` (below). Keyword overrides use double underscores for dots:
 
 ```python
 st = sp.run("prog", "ooo-medium", ooo__rob_size=256, bpred__kind="gshare", mem__l3=None)
@@ -129,7 +129,7 @@ sim.kanata("dep_chain.kanata")      # open in the Konata viewer
 ```
 
 ```output
-{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22130, 22131, 22135, 22137, 22138, 22138], 'squashed': False, 'mispredicted': False, 'resolve': 0, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
+{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22109, 22110, 22114, 22116, 22117, 22117], 'squashed': False, 'mispredicted': False, 'resolve': 0, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
 ```
 
 ## Statistics
@@ -144,9 +144,9 @@ print(st.dram)
 ```
 
 ```output
-{'retiring': 0.644, 'bad_speculation': 0.001, 'frontend_bound': 0.353, 'backend_memory': 0.001, 'backend_core': 0.0}
-0.00021937884447179558 230 0.04232920304600945
-{'reads': 110, 'writes': 0, 'row_hits': 105, 'row_misses': 5, 'row_conflicts': 0, 'total_latency': 9877, 'bus_busy_cycles': 880, 'bytes': 7040, 'write_drains': 0}
+{'retiring': 0.644, 'bad_speculation': 0.001, 'frontend_bound': 0.354, 'backend_memory': 0.001, 'backend_core': 0.0}
+0.0001967378582090297 229 0.042145954200046784
+{'reads': 108, 'writes': 0, 'row_hits': 104, 'row_misses': 4, 'row_conflicts': 0, 'total_latency': 9398, 'bus_busy_cycles': 864, 'bytes': 6912, 'write_drains': 0}
 ```
 
 | Field or method | Contents |
@@ -176,7 +176,7 @@ print(len(st.samples), st.samples[1])
 ```
 
 ```output
-39 {'cycle': 4000, 'insts': 3187, 'ipc': 0.841, 'l1d_miss_rate': 0.0, 'branch_mpki': 51.129607609988106, 'rob_occupancy': 36.0}
+39 {'cycle': 4000, 'insts': 3223, 'ipc': 0.851, 'l1d_miss_rate': 0.0, 'branch_mpki': 51.11633372502938, 'rob_occupancy': 26.0}
 ```
 
 With pandas installed, `st.to_pandas_samples()` returns the same data as a DataFrame, ready for `df.plot(x="cycle", y="ipc")`.
@@ -194,10 +194,10 @@ print(sp.table(rows, ["bpred.kind", "ipc", "branch_mpki"]))
 ```output
 bpred.kind  ipc     branch_mpki
 ----------  ------  -----------
-bimodal     0.8326  60.32
+bimodal     0.8328  60.32
 gshare      1.109   30.65
 tage        1.143   27.61
-perfect     1.842   0
+perfect     1.843   0
 ```
 
 Each row holds the parameters, the metrics (by default `cycles`, `insts`, `ipc`, `branch_mpki`, `l1d_miss_rate`, `l2_miss_rate`, all over every core like the CLI's `simpipe sweep` columns), and `error` (`None` when the run succeeded). Several parameters give their cartesian product; pass your own metrics as dotted paths into the statistics or as functions:
@@ -226,10 +226,10 @@ print(sp.table(res, ["config", "ipc", "branch_mpki"]))
 ```
 
 ```output
-config  ipc    branch_mpki
-------  -----  -----------
-small   1.079  30.65
-big     1.31   28.83
+config  ipc   branch_mpki
+------  ----  -----------
+small   1.08  30.65
+big     1.31  28.83
 ```
 
 ### Into pandas and matplotlib
@@ -249,7 +249,7 @@ plt.xlabel("ROB entries"); plt.ylabel("IPC"); plt.legend()
 plt.savefig("rob_sweep.png", dpi=150, bbox_inches="tight")
 ```
 
-`examples/python/rob_sweep.py` is a complete version of this script.
+`examples/python/rob_sweep.py` is a complete script in the same style; it sweeps the ROB size against the branch predictor and prints a table as well.
 
 :::tip Keep sweeps fast
 Memory-bound programs simulate more slowly than compute-bound ones because every miss is modelled in detail. Cap each point with `sim__max_insts`, for example `sp.sweep(prog, sp.Config.preset("ooo-medium", sim__max_insts=2_000_000), ...)`, while you explore, then run the final points to completion.
@@ -265,7 +265,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 ```
 
 ```output
-1.2651994557008681 0.790389211356435 0.12345365943257938 0.15619350271837978 177
+1.3068183237888322 0.7652173081723556 0.12146664189650201 0.1587348333594451 177
 ```
 
 | Field | Meaning |
@@ -279,7 +279,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 | `unit_samples` | `(instructions, cycles)` of every unit |
 | `detailed` | Full statistics of the measured units |
 
-The confidence interval describes the *statistical* uncertainty: here CPI 0.790 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2651. More units (a smaller `interval`) narrow the interval.
+The confidence interval describes the *statistical* uncertainty: here CPI 0.765 plus or minus 15.9%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.3089, 0.2% away from the estimate of 1.3068. More units (a smaller `interval`) narrow the interval.
 
 ## GPU: Device, Kernel and Buffer
 
@@ -301,7 +301,7 @@ print(st.simd_efficiency, st.achieved_occupancy, st.occupancy_limiter, st.coales
 
 ```output
 Kernel(name="vector_add", instructions=19, regs=15) (4, 'warps', 1.0)
-GpuStats(cycles=802, ipc=0.7581047381546134) [1. 2. 3. 4. 5.]
+GpuStats(cycles=1002, ipc=0.6067864271457086) [1. 2. 3. 4. 5.]
 1.0 0.23754980079681276 warps 1.0
 ```
 
@@ -309,18 +309,33 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 
 | API | What it does |
 |---|---|
-| `gpu.Device(config="edu-small", **overrides)` | A simulated GPU with its own memory |
+| `gpu.Device(config="edu-small", **overrides)` | A simulated GPU with its own memory; overrides use `__` for dots, for example `exec_model="mimd", mimd__coalesce_window=4` |
 | `dev.array(values, dtype=None)` | Allocate and fill (lists or NumPy arrays; dtype `f32`, `u32`, `i32`) |
 | `dev.zeros(n, dtype)`, `dev.alloc(n, dtype)` | Allocate zero-filled memory |
 | `dev.occupancy(kernel, block)` | `(blocks_per_sm, limiting_resource, occupancy)` without launching |
 | `dev.launch(kernel, grid, block, args)` | Launch; returns `GpuStats`. `grid` and `block` are ints or tuples |
 | `dev.free_all()` | Release all buffers |
 | `buf.read(n=None, numpy=None)`, `buf.write(values)` | Copy data back and forth (NumPy arrays if NumPy is installed) |
-| `gpu.Kernel(source)`, `gpu.Kernel.from_file(path)` | Assemble a kernel |
+| `gpu.Kernel(source)`, `gpu.Kernel.from_file(path, name=None)` | Assemble a kernel (`name` selects one of several in a file) |
 | `kernel.name`, `regs_used`, `shared_bytes`, `disasm()` | Kernel information and the listing with reconvergence points |
 | `gpu.Kernel.from_opencl(src)`, `from_spirv(data)` | OpenCL C and SPIR-V; see [OpenCL kernels](opencl.html) |
 
-`GpuStats` holds every launch statistic: `cycles`, `ipc`, `warp_insts`, `thread_insts`, `achieved_occupancy`, `theoretical_occupancy`, `occupancy_limiter`, `blocks_per_sm`, `simd_efficiency`, `branches`, `divergent_branches`, `stalls`, `unit_mix`, `global_load_transactions`, `coalescing_efficiency`, `shared_bank_conflicts`, `atomic_insts`, `barriers`, `l1`, `l2`, `dram`, `ipc_per_sm` and `timeline`. The [GPU guide](gpu-simt.html) explains them.
+`GpuStats` is a dictionary whose keys are also attributes. It holds every launch statistic:
+
+| Group | Fields |
+|---|---|
+| Launch | `kernel`, `grid`, `block`, `warps_per_block`, `regs_per_thread` |
+| Throughput | `cycles`, `warp_insts`, `thread_insts`, `ipc`, `ipc_per_sm`, `sm_active_cycles`, `sm_warp_insts` |
+| Occupancy | `achieved_occupancy`, `theoretical_occupancy`, `occupancy_limiter`, `blocks_per_sm` |
+| Control flow | `simd_efficiency`, `branches`, `divergent_branches`, `lane_activity` (issued instructions by number of active lanes) |
+| Issue slots | `stalls` (`issued`, `scoreboard`, `memory`, `pipeline`, `mem_throttle`, `barrier`, `idle`, `drained`), `scheduler_stalls` (the same per scheduler or MIMD core), `unit_mix` (`alu`, `sfu`, `ldst`, `ctrl`) |
+| Global memory | `global_load_insts`, `global_store_insts`, `global_load_transactions`, `global_store_transactions`, `global_atomic_transactions`, `global_requested_bytes`, `global_transferred_bytes`, `coalescing_efficiency` |
+| Shared memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `atomic_insts`, `barriers` |
+| Caches and DRAM | `l1`, `l2` (the same fields as CPU caches), `l1_hit_rate`, `l2_hit_rate`, `dram` |
+| Execution model | `exec_model`, `thread_ipc`, `issue_utilization`, `issue_units_per_sm`, `threads_per_issue_unit`, `logical_warp_size`, `reconvergences` and `its_yields` (ITS), `collectives` and `coalesce_merges` (MIMD) |
+| Time series | `timeline` (needs `timeline_interval`) |
+
+The [GPU guide](gpu-simt.html) explains them.
 
 ### Comparing warp schedulers
 
@@ -334,10 +349,31 @@ for policy in ["lrr", "gto", "two_level"]:
 ```
 
 ```output
-lrr 967 0.717 128 [40, 24, 40, 24]
-gto 997 0.717 128 [40, 24, 40, 24]
-two_level 971 0.717 128 [40, 24, 40, 24]
+lrr 1167 0.717 128 [40, 24, 40, 24]
+gto 1197 0.717 128 [40, 24, 40, 24]
+two_level 1171 0.717 128 [40, 24, 40, 24]
 ```
+
+### Choosing an execution model
+
+`exec_model` selects how threads issue: `simt` (the default, lockstep warps), `its` (independent thread scheduling) or `mimd` (every thread on its own scalar core context). Pass it like any other override:
+
+```python
+k = gpu.Kernel.from_file("examples/gpu/divergence_demo.simt")
+for model in ["simt", "its", "mimd"]:
+    dev = gpu.Device("edu-small", exec_model=model)
+    out = dev.zeros(256, "u32")
+    s = dev.launch(k, grid=2, block=128, args=[out])
+    print(model, s.cycles, s.warp_insts, round(s.thread_ipc, 2), round(s.issue_utilization, 3), out.read(4, numpy=False))
+```
+
+```output
+simt 439 240 12.25 0.068 [40, 24, 40, 24]
+its 439 240 12.25 0.068 [40, 24, 40, 24]
+mimd 422 5504 12.74 0.102 [40, 24, 40, 24]
+```
+
+The results are identical. SIMT and ITS issue 240 warp instructions; under MIMD every issue slot holds one thread, so the same work takes 5,504 slots, spread over 32 cores per SM instead of 2 warp schedulers. Each thread runs only its own path, so MIMD finishes slightly sooner here. `examples/python/gpu_exec_models.py` makes the same comparison for a k-way divergent kernel and a strided copy, with and without `mimd__coalesce_window`.
 
 ### Exploring occupancy
 
@@ -369,11 +405,13 @@ loop:
     ecall
 """
 st = sp.run(src, "inorder-scalar")                # source text is assembled on the fly
-print(st.insts, st.cycles)                        # 2004 2214
+print(st.insts, st.cycles)                        # 2004 2154
 
 n, code, out = sp.execute("examples/riscv/build/hello")   # functional only: (instructions, exit code, output)
 print(sp.disassemble(0x00100513))                 # li a0, 1
 ```
+
+`sp.execute(program, max_insts=None, args=(), stdin=None, env=None)` runs a program functionally, without a timing model, and returns `(instructions, exit code, output)`; the exit code is `None` if `max_insts` stopped it first.
 
 `sp.Program.file(path)`, `Program.asm(source)`, `Program.elf(data)` and `Program.x86(code)` make the program type explicit; `sp.assemble(source)` returns the sections, symbols and entry point of a RISC-V source.
 
@@ -405,6 +443,7 @@ cfg = legacy.to_config(NUM_THREADS=2, FORWARD_EN=True)         # inspect the tra
 | [`quickstart.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/quickstart.py) | One program on five cores, with a top-down table |
 | [`rob_sweep.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/rob_sweep.py) | ROB size times branch predictor, in parallel, with a plot |
 | [`gpu_saxpy.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_saxpy.py) | SAXPY under three warp schedulers |
+| [`gpu_exec_models.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_exec_models.py) | A k-way divergent kernel and a strided copy under the SIMT, ITS and MIMD execution models |
 | [`legacy_regression.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/legacy_regression.py) | The v1 regression on a gem5 trace |
 
 Every function has a docstring: `help(sp.sweep)` or `help(gpu.Device)` in a Python shell.
