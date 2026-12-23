@@ -447,6 +447,26 @@ These are listed so results are interpreted correctly:
 
 - **Wrong path:** wrong-path instructions are not executed. Their cost is
   charged, but they do not pollute caches or predictors.
+- **Out-of-order core simplifications.** Each one makes the core somewhat
+  optimistic. The figures are IPC changes on the bundled CoreMark,
+  Dhrystone and Embench binaries (geometric mean, RISC-V) when the
+  simplification is removed or approximated.
+  - Consumers of a load wake exactly when its data arrives. There is no
+    load-hit speculation and no replay after a miss. Adding 2 cycles to every
+    L1D miss, a proxy for replay, costs under 0.2%.
+  - A store issues only when both its address and its data are ready. There
+    is no split into store-address and store-data micro-ops. An upper bound
+    on the split (stores issue on the address alone) gains 1.7% on
+    `ooo-medium` and 14% on `ooo-large`.
+  - The branch predictor is trained with the outcome at fetch. Delaying
+    training raises MPKI by 5–17% and lowers IPC by 0.1–0.7%.
+  - A taken branch that hits in the BTB costs no fetch bubble. A one-cycle
+    bubble per taken branch costs 14% on `ooo-medium` and 15% on `ooo-large`.
+  - Functional units are pools without issue ports. A non-pipelined divide or
+    square root occupies its whole unit, so on `ooo-medium` an integer divide
+    also blocks the multiplier. Moving branches to a single branch unit (the
+    Cortex-A76 arrangement) costs 1.1%.
+  - A load may issue in the same cycle as the older store that it waits for.
 - **Multi-core:** cores run independent programs. There is no cache coherence
   and no shared memory between cores.
 - **RISC-V floating point:** arithmetic uses round-to-nearest-even;

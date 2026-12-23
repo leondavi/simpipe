@@ -413,7 +413,8 @@ fn inorder_mt_threads_do_not_block_each_other() {
 
 fn stats_fingerprint(st: &SimStats) -> String {
     let c = &st.cores[0];
-    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores)).unwrap()
+    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores, c.store_forwards))
+        .unwrap()
 }
 
 #[test]
@@ -460,7 +461,13 @@ _start:
     li a7, 93
     ecall
 "#;
-    for (name, src) in [("store stream", store_stream), ("miss chain", MISS_CHAIN), ("branchy", branchy)] {
+    for (name, src) in [
+        ("store stream", store_stream),
+        ("miss chain", MISS_CHAIN),
+        ("branchy", branchy),
+        ("store buffer overlap", SB_OVERLAP),
+        ("violations", &violations()),
+    ] {
         for p in ["ooo-medium", "inorder-dual"] {
             let cfg = preset(p).unwrap();
             let skip = run(cfg.clone(), src);
@@ -808,4 +815,130 @@ fn gpu_streaming_copy_scales_with_size() {
         assert!(s.cycles as f64 >= 0.85 * prev as f64, "N={n}: {} cycles after {prev}", s.cycles);
         prev = s.cycles;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the out-of-order core validation.
+// ---------------------------------------------------------------------------
+
+/// A store that misses (its store-buffer entry drains late) followed by a
+/// partially overlapping store/load pair that hits: the load waits for an
+/// entry behind the oldest one in the store buffer.
+const SB_OVERLAP: &str = r#"
+.text
+_start:
+    addi sp, sp, -64
+    li s0, 0x40000000
+    li s1, 4160
+    li t6, 400
+1:  sd t6, 0(s0)
+    add s0, s0, s1
+    sw t6, 0(sp)
+    ld a2, 0(sp)
+    add a3, a3, a2
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+
+/// Twenty static store/load pairs that each violate once before the store
+/// sets learn them, with a forwarded load younger than every violating load.
+fn violations() -> String {
+    let pair = "  div t2, t3, t4\n  add t5, sp, t2\n  sd a1, 0(t5)\n  ld a2, 0(sp)\n  sd a3, 8(sp)\n  ld a4, 8(sp)\n";
+    looped(&pair.repeat(20), 50, "  addi sp, sp, -64\n  li t3, 0\n  li t4, 1")
+}
+
+/// Independent ALU operations on a wide back end with a minimal fetch
+/// buffer: instructions in flight through the frontend pipeline occupy its
+/// latches, not the fetch buffer, so throughput is the fetch width.
+#[test]
+fn ooo_fetch_buffer_excludes_the_frontend_pipeline() {
+    let regs = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+    let body: String = (0..4).flat_map(|_| regs.iter()).map(|r| format!("  addi {r}, {r}, 1\n")).collect();
+    let mut cfg = perfect("ooo-medium");
+    let o = &mut cfg.ooo;
+    (o.fetch_width, o.fetch_buffer, o.frontend_latency, o.fetch_block_bytes, o.max_taken_per_cycle) =
+        (4, 4, 5, 1024, 4);
+    (o.rename_width, o.issue_width, o.commit_width) = (8, 8, 8);
+    o.fus[0].count = 8;
+    // Before the fix the fetch buffer also held the 5 frontend stages:
+    // IPC = fetch_buffer / frontend_latency = 0.8.
+    let per_iter = |n: u32| run(cfg.clone(), &looped(&body, n, "")).cycles as f64;
+    let ipc = 66.0 * 1000.0 / (per_iter(1500) - per_iter(500));
+    assert!((ipc - 4.0).abs() < 0.02, "ipc {ipc}, expected the fetch width (4)");
+}
+
+/// The store buffer writes `store_drain_width` stores per cycle: 16
+/// independent stores per iteration run at min(store units, drain width).
+#[test]
+fn ooo_store_buffer_drain_width() {
+    let body: String = (0..16).map(|i| format!("  sd a{}, {}(sp)\n", i % 8, 8 * i)).collect();
+    let src = |n| looped(&body, n, "  addi sp, sp, -256");
+    for (drain, expect) in [(1, 1.0), (2, 2.0)] {
+        let mut cfg = perfect("ooo-large");
+        cfg.ooo.store_drain_width = drain;
+        let c = run(cfg.clone(), &src(1500)).cycles - run(cfg, &src(500)).cycles;
+        let per_cycle = 16.0 * 1000.0 / c as f64;
+        assert!((per_cycle - expect).abs() < 0.02, "drain width {drain}: {per_cycle} stores/cycle");
+    }
+    assert_eq!(preset("ooo-large").unwrap().ooo.store_drain_width, 2, "ooo-large has two store pipes");
+}
+
+/// A loop of 768 direct jumps 4 bytes apart fits a 1024-entry BTB. The set
+/// index used to drop the always-zero PC bit 1 of such code, so only half
+/// the sets were used and every jump missed.
+#[test]
+fn btb_uses_every_set_for_aligned_code() {
+    let src = |iters: u32| {
+        let mut s = format!(".text\n_start:\n  li t6, {iters}\nloop:\n");
+        for i in 0..768 {
+            s.push_str(&format!("  j k{i}\nk{i}:\n"));
+        }
+        s + "  addi t6, t6, -1\n  beqz t6, done\n  j loop\ndone:\n  li a0, 0\n  li a7, 93\n  ecall\n"
+    };
+    let mut cfg = perfect("ooo-medium");
+    cfg.bpred.btb_entries = 1024;
+    let misses = |n| run(cfg.clone(), &src(n)).cores[0].bpred.btb_misses;
+    let per_iter = (misses(60) - misses(20)) as f64 / 40.0;
+    assert!(per_iter < 2.0, "{per_iter} BTB misses per iteration of 770 branches");
+}
+
+/// load -> addi -> store through memory, where the store does not cover the
+/// load (forwarding fails): the load waits until the store has written the
+/// L1D from the store buffer, then reads it. Period = store (1) + L1D write
+/// + AGU (1) + L1D read + addi (1); a covering store forwards (period 6).
+#[test]
+fn partial_store_overlap_waits_for_the_store_buffer() {
+    let setup = "  addi sp, sp, -64\n  sd x0, 0(sp)";
+    for (name, l1) in [("ooo-medium", 4.0), ("ooo-large", 5.0)] {
+        let cfg = preset(name).unwrap();
+        let per_iter = |store: &str| {
+            let body = format!("  ld a0, 0(sp)\n  addi a0, a0, 1\n  {store}\n");
+            let c = |n| run(cfg.clone(), &looped(&body, n, setup)).cycles;
+            (c(3000) - c(1000)) as f64 / 2000.0
+        };
+        let partial = per_iter("sw a0, 0(sp)");
+        let expect = 3.0 + 2.0 * l1;
+        assert!((partial - expect).abs() < 0.05, "{name}: partial overlap {partial} cycles, expected {expect}");
+        let misaligned = per_iter("sd a0, 4(sp)");
+        assert!((misaligned - expect).abs() < 0.05, "{name}: misaligned {misaligned} cycles, expected {expect}");
+        let full = per_iter("sd a0, 0(sp)");
+        let fwd = 2.0 + cfg.ooo.store_forward_latency as f64;
+        assert!((full - fwd).abs() < 0.05, "{name}: forwarding {full} cycles, expected {fwd}");
+    }
+}
+
+/// Store forwards are counted for committed loads only: loads squashed by a
+/// memory-order violation and re-executed used to be counted twice.
+#[test]
+fn store_forwards_are_counted_at_commit() {
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.ooo.mem_dep = MemDepPolicy::StoreSets;
+    let st = run(cfg, &violations());
+    let c = &st.cores[0];
+    assert!(c.stalls.memory_order_violations >= 20, "violations {}", c.stalls.memory_order_violations);
+    assert!(c.store_forwards <= c.loads, "forwards {} > committed loads {}", c.store_forwards, c.loads);
+    assert!(c.store_forwards >= c.loads * 9 / 10, "forwards {} of {} loads", c.store_forwards, c.loads);
 }
