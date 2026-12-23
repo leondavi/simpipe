@@ -115,7 +115,7 @@ These programs work straight away, with no compiler needed.
 | [`examples/x86`](examples/x86) | Freestanding and libc x86-64 C programs |
 | [`examples/gpu`](examples/gpu) | Eight commented SIMT kernels (vector add, SAXPY, reductions, tiled matmul, atomics, divergence, warp shuffles) and the ISA reference |
 | [`examples/configs`](examples/configs) | Configuration files: a big core, a teaching pipeline, a 4-thread barrel processor |
-| [`examples/python`](examples/python) | Quick start, parallel ROB-size sweep, GPU scheduler comparison, legacy regression |
+| [`examples/python`](examples/python) | Quick start, parallel ROB-size sweep, GPU scheduler comparison, GPU execution models (SIMT / ITS / MIMD), legacy regression |
 
 ## Using simpipe
 

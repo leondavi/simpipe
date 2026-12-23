@@ -133,6 +133,27 @@ def test_gpu_vector_add_and_stats():
     assert blocks >= 1 and 0 < frac <= 1 and limiter
 
 
+def test_gpu_execution_models():
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "warp_shuffle_reduce.simt"))
+    n = 3000
+    sums, stats = [], {}
+    for model in ["simt", "its", "mimd"]:
+        dev = gpu.Device("edu-small", exec_model=model, mimd__coalesce_window=2)
+        data = dev.array([i % 17 for i in range(n)], "u32")
+        out = dev.zeros(1, "u32")
+        st = dev.launch(k, grid=(n + 255) // 256, block=256, args=[data, out, n])
+        sums.append(out.read(numpy=False)[0])
+        stats[model] = st
+    assert sums == [sum(i % 17 for i in range(n))] * 3
+    assert stats["simt"]["exec_model"] == "simt" and stats["mimd"]["exec_model"] == "mimd"
+    assert stats["mimd"]["collectives"] > 0 and stats["mimd"]["simd_efficiency"] == 1.0
+    assert stats["mimd"]["issue_units_per_sm"] == 32
+    assert len(stats["its"]["lane_activity"]) == 33
+    assert stats["simt"]["thread_insts"] == stats["mimd"]["thread_insts"]
+    with pytest.raises(ValueError):
+        gpu.Device("edu-small", exec_model="vliw")
+
+
 def test_gpu_errors():
     with pytest.raises(ValueError):
         gpu.Kernel(".kernel broken\n  addd r0, r1, r2\n")
