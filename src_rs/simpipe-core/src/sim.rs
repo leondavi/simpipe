@@ -390,6 +390,7 @@ impl Simulation {
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
         }
+        sim.limit_streams();
         Ok(sim)
     }
 
@@ -404,10 +405,28 @@ impl Simulation {
         let mut sim = Self::new(cfg, &Program::Gem5Csv("pc,m_inst\n".into()), &[])?;
         for core in sim.cores.iter_mut() {
             for th in core.threads() {
+                let space = th.addr_space;
                 *th = ThreadCtx::new(th.tid, Box::new(t.clone()));
+                th.addr_space = space;
             }
         }
+        sim.limit_streams();
         Ok(sim)
+    }
+
+    /// `max_insts` is per thread: each stream ends after exactly that many
+    /// detailed instructions, so no thread overshoots (wide issue or commit)
+    /// or runs ahead of the others (multithreading).
+    fn limit_streams(&mut self) {
+        let limit = self.cfg.sim.max_insts;
+        if limit > 0 {
+            for c in self.cores.iter_mut() {
+                for th in c.threads() {
+                    let p = th.pulled();
+                    th.set_limit(p + limit);
+                }
+            }
+        }
     }
 
     /// Functional warm-up of caches and branch predictors.
@@ -856,7 +875,7 @@ fn warm_thread(
         if u.first_uop() && u.pc >> 6 != last_line {
             last_line = u.pc >> 6;
             *clock += 200;
-            ports.fetch(mem, u.pc, *clock);
+            ports.fetch(mem, u.pc.wrapping_add(th.addr_space), *clock);
         }
         if let Some(b) = u.branch {
             if u.class.is_ctrl() {
@@ -868,10 +887,11 @@ fn warm_thread(
         }
         if let Some(m) = u.mem {
             *clock += 200;
+            let addr = m.addr.wrapping_add(th.addr_space);
             if u.is_store() {
-                ports.store(mem, m.addr, u.pc, *clock);
+                ports.store(mem, addr, u.pc, *clock);
             } else {
-                ports.load(mem, m.addr, u.pc, *clock);
+                ports.load(mem, addr, u.pc, *clock);
             }
         }
         if u.last_uop {

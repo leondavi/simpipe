@@ -16,6 +16,10 @@ use crate::types::{Addr, Cycle, MicroOp, OpClass, SimError};
 pub struct ThreadCtx {
     pub tid: u32,
     pub fe: Box<dyn Frontend>,
+    /// Added to this thread's instruction and data addresses (on top of the
+    /// core's `addr_offset`) so the private address spaces of hardware
+    /// threads sharing a core's caches don't alias.
+    pub addr_space: u64,
     pending: VecDeque<MicroOp>,
     scratch: Vec<MicroOp>,
     fe_done: bool,
@@ -36,6 +40,7 @@ impl ThreadCtx {
         ThreadCtx {
             tid,
             fe,
+            addr_space: 0,
             pending: VecDeque::with_capacity(64),
             scratch: Vec::with_capacity(8),
             fe_done: false,

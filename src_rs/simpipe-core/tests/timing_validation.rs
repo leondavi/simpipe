@@ -942,3 +942,297 @@ fn store_forwards_are_counted_at_commit() {
     assert!(c.store_forwards <= c.loads, "forwards {} > committed loads {}", c.store_forwards, c.loads);
     assert!(c.store_forwards >= c.loads * 9 / 10, "forwards {} of {} loads", c.store_forwards, c.loads);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the in-order and multithreaded core validation.
+// ---------------------------------------------------------------------------
+
+/// Cycles per block of `op` followed by `d - 1` independent ALU fillers, so
+/// `op` depends on itself at distance `d` (loop overhead cancels out).
+fn raw_block_cycles(cfg: &SimConfig, op: &str, d: usize, setup: &str) -> f64 {
+    let fill = ["s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11"];
+    let src = |m: usize| {
+        let mut body = String::new();
+        for k in 0..m {
+            body += &format!("  {op}\n");
+            for i in 0..d - 1 {
+                let r = fill[(k * (d - 1) + i) % fill.len()];
+                body += &format!("  addi {r}, {r}, 1\n");
+            }
+        }
+        looped(&body, 300, setup).replace(".text\n", ".data\ncell: .dword 0\n.text\n")
+    };
+    let c = |m| run(cfg.clone(), &src(m)).cycles as f64;
+    (c(16) - c(8)) / (8.0 * 300.0)
+}
+
+/// RAW hazards on the scalar in-order core: a consumer at distance `d` from
+/// its producer stalls exactly `latency - d` cycles (none when d >= latency).
+/// Without the bypass network results are read after `execute_stages`.
+#[test]
+fn inorder_raw_stalls_are_latency_minus_distance() {
+    let cfg = perfect("inorder-scalar");
+    let l2u = 1 + cfg.mem.l1d.hit_latency as usize;
+    let ops: [(&str, usize, &str); 5] = [
+        ("addi a0, a0, 1", 1, ""),
+        ("ld a0, 0(a0)", l2u, "  la a0, cell\n  sd a0, 0(a0)"),
+        ("mul a0, a0, a1", 3, "  li a1, 1"),
+        ("fadd.d fa0, fa0, fa1", 3, ""),
+        ("fmul.d fa0, fa0, fa1", 4, ""),
+    ];
+    let mut nofwd = cfg.clone();
+    nofwd.inorder.forwarding = false;
+    let stages = nofwd.inorder.execute_stages as usize;
+    for (op, lat, setup) in ops {
+        for d in 1..=5 {
+            let got = raw_block_cycles(&cfg, op, d, setup);
+            assert!(
+                (got - lat.max(d) as f64).abs() < 0.01,
+                "`{op}` at distance {d}: {got} cycles, expected {}",
+                lat.max(d)
+            );
+            let got = raw_block_cycles(&nofwd, op, d, setup);
+            let want = lat.max(stages).max(d) as f64;
+            assert!((got - want).abs() < 0.01, "no bypass: `{op}` at distance {d}: {got} cycles, expected {want}");
+        }
+    }
+    // The non-pipelined divider is a structural hazard at any distance.
+    for d in [1, 4] {
+        let got = raw_block_cycles(&cfg, "div a0, a0, a1", d, "  li a1, 1\n  li a0, 7");
+        assert!((got - 18.0).abs() < 0.01, "div at distance {d}: {got}");
+    }
+}
+
+/// Without prediction every taken branch waits for resolution: the next
+/// instruction issues `branch_resolve_stage + mispredict_penalty + L1I hit`
+/// cycles after the branch.
+#[test]
+fn inorder_taken_branch_cost_without_prediction() {
+    let body = "  addi s1, s1, 1\n  addi s2, s2, 1\n  addi s3, s3, 1\n  addi s4, s4, 1\n";
+    for (rs, pen) in [(1, 0), (2, 1), (4, 3)] {
+        let mut cfg = perfect("inorder-scalar");
+        cfg.inorder.branch_prediction = false;
+        cfg.inorder.branch_resolve_stage = rs;
+        cfg.inorder.mispredict_penalty = pen;
+        let c = |n| run(cfg.clone(), &looped(body, n, "")).cycles as f64;
+        let per_iter = (c(2000) - c(1000)) / 1000.0;
+        let want = 6.0 + (rs + pen + cfg.mem.l1i.hit_latency - 1) as f64;
+        assert!((per_iter - want).abs() < 0.01, "resolve {rs} penalty {pen}: {per_iter}, expected {want}");
+    }
+}
+
+/// A load fully covered by a store still in the store buffer receives its
+/// data by forwarding (load-to-use of an L1 hit) instead of waiting for the
+/// store's write-allocate miss; a partially overlapping load waits until the
+/// store has written the cache.
+#[test]
+fn inorder_store_buffer_forwards_covering_loads() {
+    let setup = "  li s1, 0x40000000\n  li s2, 4096";
+    let n = 400u64;
+    for name in ["inorder-scalar", "inorder-dual"] {
+        let cfg = preset(name).unwrap();
+        let l2u = 1.0 + cfg.mem.l1d.hit_latency as f64;
+        // Each store misses to DRAM (a new page every iteration).
+        let full = run(
+            cfg.clone(),
+            &looped("  sd t6, 0(s1)\n  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup),
+        );
+        let c = &full.cores[0];
+        assert_eq!(c.store_forwards, n, "{name}: every load forwards");
+        assert!((c.avg_load_latency - l2u).abs() < 1e-9, "{name}: forwarded load latency {}", c.avg_load_latency);
+        let part = run(
+            cfg.clone(),
+            &looped("  sw t6, 0(s1)\n  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup),
+        );
+        assert_eq!(part.cores[0].store_forwards, 0, "{name}");
+        // The partial overlap waits for the store's miss: as slow as a load
+        // that misses itself, more than twice the forwarded loop.
+        let miss = run(cfg.clone(), &looped("  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup));
+        let (p, f, m) = (part.cycles as f64, full.cycles as f64, miss.cycles as f64);
+        assert!(p > 2.0 * f && p > 0.9 * m, "{name}: partial overlap {p} vs forwarded {f} and missing load {m} cycles");
+    }
+    // L1 hits: ld -> addi -> store, reloaded next iteration. A covering store
+    // forwards (period 6 on both presets); a partial one is written to the
+    // L1D at issue + 1 + L1D latency, which delays the dual core's reload.
+    let setup = "  addi sp, sp, -64\n  sd x0, 0(sp)";
+    for (name, full, partial) in [("inorder-scalar", 6.0, 6.0), ("inorder-dual", 6.0, 7.0)] {
+        let cfg = preset(name).unwrap();
+        let per_iter = |store: &str| {
+            let body = format!("  ld a0, 0(sp)\n  addi a0, a0, 1\n  {store}\n");
+            let c = |n| run(cfg.clone(), &looped(&body, n, setup)).cycles;
+            (c(3000) - c(1000)) as f64 / 2000.0
+        };
+        assert!((per_iter("sd a0, 0(sp)") - full).abs() < 0.01, "{name}: covering store");
+        assert!((per_iter("sw a0, 0(sp)") - partial).abs() < 0.01, "{name}: partial store");
+    }
+}
+
+/// Fences and atomics wait for the store buffer to drain, as in the
+/// out-of-order core: a store miss before each of them serializes the loop.
+#[test]
+fn inorder_fences_and_atomics_drain_the_store_buffer() {
+    let setup = "  li s0, 0x30000000\n  li s1, 0x40000000\n  li a2, 1\n";
+    let body = |second: &str| format!("  sd a2, 0(s1)\n  li t0, 4096\n  add s1, s1, t0\n  {second}\n");
+    let n = 400;
+    for name in ["inorder-scalar", "inorder-dual", "simpipe-mt"] {
+        let mut cfg = preset(name).unwrap();
+        cfg.mem.perfect = false;
+        cfg.inorder.threads = 1;
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+        let per = |second: &str| run(cfg.clone(), &looped(&body(second), n, setup)).cycles as f64 / n as f64;
+        let (load, amo, fence) = (per("ld a1, 0(s0)"), per("amoadd.d a1, a2, (s0)"), per("fence"));
+        // Each store misses to DRAM (~150+ cycles); only the AMO and the fence wait for it.
+        assert!(amo > 120.0 && amo > 2.0 * load, "{name}: AMO {amo} vs load {load} cycles/iteration");
+        assert!(fence > 120.0 && fence > 2.0 * load, "{name}: fence {fence} vs load {load} cycles/iteration");
+    }
+}
+
+/// Cycles lost to a full store buffer are memory bound and counted as
+/// `store_buffer_full` stalls (they used to be backend-core, uncounted).
+#[test]
+fn inorder_store_buffer_full_is_memory_bound() {
+    let src = r#"
+.text
+_start:
+    li s0, 0x40000000
+    li s1, 0x3ffffc0
+    li s2, 6364136223846793005
+    li a0, 12345
+    li t6, 1000
+1:  mul a0, a0, s2
+    addi a0, a0, 1
+    srli t0, a0, 20
+    and t0, t0, s1
+    add t0, t0, s0
+    sd t6, 0(t0)
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.inorder.store_buffer = 1;
+    let st = run(cfg, src);
+    let c = &st.cores[0];
+    let lost = c.topdown.slots - c.topdown.retiring;
+    assert!(
+        c.topdown.backend_memory * 10 > lost * 9,
+        "backend memory {} of {lost} lost slots",
+        c.topdown.backend_memory
+    );
+    assert!(c.stalls.store_buffer_full * 10 > lost * 9, "store_buffer_full {} of {lost}", c.stalls.store_buffer_full);
+}
+
+/// `max_insts` is per thread and exact: wide issue/commit used to overshoot
+/// by one, and multithreaded cores stopped on the sum over threads.
+#[test]
+fn max_insts_is_exact_per_thread() {
+    let body: String =
+        (1..=7).map(|i| format!("  addi s{i}, s{i}, 1\n")).collect::<String>() + "  ld a2, 0(sp)\n  add a3, a3, a2\n";
+    let src = looped(&body, 100_000, "  addi sp, sp, -64");
+    for name in ["inorder-scalar", "inorder-dual", "simpipe-mt", "ooo-medium", "ooo-large"] {
+        for n in [1000u64, 12_345] {
+            let mut cfg = preset(name).unwrap();
+            cfg.sim.max_insts = n;
+            cfg.sim.warmup_insts = 500;
+            let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run().unwrap();
+            assert_eq!(st.stop_reason, "max_insts reached", "{name}");
+            for t in &st.cores[0].threads {
+                assert_eq!(t.insts, n, "{name}: thread {} committed {}", t.tid, t.insts);
+            }
+        }
+    }
+}
+
+/// Identical programs on RR and EVENT barrels get equal shares, and the
+/// per-thread counts add up to the core's.
+#[test]
+fn inorder_mt_policies_share_fairly() {
+    use simpipe_core::config::ThreadPolicy;
+    let body = "  ld a2, 0(sp)\n  add a3, a3, a2\n  mul a4, a4, a1\n  addi s1, s1, 1\n";
+    let src = looped(body, 100_000, "  addi sp, sp, -16\n  li a1, 1");
+    for (name, threads) in [("simpipe-mt", 4), ("inorder-dual", 3)] {
+        for pol in [ThreadPolicy::Rr, ThreadPolicy::Event] {
+            let mut cfg = preset(name).unwrap();
+            cfg.inorder.threads = threads;
+            cfg.inorder.thread_policy = pol;
+            cfg.sim.max_cycles = 30_000;
+            let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run().unwrap();
+            let ti: Vec<u64> = st.cores[0].threads.iter().map(|t| t.insts).collect();
+            assert_eq!(ti.iter().sum::<u64>(), st.cores[0].insts, "{name} {pol:?}");
+            let (lo, hi) = (*ti.iter().min().unwrap() as f64, *ti.iter().max().unwrap() as f64);
+            assert!(lo > 0.99 * hi, "{name} {pol:?}: per-thread instructions {ti:?}");
+        }
+    }
+}
+
+/// Idle skipping (per core, driven by `next_event`) is exact for in-order,
+/// multithreaded (multi-programmed) and multi-core runs.
+#[test]
+fn inorder_idle_skipping_is_exact() {
+    let progs = [
+        Program::RiscvAsm(MISS_CHAIN.into()),
+        Program::RiscvAsm(FENCE_LOOP.into()),
+        Program::RiscvAsm(SB_OVERLAP.into()),
+    ];
+    let cases: [(&str, u32, u32); 5] = [
+        ("inorder-scalar", 1, 1),
+        ("inorder-dual", 3, 1),
+        ("simpipe-mt", 4, 1),
+        ("inorder-scalar", 1, 3),
+        ("inorder-dual", 2, 2),
+    ];
+    for (name, threads, cores) in cases {
+        let mut cfg = preset(name).unwrap();
+        cfg.mem.perfect = false;
+        cfg.inorder.threads = threads;
+        cfg.cores = cores;
+        cfg.inorder.store_buffer = 2;
+        let mut sim = Simulation::new_multi(cfg.clone(), &progs, &[]).unwrap();
+        let skip = sim.run().unwrap();
+        let mut sim = Simulation::new_multi(cfg, &progs, &[]).unwrap();
+        while sim.step(1).unwrap() {}
+        let exact = sim.stats();
+        let key = |st: &SimStats| serde_json::to_string(&(st.cycles, &st.cores, &st.caches, &st.dram)).unwrap();
+        let strip = |st: &SimStats| {
+            let mut st = st.clone();
+            st.host_seconds = 0.0;
+            st.kips = 0.0;
+            st
+        };
+        assert_eq!(key(&strip(&skip)), key(&strip(&exact)), "{name} threads {threads} cores {cores}");
+    }
+}
+
+/// A fetch group never crosses a cache line: with 3-wide fetch (12-byte
+/// blocks) the loop below straddles a line boundary inside one block, and
+/// both lines must be read from the L1I every iteration.
+#[test]
+fn inorder_fetch_group_stays_within_a_cache_line() {
+    // `li t6` plus 14 nops put the loop at TEXT_BASE + 60, the block [60, 72).
+    let src = format!(".text\n_start:\n  li t6, 1000\n{}loop:\n  addi t6, t6, -1\n  bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n", repeat("nop", 14));
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.inorder.fetch_width = 3;
+    let st = run(cfg, &src);
+    let l1i = st.caches.iter().find(|c| c.name == "l1i").unwrap();
+    assert!(l1i.stats.accesses >= 2000, "L1I accesses {}", l1i.stats.accesses);
+}
+
+/// Hardware threads have private address spaces, like cores: four copies of
+/// a DRAM-bound program on one core make four times the misses. The threads'
+/// identical virtual addresses used to alias in the shared caches, so the
+/// copies merged into each other's misses (DRAM reads stayed at 1x).
+#[test]
+fn inorder_threads_do_not_alias_in_shared_caches() {
+    let stats = |threads: u32| {
+        let mut cfg = preset("inorder-dual").unwrap();
+        cfg.inorder.threads = threads;
+        cfg.sim.warmup_insts = 100;
+        run(cfg, MISS_CHAIN)
+    };
+    let (one, four) = (stats(1), stats(4));
+    let l1d = |st: &SimStats| st.caches.iter().find(|c| c.name == "l1d").unwrap().stats.misses;
+    assert_eq!(l1d(&four), 4 * l1d(&one), "L1D misses");
+    assert_eq!(four.dram.reads, 4 * one.dram.reads, "DRAM reads");
+}
