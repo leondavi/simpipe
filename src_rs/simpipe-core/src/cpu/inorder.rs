@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use crate::bpred::{BranchUnit, Outcome};
 use crate::config::{InOrderConfig, ThreadPolicy};
-use crate::cpu::{CoreMemPorts, FuTable, ThreadCtx};
+use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
 use crate::stats::{CoreStats, PcProfile, ThreadStats};
@@ -53,9 +53,9 @@ pub struct InOrderCore {
     pub ports: CoreMemPorts,
     pub bpred: BranchUnit,
     fus: FuTable,
-    /// Completion cycles of stores still being written to the cache (the
-    /// store buffer, shared by the hardware threads).
-    store_buf: VecDeque<Cycle>,
+    /// Stores still being written to the cache (the store buffer, shared by
+    /// the hardware threads): completion cycle, address and size.
+    store_buf: VecDeque<(Cycle, MemInfo)>,
     fetch_rr: usize,
     cur: usize,
     next_id: u64,
@@ -144,7 +144,7 @@ impl InOrderCore {
         if f.uop.serialize && !th.commits.is_empty() {
             return false;
         }
-        if f.uop.class == OpClass::Store && self.store_buffer_full(now) {
+        if self.mem_blocked(&f.uop, now) {
             return false;
         }
         self.fus.next_free(f.uop.class) <= now
@@ -153,7 +153,31 @@ impl InOrderCore {
     /// A store cannot issue while every store-buffer entry still waits for
     /// its cache write (for example behind write-allocate misses).
     fn store_buffer_full(&self, now: Cycle) -> bool {
-        self.store_buf.len() >= self.cfg.store_buffer.max(1) as usize && self.store_buf.iter().all(|&t| t > now)
+        self.store_buf.len() >= self.cfg.store_buffer.max(1) as usize && self.store_buf.iter().all(|&(t, _)| t > now)
+    }
+
+    /// Youngest store still in the store buffer that overlaps `m`:
+    /// `Some(true)` if it covers the access (its data can be forwarded),
+    /// `Some(false)` if it overlaps only partially, `None` if there is none.
+    fn store_buffer_lookup(&self, m: MemInfo, now: Cycle) -> Option<bool> {
+        self.store_buf
+            .iter()
+            .rev()
+            .find(|&&(t, s)| t > now && overlaps(s.addr, s.size, m.addr, m.size))
+            .map(|&(_, s)| covers(s.addr, s.size, m.addr, m.size))
+    }
+
+    /// Store-buffer conditions that hold `u` at issue: a store needs a free
+    /// entry; fences and atomics wait until every buffered store has written
+    /// the cache (as in the out-of-order core); a load partially overlapping
+    /// a buffered store waits until that store has written the cache.
+    fn mem_blocked(&self, u: &MicroOp, now: Cycle) -> bool {
+        match u.class {
+            OpClass::Store => self.store_buffer_full(now),
+            OpClass::Fence | OpClass::Atomic => self.store_buf.iter().any(|&(t, _)| t > now),
+            OpClass::Load => u.mem.is_some_and(|m| self.store_buffer_lookup(m, now) == Some(false)),
+            _ => false,
+        }
     }
 
     fn select_thread(&mut self, now: Cycle) -> Option<usize> {
@@ -214,7 +238,14 @@ impl InOrderCore {
             let mut complete = now + lat as u64;
             let mut mem_lat = 0;
             if let Some(m) = u.mem {
-                if u.is_load() {
+                if u.class == OpClass::Load && self.store_buffer_lookup(m, now) == Some(true) {
+                    // Forwarded from a buffered store, as fast as an L1 hit.
+                    complete = now + lat as u64 + self.ports.l1d_latency as u64;
+                    mem_lat = (complete - now) as u32;
+                    self.load_lat_acc += complete - now;
+                    self.stats.loads += 1;
+                    self.stats.store_forwards += 1;
+                } else if u.is_load() {
                     complete = self.ports.load(mem, m.addr, u.pc, now + lat as u64);
                     if u.class == OpClass::Atomic {
                         // The read-modify-write also writes the line.
@@ -225,8 +256,8 @@ impl InOrderCore {
                     self.stats.loads += 1;
                 } else {
                     let done = self.ports.store(mem, m.addr, u.pc, now + lat as u64);
-                    self.store_buf.retain(|&t| t > now);
-                    self.store_buf.push_back(done);
+                    self.store_buf.retain(|&(t, _)| t > now);
+                    self.store_buf.push_back((done, m));
                     self.stats.stores += 1;
                 }
             } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
@@ -445,6 +476,8 @@ impl InOrderCore {
         // Attribute lost slots to the most "advanced" reason among threads.
         let mut have_inst = false;
         let mut mem_wait = false;
+        let mut sb_full = false;
+        let mut serialize = false;
         let mut badspec = false;
         for th in &self.threads {
             if th.waiting_branch || (now < th.fetch_stall_until && th.fq.is_empty()) {
@@ -456,14 +489,28 @@ impl InOrderCore {
                     if f.uop.src_iter().any(|r| th.sb[r as usize] > now && th.sb_load[r as usize]) {
                         mem_wait = true;
                     }
+                    // Waiting for the store buffer (a free entry, or a drain
+                    // before a fence, atomic or partially overlapping load).
+                    if self.mem_blocked(&f.uop, now) {
+                        mem_wait = true;
+                        sb_full |= f.uop.class == OpClass::Store;
+                    }
+                    serialize |= f.uop.serialize && !th.commits.is_empty();
                 }
             }
         }
+        let td = &mut self.stats.topdown;
         if have_inst {
             if mem_wait {
                 td.backend_memory += lost;
             } else {
                 td.backend_core += lost;
+            }
+            if sb_full {
+                self.stats.stalls.store_buffer_full += k;
+            }
+            if serialize {
+                self.stats.stalls.serialize += k;
             }
         } else if badspec {
             td.bad_speculation += lost;
@@ -505,7 +552,7 @@ impl InOrderCore {
                 }
             }
         }
-        if let Some(&c) = self.store_buf.iter().filter(|&&c| c > now).min() {
+        if let Some(c) = self.store_buf.iter().map(|&(c, _)| c).filter(|&c| c > now).min() {
             t = t.min(c);
         }
         if t == Cycle::MAX {

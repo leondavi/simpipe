@@ -942,3 +942,110 @@ fn store_forwards_are_counted_at_commit() {
     assert!(c.store_forwards <= c.loads, "forwards {} > committed loads {}", c.store_forwards, c.loads);
     assert!(c.store_forwards >= c.loads * 9 / 10, "forwards {} of {} loads", c.store_forwards, c.loads);
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the in-order and multithreaded core validation.
+// ---------------------------------------------------------------------------
+
+/// A load fully covered by a store still in the store buffer receives its
+/// data by forwarding (load-to-use of an L1 hit) instead of waiting for the
+/// store's write-allocate miss; a partially overlapping load waits until the
+/// store has written the cache.
+#[test]
+fn inorder_store_buffer_forwards_covering_loads() {
+    let setup = "  li s1, 0x40000000\n  li s2, 4096";
+    let n = 400u64;
+    for name in ["inorder-scalar", "inorder-dual"] {
+        let cfg = preset(name).unwrap();
+        let l2u = 1.0 + cfg.mem.l1d.hit_latency as f64;
+        // Each store misses to DRAM (a new page every iteration).
+        let full = run(
+            cfg.clone(),
+            &looped("  sd t6, 0(s1)\n  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup),
+        );
+        let c = &full.cores[0];
+        assert_eq!(c.store_forwards, n, "{name}: every load forwards");
+        assert!((c.avg_load_latency - l2u).abs() < 1e-9, "{name}: forwarded load latency {}", c.avg_load_latency);
+        let part = run(
+            cfg.clone(),
+            &looped("  sw t6, 0(s1)\n  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup),
+        );
+        assert_eq!(part.cores[0].store_forwards, 0, "{name}");
+        // The partial overlap waits for the store's miss: as slow as a load
+        // that misses itself, more than twice the forwarded loop.
+        let miss = run(cfg.clone(), &looped("  ld a1, 0(s1)\n  add a3, a3, a1\n  add s1, s1, s2\n", n as u32, setup));
+        let (p, f, m) = (part.cycles as f64, full.cycles as f64, miss.cycles as f64);
+        assert!(p > 2.0 * f && p > 0.9 * m, "{name}: partial overlap {p} vs forwarded {f} and missing load {m} cycles");
+    }
+    // L1 hits: ld -> addi -> store, reloaded next iteration. A covering store
+    // forwards (period 6 on both presets); a partial one is written to the
+    // L1D at issue + 1 + L1D latency, which delays the dual core's reload.
+    let setup = "  addi sp, sp, -64\n  sd x0, 0(sp)";
+    for (name, full, partial) in [("inorder-scalar", 6.0, 6.0), ("inorder-dual", 6.0, 7.0)] {
+        let cfg = preset(name).unwrap();
+        let per_iter = |store: &str| {
+            let body = format!("  ld a0, 0(sp)\n  addi a0, a0, 1\n  {store}\n");
+            let c = |n| run(cfg.clone(), &looped(&body, n, setup)).cycles;
+            (c(3000) - c(1000)) as f64 / 2000.0
+        };
+        assert!((per_iter("sd a0, 0(sp)") - full).abs() < 0.01, "{name}: covering store");
+        assert!((per_iter("sw a0, 0(sp)") - partial).abs() < 0.01, "{name}: partial store");
+    }
+}
+
+/// Fences and atomics wait for the store buffer to drain, as in the
+/// out-of-order core: a store miss before each of them serializes the loop.
+#[test]
+fn inorder_fences_and_atomics_drain_the_store_buffer() {
+    let setup = "  li s0, 0x30000000\n  li s1, 0x40000000\n  li a2, 1\n";
+    let body = |second: &str| format!("  sd a2, 0(s1)\n  li t0, 4096\n  add s1, s1, t0\n  {second}\n");
+    let n = 400;
+    for name in ["inorder-scalar", "inorder-dual", "simpipe-mt"] {
+        let mut cfg = preset(name).unwrap();
+        cfg.mem.perfect = false;
+        cfg.inorder.threads = 1;
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+        let per = |second: &str| run(cfg.clone(), &looped(&body(second), n, setup)).cycles as f64 / n as f64;
+        let (load, amo, fence) = (per("ld a1, 0(s0)"), per("amoadd.d a1, a2, (s0)"), per("fence"));
+        // Each store misses to DRAM (~150+ cycles); only the AMO and the fence wait for it.
+        assert!(amo > 120.0 && amo > 2.0 * load, "{name}: AMO {amo} vs load {load} cycles/iteration");
+        assert!(fence > 120.0 && fence > 2.0 * load, "{name}: fence {fence} vs load {load} cycles/iteration");
+    }
+}
+
+/// Cycles lost to a full store buffer are memory bound and counted as
+/// `store_buffer_full` stalls (they used to be backend-core, uncounted).
+#[test]
+fn inorder_store_buffer_full_is_memory_bound() {
+    let src = r#"
+.text
+_start:
+    li s0, 0x40000000
+    li s1, 0x3ffffc0
+    li s2, 6364136223846793005
+    li a0, 12345
+    li t6, 1000
+1:  mul a0, a0, s2
+    addi a0, a0, 1
+    srli t0, a0, 20
+    and t0, t0, s1
+    add t0, t0, s0
+    sd t6, 0(t0)
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.inorder.store_buffer = 1;
+    let st = run(cfg, src);
+    let c = &st.cores[0];
+    let lost = c.topdown.slots - c.topdown.retiring;
+    assert!(
+        c.topdown.backend_memory * 10 > lost * 9,
+        "backend memory {} of {lost} lost slots",
+        c.topdown.backend_memory
+    );
+    assert!(c.stalls.store_buffer_full * 10 > lost * 9, "store_buffer_full {} of {lost}", c.stalls.store_buffer_full);
+}
