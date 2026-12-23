@@ -485,3 +485,31 @@ fn perf_report() {
     println!("{}", s.summary());
     println!("matmul_tiled 256 (incl. host check): {:.3}s  {:.2} M warp-inst/s", dt, s.warp_insts as f64 / dt / 1e6);
 }
+
+#[test]
+fn memory_timing_uses_addresses_read_before_the_access() {
+    // `ld r2, [r2]` and `atom r2, [r2], ...` overwrite their own address
+    // register. Coalescing and bank conflicts must be computed from the
+    // addresses, not from the values the access returned (memory is zero).
+    let mut g = gpu("edu-small");
+    let d = g.alloc(32 * 128);
+    let lanes = "ld.param r0, [0]\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nadd r2, r0, r1\n";
+    // 128-byte stride: one 32-byte sector per lane, 32 per warp access.
+    let s = g.launch(
+        &Gpu::assemble(&format!("{lanes}ld.global.u32 r2, [r2]\n")).unwrap(),
+        [1, 1, 1],
+        [32, 1, 1],
+        &[d as u32],
+    );
+    assert_eq!(s.unwrap().global_load_transactions, 32);
+    let s = g.launch(
+        &Gpu::assemble(&format!("{lanes}atom.global.add.u32 r2, [r2], 1\n")).unwrap(),
+        [1, 1, 1],
+        [32, 1, 1],
+        &[d as u32],
+    );
+    assert_eq!(s.unwrap().global_load_transactions, 32);
+    // 32-word stride in shared memory: every lane hits bank 0 (31 extra cycles).
+    let k = Gpu::assemble(".shared 4096\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nld.shared.u32 r1, [r1]\n").unwrap();
+    assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().shared_bank_conflicts, 31);
+}

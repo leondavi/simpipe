@@ -1144,10 +1144,16 @@ impl<'a> Engine<'a> {
                     Operand::Mem { base, off } => (base, off),
                     _ => unreachable!(),
                 };
-                let addr_of = |w: &Warp, lane: usize| -> u64 {
+                // Addresses are read once, before the functional effect: a load
+                // or atomic may overwrite its own address register (`ld r2, [r2]`).
+                let mut lane_addr = [0u64; 64];
+                let mut m = gmask;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    m &= m - 1;
                     let bv = base.map(|r| w.regs[r as usize * ws + lane]).unwrap_or(0);
-                    bv.wrapping_add(off as u32) as u64
-                };
+                    lane_addr[lane] = bv.wrapping_add(off as u32) as u64;
+                }
                 let is_store = matches!(ins.op, O::St(_));
                 let is_atom = matches!(ins.op, O::Atom(..));
                 let nact = gmask.count_ones() as u64;
@@ -1156,7 +1162,7 @@ impl<'a> Engine<'a> {
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let a = addr_of(w, lane);
+                    let a = lane_addr[lane];
                     if a % size != 0 {
                         return Err(thread_err(lane, format!("misaligned {}-byte access at 0x{a:x}", size)));
                     }
@@ -1183,7 +1189,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         addrs.push(a);
                         let bv = opv(w, &ins.srcs[1], lane, ws, &sp);
                         let cv = opv(w, &ins.srcs[2], lane, ws, &sp);
@@ -1215,7 +1221,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         if is_store {
                             let v = opv(w, &ins.srcs[1], lane, ws, &sp);
                             match space {
@@ -1259,7 +1265,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         let line = a / line_bytes;
                         let bit = 1u64 << (((a % line_bytes) / sector) & 63);
                         match self.lines.iter_mut().find(|(l, _)| *l == line) {
@@ -1299,7 +1305,7 @@ impl<'a> Engine<'a> {
                                 while mm != 0 {
                                     let lane = mm.trailing_zeros() as usize;
                                     mm &= mm - 1;
-                                    if addr_of(w, lane) / sector == a / sector {
+                                    if lane_addr[lane] / sector == a / sector {
                                         ops += 1;
                                     }
                                 }
@@ -1327,7 +1333,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        words.push(addr_of(w, lane) / bank_bytes);
+                        words.push(lane_addr[lane] / bank_bytes);
                     }
                     words.sort_unstable();
                     words.dedup();
