@@ -7,6 +7,29 @@
   (L1D hit 3 and 4 cycles, store-to-load forwarding no slower than an L1D hit),
   matching their Cortex-A76 and modern big-core classes. CoreMark IPC rises by
   about 6-8% on `ooo-medium` and 8-10% on `ooo-large`.
+- Branch misprediction cost per core class: a mispredicted branch's successor
+  is fetched 10 cycles after it on `ooo-small` (Silvermont), 11 on
+  `ooo-medium` (Cortex-A76) and 17 on `ooo-large` (Golden Cove; 10-cycle
+  frontend). In-order cores lose 2 fetch cycles on `inorder-scalar` (classic
+  5-stage) and 6 on `inorder-dual` (Cortex-A55 / SiFive U74).
+- Two-level BTB timing (`bpred.btb_l0_entries`, `bpred.btb_bubble`): taken
+  branches outside a small zero-bubble level-0 BTB cost a fetch bubble.
+  Presets follow published measurements (`ooo-small` 32/2, `ooo-medium` 16/1,
+  `ooo-large` 128/1, `inorder-dual` 48/2); `inorder-scalar` and `ideal` stay
+  bubble-free.
+- One integer and one FP divider per core, in their own pools: a divide no
+  longer blocks the multiplier or an FP unit, and wide cores no longer get a
+  divider per multiplier. Functional-unit operations take an optional issue
+  `interval` (partially pipelined units); `ooo-large` uses Golden Cove divider
+  timings.
+- Branch predictors train at commit by default (`bpred.update_at`), with the
+  table indices of their prediction.
+- Combined effect on the bundled CoreMark, Dhrystone and Embench binaries
+  (geometric-mean IPC, RISC-V / x86): `ooo-small` -3.2% / -2.7%, `ooo-medium`
+  -4.1% / -4.1%, `ooo-large` -3.1% / -1.7%, `inorder-dual` -2.1% / -1.7%,
+  `inorder-scalar` +0.9% / +0.8%, `ideal` 0% / +2.2% (macro-fusion and
+  dividers), `simpipe-mt` +0.1% / 0%. Committed instructions and exit codes are
+  unchanged.
 
 ### GPU
 - Execution models: `exec_model = simt | its | mimd` (lockstep SIMT, Volta-style
@@ -36,7 +59,14 @@
   - assembler fixes (expression precedence, numeric local labels, `.align` padding, operand range checks);
   - `getcwd`;
   - `ecall` writes `a0`.
+- Out-of-order core: x86 macro-fusion of a flag-setting ALU instruction with
+  the following conditional branch (`ooo.macro_fusion`).
+- Branch prediction: per-thread return address stacks; direct-mapped tables
+  fold the upper PC bits into their index, so 4-byte aligned code uses every
+  entry.
 - In-order cores:
+  - `coarse` thread policy: `switch_quantum` and `switch_penalty`;
+  - decode-time branch redirects count as frontend-bound, not bad speculation;
   - loads forward from the store buffer, and fences and atomics drain it;
   - `--max-insts` is exact per thread;
   - hardware threads have private address spaces in the shared caches.
