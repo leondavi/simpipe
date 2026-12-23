@@ -995,35 +995,182 @@ impl App {
     }
 }
 
+/// Level (1, 2, 3, ...) and core index of a cache named like `l1d.2` or `l3`.
+pub(crate) fn cache_place(name: &str) -> (u8, Option<usize>) {
+    let b = name.as_bytes();
+    let level = if b.len() > 1 && (b[0] == b'l' || b[0] == b'L') && b[1].is_ascii_digit() { b[1] - b'0' } else { 9 };
+    let core = name.rsplit_once('.').and_then(|(_, k)| k.parse().ok());
+    (level, core)
+}
+
+/// Where each cache card goes: `x` (card left edge, relative) and `level` row,
+/// with `parent` the index of the cache its misses go to (`None` = DRAM).
+pub(crate) struct HierLayout {
+    pub levels: Vec<u8>,
+    pub nodes: Vec<(usize, usize, f32, Option<usize>)>, // (cache index, row, x, parent node)
+    pub width: f32,
+    pub card_w: f32,
+}
+
+/// Lay the caches out as one tree per core: L1 caches side by side at the top,
+/// grouped by core, and every outer level centred over the caches it serves.
+pub(crate) fn hier_layout(names: &[&str], avail: f32) -> HierLayout {
+    const GAP: f32 = 14.0;
+    const GROUP_GAP: f32 = 30.0;
+    let places: Vec<(u8, Option<usize>)> = names.iter().map(|n| cache_place(n)).collect();
+    let mut levels: Vec<u8> = places.iter().map(|p| p.0).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    let row_of = |lvl: u8| levels.iter().position(|&l| l == lvl).unwrap_or(0);
+    // Parent: the next outer level's cache of the same core, else its shared cache.
+    let parent_of = |i: usize| -> Option<usize> {
+        let (lvl, core) = places[i];
+        let next = *levels.iter().find(|&&l| l > lvl)?;
+        let same = |j: &usize| places[*j].0 == next;
+        let cands: Vec<usize> = (0..names.len()).filter(same).collect();
+        cands
+            .iter()
+            .copied()
+            .find(|&j| core.is_some() && places[j].1 == core)
+            .or_else(|| cands.iter().copied().find(|&j| places[j].1.is_none()))
+            .or_else(|| cands.first().copied())
+    };
+    // Leaves: the innermost level, ordered by core, then by name (l1i before l1d).
+    let mut leaves: Vec<usize> = (0..names.len()).filter(|&i| places[i].0 == levels[0]).collect();
+    leaves.sort_by(|&a, &b| {
+        let ka = (places[a].1.unwrap_or(0), names[a].starts_with("l1d"));
+        let kb = (places[b].1.unwrap_or(0), names[b].starts_with("l1d"));
+        ka.cmp(&kb).then_with(|| names[a].cmp(names[b]))
+    });
+    let n = leaves.len().max(1) as f32;
+    let mut groups = 0usize;
+    let mut last = None;
+    for &i in &leaves {
+        if Some(places[i].1) != last {
+            groups += 1;
+            last = Some(places[i].1);
+        }
+    }
+    let extra = groups.saturating_sub(1) as f32 * (GROUP_GAP - GAP);
+    let card_w = ((avail - (n - 1.0) * GAP - extra) / n).clamp(160.0, 240.0);
+    let width = n * card_w + (n - 1.0) * GAP + extra;
+    let mut x_of = vec![f32::NAN; names.len()];
+    let mut x = 0.0;
+    let mut last = None;
+    for &i in &leaves {
+        if last.is_some() && Some(places[i].1) != last {
+            x += GROUP_GAP - GAP;
+        }
+        last = Some(places[i].1);
+        x_of[i] = x;
+        x += card_w + GAP;
+    }
+    // Outer levels: centre each cache over its children.
+    for &lvl in &levels[1..] {
+        let row: Vec<usize> = (0..names.len()).filter(|&i| places[i].0 == lvl).collect();
+        for &i in &row {
+            let kids: Vec<f32> =
+                (0..names.len()).filter(|&j| !x_of[j].is_nan() && parent_of(j) == Some(i)).map(|j| x_of[j]).collect();
+            x_of[i] =
+                if kids.is_empty() { (width - card_w) / 2.0 } else { kids.iter().sum::<f32>() / kids.len() as f32 };
+        }
+    }
+    let nodes = (0..names.len())
+        .filter(|&i| !x_of[i].is_nan())
+        .map(|i| (i, row_of(places[i].0), x_of[i], parent_of(i)))
+        .collect();
+    HierLayout { levels, nodes, width, card_w }
+}
+
 /// Memory hierarchy as level cards connected by labelled arrows.
 fn hierarchy(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats, cfg_of: &dyn Fn(&str) -> String) {
-    let mut levels: Vec<Vec<&simpipe_core::stats::NamedCacheStats>> = vec![vec![], vec![], vec![]];
-    for c in &st.caches {
-        let l = if c.name.starts_with("l1") {
-            0
-        } else if c.name.starts_with("l2") {
-            1
+    let avail = ui.available_width() - 8.0;
+    // With several cores, separate L1I/L1D cards may not fit side by side: then
+    // each core's L1 caches share one card (one row per cache).
+    let l1: Vec<usize> = (0..st.caches.len()).filter(|&i| cache_place(&st.caches[i].name).0 == 1).collect();
+    let cores = {
+        let mut c: Vec<Option<usize>> = l1.iter().map(|&i| cache_place(&st.caches[i].name).1).collect();
+        c.dedup();
+        c.len()
+    };
+    let merge = cores > 1 && l1.len() as f32 * 214.0 + cores as f32 * 30.0 > avail;
+    let mut lay_names: Vec<String> = Vec::new();
+    let mut sources: Vec<Vec<usize>> = Vec::new();
+    for (i, c) in st.caches.iter().enumerate() {
+        let (lvl, core) = cache_place(&c.name);
+        if merge && lvl == 1 {
+            let name = format!("l1.{}", core.unwrap_or(0));
+            match lay_names.iter().position(|n| *n == name) {
+                Some(k) => sources[k].push(i),
+                None => {
+                    lay_names.push(name);
+                    sources.push(vec![i]);
+                }
+            }
         } else {
-            2
-        };
-        levels[l].push(c);
+            lay_names.push(c.name.clone());
+            sources.push(vec![i]);
+        }
     }
-    levels.retain(|l| !l.is_empty());
-    let card_w = 240.0;
-    let card_h = 70.0;
+    let names: Vec<&str> = lay_names.iter().map(|s| s.as_str()).collect();
+    let lay = hier_layout(&names, avail);
+    let card_w = lay.card_w;
+    // Narrow cards put the geometry on its own line.
+    let compact = card_w < 220.0;
+    let card_h = if compact { 86.0 } else { 70.0 };
     let vgap = 44.0;
-    let n = levels.len() + 1;
-    let h = n as f32 * card_h + (n - 1) as f32 * vgap + 8.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    let p = ui.painter();
-    let mut prev: Vec<(egui::Pos2, u64)> = vec![];
-    for (li, lvl) in levels.iter().enumerate() {
-        let y = rect.top() + li as f32 * (card_h + vgap);
-        let total_w = lvl.len() as f32 * (card_w + 20.0) - 20.0;
-        let mut centers = vec![];
-        for (i, c) in lvl.iter().enumerate() {
-            let x = rect.center().x - total_w / 2.0 + i as f32 * (card_w + 20.0);
-            let r = Rect::from_min_size(pos2(x, y), vec2(card_w, card_h));
+    let row_h = |row: usize| {
+        if merge && row == 0 {
+            if compact {
+                136.0
+            } else {
+                112.0
+            }
+        } else {
+            card_h
+        }
+    };
+    let row_y: Vec<f32> = (0..=lay.levels.len())
+        .scan(0.0, |y, r| {
+            let top = *y;
+            *y += row_h(r) + vgap;
+            Some(top)
+        })
+        .collect();
+    let h = row_y[lay.levels.len()] + 70.0 + 8.0;
+    let w = lay.width.max(avail);
+    let draw = |ui: &mut egui::Ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let p = ui.painter();
+        let left = rect.left() + (w - lay.width) / 2.0;
+        let mut card_rect = vec![Rect::NOTHING; names.len()];
+        for &(i, row, x, _) in &lay.nodes {
+            card_rect[i] = Rect::from_min_size(pos2(left + x, rect.top() + row_y[row]), vec2(card_w, row_h(row)));
+        }
+        let dram_y = rect.top() + row_y[lay.levels.len()];
+        let last_row: Vec<f32> =
+            lay.nodes.iter().filter(|n| n.3.is_none()).map(|n| card_rect[n.0].center().x).collect();
+        let dram_cx =
+            if last_row.is_empty() { rect.center().x } else { last_row.iter().sum::<f32>() / last_row.len() as f32 };
+        let dram_w = card_w.max(240.0);
+        let dram = Rect::from_min_size(pos2(dram_cx - dram_w / 2.0, dram_y), vec2(dram_w, 70.0));
+        // Arrows first, so cards sit on top of the lines.
+        for &(i, _, _, parent) in &lay.nodes {
+            let r = card_rect[i];
+            let to = match parent {
+                Some(j) => card_rect[j].center_top(),
+                None => dram.center_top(),
+            };
+            let misses: u64 = sources[i].iter().map(|&k| st.caches[k].stats.misses).sum();
+            arrow(p, r.center_bottom(), to, &format!("{} misses", fmt_count(misses)));
+        }
+        for &(i, _, _, _) in &lay.nodes {
+            let r = card_rect[i];
+            if sources[i].len() > 1 {
+                l1_group_card(p, r, &names[i][3..], &sources[i], st, cfg_of);
+                continue;
+            }
+            let c = &st.caches[sources[i][0]];
             p.rect(
                 r,
                 CornerRadius::same(10),
@@ -1038,14 +1185,13 @@ fn hierarchy(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats, cfg_of: &dyn
                 FontId::new(14.0, theme::semibold()),
                 theme::TEXT,
             );
-            p.text(
-                r.right_top() + vec2(-12.0, 12.0),
-                Align2::RIGHT_TOP,
-                cfg_of(&c.name),
-                FontId::proportional(11.0),
-                theme::TEXT_3,
-            );
-            let bar = Rect::from_min_size(r.left_top() + vec2(12.0, 34.0), vec2(card_w - 24.0, 8.0));
+            let (geo_pos, geo_align, bar_y) = if compact {
+                (r.left_top() + vec2(12.0, 31.0), Align2::LEFT_TOP, 50.0)
+            } else {
+                (r.right_top() + vec2(-12.0, 12.0), Align2::RIGHT_TOP, 34.0)
+            };
+            p.text(geo_pos, geo_align, cfg_of(&c.name), FontId::proportional(11.0), theme::TEXT_3);
+            let bar = Rect::from_min_size(r.left_top() + vec2(12.0, bar_y), vec2(card_w - 24.0, 8.0));
             p.rect_filled(bar, CornerRadius::same(4), theme::BG);
             let hit = 1.0 - c.miss_rate.clamp(0.0, 1.0) as f32;
             p.rect_filled(
@@ -1060,44 +1206,90 @@ fn hierarchy(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats, cfg_of: &dyn
             p.text(
                 r.left_bottom() + vec2(12.0, -9.0),
                 Align2::LEFT_BOTTOM,
-                format!("{:.1}% miss  ·  MPKI {:.2}", c.miss_rate * 100.0, c.mpki),
+                format!("{:.1}% miss · MPKI {:.2}", c.miss_rate * 100.0, c.mpki),
                 FontId::proportional(11.5),
                 theme::TEXT_2,
             );
-            for (pc, misses) in &prev {
-                arrow(p, *pc, pos2(r.center().x, r.top()), &format!("{} misses", fmt_count(*misses)));
-            }
-            centers.push((pos2(r.center().x, r.bottom()), c.stats.misses));
         }
-        prev = centers;
+        // DRAM.
+        p.rect(dram, CornerRadius::same(10), theme::CARD, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+        p.text(
+            dram.left_top() + vec2(12.0, 10.0),
+            Align2::LEFT_TOP,
+            "DRAM",
+            FontId::new(14.0, theme::semibold()),
+            theme::TEXT,
+        );
+        let d = &st.dram;
+        let rws = (d.row_hits + d.row_misses + d.row_conflicts).max(1) as f64;
+        p.text(
+            dram.left_bottom() + vec2(12.0, -9.0),
+            Align2::LEFT_BOTTOM,
+            format!(
+                "{} reads · row hits {:.0}% · {:.0} cyc",
+                fmt_count(d.reads),
+                d.row_hits as f64 * 100.0 / rws,
+                d.total_latency as f64 / d.reads.max(1) as f64
+            ),
+            FontId::proportional(11.5),
+            theme::TEXT_2,
+        );
+    };
+    if lay.width > avail + 1.0 {
+        ui.label(theme::hint("Scroll sideways to see every core."));
+        egui::ScrollArea::horizontal().id_salt("mem_hierarchy").auto_shrink([false, true]).show(ui, draw);
+    } else {
+        draw(ui);
     }
-    // DRAM.
-    let y = rect.top() + levels.len() as f32 * (card_h + vgap);
-    let r = Rect::from_min_size(pos2(rect.center().x - card_w / 2.0, y), vec2(card_w, card_h));
-    p.rect(r, CornerRadius::same(10), theme::CARD, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+}
+
+/// One card for a core's L1 caches: a row per cache with its geometry and hit bar.
+fn l1_group_card(
+    p: &egui::Painter,
+    r: Rect,
+    core: &str,
+    caches: &[usize],
+    st: &simpipe_core::stats::SimStats,
+    cfg_of: &dyn Fn(&str) -> String,
+) {
+    p.rect(r, CornerRadius::same(10), theme::RAISED, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
     p.text(
         r.left_top() + vec2(12.0, 10.0),
         Align2::LEFT_TOP,
-        "DRAM",
+        format!("CORE {core} · L1"),
         FontId::new(14.0, theme::semibold()),
         theme::TEXT,
     );
-    let d = &st.dram;
-    let rows = (d.row_hits + d.row_misses + d.row_conflicts).max(1) as f64;
-    p.text(
-        r.left_bottom() + vec2(12.0, -9.0),
-        Align2::LEFT_BOTTOM,
-        format!(
-            "{} reads  ·  row hits {:.0}%  ·  {:.0} cyc",
-            fmt_count(d.reads),
-            d.row_hits as f64 * 100.0 / rows,
-            d.total_latency as f64 / d.reads.max(1) as f64
-        ),
-        FontId::proportional(11.5),
-        theme::TEXT_2,
-    );
-    for (pc, misses) in &prev {
-        arrow(p, *pc, pos2(r.center().x, r.top()), &format!("{} misses", fmt_count(*misses)));
+    for (k, &ci) in caches.iter().take(2).enumerate() {
+        let c = &st.caches[ci];
+        // Narrow cards stack label, bar and numbers; wide cards put bar and numbers side by side.
+        let narrow = r.width() < 220.0;
+        let y = r.top() + 36.0 + k as f32 * if narrow { 49.0 } else { 37.0 };
+        let short = c.name.split('.').next().unwrap_or(&c.name).to_uppercase();
+        p.text(pos2(r.left() + 12.0, y), Align2::LEFT_TOP, short, FontId::new(12.0, theme::semibold()), theme::TEXT_2);
+        p.text(
+            pos2(r.right() - 12.0, y + 1.0),
+            Align2::RIGHT_TOP,
+            cfg_of(&c.name),
+            FontId::proportional(10.5),
+            theme::TEXT_3,
+        );
+        let stat = format!("{:.1}% miss · MPKI {:.2}", c.miss_rate * 100.0, c.mpki);
+        let bar_w = (r.width() - 24.0) * if narrow { 1.0 } else { 0.38 };
+        let bar = Rect::from_min_size(pos2(r.left() + 12.0, y + 20.0), vec2(bar_w, 6.0));
+        p.rect_filled(bar, CornerRadius::same(3), theme::BG);
+        let hit = 1.0 - c.miss_rate.clamp(0.0, 1.0) as f32;
+        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar_w * hit, 6.0)), CornerRadius::same(3), theme::SERIES[2]);
+        if hit < 1.0 {
+            let mr = Rect::from_min_max(pos2(bar.left() + bar_w * hit, bar.top()), bar.max);
+            p.rect_filled(mr, CornerRadius::same(3), theme::SERIES[5]);
+        }
+        let (at, align) = if narrow {
+            (pos2(r.left() + 12.0, y + 37.0), Align2::LEFT_CENTER)
+        } else {
+            (pos2(r.right() - 12.0, y + 23.0), Align2::RIGHT_CENTER)
+        };
+        p.text(at, align, stat, FontId::proportional(11.0), theme::TEXT_2);
     }
 }
 
@@ -1119,4 +1311,63 @@ fn arrow(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, label: &str) {
         FontId::proportional(11.0),
         theme::TEXT_3,
     );
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    fn names(cores: usize, l3: bool) -> Vec<String> {
+        let mut v = Vec::new();
+        for k in 0..cores {
+            let s = if cores > 1 { format!(".{k}") } else { String::new() };
+            v.extend([format!("l1i{s}"), format!("l1d{s}"), format!("l2{s}")]);
+        }
+        if l3 {
+            v.push("l3".into());
+        }
+        v
+    }
+
+    #[test]
+    fn every_cache_is_placed_inside_the_canvas_without_overlap() {
+        for (cores, l3, avail) in [(1, false, 1200.0), (4, false, 1100.0), (4, true, 1100.0), (8, true, 900.0)] {
+            let owned = names(cores, l3);
+            let n: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+            let lay = hier_layout(&n, avail);
+            assert_eq!(lay.nodes.len(), n.len(), "{cores} cores: some caches were not placed");
+            for &(_, row, x, _) in &lay.nodes {
+                assert!(x >= -0.01 && x + lay.card_w <= lay.width + 0.01, "card outside the canvas");
+                for &(_, row2, x2, _) in &lay.nodes {
+                    if row == row2 && x != x2 {
+                        assert!((x - x2).abs() >= lay.card_w, "cards overlap on row {row}");
+                    }
+                }
+            }
+            // Fits without scrolling when the minimum card width allows it.
+            if 2.0 * cores as f32 * 174.0 + 30.0 * cores as f32 <= avail {
+                assert!(lay.width <= avail + 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn each_l1_feeds_its_own_core_and_l2s_feed_the_shared_l3() {
+        let owned = names(4, true);
+        let n: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        let lay = hier_layout(&n, 1100.0);
+        let parent = |name: &str| {
+            let i = n.iter().position(|&x| x == name).unwrap();
+            let node = lay.nodes.iter().find(|t| t.0 == i).unwrap();
+            node.3.map(|j| n[j])
+        };
+        assert_eq!(parent("l1i.2"), Some("l2.2"));
+        assert_eq!(parent("l1d.3"), Some("l2.3"));
+        assert_eq!(parent("l2.0"), Some("l3"));
+        assert_eq!(parent("l3"), None);
+        // Without an L2, L1s go straight to the shared L3; without anything, to DRAM.
+        let flat = ["l1i", "l1d"];
+        let lay = hier_layout(&flat, 800.0);
+        assert!(lay.nodes.iter().all(|t| t.3.is_none()));
+    }
 }

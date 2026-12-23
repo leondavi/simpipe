@@ -119,6 +119,17 @@ The Pipeline tab is a Konata-style diagram of the most recent micro-ops. Each ro
 
 Hover over any row for the details: PC, disassembly, the cycle each stage started, execute latency and memory latency. Click a row to pin the tooltip. **Follow** keeps the newest micro-ops in view, **Fit** zooms to the whole window, **Compact / Default / Large** change the row height, and <kbd>Ctrl</kbd> + mouse wheel zooms the time axis. **Export Kanata** saves the window as a log for the [Konata](https://github.com/shioyadan/Konata) viewer.
 
+### Filtering instructions
+
+The filter row under the toolbar narrows the diagram to the micro-ops you care about. The toolbar then shows how many of the recorded micro-ops match.
+
+- **Text query.** Type one or more words; a micro-op must match all of them. A word matches a mnemonic or its prefix (`add`, `ld`, `beq` also finds `beqz`), a whole register or operand (`a0`, `sp`), a PC (`0x10074`, or four or more hex digits), the enclosing function (`main`) or a class (`load`, `int_div`, `fp_add`). Start a word with `!` to exclude it, for example `!nop`. <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> focuses the box and <kbd>Esc</kbd> clears it.
+- **Instruction groups.** Loads, Stores, Branches, Integer, Mul/Div, FP/SIMD and System. Select several chips to combine groups.
+- **Attributes.** Only **Mispredicted** branches, only **Long latency** loads (20 or more cycles), or only **Squashed** micro-ops. On a multithreaded core, **T0**, **T1** and so on keep a single hardware thread.
+- **Hide or Dim.** Hide removes non-matching micro-ops so the matches sit next to each other. Dim keeps every row in place and fades the others, so you still see the timing context around each match.
+
+The filter applies to the recorded window (the most recent micro-ops), and **Clear** shows everything again.
+
 :::tip Step through the pipeline
 Pause the run, then press <kbd>S</kbd> to advance one cycle (or one instruction with <kbd>Shift</kbd>+<kbd>S</kbd>). Micro-ops that just entered a new stage glow briefly, which makes the effect of a single cycle easy to see. Clicking **Step** again offers larger steps (10 to 100,000).
 :::
@@ -147,7 +158,7 @@ The Registers tab shows the architectural register file of each thread in hexade
 
 <figure class="shot"><a href="../assets/screenshots/05-cpu-memory.png"><img src="../assets/screenshots/05-cpu-memory.png" width="1600" height="900" loading="lazy" alt="Memory tab: hierarchy diagram with L1I, L1D, L2, L3 and DRAM boxes coloured by miss rate, and a cache statistics table"></a><figcaption>The memory hierarchy, coloured by miss rate, with the full cache table below.</figcaption></figure>
 
-The Memory tab draws the hierarchy with each level's size, associativity and latency. The bar in each box is green for hits and orange for misses, and the arrows carry the miss counts down to DRAM. The table below lists accesses, hits, misses, miss rate, MPKI, MSHR merges, MSHR and port stall cycles, writebacks, and prefetches issued and useful. DRAM shows reads, row-buffer hit rate and average latency.
+The Memory tab draws the hierarchy as one tree per core: each core's L1 instruction and data caches feed its private L2, and the L2s feed the shared L3 (when configured) and DRAM. With many cores, each core's two L1 caches share one card so that the whole machine fits; beyond about six cores the diagram scrolls sideways. Each box shows the cache's size, associativity and latency. The bar in each box is green for hits and orange for misses, and the arrows carry the miss counts down to DRAM. The table below lists accesses, hits, misses, miss rate, MPKI, MSHR merges, MSHR and port stall cycles, writebacks, and prefetches issued and useful. DRAM shows reads, row-buffer hit rate and average latency.
 
 :::note A high L2 miss rate is not always bad
 In the CoreMark screenshot the L2 misses 67% of its accesses, yet the program barely notices: the L1 filters almost everything and the L2 sees only a few hundred accesses. Always read miss rates together with MPKI (misses per thousand instructions). See [understanding results](results.html#miss-rate-and-mpki).
@@ -205,6 +216,7 @@ Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kb
 | <kbd>Shift</kbd>+<kbd>S</kbd> | Step one instruction |
 | <kbd>R</kbd> | Reset, applying pending configuration changes |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd> | Import a program |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> | Filter the pipeline diagram (Pipeline tab) |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>Enter</kbd> | Launch the kernel (GPU mode) |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the pipeline diagram |
 

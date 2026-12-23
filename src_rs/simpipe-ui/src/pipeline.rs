@@ -78,6 +78,16 @@ pub struct PipelineView {
     pub demo_hover: Option<usize>,
     /// Last single-step change (for the highlight and the toolbar readout).
     pub change: Option<StepChange>,
+    /// Instruction filter, as edited in the toolbar.
+    pub filter: InstrFilter,
+    /// The filter the cached rows were built with.
+    applied: InstrFilter,
+    /// Per cached row: true when it is shown dimmed (dim mode, no match).
+    dimmed: Vec<bool>,
+    /// Records passing the filter in the current snapshot.
+    matched: usize,
+    /// Hardware threads present in the current snapshot.
+    tids: Vec<u32>,
 }
 
 impl Default for PipelineView {
@@ -96,6 +106,11 @@ impl Default for PipelineView {
             span: (0, 0),
             demo_hover: None,
             change: None,
+            filter: InstrFilter::default(),
+            applied: InstrFilter::default(),
+            dimmed: Vec::new(),
+            matched: 0,
+            tids: Vec::new(),
         }
     }
 }
@@ -179,10 +194,199 @@ fn class_color(class: &str) -> Color32 {
     }
 }
 
+/// Instruction groups offered as filter chips.
+const GROUPS: [(&str, &str); 7] = [
+    ("Loads", "Loads and atomics"),
+    ("Stores", "Stores"),
+    ("Branches", "Conditional branches and jumps"),
+    ("Integer", "Integer ALU operations"),
+    ("Mul/Div", "Integer multiply and divide"),
+    ("FP/SIMD", "Floating-point and SIMD operations"),
+    ("System", "System calls, CSR accesses, fences and no-ops"),
+];
+
+/// Index into [`GROUPS`] for a micro-op class name.
+pub fn group_of(class: &str) -> usize {
+    match class {
+        "load" | "atomic" => 0,
+        "store" => 1,
+        "branch" | "jump" => 2,
+        "int_alu" => 3,
+        "int_mul" | "int_div" => 4,
+        c if c.starts_with("fp") || c.starts_with("simd") => 5,
+        _ => 6,
+    }
+}
+
+fn group_color(g: usize) -> Color32 {
+    match g {
+        0 => theme::SERIES[0],
+        1 => theme::SERIES[6],
+        2 => theme::SERIES[5],
+        3 => theme::BORDER_STRONG,
+        4 => theme::SERIES[3],
+        5 => theme::SERIES[2],
+        _ => theme::ERROR,
+    }
+}
+
+const FILTER_HELP: &str = "Type words to keep matching micro-ops; all words must match.\n\
+    - a mnemonic or its prefix: add, ld, fmadd\n\
+    - a register or operand: a0, sp, rax\n\
+    - a PC: 0x10074 (or 4+ hex digits)\n\
+    - a function name: main, memcpy\n\
+    - a class: load, store, branch, int_div, fp_add\n\
+    Start a word with ! to exclude it, e.g. !nop.\n\
+    Ctrl+F focuses this box, Esc clears it.";
+
+/// Which micro-ops the pipeline diagram shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstrFilter {
+    /// Free-text query (see [`FILTER_HELP`]).
+    pub text: String,
+    /// Bit `g` keeps group `g` of [`GROUPS`]; 0 keeps every group.
+    pub groups: u8,
+    pub mispredicted: bool,
+    pub long_latency: bool,
+    pub squashed: bool,
+    /// Keep only this hardware thread.
+    pub thread: Option<u32>,
+    /// Dim non-matching micro-ops instead of hiding them.
+    pub dim: bool,
+}
+
+/// One word of a text query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    neg: bool,
+    word: String,
+    /// The word as a PC fragment (hex digits), when it looks like one.
+    pc: Option<String>,
+}
+
+impl InstrFilter {
+    /// True when the filter removes or dims anything.
+    pub fn is_active(&self) -> bool {
+        !self.text.trim().is_empty()
+            || self.groups != 0
+            || self.mispredicted
+            || self.long_latency
+            || self.squashed
+            || self.thread.is_some()
+    }
+
+    /// Reset every criterion (the hide/dim mode is kept).
+    pub fn clear(&mut self) {
+        *self = InstrFilter { dim: self.dim, ..Default::default() };
+    }
+
+    /// Parse the text query into terms.
+    pub fn terms(&self) -> Vec<Term> {
+        self.text
+            .split_whitespace()
+            .filter_map(|w| {
+                let (neg, w) = match w.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, w),
+                };
+                if w.is_empty() {
+                    return None;
+                }
+                let word = w.to_ascii_lowercase();
+                let hex = word.strip_prefix("0x");
+                let pc = match hex {
+                    Some(h) if !h.is_empty() && h.chars().all(|c| c.is_ascii_hexdigit()) => {
+                        Some(h.trim_start_matches('0').to_string())
+                    }
+                    None if word.len() >= 4
+                        && word.chars().all(|c| c.is_ascii_hexdigit())
+                        && word.chars().any(|c| c.is_ascii_digit()) =>
+                    {
+                        Some(word.clone())
+                    }
+                    _ => None,
+                };
+                Some(Term { neg, word, pc })
+            })
+            .collect()
+    }
+
+    /// Does `r` pass the filter? `sym` is the enclosing function name, if known.
+    pub fn matches(&self, r: &PipeRecord, terms: &[Term], sym: Option<&str>) -> bool {
+        if self.groups != 0 && self.groups & (1 << group_of(&r.class)) == 0 {
+            return false;
+        }
+        if self.mispredicted && !r.mispredicted {
+            return false;
+        }
+        if self.long_latency && r.mem_latency < LONG_LAT {
+            return false;
+        }
+        if self.squashed && !r.squashed {
+            return false;
+        }
+        if self.thread.is_some_and(|t| t != r.tid) {
+            return false;
+        }
+        if terms.is_empty() {
+            return true;
+        }
+        let dis = r.disasm.to_ascii_lowercase();
+        let mnemonic = dis.split_whitespace().next().unwrap_or("");
+        let pc_hex = format!("{:x}", r.pc);
+        let sym = sym.map(|s| s.to_ascii_lowercase());
+        terms.iter().all(|t| {
+            let hit = mnemonic.starts_with(t.word.as_str())
+                || dis.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).any(|w| w == t.word)
+                || r.class == t.word
+                || t.pc.as_deref().is_some_and(|p| !p.is_empty() && pc_hex.contains(p))
+                || sym.as_deref().is_some_and(|s| s.contains(t.word.as_str()));
+            hit != t.neg
+        })
+    }
+}
+
+/// A rounded toggle chip with an optional colour dot.
+fn filter_chip(ui: &mut egui::Ui, label: &str, dot: Option<Color32>, on: bool) -> egui::Response {
+    let font = FontId::proportional(12.5);
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, if on { theme::TEXT } else { theme::TEXT_2 });
+    let pad = if dot.is_some() { 24.0 } else { 12.0 };
+    let size = vec2(g.size().x + pad + 10.0, 24.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = resp.hovered();
+    let (fill, stroke) = if on {
+        (Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 40), Stroke::new(1.0, theme::ACCENT))
+    } else if hovered {
+        (theme::RAISED, Stroke::new(1.0, theme::BORDER_STRONG))
+    } else {
+        (theme::SURFACE, Stroke::new(1.0, theme::BORDER))
+    };
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(12), fill, stroke, StrokeKind::Inside);
+    let mut x = rect.left() + 10.0;
+    if let Some(c) = dot {
+        p.circle_filled(pos2(x + 4.0, rect.center().y), 4.0, c);
+        x += 14.0;
+    }
+    p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::TEXT);
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
+}
+
 impl PipelineView {
     pub fn toolbar(&mut self, ui: &mut egui::Ui, n: usize, on_export: &mut bool) {
         ui.horizontal(|ui| {
-            ui.label(theme::caption(&format!("{} micro-ops", widgets::fmt_sep(n as u64))));
+            if self.filter.is_active() {
+                ui.label(theme::caption(&format!(
+                    "{} of {} micro-ops match",
+                    widgets::fmt_sep(self.matched as u64),
+                    widgets::fmt_sep(n as u64)
+                )));
+            } else {
+                ui.label(theme::caption(&format!("{} micro-ops", widgets::fmt_sep(n as u64))));
+            }
             ui.add_space(8.0);
             if let Some(c) = &self.change {
                 step_readout(ui, c);
@@ -229,6 +433,8 @@ impl PipelineView {
                 }
             });
         });
+        ui.add_space(6.0);
+        self.filter_bar(ui);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             for i in 0..6 {
@@ -252,14 +458,132 @@ impl PipelineView {
         });
     }
 
+    /// The filter row: text query, group chips, attribute toggles, threads and mode.
+    fn filter_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_3);
+            let id = egui::Id::unique("pipeline_filter_text");
+            let resp = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.filter.text)
+                        .id(id)
+                        .hint_text("Filter, e.g.  ld  a0  0x1006  main")
+                        .desired_width(260.0),
+                )
+                .on_hover_text(FILTER_HELP);
+            let focus = ui.input_mut(|i| {
+                i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))
+            });
+            if focus {
+                resp.request_focus();
+            }
+            if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.filter.text.clear();
+            }
+            ui.add_space(4.0);
+            for (g, (name, help)) in GROUPS.iter().enumerate() {
+                let on = self.filter.groups & (1 << g) != 0;
+                if filter_chip(ui, name, Some(group_color(g)), on)
+                    .on_hover_text(format!("{help}. Select several groups to combine them."))
+                    .clicked()
+                {
+                    self.filter.groups ^= 1 << g;
+                }
+            }
+            ui.add_space(4.0);
+            let toggles: [(&str, &str, bool); 3] = [
+                ("Mispredicted", "Only branches that were mispredicted", self.filter.mispredicted),
+                ("Long latency", "Only loads that took 20 or more cycles (cache misses)", self.filter.long_latency),
+                ("Squashed", "Only micro-ops squashed by a memory-order violation", self.filter.squashed),
+            ];
+            for (k, (name, help, on)) in toggles.into_iter().enumerate() {
+                if filter_chip(ui, name, None, on).on_hover_text(help).clicked() {
+                    match k {
+                        0 => self.filter.mispredicted ^= true,
+                        1 => self.filter.long_latency ^= true,
+                        _ => self.filter.squashed ^= true,
+                    }
+                }
+            }
+            if self.tids.len() > 1 {
+                ui.add_space(4.0);
+                let tids = self.tids.clone();
+                for t in tids {
+                    let on = self.filter.thread == Some(t);
+                    if filter_chip(ui, &format!("T{t}"), None, on)
+                        .on_hover_text(format!("Only hardware thread {t}"))
+                        .clicked()
+                    {
+                        self.filter.thread = if on { None } else { Some(t) };
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            let sel = usize::from(self.filter.dim);
+            if let Some(i) = widgets::segmented(ui, "filter_mode", &["Hide", "Dim"], sel, 24.0) {
+                self.filter.dim = i == 1;
+            }
+            if self.filter.is_active()
+                && widgets::button_sized(ui, Some(Icon::Close), "Clear", Kind::Secondary, 24.0)
+                    .on_hover_text("Show every micro-op again")
+                    .clicked()
+            {
+                self.filter.clear();
+            }
+        });
+    }
+
     /// Draw the diagram for `recs` (oldest first).
     pub fn ui(&mut self, ui: &mut egui::Ui, recs: &[PipeRecord], symbols: &BTreeMap<u64, String>, key: u64) {
         // Cache the filtered row list per snapshot.
         let ck = (key, recs.len(), self.show_squashed);
-        if ck != self.cache_key {
+        if ck != self.cache_key || self.filter != self.applied {
+            let refit = self.filter != self.applied && !self.filter.dim;
             self.cache_key = ck;
-            self.rows = (0..recs.len()).filter(|&i| self.show_squashed || !recs[i].squashed).collect();
+            self.applied = self.filter.clone();
+            let active = self.filter.is_active();
+            let terms = self.filter.terms();
+            let sym_of =
+                |pc: u64| symbols.range(..=pc).next_back().filter(|(a, _)| pc - **a < 0x4000).map(|(_, s)| s.as_str());
+            self.rows.clear();
+            self.dimmed.clear();
+            self.matched = 0;
+            let mut tids: Vec<u32> = Vec::new();
+            for (i, r) in recs.iter().enumerate() {
+                if !tids.contains(&r.tid) {
+                    tids.push(r.tid);
+                }
+                if !self.show_squashed && r.squashed {
+                    continue;
+                }
+                let m = !active || self.filter.matches(r, &terms, if terms.is_empty() { None } else { sym_of(r.pc) });
+                self.matched += usize::from(m);
+                if m || self.filter.dim {
+                    self.rows.push(i);
+                    self.dimmed.push(!m);
+                }
+            }
+            tids.sort_unstable();
+            self.tids = tids;
             self.span = span_of(self.rows.iter().map(|&i| &recs[i]));
+            if refit && !self.rows.is_empty() {
+                self.fit_pending = true;
+            }
+        }
+        if self.rows.is_empty() && !recs.is_empty() {
+            ui.add_space(60.0);
+            let mut clear = false;
+            ui.vertical_centered(|ui| {
+                ui.label(theme::h("No micro-ops match the filter"));
+                ui.label(theme::hint("The filter applies to the recorded window. Run further or change the filter."));
+                ui.add_space(8.0);
+                clear = widgets::button(ui, Some(Icon::Close), "Clear filter", Kind::Secondary).clicked();
+            });
+            if clear {
+                self.filter.clear();
+            }
+            return;
         }
         if self.rows.is_empty() {
             ui.add_space(60.0);
@@ -354,6 +678,7 @@ impl PipelineView {
         let follow = self.follow;
         let label_w = self.label_w;
         let rows = std::mem::take(&mut self.rows);
+        let dimmed = std::mem::take(&mut self.dimmed);
         let out = egui::ScrollArea::vertical()
             .id_salt("pipeline_rows")
             .auto_shrink([false, false])
@@ -621,6 +946,15 @@ impl PipelineView {
                         );
                     }
                 }
+                // Dim mode: fade the micro-ops that do not match the filter.
+                let fade = Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), 185);
+                for i in vr.clone() {
+                    if dimmed.get(i).copied().unwrap_or(false) && hover_row != Some(i) {
+                        let y = rect.top() + i as f32 * row_h;
+                        let band = Rect::from_min_size(pos2(vis.left(), y), vec2(vis.width(), row_h));
+                        painter.rect_filled(band, CornerRadius::ZERO, fade);
+                    }
+                }
                 // Scripted hover for demo recordings.
                 let mut tip_row = hover_row;
                 if let (None, Some(k)) = (tip_row, self.demo_hover) {
@@ -655,6 +989,7 @@ impl PipelineView {
                 (pan_cycles, zoom, zoom_anchor)
             });
         self.rows = rows;
+        self.dimmed = dimmed;
         let (pan, zoom, anchor) = out.inner;
         if pan != 0.0 {
             self.t_right += pan;
@@ -914,6 +1249,56 @@ mod tests {
         let now = vec![mk(1, [1, 2, 3, 0, 0, 0]), mk(2, [2, 3, 4, 0, 0, 0]), mk(3, [4, 0, 0, 0, 0, 0])];
         let c = changed_ids(&prev, &now);
         assert_eq!(c, [2, 3].into_iter().collect());
+    }
+
+    #[test]
+    fn filter_text_matches_mnemonics_registers_pcs_and_functions() {
+        let mk = |pc: u64, dis: &str, class: &str| PipeRecord {
+            pc,
+            disasm: dis.into(),
+            class: class.into(),
+            ..Default::default()
+        };
+        let add = mk(0x10074, "addi a0, a0, 1", "int_alu");
+        let ld = mk(0x10078, "ld a1, 16(sp)", "load");
+        let f = |q: &str| InstrFilter { text: q.into(), ..Default::default() };
+        let hit = |flt: &InstrFilter, r: &PipeRecord, sym: Option<&str>| flt.matches(r, &flt.terms(), sym);
+        // Mnemonic prefix, whole-word register, class and negation.
+        assert!(hit(&f("add"), &add, None) && !hit(&f("add"), &ld, None));
+        assert!(hit(&f("a1"), &ld, None) && !hit(&f("a1"), &add, None));
+        assert!(hit(&f("sp"), &ld, None));
+        assert!(hit(&f("load"), &ld, None) && !hit(&f("load"), &add, None));
+        assert!(!hit(&f("!ld"), &ld, None) && hit(&f("!ld"), &add, None));
+        // "a" is not a register on its own, and "a10" does not match "a1".
+        assert!(!hit(&f("a10"), &ld, None));
+        // PCs with 0x or as 4+ hex digits; "add" is not mistaken for a PC.
+        assert!(hit(&f("0x10078"), &ld, None) && !hit(&f("0x10078"), &add, None));
+        assert!(hit(&f("10074"), &add, None));
+        assert_eq!(f("add").terms()[0].pc, None);
+        // Function names and AND of several words.
+        assert!(hit(&f("main"), &add, Some("main")) && !hit(&f("main"), &add, Some("memcpy")));
+        assert!(hit(&f("ld sp"), &ld, None) && !hit(&f("ld a0"), &ld, None));
+    }
+
+    #[test]
+    fn filter_groups_and_attributes() {
+        let mut ld = PipeRecord { class: "load".into(), mem_latency: 120, tid: 1, ..Default::default() };
+        let br = PipeRecord { class: "branch".into(), mispredicted: true, ..Default::default() };
+        let mut flt = InstrFilter { groups: 1 << group_of("load"), ..Default::default() };
+        assert!(flt.is_active());
+        assert!(flt.matches(&ld, &[], None) && !flt.matches(&br, &[], None));
+        flt.groups |= 1 << group_of("jump");
+        assert!(flt.matches(&br, &[], None));
+        flt.long_latency = true;
+        assert!(flt.matches(&ld, &[], None) && !flt.matches(&br, &[], None));
+        ld.mem_latency = 4;
+        assert!(!flt.matches(&ld, &[], None));
+        let thread = InstrFilter { thread: Some(1), ..Default::default() };
+        assert!(thread.matches(&PipeRecord { tid: 1, ..Default::default() }, &[], None));
+        assert!(!thread.matches(&br, &[], None));
+        flt.dim = true;
+        flt.clear();
+        assert!(!flt.is_active() && flt.dim);
     }
 
     #[test]

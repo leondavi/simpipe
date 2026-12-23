@@ -5,6 +5,10 @@
 //!   at each step and a single-step pipeline view, and exits.
 //! * `SIMPIPE_UI_VIDEO=<file.mp4>`: plays a scripted product tour with an
 //!   animated cursor, pipes every frame into ffmpeg (30 fps, H.264) and exits.
+//! * `SIMPIPE_UI_SET=key=value[,key=value]`: overrides CPU parameters before
+//!   the showcase program loads (for example `cores=4`), for layout checks.
+//! * `SIMPIPE_UI_PIPE_FILTER=<query>`: pre-fills the pipeline filter (prefix
+//!   `dim:` to dim instead of hide).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -112,6 +116,28 @@ impl App {
     }
 
     fn load_showcase(&mut self) {
+        // SIMPIPE_UI_SET="cores=4,mem.l3=null" overrides CPU parameters (layout checks).
+        if let Ok(sets) = std::env::var("SIMPIPE_UI_SET") {
+            for kv in sets.split(',') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let val: serde_json::Value = serde_json::from_str(v).unwrap_or(serde_json::Value::String(v.into()));
+                    let mut cur = &mut self.cfg_value;
+                    for part in k.split('.') {
+                        cur = &mut cur[part];
+                    }
+                    *cur = val;
+                }
+            }
+        }
+        // SIMPIPE_UI_PIPE_FILTER="ld sp" (optionally prefixed "dim:") pre-fills the pipeline filter.
+        if let Ok(f) = std::env::var("SIMPIPE_UI_PIPE_FILTER") {
+            let (dim, text) = match f.strip_prefix("dim:") {
+                Some(t) => (true, t.to_string()),
+                None => (false, f),
+            };
+            self.pipeline.filter.text = text;
+            self.pipeline.filter.dim = dim;
+        }
         let has_source = self.source.is_some();
         if !has_source {
             if let Some(e) = self.find_entry("CoreMark", "RISC-V") {
