@@ -37,7 +37,7 @@ class Record(dict):
                 out[p] = float(v)
             elif isinstance(v, dict):
                 for k, x in v.items():
-                    if k in ("samples", "profile", "threads", "timeline"):
+                    if k in ("samples", "profile", "threads", "timeline", "meta"):
                         continue
                     walk(f"{p}.{k}" if p else k, x)
             elif isinstance(v, list):
@@ -67,10 +67,32 @@ class Stats(Record):
         return self["cores"][0]
 
     def cache(self, name: str) -> Optional[Record]:
+        """Statistics of the cache named ``name`` exactly (with several
+        cores, private caches are named ``l1d.0``, ``l1d.1``, ...)."""
         for c in self["caches"]:
             if c["name"] == name:
                 return c
         return None
+
+    def level_miss_rate(self, level: str) -> Optional[float]:
+        """Miss rate of a cache level over all its instances: ``"l1d"``
+        covers ``l1d`` (one core) or ``l1d.0``, ``l1d.1``, ... (one per
+        core). ``None`` if the level does not exist."""
+        acc = miss = 0
+        found = False
+        for c in self["caches"]:
+            if c["name"] == level or c["name"].startswith(level + "."):
+                found = True
+                acc += c["accesses"]
+                miss += c["misses"]
+        if not found:
+            return None
+        return miss / acc if acc else 0.0
+
+    def branch_mpki(self) -> float:
+        """Branch mispredictions per 1000 instructions over all cores."""
+        mp = sum(c["bpred"]["mispredicts"] for c in self["cores"])
+        return mp * 1000.0 / self["insts"] if self["insts"] else 0.0
 
     def topdown(self, core: int = 0) -> Dict[str, float]:
         """Top-down level-1/2 fractions of issue slots."""
@@ -79,14 +101,13 @@ class Stats(Record):
         return {k: td[k] / slots for k in ("retiring", "bad_speculation", "frontend_bound", "backend_memory", "backend_core")}
 
     def summary(self) -> str:
-        c = self.core
         parts = [
             f"{self['config_name']}: {self['insts']} insts, {self['cycles']} cycles, IPC {self['ipc']:.3f}",
-            f"branch MPKI {c['branch_mpki']:.2f}",
+            f"branch MPKI {self.branch_mpki():.2f}",
         ]
-        l1d = self.cache("l1d")
-        if l1d:
-            parts.append(f"L1D miss {100 * l1d['miss_rate']:.1f}%")
+        l1d = self.level_miss_rate("l1d")
+        if l1d is not None:
+            parts.append(f"L1D miss {100 * l1d:.1f}%")
         return ", ".join(parts)
 
     def to_pandas_samples(self):

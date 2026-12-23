@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
@@ -23,7 +24,21 @@ def _parse_value(v: str):
 
 
 def _config(args) -> Config:
-    cfg = Config.from_file(args.config) if args.config else Config.preset(args.preset)
+    if args.config:
+        # A file without a `preset` of its own applies over --preset.
+        p = Path(args.config)
+        if p.suffix == ".toml":
+            try:
+                import tomllib  # type: ignore[import-not-found]
+            except ModuleNotFoundError:  # pragma: no cover
+                import tomli as tomllib  # type: ignore[no-redef]
+            data = tomllib.loads(p.read_text())
+        else:
+            data = json.loads(p.read_text())
+        data.setdefault("preset", args.preset)
+        cfg = Config.from_dict(data)
+    else:
+        cfg = Config.preset(args.preset)
     for kv in args.set or []:
         k, _, v = kv.partition("=")
         cfg.set(k.strip(), _parse_value(v.strip()))
@@ -33,6 +48,14 @@ def _config(args) -> Config:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        return _main(argv)
+    except (ValueError, KeyError, RuntimeError, OSError) as e:
+        print(f"simpipe-py: {e}", file=sys.stderr)
+        return 2
+
+
+def _main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="simpipe-py", description="simpipe CPU/GPU simulator (Python front end)")
     ap.add_argument("--version", action="version", version=f"simpipe {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -47,7 +70,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     r.add_argument("program")
     cfg_args(r)
     r.add_argument("--json")
-    r.add_argument("args", nargs=argparse.REMAINDER)
 
     e = sub.add_parser("exec", help="run functionally (no timing)")
     e.add_argument("program")
@@ -73,6 +95,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     g.add_argument("--scalar", action="append", default=[])
 
     sub.add_parser("presets", help="list presets")
+    # Program arguments follow `--`, so options may come before or after
+    # the program, as in the `simpipe` CLI.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    prog_args: List[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, prog_args = argv[:i], argv[i + 1 :]
     a = ap.parse_args(argv)
 
     if a.cmd == "presets":
@@ -80,7 +109,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("\nGPU presets:", ", ".join(gpu_presets()))
         return 0
     if a.cmd == "run":
-        sim = Simulator(a.program, _config(a), args=[a.program, *a.args])
+        # argv[0] is the file name only, as in the `simpipe` CLI.
+        sim = Simulator(a.program, _config(a), args=[Path(a.program).name, *prog_args])
         st = sim.run()
         sys.stdout.write(sim.output)
         sys.stderr.write(sim.report())

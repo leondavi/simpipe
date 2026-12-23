@@ -25,9 +25,11 @@ DEFAULT_METRICS: Dict[str, Metric] = {
     "cycles": "cycles",
     "insts": "insts",
     "ipc": "ipc",
-    "branch_mpki": lambda s: s.core["branch_mpki"],
-    "l1d_miss_rate": lambda s: (s.cache("l1d") or {}).get("miss_rate", 0.0),
-    "l2_miss_rate": lambda s: (s.cache("l2") or {}).get("miss_rate", 0.0),
+    # Over all cores (every core's branches, every private L1D and L2), so
+    # multi-core points match the CLI's `simpipe sweep` columns.
+    "branch_mpki": lambda s: s.branch_mpki(),
+    "l1d_miss_rate": lambda s: s.level_miss_rate("l1d") or 0.0,
+    "l2_miss_rate": lambda s: s.level_miss_rate("l2") or 0.0,
 }
 
 
@@ -99,5 +101,5 @@ def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str]], job
         st = Simulator(program, configs[name], **kw).run()
         return {"config": name, **{k: _metric(st, m) for k, m in DEFAULT_METRICS.items()}, "stats": st}
 
-    with ThreadPoolExecutor(max_workers=jobs or len(names)) as ex:
+    with ThreadPoolExecutor(max_workers=jobs or max(len(names), 1)) as ex:
         return list(ex.map(one, names))
