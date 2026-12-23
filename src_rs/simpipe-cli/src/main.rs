@@ -157,7 +157,8 @@ enum Cmd {
     /// Run a program purely functionally (no timing) and report speed.
     Exec {
         program: String,
-        #[arg(long, default_value_t = u64::MAX)]
+        /// Stop after N instructions [default: no limit].
+        #[arg(long, value_name = "N", default_value_t = u64::MAX, hide_default_value = true)]
         max_insts: u64,
         #[command(flatten)]
         io: IoArgs,
@@ -188,8 +189,10 @@ enum Cmd {
     /// Disassemble instructions of a program starting at its entry (or --addr).
     Disasm {
         program: String,
+        /// Start address: hex (0x10030), a symbol name, or decimal [default: the entry point].
         #[arg(long)]
         addr: Option<String>,
+        /// Number of instructions.
         #[arg(short, long, default_value_t = 40)]
         n: usize,
     },
