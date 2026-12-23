@@ -801,6 +801,9 @@ fn decode_0f(
             }
         }
         0x12 | 0x13 | 0x16 | 0x17 => {
+            if pf.rep != 0 {
+                return Err(unsupported(pc, "SSE3 movddup/movsldup/movshdup".into()));
+            }
             let high = op >= 0x16;
             let store = op & 1 == 1;
             i = x_xm!(Op::SseMov(SseMov::Half { high, store }), 8);

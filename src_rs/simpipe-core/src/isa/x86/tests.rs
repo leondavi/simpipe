@@ -984,3 +984,152 @@ fn fences_and_0f_ae_group() {
         assert!(matches!(e, SimError::Unsupported { .. }), "{code:02x?}: {e}");
     }
 }
+
+#[test]
+fn idiv_quotient_overflow_is_divide_error() {
+    // rdx:rax = -2^127, divisor -1: the quotient 2^127 does not fit (#DE).
+    let e = x86_err(&[0x48, 0xf7, 0xf9], |fe| {
+        fe.gpr[2] = 1 << 63;
+        fe.gpr[0] = 0;
+        fe.gpr[1] = u64::MAX;
+    });
+    assert!(format!("{e}").contains("#DE"), "{e}");
+    // 64-bit INT_MIN / -1 (sign-extended dividend) also faults.
+    let e = x86_err(&[0x48, 0xf7, 0xf9], |fe| {
+        fe.gpr[2] = u64::MAX;
+        fe.gpr[0] = 1 << 63;
+        fe.gpr[1] = u64::MAX;
+    });
+    assert!(format!("{e}").contains("#DE"), "{e}");
+}
+
+#[test]
+fn shift_by_zero_still_zero_extends_32bit_destination() {
+    let code = [
+        0xd3, 0xe0, // shl eax, cl
+        0xd3, 0xcb, // ror ebx, cl
+        0x0f, 0xa5, 0xf2, // shld edx, esi, cl
+        0xd3, 0xd7, // rcl edi, cl
+        0x41, 0xc1, 0xe8, 0x00, // shr r8d, 0
+        0x41, 0xc1, 0xf9, 0x20, // sar r9d, 32 (count masked to 0)
+        0x66, 0xd3, 0xe5, // shl bp, cl (16-bit: upper bits kept)
+    ];
+    let flags = 0x202 | CF | OF | SF | ZF | PF | AF;
+    let fe = x86(&code, |fe| {
+        for r in [0, 2, 3, 5, 6, 7, 8, 9] {
+            fe.gpr[r] = 0xdead_beef_0000_0011 + r as u64;
+        }
+        fe.gpr[1] = 0;
+        fe.rflags = flags;
+    });
+    for r in [0, 2, 3, 7, 8, 9] {
+        assert_eq!(fe.gpr[r], 0x11 + r as u64, "{}", GPR_NAMES[r]);
+    }
+    assert_eq!(fe.gpr[5], 0xdead_beef_0000_0016);
+    assert_eq!(fe.rflags, flags);
+}
+
+#[test]
+fn lea_with_address_size_prefix_wraps_at_32_bits() {
+    let fe = x86(&[0x67, 0x48, 0x8d, 0x04, 0x0b], |fe| {
+        fe.gpr[3] = 0xffff_ffff;
+        fe.gpr[1] = 2;
+    });
+    assert_eq!(fe.gpr[0], 1);
+}
+
+#[test]
+fn sse3_encodings_are_rejected() {
+    for code in [[0xf2, 0x0f, 0x12, 0xc1], [0xf3, 0x0f, 0x12, 0xc1], [0xf3, 0x0f, 0x16, 0xc1]] {
+        let e = x86_err(&code, |_| {});
+        assert!(matches!(e, SimError::Unsupported { .. }), "{code:02x?}: {e}");
+    }
+}
+
+#[test]
+fn cpuid_reports_only_implemented_features() {
+    let fe = x86(&[0x0f, 0xa2], |fe| fe.gpr[0] = 1);
+    let (ecx, edx) = (fe.gpr[1], fe.gpr[2]);
+    assert_eq!(ecx & 1, 0, "SSE3");
+    assert_eq!(ecx & (1 << 9), 0, "SSSE3");
+    assert_eq!(ecx & ((1 << 19) | (1 << 20) | (1 << 28)), 0, "SSE4.1/4.2/AVX");
+    assert_ne!(ecx & (1 << 23), 0, "POPCNT");
+    assert_eq!(edx & (3 << 25), 3 << 25, "SSE/SSE2");
+    // Leaf 7 and the extended leaves report nothing beyond the maximum.
+    let fe = x86(&[0x0f, 0xa2], |fe| {
+        fe.gpr[0] = 7;
+        fe.gpr[1] = 0;
+    });
+    assert_eq!((fe.gpr[0], fe.gpr[3], fe.gpr[1], fe.gpr[2]), (0, 0, 0, 0));
+}
+
+#[test]
+fn sse_nan_results_follow_x86_rules() {
+    const QNAN64: u64 = 0xfff8_0000_0000_0000; // x86 default (indefinite) NaN
+    const QNAN32: u32 = 0xffc0_0000;
+    let hi = 0xabcdu128 << 64;
+    let d = |x: f64| hi | x.to_bits() as u128;
+    let code = [
+        0xf2, 0x0f, 0x5e, 0xc1, // divsd xmm0, xmm1
+        0xf2, 0x0f, 0x51, 0xd3, // sqrtsd xmm2, xmm3
+        0xf2, 0x0f, 0x58, 0xe5, // addsd xmm4, xmm5
+        0xf3, 0x0f, 0x59, 0xf7, // mulss xmm6, xmm7
+        0xf2, 0x45, 0x0f, 0x5c, 0xc1, // subsd xmm8, xmm9
+        0x0f, 0x59, 0xd3, // mulps xmm10... (see below)
+    ];
+    let code = &code[..code.len() - 3];
+    let fe = x86(code, |fe| {
+        fe.xmm[0] = d(0.0);
+        fe.xmm[1] = d(0.0);
+        fe.xmm[2] = d(5.0);
+        fe.xmm[3] = d(-1.0);
+        fe.xmm[4] = hi | 0x7ff8_0000_0000_0001; // QNaN in the destination wins
+        fe.xmm[5] = 0x7ff8_0000_0000_0002;
+        fe.xmm[6] = hi | 1.0f32.to_bits() as u128;
+        fe.xmm[7] = 0x7f80_0001; // SNaN source is returned quietened
+        fe.xmm[8] = d(f64::INFINITY);
+        fe.xmm[9] = d(f64::INFINITY);
+    });
+    assert_eq!(fe.xmm[0], hi | QNAN64 as u128, "0/0");
+    assert_eq!(fe.xmm[2], hi | QNAN64 as u128, "sqrt(-1)");
+    assert_eq!(fe.xmm[4], hi | 0x7ff8_0000_0000_0001, "QNaN + QNaN");
+    assert_eq!(fe.xmm[6], hi | 0x7fc0_0001, "1 * SNaN");
+    assert_eq!(fe.xmm[8], hi | QNAN64 as u128, "inf - inf");
+    // Packed single: 0 * inf in lane 1 gives the default NaN.
+    let fe = x86(&[0x0f, 0x59, 0xc1], |fe| {
+        fe.xmm[0] = (2.0f32.to_bits() as u128) | ((0.0f32.to_bits() as u128) << 32);
+        fe.xmm[1] = (3.0f32.to_bits() as u128) | ((f32::INFINITY.to_bits() as u128) << 32);
+    });
+    assert_eq!(fe.xmm[0], (6.0f32.to_bits() as u128) | ((QNAN32 as u128) << 32));
+}
+
+#[test]
+fn hlt_faults_in_user_mode() {
+    let e = x86_err(&[0xf4], |fe| fe.gpr[0] = 3);
+    assert!(format!("{e}").contains("#GP"), "{e}");
+}
+
+#[test]
+fn decode_cache_checks_all_instruction_bytes() {
+    // movabs rax, imm64 is 10 bytes: a change in bytes 8..9 must be seen.
+    let mut fe = X86Frontend::from_code(&[0x48, 0xb8, 1, 2, 3, 4, 5, 6, 7, 8, 0xc3], BASE);
+    let mut v = Vec::new();
+    fe.step(&mut v).unwrap();
+    assert_eq!(fe.gpr[0], 0x0807_0605_0403_0201);
+    fe.mem.write_u8(BASE + 9, 0xee);
+    fe.rip = BASE;
+    fe.step(&mut v).unwrap();
+    assert_eq!(fe.gpr[0], 0xee07_0605_0403_0201);
+}
+
+#[test]
+fn fetch_from_unmapped_page_faults() {
+    // jmp rax into a page that was never mapped.
+    let mut fe = X86Frontend::from_code(&[0xff, 0xe0], BASE);
+    fe.gpr[0] = 0x7000_0000;
+    let mut v = Vec::new();
+    fe.step(&mut v).unwrap();
+    let e = fe.step(&mut v).unwrap_err();
+    assert_eq!(e, SimError::MemoryFault { pc: 0x7000_0000, addr: 0x7000_0000 });
+    assert_eq!(fe.pc(), 0x7000_0000);
+}
