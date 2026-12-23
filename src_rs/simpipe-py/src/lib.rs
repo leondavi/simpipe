@@ -257,13 +257,42 @@ fn gpu_preset_config(name: &str) -> PyResult<String> {
 #[pyclass(module = "simpipe._core", name = "Kernel")]
 struct Kernel_ {
     k: gpu::Kernel,
+    src: String,
 }
 
 #[pymethods]
 impl Kernel_ {
     #[new]
     fn new(src: &str) -> PyResult<Self> {
-        Ok(Kernel_ { k: gpu::Gpu::assemble(src).map_err(err)? })
+        Ok(Kernel_ { k: gpu::Gpu::assemble(src).map_err(err)?, src: src.to_string() })
+    }
+    /// Compile an OpenCL C kernel (via SPIR-V) to SIMT.
+    #[staticmethod]
+    #[pyo3(signature = (src, name=None))]
+    fn from_opencl(py: Python<'_>, src: &str, name: Option<&str>) -> PyResult<Self> {
+        let (src, name) = (src.to_string(), name.map(str::to_string));
+        let text = py.detach(move || gpu::opencl::to_simt(&src, name.as_deref())).map_err(err)?;
+        Ok(Kernel_ { k: gpu::Gpu::assemble(&text).map_err(err)?, src: text })
+    }
+    /// Translate a SPIR-V module (OpenCL kernel) to SIMT.
+    #[staticmethod]
+    #[pyo3(signature = (data, name=None))]
+    fn from_spirv(data: &[u8], name: Option<&str>) -> PyResult<Self> {
+        let text = gpu::spirv::to_simt(data, name).map_err(err)?;
+        Ok(Kernel_ { k: gpu::Gpu::assemble(&text).map_err(err)?, src: text })
+    }
+    /// Load `.simt`, `.cl` or `.spv` from a file.
+    #[staticmethod]
+    #[pyo3(signature = (path, name=None))]
+    fn from_file(py: Python<'_>, path: &str, name: Option<&str>) -> PyResult<Self> {
+        let (path, name) = (path.to_string(), name.map(str::to_string));
+        let (k, src) = py.detach(move || gpu::Kernel::from_file(&path, name.as_deref())).map_err(err)?;
+        Ok(Kernel_ { k, src })
+    }
+    /// The SIMT assembly source of this kernel (translated, for OpenCL/SPIR-V).
+    #[getter]
+    fn simt_source(&self) -> String {
+        self.src.clone()
     }
     #[getter]
     fn name(&self) -> String {
@@ -363,6 +392,12 @@ impl Gpu_ {
     }
 }
 
+/// Whether a SPIR-V capable clang for OpenCL C was found.
+#[pyfunction]
+fn opencl_available() -> bool {
+    gpu::opencl::compiler_available()
+}
+
 #[pyfunction]
 fn version() -> &'static str {
     simpipe_core::VERSION
@@ -382,5 +417,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gpu_presets, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(opencl_available, m)?)?;
     Ok(())
 }

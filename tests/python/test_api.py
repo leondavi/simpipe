@@ -146,3 +146,40 @@ def test_sampled_simulation():
     assert s.total_insts == full.insts
     assert s.units >= 3
     assert abs(s.ipc_estimate - full.ipc) / full.ipc < 0.15
+
+
+def test_gpu_kernel_from_spirv_and_file():
+    spv = ROOT / "examples" / "gpu" / "opencl" / "vector_add.spv"
+    k = gpu.Kernel.from_spirv(spv.read_bytes())
+    assert k.name == "vector_add" and ".kernel vector_add" in k.simt_source
+    k2 = gpu.Kernel.from_file(str(spv))
+    assert k2.simt_source == k.simt_source
+    simt = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "vector_add.simt"))
+    assert simt.name == "vector_add"
+    dev = gpu.Device("edu-small")
+    n = 300
+    a = dev.array([float(i) for i in range(n)], "f32")
+    b = dev.array([1.5] * n, "f32")
+    c = dev.zeros(n, "f32")
+    dev.launch(k, grid=2, block=256, args=[a, b, c, n])
+    assert c.read(numpy=False)[:3] == [1.5, 2.5, 3.5]
+
+
+@pytest.mark.skipif(not gpu.opencl_available(), reason="no SPIR-V capable clang (pip install ziglang)")
+def test_gpu_kernel_from_opencl():
+    src = """
+    __kernel void scale(__global float *x, float s, int n) {
+        int i = get_global_id(0);
+        if (i < n) x[i] = x[i] * s;
+    }
+    """
+    k = gpu.Kernel.from_opencl(src)
+    assert k.name == "scale" and "mul.f32" in k.simt_source
+    dev = gpu.Device("edu-tiny")
+    x = dev.array([1.0, 2.0, 3.0, 4.0], "f32")
+    dev.launch(k, grid=1, block=8, args=[x, 2.0, 4])
+    assert x.read(numpy=False) == [2.0, 4.0, 6.0, 8.0]
+    k2 = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "opencl" / "matmul_tiled.cl"), name="matmul_naive")
+    assert k2.name == "matmul_naive"
+    with pytest.raises(ValueError):
+        gpu.Kernel.from_opencl("__kernel void k(__global int *o) { o[0] = nope; }")

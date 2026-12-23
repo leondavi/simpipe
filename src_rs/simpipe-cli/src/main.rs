@@ -146,9 +146,12 @@ enum Cmd {
         #[arg(short, long, default_value_t = 40)]
         n: usize,
     },
-    /// Run a SIMT kernel on the GPU model.
+    /// Run a GPU kernel: SIMT assembly (.simt), OpenCL C (.cl) or SPIR-V (.spv).
     Gpu {
         kernel: String,
+        /// Kernel to run when the file defines several (default: the first).
+        #[arg(long = "kernel", value_name = "NAME")]
+        kernel_name: Option<String>,
         #[arg(short, long, default_value = "edu-small")]
         preset: String,
         #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
@@ -173,6 +176,20 @@ enum Cmd {
         listing: bool,
         #[arg(long)]
         json: Option<String>,
+    },
+    /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
+    Opencl {
+        /// OpenCL C source (.cl) or SPIR-V binary (.spv).
+        file: String,
+        /// Kernel to translate (default: the first).
+        #[arg(long = "kernel", value_name = "NAME")]
+        kernel_name: Option<String>,
+        /// Write the SIMT assembly to this file instead of stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Print the assembled listing with reconvergence points instead.
+        #[arg(long)]
+        listing: bool,
     },
     /// List CPU and GPU presets.
     Presets,
@@ -448,7 +465,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Gpu { kernel, preset, set, grid, block, buffers, scalars, show, listing, json } => {
+        Cmd::Gpu { kernel, kernel_name, preset, set, grid, block, buffers, scalars, show, listing, json } => {
             let mut gcfg =
                 gpu::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
             if !set.is_empty() {
@@ -468,8 +485,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 gcfg = serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))?;
             }
-            let src = std::fs::read_to_string(&kernel).map_err(|e| SimError::Load(format!("{kernel}: {e}")))?;
-            let k = Gpu::assemble(&src)?;
+            let (k, _) = gpu::Kernel::from_file(&kernel, kernel_name.as_deref())?;
             if listing {
                 println!("{}", k.disasm());
             }
@@ -530,6 +546,24 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             if let Some(p) = json {
                 std::fs::write(&p, st.to_json()).map_err(|e| SimError::Other(e.to_string()))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Opencl { file, kernel_name, output, listing } => {
+            let (k, text) = gpu::Kernel::from_file(&file, kernel_name.as_deref())?;
+            let out = if listing { k.disasm() } else { text };
+            match output {
+                Some(p) => {
+                    std::fs::write(&p, out).map_err(|e| SimError::Other(format!("{p}: {e}")))?;
+                    eprintln!(
+                        "wrote {p}: kernel `{}`, {} instructions, {} registers, {} B shared memory",
+                        k.name,
+                        k.instrs.len(),
+                        k.regs_used,
+                        k.shared_bytes
+                    );
+                }
+                None => print!("{out}"),
             }
             Ok(ExitCode::SUCCESS)
         }

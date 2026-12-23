@@ -28,9 +28,13 @@
 pub mod asm;
 pub mod config;
 pub mod isa;
+pub mod opencl;
 pub mod sm;
+pub mod spirv;
 pub mod stats;
 
+#[cfg(test)]
+mod opencl_tests;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +50,50 @@ pub const GLOBAL_BASE: u64 = 0x1000_0000;
 /// Top of the device global address space.
 pub const GLOBAL_LIMIT: u64 = 0xF000_0000;
 const ALLOC_ALIGN: u64 = 256;
+
+impl Kernel {
+    /// Compile an OpenCL C kernel (via SPIR-V) into a SIMT kernel. `name`
+    /// selects the kernel when the source defines several (default: first).
+    pub fn from_opencl(src: &str, name: Option<&str>) -> SimResult<Kernel> {
+        asm::assemble(&opencl::to_simt(src, name)?)
+    }
+
+    /// Translate a SPIR-V module (OpenCL kernel) into a SIMT kernel.
+    pub fn from_spirv(bytes: &[u8], name: Option<&str>) -> SimResult<Kernel> {
+        asm::assemble(&spirv::to_simt(bytes, name)?)
+    }
+
+    /// Load a kernel from a file: `.simt` (assembly), `.cl` (OpenCL C) or
+    /// `.spv` (SPIR-V). Returns the kernel and its SIMT source text.
+    pub fn from_file(path: &str, name: Option<&str>) -> SimResult<(Kernel, String)> {
+        let lower = path.to_ascii_lowercase();
+        let rd = |p: &str| std::fs::read(p).map_err(|e| SimError::Load(format!("{p}: {e}")));
+        let text = if lower.ends_with(".spv") {
+            spirv::to_simt(&rd(path)?, name)?
+        } else {
+            let src = String::from_utf8(rd(path)?).map_err(|_| SimError::Load(format!("{path}: not UTF-8 text")))?;
+            if lower.ends_with(".cl") {
+                opencl::to_simt(&src, name)?
+            } else {
+                match name {
+                    Some(n) => {
+                        let ks = asm::assemble_all(&src)?;
+                        if !ks.iter().any(|k| k.name == n) {
+                            return Err(SimError::Asm(format!(
+                                "kernel `{n}` not found; available: {}",
+                                ks.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(", ")
+                            )));
+                        }
+                        let k = ks.into_iter().find(|k| k.name == n).unwrap();
+                        return Ok((k, src));
+                    }
+                    None => src,
+                }
+            }
+        };
+        Ok((asm::assemble(&text)?, text))
+    }
+}
 
 /// A simulated GPU device: global memory plus the timing model.
 pub struct Gpu {

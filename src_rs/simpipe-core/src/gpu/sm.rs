@@ -1144,10 +1144,15 @@ impl<'a> Engine<'a> {
                     Operand::Mem { base, off } => (base, off),
                     _ => unreachable!(),
                 };
-                let addr_of = |w: &Warp, lane: usize| -> u64 {
+                // Addresses are read before the instruction writes its
+                // destination (which may be its own base register, as in
+                // `ld r0, [r0]`), so snapshot them per lane.
+                let mut lane_addr = [0u64; 64];
+                for (lane, la) in lane_addr.iter_mut().enumerate().take(ws.min(64)) {
                     let bv = base.map(|r| w.regs[r as usize * ws + lane]).unwrap_or(0);
-                    bv.wrapping_add(off as u32) as u64
-                };
+                    *la = bv.wrapping_add(off as u32) as u64;
+                }
+                let addr_of = |_w: &Warp, lane: usize| -> u64 { lane_addr[lane] };
                 let is_store = matches!(ins.op, O::St(_));
                 let is_atom = matches!(ins.op, O::Atom(..));
                 let nact = gmask.count_ones() as u64;

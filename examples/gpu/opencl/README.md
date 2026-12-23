@@ -1,0 +1,116 @@
+# OpenCL C kernels on the simpipe GPU
+
+simpipe's GPU runs its own open SIMT ISA (see [`../README.md`](../README.md)).
+You can also write kernels in **OpenCL C**, the open, vendor-neutral
+standard. simpipe compiles them through **SPIR-V**:
+
+```text
+kernel.cl  --clang (open source)-->  kernel.spv  --simpipe-->  SIMT assembly  -->  simulated GPU
+ OpenCL C                            SPIR-V (Khronos)           (.simt text)
+```
+
+1. An open-source clang compiles the OpenCL C kernel to SPIR-V, Khronos'
+   standard intermediate representation.
+2. simpipe translates the SPIR-V into SIMT assembly. Basic blocks become
+   labels, SSA values get registers through a register allocator (so the
+   register count and occupancy are realistic), and `OpPhi` becomes moves on
+   the incoming edges.
+3. The normal assembler takes over. It computes the reconvergence point of
+   every divergent branch, and the kernel then runs with every timing
+   feature of hand-written `.simt` kernels.
+
+You can always look at step 2's output: it is ordinary SIMT assembly.
+
+## Quick start
+
+```bash
+pip install ziglang          # an open-source clang with the SPIR-V backend
+
+# run a kernel
+simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
+
+# see the SIMT assembly it becomes
+simpipe opencl examples/gpu/opencl/vector_add.cl
+simpipe opencl examples/gpu/opencl/matmul_tiled.cl --kernel matmul_tiled -o tiled.simt
+simpipe opencl examples/gpu/opencl/divergence.cl --listing   # with reconvergence points
+```
+
+From Python:
+
+```python
+from simpipe import gpu
+
+k = gpu.Kernel.from_file("examples/gpu/opencl/saxpy.cl")      # or Kernel.from_opencl(source)
+print(k.simt_source)                                          # the translated SIMT assembly
+dev = gpu.Device("edu-small")
+x = dev.array([float(i) for i in range(4096)], "f32")
+y = dev.array([1.0] * 4096, "f32")
+stats = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])
+```
+
+Kernel arguments are passed in order. Buffers map to `__global T*`
+parameters, and Python ints and floats map to scalar parameters.
+
+### Choosing the compiler
+
+simpipe looks for a clang that can target `spirv64`, in this order:
+
+1. `SIMPIPE_CLANG`: a clang executable, or a command such as
+   `python3 -m ziglang clang`;
+2. `clang` on `PATH` (LLVM's clang works; Apple's Xcode clang has no SPIR-V
+   backend);
+3. `zig clang`;
+4. `python3 -m ziglang clang` (installed by `pip install ziglang`).
+
+A precompiled `.spv` file needs no compiler at all:
+`simpipe gpu kernel.spv ...` or `gpu.Kernel.from_spirv(data)`. The
+`vector_add.spv` here was produced with:
+
+```bash
+clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclare-opencl-builtins \
+      -include src_rs/simpipe-core/src/gpu/opencl_prelude.h -target spirv64 -O2 -c vector_add.cl -o vector_add.spv
+```
+
+## Examples
+
+| File | What it shows |
+|---|---|
+| `vector_add.cl` | the OpenCL "hello world"; compare with `../vector_add.simt` |
+| `saxpy.cl` | memory-bound kernel, scalar float arguments |
+| `reduce_local.cl` | `__local` memory (shared memory), `barrier()`, a tree reduction |
+| `matmul_tiled.cl` | 2-D work-groups and `__local` tiles; also contains `matmul_naive` |
+| `histogram.cl` | `uchar` input and global atomics |
+| `divergence.cl` | divergent if/else with loops; SIMD efficiency and reconvergence |
+
+## Supported OpenCL C subset
+
+| Feature | Support |
+|---|---|
+| Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size` (dimensions 0 to 2) |
+| Types | `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `float`, `bool`, and vectors of them (`float4` and so on, split into components) |
+| Arithmetic | integer and float operators, comparisons, `?:`, bitwise operators, shifts, conversions |
+| Math | `sqrt`, `rsqrt`, `fabs`, `fmin`, `fmax`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `powr`, `mad`, `fma`, `floor`, `ceil`, `trunc`, `rint`, `round`, `clamp`, `mix`, `copysign`, `fmod`, plus their `native_` and `half_` variants |
+| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff` |
+| Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
+| Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
+| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `mem_fence` |
+| Atomics | `atomic_add`, `sub`, `inc`, `dec`, `min`, `max`, `xchg`, `cmpxchg`, `and`, `or`, `xor` on `int`/`uint` (global and local) |
+
+## Not supported (rejected with a clear message)
+
+- `double`, `half`, and 64-bit integers in memory (`long` buffers).
+- Private arrays indexed with variables (for example `int t[8]; t[i]`). Use
+  `__local` memory, or arrays that the compiler can keep in registers.
+- `__constant` program-scope arrays and `__local` pointer kernel arguments.
+- Images, samplers, `printf`, generic address-space pointers (OpenCL 2.0),
+  calls that cannot be inlined, and `clz`, `popcount`, `rotate`, `add_sat`.
+
+Approximations to keep in mind:
+
+- The device address space is 32-bit, so 64-bit integer values (`size_t`
+  indices) are computed on their low 32 bits.
+- Transcendental functions use the GPU's SFU operations (`ex2`, `lg2`,
+  `sin`, `cos`), as `native_` functions do on real GPUs.
+- Ordered and unordered float comparisons behave the same when a NaN is
+  involved.

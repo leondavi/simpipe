@@ -35,16 +35,48 @@ def _dim3(d: Dim) -> Tuple[int, int, int]:
 
 
 class Kernel:
-    """An assembled SIMT kernel (see ``examples/gpu/README.md`` for the ISA)."""
+    """A GPU kernel.
+
+    Kernels can be written in three ways:
+
+    * SIMT assembly: ``Kernel(source)`` or ``Kernel.from_file("k.simt")``
+      (see ``examples/gpu/README.md`` for the ISA);
+    * OpenCL C: ``Kernel.from_opencl(source)`` or ``Kernel.from_file("k.cl")``.
+      The kernel is compiled to SPIR-V with an open-source clang
+      (``pip install ziglang``, or set ``SIMPIPE_CLANG``) and translated to SIMT;
+    * SPIR-V: ``Kernel.from_spirv(data)`` or ``Kernel.from_file("k.spv")``.
+
+    ``simt_source`` returns the SIMT assembly that actually runs, and
+    ``disasm()`` the listing with automatically computed reconvergence points.
+    """
 
     def __init__(self, source: str):
         self._k = _core.Kernel(source)
         self.source = source
 
     @classmethod
-    def from_file(cls, path: str) -> "Kernel":
-        with open(path) as f:
-            return cls(f.read())
+    def _wrap(cls, core_kernel, source: str) -> "Kernel":
+        k = cls.__new__(cls)
+        k._k = core_kernel
+        k.source = source
+        return k
+
+    @classmethod
+    def from_opencl(cls, source: str, name: Optional[str] = None) -> "Kernel":
+        """Compile an OpenCL C kernel (``name`` selects one of several)."""
+        return cls._wrap(_core.Kernel.from_opencl(source, name), source)
+
+    @classmethod
+    def from_spirv(cls, data: bytes, name: Optional[str] = None) -> "Kernel":
+        """Translate a SPIR-V module produced from OpenCL C."""
+        k = _core.Kernel.from_spirv(bytes(data), name)
+        return cls._wrap(k, k.simt_source)
+
+    @classmethod
+    def from_file(cls, path: str, name: Optional[str] = None) -> "Kernel":
+        """Load ``.simt`` (assembly), ``.cl`` (OpenCL C) or ``.spv`` (SPIR-V)."""
+        k = _core.Kernel.from_file(str(path), name)
+        return cls._wrap(k, k.simt_source)
 
     @property
     def name(self) -> str:
@@ -58,12 +90,22 @@ class Kernel:
     def shared_bytes(self) -> int:
         return self._k.shared_bytes
 
+    @property
+    def simt_source(self) -> str:
+        """The SIMT assembly that runs on the simulated GPU."""
+        return self._k.simt_source
+
     def disasm(self) -> str:
         """Listing with automatically computed reconvergence points."""
         return self._k.disasm()
 
     def __repr__(self) -> str:
         return repr(self._k)
+
+
+def opencl_available() -> bool:
+    """Whether an OpenCL C compiler (clang with SPIR-V support) was found."""
+    return bool(_core.opencl_available())
 
 
 class Buffer:

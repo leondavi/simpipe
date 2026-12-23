@@ -1,5 +1,7 @@
 # Simpipe SIMT GPU
 
+> Prefer OpenCL C? See [`opencl/`](opencl/README.md): simpipe compiles OpenCL kernels to SPIR-V with an open-source clang and translates them to SIMT.
+
 An open GPU model for research and teaching. It resembles contemporary
 NVIDIA-style GPUs (warps, SIMT execution, streaming multiprocessors, shared
 memory, a cache hierarchy) but it is **not** a model of any specific product.
