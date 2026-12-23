@@ -128,9 +128,15 @@ pub enum Cmd {
     Run,
     Pause,
     Step(u64),
+    /// Step until at least this many more instructions have committed.
+    StepInsts(u64),
+    /// Run the whole program with SMARTS statistical sampling.
+    RunSampled,
     Reset,
     /// Target simulated cycles per second (0 = as fast as possible).
     SetSpeed(u64),
+    /// Target committed instructions per second.
+    SetInstSpeed(u64),
     /// Disassembly focus for the Code view (None = follow the PC).
     SetCodeFocus(Option<u64>),
     Kanata,
@@ -156,7 +162,15 @@ pub struct Snapshot {
     pub running: bool,
     pub done: bool,
     pub cycle: u64,
+    /// Committed instructions (all threads).
+    pub committed: u64,
+    /// The snapshot follows a single step or a slow-speed tick: the UI
+    /// highlights what changed since the previous snapshot.
+    pub fine: bool,
 }
+
+/// Cycles stepped at most while waiting for instructions to commit.
+pub const STEP_INSTS_CAP_CYCLES: u64 = 200_000;
 
 pub struct GpuResult {
     pub stats: LaunchStats,
@@ -203,9 +217,15 @@ struct Worker {
     cfg: Option<SimConfig>,
     running: bool,
     speed: u64,
+    /// `speed` counts committed instructions instead of cycles.
+    inst_pace: bool,
+    /// Fractional work owed by the pacing clock (cycles or instructions).
+    credit: f64,
+    last_tick: Instant,
     focus: Option<u64>,
     last_snapshot: Instant,
     chunk: u64,
+    fine: bool,
 }
 
 impl Worker {
@@ -223,9 +243,13 @@ impl Worker {
             cfg: None,
             running: false,
             speed: 0,
+            inst_pace: false,
+            credit: 0.0,
+            last_tick: Instant::now(),
             focus: None,
             last_snapshot: Instant::now(),
             chunk: 20_000,
+            fine: false,
         }
     }
 
@@ -279,6 +303,9 @@ impl Worker {
                 }
                 if self.sim.is_some() {
                     self.running = true;
+                    // The first unit of a slow run happens right away.
+                    self.credit = 1.0;
+                    self.last_tick = Instant::now();
                     self.snapshot();
                 }
             }
@@ -286,16 +313,55 @@ impl Worker {
                 self.running = false;
                 self.snapshot();
             }
-            Cmd::Step(n) => {
+            Cmd::Step(n) | Cmd::StepInsts(n) => {
+                let insts = matches!(c, Cmd::StepInsts(_));
                 self.running = false;
                 if self.sim.as_ref().map(|s| s.is_done()).unwrap_or(false) {
                     self.send(Event::Notice("The program has finished. Press Run to run it again.".into()));
+                } else if insts {
+                    self.step_insts(n, true);
                 } else {
                     self.step(n);
                 }
+                self.fine = true;
                 self.snapshot();
             }
-            Cmd::SetSpeed(s) => self.speed = s,
+            Cmd::RunSampled => {
+                self.running = false;
+                if self.sim.as_ref().map(|s| s.is_done()).unwrap_or(true) {
+                    self.rebuild();
+                }
+                let Some(sim) = self.sim.as_mut() else { return };
+                let r = sim.run_sampled();
+                match r {
+                    Ok(st) => {
+                        let msg = format!(
+                            "Sampled estimate: IPC {:.3} (95% CI +/- {:.1}%) from {} units of {} instructions; \
+                             {} instructions in {:.1} s",
+                            st.ipc_estimate,
+                            st.rel_error_95 * 100.0,
+                            st.units,
+                            st.unit_insts,
+                            st.total_insts,
+                            st.host_seconds
+                        );
+                        self.send(Event::Log(msg.clone()));
+                        self.send(Event::Notice(msg));
+                    }
+                    Err(e) => self.send(Event::Error(format!("sampled run failed: {e}"))),
+                }
+                self.snapshot();
+            }
+            Cmd::SetSpeed(s) => {
+                self.speed = s;
+                self.inst_pace = false;
+                self.credit = self.credit.min(1.0);
+            }
+            Cmd::SetInstSpeed(s) => {
+                self.speed = s.max(1);
+                self.inst_pace = true;
+                self.credit = self.credit.min(1.0);
+            }
             Cmd::SetCodeFocus(f) => {
                 self.focus = f;
                 if !self.running {
@@ -353,21 +419,95 @@ impl Worker {
         }
     }
 
+    /// Step until `n` more instructions commit (or the program ends).
+    /// Returns false when the cycle cap was hit first.
+    fn step_insts(&mut self, n: u64, notify: bool) -> bool {
+        let Some(sim) = self.sim.as_mut() else { return true };
+        let target = sim.committed_insts().saturating_add(n.max(1));
+        let cap = STEP_INSTS_CAP_CYCLES.max(n.saturating_mul(1_000)).min(50_000_000);
+        let start = sim.now;
+        let mut err = None;
+        while sim.committed_insts() < target && !sim.is_done() && sim.now - start < cap {
+            // Large requests advance in chunks that cannot overshoot by much
+            // (no core commits more than 16 instructions per cycle).
+            let chunk = ((target - sim.committed_insts()) / 16).max(1);
+            if let Err(e) = sim.step(chunk) {
+                err = Some(e.to_string());
+                break;
+            }
+        }
+        let capped = sim.committed_insts() < target && !sim.is_done() && err.is_none();
+        let cycles = sim.now - start;
+        if let Some(e) = err {
+            self.running = false;
+            self.send(Event::Error(e));
+        }
+        if capped && notify {
+            self.send(Event::Notice(format!(
+                "No instruction committed in {} cycles; stopped stepping. The pipeline may be waiting on memory.",
+                cycles
+            )));
+        }
+        !capped
+    }
+
     fn advance(&mut self) {
         let target = Duration::from_millis(40);
         let t0 = Instant::now();
-        let chunk = if self.speed > 0 { (self.speed / 25).max(1) } else { self.chunk };
-        self.step(chunk);
-        let dt = t0.elapsed();
+        let mut worked = true;
         if self.speed == 0 {
+            self.step(self.chunk);
             // Adapt the chunk so each slice takes ~40 ms of host time.
-            let ratio = target.as_secs_f64() / dt.as_secs_f64().max(1e-5);
+            let ratio = target.as_secs_f64() / t0.elapsed().as_secs_f64().max(1e-5);
             self.chunk = ((self.chunk as f64) * ratio.clamp(0.25, 4.0)).clamp(1_000.0, 50_000_000.0) as u64;
-        } else if dt < target {
-            thread::sleep(target - dt);
+        } else {
+            // A pacing clock: owe `speed` units per second, do whole units.
+            let now = Instant::now();
+            let owed = self.speed as f64 * now.duration_since(self.last_tick).as_secs_f64();
+            self.last_tick = now;
+            self.credit = (self.credit + owed).min((self.speed as f64 * 0.25).max(1.0));
+            let n = self.credit.floor() as u64;
+            worked = n > 0;
+            if n > 0 {
+                self.credit -= n as f64;
+                if self.inst_pace {
+                    if !self.step_insts(n, false) {
+                        self.running = false;
+                        self.send(Event::Notice("Paused: no instruction committed for a long time.".into()));
+                    }
+                } else {
+                    self.step(n);
+                }
+            }
+            // Slow speeds: show every change as it happens.
+            self.fine = self.inst_pace || self.speed <= 100;
+            let dt = t0.elapsed();
+            let slice = if self.speed < 25 || self.inst_pace {
+                // Sleep until the next whole unit is due (at most one slice).
+                let due = (1.0 - self.credit).max(0.0) / self.speed as f64;
+                Duration::from_secs_f64(due.min(target.as_secs_f64()))
+            } else {
+                target
+            };
+            if dt < slice {
+                thread::sleep(slice - dt);
+            }
         }
+        if self.fine && worked {
+            self.snapshot();
+            self.finish_if_done();
+            return;
+        }
+        let done = self.finish_if_done();
+        if !done && self.last_snapshot.elapsed() >= Duration::from_millis(70) {
+            self.snapshot();
+        }
+    }
+
+    /// Stop running when the program has finished; returns whether it has.
+    fn finish_if_done(&mut self) -> bool {
         let done = self.sim.as_ref().map(|s| s.is_done()).unwrap_or(true);
-        if done {
+        if done && self.running {
             self.running = false;
             if let Some(sim) = self.sim.as_mut() {
                 let st = sim.stats();
@@ -376,15 +516,15 @@ impl Worker {
                     st.stop_reason, st.cycles, st.insts, st.ipc
                 )));
             }
-        }
-        if done || self.last_snapshot.elapsed() >= Duration::from_millis(70) {
             self.snapshot();
         }
+        done
     }
 
     fn snapshot(&mut self) {
         let running = self.running;
         let focus = self.focus;
+        let fine = std::mem::take(&mut self.fine);
         let Some(sim) = self.sim.as_mut() else { return };
         let stats = sim.stats();
         let pc = sim.pc(0, 0);
@@ -403,6 +543,8 @@ impl Worker {
             .map(|p| (p.pc, sim.disasm(p.pc, 1).first().map(|d| d.1.clone()).unwrap_or_default()))
             .collect();
         let snap = Snapshot {
+            committed: sim.committed_insts(),
+            fine,
             cycle: sim.now,
             done: sim.is_done(),
             pipeview: sim.pipeview(0),
@@ -515,6 +657,73 @@ mod tests {
             }
         }
         assert!(finished, "worker did not finish the demo");
+    }
+
+    fn load_tiny(h: &WorkerHandle) {
+        let src = Source::Program {
+            prog: Program::RiscvAsm(crate::wizard::EXAMPLE_ASM.into()),
+            name: "tiny".into(),
+            args: vec![],
+        };
+        let cfg = simpipe_core::config::preset("ooo-small").unwrap();
+        h.tx.send(Cmd::Load { source: src, cfg: Box::new(cfg) }).unwrap();
+    }
+
+    /// Next snapshot event (skipping logs and notices).
+    fn next_snapshot(h: &WorkerHandle) -> Box<Snapshot> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_secs(1)) {
+                return s;
+            }
+        }
+        panic!("no snapshot");
+    }
+
+    #[test]
+    fn instruction_resolution_stepping() {
+        let h = spawn(|| {});
+        load_tiny(&h);
+        let s0 = next_snapshot(&h);
+        assert_eq!((s0.cycle, s0.committed), (0, 0));
+        // One cycle at a time: the cycle counter moves by exactly one.
+        h.tx.send(Cmd::Step(1)).unwrap();
+        let s1 = next_snapshot(&h);
+        assert_eq!(s1.cycle, 1);
+        assert!(s1.fine);
+        // One instruction: step cycles until the first instruction commits.
+        h.tx.send(Cmd::StepInsts(1)).unwrap();
+        let s2 = next_snapshot(&h);
+        assert!(s2.committed >= 1, "{}", s2.committed);
+        assert!(s2.cycle > s1.cycle);
+        // The next instruction step commits more, in fewer cycles than a pipeline refill.
+        h.tx.send(Cmd::StepInsts(1)).unwrap();
+        let s3 = next_snapshot(&h);
+        assert!(s3.committed > s2.committed);
+        // Ten instructions at once.
+        h.tx.send(Cmd::StepInsts(10)).unwrap();
+        let s4 = next_snapshot(&h);
+        assert!(s4.committed >= s3.committed + 10);
+        assert!(s4.committed <= s3.committed + 10 + 16, "overshoot {}", s4.committed - s3.committed);
+    }
+
+    #[test]
+    fn slow_speeds_are_paced() {
+        let h = spawn(|| {});
+        load_tiny(&h);
+        let _ = next_snapshot(&h);
+        h.tx.send(Cmd::SetSpeed(10)).unwrap();
+        h.tx.send(Cmd::Run).unwrap();
+        let t0 = Instant::now();
+        let mut last = 0;
+        while t0.elapsed() < Duration::from_millis(1050) {
+            if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_millis(100)) {
+                last = s.cycle;
+            }
+        }
+        h.tx.send(Cmd::Pause).unwrap();
+        // About 10 cycles in one second (the first is immediate).
+        assert!((8..=13).contains(&last), "{last} cycles at 10 cycles/s");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Screenshot and demo-video modes (for documentation and the website).
 //!
 //! * `SIMPIPE_UI_SHOTS=<dir>`: loads CoreMark, runs it, captures every tab
-//!   (CPU and GPU) to `<dir>/<nn>-<mode>-<tab>.png` and exits.
+//!   (CPU and GPU) to `<dir>/<nn>-<mode>-<tab>.png`, then the import wizard
+//!   at each step and a single-step pipeline view, and exits.
 //! * `SIMPIPE_UI_VIDEO=<file.mp4>`: plays a scripted product tour with an
 //!   animated cursor, pipes every frame into ffmpeg (30 fps, H.264) and exits.
 
@@ -35,30 +36,74 @@ enum Phase {
     Waiting,
 }
 
+/// One screenshot of the plan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shot {
+    Tab(Mode, Tab),
+    /// The import wizard at this step (0..4).
+    Wizard(usize),
+    /// The Pipeline view right after a single-cycle step.
+    Step,
+}
+
 pub struct Shots {
     slot: Slot,
     dir: PathBuf,
-    plan: Vec<(Mode, Tab)>,
+    plan: Vec<Shot>,
     idx: usize,
     phase: Phase,
+    step_ready: bool,
+    step_sent: bool,
 }
 
 impl Shots {
     pub fn from_env() -> Option<Shots> {
         let dir = PathBuf::from(std::env::var_os("SIMPIPE_UI_SHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
-        let mut plan: Vec<(Mode, Tab)> = vec![(Mode::Cpu, Tab::Home)];
-        plan.extend(Tab::CPU.iter().filter(|t| **t != Tab::Home).map(|&t| (Mode::Cpu, t)));
-        plan.extend(Tab::GPU.iter().filter(|t| !matches!(t, Tab::Console | Tab::Home)).map(|&t| (Mode::Gpu, t)));
-        Some(Shots { slot: Default::default(), dir, plan, idx: 0, phase: Phase::Start })
+        let mut plan: Vec<Shot> = vec![Shot::Tab(Mode::Cpu, Tab::Home)];
+        plan.extend(Tab::CPU.iter().filter(|t| **t != Tab::Home).map(|&t| Shot::Tab(Mode::Cpu, t)));
+        plan.extend(
+            Tab::GPU.iter().filter(|t| !matches!(t, Tab::Console | Tab::Home)).map(|&t| Shot::Tab(Mode::Gpu, t)),
+        );
+        plan.extend((0..4).map(Shot::Wizard));
+        plan.push(Shot::Step);
+        Some(Shots {
+            slot: Default::default(),
+            dir,
+            plan,
+            idx: 0,
+            phase: Phase::Start,
+            step_ready: false,
+            step_sent: false,
+        })
     }
 }
 
-fn shot_name(i: usize, mode: Mode, tab: Tab) -> String {
-    if tab == Tab::Home {
-        return "00-home.png".into();
+fn shot_name(i: usize, shot: Shot) -> String {
+    match shot {
+        Shot::Tab(_, Tab::Home) => "00-home.png".into(),
+        Shot::Tab(mode, tab) => format!(
+            "{:02}-{}-{}.png",
+            i,
+            if mode == Mode::Cpu { "cpu" } else { "gpu" },
+            format!("{tab:?}").to_lowercase()
+        ),
+        Shot::Wizard(k) => format!("{:02}-wizard-{}.png", i, crate::wizard::STEPS[k].to_lowercase()),
+        Shot::Step => format!("{i:02}-cpu-pipeline-step.png"),
     }
-    format!("{:02}-{}-{}.png", i, if mode == Mode::Cpu { "cpu" } else { "gpu" }, format!("{tab:?}").to_lowercase())
+}
+
+/// The program the wizard screenshots import (`SIMPIPE_UI_WIZARD_FILE` overrides it).
+fn wizard_file() -> PathBuf {
+    if let Some(p) = std::env::var_os("SIMPIPE_UI_WIZARD_FILE") {
+        return PathBuf::from(p);
+    }
+    let rel = "examples/bin/riscv/coremark";
+    let here = PathBuf::from(rel);
+    if here.exists() {
+        return here;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
 impl App {
@@ -94,7 +139,9 @@ impl App {
                 s.phase = if n == 0 { self.enter(&mut s) } else { Phase::Warm(n - 1) };
             }
             Phase::Settle(n) => {
-                if n == 0 && !self.gpu_busy {
+                let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);
+                let wizard_moving = self.wizard.open && !self.wizard.settled(ctx.input(|i| i.time));
+                if n == 0 && !self.gpu_busy && !dry_busy && !wizard_moving {
                     let slot = s.slot.clone();
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
@@ -109,8 +156,7 @@ impl App {
             Phase::Waiting => {
                 let img = s.slot.lock().unwrap().take();
                 if let Some(img) = img {
-                    let (mode, tab) = s.plan[s.idx];
-                    save_png(&s.dir.join(shot_name(s.idx, mode, tab)), &img);
+                    save_png(&s.dir.join(shot_name(s.idx, s.plan[s.idx])), &img);
                     s.idx += 1;
                     if s.idx >= s.plan.len() {
                         done = true;
@@ -125,6 +171,12 @@ impl App {
             }
         }
         if done {
+            // Surface warnings and errors from the session (toasts are not captured).
+            for (t, m, l) in &self.log {
+                if *l != crate::app::Level::Info {
+                    eprintln!("{t} {m}");
+                }
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             self.shots = Some(s);
@@ -132,7 +184,51 @@ impl App {
     }
 
     fn enter(&mut self, s: &mut Shots) -> Phase {
-        let (mode, tab) = s.plan[s.idx];
+        let (mode, tab) = match s.plan[s.idx] {
+            Shot::Tab(m, t) => (m, t),
+            Shot::Wizard(k) => {
+                self.mode = Mode::Cpu;
+                if self.running {
+                    self.toggle_run();
+                }
+                if k == 0 {
+                    self.tab = Tab::Home;
+                    self.wizard.open_fresh();
+                    self.wizard.set_file(&wizard_file());
+                    self.wizard.go(0, true);
+                } else {
+                    self.wizard.go(k, true);
+                }
+                if k == 1 {
+                    self.wizard.start_dry();
+                }
+                return Phase::Settle(if k == 1 { 40 } else { 30 });
+            }
+            Shot::Step if !s.step_ready => {
+                // Load through the wizard and fill the pipeline...
+                self.wizard.watchable = true;
+                self.wizard_action(crate::wizard::WizardAction::LoadOnly);
+                self.step_insts = false;
+                self.send(crate::worker::Cmd::Step(2000));
+                self.pipeline.density = crate::pipeline::Density::Comfortable;
+                s.step_ready = true;
+                return Phase::Warm(40);
+            }
+            Shot::Step if s.step_ready && !s.step_sent => {
+                // ...then step one instruction...
+                self.step_insts = true;
+                self.step(1);
+                s.step_sent = true;
+                return Phase::Warm(12);
+            }
+            Shot::Step => {
+                // ...and frame what moved.
+                self.pipeline.fit();
+                self.pipeline.follow = true;
+                self.toasts.clear();
+                return Phase::Settle(12);
+            }
+        };
         if mode == Mode::Gpu && self.mode != Mode::Gpu {
             if self.running {
                 self.toggle_run();

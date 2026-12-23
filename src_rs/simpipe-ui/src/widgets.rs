@@ -30,6 +30,15 @@ pub enum Icon {
     Sliders,
     Info,
     Dot,
+    File,
+    Upload,
+    ArrowRight,
+    ArrowLeft,
+    Clock,
+    Terminal,
+    Code,
+    Wave,
+    Book,
 }
 
 /// Draw `icon` centred in `r` with colour `c`.
@@ -146,6 +155,62 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
         }
         Icon::Dot => {
             p.circle_filled(pt(0.0, 0.0), s * 0.42, c);
+        }
+        Icon::File => {
+            p.add(Shape::line(
+                vec![
+                    pt(0.25, -0.85),
+                    pt(-0.65, -0.85),
+                    pt(-0.65, 0.85),
+                    pt(0.65, 0.85),
+                    pt(0.65, -0.45),
+                    pt(0.25, -0.85),
+                ],
+                st,
+            ));
+            p.add(Shape::line(vec![pt(0.25, -0.85), pt(0.25, -0.45), pt(0.65, -0.45)], st));
+        }
+        Icon::Upload => {
+            p.line_segment([pt(0.0, 0.35), pt(0.0, -0.75)], st);
+            p.add(Shape::line(vec![pt(-0.42, -0.33), pt(0.0, -0.75), pt(0.42, -0.33)], st));
+            p.add(Shape::line(vec![pt(-0.85, 0.2), pt(-0.85, 0.8), pt(0.85, 0.8), pt(0.85, 0.2)], st));
+        }
+        Icon::ArrowRight => {
+            p.line_segment([pt(-0.7, 0.0), pt(0.65, 0.0)], st);
+            p.add(Shape::line(vec![pt(0.2, -0.45), pt(0.7, 0.0), pt(0.2, 0.45)], st));
+        }
+        Icon::ArrowLeft => {
+            p.line_segment([pt(0.7, 0.0), pt(-0.65, 0.0)], st);
+            p.add(Shape::line(vec![pt(-0.2, -0.45), pt(-0.7, 0.0), pt(-0.2, 0.45)], st));
+        }
+        Icon::Clock => {
+            p.circle_stroke(pt(0.0, 0.0), s * 0.82, st);
+            p.add(Shape::line(vec![pt(0.0, -0.5), pt(0.0, 0.0), pt(0.38, 0.22)], st));
+        }
+        Icon::Terminal => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.85, -0.7), pt(0.85, 0.7)), 2.0, st, StrokeKind::Middle);
+            p.add(Shape::line(vec![pt(-0.5, -0.25), pt(-0.18, 0.02), pt(-0.5, 0.29)], st));
+            p.line_segment([pt(0.0, 0.32), pt(0.45, 0.32)], st);
+        }
+        Icon::Code => {
+            p.add(Shape::line(vec![pt(-0.35, -0.55), pt(-0.85, 0.0), pt(-0.35, 0.55)], st));
+            p.add(Shape::line(vec![pt(0.35, -0.55), pt(0.85, 0.0), pt(0.35, 0.55)], st));
+            p.line_segment([pt(0.15, -0.75), pt(-0.15, 0.75)], st);
+        }
+        Icon::Wave => {
+            // A signal trace: one and a half periods of a sine.
+            let pts: Vec<Pos2> = (0..=36)
+                .map(|k| {
+                    let t = k as f32 / 36.0;
+                    pt(-0.9 + 1.8 * t, -0.5 * (t * 3.0 * std::f32::consts::PI).sin())
+                })
+                .collect();
+            p.add(Shape::line(pts, st));
+        }
+        Icon::Book => {
+            p.add(Shape::line(vec![pt(0.0, -0.6), pt(-0.85, -0.75), pt(-0.85, 0.7), pt(0.0, 0.85)], st));
+            p.add(Shape::line(vec![pt(0.0, -0.6), pt(0.85, -0.75), pt(0.85, 0.7), pt(0.0, 0.85)], st));
+            p.line_segment([pt(0.0, -0.6), pt(0.0, 0.85)], st);
         }
     }
 }

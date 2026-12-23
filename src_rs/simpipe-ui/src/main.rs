@@ -11,12 +11,19 @@ mod sweep;
 mod theme;
 mod views;
 mod widgets;
+mod wizard;
 mod worker;
 
 fn main() -> eframe::Result {
     // Screenshot / video modes render at a fixed 1600x900 window.
     let capture = std::env::var_os("SIMPIPE_UI_SHOTS").is_some() || std::env::var_os("SIMPIPE_UI_VIDEO").is_some();
-    let size = if capture { [1600.0, 900.0] } else { [1560.0, 960.0] };
+    let mut size = if capture { [1600.0, 900.0] } else { [1560.0, 960.0] };
+    // SIMPIPE_UI_SIZE=WxH overrides the window size (layout checks).
+    if let Some((w, h)) = std::env::var("SIMPIPE_UI_SIZE").ok().as_deref().and_then(|v| v.split_once('x')) {
+        if let (Ok(w), Ok(h)) = (w.parse::<f32>(), h.parse::<f32>()) {
+            size = [w.max(1100.0), h.max(680.0)];
+        }
+    }
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("simpipe")

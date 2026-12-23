@@ -5,8 +5,9 @@
 //! past the recorded window when the window's span changes between
 //! snapshots. Only visible rows are drawn.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
+use std::time::Instant;
 
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Shape, Stroke,
@@ -21,6 +22,28 @@ const HEADER: f32 = 26.0;
 const GUTTER: f32 = 12.0;
 /// Loads slower than this many cycles are highlighted as long-latency.
 const LONG_LAT: u32 = 20;
+/// How long a stage change stays highlighted after a step.
+const GLOW_SECS: f32 = 1.6;
+
+/// What changed in the last single step (or slow-speed tick).
+#[derive(Clone, Debug)]
+pub struct StepChange {
+    pub from_cycle: u64,
+    pub to_cycle: u64,
+    pub committed: u64,
+    /// Micro-ops that completed (appeared in the record) or changed.
+    pub ids: HashSet<u64>,
+    pub at: Instant,
+}
+
+/// Ids of records that are new or whose stage timestamps changed.
+pub fn changed_ids(prev: &[PipeRecord], now: &[PipeRecord]) -> HashSet<u64> {
+    let old: HashMap<u64, (&[u64; 6], bool)> = prev.iter().map(|r| (r.id, (&r.stages, r.squashed))).collect();
+    now.iter()
+        .filter(|r| old.get(&r.id).is_none_or(|(st, sq)| **st != r.stages || *sq != r.squashed))
+        .map(|r| r.id)
+        .collect()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Density {
@@ -53,6 +76,8 @@ pub struct PipelineView {
     span: (u64, u64),
     /// Scripted hover for demo recordings (row index from the end).
     pub demo_hover: Option<usize>,
+    /// Last single-step change (for the highlight and the toolbar readout).
+    pub change: Option<StepChange>,
 }
 
 impl Default for PipelineView {
@@ -70,6 +95,7 @@ impl Default for PipelineView {
             rows: Vec::new(),
             span: (0, 0),
             demo_hover: None,
+            change: None,
         }
     }
 }
@@ -158,6 +184,10 @@ impl PipelineView {
         ui.horizontal(|ui| {
             ui.label(theme::caption(&format!("{} micro-ops", widgets::fmt_sep(n as u64))));
             ui.add_space(8.0);
+            if let Some(c) = &self.change {
+                step_readout(ui, c);
+                ui.add_space(4.0);
+            }
             let follow_kind = if self.follow { Kind::Primary } else { Kind::Secondary };
             if widgets::button(ui, Some(Icon::Play), "Follow", follow_kind)
                 .on_hover_text("Keep the newest instructions in view")
@@ -414,10 +444,48 @@ impl PipelineView {
                 // Bars.
                 let bar_h = (row_h - 2.0).max(4.0);
                 let letters = px >= 12.0 && bar_h >= 11.0;
+                let glow = self.change.as_ref().and_then(|c| {
+                    let age = c.at.elapsed().as_secs_f32();
+                    (age < GLOW_SECS && !c.ids.is_empty()).then(|| (&c.ids, 1.0 - age / GLOW_SECS))
+                });
+                if glow.is_some() {
+                    ui.ctx().request_repaint();
+                }
                 for i in vr.clone() {
                     let r = &recs[rows[i]];
                     let y = rect.top() + i as f32 * row_h;
                     let top = y + (row_h - bar_h) / 2.0;
+                    if let Some((ids, a)) = glow {
+                        if ids.contains(&r.id) {
+                            let ease = a * a * (3.0 - 2.0 * a);
+                            let band = Rect::from_min_size(pos2(x0, y), vec2(vis.right() - x0, row_h));
+                            painter.rect_filled(
+                                band,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (48.0 * ease) as u8),
+                            );
+                            // Outline the stage the micro-op just entered.
+                            if let Some((s, a0, b0)) = segments(&r.stages).last().copied() {
+                                let xa = x_of(a0);
+                                let xb = if s == 5 { xa + 3.0 } else { x_of(b0).max(xa + 2.0) };
+                                if xb >= x0 && xa <= vis.right() {
+                                    let seg =
+                                        Rect::from_min_max(pos2(xa.max(x0 - 2.0), top), pos2(xb - 0.5, top + bar_h));
+                                    for (grow, alpha, width) in [(5.0, 60.0, 2.0), (2.0, 180.0, 1.5)] {
+                                        painter.rect_stroke(
+                                            seg.expand(grow),
+                                            CornerRadius::same(4),
+                                            Stroke::new(
+                                                width,
+                                                Color32::from_rgba_unmultiplied(0xB8, 0xD4, 0xFF, (alpha * ease) as u8),
+                                            ),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (s, a, b) in segments(&r.stages) {
                         let xa = x_of(a);
                         let xb = if s == 5 { xa + 3.0 } else { x_of(b).max(xa + 2.0) };
@@ -513,6 +581,16 @@ impl PipelineView {
                             CornerRadius::ZERO,
                             Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, 34),
                         );
+                    }
+                    if let Some((ids, a)) = glow {
+                        if ids.contains(&r.id) {
+                            let band = Rect::from_min_size(pos2(col.left(), y), vec2(label_w + GUTTER, row_h));
+                            painter.rect_filled(
+                                band,
+                                CornerRadius::ZERO,
+                                Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, (40.0 * a) as u8),
+                            );
+                        }
                     }
                     let strip = Rect::from_min_size(pos2(col.left() + 2.0, y + 1.0), vec2(3.0, row_h - 2.0));
                     painter.rect_filled(strip, CornerRadius::same(1), class_color(&r.class));
@@ -637,6 +715,66 @@ fn label_job(r: &PipeRecord, fs: f32, max_w: f32) -> LayoutJob {
     job
 }
 
+/// "Cycle N -> M" readout after a single step.
+fn step_readout(ui: &mut egui::Ui, c: &StepChange) {
+    let age = c.at.elapsed().as_secs_f32();
+    let fresh = ui.ctx().animate_bool_with_time(ui.scope_id().with("step_fresh"), age < 0.6, 0.4);
+    if age < 0.7 {
+        ui.ctx().request_repaint();
+    }
+    let font = FontId::new(12.0, theme::semibold());
+    let mono = FontId::monospace(12.0);
+    let a = ui.painter().layout_no_wrap("Cycle".into(), font.clone(), theme::TEXT_2);
+    let b = ui.painter().layout_no_wrap(widgets::fmt_sep(c.from_cycle), mono.clone(), theme::TEXT_2);
+    let d = ui.painter().layout_no_wrap(widgets::fmt_sep(c.to_cycle), mono, theme::TEXT);
+    let tail = match (c.to_cycle - c.from_cycle, c.committed) {
+        (_, 0) => "nothing retired".into(),
+        (_, 1) => "1 instruction retired".into(),
+        (_, n) => format!("{} instructions retired", widgets::fmt_sep(n)),
+    };
+    let t = ui.painter().layout_no_wrap(tail.clone(), FontId::proportional(12.0), theme::TEXT_3);
+    let w = 12.0
+        + a.size().x
+        + 6.0
+        + b.size().x
+        + 22.0
+        + d.size().x
+        + if tail.is_empty() { 12.0 } else { 14.0 + t.size().x + 12.0 };
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+    let p = ui.painter();
+    let fill = theme::mix(theme::RAISED, theme::ACCENT, 0.08 + 0.14 * fresh);
+    p.rect(
+        r,
+        CornerRadius::same(13),
+        fill,
+        Stroke::new(1.0, theme::mix(theme::BORDER, theme::ACCENT, 0.5)),
+        StrokeKind::Inside,
+    );
+    let cy = r.center().y;
+    let mut x = r.left() + 12.0;
+    p.galley(pos2(x, cy - a.size().y / 2.0), a.clone(), theme::TEXT_2);
+    x += a.size().x + 6.0;
+    p.galley(pos2(x, cy - b.size().y / 2.0), b.clone(), theme::TEXT_2);
+    x += b.size().x + 5.0;
+    widgets::paint_icon(
+        p,
+        Rect::from_center_size(pos2(x + 6.0, cy), vec2(11.0, 11.0)),
+        Icon::ArrowRight,
+        theme::ACCENT,
+    );
+    x += 17.0;
+    p.galley(pos2(x, cy - d.size().y / 2.0), d.clone(), theme::TEXT);
+    x += d.size().x + 14.0;
+    if !tail.is_empty() {
+        p.circle_filled(pos2(x - 7.0, cy), 1.5, theme::TEXT_3);
+        p.galley(pos2(x, cy - t.size().y / 2.0), t, theme::TEXT_3);
+    }
+    resp.on_hover_text(
+        "What the last step did. The diagram records micro-ops as they complete; those that completed in this \
+         step glow briefly.",
+    );
+}
+
 fn legend_chip(ui: &mut egui::Ui, i: usize) {
     let (r, resp) = ui.allocate_exact_size(vec2(18.0, 15.0), Sense::hover());
     let p = ui.painter();
@@ -755,6 +893,27 @@ mod tests {
         // Very short spans still show the window.
         let r = clamp_t_right(0.0, 100, 105, 500.0);
         assert!(r - 500.0 <= 100.0 && r >= 105.0);
+    }
+
+    #[test]
+    fn changed_ids_detects_stage_moves() {
+        let mk = |id: u64, st: [u64; 6]| PipeRecord {
+            id,
+            tid: 0,
+            seq: id,
+            pc: 0,
+            uop_idx: 0,
+            class: "int_alu".into(),
+            stages: st,
+            squashed: false,
+            mispredicted: false,
+            mem_latency: 0,
+            disasm: String::new(),
+        };
+        let prev = vec![mk(1, [1, 2, 3, 0, 0, 0]), mk(2, [2, 3, 0, 0, 0, 0])];
+        let now = vec![mk(1, [1, 2, 3, 0, 0, 0]), mk(2, [2, 3, 4, 0, 0, 0]), mk(3, [4, 0, 0, 0, 0, 0])];
+        let c = changed_ids(&prev, &now);
+        assert_eq!(c, [2, 3].into_iter().collect());
     }
 
     #[test]

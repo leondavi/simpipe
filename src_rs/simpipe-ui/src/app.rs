@@ -20,6 +20,7 @@ use crate::pipeline::PipelineView;
 use crate::sweep::SweepState;
 use crate::theme;
 use crate::widgets::{self, Icon, Kind};
+use crate::wizard::{ImportKind, ImportSource, Wizard, WizardAction};
 use crate::worker::{self, BufSpec, BufType, Cmd, Event, GpuResult, Snapshot, Source, WorkerHandle};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -79,8 +80,36 @@ pub struct Toast {
     pub born: Instant,
 }
 
-/// Simulation speeds offered in the top bar (simulated cycles per second, 0 = max).
-pub const SPEEDS: [(u64, &str); 5] = [(1_000, "1K"), (10_000, "10K"), (100_000, "100K"), (1_000_000, "1M"), (0, "Max")];
+/// A simulation speed offered in the top bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Speed {
+    /// Units per second (0 = as fast as possible).
+    pub rate: u64,
+    /// The rate counts committed instructions instead of cycles.
+    pub insts: bool,
+    pub label: &'static str,
+    pub about: &'static str,
+}
+
+const fn sp(rate: u64, insts: bool, label: &'static str, about: &'static str) -> Speed {
+    Speed { rate, insts, label, about }
+}
+
+pub const SPEEDS: [Speed; 9] = [
+    sp(1, false, "1 cycle/s", "One cycle per second: follow every stage change"),
+    sp(10, false, "10 cycles/s", "Slow motion"),
+    sp(1, true, "1 instr/s", "One committed instruction per second"),
+    sp(1_000, false, "1K cycles/s", "Watch the pipeline fill and drain"),
+    sp(10_000, false, "10K cycles/s", "Watchable: the default for examples"),
+    sp(100_000, false, "100K cycles/s", "Fast, still animated"),
+    sp(1_000_000, false, "1M cycles/s", "Near full speed"),
+    sp(0, false, "Max", "As fast as the host allows"),
+    sp(5, true, "5 instr/s", "Five committed instructions per second"),
+];
+/// Index of "Max" in [`SPEEDS`].
+pub const SPEED_MAX: usize = 7;
+/// Order in which the speed menu lists [`SPEEDS`].
+const SPEED_MENU: [(&str, &[usize]); 3] = [("Step by step", &[0, 1, 2, 8]), ("Watch", &[3, 4, 5]), ("Fast", &[6, 7])];
 
 pub struct App {
     pub(crate) worker: WorkerHandle,
@@ -100,6 +129,9 @@ pub struct App {
     pub(crate) symbols: BTreeMap<u64, String>,
     pub(crate) running: bool,
     pub(crate) speed_idx: usize,
+    /// Step resolution: false = cycles, true = committed instructions.
+    pub(crate) step_insts: bool,
+    pub(crate) wizard: Wizard,
     pub(crate) pipeline: PipelineView,
     pub(crate) log: Vec<(String, String, Level)>,
     pub(crate) log_filter: [bool; 3],
@@ -188,7 +220,9 @@ impl App {
             reg_changed: HashMap::new(),
             symbols: BTreeMap::new(),
             running: false,
-            speed_idx: 4,
+            speed_idx: SPEED_MAX,
+            step_insts: false,
+            wizard: Wizard::default(),
             pipeline: PipelineView::default(),
             log: Vec::new(),
             log_filter: [true; 3],
@@ -270,18 +304,26 @@ impl App {
         let _ = self.worker.tx.send(c);
     }
 
+    /// Set a cycle rate (0 = max), selecting the closest offered speed.
     pub(crate) fn set_speed(&mut self, cycles_per_sec: u64) {
-        let idx = SPEEDS.iter().position(|s| s.0 == cycles_per_sec).unwrap_or_else(|| {
+        let idx = SPEEDS.iter().position(|s| !s.insts && s.rate == cycles_per_sec).unwrap_or_else(|| {
             SPEEDS
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| s.0 > 0)
-                .min_by_key(|(_, s)| s.0.abs_diff(cycles_per_sec))
+                .filter(|(_, s)| s.rate > 0 && !s.insts)
+                .min_by_key(|(_, s)| s.rate.abs_diff(cycles_per_sec))
                 .map(|(i, _)| i)
-                .unwrap_or(4)
+                .unwrap_or(SPEED_MAX)
         });
         self.speed_idx = idx;
-        self.send(Cmd::SetSpeed(if cycles_per_sec == 0 { 0 } else { cycles_per_sec }));
+        self.send(Cmd::SetSpeed(cycles_per_sec));
+    }
+
+    /// Select one of [`SPEEDS`].
+    pub(crate) fn select_speed(&mut self, i: usize) {
+        let s = SPEEDS[i.min(SPEEDS.len() - 1)];
+        self.speed_idx = i;
+        self.send(if s.insts { Cmd::SetInstSpeed(s.rate) } else { Cmd::SetSpeed(s.rate) });
     }
 
     fn load_source(&mut self, source: Source) {
@@ -527,13 +569,21 @@ impl App {
         }
     }
 
+    /// Step `n` units of the current resolution (cycles or instructions).
     pub(crate) fn step(&mut self, n: u64) {
+        self.step_unit(n, self.step_insts);
+    }
+
+    pub(crate) fn step_unit(&mut self, n: u64, insts: bool) {
         if self.source.is_none() {
             self.toast(Level::Info, "Choose a program first: pick an example on the Home tab.");
             return;
         }
+        if let Some(t) = self.run_started.take() {
+            self.run_secs += t.elapsed().as_secs_f64();
+        }
         self.running = false;
-        self.send(Cmd::Step(n));
+        self.send(if insts { Cmd::StepInsts(n) } else { Cmd::Step(n) });
     }
 
     pub(crate) fn elapsed_run(&self) -> f64 {
@@ -561,6 +611,20 @@ impl App {
                     }
                     self.reg_changed.retain(|_, t| t.elapsed().as_secs_f32() < 1.2);
                     self.prev_regs = s.regs.iter().map(|r| (r.name.clone(), r.value)).collect();
+                    // Single steps and slow speeds: remember what moved.
+                    if s.fine {
+                        if let Some(prev) = self.snap.as_ref().filter(|p| p.cycle <= s.cycle) {
+                            self.pipeline.change = Some(crate::pipeline::StepChange {
+                                from_cycle: prev.cycle,
+                                to_cycle: s.cycle,
+                                committed: s.committed.saturating_sub(prev.committed),
+                                ids: crate::pipeline::changed_ids(&prev.pipeview, &s.pipeview),
+                                at: now,
+                            });
+                        }
+                    } else if s.running || self.snap.is_none() {
+                        self.pipeline.change = None;
+                    }
                     if s.done {
                         if let Some(t) = self.run_started.take() {
                             self.run_secs += t.elapsed().as_secs_f64();
@@ -619,18 +683,22 @@ impl App {
         }
         // Keys are consumed only when no widget has focus, so a focused
         // button does not also react to Space.
+        if self.wizard.open {
+            return;
+        }
         let focused = ctx.memory(|m| m.focused().is_some());
-        let (space, s, r, open, enter) = ctx.input_mut(|i| {
+        let (space, s, shift_s, r, open, enter) = ctx.input_mut(|i| {
             (
                 !focused && i.consume_key(egui::Modifiers::NONE, Key::Space),
                 !focused && i.consume_key(egui::Modifiers::NONE, Key::S),
+                !focused && i.consume_key(egui::Modifiers::SHIFT, Key::S),
                 !focused && i.consume_key(egui::Modifiers::NONE, Key::R),
                 i.consume_key(egui::Modifiers::COMMAND, Key::O),
                 i.consume_key(egui::Modifiers::COMMAND, Key::Enter),
             )
         });
         if open {
-            self.open_dialog();
+            self.wizard.open_fresh();
         }
         match self.mode {
             Mode::Cpu => {
@@ -639,6 +707,9 @@ impl App {
                 }
                 if s {
                     self.step(1);
+                }
+                if shift_s {
+                    self.step_unit(1, true);
                 }
                 if r {
                     self.reset();
@@ -714,7 +785,9 @@ impl App {
                         if let Some(s) = &self.snap {
                             let st = &s.stats;
                             let room = ui.available_width();
-                            widgets::stat_pill(ui, "IPC", &format!("{:.3}", st.ipc), theme::ACCENT_2);
+                            if room > 130.0 {
+                                widgets::stat_pill(ui, "IPC", &format!("{:.3}", st.ipc), theme::ACCENT_2);
+                            }
                             if room > 260.0 {
                                 widgets::stat_pill(ui, "Cycle", &widgets::fmt_count(s.cycle), theme::TEXT);
                             }
@@ -764,7 +837,7 @@ impl App {
                     }
                 }
                 ui.separator();
-                if widgets::button(ui, Some(Icon::Open), "Open file...", Kind::Ghost).clicked() {
+                if widgets::button(ui, Some(Icon::Upload), "Import program...", Kind::Ghost).clicked() {
                     open = true;
                     ui.close();
                 }
@@ -774,7 +847,7 @@ impl App {
             self.launch_entry(&e, true);
         }
         if open {
-            self.open_dialog();
+            self.wizard.open_fresh();
         }
     }
 
@@ -821,26 +894,70 @@ impl App {
         if widgets::button_sized(ui, Some(icon), label, kind, 32.0).on_hover_text("Run / pause (Space)").clicked() {
             self.toggle_run();
         }
-        let step = widgets::button_sized(ui, Some(Icon::Step), "Step", Kind::Secondary, 32.0)
-            .on_hover_text("Step one cycle (S). Click again for more options.");
-        egui::Popup::menu(&step).show(|ui| {
+        let unit = if self.step_insts { "instruction" } else { "cycle" };
+        let step = widgets::button_sized(ui, Some(Icon::Step), "Step", Kind::Secondary, 32.0).on_hover_text(format!(
+            "Step one {unit} (S; Shift+S steps one instruction). Click again for larger steps."
+        ));
+        self.marks.insert("step".into(), step.rect);
+        egui::Popup::menu(&step).width(210.0).show(|ui| {
+            ui.label(theme::caption(if self.step_insts { "Step instructions" } else { "Step cycles" }));
             for n in [1u64, 10, 100, 1_000, 10_000, 100_000] {
-                if ui.button(format!("{} cycle{}", widgets::fmt_sep(n), if n > 1 { "s" } else { "" })).clicked() {
+                let label = format!("{} {unit}{}", widgets::fmt_sep(n), if n > 1 { "s" } else { "" });
+                if ui.button(label).clicked() {
                     self.step(n);
                     ui.close();
                 }
             }
         });
+        let (pick, rects) =
+            widgets::segmented_ex(ui, "step_unit", &["Cycle", "Instr"], usize::from(self.step_insts), 30.0);
+        for (k, r) in rects.iter().enumerate() {
+            let tip = if k == 0 { "Step one clock cycle at a time" } else { "Step until the next instruction commits" };
+            ui.interact(*r, ui.scope_id().with(("unit_tip", k)), Sense::hover()).on_hover_text(tip);
+        }
+        if let Some(i) = pick {
+            self.step_insts = i == 1;
+        }
         if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Ghost, 32.0)
             .on_hover_text("Reset the simulation (R)")
             .clicked()
         {
             self.reset();
         }
-        ui.add_space(6.0);
-        if let Some(i) = widgets::segmented(ui, "speed", &SPEEDS.map(|s| s.1), self.speed_idx, 30.0) {
-            self.speed_idx = i;
-            self.send(Cmd::SetSpeed(SPEEDS[i].0));
+        ui.add_space(4.0);
+        self.speed_picker(ui);
+    }
+
+    fn speed_picker(&mut self, ui: &mut egui::Ui) {
+        let cur = SPEEDS[self.speed_idx.min(SPEEDS.len() - 1)];
+        let resp = picker_button(ui, cur.label, "SPEED", 124.0);
+        self.marks.insert("speed".into(), resp.rect);
+        let mut chosen = None;
+        egui::Popup::menu(&resp).width(300.0).show(|ui| {
+            for (k, (group, idx)) in SPEED_MENU.iter().enumerate() {
+                if k > 0 {
+                    ui.add_space(4.0);
+                }
+                ui.label(theme::caption(group));
+                for &i in idx.iter() {
+                    let s = SPEEDS[i];
+                    let r = ui.add(
+                        egui::Button::selectable(
+                            i == self.speed_idx,
+                            RichText::new(s.label).family(theme::semibold()).color(theme::TEXT),
+                        )
+                        .min_size(vec2(280.0, 0.0)),
+                    );
+                    ui.label(theme::hint(s.about));
+                    if r.clicked() {
+                        chosen = Some(i);
+                        ui.close();
+                    }
+                }
+            }
+        });
+        if let Some(i) = chosen {
+            self.select_speed(i);
         }
     }
 
@@ -867,8 +984,12 @@ impl App {
         let mut action = 0;
         egui::Popup::menu(&resp).width(280.0).show(|ui| {
             ui.label(theme::caption("File"));
-            if ui.button("Open program or kernel...    Cmd+O").clicked() {
+            if ui.button("Import program...    Cmd+O").clicked() {
                 action = 1;
+                ui.close();
+            }
+            if ui.button("Open a file directly...").clicked() {
+                action = 7;
                 ui.close();
             }
             if ui.button("Open gem5 trace directory...").clicked() {
@@ -887,9 +1008,10 @@ impl App {
             ui.label(theme::caption("Keyboard"));
             for (k, d) in [
                 ("Space", "Run / pause (launch in GPU mode)"),
-                ("S", "Step one cycle"),
+                ("S", "Step a cycle or instruction"),
+                ("Shift+S", "Step one instruction"),
                 ("R", "Reset (applies pending config)"),
-                ("Cmd+O", "Open a file"),
+                ("Cmd+O", "Import a program"),
                 ("Cmd+Enter", "Launch kernel"),
                 ("Ctrl+wheel", "Zoom the pipeline"),
             ] {
@@ -909,7 +1031,8 @@ impl App {
             }
         });
         match action {
-            1 => self.open_dialog(),
+            1 => self.wizard.open_fresh(),
+            7 => self.open_dialog(),
             2 => {
                 if let Some(d) = rfd::FileDialog::new().pick_folder() {
                     self.open_path(&d);
@@ -1545,7 +1668,7 @@ impl App {
             }
         }
         if open {
-            self.open_dialog();
+            self.wizard.open_fresh();
         }
     }
 
@@ -1573,8 +1696,9 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(theme::caption("Credits"));
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
                     ui.hyperlink_to(RichText::new("Yossi Eni").size(13.5), YOSSI_URL);
-                    ui.label(theme::dim("co-developed the original simpipe (v1) pipeline model."));
+                    ui.label(theme::dim(": co-author; co-developed the original simpipe (v1) pipeline model"));
                 });
                 ui.label(theme::hint(
                     "Bundled benchmarks: CoreMark (EEMBC), Dhrystone 2.1 (riscv-tests), Embench-IoT. \
@@ -1604,21 +1728,151 @@ impl App {
         self.about_open = open;
     }
 
+    /// Carry out what the import wizard asked for.
+    pub(crate) fn wizard_action(&mut self, act: WizardAction) {
+        match act {
+            WizardAction::None => {}
+            WizardAction::Browse => {
+                let mut d = rfd::FileDialog::new()
+                    .set_title("Choose a program to import")
+                    .add_filter("All supported", &["s", "S", "asm", "o", "elf", "csv", "simt", "rv64", "x86", "bin"])
+                    .add_filter("Executables and objects (ELF)", &["*"])
+                    .add_filter("RISC-V assembly", &["s", "S", "asm"])
+                    .add_filter("gem5 CSV trace", &["csv"])
+                    .add_filter("SIMT GPU kernel", &["simt"]);
+                if let Some(dir) = &self.wizard.last_dir {
+                    d = d.set_directory(dir);
+                }
+                if let Some(p) = d.pick_file() {
+                    self.wizard.set_file(&p);
+                    self.wizard.go(1, true);
+                }
+            }
+            WizardAction::BrowseDir => {
+                let mut d = rfd::FileDialog::new().set_title("Choose a directory of gem5 traces");
+                if let Some(dir) = &self.wizard.last_dir {
+                    d = d.set_directory(dir);
+                }
+                if let Some(p) = d.pick_folder() {
+                    self.wizard.set_file(&p);
+                    self.wizard.go(1, true);
+                }
+            }
+            WizardAction::OpenExamples => {
+                self.wizard.close();
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Home;
+            }
+            WizardAction::OpenDirect => {
+                self.wizard.close();
+                self.open_dialog();
+            }
+            WizardAction::Run => self.wizard_apply(true),
+            WizardAction::LoadOnly => self.wizard_apply(false),
+        }
+    }
+
+    /// Load what the wizard configured, and optionally start it.
+    fn wizard_apply(&mut self, run: bool) {
+        let (Some(src), Some(ins)) = (self.wizard.source.clone(), self.wizard.inspection.clone()) else { return };
+        let name = src.name();
+        if ins.kind == ImportKind::Simt {
+            let ImportSource::File(path) = &src else { return };
+            match std::fs::read_to_string(path) {
+                Ok(t) => {
+                    self.kernel_src = t;
+                    self.kernel_name = name.clone();
+                    let gp = self.wizard.gpu_preset.clone();
+                    if gp != self.gpu_preset {
+                        self.set_gpu_preset(&gp);
+                    }
+                    self.assemble();
+                    self.mode = Mode::Gpu;
+                    self.tab = Tab::Launch;
+                    if run && self.kernel.is_ok() {
+                        self.launch_gpu();
+                        self.tab = Tab::GpuDashboard;
+                    }
+                    self.wizard.close();
+                    self.toast(Level::Info, format!("Imported {name}"));
+                }
+                Err(e) => self.toast(Level::Error, format!("{name}: {e}")),
+            }
+            return;
+        }
+        // Machine preset (a different preset replaces customizations).
+        let w = &self.wizard;
+        let (preset, watch, sampling) = (w.preset.clone(), w.watchable, w.sampling);
+        if preset != self.preset {
+            if let Some(c) = config::preset(&preset) {
+                self.preset = preset;
+                self.cfg_editor.defaults = serde_json::to_value(&c).unwrap_or_default();
+                self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap_or_default();
+            }
+        }
+        if let Some(sim) = self.cfg_value.get_mut("sim").and_then(|v| v.as_object_mut()) {
+            sim.insert("max_insts".into(), w.max_insts.into());
+            sim.insert("warmup_insts".into(), w.warmup.into());
+            sim.insert("roi_only".into(), w.roi_only.into());
+            sim.insert("pipeview_capacity".into(), w.pipeview.into());
+            if let Some(smp) = sim.get_mut("sampling").and_then(|v| v.as_object_mut()) {
+                smp.insert("unit_insts".into(), w.unit.into());
+                smp.insert("interval_insts".into(), w.interval.into());
+            }
+        }
+        let mut args = vec![name.clone()];
+        args.extend(w.argv());
+        let small = w.dry_insts().map(|n| n <= 2_000_000).unwrap_or(ins.kind == ImportKind::Asm);
+        let source = match &src {
+            ImportSource::Pasted(t) => Source::Program { prog: Program::RiscvAsm(t.clone()), name: name.clone(), args },
+            ImportSource::File(p) if ins.kind == ImportKind::Trace => {
+                Source::Trace { path: p.to_string_lossy().into_owned() }
+            }
+            ImportSource::File(p) => match Program::from_file(&p.to_string_lossy()) {
+                Ok(prog) => Source::Program { prog, name: name.clone(), args },
+                Err(e) => return self.toast(Level::Error, format!("{name}: {e}")),
+            },
+        };
+        self.cfg_dirty = false;
+        self.load_source(source);
+        if self.source.is_none() {
+            return;
+        }
+        self.wizard.close();
+        self.set_speed(if watch { crate::wizard::WATCH_SPEED } else { 0 });
+        if run && sampling {
+            self.send(Cmd::RunSampled);
+            self.tab = Tab::Dashboard;
+            self.toast(Level::Info, format!("Sampling {name}: the estimate appears when the run completes"));
+        } else if run {
+            self.send(Cmd::Run);
+            self.running = true;
+            self.last_error = None;
+            self.run_started = Some(Instant::now());
+            self.tab = if small && watch { Tab::Pipeline } else { Tab::Dashboard };
+            self.toast(Level::Info, format!("Running {name}"));
+        } else {
+            self.tab = Tab::Pipeline;
+            self.toast(Level::Info, format!("Loaded {name}: press Run, or Step to go cycle by cycle"));
+        }
+    }
+
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if let Some(p) = files.first() {
-            self.open_path(p);
+            // Every drop goes through the import wizard, at the Inspect step.
+            self.wizard.open_with(p);
         }
     }
 }
 
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
-const CITE_APA: &str = "Leon, D. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
+const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
                         Simulator (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
-  author  = {Leon, David},
+  author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
@@ -1829,6 +2083,8 @@ impl eframe::App for App {
                 }
             });
         self.about_window(&ctx);
+        let act = self.wizard.show(&ctx);
+        self.wizard_action(act);
         self.toasts(&ctx);
         if self.running || self.gpu_busy || self.sweep.running || !self.reg_changed.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
