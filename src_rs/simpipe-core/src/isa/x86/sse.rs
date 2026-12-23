@@ -483,7 +483,7 @@ mod tests {
                     _ => 1023 - 60 + (r >> 8) % 120,
                 };
                 let frac = r2 & ((1 << 52) - 1);
-                let frac = if r % 11 == 0 { frac & !((1 << 40) - 1) } else { frac };
+                let frac = if r.is_multiple_of(11) { frac & !((1 << 40) - 1) } else { frac };
                 sign << 63 | e << 52 | frac
             } else {
                 let e = match r % 7 {

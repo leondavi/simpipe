@@ -546,8 +546,8 @@ impl RiscvFrontend {
                     SysOutcome::Ret(v) => self.x[10] = v as u64,
                     SysOutcome::Exit(c) => self.exit = Some(c),
                 }
-                if let Some(n) = self.env.take_strict_error() {
-                    return Err(SimError::Unsupported { pc, what: format!("syscall {n}") });
+                if let Some(what) = self.env.take_strict_error() {
+                    return Err(SimError::Unsupported { pc, what });
                 }
             }
             EBREAK => self.exit = Some(self.x[10] as i64),

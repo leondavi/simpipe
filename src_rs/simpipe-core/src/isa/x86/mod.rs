@@ -60,6 +60,8 @@ const ARITH_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
 
 const DCACHE_SIZE: usize = 4096;
 const MXCSR_RESET: u32 = 0x1f80;
+/// CPUID leaf 1 EDX (also AT_HWCAP): FPU TSC CX8 CMOV MMX FXSR SSE SSE2.
+pub const CPUID1_EDX: u32 = 0x0780_8111 | (1 << 25) | (1 << 26);
 /// Writable MXCSR bits (DAZ included).
 const MXCSR_MASK: u32 = 0xffff;
 
@@ -243,7 +245,11 @@ impl X86Frontend {
             fs_base: 0,
             gs_base: 0,
             mem,
-            env: LinuxEnv::new(brk),
+            env: {
+                let mut env = LinuxEnv::new(brk);
+                env.set_abi(crate::syscall::Abi::X86_64);
+                env
+            },
             exit: None,
             instret: 0,
             seq: 0,
@@ -617,6 +623,8 @@ impl X86Frontend {
             0 => nr::READ,
             1 => nr::WRITE,
             3 => nr::CLOSE,
+            5 => nr::FSTAT,
+            8 => nr::LSEEK,
             9 => nr::MMAP,
             10 => nr::MPROTECT,
             11 => nr::MUNMAP,
@@ -629,8 +637,11 @@ impl X86Frontend {
             24 => nr::SCHED_YIELD,
             25 => nr::MREMAP,
             28 => nr::MADVISE,
+            32 => nr::DUP,
+            35 => nr::NANOSLEEP,
             39 => nr::GETPID,
             60 => nr::EXIT,
+            62 => nr::KILL,
             72 => nr::FCNTL,
             79 => nr::GETCWD,
             96 => nr::GETTIMEOFDAY,
@@ -642,38 +653,33 @@ impl X86Frontend {
             108 => nr::GETEGID,
             110 => nr::GETPPID,
             186 => nr::GETTID,
+            200 => nr::TKILL,
             202 => nr::FUTEX,
+            204 => nr::SCHED_GETAFFINITY,
             218 => nr::SET_TID_ADDRESS,
             228 => nr::CLOCK_GETTIME,
+            229 => nr::CLOCK_GETRES,
             230 => nr::CLOCK_NANOSLEEP,
             231 => nr::EXIT_GROUP,
             234 => nr::TGKILL,
             257 => nr::OPENAT,
             262 => nr::NEWFSTATAT,
             273 => nr::SET_ROBUST_LIST,
+            292 => nr::DUP3,
             302 => nr::PRLIMIT64,
             318 => nr::GETRANDOM,
             332 => nr::STATX,
             nr::SIMPIPE_ROI => nr::SIMPIPE_ROI,
             // Handled locally below.
-            5 | 2 | 21 | 89 | 158 | 63 | 62 | 200 | 201 => u64::MAX,
+            2 | 4 | 6 | 21 | 89 | 158 | 63 | 201 => u64::MAX,
+            // dup2: dup3 that allows equal descriptors.
+            33 => nr::DUP3,
             _ => u64::MAX - 1,
         };
+        let a = if n == 33 { [a[0], a[1], u64::MAX, 0, 0, 0] } else { a };
         let ret: i64 = if generic == u64::MAX {
             match n {
-                5 => {
-                    // fstat: x86-64 struct stat layout (144 bytes).
-                    if a[0] <= 2 {
-                        let mut st = [0u8; 144];
-                        st[24..28].copy_from_slice(&0o020620u32.to_le_bytes());
-                        st[56..64].copy_from_slice(&4096u64.to_le_bytes());
-                        self.mem.write_bytes(a[1], &st);
-                        0
-                    } else {
-                        -9
-                    }
-                }
-                2 | 21 | 89 => -2, // open, access, readlink: ENOENT
+                2 | 4 | 6 | 21 | 89 => -2, // open, stat, lstat, access, readlink: ENOENT
                 158 => match a[0] {
                     0x1001 => {
                         self.gs_base = a[1];
@@ -704,13 +710,13 @@ impl X86Frontend {
                     }
                 }
                 201 => {
-                    let t = (self.instret / 1_000_000_000) as i64;
+                    let t = (self.env.now_ns(self.instret) / 1_000_000_000) as i64;
                     if a[0] != 0 {
                         self.mem.write_u64(a[0], t as u64);
                     }
                     t
                 }
-                _ => 0, // kill, tkill
+                _ => unreachable!(),
             }
         } else if generic == u64::MAX - 1 {
             self.env.note_unknown(n);
@@ -725,8 +731,8 @@ impl X86Frontend {
             }
         };
         self.gpr[0] = ret as u64;
-        if let Some(num) = self.env.take_strict_error() {
-            return Err(SimError::Unsupported { pc: self.rip, what: format!("syscall {num}") });
+        if let Some(what) = self.env.take_strict_error() {
+            return Err(SimError::Unsupported { pc: self.rip, what });
         }
         Ok(())
     }
@@ -1439,7 +1445,7 @@ impl X86Frontend {
                 let (a, b, c, d) = match leaf {
                     0 => (1u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32), // "GenuineIntel"-style
                     // family 6: FPU TSC CX8 CMOV MMX FXSR SSE SSE2 (edx), CX16 POPCNT (ecx); no SSE3+.
-                    1 => (0x0006_06a0, 0, (1 << 13) | (1 << 23), 0x0780_8111 | (1 << 25) | (1 << 26)),
+                    1 => (0x0006_06a0, 0, (1 << 13) | (1 << 23), CPUID1_EDX),
                     0x8000_0000 => (0x8000_0001, 0, 0, 0),
                     // LAHF/SAHF and LZCNT (ecx); SYSCALL, NX and long mode (edx).
                     0x8000_0001 => (0, 0, 1 | (1 << 5), (1 << 11) | (1 << 20) | (1 << 29)),

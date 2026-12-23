@@ -1,9 +1,17 @@
 //! Deterministic Linux user-mode environment shared by CPU frontends.
 //!
 //! Syscalls use the asm-generic numbering (as on RISC-V); other ISAs map
-//! their numbers onto it. Everything is deterministic: time is derived from
-//! the retired instruction count, `getrandom` uses a fixed-seed generator and
-//! no host files are opened, so simulations are bit-for-bit reproducible.
+//! their numbers onto it and select their structure layouts with
+//! [`LinuxEnv::set_abi`]. Everything is deterministic: time is derived from
+//! the retired instruction count (1 instruction = 1 ns) plus the time slept,
+//! `getrandom` uses a fixed-seed generator and no host files are opened, so
+//! simulations are bit-for-bit reproducible.
+//!
+//! Signals are tracked (actions, mask, pending set) but not delivered to
+//! handlers: a signal whose default action terminates ends the program with
+//! exit code 128 + signal (as a shell reports it), an ignored one is
+//! discarded, and one caught by a handler stops the simulation with an
+//! `Unsupported` error.
 
 use std::collections::BTreeMap;
 
@@ -17,6 +25,7 @@ pub const MMAP_BASE: u64 = 0x2000_0000_0000;
 pub mod nr {
     pub const GETCWD: u64 = 17;
     pub const DUP: u64 = 23;
+    pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
     pub const FACCESSAT: u64 = 48;
@@ -35,9 +44,14 @@ pub mod nr {
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
+    pub const NANOSLEEP: u64 = 101;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
+    pub const KILL: u64 = 129;
+    pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
@@ -68,13 +82,51 @@ pub mod nr {
 }
 
 const ENOENT: i64 = 2;
+const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const ENOMEM: i64 = 12;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
+const ESPIPE: i64 = 29;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
+
+/// The process and thread id the guest sees.
+pub const PID: u64 = 1000;
+/// File descriptors above this are out of range (RLIMIT_NOFILE).
+const MAX_FD: u64 = 1024;
+const SIGKILL: u64 = 9;
+const SIGSTOP: u64 = 19;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const TIMER_ABSTIME: u64 = 1;
+const NS: u64 = 1_000_000_000;
+
+/// Structure layouts of the calling ISA's Linux ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Abi {
+    /// asm-generic (RISC-V, AArch64): 128-byte `struct stat`, no `sa_restorer`.
+    #[default]
+    Generic,
+    /// x86-64: 144-byte `struct stat`, `sa_restorer` in `struct sigaction`.
+    X86_64,
+}
+
+/// What an open file descriptor refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fd {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+/// File metadata for `fstat`/`newfstatat`.
+struct StatInfo {
+    mode: u32,
+    size: u64,
+}
 
 /// Result of a syscall that the frontend must act upon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +155,16 @@ pub struct LinuxEnv {
     unknown: BTreeMap<u64, u64>,
     /// Treat an unimplemented syscall as an error (see `take_strict_error`).
     strict: bool,
-    strict_error: Option<u64>,
+    strict_error: Option<String>,
+    abi: Abi,
+    /// Open file descriptors.
+    fds: BTreeMap<u64, Fd>,
+    /// Signal actions (handler, flags, restorer, mask) by signal number.
+    sigact: Vec<[u64; 4]>,
+    sigmask: u64,
+    sigpending: u64,
+    /// Time slept (nanoseconds), added to the instruction-derived clocks.
+    slept_ns: u64,
 }
 
 const PAGE: u64 = 4096;
@@ -134,7 +195,23 @@ impl LinuxEnv {
             unknown: BTreeMap::new(),
             strict: false,
             strict_error: None,
+            abi: Abi::Generic,
+            fds: BTreeMap::from([(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr)]),
+            sigact: vec![[0; 4]; 65],
+            sigmask: 0,
+            sigpending: 0,
+            slept_ns: 0,
         }
+    }
+
+    /// Select the structure layouts of the calling ISA.
+    pub fn set_abi(&mut self, abi: Abi) {
+        self.abi = abi;
+    }
+
+    /// Wall-clock time in nanoseconds: retired instructions plus time slept.
+    pub fn now_ns(&self, instret: u64) -> u64 {
+        instret + self.slept_ns
     }
 
     /// Unimplemented syscalls seen so far: syscall number -> count.
@@ -152,13 +229,90 @@ impl LinuxEnv {
     pub fn note_unknown(&mut self, num: u64) {
         *self.unknown.entry(num).or_insert(0) += 1;
         if self.strict {
-            self.strict_error = Some(num);
+            self.strict_error = Some(format!("syscall {num}"));
         }
     }
 
-    /// The number of an unimplemented syscall hit in strict mode (cleared on read).
-    pub fn take_strict_error(&mut self) -> Option<u64> {
+    /// What the last syscall could not do, for the frontend to stop with an
+    /// `Unsupported` error (cleared on read): an unimplemented syscall in
+    /// strict mode, or a signal caught by a handler.
+    pub fn take_strict_error(&mut self) -> Option<String> {
         self.strict_error.take()
+    }
+
+    /// Lowest free descriptor at or above `min`.
+    fn free_fd(&self, min: u64) -> Option<u64> {
+        (min..MAX_FD).find(|f| !self.fds.contains_key(f))
+    }
+
+    /// Metadata of an open descriptor.
+    fn stat_of(&self, fd: u64) -> Option<StatInfo> {
+        self.fds.get(&fd).map(|_| StatInfo { mode: 0o020620, size: 0 })
+    }
+
+    /// Write `struct stat` in the ABI's layout.
+    fn write_stat(&self, mem: &mut GuestMemory, addr: u64, st: &StatInfo) {
+        let mut b = [0u8; 144];
+        let w32 = |b: &mut [u8; 144], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8; 144], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        let len = match self.abi {
+            Abi::Generic => {
+                w32(&mut b, 16, st.mode);
+                w32(&mut b, 20, 1); // st_nlink
+                w32(&mut b, 24, 1000); // st_uid
+                w32(&mut b, 28, 1000); // st_gid
+                w64(&mut b, 48, st.size);
+                w32(&mut b, 56, 4096); // st_blksize
+                w64(&mut b, 64, st.size.div_ceil(512)); // st_blocks
+                128
+            }
+            Abi::X86_64 => {
+                w64(&mut b, 16, 1); // st_nlink
+                w32(&mut b, 24, st.mode);
+                w32(&mut b, 28, 1000);
+                w32(&mut b, 32, 1000);
+                w64(&mut b, 48, st.size);
+                w64(&mut b, 56, 4096);
+                w64(&mut b, 64, st.size.div_ceil(512));
+                144
+            }
+        };
+        mem.write_bytes(addr, &b[..len]);
+    }
+
+    /// Words in the kernel's `struct sigaction` for this ABI.
+    fn sigaction_words(&self) -> usize {
+        match self.abi {
+            Abi::Generic => 3,
+            Abi::X86_64 => 4,
+        }
+    }
+
+    /// Send signal `sig` to the process. Returns the exit if the signal
+    /// terminates it.
+    fn send_signal(&mut self, sig: u64) -> Option<SysOutcome> {
+        self.sigpending |= 1 << (sig - 1);
+        self.deliver_pending()
+    }
+
+    /// Act on pending signals that are not blocked.
+    fn deliver_pending(&mut self) -> Option<SysOutcome> {
+        while let Some(bit) = (0..64).find(|b| (self.sigpending & !self.sigmask) >> b & 1 != 0) {
+            self.sigpending &= !(1 << bit);
+            let sig = bit + 1;
+            let handler = self.sigact[sig as usize][0];
+            let default_ignored = matches!(sig, 17 | 18 | 23 | 28) || (20..=22).contains(&sig) || sig == SIGSTOP;
+            if sig != SIGKILL && sig != SIGSTOP && handler != SIG_DFL {
+                if handler != SIG_IGN {
+                    self.strict_error = Some(format!("delivery of signal {sig} to a handler"));
+                }
+                continue;
+            }
+            if !default_ignored {
+                return Some(SysOutcome::Exit(128 + sig as i64));
+            }
+        }
+        None
     }
 
     /// Reserve `len` bytes (page multiple) of the mmap region: first fit in
@@ -257,7 +411,14 @@ impl LinuxEnv {
             random,
             &[0x5a, 0x17, 0x3c, 0x9e, 0x42, 0x11, 0x87, 0x6d, 0xa3, 0x05, 0xf1, 0x2b, 0x77, 0xc8, 0x90, 0x01],
         );
-        let auxv: [(u64, u64); 11] = [
+        // AT_HWCAP: the implemented features (x86: CPUID.1:EDX; RISC-V: one
+        // bit per base extension letter, IMAFDC).
+        let hwcap = match img.isa {
+            crate::types::Isa::X86 => crate::isa::x86::CPUID1_EDX as u64,
+            _ => [b'i', b'm', b'a', b'f', b'd', b'c'].iter().fold(0, |m, c| m | 1 << (c - b'a')),
+        };
+        let execfn = argv.first().copied().unwrap_or(0);
+        let auxv: [(u64, u64); 15] = [
             (3, img.phdr_addr),        // AT_PHDR
             (4, img.phentsize as u64), // AT_PHENT
             (5, img.phnum as u64),     // AT_PHNUM
@@ -267,7 +428,11 @@ impl LinuxEnv {
             (12, 1000),                // AT_EUID
             (13, 1000),                // AT_GID
             (14, 1000),                // AT_EGID
+            (16, hwcap),               // AT_HWCAP
+            (17, 100),                 // AT_CLKTCK
+            (23, 0),                   // AT_SECURE
             (25, random),              // AT_RANDOM
+            (31, execfn),              // AT_EXECFN
             (15, platform),            // AT_PLATFORM
         ];
         let words = 1 + argv.len() + 1 + envp.len() + 1 + (auxv.len() + 1) * 2;
@@ -309,21 +474,18 @@ impl LinuxEnv {
         use nr::*;
         let ret = match num {
             EXIT | EXIT_GROUP => return SysOutcome::Exit(a[0] as i32 as i64),
-            WRITE => {
-                let fd = a[0];
-                if fd == 1 || fd == 2 {
+            WRITE => match self.fds.get(&a[0]) {
+                Some(Fd::Stdout | Fd::Stderr) => {
                     // A transfer larger than MAX_IO is a partial write.
                     let mut buf = vec![0u8; a[2].min(MAX_IO) as usize];
                     mem.read_bytes(a[1], &mut buf);
                     self.emit(&buf);
                     buf.len() as i64
-                } else {
-                    -EBADF
                 }
-            }
+                _ => -EBADF,
+            },
             WRITEV => {
-                let fd = a[0];
-                if fd != 1 && fd != 2 {
+                if !matches!(self.fds.get(&a[0]), Some(Fd::Stdout | Fd::Stderr)) {
                     -EBADF
                 } else if a[2] > IOV_MAX {
                     -EINVAL
@@ -343,15 +505,12 @@ impl LinuxEnv {
                     total as i64
                 }
             }
-            READ => {
-                if a[0] == 0 {
-                    self.read_stdin(mem, a[1], a[2]) as i64
-                } else {
-                    -EBADF
-                }
-            }
+            READ => match self.fds.get(&a[0]) {
+                Some(Fd::Stdin) => self.read_stdin(mem, a[1], a[2]) as i64,
+                _ => -EBADF,
+            },
             READV => {
-                if a[0] != 0 {
+                if self.fds.get(&a[0]) != Some(&Fd::Stdin) {
                     -EBADF
                 } else if a[2] > IOV_MAX {
                     -EINVAL
@@ -369,24 +528,97 @@ impl LinuxEnv {
                     total as i64
                 }
             }
-            CLOSE => 0,
-            OPENAT | FACCESSAT | READLINKAT | NEWFSTATAT | STATX => -ENOENT,
-            FSTAT => {
-                if a[0] <= 2 {
-                    // struct stat (riscv64/aarch64 generic layout, 128 bytes): char device.
-                    let mut st = [0u8; 128];
-                    st[16..20].copy_from_slice(&(0o020620u32).to_le_bytes()); // st_mode
-                    st[56..60].copy_from_slice(&(4096u32).to_le_bytes()); // st_blksize
-                    mem.write_bytes(a[1], &st);
+            CLOSE => {
+                if self.fds.remove(&a[0]).is_some() {
                     0
                 } else {
                     -EBADF
                 }
             }
-            IOCTL => -ENOTTY,
-            LSEEK => -29, // ESPIPE
-            DUP => a[0] as i64,
-            FCNTL => 0,
+            NEWFSTATAT => {
+                // Only fstat-style calls on open descriptors (empty path with
+                // AT_EMPTY_PATH) succeed: there is no file system.
+                let empty_path = a[1] != 0 && mem.read_u8(a[1]) == 0;
+                if a[3] & AT_EMPTY_PATH != 0 && empty_path {
+                    match self.stat_of(a[0]) {
+                        Some(st) => {
+                            self.write_stat(mem, a[2], &st);
+                            0
+                        }
+                        None => -EBADF,
+                    }
+                } else {
+                    -ENOENT
+                }
+            }
+            OPENAT | FACCESSAT | READLINKAT | STATX => -ENOENT,
+            FSTAT => match self.stat_of(a[0]) {
+                Some(st) => {
+                    self.write_stat(mem, a[1], &st);
+                    0
+                }
+                None => -EBADF,
+            },
+            IOCTL => {
+                if self.fds.contains_key(&a[0]) {
+                    -ENOTTY
+                } else {
+                    -EBADF
+                }
+            }
+            LSEEK => {
+                if self.fds.contains_key(&a[0]) {
+                    -ESPIPE
+                } else {
+                    -EBADF
+                }
+            }
+            DUP => match (self.fds.get(&a[0]).copied(), self.free_fd(0)) {
+                (None, _) => -EBADF,
+                (Some(_), None) => -24, // EMFILE
+                (Some(f), Some(n)) => {
+                    self.fds.insert(n, f);
+                    n as i64
+                }
+            },
+            DUP3 => {
+                // dup3(old, new, flags); x86 dup2 (old == new allowed) maps here
+                // with flags = u64::MAX.
+                match self.fds.get(&a[0]).copied() {
+                    None => -EBADF,
+                    Some(_) if a[1] >= MAX_FD => -EBADF,
+                    Some(_) if a[0] == a[1] => {
+                        if a[2] == u64::MAX {
+                            a[1] as i64
+                        } else {
+                            -EINVAL
+                        }
+                    }
+                    Some(_) if a[2] != u64::MAX && a[2] & !0o2000000 != 0 => -EINVAL,
+                    Some(f) => {
+                        self.fds.insert(a[1], f);
+                        a[1] as i64
+                    }
+                }
+            }
+            FCNTL => match self.fds.get(&a[0]).copied() {
+                None => -EBADF,
+                Some(f) => match a[1] {
+                    // F_DUPFD, F_DUPFD_CLOEXEC
+                    0 | 1030 => match self.free_fd(a[2]) {
+                        _ if a[2] >= MAX_FD => -EINVAL,
+                        None => -24,
+                        Some(n) => {
+                            self.fds.insert(n, f);
+                            n as i64
+                        }
+                    },
+                    1 | 2 | 4 => 0, // F_GETFD, F_SETFD, F_SETFL
+                    // F_GETFL: O_RDONLY for stdin, O_WRONLY for the outputs.
+                    3 => (f != Fd::Stdin) as i64,
+                    _ => -EINVAL,
+                },
+            },
             GETCWD => {
                 // The raw syscall returns the length written, including the NUL.
                 if a[1] < 2 {
@@ -396,28 +628,136 @@ impl LinuxEnv {
                     2
                 }
             }
-            SET_TID_ADDRESS | GETPID | GETTID => 1000,
+            SET_TID_ADDRESS | GETPID | GETTID => PID as i64,
             GETPPID => 1,
             GETUID | GETEUID | GETGID | GETEGID => 1000,
-            SET_ROBUST_LIST | RT_SIGACTION | RT_SIGPROCMASK | SCHED_YIELD | MPROTECT | MADVISE | FUTEX | TGKILL => 0,
-            CLOCK_GETTIME => {
-                // 1 instruction == 1 ns of notional time, for every clock.
-                if a[1] == 0 {
+            RT_SIGACTION => {
+                let (sig, words) = (a[0], self.sigaction_words());
+                if a[3] != 8 || sig == 0 || sig > 64 || (a[1] != 0 && (sig == SIGKILL || sig == SIGSTOP)) {
+                    -EINVAL
+                } else {
+                    if a[2] != 0 {
+                        let old = self.sigact[sig as usize];
+                        for (k, w) in old.iter().take(words).enumerate() {
+                            mem.write_u64(a[2] + 8 * k as u64, *w);
+                        }
+                    }
+                    if a[1] != 0 {
+                        let mut act = [0u64; 4];
+                        for (k, w) in act.iter_mut().take(words).enumerate() {
+                            *w = mem.read_u64(a[1] + 8 * k as u64);
+                        }
+                        self.sigact[sig as usize] = act;
+                        if act[0] == SIG_IGN {
+                            self.sigpending &= !(1 << (sig - 1));
+                        }
+                    }
+                    0
+                }
+            }
+            RT_SIGPROCMASK => {
+                if a[3] != 8 || (a[1] != 0 && a[0] > 2) {
+                    -EINVAL
+                } else {
+                    if a[2] != 0 {
+                        mem.write_u64(a[2], self.sigmask);
+                    }
+                    if a[1] != 0 {
+                        let set = mem.read_u64(a[1]);
+                        self.sigmask = match a[0] {
+                            0 => self.sigmask | set,
+                            1 => self.sigmask & !set,
+                            _ => set,
+                        } & !(1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1));
+                        if let Some(exit) = self.deliver_pending() {
+                            return exit;
+                        }
+                    }
+                    0
+                }
+            }
+            KILL | TKILL | TGKILL => {
+                let (target, sig) = match num {
+                    TGKILL => (if a[0] as i64 == PID as i64 { a[1] } else { u64::MAX }, a[2]),
+                    TKILL => (a[0], a[1]),
+                    // kill: this process, its group (0) or every process (-1).
+                    _ => (if matches!(a[0] as i64, 0 | -1) { PID } else { a[0] }, a[1]),
+                };
+                if sig > 64 {
+                    -EINVAL
+                } else if target != PID {
+                    -ESRCH
+                } else if sig == 0 {
+                    0
+                } else {
+                    match self.send_signal(sig) {
+                        Some(exit) => return exit,
+                        None => 0,
+                    }
+                }
+            }
+            SET_ROBUST_LIST | SCHED_YIELD | MPROTECT | FUTEX => 0,
+            MADVISE => {
+                const MADV_DONTNEED: u64 = 4;
+                if a[0] & (PAGE - 1) != 0 {
+                    -EINVAL
+                } else {
+                    // Private anonymous pages read as zero after MADV_DONTNEED.
+                    if a[2] == MADV_DONTNEED {
+                        if let Some(len) = page_up(a[1]) {
+                            mem.unmap_range(a[0], len);
+                        }
+                    }
+                    0
+                }
+            }
+            CLOCK_GETTIME | CLOCK_GETRES => {
+                // 1 instruction == 1 ns. CPU-time clocks (2, 3 and the
+                // negative per-process/thread ids) exclude time slept.
+                let id = a[0] as i32;
+                if id == 10 || id > 11 {
+                    -EINVAL
+                } else if num == CLOCK_GETRES {
+                    if a[1] != 0 {
+                        mem.write_u64(a[1], 0);
+                        mem.write_u64(a[1] + 8, 1);
+                    }
+                    0
+                } else if a[1] == 0 {
                     -EFAULT
                 } else {
-                    mem.write_u64(a[1], instret / 1_000_000_000);
-                    mem.write_u64(a[1] + 8, instret % 1_000_000_000);
+                    let t = if id < 0 || id == 2 || id == 3 { instret } else { self.now_ns(instret) };
+                    mem.write_u64(a[1], t / NS);
+                    mem.write_u64(a[1] + 8, t % NS);
                     0
                 }
             }
             GETTIMEOFDAY => {
+                let t = self.now_ns(instret);
                 if a[0] != 0 {
-                    mem.write_u64(a[0], instret / 1_000_000_000);
-                    mem.write_u64(a[0] + 8, (instret / 1000) % 1_000_000);
+                    mem.write_u64(a[0], t / NS);
+                    mem.write_u64(a[0] + 8, (t / 1000) % 1_000_000);
+                }
+                if a[1] != 0 {
+                    mem.write_u64(a[1], 0); // struct timezone: UTC, no DST
                 }
                 0
             }
-            CLOCK_NANOSLEEP => 0,
+            CLOCK_NANOSLEEP | NANOSLEEP => {
+                // Sleeping advances the wall clocks by the time requested.
+                let (id, flags, req) = if num == NANOSLEEP { (1, 0, a[0]) } else { (a[0] as i32, a[1], a[2]) };
+                let (sec, nsec) = (mem.read_u64(req) as i64, mem.read_u64(req + 8));
+                if id == 10 || id > 11 || id == 3 || sec < 0 || nsec >= NS {
+                    -EINVAL
+                } else if id < 0 || id == 2 {
+                    0 // a CPU-time sleep: the wall clocks do not move
+                } else {
+                    let t = (sec as u64).saturating_mul(NS).saturating_add(nsec);
+                    let now = self.now_ns(instret);
+                    self.slept_ns += if flags & TIMER_ABSTIME != 0 { t.saturating_sub(now) } else { t };
+                    0
+                }
+            }
             TIMES => {
                 // Clock ticks at 100 Hz; all time is user time of this process.
                 let ticks = instret / 10_000_000;
@@ -426,7 +766,18 @@ impl LinuxEnv {
                     b[..8].copy_from_slice(&ticks.to_le_bytes());
                     mem.write_bytes(a[0], &b);
                 }
-                ticks as i64
+                (self.now_ns(instret) / 10_000_000) as i64
+            }
+            SCHED_GETAFFINITY => {
+                // One CPU: the mask is one long with bit 0 set.
+                if a[0] != 0 && a[0] != PID {
+                    -ESRCH
+                } else if a[1] < 8 || a[1] & 7 != 0 {
+                    -EINVAL
+                } else {
+                    mem.write_u64(a[2], 1);
+                    8
+                }
             }
             UNAME => {
                 let fields = ["Linux", "simpipe", "6.1.0-simpipe", "#1 SMP", "riscv64", ""];
@@ -449,7 +800,7 @@ impl LinuxEnv {
                 // struct sysinfo (64-bit): uptime@0, loads[3]@8, totalram@32,
                 // freeram@40, ..., procs(u16)@80, ..., mem_unit(u32)@104.
                 let mut b = [0u8; 112];
-                b[0..8].copy_from_slice(&(instret / 1_000_000_000).to_le_bytes());
+                b[0..8].copy_from_slice(&(self.now_ns(instret) / NS).to_le_bytes());
                 b[32..40].copy_from_slice(&(1u64 << 32).to_le_bytes());
                 b[40..48].copy_from_slice(&(1u64 << 31).to_le_bytes());
                 b[80..82].copy_from_slice(&1u16.to_le_bytes());
@@ -669,7 +1020,7 @@ mod tests {
         assert_eq!(env.take_strict_error(), None);
         env.set_strict(true);
         assert_eq!(call(&mut env, &mut mem, 77, &[]), -ENOSYS);
-        assert_eq!(env.take_strict_error(), Some(77));
+        assert_eq!(env.take_strict_error().as_deref(), Some("syscall 77"));
         assert_eq!(env.take_strict_error(), None);
         assert_eq!(env.unknown_syscalls().iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), vec![(77, 1), (4242, 2)]);
         assert_eq!(call(&mut env, &mut mem, RISCV_FLUSH_ICACHE, &[0, 0, 0]), 0);
@@ -692,5 +1043,180 @@ mod tests {
         let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
         assert_eq!(env.syscall(EXIT, [0x1_0000_0003, 0, 0, 0, 0, 0], &mut mem, 0), SysOutcome::Exit(3));
         assert_eq!(env.syscall(EXIT_GROUP, [u64::MAX, 0, 0, 0, 0, 0], &mut mem, 0), SysOutcome::Exit(-1));
+    }
+
+    fn exit_of(env: &mut LinuxEnv, mem: &mut GuestMemory, num: u64, a: &[u64]) -> SysOutcome {
+        let mut args = [0u64; 6];
+        args[..a.len()].copy_from_slice(a);
+        env.syscall(num, args, mem, 0)
+    }
+
+    #[test]
+    fn descriptor_table() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        // dup returns the lowest free descriptor, which then writes to stdout.
+        assert_eq!(call(&mut env, &mut mem, DUP, &[1]), 3);
+        mem.write_bytes(0x1000, b"hi");
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), 2);
+        assert_eq!(env.stdout, b"hi");
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), 0);
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, DUP, &[9]), -EBADF);
+        // dup3 onto a chosen descriptor; equal descriptors are invalid.
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 7, 0]), 7);
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 2, 0]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 2, u64::MAX]), 2, "dup2");
+        // fcntl: F_DUPFD at or above the argument, F_GETFL access modes.
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[1, 0, 10]), 10);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[1, 3, 0]), 1);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[0, 3, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[42, 1, 0]), -EBADF);
+        // After closing stdout, writes and fstat fail; reads need stdin.
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[1]), 0);
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[1, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[1, 0x2000]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, READ, &[2, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[0, 0, 1]), -ESPIPE);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[1, 0, 1]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, IOCTL, &[1, 0x5401, 0]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, IOCTL, &[2, 0x5401, 0]), -ENOTTY);
+    }
+
+    #[test]
+    fn stat_layouts_follow_the_abi() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[1, 0x2000]), 0);
+        assert_eq!(mem.read_u32(0x2000 + 16), 0o020620, "generic st_mode");
+        // newfstatat(fd, "", AT_EMPTY_PATH) is fstat.
+        mem.write_u8(0x3000, 0);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[2, 0x3000, 0x4000, AT_EMPTY_PATH]), 0);
+        assert_eq!(mem.read_u32(0x4000 + 16), 0o020620);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[5, 0x3000, 0x4000, AT_EMPTY_PATH]), -EBADF);
+        env.set_abi(Abi::X86_64);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[0, 0x5000]), 0);
+        assert_eq!(mem.read_u32(0x5000 + 24), 0o020620, "x86-64 st_mode");
+        assert_eq!(mem.read_u64(0x5000 + 16), 1, "x86-64 st_nlink");
+    }
+
+    #[test]
+    fn signal_actions_mask_and_default_termination() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        // Install a handler for SIGUSR1 (10) and read it back with the old action.
+        mem.write_u64(0x1000, 0x40_1234);
+        mem.write_u64(0x1008, 0x4000_0000);
+        mem.write_u64(0x1010, 0x55);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0, 0x2000, 8]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008), mem.read_u64(0x2010)), (0x40_1234, 0x4000_0000, 0x55));
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[9, 0x1000, 0, 8]), -EINVAL, "SIGKILL");
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 4]), -EINVAL, "sigsetsize");
+        // The mask is kept and reported; SIGKILL cannot be blocked.
+        mem.write_u64(0x3000, 1 << 11 | 1 << 8);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[0, 0x3000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[2, 0, 0x3008, 8]), 0);
+        assert_eq!(mem.read_u64(0x3008), 1 << 11);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[7, 0x3000, 0, 8]), -EINVAL);
+        // Signal 0 probes; other processes do not exist.
+        assert_eq!(call(&mut env, &mut mem, KILL, &[PID, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, KILL, &[1234, 6]), -ESRCH);
+        // Ignored by default (SIGCHLD) or by SIG_IGN: nothing happens.
+        assert_eq!(call(&mut env, &mut mem, TKILL, &[PID, 17]), 0);
+        mem.write_u64(0x1000, SIG_IGN);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[15, 0x1000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, TGKILL, &[PID, PID, 15]), 0);
+        // A blocked SIGABRT stays pending and terminates the program when
+        // unblocked, with exit code 128 + 6 (musl's abort/raise sequence).
+        mem.write_u64(0x3000, 1 << 5);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[0, 0x3000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, TKILL, &[PID, 6]), 0);
+        assert_eq!(exit_of(&mut env, &mut mem, RT_SIGPROCMASK, &[1, 0x3000, 0, 8]), SysOutcome::Exit(134));
+        // A signal caught by a handler cannot be delivered: reported, not ignored.
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, 0x40_1234);
+        call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 8]);
+        assert_eq!(call(&mut env, &mut mem, KILL, &[0, 10]), 0);
+        assert_eq!(env.take_strict_error().as_deref(), Some("delivery of signal 10 to a handler"));
+        // x86-64 struct sigaction has four words (sa_restorer).
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.set_abi(Abi::X86_64);
+        for k in 0..4 {
+            mem.write_u64(0x1000 + 8 * k, k + 1);
+        }
+        call(&mut env, &mut mem, RT_SIGACTION, &[2, 0x1000, 0, 8]);
+        call(&mut env, &mut mem, RT_SIGACTION, &[2, 0, 0x2000, 8]);
+        assert_eq!(mem.read_u64(0x2018), 4);
+    }
+
+    #[test]
+    fn sleeping_advances_the_clocks() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, 2);
+        mem.write_u64(0x1008, 500);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_NANOSLEEP, &[1, 0, 0x1000, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, NANOSLEEP, &[0x1000, 0]), 0);
+        // instret 123456789012 + 2 * 2.0000005 s
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[1, 0x2000]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008)), (127, 456_790_012));
+        // CPU time does not include sleeping.
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[2, 0x2000]), 0);
+        assert_eq!(mem.read_u64(0x2000), 123);
+        // An absolute deadline in the past does not move the clock.
+        mem.write_u64(0x1000, 5);
+        mem.write_u64(0x1008, 0);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_NANOSLEEP, &[1, TIMER_ABSTIME, 0x1000, 0]), 0);
+        assert_eq!(env.now_ns(123_456_789_012), 123_456_789_012 + 4_000_001_000);
+        // Invalid requests and clocks.
+        mem.write_u64(0x1008, NS);
+        assert_eq!(call(&mut env, &mut mem, NANOSLEEP, &[0x1000, 0]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[99, 0x2000]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETRES, &[1, 0x2000]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008)), (0, 1));
+    }
+
+    #[test]
+    fn affinity_and_madvise() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        assert_eq!(call(&mut env, &mut mem, SCHED_GETAFFINITY, &[0, 128, 0x1000]), 8);
+        assert_eq!(mem.read_u64(0x1000), 1);
+        assert_eq!(call(&mut env, &mut mem, SCHED_GETAFFINITY, &[0, 4, 0x1000]), -EINVAL);
+        mem.write_u64(0x5000, 7);
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5000, 4096, 4]), 0);
+        assert_eq!(mem.read_u64(0x5000), 0, "MADV_DONTNEED zero-fills");
+        mem.write_u64(0x5000, 7);
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5000, 4096, 8]), 0);
+        assert_eq!(mem.read_u64(0x5000), 7, "MADV_FREE may keep the data");
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5001, 4096, 4]), -EINVAL);
+    }
+
+    #[test]
+    fn auxv_reports_hwcap_clktck_and_execfn() {
+        let mut mem = GuestMemory::new();
+        let img = LoadedImage {
+            isa: crate::types::Isa::Riscv,
+            entry: 0x1_0000,
+            phdr_addr: 0,
+            phnum: 0,
+            phentsize: 56,
+            brk: 0x2_0000,
+            symbols: Vec::new(),
+            text_ranges: Vec::new(),
+            tohost: None,
+        };
+        let sp = LinuxEnv::setup_stack(&mut mem, &img, &["prog".into()], &[]);
+        let mut p = sp + 8 * 4; // argc, argv[0], NULL, (no env) NULL
+        let mut aux = BTreeMap::new();
+        loop {
+            let (k, v) = (mem.read_u64(p), mem.read_u64(p + 8));
+            if k == 0 {
+                break;
+            }
+            aux.insert(k, v);
+            p += 16;
+        }
+        assert_eq!(aux[&16], 0x112d, "AT_HWCAP: IMAFDC");
+        assert_eq!(aux[&17], 100, "AT_CLKTCK");
+        assert_eq!(aux[&23], 0, "AT_SECURE");
+        assert_eq!(aux[&31], mem.read_u64(sp + 8), "AT_EXECFN is argv[0]");
     }
 }
