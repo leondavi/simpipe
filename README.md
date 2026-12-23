@@ -19,6 +19,8 @@ includes an open SIMT GPU for research and teaching.
 [Documentation](#documentation) ·
 [Cite simpipe](#citing-simpipe)
 
+Created, developed and maintained by **[David Leon](https://github.com/leondavi)**
+
 <img src="docs/assets/screenshots/02-cpu-pipeline.png" alt="simpipe GUI: pipeline view of an out-of-order core running a benchmark" width="900">
 
 </div>
@@ -390,8 +392,13 @@ These are listed so results are interpreted correctly:
 
 ## Citing simpipe
 
-If simpipe helps your research or teaching, please cite it. GitHub's "Cite
-this repository" button uses [`CITATION.cff`](CITATION.cff).
+simpipe is created, developed and maintained by **David Leon**. If simpipe helps your
+research or teaching, please cite it. GitHub's "Cite this repository" button
+uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
+
+> Leon, D. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
+> Micro-architecture Simulator* (Version 2.0.0) [Computer software].
+> https://github.com/leondavi/simpipe
 
 ```bibtex
 @software{leon_simpipe_2026,
@@ -416,7 +423,10 @@ before submitting.
 simpipe is released under the GNU General Public License v3.0 or later
 ([LICENSE](LICENSE)).
 
-Author: **David Leon**.
+- **Author, main developer and maintainer:** [David Leon](https://github.com/leondavi)
+- **Credits:** [Yossi Eni](https://www.linkedin.com/in/yossi-eni-b2aa96133/)
+  co-developed the original simpipe (v1) pipeline model, which this version
+  grew out of.
 
 The bundled benchmarks are third-party open-source software under their own
 licenses:

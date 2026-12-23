@@ -135,6 +135,7 @@ pub struct App {
     title: String,
     start: Instant,
     pub(crate) shots: Option<crate::shots::Shots>,
+    pub(crate) about_open: bool,
     pub(crate) video: Option<crate::shots::Video>,
     /// Widget rectangles recorded this frame (for scripted demos).
     pub(crate) marks: crate::shots::Marks,
@@ -224,6 +225,7 @@ impl App {
             buffer_hex: false,
             title: String::new(),
             start: Instant::now(),
+            about_open: false,
             shots: crate::shots::Shots::from_env(),
             video: crate::shots::Video::from_env(),
             marks: Default::default(),
@@ -897,6 +899,10 @@ impl App {
                 });
             }
             ui.separator();
+            if ui.button("About, credits and citation").clicked() {
+                action = 6;
+                ui.close();
+            }
             ui.label(theme::hint(format!("simpipe {} by David Leon", simpipe_core::VERSION)));
             if ui.button("Quit").clicked() {
                 action = 5;
@@ -912,6 +918,7 @@ impl App {
             3 => self.save_config(),
             4 => self.load_config(),
             5 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            6 => self.about_open = true,
             _ => {}
         }
     }
@@ -1132,6 +1139,125 @@ impl App {
                     ui.label(theme::hint(format!("{:.0} KIPS host speed", s.stats.kips)));
                 }
             });
+        });
+    }
+
+    /// Always-visible live metrics for the current run (CPU) or launch (GPU).
+    fn metrics_strip(&mut self, ui: &mut egui::Ui) {
+        fn chip(ui: &mut egui::Ui, label: &str, value: Option<String>, color: Color32, tip: &str) {
+            ui.label(theme::caption(label)).on_hover_text(tip);
+            let v = value.unwrap_or_else(|| "-".to_string());
+            ui.label(RichText::new(v).monospace().size(13.0).color(color)).on_hover_text(tip);
+            ui.add_space(14.0);
+        }
+        let pct = |x: f64| format!("{:.1}%", x * 100.0);
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            match self.mode {
+                Mode::Cpu => {
+                    let st = self.snap.as_ref().map(|s| &s.stats);
+                    let core = st.and_then(|s| s.cores.first());
+                    let cache = |name: &str| st.and_then(|s| s.caches.iter().find(|c| c.name == name));
+                    let ipc = st.map(|s| s.ipc);
+                    chip(ui, "IPC", ipc.map(|v| format!("{v:.3}")), theme::ACCENT, "Committed instructions per cycle");
+                    chip(ui, "CPI", core.map(|c| format!("{:.3}", c.cpi)), theme::TEXT, "Cycles per instruction");
+                    chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Simulated cycles");
+                    chip(ui, "Insts", st.map(|s| widgets::fmt_count(s.insts)), theme::TEXT, "Committed instructions");
+                    let mpki = core.map(|c| c.branch_mpki);
+                    let mpki_c = if mpki.unwrap_or(0.0) > 5.0 { theme::WARN } else { theme::TEXT };
+                    chip(
+                        ui,
+                        "Branch MPKI",
+                        mpki.map(|v| format!("{v:.2}")),
+                        mpki_c,
+                        "Branch mispredictions per 1000 instructions",
+                    );
+                    chip(
+                        ui,
+                        "Pred. acc.",
+                        core.map(|c| pct(c.bpred.accuracy())),
+                        theme::TEXT,
+                        "Branch prediction accuracy",
+                    );
+                    let l1 = cache("l1d").map(|c| c.miss_rate);
+                    let l1_c = if l1.unwrap_or(0.0) > 0.10 { theme::WARN } else { theme::TEXT };
+                    chip(ui, "L1D miss", l1.map(pct), l1_c, "L1 data cache miss rate");
+                    chip(
+                        ui,
+                        "L2 miss",
+                        cache("l2").map(|c| pct(c.miss_rate)),
+                        theme::TEXT,
+                        "L2 cache miss rate (of L2 accesses)",
+                    );
+                    chip(
+                        ui,
+                        "Load lat.",
+                        core.map(|c| format!("{:.1} cyc", c.avg_load_latency)),
+                        theme::TEXT,
+                        "Average load latency",
+                    );
+                    if core.map(|c| c.avg_rob_occupancy > 0.0).unwrap_or(false) {
+                        chip(
+                            ui,
+                            "ROB occ.",
+                            core.map(|c| format!("{:.0}", c.avg_rob_occupancy)),
+                            theme::TEXT,
+                            "Average reorder-buffer occupancy",
+                        );
+                    }
+                    if let Some(c) = core {
+                        let slots = c.topdown.slots.max(1) as f64;
+                        chip(
+                            ui,
+                            "Retiring",
+                            Some(pct(c.topdown.retiring as f64 / slots)),
+                            theme::SUCCESS,
+                            "Top-down: share of issue slots doing useful work",
+                        );
+                    }
+                }
+                Mode::Gpu => {
+                    let st = self.gpu_result.as_ref().map(|r| &r.stats);
+                    chip(
+                        ui,
+                        "IPC",
+                        st.map(|s| format!("{:.2}", s.ipc)),
+                        theme::ACCENT,
+                        "Warp instructions per cycle (all SMs)",
+                    );
+                    chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Kernel cycles");
+                    chip(
+                        ui,
+                        "Warp insts",
+                        st.map(|s| widgets::fmt_count(s.warp_insts)),
+                        theme::TEXT,
+                        "Warp instructions issued",
+                    );
+                    chip(
+                        ui,
+                        "Occupancy",
+                        st.map(|s| pct(s.achieved_occupancy)),
+                        theme::TEXT,
+                        "Achieved occupancy (average active warps / maximum)",
+                    );
+                    chip(
+                        ui,
+                        "SIMD eff.",
+                        st.map(|s| pct(s.simd_efficiency)),
+                        theme::TEXT,
+                        "Average active lanes per warp instruction",
+                    );
+                    chip(
+                        ui,
+                        "Coalescing",
+                        st.map(|s| pct(s.coalescing_efficiency)),
+                        theme::TEXT,
+                        "Requested bytes / transferred bytes",
+                    );
+                    chip(ui, "L1 hit", st.map(|s| pct(s.l1_hit_rate)), theme::TEXT, "L1 data cache hit rate");
+                    chip(ui, "L2 hit", st.map(|s| pct(s.l2_hit_rate)), theme::TEXT, "L2 cache hit rate");
+                }
+            }
         });
     }
 
@@ -1395,6 +1521,21 @@ impl App {
                 }
                 ui.add_space(14.0);
             }
+            // Credits and citation.
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::hint("simpipe is created, developed and maintained by"));
+                ui.label(RichText::new("David Leon").size(12.5).color(theme::TEXT));
+                ui.label(theme::hint(". The original simpipe was co-developed with"));
+                ui.hyperlink_to(RichText::new("Yossi Eni").size(12.5), YOSSI_URL);
+                ui.label(theme::hint(". Using simpipe in a paper or a course?"));
+                if ui.link(RichText::new("Cite simpipe").size(12.5)).clicked() {
+                    self.about_open = true;
+                }
+            });
+            ui.add_space(14.0);
         });
         if let Some(e) = chosen {
             let to_pipeline = e.group == Group::Demo;
@@ -1408,6 +1549,61 @@ impl App {
         }
     }
 
+    /// About window: author, credits and how to cite.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut open = self.about_open;
+        egui::Window::new(RichText::new("About simpipe").family(theme::semibold()).size(15.0).color(theme::TEXT))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("simpipe {}", simpipe_core::VERSION)).size(14.0).color(theme::TEXT));
+                ui.label(theme::dim("Fast, flexible and accurate CPU/GPU micro-architecture simulator."));
+                ui.add_space(10.0);
+                ui.label(theme::caption("Author, main developer and maintainer"));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("David Leon").size(13.5).color(theme::TEXT));
+                    ui.hyperlink_to("github.com/leondavi", "https://github.com/leondavi");
+                });
+                ui.add_space(8.0);
+                ui.label(theme::caption("Credits"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to(RichText::new("Yossi Eni").size(13.5), YOSSI_URL);
+                    ui.label(theme::dim("co-developed the original simpipe (v1) pipeline model."));
+                });
+                ui.label(theme::hint(
+                    "Bundled benchmarks: CoreMark (EEMBC), Dhrystone 2.1 (riscv-tests), Embench-IoT. \
+                     Fonts: Inter and JetBrains Mono (SIL Open Font License).",
+                ));
+                ui.add_space(8.0);
+                ui.label(theme::caption("Cite simpipe"));
+                ui.label(theme::dim(CITE_APA));
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(6)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(CITE_BIBTEX).monospace().size(12.0).color(theme::TEXT));
+                    });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if widgets::button(ui, Some(Icon::Check), "Copy BibTeX", Kind::Primary).clicked() {
+                        ui.ctx().copy_text(CITE_BIBTEX.to_string());
+                        self.toast(Level::Info, "BibTeX copied to the clipboard");
+                    }
+                    ui.label(theme::hint("License: GPL-3.0-or-later"));
+                });
+            });
+        self.about_open = open;
+    }
+
     fn handle_drops(&mut self, ctx: &egui::Context) {
         let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if let Some(p) = files.first() {
@@ -1415,6 +1611,21 @@ impl App {
         }
     }
 }
+
+const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
+
+const CITE_APA: &str = "Leon, D. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
+                        Simulator (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe";
+
+const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
+  author  = {Leon, David},
+  title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
+             Micro-architecture Simulator},
+  year    = {2026},
+  version = {2.0.0},
+  url     = {https://github.com/leondavi/simpipe},
+  license = {GPL-3.0-or-later}
+}";
 
 fn gpu_preset_desc(n: &str) -> String {
     match gpu::preset(n) {
@@ -1577,6 +1788,15 @@ impl eframe::App for App {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ui, |ui| self.status_bar(ui));
+        egui::Panel::bottom("metrics")
+            .exact_size(34.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(14, 0))
+                    .stroke(Stroke::new(1.0, theme::BORDER)),
+            )
+            .show(ui, |ui| self.metrics_strip(ui));
         egui::Panel::left("config")
             .resizable(true)
             .default_size(350.0)
@@ -1608,6 +1828,7 @@ impl eframe::App for App {
                     Tab::Buffers => self.buffers_tab(ui),
                 }
             });
+        self.about_window(&ctx);
         self.toasts(&ctx);
         if self.running || self.gpu_busy || self.sweep.running || !self.reg_changed.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));

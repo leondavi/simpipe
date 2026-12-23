@@ -257,7 +257,7 @@ impl App {
                     }
                     ui.end_row();
                     for (i, b) in self.buffers.iter_mut().enumerate() {
-                        ui.label(RichText::new(format!("[{i}] buffer")).monospace().color(theme::TEXT));
+                        ui.add_sized([104.0, 22.0], egui::Label::new(RichText::new(format!("[{i}] buffer")).monospace().color(theme::TEXT)).extend());
                         egui::ComboBox::from_id_salt(("bt", i)).selected_text(b.ty.name()).width(70.0).show_ui(ui, |ui| {
                             for t in BufType::ALL {
                                 ui.selectable_value(&mut b.ty, t, t.name());

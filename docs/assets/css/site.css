@@ -750,3 +750,11 @@ kbd {
   .nav, .hero__ribbon, .video, .lightbox, .copy-btn { display: none !important; }
   body { background: #fff; color: #000; }
 }
+
+.cite__credits {
+  margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+  font-size: .95rem;
+  line-height: 1.6;
+}
