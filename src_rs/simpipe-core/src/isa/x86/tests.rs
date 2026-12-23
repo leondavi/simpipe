@@ -1223,8 +1223,16 @@ fn cmpxchg16b_and_cmpxchg8b() {
     let (mut fe, per) = x86_uops(&code, setup(true));
     assert_eq!((fe.mem.read_u64(DATA), fe.mem.read_u64(DATA + 8)), (DATA, 0x11));
     assert_eq!(fe.rflags & ZF, ZF);
-    assert_eq!(per[0][0].class, OpClass::Atomic);
-    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 16 }));
+    let classes: Vec<OpClass> = per[0].iter().map(|u| u.class).collect();
+    assert_eq!(classes, [OpClass::IntAlu, OpClass::IntAlu, OpClass::Atomic, OpClass::IntAlu]);
+    let at = per[0][2];
+    assert_eq!(at.mem, Some(MemInfo { addr: DATA, size: 16 }));
+    // The atomic depends on the compare value rdx:rax and the new value rcx:rbx.
+    let gathered: Vec<ArchReg> = per[0][..2].iter().flat_map(|u| u.src_iter()).collect();
+    for r in [0, 1, 2, 3] {
+        assert!(gathered.contains(&r), "cmpxchg16b must read {r}: {:?}", per[0]);
+    }
+    assert!(at.src_iter().any(|r| r == 3) && at.src_iter().any(|r| r == REG_TMP1));
     // Failure: rdx:rax = memory, ZF=0.
     let fe = x86(&code, setup(false));
     assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0xa, 0xb, 0));
@@ -1239,6 +1247,159 @@ fn cmpxchg16b_and_cmpxchg8b() {
         fe.mem.write_u64(DATA, 0x2222_2222_1111_1111);
     });
     assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0x1111_1111, 0x2222_2222, 0));
+}
+
+/// Addresses of the memory uops of one instruction.
+fn mem_addrs(u: &[MicroOp]) -> Vec<u64> {
+    u.iter().filter_map(|u| u.mem.map(|m| m.addr)).collect()
+}
+
+#[test]
+fn memory_uops_use_the_address_before_writeback() {
+    // The destination register is also an address register: the uop must carry
+    // the address the instruction actually accessed, not one computed from the
+    // updated register (pointer chasing, `mov rax, [rax+8]`).
+    let cases: &[(&[u8], u64)] = &[
+        (&[0x48, 0x8b, 0x40, 0x08], DATA + 8),        // mov rax, [rax+8]
+        (&[0x0f, 0xb6, 0x40, 0x10], DATA + 16),       // movzx eax, byte [rax+16]
+        (&[0x48, 0x63, 0x40, 0x18], DATA + 24),       // movsxd rax, dword [rax+24]
+        (&[0x48, 0x03, 0x00], DATA),                  // add rax, [rax]
+        (&[0x48, 0x0f, 0x44, 0x00], DATA),            // cmove rax, [rax]
+        (&[0x48, 0x0f, 0xaf, 0x00], DATA),            // imul rax, [rax]
+        (&[0x48, 0xf7, 0x20], DATA),                  // mul qword [rax]
+        (&[0x48, 0x0f, 0xbc, 0x00], DATA),            // bsf rax, [rax]
+        (&[0xf2, 0x48, 0x0f, 0x2c, 0x00], DATA),      // cvttsd2si rax, [rax]
+        (&[0x48, 0x87, 0x04, 0x40], DATA + DATA * 2), // xchg [rax+rax*2], rax
+        (&[0xf0, 0x48, 0x0f, 0xc1, 0x00], DATA),      // lock xadd [rax], rax
+    ];
+    for &(code, addr) in cases {
+        let (_, per) = x86_uops(code, |fe| {
+            fe.gpr[0] = DATA;
+            fe.gpr[2] = 0;
+            fe.rflags |= ZF;
+            fe.mem.write_u64(DATA, 3);
+            fe.mem.write_u64(DATA + 8, 0x1234_5678);
+        });
+        let a = mem_addrs(&per[0]);
+        assert!(!a.is_empty() && a.iter().all(|&x| x == addr), "{code:02x?}: {a:x?}, expected {addr:#x}");
+    }
+    // push qword [rsp+8]: the load uses rsp before the decrement.
+    let mut rsp0 = 0;
+    let (_, per) = x86_uops(&[0xff, 0x74, 0x24, 0x08, 0x58], |fe| rsp0 = fe.gpr[4]);
+    assert_eq!(mem_addrs(&per[0]), vec![rsp0 + 8, rsp0 - 8]);
+}
+
+#[test]
+fn xadd_to_memory_addressed_by_its_source_register() {
+    // xadd [rcx], rcx: the store goes to the original rcx, then rcx = old memory.
+    let mut fe = x86(&[0x48, 0x0f, 0xc1, 0x09], |fe| {
+        fe.gpr[1] = DATA;
+        fe.mem.write_u64(DATA, 5);
+    });
+    assert_eq!(fe.mem.read_u64(DATA), DATA + 5);
+    assert_eq!(fe.gpr[1], 5);
+    // xadd eax, eax still ends with the sum.
+    let fe = x86(&[0x0f, 0xc1, 0xc0], |fe| fe.gpr[0] = 21);
+    assert_eq!(fe.gpr[0], 42);
+}
+
+#[test]
+fn partial_register_writes_depend_on_the_old_register() {
+    // (code, register that must be a source of the uop writing it)
+    let cases: &[(&[u8], ArchReg)] = &[
+        (&[0x8a, 0x03], 0),                   // mov al, [rbx]
+        (&[0x8a, 0x23], 0),                   // mov ah, [rbx]
+        (&[0x66, 0x8b, 0x0b], 1),             // mov cx, [rbx]
+        (&[0x66, 0x8d, 0x43, 0x04], 0),       // lea ax, [rbx+4]
+        (&[0x66, 0x6b, 0xc1, 0x03], 0),       // imul ax, cx, 3
+        (&[0x66, 0xf3, 0x0f, 0xb8, 0x03], 0), // popcnt ax, [rbx]
+        (&[0x66, 0xf7, 0xe1], 2),             // mul cx: dx is merged
+        (&[0x66, 0x99], 2),                   // cwd
+        (&[0xac], 0),                         // lodsb
+        (&[0x30, 0xc0], 0),                   // xor al, al is not a zero idiom
+        (&[0x66, 0x29, 0xc0], 0),             // sub ax, ax neither
+    ];
+    for &(code, r) in cases {
+        let (_, per) = x86_uops(code, |fe| {
+            fe.gpr[3] = DATA;
+            fe.gpr[6] = DATA;
+            fe.gpr[1] = 7;
+        });
+        let w = per[0].iter().find(|u| u.dst_iter().any(|d| d == r)).expect("writer");
+        assert!(w.src_iter().any(|s| s == r), "{code:02x?}: {:?}", per[0]);
+    }
+    // xor eax, eax stays a dependency-breaking zero idiom.
+    let (_, per) = x86_uops(&[0x31, 0xc0], |_| {});
+    assert_eq!(per[0][0].src_iter().count(), 0);
+}
+
+#[test]
+fn cmpxchg_uops_read_the_accumulator() {
+    // lock cmpxchg [rbx+rcx*8], rdx: base, index, data and rax do not fit in
+    // one uop; the address is folded first and the atomic reads rax.
+    let (fe, per) = x86_uops(&[0xf0, 0x48, 0x0f, 0xb1, 0x14, 0xcb], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[1] = 1;
+        fe.gpr[0] = 9;
+        fe.gpr[2] = 77;
+        fe.mem.write_u64(DATA + 8, 9);
+    });
+    assert_eq!(fe.mem.clone().read_u64(DATA + 8), 77);
+    let at = per[0].iter().find(|u| u.class == OpClass::Atomic).unwrap();
+    assert_eq!(at.mem, Some(MemInfo { addr: DATA + 8, size: 8 }));
+    assert!(at.src_iter().any(|r| r == 0) && at.src_iter().any(|r| r == 2), "{:?}", per[0]);
+    let srcs: Vec<ArchReg> = per[0].iter().flat_map(|u| u.src_iter()).collect();
+    assert!(srcs.contains(&3) && srcs.contains(&1), "{:?}", per[0]);
+    // Register form: the uop that may write rax also reads it (kept on success).
+    let (_, per) = x86_uops(&[0x48, 0x0f, 0xb1, 0xd1], |_| {}); // cmpxchg rcx, rdx
+    for u in per[0].iter().filter(|u| u.dst_iter().any(|d| d == 0)) {
+        assert!(u.src_iter().any(|s| s == 0), "{:?}", per[0]);
+    }
+}
+
+#[test]
+fn syscall_and_cpuid_list_every_written_register() {
+    let (_, per) = x86_uops(&[0x0f, 0x05], |fe| fe.gpr[0] = 39); // getpid
+    let d: Vec<ArchReg> = per[0].iter().flat_map(|u| u.dst_iter()).collect();
+    for r in [0, 1, 11] {
+        assert!(d.contains(&r), "syscall: {:?}", per[0]);
+    }
+    let (_, per) = x86_uops(&[0x0f, 0xa2], |fe| fe.gpr[0] = 1);
+    let d: Vec<ArchReg> = per[0].iter().flat_map(|u| u.dst_iter()).collect();
+    for r in [0, 1, 2, 3] {
+        assert!(d.contains(&r), "cpuid: {:?}", per[0]);
+    }
+}
+
+#[test]
+fn bit_test_and_zero_count_shift_dependencies() {
+    // bt [rbx], rcx: the bit offset register selects the address.
+    let (_, per) = x86_uops(&[0x48, 0x0f, 0xa3, 0x0b], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[1] = 200;
+    });
+    assert_eq!(per[0][0].mem.unwrap().addr, DATA + 24);
+    assert!(per[0][0].src_iter().any(|r| r == 1), "{:?}", per[0]);
+    // shl eax, 0 keeps the flags: it reads rflags.
+    let (_, per) = x86_uops(&[0xc1, 0xe0, 0x00], |_| {});
+    assert!(per[0][0].src_iter().any(|r| r == REG_RFLAGS));
+    let (_, per) = x86_uops(&[0xc1, 0xe0, 0x01], |_| {});
+    assert!(!per[0][0].src_iter().any(|r| r == REG_RFLAGS));
+}
+
+#[test]
+fn cvtdq2pd_and_cvtps2pd_read_a_64_bit_operand() {
+    let (fe, per) = x86_uops(&[0xf3, 0x0f, 0xe6, 0x03, 0x0f, 0x5a, 0x4b, 0x08], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, (-3i32 as u32 as u64) | (7u64 << 32));
+        fe.mem.write_u64(DATA + 8, (1.5f32.to_bits() as u64) | ((-2.0f32).to_bits() as u64) << 32);
+    });
+    assert_eq!(fe.xmm[0], (-3.0f64).to_bits() as u128 | (7.0f64.to_bits() as u128) << 64);
+    assert_eq!(fe.xmm[1], 1.5f64.to_bits() as u128 | ((-2.0f64).to_bits() as u128) << 64);
+    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 8 }));
+    assert_eq!(per[1][0].mem, Some(MemInfo { addr: DATA + 8, size: 8 }));
+    let i = decode::decode(&[0xf3, 0x0f, 0xe6, 0x03], BASE).unwrap();
+    assert_eq!(disasm::format(&i, BASE), "cvtdq2pd xmm0, qword ptr [rbx]");
 }
 
 #[test]
