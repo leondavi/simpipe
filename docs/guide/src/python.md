@@ -120,7 +120,7 @@ After 100 cycles nothing has committed yet: the first instruction fetches miss a
 
 ### Pipeline records
 
-With `sim.pipeview_capacity` set, `pipeview()` returns the last N micro-ops with the cycle each stage started, in the order fetch, decode, issue queue, execute, complete, retire:
+With `sim.pipeview_capacity` set, `pipeview()` returns the last N micro-ops, in fetch order, with the cycle each stage started: fetch, decode, issue queue (rename), execute (issue), complete, retire. A stage that was never reached is 0 (in-order cores have no rename stage); fetch is always reached, possibly in cycle 0. A squashed micro-op is followed by its replay, and its retire entry is the cycle of the flush. `resolve` is the cycle a mispredicted branch resolved and redirected fetch:
 
 ```python
 pv = sim.pipeview()
@@ -129,7 +129,7 @@ sim.kanata("dep_chain.kanata")      # open in the Konata viewer
 ```
 
 ```output
-{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22130, 22131, 22135, 22137, 22138, 22138], 'squashed': False, 'mispredicted': False, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
+{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22130, 22131, 22135, 22137, 22138, 22138], 'squashed': False, 'mispredicted': False, 'resolve': 0, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
 ```
 
 ## Statistics
