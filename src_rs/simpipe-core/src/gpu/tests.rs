@@ -553,3 +553,46 @@ fn cta_dispatch_rate_and_launch_overhead() {
     assert!(g.launch(&k, [10_000, 1, 1], [32, 1, 1], &[]).unwrap().cycles < 125);
     assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().cycles, g.cfg.block_launch_latency as u64 + 1);
 }
+
+/// Run 4 warps of one block on edu-tiny (1 scheduler, 1-cycle ALU issue
+/// interval); each warp times 41 independent instructions with `%clock`.
+/// Returns (start, end) clock per warp.
+fn issue_order(pol: SchedPolicy, active: u32) -> Vec<(u32, u32)> {
+    let mut cfg = preset("edu-tiny").unwrap();
+    cfg.scheduler = pol;
+    cfg.two_level_active = active;
+    let mut g = Gpu::new(cfg).unwrap();
+    let mut s = String::from("ld.param r0, [0]\nadd r2, r0, 0\nmov r1, %clock\n");
+    for i in 0..40 {
+        s.push_str(&format!("add r{}, r0, {}\n", 3 + i % 20, i));
+    }
+    s.push_str("mov r30, %clock\nmov r31, %tid.x\nshl r31, r31, 3\nadd r31, r31, r0\n");
+    s.push_str("st.global.u32 [r31], r1\nst.global.u32 [r31+4], r30\n");
+    let d = g.alloc(8 * 32);
+    g.launch(&Gpu::assemble(&s).unwrap(), [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
+    let o = g.read_u32s(d, 64);
+    (0..4).map(|w| (o[w * 16], o[w * 16 + 1])).collect()
+}
+
+#[test]
+fn scheduler_policies_issue_order() {
+    // GTO: a warp keeps the scheduler until it stalls, so each warp runs its
+    // 41 instructions back to back and the warps run one after the other.
+    let gto = issue_order(SchedPolicy::Gto, 8);
+    for w in 0..4 {
+        assert_eq!(gto[w].1 - gto[w].0, 41, "gto {gto:?}");
+        if w > 0 {
+            assert!(gto[w].0 >= gto[w - 1].1, "gto {gto:?}");
+        }
+    }
+    // LRR: the 4 warps interleave, one instruction each per cycle.
+    let lrr = issue_order(SchedPolicy::Lrr, 8);
+    assert!(lrr.iter().all(|&(s, e)| e - s == 4 * 41), "lrr {lrr:?}");
+    // Two-level with an active set of 2: warps 0 and 1 interleave; warps 2
+    // and 3 enter the active set once 0 and 1 wait on their stores, before
+    // those stores complete at the L2.
+    let l2 = preset("edu-tiny").unwrap().l2.hit_latency;
+    let two = issue_order(SchedPolicy::TwoLevel, 2);
+    assert!(two.iter().all(|&(s, e)| e - s == 2 * 41), "two-level {two:?}");
+    assert!(two[2].0 > two[1].1 && two[2].0 < two[1].1 + l2, "two-level {two:?}");
+}

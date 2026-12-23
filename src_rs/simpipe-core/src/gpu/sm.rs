@@ -840,6 +840,9 @@ impl<'a> Engine<'a> {
                             sc.warps.push(d);
                         }
                     }
+                    // Pending warps just entered the active set: they were not
+                    // part of `next_event`, so look at them next cycle.
+                    next_event = next_event.min(t + 1);
                 }
             }
             self.sms[smi].sched[s].order = order;
