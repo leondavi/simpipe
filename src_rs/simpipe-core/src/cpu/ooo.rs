@@ -14,6 +14,16 @@
 //! charged). Memory-order violations squash the offending load and every
 //! younger micro-op, which are then re-fetched exactly.
 //!
+//! Simplifications (each makes the core somewhat optimistic): no wrong-path
+//! execution; consumers of a load wake exactly when its data arrives (no
+//! load-hit speculation or replay); a store issues once both its address and
+//! its data are ready (no split store-address / store-data micro-ops); the
+//! branch predictor is trained with the outcome at fetch; taken branches that
+//! hit in the BTB cost no fetch bubble; functional units are pools without
+//! issue ports, and a non-pipelined operation (divide, square root) blocks
+//! its whole unit; a load may issue in the same cycle as the older store it
+//! waits for.
+//!
 //! Engine notes: the ROB is a power-of-two ring indexed by `id & mask`
 //! (commit and squash move nothing), operand wakeup is event-driven
 //! (producer → consumer lists, a wake heap and an age-ordered ready bitmap)

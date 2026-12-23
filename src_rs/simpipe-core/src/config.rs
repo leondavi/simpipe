@@ -90,7 +90,8 @@ pub struct OooConfig {
     pub fetch_width: u32,
     /// Bytes per fetch block (fetch stops at block boundary).
     pub fetch_block_bytes: u32,
-    /// Taken branches the fetch unit can follow per cycle.
+    /// Fetch blocks per cycle: each taken branch, and each sequential
+    /// crossing of a fetch-block boundary, starts a new block.
     pub max_taken_per_cycle: u32,
     pub fetch_buffer: u32,
     /// Cycles from fetch to rename (decode pipeline depth, incl. L1I hit).
