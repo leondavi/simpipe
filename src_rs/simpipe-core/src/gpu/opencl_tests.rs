@@ -440,3 +440,183 @@ fn opencl_errors_are_clear() {
     let e = Kernel::from_opencl(&example("vector_add.cl"), Some("missing")).unwrap_err();
     assert!(e.to_string().contains("not found"), "{e}");
 }
+
+/// Run an OpenCL kernel `k(__global uint *out, __global const uint *in)` on
+/// `threads` work-items of one work-group and return `nout` output words.
+fn run1(src: &str, input: &[u32], nout: usize, threads: u32) -> Vec<u32> {
+    let k = cl(src, None);
+    let mut g = dev();
+    let (o, i) = (g.alloc(4 * nout as u64), g.alloc(4 * input.len().max(1) as u64));
+    g.write_u32s(i, input);
+    g.launch(&k, [1, 1, 1], [threads, 1, 1], &[o as u32, i as u32]).unwrap();
+    g.read_u32s(o, nout)
+}
+
+fn fbits(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn opencl_ordered_and_unordered_float_comparisons() {
+    if !have_compiler() {
+        return;
+    }
+    // Negated comparisons are unordered in C: !(a < b) is true for a NaN.
+    let src = "__kernel void k(__global uint *o, __global const float *in) {
+        float a = in[0], b = in[1];
+        o[0] = !(a < b); o[1] = !(a >= b); o[2] = islessgreater(a, b); o[3] = a == b;
+        o[4] = a != b; o[5] = !(a <= b) ? 10 : 20; o[6] = isunordered(a, b); o[7] = isordered(a, b);
+        uint r = 1; if (!(a > b)) r = 2; o[8] = r;
+        o[9] = (a < b) || (a > b);
+    }";
+    let nan = f32::NAN;
+    for (a, b) in [(nan, 1.0f32), (1.0, nan), (1.0, 2.0), (2.0, 1.0), (1.0, 1.0)] {
+        let un = a.is_nan() || b.is_nan();
+        let want = vec![
+            !(a < b) as u32,
+            !(a >= b) as u32,
+            (a < b || a > b) as u32,
+            (a == b) as u32,
+            (a != b) as u32,
+            if !(a <= b) { 10 } else { 20 },
+            un as u32,
+            !un as u32,
+            if !(a > b) { 2 } else { 1 },
+            (a < b || a > b) as u32,
+        ];
+        assert_eq!(run1(src, &fbits(&[a, b]), 10, 1), want, "a={a} b={b}");
+    }
+}
+
+#[test]
+fn opencl_math_builtins_edge_cases() {
+    if !have_compiler() {
+        return;
+    }
+    // round: half away from zero, exact for 0.49999997 and odd values above 2^23.
+    let xs = [0.49999997f32, 8388609.0, -2.5, 2.5, -0.3, 1e30, 0.5, -8388607.5];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[i] = round(in[i]); }";
+    let got = run1(src, &fbits(&xs), xs.len(), xs.len() as u32);
+    for (x, g) in xs.iter().zip(&got) {
+        let want = x.round();
+        assert_eq!(*g, want.to_bits(), "round({x}) = {} want {want}", f32::from_bits(*g));
+    }
+    // pow with a negative base, zero exponents and pown.
+    let cases = [(-2.0f32, 3.0f32, -8.0f32), (-2.0, 2.0, 4.0), (5.0, 0.0, 1.0), (0.0, 0.0, 1.0), (2.0, 10.0, 1024.0)];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[2 * i] = pow(in[2 * i], in[2 * i + 1]);
+        o[2 * i + 1] = pown(in[2 * i], (int)in[2 * i + 1]); }";
+    let inp: Vec<f32> = cases.iter().flat_map(|c| [c.0, c.1]).collect();
+    let got = run1(src, &fbits(&inp), 2 * cases.len(), cases.len() as u32);
+    for (k, c) in cases.iter().enumerate() {
+        for g in [got[2 * k], got[2 * k + 1]] {
+            let g = f32::from_bits(g);
+            assert!((g - c.2).abs() <= c.2.abs() * 1e-6, "pow({}, {}) = {g}, want {}", c.0, c.1, c.2);
+        }
+    }
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        o[0] = pow(in[0], in[1]); o[1] = pow(in[0], in[2]); }";
+    let got = run1(src, &fbits(&[-2.0, 0.5, f32::NAN]), 2, 1);
+    assert!(f32::from_bits(got[0]).is_nan() && f32::from_bits(got[1]).is_nan(), "{got:x?}");
+    // fmod is exact while the quotient is below 2^24, with the sign of x.
+    let cases = [(5.5f32, 1.1f32), (-7.0, 2.0), (-4.0, 2.0), (1e7, 3.0), (0.3, 0.1), (-1.25, -0.5), (7.0, 0.0)];
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[i] = fmod(in[2 * i], in[2 * i + 1]); }";
+    let inp: Vec<f32> = cases.iter().flat_map(|c| [c.0, c.1]).collect();
+    let got = run1(src, &fbits(&inp), cases.len(), cases.len() as u32);
+    for (c, g) in cases.iter().zip(&got) {
+        let want = c.0 % c.1; // Rust's % on floats is the exact fmod
+        let g = f32::from_bits(*g);
+        assert!(g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(), "fmod({}, {}) = {g}, want {want}", c.0, c.1);
+    }
+}
+
+#[test]
+fn opencl_integer_builtins_on_narrow_and_wide_values() {
+    if !have_compiler() {
+        return;
+    }
+    // Narrow (char/short) operands are normalized before the built-in.
+    let src = "__kernel void k(__global int *o, __global const int *in) {
+        char c = (char)in[0]; char d = (char)in[1]; uchar u = (uchar)in[2]; short s = (short)in[3];
+        o[0] = abs(c); o[1] = min(c, d); o[2] = max(c, d); o[3] = clamp(u, (uchar)10, (uchar)200);
+        o[4] = abs(s); o[5] = abs_diff(c, d); o[6] = mul_hi(c, d); o[7] = mul_hi(u, (uchar)in[1]);
+        o[8] = abs_diff(in[4], in[5]); o[9] = abs_diff((uint)in[6], (uint)in[7]);
+        o[10] = clamp(s, (short)-5, (short)5);
+    }";
+    let inp = [0x1ff, 0x105, 0x1ff, 0x18000, 2_000_000_000, (-1_000_000_000i32) as u32, 1, 0xffff_ffff];
+    let got = run1(src, &inp, 11, 1);
+    let (c, d, u, s) = (-1i32, 5i32, 255i32, -32768i32);
+    let want: Vec<u32> = vec![
+        1,
+        (-1i32) as u32,
+        5,
+        200,
+        32768,
+        6,
+        ((c * d) >> 8) as u32,
+        ((u * 5) >> 8) as u32,
+        3_000_000_000,
+        0xffff_fffe,
+        (s.clamp(-5, 5)) as u32,
+    ];
+    assert_eq!(got, want);
+    // The high half of a 64-bit product is exact when shifted right by a
+    // constant (the usual mul_hi idiom).
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint a = in[0], b = in[1]; int x = (int)in[2], y = (int)in[3];
+        ulong p = (ulong)a * (ulong)b; long q = (long)x * (long)y;
+        o[0] = (uint)(p >> 32); o[1] = (uint)(p >> 40); o[2] = (uint)(p >> 3); o[3] = (uint)p;
+        o[4] = (uint)(q >> 32); o[5] = (uint)(q >> 33); o[6] = (uint)((ulong)a * 1000u >> 32);
+    }";
+    for inp in [[0xffff_ffffu32, 0x10, 5, 7], [0x9e37_79b9, 0x7f4a_7c15, (-123456789i32) as u32, 987654321]] {
+        let got = run1(src, &inp, 7, 1);
+        let p = inp[0] as u64 * inp[1] as u64;
+        let q = inp[2] as i32 as i64 * inp[3] as i32 as i64;
+        let want =
+            vec![(p >> 32) as u32, (p >> 40) as u32, (p >> 3) as u32, p as u32, (q >> 32) as u32, (q >> 33) as u32, (inp[0] as u64 * 1000 >> 32) as u32];
+        assert_eq!(got, want, "{inp:x?}");
+    }
+}
+
+#[test]
+fn opencl_saturating_and_rounding_conversions() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global int *o, __global const int *in) {
+        float f0 = as_float(in[0]), f1 = as_float(in[1]), f2 = as_float(in[2]);
+        o[0] = convert_uchar_sat(f0); o[1] = convert_int_rte(f1); o[2] = convert_int_rtz(f1);
+        o[3] = convert_int_rtp(f1); o[4] = convert_int_rtn(f1); o[5] = convert_char_sat(-f0);
+        o[6] = convert_int_sat(f2); o[7] = convert_uint_sat(-f0); o[8] = convert_short_sat_rte(f1 * 10000.0f);
+        o[9] = convert_ushort_sat(f2); o[10] = convert_int_sat(-f2); o[11] = convert_uchar_sat_rtp(as_float(in[3]));
+        o[12] = convert_uint(f1 * -2.0f); o[13] = convert_int_rte(as_float(in[4]));
+    }";
+    let inp = [300.0f32.to_bits(), (-3.5f32).to_bits(), 3e10f32.to_bits(), 254.2f32.to_bits(), 2.5f32.to_bits()];
+    let got = run1(src, &inp, 14, 1);
+    let want: Vec<i32> = vec![255, -4, -3, -3, -4, -128, i32::MAX, 0, -32768, 65535, i32::MIN, 255, 7, 2];
+    assert_eq!(got, want.iter().map(|&v| v as u32).collect::<Vec<_>>());
+    // Integer-to-integer saturation arrives without its source signedness
+    // from clang's SPIR-V backend: rejected rather than guessed.
+    let e = Kernel::from_opencl("__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat(in[0]); }", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("saturating integer-to-integer"), "{e}");
+    // So are int-to-float conversions with a directed rounding mode.
+    let e = Kernel::from_opencl("__kernel void k(__global float *o, __global const int *in) { o[0] = convert_float_rtz(in[0]); }", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("round to nearest"), "{e}");
+}
+
+#[test]
+fn opencl_unsupported_64_bit_atomics_are_rejected() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "#pragma OPENCL EXTENSION cl_khr_int64_base_atomics : enable
+        __kernel void k(__global long *a) { atom_add(a, 1L); }";
+    let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
+    assert!(e.contains("32-bit"), "{e}");
+}

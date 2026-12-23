@@ -89,9 +89,10 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 |---|---|
 | Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size` (dimensions 0 to 2) |
 | Types | `char`, `uchar`, `short`, `ushort`, `int`, `uint`, `float`, `bool`, and vectors of them (`float4` and so on, split into components) |
-| Arithmetic | integer and float operators, comparisons, `?:`, bitwise operators, shifts, conversions |
-| Math | `sqrt`, `rsqrt`, `fabs`, `fmin`, `fmax`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `powr`, `mad`, `fma`, `floor`, `ceil`, `trunc`, `rint`, `round`, `clamp`, `mix`, `copysign`, `fmod`, plus their `native_` and `half_` variants |
-| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff` |
+| Arithmetic | integer and float operators, ordered and unordered comparisons (`isnan`, `isordered`, `isunordered`, `islessgreater`), `?:`, bitwise operators, shifts, conversions, `as_T` reinterpretation |
+| Conversions | implicit and `convert_T`, including `_sat` and `_rte/_rtz/_rtp/_rtn` from float to integer |
+| Math | `sqrt`, `rsqrt`, `fabs`, `fmin`, `fmax`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, `floor`, `ceil`, `trunc`, `rint`, `round`, `clamp`, `mix`, `copysign`, `fmod`, plus their `native_` and `half_` variants |
+| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff` (also on `char` and `short`) |
 | Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
 | Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
 | Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `mem_fence` |
@@ -99,7 +100,11 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 
 ## Not supported (rejected with a clear message)
 
-- `double`, `half`, and 64-bit integers in memory (`long` buffers).
+- `double`, `half`, and 64-bit integers in memory (`long` buffers) or in
+  atomics.
+- `convert_T_sat` from one integer type to another (clang's SPIR-V does not
+  record the source signedness), and int-to-float conversions with a
+  directed rounding mode (`convert_float_rtz` ...).
 - Private arrays indexed with variables (for example `int t[8]; t[i]`). Use
   `__local` memory, or arrays that the compiler can keep in registers.
 - `__constant` program-scope arrays and `__local` pointer kernel arguments.
@@ -109,8 +114,13 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 Approximations to keep in mind:
 
 - The device address space is 32-bit, so 64-bit integer values (`size_t`
-  indices) are computed on their low 32 bits.
+  indices) are computed on their low 32 bits: comparisons, divisions and
+  right shifts of a 64-bit value assume it is the sign or zero extension of
+  its low half. One exception is exact: a right shift by a constant of the
+  product of two 32-bit values (`(ulong)a * b >> 32`, the usual `mul_hi`
+  idiom).
 - Transcendental functions use the GPU's SFU operations (`ex2`, `lg2`,
-  `sin`, `cos`), as `native_` functions do on real GPUs.
-- Ordered and unordered float comparisons behave the same when a NaN is
-  involved.
+  `sin`, `cos`), as `native_` functions do on real GPUs. `pow` handles a
+  negative base (odd integer exponents keep the sign, other exponents give
+  NaN) and `pow(x, 0) = pow(1, y) = 1`.
+- `fmod` is exact while `|x / y| < 2^24`; beyond that it loses precision.
