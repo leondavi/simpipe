@@ -242,6 +242,10 @@ pub struct Cache {
     rng: u64,
     /// In-flight misses. Entries live until their data arrives.
     mshr: Vec<MshrEntry>,
+    /// The entries of `mshr` as sorted (ready, alloc) pairs, and their sorted
+    /// allocation times (kept in step with `mshr`, for `mshr_slot`).
+    mshr_by_ready: Vec<(Cycle, Cycle)>,
+    mshr_allocs: Vec<Cycle>,
     /// Port reservations per cycle.
     ports: Calendar,
     stride_table: Vec<(u64, u64, i64, u8)>, // (pc tag, last addr, stride, confidence)
@@ -270,6 +274,8 @@ impl Cache {
             clock: 0,
             rng: 0x2545_F491_4F6C_DD1D,
             mshr: Vec::with_capacity(cfg.mshrs as usize),
+            mshr_by_ready: Vec::new(),
+            mshr_allocs: Vec::new(),
             ports: Calendar::new(cfg.ports),
             stride_table: vec![(INVALID, 0, 0, 0); stride_entries],
             stats: CacheStats::default(),
@@ -407,27 +413,64 @@ impl Cache {
     /// from their allocation on (requests are not simulated in time order).
     #[inline]
     fn mshr_slot(&mut self, now: Cycle) -> Cycle {
-        self.mshr.retain(|e| e.ready > now);
+        self.mshr_expire(now);
         let n = self.cfg.mshrs.max(1) as usize;
         if self.mshr.len() < n {
             return now;
         }
+        // The misses live at `t` (alloc <= t < ready; every entry has
+        // alloc <= ready) number #{alloc <= t} - #{ready <= t}.
+        let (by_ready, allocs) = (&self.mshr_by_ready, &self.mshr_allocs);
         let mut t = now;
-        let mut readies: Vec<Cycle> = Vec::with_capacity(self.mshr.len());
         // Each step moves to the next completion; a long backlog of future
         // allocations is resolved approximately after a bounded number.
         for _ in 0..=self.mshr.len().min(32) {
-            readies.clear();
-            readies.extend(self.mshr.iter().filter(|e| e.alloc <= t && e.ready > t).map(|e| e.ready));
-            if readies.len() < n {
-                return t;
+            let first = by_ready.partition_point(|&(r, _)| r <= t);
+            let live = allocs.partition_point(|&a| a <= t) - first;
+            if live < n {
+                break;
             }
-            // Wait until (live - n + 1) of the live misses have completed.
-            let k = readies.len() - n;
-            readies.select_nth_unstable(k);
-            t = readies[k];
+            // Wait until (live - n + 1) of the live misses have completed:
+            // the (live - n)-th smallest completion among the live misses.
+            let k = live - n;
+            t = by_ready[first..]
+                .iter()
+                .filter(|&&(_, a)| a <= t)
+                .nth(k)
+                .map(|&(r, _)| r)
+                .expect("live misses are among the pending ones");
         }
         t
+    }
+
+    /// Free the entries whose data arrived by `now`.
+    #[inline]
+    fn mshr_expire(&mut self, now: Cycle) {
+        if self.mshr_by_ready.first().is_some_and(|&(r, _)| r <= now) {
+            self.mshr.retain(|e| e.ready > now);
+            let k = self.mshr_by_ready.partition_point(|&(r, _)| r <= now);
+            for &(_, a) in &self.mshr_by_ready[..k] {
+                let i = self.mshr_allocs.partition_point(|&x| x < a);
+                self.mshr_allocs.remove(i);
+            }
+            self.mshr_by_ready.drain(..k);
+        }
+    }
+
+    fn mshr_push(&mut self, e: MshrEntry) {
+        debug_assert!(e.ready >= e.alloc);
+        let key = (e.ready, e.alloc);
+        let i = self.mshr_by_ready.partition_point(|&x| x <= key);
+        self.mshr_by_ready.insert(i, key);
+        let j = self.mshr_allocs.partition_point(|&x| x <= e.alloc);
+        self.mshr_allocs.insert(j, e.alloc);
+        self.mshr.push(e);
+    }
+
+    fn mshr_clear(&mut self) {
+        self.mshr.clear();
+        self.mshr_by_ready.clear();
+        self.mshr_allocs.clear();
     }
 
     /// Prefetches allocated for a future cycle (waiting in the prefetch queue).
@@ -447,7 +490,7 @@ impl Cache {
 
     pub fn flush(&mut self) {
         self.lines.fill(EMPTY_LINE);
-        self.mshr.clear();
+        self.mshr_clear();
     }
 }
 
@@ -869,7 +912,7 @@ impl MemSystem {
             None => self.dram.access(line_base, line_bytes, false, req_time),
         };
         let c = &mut self.caches[node];
-        c.mshr.push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch });
+        c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch });
         if let Some(v) = c.install(line, write, is_prefetch) {
             c.stats.writebacks += 1;
             let vaddr = v << c.line_shift;
@@ -983,7 +1026,7 @@ impl MemSystem {
     /// Used after functional warm-up, which runs on its own clock.
     pub fn reset_timing(&mut self) {
         for c in &mut self.caches {
-            c.mshr.clear();
+            c.mshr_clear();
             c.ports = Calendar::new(c.cfg.ports);
         }
         self.dram.reset_timing();
