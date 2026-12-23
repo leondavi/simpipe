@@ -1402,6 +1402,60 @@ fn cvtdq2pd_and_cvtps2pd_read_a_64_bit_operand() {
     assert_eq!(disasm::format(&i, BASE), "cvtdq2pd xmm0, qword ptr [rbx]");
 }
 
+/// Compile C to an x86-64 relocatable object with SIMPIPE_CLANG (skipped when unset).
+fn compile_x86_object(src: &str, flags: &[&str]) -> Option<Vec<u8>> {
+    let cc = std::env::var("SIMPIPE_CLANG").ok()?;
+    let parts: Vec<&str> = cc.split_whitespace().collect();
+    let dir = std::env::temp_dir().join(format!("simpipe-x86-obj-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (c, o) = (dir.join("t.c"), dir.join(format!("t{}.o", flags.join("").replace('-', "_"))));
+    std::fs::write(&c, src).unwrap();
+    let st = std::process::Command::new(parts[0])
+        .args(&parts[1..])
+        .args(["-target", "x86_64-linux-musl", "-O2", "-c", "-ffreestanding", "-fno-stack-protector"])
+        .args(flags)
+        .arg(&c)
+        .arg("-o")
+        .arg(&o)
+        .status()
+        .expect("SIMPIPE_CLANG runs");
+    assert!(st.success(), "compiling the test object failed");
+    let obj = std::fs::read(&o).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(obj)
+}
+
+#[test]
+fn relocatable_objects_with_got_relocations_link() {
+    let src = r#"
+        int counter = 5;
+        int table[4] = {1, 2, 3, 4};
+        static long sys_exit(long c) {
+            long r;
+            __asm__ volatile("syscall" : "=a"(r) : "a"(60), "D"(c) : "rcx", "r11", "memory");
+            return r;
+        }
+        int compute(int n) { int s = 0; for (int i = 0; i < n; i++) s += table[i & 3] * counter; return s; }
+        void _start(void) { sys_exit(compute(10) == 115 ? 42 : 1); }
+    "#;
+    // -fPIC/-fPIE code reaches globals through the GOT (R_X86_64_REX_GOTPCRELX).
+    for flags in [&[][..], &["-fPIC"], &["-fPIE"]] {
+        let Some(obj) = compile_x86_object(src, flags) else { return };
+        let mut mem = GuestMemory::new();
+        let img = crate::loader::load_elf(&obj, &mut mem).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let mut fe = X86Frontend::new(mem, &img, &["t".to_string()], &[]).unwrap();
+        let mut v = Vec::new();
+        while fe.step(&mut v).unwrap() {
+            v.clear();
+        }
+        assert_eq!(fe.exit_code(), Some(42), "{flags:?}");
+    }
+    // Common symbols (-fcommon) are reported instead of being placed at address 0.
+    let Some(obj) = compile_x86_object("int x; void _start(void) { x = 1; for (;;); }", &["-fcommon"]) else { return };
+    let e = crate::loader::load_elf(&obj, &mut GuestMemory::new()).unwrap_err();
+    assert!(format!("{e}").contains("common symbol"), "{e}");
+}
+
 #[test]
 fn prefix_and_encoding_edge_cases() {
     // A REX prefix followed by a legacy prefix is ignored: 48 66 89 c8 = mov ax, cx.
