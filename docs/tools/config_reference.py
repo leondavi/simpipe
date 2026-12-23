@@ -274,13 +274,18 @@ def config_tables(data: Path) -> str:
     # functional units
     rows = []
     for pool in tree["ooo"]["fus"]:
-        ops = ", ".join(f"{o['class']} {o['latency']}{'' if o['pipelined'] else ' (blocking)'}" for o in pool["ops"])
+        def _op(o: dict[str, Any]) -> str:
+            if o.get("interval"):
+                return f"{o['class']} {o['latency']} (one every {o['interval']})"
+            return f"{o['class']} {o['latency']}{'' if o['pipelined'] else ' (blocking)'}"
+        ops = ", ".join(_op(o) for o in pool["ops"])
         rows.append([f"<code>{pool['name']}</code>", str(pool["count"]), html.escape(ops)])
     out.append(_section("Functional units: ooo.fus and inorder.fus", "ref-fus",
                         "A list of pools. Each pool has a <code>name</code>, a <code>count</code> of units and the "
                         "operation classes it serves with their latency in cycles. Pipelined units accept a new operation every cycle; "
-                        "blocking units are busy for the whole latency. Index pools by position, for example <code>-s ooo.fus.1.count=2</code> "
-                        "adds a second multiply/divide unit."))
+                        "blocking units are busy for the whole latency, or for <code>interval</code> cycles when it is set (partially pipelined "
+                        "units such as dividers). Integer and FP division have their own pools, so a divide does not block the multiplier "
+                        "or the FP adders. Index pools by position, for example <code>-s ooo.fus.1.count=2</code> adds a second multiplier."))
     out.append(_table("ooo.fus in ooo-medium", rows, ["Pool", "Count", "Operation classes and latency (cycles)"]))
     return "\n".join(out)
 

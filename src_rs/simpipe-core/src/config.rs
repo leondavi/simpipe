@@ -25,6 +25,11 @@ pub struct FuOp {
     /// Fully pipelined (one new op per cycle per unit) or blocking.
     #[serde(default = "yes")]
     pub pipelined: bool,
+    /// Cycles before the unit accepts another operation of this class, for
+    /// partially pipelined units such as radix-16 dividers. 0 = 1 cycle if
+    /// `pipelined`, else the whole latency.
+    #[serde(default)]
+    pub interval: u32,
 }
 
 fn yes() -> bool {
@@ -39,18 +44,25 @@ pub struct FuPool {
 }
 
 fn fu(class: OpClass, latency: u32) -> FuOp {
-    FuOp { class, latency, pipelined: true }
+    FuOp { class, latency, pipelined: true, interval: 0 }
 }
 fn fu_np(class: OpClass, latency: u32) -> FuOp {
-    FuOp { class, latency, pipelined: false }
+    FuOp { class, latency, pipelined: false, interval: 0 }
 }
 
 /// Default functional units, scaled by core width.
+///
+/// Integer and floating-point division (and square root) run on one
+/// iterative divider each, separate from the pipelined multipliers and FP
+/// units, as on Cortex-A76 (a divide blocks only later divides: Arm's
+/// Software Optimization Guide) and Golden Cove (one divider per port 1 /
+/// port 0). The dividers are listed last so the indices of the other pools
+/// (`ooo.fus.N`) stay stable.
 pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> Vec<FuPool> {
     use OpClass::*;
     vec![
         FuPool { name: "alu".into(), count: alus, ops: vec![fu(IntAlu, 1), fu(Branch, 1), fu(Jump, 1), fu(Nop, 1)] },
-        FuPool { name: "muldiv".into(), count: muls, ops: vec![fu(IntMul, 3), fu_np(IntDiv, 18)] },
+        FuPool { name: "mul".into(), count: muls, ops: vec![fu(IntMul, 3)] },
         FuPool {
             name: "fpu".into(),
             count: fpus,
@@ -62,13 +74,13 @@ pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> 
                 fu(FpMisc, 2),
                 fu(SimdAlu, 1),
                 fu(SimdMul, 4),
-                fu_np(FpDiv, 12),
-                fu_np(FpSqrt, 16),
             ],
         },
         FuPool { name: "load".into(), count: loads, ops: vec![fu(Load, 1), fu(Atomic, 1)] },
         FuPool { name: "store".into(), count: stores, ops: vec![fu(Store, 1)] },
         FuPool { name: "system".into(), count: 1, ops: vec![fu(System, 1), fu(Fence, 1)] },
+        FuPool { name: "div".into(), count: 1, ops: vec![fu_np(IntDiv, 18)] },
+        FuPool { name: "fpdiv".into(), count: 1, ops: vec![fu_np(FpDiv, 12), fu_np(FpSqrt, 16)] },
     ]
 }
 
@@ -463,6 +475,19 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(5, 2, 4, 3, 2),
                 ..OooConfig::default()
             };
+            // Golden Cove-class dividers (uops.info, Alder Lake-P): 64-bit
+            // DIV latency 14 to 18, one every 10 cycles; DIVSD latency 13, one
+            // every 4 cycles; SQRTSD latency 13, one every 4.5 cycles.
+            for p in c.ooo.fus.iter_mut() {
+                for op in p.ops.iter_mut() {
+                    (op.latency, op.interval) = match op.class {
+                        OpClass::IntDiv => (16, 10),
+                        OpClass::FpDiv => (13, 4),
+                        OpClass::FpSqrt => (13, 5),
+                        _ => (op.latency, op.interval),
+                    };
+                }
+            }
             c.mem.l1i.ports = 2;
             c.mem.l1i.size_kb = 64;
             c.bpred.tage_tables = 10;
@@ -507,6 +532,10 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(16, 8, 8, 8, 8),
                 ..OooConfig::default()
             };
+            // As many dividers as multipliers and FP units (limit study).
+            for p in c.ooo.fus.iter_mut().filter(|p| p.name.ends_with("div")) {
+                p.count = 8;
+            }
             c.mem.l1i.ports = 16;
             c.mem.l1d.ports = 16;
             c.bpred.kind = DirKind::Perfect;

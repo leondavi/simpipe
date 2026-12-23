@@ -1327,3 +1327,25 @@ fn mispredict_cost_matches_core_class() {
         assert!((period - want).abs() < 0.01, "{name}: mispredict period {period}, core class {want}");
     }
 }
+
+/// One iterative divider per core, separate from the multiplier: a loop of
+/// one independent divide and eight multiplies runs at the divider's issue
+/// interval (18 cycles on ooo-medium, 10 on ooo-large's Golden Cove-class
+/// divider), not divide + multiplies back to back. The same holds for FP
+/// division next to FP adds.
+#[test]
+fn dividers_do_not_block_multipliers() {
+    let setup = "  li x5, 1000\n  li x6, 7";
+    let muls: String = (0..8).map(|i| format!("  mul x{}, x5, x6\n", 10 + i)).collect();
+    let fadds: String = (0..8).map(|i| format!("  fadd.d f{}, f1, f2\n", 10 + i)).collect();
+    for (name, int_ii, fp_ii) in [("ooo-medium", 18.0, 12.0), ("ooo-large", 10.0, 4.0), ("inorder-dual", 18.0, 12.0)] {
+        let per_iter = |body: &str| {
+            let c = |n| run(perfect(name), &looped(body, n, setup)).cycles as f64;
+            (c(600) - c(200)) / 400.0
+        };
+        let d = per_iter(&format!("  div x7, x5, x6\n{muls}"));
+        assert!((d - int_ii).abs() < 0.05, "{name}: divide + 8 multiplies take {d} cycles per iteration");
+        let f = per_iter(&format!("  fdiv.d f7, f1, f2\n{fadds}"));
+        assert!((f - fp_ii).abs() < 0.05, "{name}: FP divide + 8 adds take {f} cycles per iteration");
+    }
+}
