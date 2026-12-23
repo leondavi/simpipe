@@ -205,6 +205,29 @@ fn parse_rm(s: &str) -> Option<u32> {
     })
 }
 
+/// FENCE ordering set (`iorw` letters, or `0`) as the 4-bit pred/succ field.
+fn fence_set(s: &str, line: usize) -> SimResult<u32> {
+    let s = s.trim();
+    if s == "0" {
+        return Ok(0);
+    }
+    let mut v = 0;
+    for c in s.chars() {
+        let bit = match c {
+            'i' => 8,
+            'o' => 4,
+            'r' => 2,
+            'w' => 1,
+            _ => return Err(err(line, format!("bad fence ordering set `{s}`"))),
+        };
+        if v & bit != 0 {
+            return Err(err(line, format!("bad fence ordering set `{s}`")));
+        }
+        v |= bit;
+    }
+    Ok(v)
+}
+
 fn csr_num(s: &str) -> Option<u32> {
     Some(match s.trim() {
         "fflags" => 1,
@@ -829,6 +852,23 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
     // ------------------------------------------------ pseudo-instructions
     match mnem {
         "nop" => return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]),
+        "fence" => {
+            // `fence` alone is `fence iorw, iorw`.
+            let (pred, succ) = match ops.len() {
+                0 => (0xf, 0xf),
+                2 => (fence_set(&ops[0], line)?, fence_set(&ops[1], line)?),
+                n => return Err(err(line, format!("`fence` expects 0 or 2 operands, got {n}"))),
+            };
+            return Ok(vec![(pred << 24) | (succ << 20) | 0x0f]);
+        }
+        "fence.tso" => {
+            need(0)?;
+            return Ok(vec![(0b1000 << 28) | (0b0011 << 24) | (0b0011 << 20) | 0x0f]);
+        }
+        "pause" => {
+            need(0)?;
+            return Ok(vec![(0b0001 << 24) | 0x0f]); // fence w, 0
+        }
         "li" => {
             need(2)?;
             return Ok(li_seq(reg_x(&ops[0], line)?, ev(&ops[1])?));
@@ -1043,7 +1083,10 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             need(2)?;
             j_type(reg_x(&ops[0], line)?, ev(&ops[1])? - pc as i64, line)?
         }
-        Fmt::N => en.opcode,
+        Fmt::N => {
+            need(0)?;
+            en.opcode
+        }
         Fmt::Csr | Fmt::CsrI => {
             need(3)?;
             let c = csr_num(&ops[1]).ok_or_else(|| err(line, format!("bad CSR `{}`", ops[1])))?;

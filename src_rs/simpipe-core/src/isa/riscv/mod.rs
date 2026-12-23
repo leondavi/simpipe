@@ -4,8 +4,10 @@
 pub mod asm;
 pub mod decode;
 pub mod disasm;
+pub mod fpu;
 
 use decode::{decode, Inst, Op, RegFile};
+use fpu::{Fmt, CNAN32, CNAN64, FLAG_NV};
 
 use crate::isa::{Frontend, RegValue};
 use crate::loader::LoadedImage;
@@ -138,11 +140,6 @@ pub fn jump_kind(inst: &Inst) -> BranchKind {
 }
 
 // ---------------------------------------------------------------- FP helpers
-const CNAN32: u32 = 0x7fc0_0000;
-const CNAN64: u64 = 0x7ff8_0000_0000_0000;
-const FLAG_NX: u32 = 1;
-const FLAG_DZ: u32 = 8;
-const FLAG_NV: u32 = 16;
 
 #[inline]
 fn unbox32(v: u64) -> f32 {
@@ -157,20 +154,8 @@ fn box32_bits(b: u32) -> u64 {
     0xffff_ffff_0000_0000 | b as u64
 }
 #[inline]
-fn box32(x: f32) -> u64 {
-    box32_bits(if x.is_nan() { CNAN32 } else { x.to_bits() })
-}
-#[inline]
 fn f64r(v: u64) -> f64 {
     f64::from_bits(v)
-}
-#[inline]
-fn canon64(x: f64) -> u64 {
-    if x.is_nan() {
-        CNAN64
-    } else {
-        x.to_bits()
-    }
 }
 #[inline]
 fn is_snan32(x: f32) -> bool {
@@ -222,63 +207,6 @@ fn fclass32(x: f32) -> u64 {
     }
 }
 
-#[inline]
-fn round_rm(x: f64, rm: u8) -> f64 {
-    match rm {
-        1 => x.trunc(),
-        2 => x.floor(),
-        3 => x.ceil(),
-        4 => x.round(),
-        _ => x.round_ties_even(),
-    }
-}
-
-/// Float -> integer conversion with RISC-V saturation semantics.
-/// Returns (value, flags).
-fn f2i(x: f64, rm: u8, signed: bool, bits: u32) -> (u64, u32) {
-    let (min, max): (f64, f64) = match (signed, bits) {
-        (true, 32) => (i32::MIN as f64, i32::MAX as f64),
-        (false, 32) => (0.0, u32::MAX as f64),
-        (true, _) => (i64::MIN as f64, 9_223_372_036_854_775_807.0),
-        (false, _) => (0.0, 18_446_744_073_709_551_615.0),
-    };
-    let sat_max = |s: bool, b: u32| -> u64 {
-        match (s, b) {
-            (true, 32) => i32::MAX as i64 as u64,
-            (false, 32) => u32::MAX as i32 as i64 as u64, // sign-extended
-            (true, _) => i64::MAX as u64,
-            (false, _) => u64::MAX,
-        }
-    };
-    let sat_min = |s: bool, b: u32| -> u64 {
-        match (s, b) {
-            (true, 32) => i32::MIN as i64 as u64,
-            (true, _) => i64::MIN as u64,
-            (false, _) => 0,
-        }
-    };
-    if x.is_nan() {
-        return (sat_max(signed, bits), FLAG_NV);
-    }
-    let r = round_rm(x, rm);
-    let nx = if r != x { FLAG_NX } else { 0 };
-    if r < min {
-        return (sat_min(signed, bits), FLAG_NV);
-    }
-    // i64::MAX as f64 rounds up to 2^63, so use >= for the 64-bit bounds.
-    let too_big = if bits == 64 { r >= max } else { r > max };
-    if too_big {
-        return (sat_max(signed, bits), FLAG_NV);
-    }
-    let v = match (signed, bits) {
-        (true, 32) => r as i32 as i64 as u64,
-        (false, 32) => r as u32 as i32 as i64 as u64,
-        (true, _) => r as i64 as u64,
-        (false, _) => r as u64,
-    };
-    (v, nx)
-}
-
 fn fminmax64(a: f64, b: f64, is_max: bool) -> (u64, u32) {
     let nv = if is_snan64(a) || is_snan64(b) { FLAG_NV } else { 0 };
     let r = if a.is_nan() && b.is_nan() {
@@ -326,24 +254,6 @@ fn fminmax32(a: f32, b: f32, is_max: bool) -> (u64, u32) {
     (box32_bits(r), nv)
 }
 
-/// Invalid-operation flag for arithmetic results (NaN produced from non-NaN inputs, or sNaN input).
-#[inline]
-fn nv_arith64(inputs: &[f64], r: f64) -> u32 {
-    if inputs.iter().any(|&x| is_snan64(x)) || (r.is_nan() && !inputs.iter().any(|x| x.is_nan())) {
-        FLAG_NV
-    } else {
-        0
-    }
-}
-#[inline]
-fn nv_arith32(inputs: &[f32], r: f32) -> u32 {
-    if inputs.iter().any(|&x| is_snan32(x)) || (r.is_nan() && !inputs.iter().any(|x| x.is_nan())) {
-        FLAG_NV
-    } else {
-        0
-    }
-}
-
 // ----------------------------------------------------------------- frontend
 
 pub struct RiscvFrontend {
@@ -358,6 +268,14 @@ pub struct RiscvFrontend {
     reservation: Option<u64>,
     tohost: Option<u64>,
     dcache: Box<[DEntry]>,
+    /// Address range covering every decoded instruction, so that stores into
+    /// code invalidate the decode cache (self-modifying code).
+    code_lo: u64,
+    code_hi: u64,
+    /// Value of the mhartid CSR.
+    hart_id: u64,
+    /// Address of a failed instruction fetch (unmapped memory).
+    fetch_fault: Option<u64>,
 }
 
 impl RiscvFrontend {
@@ -380,6 +298,10 @@ impl RiscvFrontend {
             reservation: None,
             tohost: img.tohost,
             dcache: vec![EMPTY_DENTRY; DCACHE_SIZE].into_boxed_slice(),
+            code_lo: u64::MAX,
+            code_hi: 0,
+            hart_id: 0,
+            fetch_fault: None,
         };
         fe.x[2] = sp;
         if let Some(gp) = img.lookup("__global_pointer$") {
@@ -396,6 +318,23 @@ impl RiscvFrontend {
         self.env.stdin = data;
     }
 
+    /// Set the hart ID reported by the mhartid CSR (the global hardware
+    /// thread index; 0 by default).
+    pub fn set_hart_id(&mut self, id: u64) {
+        self.hart_id = id;
+    }
+
+    /// Unimplemented syscalls seen so far: syscall number -> count.
+    pub fn unknown_syscalls(&self) -> &std::collections::BTreeMap<u64, u64> {
+        self.env.unknown_syscalls()
+    }
+
+    /// Make an unimplemented syscall stop the simulation with an error
+    /// instead of returning -ENOSYS.
+    pub fn set_strict_syscalls(&mut self, on: bool) {
+        self.env.set_strict(on);
+    }
+
     #[inline(always)]
     fn fetch_entry(&mut self, pc: u64) -> DEntry {
         let slot = ((pc >> 1) as usize) & (DCACHE_SIZE - 1);
@@ -403,22 +342,58 @@ impl RiscvFrontend {
         if e.tag == pc {
             return e;
         }
+        self.decode_miss(pc, slot)
+    }
+
+    /// Decode and cache the instruction at `pc`. Fetching from an unmapped
+    /// page yields an (uncached) illegal entry with the faulting address
+    /// recorded in `fetch_fault`.
+    #[cold]
+    fn decode_miss(&mut self, pc: u64, slot: usize) -> DEntry {
         let word = self.mem.read_u32(pc);
-        let e = make_entry(pc, decode(word));
+        let inst = decode(word);
+        let end = pc.wrapping_add(inst.len as u64);
+        for a in [pc, end - 1] {
+            if !self.mem.is_mapped(a) {
+                self.fetch_fault = Some(a);
+                return EMPTY_DENTRY;
+            }
+        }
+        let e = make_entry(pc, inst);
         self.dcache[slot] = e;
+        self.code_lo = self.code_lo.min(pc);
+        self.code_hi = self.code_hi.max(end);
         e
     }
 
-    fn csr_read(&self, csr: u16) -> u64 {
-        match csr {
+    /// Drop decoded instructions overlapping a store to [addr, addr+size).
+    #[cold]
+    fn invalidate_code(&mut self, addr: u64, size: u8) {
+        let mut pc = (addr & !1).saturating_sub(2);
+        while pc < addr + size as u64 {
+            let slot = ((pc >> 1) as usize) & (DCACHE_SIZE - 1);
+            if self.dcache[slot].tag == pc {
+                self.dcache[slot] = EMPTY_DENTRY;
+            }
+            pc += 2;
+        }
+    }
+
+    /// Read a CSR; `None` for CSRs that are not implemented (illegal instruction).
+    /// cycle and time count retired instructions, like instret: the functional
+    /// model has no notion of cycles, and 1 instruction = 1 ns matches the
+    /// clock_gettime emulation.
+    fn csr_read(&self, csr: u16) -> Option<u64> {
+        Some(match csr {
             0x001 => (self.fcsr & 0x1f) as u64,
             0x002 => ((self.fcsr >> 5) & 7) as u64,
             0x003 => (self.fcsr & 0xff) as u64,
             0xc00 | 0xc01 | 0xc02 | 0xb00 | 0xb02 => self.instret,
-            0xf11..=0xf14 => 0,
+            0xf11..=0xf13 => 0,             // mvendorid, marchid, mimpid
+            0xf14 => self.hart_id,          // mhartid
             0x301 => (2u64 << 62) | 0x112d, // misa: RV64 IMAFDC
-            _ => 0,
-        }
+            _ => return None,
+        })
     }
 
     fn csr_write(&mut self, csr: u16, v: u64) {
@@ -442,6 +417,9 @@ impl RiscvFrontend {
     #[inline]
     fn store(&mut self, addr: u64, size: u8, v: u64) {
         self.mem.write_sized(addr, size, v);
+        if addr < self.code_hi && addr.wrapping_add(size as u64) > self.code_lo {
+            self.invalidate_code(addr, size);
+        }
         if let Some(r) = self.reservation {
             if r >> 3 == addr >> 3 {
                 self.reservation = None;
@@ -544,25 +522,43 @@ impl RiscvFrontend {
             SLLW => wr!(sx32(((rs1 as u32) << (rs2 & 31)) as u64)),
             SRLW => wr!(sx32(((rs1 as u32) >> (rs2 & 31)) as u64)),
             SRAW => wr!(((rs1 as i32) >> (rs2 & 31)) as i64 as u64),
+            // The model executes one instruction at a time in program order on a
+            // single hart, so every fence is trivially satisfied. The FENCE
+            // pred/succ sets, FENCE.TSO and the aq/rl bits of atomics are ignored;
+            // timing models conservatively treat each fence as a full
+            // serialization point (see `make_entry`).
             FENCE => {}
             FENCE_I => self.dcache.fill(EMPTY_DENTRY),
             ECALL => {
+                let num = self.x[17];
+                if num == crate::syscall::nr::RISCV_FLUSH_ICACHE {
+                    self.dcache.fill(EMPTY_DENTRY);
+                }
                 let a = [self.x[10], self.x[11], self.x[12], self.x[13], self.x[14], self.x[15]];
-                match self.env.syscall(self.x[17], a, &mut self.mem, self.instret) {
+                match self.env.syscall(num, a, &mut self.mem, self.instret) {
                     SysOutcome::Ret(v) => self.x[10] = v as u64,
                     SysOutcome::Exit(c) => self.exit = Some(c),
+                }
+                if let Some(n) = self.env.take_strict_error() {
+                    return Err(SimError::Unsupported { pc, what: format!("syscall {n}") });
                 }
             }
             EBREAK => self.exit = Some(self.x[10] as i64),
             CSRRW | CSRRS | CSRRC | CSRRWI | CSRRSI | CSRRCI => {
                 let csr = i.csr();
-                let old = self.csr_read(csr);
+                let illegal = SimError::IllegalInstruction { pc, raw: i.raw as u64 };
+                let old = self.csr_read(csr).ok_or_else(|| illegal.clone())?;
                 let src = if matches!(i.op, CSRRWI | CSRRSI | CSRRCI) { i.rs1 as u64 } else { rs1 };
+                // csrrs/csrrc with rs1 = x0 (or a zero immediate) do not write.
                 let (new, write) = match i.op {
                     CSRRW | CSRRWI => (src, true),
                     CSRRS | CSRRSI => (old | src, i.rs1 != 0),
                     _ => (old & !src, i.rs1 != 0),
                 };
+                // csr[11:10] == 3: read-only CSR.
+                if write && csr >> 10 == 3 {
+                    return Err(illegal);
+                }
                 if write {
                     self.csr_write(csr, new);
                 }
@@ -711,20 +707,56 @@ impl RiscvFrontend {
         let xa = self.x[i.rs1 as usize];
         let (a32, b32, c32) = (unbox32(fa), unbox32(fb), unbox32(fc));
         let (a64, b64, c64) = (f64r(fa), f64r(fb), f64r(fc));
+        // Widened single-precision operands (exact) and signaling-NaN tests.
+        let (sa, sb, sc) = (a32 as f64, b32 as f64, c32 as f64);
+        let sn2 = is_snan32(a32) || is_snan32(b32);
+        let sn3 = sn2 || is_snan32(c32);
+        let dn2 = is_snan64(a64) || is_snan64(b64);
+        let dn3 = dn2 || is_snan64(c64);
         let rm = self.frm(i.rm);
+        // Reserved rounding modes (static 5/6, or frm >= 5 with dyn) are illegal.
+        if rm > 4 && has_rm(i.op) {
+            return Err(SimError::IllegalInstruction { pc: self.pc, raw: i.raw as u64 });
+        }
         let mut flags = 0u32;
-        macro_rules! f32op {
-            ($r:expr, [$($in:expr),*]) => {{
-                let r: f32 = $r;
-                flags |= nv_arith32(&[$($in),*], r);
-                self.f[rd] = box32(r);
+        // With round-to-nearest and NX already raised (it is sticky), a finite
+        // host result above the smallest normal is the IEEE result and raises
+        // nothing new: it implies finite operands, no NV/DZ/OF, and no UF.
+        let quick = rm == 0 && self.fcsr & fpu::FLAG_NX != 0;
+        macro_rules! quick_s {
+            ($host:expr) => {{
+                if quick {
+                    let r: f32 = $host;
+                    if r.is_finite() && r.abs() > f32::MIN_POSITIVE {
+                        self.f[rd] = box32_bits(r.to_bits());
+                        return Ok(());
+                    }
+                }
             }};
         }
-        macro_rules! f64op {
-            ($r:expr, [$($in:expr),*]) => {{
-                let r: f64 = $r;
-                flags |= nv_arith64(&[$($in),*], r);
-                self.f[rd] = canon64(r);
+        macro_rules! quick_d {
+            ($host:expr) => {{
+                if quick {
+                    let r: f64 = $host;
+                    if r.is_finite() && r.abs() > f64::MIN_POSITIVE {
+                        self.f[rd] = r.to_bits();
+                        return Ok(());
+                    }
+                }
+            }};
+        }
+        macro_rules! wr_s {
+            ($r:expr) => {{
+                let (bits, fl): (u64, u32) = $r;
+                flags |= fl;
+                self.f[rd] = box32_bits(bits as u32);
+            }};
+        }
+        macro_rules! wr_d {
+            ($r:expr) => {{
+                let (bits, fl): (u64, u32) = $r;
+                flags |= fl;
+                self.f[rd] = bits;
             }};
         }
         macro_rules! xwr {
@@ -736,34 +768,53 @@ impl RiscvFrontend {
             }};
         }
         match i.op {
-            FADD_S => f32op!(a32 + b32, [a32, b32]),
-            FSUB_S => f32op!(a32 - b32, [a32, b32]),
-            FMUL_S => f32op!(a32 * b32, [a32, b32]),
-            FDIV_S => {
-                if b32 == 0.0 && a32.is_finite() && a32 != 0.0 {
-                    flags |= FLAG_DZ;
-                }
-                f32op!(a32 / b32, [a32, b32])
+            FADD_S | FSUB_S | FMUL_S | FDIV_S | FSQRT_S | FMADD_S | FMSUB_S | FNMSUB_S | FNMADD_S => {
+                quick_s!(match i.op {
+                    FADD_S => a32 + b32,
+                    FSUB_S => a32 - b32,
+                    FMUL_S => a32 * b32,
+                    FDIV_S => a32 / b32,
+                    FSQRT_S => a32.sqrt(),
+                    FMADD_S => a32.mul_add(b32, c32),
+                    FMSUB_S => a32.mul_add(b32, -c32),
+                    FNMSUB_S => (-a32).mul_add(b32, c32),
+                    _ => (-a32).mul_add(b32, -c32),
+                })
             }
-            FSQRT_S => f32op!(a32.sqrt(), [a32]),
-            FMADD_S => f32op!(a32.mul_add(b32, c32), [a32, b32, c32]),
-            FMSUB_S => f32op!(a32.mul_add(b32, -c32), [a32, b32, c32]),
-            FNMSUB_S => f32op!((-a32).mul_add(b32, c32), [a32, b32, c32]),
-            FNMADD_S => f32op!((-a32).mul_add(b32, -c32), [a32, b32, c32]),
-            FADD_D => f64op!(a64 + b64, [a64, b64]),
-            FSUB_D => f64op!(a64 - b64, [a64, b64]),
-            FMUL_D => f64op!(a64 * b64, [a64, b64]),
-            FDIV_D => {
-                if b64 == 0.0 && a64.is_finite() && a64 != 0.0 {
-                    flags |= FLAG_DZ;
-                }
-                f64op!(a64 / b64, [a64, b64])
+            FADD_D | FSUB_D | FMUL_D | FDIV_D | FSQRT_D | FMADD_D | FMSUB_D | FNMSUB_D | FNMADD_D => {
+                quick_d!(match i.op {
+                    FADD_D => a64 + b64,
+                    FSUB_D => a64 - b64,
+                    FMUL_D => a64 * b64,
+                    FDIV_D => a64 / b64,
+                    FSQRT_D => a64.sqrt(),
+                    FMADD_D => a64.mul_add(b64, c64),
+                    FMSUB_D => a64.mul_add(b64, -c64),
+                    FNMSUB_D => (-a64).mul_add(b64, c64),
+                    _ => (-a64).mul_add(b64, -c64),
+                })
             }
-            FSQRT_D => f64op!(a64.sqrt(), [a64]),
-            FMADD_D => f64op!(a64.mul_add(b64, c64), [a64, b64, c64]),
-            FMSUB_D => f64op!(a64.mul_add(b64, -c64), [a64, b64, c64]),
-            FNMSUB_D => f64op!((-a64).mul_add(b64, c64), [a64, b64, c64]),
-            FNMADD_D => f64op!((-a64).mul_add(b64, -c64), [a64, b64, c64]),
+            _ => {}
+        }
+        match i.op {
+            FADD_S => wr_s!(fpu::add(sa, sb, sn2, Fmt::S, rm)),
+            FSUB_S => wr_s!(fpu::add(sa, -sb, sn2, Fmt::S, rm)),
+            FMUL_S => wr_s!(fpu::mul(sa, sb, sn2, Fmt::S, rm)),
+            FDIV_S => wr_s!(fpu::div(sa, sb, sn2, Fmt::S, rm)),
+            FSQRT_S => wr_s!(fpu::sqrt(sa, is_snan32(a32), Fmt::S, rm)),
+            FMADD_S => wr_s!(fpu::fma(sa, sb, sc, sn3, Fmt::S, rm)),
+            FMSUB_S => wr_s!(fpu::fma(sa, sb, -sc, sn3, Fmt::S, rm)),
+            FNMSUB_S => wr_s!(fpu::fma(-sa, sb, sc, sn3, Fmt::S, rm)),
+            FNMADD_S => wr_s!(fpu::fma(-sa, sb, -sc, sn3, Fmt::S, rm)),
+            FADD_D => wr_d!(fpu::add(a64, b64, dn2, Fmt::D, rm)),
+            FSUB_D => wr_d!(fpu::add(a64, -b64, dn2, Fmt::D, rm)),
+            FMUL_D => wr_d!(fpu::mul(a64, b64, dn2, Fmt::D, rm)),
+            FDIV_D => wr_d!(fpu::div(a64, b64, dn2, Fmt::D, rm)),
+            FSQRT_D => wr_d!(fpu::sqrt(a64, is_snan64(a64), Fmt::D, rm)),
+            FMADD_D => wr_d!(fpu::fma(a64, b64, c64, dn3, Fmt::D, rm)),
+            FMSUB_D => wr_d!(fpu::fma(a64, b64, -c64, dn3, Fmt::D, rm)),
+            FNMSUB_D => wr_d!(fpu::fma(-a64, b64, c64, dn3, Fmt::D, rm)),
+            FNMADD_D => wr_d!(fpu::fma(-a64, b64, -c64, dn3, Fmt::D, rm)),
             FSGNJ_S | FSGNJN_S | FSGNJX_S => {
                 let (ab, bb) = (a32.to_bits(), b32.to_bits());
                 let s = match i.op {
@@ -791,34 +842,32 @@ impl RiscvFrontend {
                 flags |= f;
                 self.f[rd] = r;
             }
-            FCVT_S_D => {
-                flags |= if is_snan64(a64) { FLAG_NV } else { 0 };
-                self.f[rd] = box32(a64 as f32);
-            }
+            FCVT_S_D => wr_s!(fpu::narrow(a64, is_snan64(a64), rm)),
             FCVT_D_S => {
+                // Exact; NaNs become the canonical NaN.
                 flags |= if is_snan32(a32) { FLAG_NV } else { 0 };
-                self.f[rd] = canon64(a32 as f64);
+                self.f[rd] = if a32.is_nan() { CNAN64 } else { sa.to_bits() };
             }
             FCVT_W_S | FCVT_WU_S | FCVT_L_S | FCVT_LU_S | FCVT_W_D | FCVT_WU_D | FCVT_L_D | FCVT_LU_D => {
-                let v = if matches!(i.op, FCVT_W_S | FCVT_WU_S | FCVT_L_S | FCVT_LU_S) { a32 as f64 } else { a64 };
+                let v = if matches!(i.op, FCVT_W_S | FCVT_WU_S | FCVT_L_S | FCVT_LU_S) { sa } else { a64 };
                 let (signed, bits) = match i.op {
                     FCVT_W_S | FCVT_W_D => (true, 32),
                     FCVT_WU_S | FCVT_WU_D => (false, 32),
                     FCVT_L_S | FCVT_L_D => (true, 64),
                     _ => (false, 64),
                 };
-                let (r, f) = f2i(v, rm, signed, bits);
+                let (r, f) = fpu::to_int(v, rm, signed, bits);
                 flags |= f;
                 xwr!(r);
             }
-            FCVT_S_W => self.f[rd] = box32(xa as i32 as f32),
-            FCVT_S_WU => self.f[rd] = box32(xa as u32 as f32),
-            FCVT_S_L => self.f[rd] = box32(xa as i64 as f32),
-            FCVT_S_LU => self.f[rd] = box32(xa as f32),
-            FCVT_D_W => self.f[rd] = (xa as i32 as f64).to_bits(),
-            FCVT_D_WU => self.f[rd] = (xa as u32 as f64).to_bits(),
-            FCVT_D_L => self.f[rd] = (xa as i64 as f64).to_bits(),
-            FCVT_D_LU => self.f[rd] = (xa as f64).to_bits(),
+            FCVT_S_W => wr_s!(fpu::from_int(xa as i32 as i128, Fmt::S, rm)),
+            FCVT_S_WU => wr_s!(fpu::from_int(xa as u32 as i128, Fmt::S, rm)),
+            FCVT_S_L => wr_s!(fpu::from_int(xa as i64 as i128, Fmt::S, rm)),
+            FCVT_S_LU => wr_s!(fpu::from_int(xa as i128, Fmt::S, rm)),
+            FCVT_D_W => wr_d!(fpu::from_int(xa as i32 as i128, Fmt::D, rm)),
+            FCVT_D_WU => wr_d!(fpu::from_int(xa as u32 as i128, Fmt::D, rm)),
+            FCVT_D_L => wr_d!(fpu::from_int(xa as i64 as i128, Fmt::D, rm)),
+            FCVT_D_LU => wr_d!(fpu::from_int(xa as i128, Fmt::D, rm)),
             FMV_X_W => xwr!(fa as u32 as i32 as i64 as u64),
             FMV_X_D => xwr!(fa),
             FMV_W_X => self.f[rd] = box32_bits(xa as u32),
@@ -856,6 +905,50 @@ impl RiscvFrontend {
     }
 }
 
+/// Whether an FP instruction has a rounding-mode field.
+fn has_rm(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        FADD_S
+            | FSUB_S
+            | FMUL_S
+            | FDIV_S
+            | FSQRT_S
+            | FMADD_S
+            | FMSUB_S
+            | FNMSUB_S
+            | FNMADD_S
+            | FADD_D
+            | FSUB_D
+            | FMUL_D
+            | FDIV_D
+            | FSQRT_D
+            | FMADD_D
+            | FMSUB_D
+            | FNMSUB_D
+            | FNMADD_D
+            | FCVT_W_S
+            | FCVT_WU_S
+            | FCVT_L_S
+            | FCVT_LU_S
+            | FCVT_S_W
+            | FCVT_S_WU
+            | FCVT_S_L
+            | FCVT_S_LU
+            | FCVT_S_D
+            | FCVT_D_S
+            | FCVT_W_D
+            | FCVT_WU_D
+            | FCVT_L_D
+            | FCVT_LU_D
+            | FCVT_D_W
+            | FCVT_D_WU
+            | FCVT_D_L
+            | FCVT_D_LU
+    )
+}
+
 impl Frontend for RiscvFrontend {
     fn isa(&self) -> Isa {
         Isa::Riscv
@@ -869,6 +962,9 @@ impl Frontend for RiscvFrontend {
         let pc = self.pc;
         let e = self.fetch_entry(pc);
         if e.inst.op == Op::Illegal {
+            if let Some(addr) = self.fetch_fault.take() {
+                return Err(SimError::MemoryFault { pc, addr });
+            }
             return Err(SimError::IllegalInstruction { pc, raw: e.inst.raw as u64 });
         }
         let (npc, addr, taken) = self.exec(&e.inst, pc)?;
@@ -947,5 +1043,456 @@ impl Frontend for RiscvFrontend {
     }
     fn roi_events(&self) -> &[(u64, bool)] {
         &self.env.roi_events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fpu::{FLAG_DZ, FLAG_NX, FLAG_OF, FLAG_UF};
+    use super::*;
+
+    /// Assemble `src`, let `setup` adjust the initial state, run to completion.
+    fn run_with(src: &str, setup: impl FnOnce(&mut RiscvFrontend)) -> RiscvFrontend {
+        let p = asm::assemble(src).unwrap_or_else(|e| panic!("{e}"));
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        setup(&mut fe);
+        crate::isa::run_functional(&mut fe, 1_000_000).unwrap_or_else(|e| panic!("{e}"));
+        fe
+    }
+
+    fn run(src: &str) -> RiscvFrontend {
+        run_with(src, |_| {})
+    }
+
+    /// Run one instruction (followed by ebreak) with x/f registers preset.
+    fn one(inst: &str, x: &[(usize, u64)], f: &[(usize, u64)]) -> RiscvFrontend {
+        run_with(&format!("{inst}\nebreak"), |fe| {
+            for &(r, v) in x {
+                fe.x[r] = v;
+            }
+            for &(r, v) in f {
+                fe.f[r] = v;
+            }
+        })
+    }
+
+    fn s(v: f32) -> u64 {
+        box32_bits(v.to_bits())
+    }
+    fn d(v: f64) -> u64 {
+        v.to_bits()
+    }
+    const CNAN_S: u64 = 0xffff_ffff_7fc0_0000;
+
+    #[test]
+    fn m_extension_corner_cases() {
+        let min = i64::MIN as u64;
+        let cases: &[(&str, u64, u64, u64)] = &[
+            ("div", 7, 0, u64::MAX),
+            ("divu", 7, 0, u64::MAX),
+            ("rem", 7, 0, 7),
+            ("remu", 7, 0, 7),
+            ("div", min, u64::MAX, min),
+            ("rem", min, u64::MAX, 0),
+            ("divw", 7, 0, u64::MAX),
+            ("divuw", 7, 0, u64::MAX),
+            ("remw", 0xffff_ffff_8000_0007, 0, 0xffff_ffff_8000_0007),
+            ("remuw", 0x1_8000_0007, 0, 0xffff_ffff_8000_0007),
+            ("divw", 0x8000_0000, u64::MAX, 0xffff_ffff_8000_0000),
+            ("remw", 0x8000_0000, u64::MAX, 0),
+            ("divuw", 0xffff_fffe, 1, 0xffff_ffff_ffff_fffe),
+            ("mulw", 0x7fff_ffff, 2, 0xffff_ffff_ffff_fffe),
+            ("mulh", u64::MAX, u64::MAX, 0),
+            ("mulhu", u64::MAX, u64::MAX, u64::MAX - 1),
+            ("mulhsu", u64::MAX, u64::MAX, u64::MAX),
+            ("mulh", min, min, 1 << 62),
+        ];
+        for &(op, a, b, want) in cases {
+            let fe = one(&format!("{op} a0, a1, a2"), &[(11, a), (12, b)], &[]);
+            assert_eq!(fe.x[10], want, "{op} {a:#x}, {b:#x}");
+        }
+    }
+
+    #[test]
+    fn w_ops_and_jalr() {
+        let fe = one("srliw a0, a1, 0", &[(11, 0x8000_0000)], &[]);
+        assert_eq!(fe.x[10], 0xffff_ffff_8000_0000);
+        let fe = one("srliw a0, a1, 1", &[(11, 0xffff_ffff_0000_0000)], &[]);
+        assert_eq!(fe.x[10], 0);
+        let fe = one("sraiw a0, a1, 4", &[(11, 0x0000_0000_8000_0000)], &[]);
+        assert_eq!(fe.x[10], 0xffff_ffff_f800_0000);
+        let fe = one("addw a0, a1, a2", &[(11, 0x7fff_ffff), (12, 1)], &[]);
+        assert_eq!(fe.x[10], 0xffff_ffff_8000_0000);
+        // jalr clears bit 0 of the target.
+        let fe = run("la t0, tgt\naddi t0, t0, 1\njalr ra, 0(t0)\nli a0, 1\nebreak\ntgt: li a0, 2\nebreak");
+        assert_eq!(fe.x[10], 2);
+    }
+
+    #[test]
+    fn a_extension() {
+        let prog = "la t0, buf\n{body}\nebreak\n.data\n.align 3\nbuf: .dword {init}";
+        let run_amo = |body: &str, init: u64| run(&prog.replace("{body}", body).replace("{init}", &init.to_string()));
+        // amoadd.w returns the sign-extended old value and wraps in 32 bits.
+        let fe = run_amo("li a1, 1\namoadd.w a0, a1, (t0)\nld a2, 0(t0)", 0x7fff_ffff);
+        assert_eq!((fe.x[10], fe.x[12]), (0x7fff_ffff, 0x8000_0000));
+        let fe = run_amo("li a1, 0\namoor.w a0, a1, (t0)", 0x8000_0000);
+        assert_eq!(fe.x[10], 0xffff_ffff_8000_0000);
+        // amomin.w (signed) vs amominu.w (unsigned) on 0xffffffff and 1.
+        let fe = run_amo("li a1, 1\namomin.w a0, a1, (t0)\nlwu a2, 0(t0)", 0xffff_ffff);
+        assert_eq!((fe.x[10], fe.x[12]), (u64::MAX, 0xffff_ffff));
+        let fe = run_amo("li a1, 1\namominu.w a0, a1, (t0)\nlwu a2, 0(t0)", 0xffff_ffff);
+        assert_eq!(fe.x[12], 1);
+        let fe = run_amo("li a1, -1\namomax.d a0, a1, (t0)\nld a2, 0(t0)", 5);
+        assert_eq!(fe.x[12], 5);
+        let fe = run_amo("li a1, -1\namomaxu.d a0, a1, (t0)\nld a2, 0(t0)", 5);
+        assert_eq!(fe.x[12], u64::MAX);
+        // LR/SC: success returns 0, a second SC fails (reservation consumed).
+        let fe = run_amo("lr.d a0, (t0)\nli a1, 9\nsc.d a2, a1, (t0)\nsc.d a3, a1, (t0)\nld a4, 0(t0)", 3);
+        assert_eq!((fe.x[10], fe.x[12], fe.x[13], fe.x[14]), (3, 0, 1, 9));
+        // SC without a reservation fails and does not store.
+        let fe = run_amo("li a1, 9\nsc.w a2, a1, (t0)\nld a4, 0(t0)", 3);
+        assert_eq!((fe.x[12], fe.x[14]), (1, 3));
+        // A store to the reserved address breaks the reservation.
+        let fe = run_amo("lr.w a0, (t0)\nsw zero, 0(t0)\nli a1, 9\nsc.w a2, a1, (t0)", 3);
+        assert_eq!(fe.x[12], 1);
+        // lr.w sign-extends.
+        let fe = run_amo("lr.w a0, (t0)", 0xffff_fff0);
+        assert_eq!(fe.x[10], 0xffff_ffff_ffff_fff0);
+    }
+
+    #[test]
+    fn zba_zbb_zicond() {
+        let m = u64::MAX;
+        let cases: &[(&str, u64, u64, u64)] = &[
+            ("add.uw a0, a1, a2", 0xffff_ffff_8000_0000, 1, 0x8000_0001),
+            ("sh1add.uw a0, a1, a2", 0xffff_ffff_8000_0000, 1, 0x1_0000_0001),
+            ("sh2add.uw a0, a1, a2", 0x1_0000_0001, 0, 4),
+            ("sh3add.uw a0, a1, a2", 0xffff_ffff, 8, 0x7_ffff_ffff + 1),
+            ("sh2add a0, a1, a2", 3, 1, 13),
+            ("zext.w a0, a1", m, 0, 0xffff_ffff),
+            ("slli.uw a0, a1, 4", 0xffff_ffff_8000_0001, 0, 0x8_0000_0010),
+            ("clz a0, a1", 1, 0, 63),
+            ("clz a0, a1", 0, 0, 64),
+            ("ctz a0, a1", 0, 0, 64),
+            ("clzw a0, a1", 0xffff_ffff_0000_0001, 0, 31),
+            ("ctzw a0, a1", 0xffff_ffff_0000_0000, 0, 32),
+            ("cpop a0, a1", m, 0, 64),
+            ("cpopw a0, a1", m, 0, 32),
+            ("orc.b a0, a1", 0x0001_0000_8000_0100, 0, 0x00ff_0000_ff00_ff00),
+            ("rev8 a0, a1", 0x0102_0304_0506_0708, 0, 0x0807_0605_0403_0201),
+            ("rol a0, a1, a2", 0x8000_0000_0000_0001, 1, 3),
+            ("ror a0, a1, a2", 3, 1, 0x8000_0000_0000_0001),
+            ("rolw a0, a1, a2", 0x4000_0000, 1, 0xffff_ffff_8000_0000),
+            ("rorw a0, a1, a2", 1, 1, 0xffff_ffff_8000_0000),
+            ("roriw a0, a1, 1", 1, 0, 0xffff_ffff_8000_0000),
+            ("rori a0, a1, 4", 0x10, 0, 1),
+            ("sext.b a0, a1", 0x80, 0, 0xffff_ffff_ffff_ff80),
+            ("sext.h a0, a1", 0x8000, 0, 0xffff_ffff_ffff_8000),
+            ("zext.h a0, a1", m, 0, 0xffff),
+            ("min a0, a1, a2", m, 1, m),
+            ("minu a0, a1, a2", m, 1, 1),
+            ("max a0, a1, a2", m, 1, 1),
+            ("maxu a0, a1, a2", m, 1, m),
+            ("andn a0, a1, a2", 0xff, 0x0f, 0xf0),
+            ("orn a0, a1, a2", 0, m - 1, 1),
+            ("xnor a0, a1, a2", 0xff, 0x0f, !0xf0),
+            ("czero.eqz a0, a1, a2", 5, 0, 0),
+            ("czero.eqz a0, a1, a2", 5, 1, 5),
+            ("czero.nez a0, a1, a2", 5, 0, 5),
+            ("czero.nez a0, a1, a2", 5, 1, 0),
+        ];
+        for &(inst, a, b, want) in cases {
+            let fe = one(inst, &[(11, a), (12, b)], &[]);
+            assert_eq!(fe.x[10], want, "{inst} {a:#x} {b:#x}");
+        }
+    }
+
+    #[test]
+    fn csr_semantics() {
+        // fcsr / frm / fflags aliasing.
+        let fe = run(
+            "li t0, 0xff\ncsrw fcsr, t0\ncsrr a0, frm\ncsrr a1, fflags\nli t0, 2\ncsrw frm, t0\ncsrr a2, fcsr\nebreak",
+        );
+        assert_eq!((fe.x[10], fe.x[11], fe.x[12]), (7, 0x1f, 0x5f));
+        // csrrs/csrrc with rs1 = x0 read without writing (and fcsr upper bits read as 0).
+        let fe = run(
+            "li t0, 0x1ff\ncsrw fcsr, t0\ncsrrs a0, fcsr, zero\ncsrrc a1, fflags, zero\ncsrrsi a2, fflags, 0\nebreak",
+        );
+        assert_eq!((fe.x[10], fe.x[11], fe.x[12]), (0xff, 0x1f, 0x1f));
+        // instret counts retired instructions (cycle and time follow it).
+        let fe = run("nop\nnop\nrdinstret a0\nrdcycle a1\nrdtime a2\nebreak");
+        assert_eq!((fe.x[10], fe.x[11], fe.x[12]), (2, 3, 4));
+    }
+
+    #[test]
+    fn csr_write_to_read_only_traps() {
+        let p = asm::assemble("li t0, 1\ncsrw cycle, t0\nebreak").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        let r = crate::isa::run_functional(&mut fe, 100);
+        assert!(matches!(r, Err(SimError::IllegalInstruction { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn mhartid_reports_hart() {
+        let fe = run_with("csrr a0, mhartid\nebreak", |fe| fe.set_hart_id(3));
+        assert_eq!(fe.x[10], 3);
+    }
+
+    #[test]
+    fn nan_boxing() {
+        // Single-precision operands that are not NaN-boxed read as the canonical NaN.
+        let unboxed_one = 0x0000_0000_3f80_0000;
+        let fe = one("fadd.s fa0, fa1, fa2", &[], &[(11, unboxed_one), (12, s(1.0))]);
+        assert_eq!(fe.f[10], CNAN_S);
+        let fe = one("fsgnj.s fa0, fa1, fa2", &[], &[(11, unboxed_one), (12, s(-1.0))]);
+        assert_eq!(fe.f[10], 0xffff_ffff_ffc0_0000);
+        let fe = one("fclass.s a0, fa1", &[], &[(11, unboxed_one)]);
+        assert_eq!(fe.x[10], 1 << 9);
+        // fmv.x.w moves the low bits unchanged (sign-extended), boxed or not.
+        let fe = one("fmv.x.w a0, fa1", &[], &[(11, 0x1234_5678_8765_4321)]);
+        assert_eq!(fe.x[10], 0xffff_ffff_8765_4321);
+        let fe = one("fmv.w.x fa0, a1", &[(11, 0x1234_5678_3f80_0000)], &[]);
+        assert_eq!(fe.f[10], s(1.0));
+        // Canonical NaN generation: 0/0 and inf-inf.
+        let fe = one("fdiv.d fa0, fa1, fa1", &[], &[(11, d(0.0))]);
+        assert_eq!((fe.f[10], fe.fcsr), (0x7ff8_0000_0000_0000, FLAG_NV));
+        let fe = one("fsub.s fa0, fa1, fa1", &[], &[(11, s(f32::INFINITY))]);
+        assert_eq!((fe.f[10], fe.fcsr), (CNAN_S, FLAG_NV));
+    }
+
+    #[test]
+    fn fcvt_rounding_and_saturation() {
+        let w = |inst: &str, v: u64, frm: u32| {
+            let fe = run_with(&format!("{inst}\nebreak"), |fe| {
+                fe.f[11] = v;
+                fe.fcsr = frm << 5;
+            });
+            (fe.x[10], fe.fcsr & 0x1f)
+        };
+        // rne, rtz, rdn, rup, rmm on 2.5 and -2.5.
+        for (rm, p, n) in [("rne", 2, -2i64), ("rtz", 2, -2), ("rdn", 2, -3), ("rup", 3, -2), ("rmm", 3, -3)] {
+            assert_eq!(w(&format!("fcvt.w.s a0, fa1, {rm}"), s(2.5), 0), (p as u64, FLAG_NX), "{rm}");
+            assert_eq!(w(&format!("fcvt.l.d a0, fa1, {rm}"), d(-2.5), 0), (n as u64, FLAG_NX), "{rm}");
+        }
+        // Dynamic rounding mode from frm (rup).
+        assert_eq!(w("fcvt.w.s a0, fa1", s(2.1), 3), (3, FLAG_NX));
+        assert_eq!(w("fcvt.w.d a0, fa1, dyn", d(-2.1), 2), ((-3i64) as u64, FLAG_NX));
+        // Saturation: NaN -> largest positive; out-of-range values clamp with NV only.
+        assert_eq!(w("fcvt.w.s a0, fa1, rtz", CNAN_S, 0), (0x7fff_ffff, FLAG_NV));
+        assert_eq!(w("fcvt.wu.s a0, fa1, rtz", CNAN_S, 0), (u64::MAX, FLAG_NV));
+        assert_eq!(w("fcvt.l.d a0, fa1, rtz", d(f64::NAN), 0), (i64::MAX as u64, FLAG_NV));
+        assert_eq!(w("fcvt.lu.d a0, fa1, rtz", d(f64::NAN), 0), (u64::MAX, FLAG_NV));
+        assert_eq!(w("fcvt.w.s a0, fa1, rtz", s(f32::NEG_INFINITY), 0), (0xffff_ffff_8000_0000, FLAG_NV));
+        assert_eq!(w("fcvt.w.d a0, fa1, rtz", d(3e9), 0), (0x7fff_ffff, FLAG_NV));
+        assert_eq!(w("fcvt.wu.d a0, fa1, rtz", d(-1.0), 0), (0, FLAG_NV));
+        assert_eq!(w("fcvt.wu.d a0, fa1, rtz", d(-0.5), 0), (0, FLAG_NX));
+        assert_eq!(w("fcvt.wu.d a0, fa1, rtz", d(5e9), 0), (u64::MAX, FLAG_NV));
+        assert_eq!(w("fcvt.wu.d a0, fa1, rtz", d(4e9), 0), (0xffff_ffff_ee6b_2800, 0));
+        assert_eq!(w("fcvt.l.d a0, fa1, rtz", d(9.223_372_036_854_776e18), 0), (i64::MAX as u64, FLAG_NV));
+        assert_eq!(w("fcvt.lu.s a0, fa1, rtz", s(-0.0), 0), (0, 0));
+    }
+
+    #[test]
+    fn fp_arith_rounding_modes() {
+        let run_fp = |inst: &str, f: &[(usize, u64)], frm: u32| {
+            let fe = run_with(&format!("{inst}\nebreak"), |fe| {
+                for &(r, v) in f {
+                    fe.f[r] = v;
+                }
+                fe.fcsr = frm << 5;
+            });
+            (fe.f[10], fe.fcsr & 0x1f)
+        };
+        let tiny = s(2f32.powi(-24));
+        let up = s(1.0 + 2f32.powi(-23));
+        // 1 + 2^-24 is a tie: RNE keeps 1.0, RUP/RMM go up; NX in all modes.
+        assert_eq!(run_fp("fadd.s fa0, fa1, fa2, rne", &[(11, s(1.0)), (12, tiny)], 0), (s(1.0), FLAG_NX));
+        assert_eq!(run_fp("fadd.s fa0, fa1, fa2, rup", &[(11, s(1.0)), (12, tiny)], 0), (up, FLAG_NX));
+        assert_eq!(run_fp("fadd.s fa0, fa1, fa2, rmm", &[(11, s(1.0)), (12, tiny)], 0), (up, FLAG_NX));
+        assert_eq!(run_fp("fadd.s fa0, fa1, fa2", &[(11, s(1.0)), (12, tiny)], 3), (up, FLAG_NX));
+        // 1/3 in double precision, RTZ vs RUP.
+        let third = 1.0f64 / 3.0;
+        assert_eq!(run_fp("fdiv.d fa0, fa1, fa2, rtz", &[(11, d(1.0)), (12, d(3.0))], 0), (d(third), FLAG_NX));
+        assert_eq!(
+            run_fp("fdiv.d fa0, fa1, fa2, rup", &[(11, d(1.0)), (12, d(3.0))], 0),
+            (d(third.next_up()), FLAG_NX)
+        );
+        // Exact results raise no flag.
+        assert_eq!(run_fp("fmul.d fa0, fa1, fa2", &[(11, d(1.5)), (12, d(2.0))], 0), (d(3.0), 0));
+        // Overflow and underflow.
+        assert_eq!(run_fp("fmul.d fa0, fa1, fa1", &[(11, d(f64::MAX))], 0), (d(f64::INFINITY), FLAG_OF | FLAG_NX));
+        assert_eq!(run_fp("fmul.s fa0, fa1, fa1, rtz", &[(11, s(f32::MAX))], 0), (s(f32::MAX), FLAG_OF | FLAG_NX));
+        assert_eq!(run_fp("fmul.d fa0, fa1, fa1", &[(11, d(1e-200))], 0), (d(0.0), FLAG_UF | FLAG_NX));
+        // Division by zero.
+        assert_eq!(run_fp("fdiv.s fa0, fa1, fa2", &[(11, s(1.0)), (12, s(-0.0))], 0), (s(f32::NEG_INFINITY), FLAG_DZ));
+        // sqrt(-1) is invalid; sqrt(-0) = -0.
+        assert_eq!(run_fp("fsqrt.d fa0, fa1", &[(11, d(-1.0))], 0), (0x7ff8_0000_0000_0000, FLAG_NV));
+        assert_eq!(run_fp("fsqrt.s fa0, fa1", &[(11, s(-0.0))], 0), (s(-0.0), 0));
+        // x - x = -0 when rounding down.
+        assert_eq!(run_fp("fsub.d fa0, fa1, fa1, rdn", &[(11, d(1.25))], 0), (d(-0.0), 0));
+        // Conversions with rounding mode and NX.
+        let fe = run_with("fcvt.s.w fa0, a1, rtz\nfcvt.s.l fa1, a2, rup\nfcvt.d.lu fa2, a3, rdn\nebreak", |fe| {
+            fe.x[11] = (1 << 24) + 3;
+            fe.x[12] = (1 << 24) + 1;
+            fe.x[13] = u64::MAX;
+        });
+        assert_eq!((fe.f[10], fe.f[11], fe.f[12]), (s(16_777_218.0), s(16_777_218.0), 0x43ef_ffff_ffff_ffff));
+        assert_eq!(fe.fcsr, FLAG_NX);
+        assert_eq!(run_fp("fcvt.s.d fa0, fa1, rup", &[(11, d(1.0 + 2f64.powi(-30)))], 0), (up, FLAG_NX));
+        assert_eq!(run_fp("fcvt.s.d fa0, fa1", &[(11, d(1e300))], 0), (s(f32::INFINITY), FLAG_OF | FLAG_NX));
+        assert_eq!(run_fp("fcvt.d.s fa0, fa1", &[(11, box32_bits(0x7f80_0001))], 0), (0x7ff8_0000_0000_0000, FLAG_NV));
+    }
+
+    #[test]
+    fn invalid_rounding_mode_traps() {
+        // frm = 5 is reserved: a dynamic-rounding instruction must trap.
+        let p = asm::assemble("fadd.d fa0, fa1, fa2\nebreak").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        fe.fcsr = 5 << 5;
+        let r = crate::isa::run_functional(&mut fe, 100);
+        assert!(matches!(r, Err(SimError::IllegalInstruction { .. })), "{r:?}");
+    }
+
+    #[test]
+    fn fp_misc_semantics() {
+        let snan_s = box32_bits(0x7f80_0001);
+        let qnan_s = CNAN_S;
+        let f = |inst: &str, a: u64, b: u64| {
+            let fe = one(inst, &[], &[(11, a), (12, b)]);
+            (fe.f[10], fe.x[10], fe.fcsr)
+        };
+        // fmin/fmax: -0 < +0, a single NaN operand is ignored, sNaN raises NV.
+        assert_eq!(f("fmin.s fa0, fa1, fa2", s(0.0), s(-0.0)).0, s(-0.0));
+        assert_eq!(f("fmax.s fa0, fa1, fa2", s(-0.0), s(0.0)).0, s(0.0));
+        assert_eq!(f("fmin.d fa0, fa1, fa2", d(-0.0), d(0.0)).0, d(-0.0));
+        let r = f("fmin.s fa0, fa1, fa2", snan_s, s(1.0));
+        assert_eq!((r.0, r.2), (s(1.0), FLAG_NV));
+        let r = f("fmax.s fa0, fa1, fa2", qnan_s, qnan_s);
+        assert_eq!((r.0, r.2), (CNAN_S, 0));
+        let r = f("fmax.d fa0, fa1, fa2", d(f64::NAN), d(2.0));
+        assert_eq!((r.0, r.2), (d(2.0), 0));
+        // Comparisons: feq is quiet, flt/fle signal on any NaN.
+        let r = f("feq.s a0, fa1, fa2", qnan_s, s(1.0));
+        assert_eq!((r.1, r.2), (0, 0));
+        let r = f("feq.s a0, fa1, fa2", snan_s, s(1.0));
+        assert_eq!((r.1, r.2), (0, FLAG_NV));
+        let r = f("flt.d a0, fa1, fa2", d(f64::NAN), d(1.0));
+        assert_eq!((r.1, r.2), (0, FLAG_NV));
+        let r = f("fle.d a0, fa1, fa2", d(-0.0), d(0.0));
+        assert_eq!((r.1, r.2), (1, 0));
+        // fclass.
+        for (v, bit) in [
+            (d(f64::NEG_INFINITY), 0),
+            (d(-1.0), 1),
+            (d(-f64::MIN_POSITIVE / 2.0), 2),
+            (d(-0.0), 3),
+            (d(0.0), 4),
+            (d(f64::MIN_POSITIVE / 2.0), 5),
+            (d(1.0), 6),
+            (d(f64::INFINITY), 7),
+            (0x7ff0_0000_0000_0001, 8),
+            (0x7ff8_0000_0000_0000, 9),
+        ] {
+            assert_eq!(f("fclass.d a0, fa1", v, 0).1, 1 << bit, "{v:#x}");
+        }
+        // Sign injection.
+        assert_eq!(f("fsgnjn.d fa0, fa1, fa2", d(2.0), d(3.0)).0, d(-2.0));
+        assert_eq!(f("fsgnjx.d fa0, fa1, fa2", d(-2.0), d(-3.0)).0, d(2.0));
+        assert_eq!(f("fsgnj.s fa0, fa1, fa2", s(2.0), s(-0.0)).0, s(-2.0));
+        // fflags accrue across instructions.
+        let fe = run_with("fdiv.d fa0, fa1, fa2\nfadd.d fa0, fa3, fa4\nebreak", |fe| {
+            fe.f[11] = d(1.0);
+            fe.f[12] = d(0.0);
+            fe.f[13] = d(1.0);
+            fe.f[14] = d(1e-30);
+        });
+        assert_eq!(fe.fcsr, FLAG_DZ | FLAG_NX);
+    }
+
+    #[test]
+    fn fma_family() {
+        let f = |inst: &str, a: u64, b: u64, c: u64| {
+            let fe = one(inst, &[], &[(11, a), (12, b), (13, c)]);
+            (fe.f[10], fe.fcsr)
+        };
+        assert_eq!(f("fmadd.s fa0, fa1, fa2, fa3", s(1.0), s(2.0), s(3.0)).0, s(5.0));
+        assert_eq!(f("fmsub.s fa0, fa1, fa2, fa3", s(1.0), s(2.0), s(3.0)).0, s(-1.0));
+        assert_eq!(f("fnmsub.s fa0, fa1, fa2, fa3", s(1.0), s(2.0), s(3.0)).0, s(1.0));
+        assert_eq!(f("fnmadd.s fa0, fa1, fa2, fa3", s(1.0), s(2.0), s(3.0)).0, s(-5.0));
+        assert_eq!(f("fnmadd.d fa0, fa1, fa2, fa3", d(0.0), d(1.0), d(0.0)).0, d(-0.0));
+        assert_eq!(f("fmsub.d fa0, fa1, fa2, fa3", d(0.0), d(1.0), d(0.0)).0, d(0.0));
+        // inf * 0 + qNaN raises NV.
+        assert_eq!(
+            f("fmadd.d fa0, fa1, fa2, fa3", d(f64::INFINITY), d(0.0), d(f64::NAN)),
+            (0x7ff8_0000_0000_0000, FLAG_NV)
+        );
+        // Single rounding: (1 + 2^-23)^2 - 1 = 2^-22 + 2^-46 exactly representable? No: needs 25 bits.
+        let a = s(1.0 + 2f32.powi(-23));
+        let (r, fl) = f("fmadd.s fa0, fa1, fa2, fa3, rtz", a, a, s(-1.0));
+        assert_eq!((r, fl), (s(2f32.powi(-22)), FLAG_NX));
+    }
+
+    #[test]
+    fn compressed_decode_edge_cases() {
+        use decode::decode16;
+        // c.addi4spn with a zero immediate (and the all-zero halfword) is illegal.
+        assert_eq!(decode16(0x0000).op, Op::Illegal);
+        assert_eq!(decode16(0x0004).op, Op::Illegal);
+        // c.lui with rd = x2 is c.addi16sp: 0x6141 = addi sp, sp, 16.
+        let i = decode16(0x6141);
+        assert_eq!((i.op, i.rd, i.rs1, i.imm), (Op::ADDI, 2, 2, 16));
+        // c.addi16sp with a zero immediate is reserved.
+        assert_eq!(decode16(0x6101).op, Op::Illegal);
+        // c.jr with rs1 = x0 is reserved.
+        assert_eq!(decode16(0x8002).op, Op::Illegal);
+        // c.addiw with rd = x0 is reserved.
+        assert_eq!(decode16(0x2005).op, Op::Illegal);
+        // c.ebreak / c.jalr / c.add share the encoding space.
+        assert_eq!(decode16(0x9002).op, Op::EBREAK);
+        let i = decode16(0x9082);
+        assert_eq!((i.op, i.rd, i.rs1), (Op::JALR, 1, 1));
+        let i = decode16(0x952e);
+        assert_eq!((i.op, i.rd, i.rs1, i.rs2), (Op::ADD, 10, 10, 11));
+        // c.mv with rd = x0 is a HINT (executes as a no-op), not illegal.
+        let i = decode16(0x802a);
+        assert_eq!((i.op, i.rd), (Op::ADD, 0));
+        // Shifts: c.slli a0, 63; c.srai s1, 32.
+        let i = decode16(0x157e);
+        assert_eq!((i.op, i.rd, i.imm), (Op::SLLI, 10, 63));
+        let i = decode16(0x9481);
+        assert_eq!((i.op, i.rd, i.imm), (Op::SRAI, 9, 32));
+    }
+
+    #[test]
+    fn self_modifying_store_invalidates_decode_cache() {
+        // Run `li a0, 1` at `patch`, overwrite it with `li a0, 2` (0x00200513)
+        // and run it again without fence.i: the new instruction executes.
+        let fe = run(
+            "li s1, 0\nla t0, patch\nli t1, 0x00200513\nloop:\npatch: li a0, 1\nadd s1, s1, a0\nsw t1, 0(t0)\nli t2, 2\naddi s2, s2, 1\nblt s2, t2, loop\nebreak",
+        );
+        assert_eq!(fe.x[9], 3);
+    }
+
+    #[test]
+    fn fetch_from_unmapped_memory_faults() {
+        let p = asm::assemble("li t0, 0x100000000\njr t0").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        let r = crate::isa::run_functional(&mut fe, 100);
+        assert_eq!(r, Err(SimError::MemoryFault { pc: 0x1_0000_0000, addr: 0x1_0000_0000 }));
+    }
+
+    #[test]
+    fn fence_and_flush() {
+        // Fences assemble with their ordering sets and execute.
+        let fe = run("fence r, rw\nfence.tso\nfence\nfence.i\nli a0, 1\nebreak");
+        assert_eq!(fe.x[10], 1);
     }
 }

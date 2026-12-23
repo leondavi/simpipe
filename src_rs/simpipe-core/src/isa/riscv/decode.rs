@@ -766,9 +766,9 @@ pub fn decode16(h: u16) -> Inst {
         (2, 4) => {
             let b12 = bits(r, 12, 12);
             match (b12, rd, rs2) {
-                (0, 0, _) => ill,
+                (0, 0, 0) => ill,                     // C.JR with rs1 = x0: reserved
                 (0, _, 0) => mk(JALR, 0, rd, 0, 0),   // C.JR
-                (0, _, _) => mk(ADD, rd, 0, rs2, 0),  // C.MV
+                (0, _, _) => mk(ADD, rd, 0, rs2, 0),  // C.MV (rd = x0: HINT, a no-op)
                 (1, 0, 0) => mk(EBREAK, 0, 0, 0, 0),  // C.EBREAK
                 (1, _, 0) => mk(JALR, 1, rd, 0, 0),   // C.JALR
                 (1, _, _) => mk(ADD, rd, rd, rs2, 0), // C.ADD
