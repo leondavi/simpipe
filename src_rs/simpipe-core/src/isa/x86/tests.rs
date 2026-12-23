@@ -862,3 +862,125 @@ fn sdm_stack_string_misc() {
         assert_eq!((fe.mem.read_u64(DATA), fe.gpr[0], fe.rflags & ZF), (new_mem, new_rax, zf));
     }
 }
+
+// ----- regression tests for fixed defects ---------------------------------------
+
+#[test]
+fn lock_rmw_is_one_atomic_uop() {
+    let code = [
+        0xf0, 0x48, 0x01, 0x03, // lock add qword [rbx], rax
+        0xf0, 0xff, 0x43, 0x08, // lock inc dword [rbx+8]
+        0xf0, 0x48, 0x0f, 0xab, 0x0b, // lock bts qword [rbx], rcx
+        0xf0, 0x80, 0x73, 0x01, 0x55, // lock xor byte [rbx+1], 0x55
+        0xf0, 0x48, 0xf7, 0x5b, 0x10, // lock neg qword [rbx+16]
+        0xf0, 0xf7, 0x53, 0x18, // lock not dword [rbx+24]
+        0xf0, 0x48, 0x29, 0x53, 0x10, // lock sub qword [rbx+16], rdx
+        0xf0, 0x0f, 0xba, 0x73, 0x08, 0x00, // lock btr dword [rbx+8], 0
+        0xf0, 0x48, 0x83, 0x4b, 0x20, 0x01, // lock or qword [rbx+32], 1
+        0x48, 0x01, 0x03, // add qword [rbx], rax (not locked)
+    ];
+    let (mut fe, per) = x86_uops(&code, |fe| {
+        fe.gpr[0] = 5;
+        fe.gpr[1] = 3;
+        fe.gpr[2] = 7;
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, 10);
+        fe.mem.write_u64(DATA + 8, 0xffff_ffff);
+        fe.mem.write_u64(DATA + 16, 4);
+        fe.mem.write_u64(DATA + 24, 0x0f0f_0f0f);
+        fe.mem.write_u64(DATA + 32, 0x10);
+    });
+    assert_eq!(fe.mem.read_u64(DATA), 0x550f + 5);
+    assert_eq!(fe.mem.read_u64(DATA + 8), 0);
+    assert_eq!(fe.mem.read_u64(DATA + 16) as i64, -11);
+    assert_eq!(fe.mem.read_u64(DATA + 24), 0xf0f0_f0f0);
+    assert_eq!(fe.mem.read_u64(DATA + 32), 0x11);
+    // (memory offset, size, register source, writes flags)
+    let expect: [(u64, u8, Option<ArchReg>, bool); 9] = [
+        (0, 8, Some(0), true),
+        (8, 4, None, true),
+        (0, 8, Some(1), true),
+        (1, 1, None, true),
+        (16, 8, None, true),
+        (24, 4, None, false),
+        (16, 8, Some(2), true),
+        (8, 4, None, true),
+        (32, 8, None, true),
+    ];
+    for (k, (off, size, src, wf)) in expect.into_iter().enumerate() {
+        let u = &per[k];
+        assert_eq!(u.len(), 1, "inst {k}: {u:?}");
+        let u = u[0];
+        assert_eq!(u.class, OpClass::Atomic, "inst {k}");
+        assert_eq!(u.mem, Some(MemInfo { addr: DATA + off, size }), "inst {k}");
+        assert!(u.src_iter().any(|r| r == 3), "inst {k}: base register");
+        if let Some(s) = src {
+            assert!(u.src_iter().any(|r| r == s), "inst {k}: data register");
+        }
+        assert_eq!(u.dst_iter().collect::<Vec<_>>(), if wf { vec![REG_RFLAGS] } else { vec![] }, "inst {k}");
+    }
+    let plain = &per[9];
+    assert_eq!(plain.iter().map(|u| u.class).collect::<Vec<_>>(), [OpClass::Load, OpClass::IntAlu, OpClass::Store]);
+    // Flags of the last locked op: or 0x10,1 -> 0x11 (PF set: two bits).
+    assert_eq!(fe.rflags & (ZF | SF | PF | CF | OF), PF);
+}
+
+#[test]
+fn lock_prefix_on_non_lockable_is_illegal() {
+    for code in [
+        &[0xf0, 0x48, 0x01, 0xd8][..],   // lock add rax, rbx
+        &[0xf0, 0x48, 0x89, 0x03],       // lock mov [rbx], rax
+        &[0xf0, 0x48, 0x0f, 0xa3, 0x0b], // lock bt [rbx], rcx
+        &[0xf0, 0x48, 0x39, 0x03],       // lock cmp [rbx], rax
+    ] {
+        let e = x86_err(code, |fe| fe.gpr[3] = DATA);
+        assert!(matches!(e, SimError::IllegalInstruction { .. }), "{code:02x?}: {e}");
+    }
+}
+
+#[test]
+fn fences_and_0f_ae_group() {
+    let code = [
+        0x0f, 0xae, 0xf0, // mfence
+        0x0f, 0xae, 0xe8, // lfence
+        0x0f, 0xae, 0xf8, // sfence
+        0x0f, 0xae, 0x1b, // stmxcsr [rbx]
+        0x0f, 0xae, 0x53, 0x08, // ldmxcsr [rbx+8]
+        0x0f, 0xae, 0x5b, 0x10, // stmxcsr [rbx+16]
+        0x0f, 0xae, 0x3b, // clflush [rbx]
+    ];
+    let (mut fe, per) = x86_uops(&code, |fe| {
+        fe.gpr[3] = DATA;
+        // Round-to-nearest with all exceptions masked and the sticky flags set.
+        fe.mem.write_u64(DATA + 8, 0x1fbf);
+    });
+    for u in &per[..3] {
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].class, OpClass::Fence);
+        assert!(u[0].serialize);
+    }
+    assert_eq!(fe.mem.read_u64(DATA) & 0xffff_ffff, 0x1f80);
+    assert_eq!(per[3][0].class, OpClass::Store);
+    assert_eq!(per[4][0].class, OpClass::Load);
+    assert_eq!(fe.mem.read_u64(DATA + 16) & 0xffff_ffff, 0x1fbf);
+    assert_eq!(disasm::format(&decode::decode(&code, BASE).unwrap(), BASE), "mfence");
+    // Rounding modes other than round-to-nearest, FTZ and DAZ are not modelled.
+    for v in [0x7f80u64, 0x9f80, 0x1fc0] {
+        let e = x86_err(&[0x0f, 0xae, 0x13], |fe| {
+            fe.gpr[3] = DATA;
+            fe.mem.write_u64(DATA, v);
+        });
+        assert!(matches!(e, SimError::Unsupported { .. }), "{v:#x}: {e}");
+    }
+    // Reserved MXCSR bits raise #GP.
+    let e = x86_err(&[0x0f, 0xae, 0x13], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, 0x1_1f80);
+    });
+    assert!(format!("{e}").contains("#GP"), "{e}");
+    // fxsave / xsave state saves are not supported: clear error, not silent nop.
+    for code in [[0x0f, 0xae, 0x03], [0x0f, 0xae, 0x0b], [0x0f, 0xae, 0x23]] {
+        let e = x86_err(&code, |fe| fe.gpr[3] = DATA);
+        assert!(matches!(e, SimError::Unsupported { .. }), "{code:02x?}: {e}");
+    }
+}

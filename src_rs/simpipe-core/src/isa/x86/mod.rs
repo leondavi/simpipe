@@ -20,6 +20,7 @@
 //! reads/writes (e.g. `sub rsp, 32`, `mov rbp, rsp`) are ordinary uops.
 //! * `mul`/`imul r/m` (1-op)    → 2 IntMul uops (high half+flags, low half)
 //! * `rep` string ops           → one dynamic instance per iteration (same PC)
+//! * `lock` RMW, `xchg r,m`     → 1 Atomic uop (like a RISC-V AMO)
 //!
 //! Unified register numbering: RAX..R15 = 0..15, RFLAGS = 16,
 //! XMM0..XMM15 = 32..47, internal temporaries = 64..71.
@@ -52,6 +53,7 @@ const OF: u64 = 1 << 11;
 const ARITH_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
 
 const DCACHE_SIZE: usize = 4096;
+const MXCSR_RESET: u32 = 0x1f80;
 
 pub const GPR_NAMES: [&str; 16] =
     ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
@@ -197,6 +199,7 @@ pub struct X86Frontend {
     dc_raw: Vec<u64>,
     dc_inst: Vec<Inst>,
     tsc: u64,
+    pub mxcsr: u32,
 }
 
 impl X86Frontend {
@@ -228,6 +231,7 @@ impl X86Frontend {
             dc_raw: vec![0; DCACHE_SIZE],
             dc_inst: vec![nop; DCACHE_SIZE],
             tsc: 0,
+            mxcsr: MXCSR_RESET,
         }
     }
 
@@ -539,6 +543,18 @@ impl X86Frontend {
         }
     }
 
+    /// Emit a locked read-modify-write of `m` as one Atomic uop. The address
+    /// registers come first; at most three sources fit.
+    fn atomic(e: &mut Emit, m: &MemRef, addr: u64, size: u8, srcs: &[ArchReg], dsts: &[ArchReg]) {
+        let ar = addr_regs(m);
+        let mut all = [ar[0], ar[1], REG_NONE, REG_NONE, REG_NONE];
+        for (k, s) in srcs.iter().take(3).enumerate() {
+            all[2 + k] = *s;
+        }
+        let u = e.uop(OpClass::Atomic, &all, dsts);
+        u.mem = Some(MemInfo { addr, size });
+    }
+
     #[inline]
     fn mem_of(&self, o: &Operand, size: u8) -> Option<(MemRef, u64, u8)> {
         o.mem().map(|m| (*m, self.ea(m), size))
@@ -720,7 +736,9 @@ impl X86Frontend {
                 let rf = if k == 2 || k == 3 { REG_RFLAGS } else { REG_NONE };
                 // xor/sub reg,reg is a dependency-breaking zero idiom.
                 let zero_idiom = (k == 6 || k == 5) && i.dst == i.src && !i.dst.is_mem();
-                if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&i.dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[op_reg(&i.src), rf], &[REG_RFLAGS]);
+                } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     let role = if k == 7 { Role::Read } else { Role::Rmw };
                     Self::crack(e, IntAlu, role, Some((&m, a, s)), &[op_reg(&i.src), rf], &[REG_RFLAGS]);
                 } else if let Some((m, a, s)) = self.mem_of(&i.src, sz) {
@@ -769,7 +787,9 @@ impl X86Frontend {
                 // inc/dec preserve CF architecturally, but like modern cores
                 // (flag renaming in groups) they do not wait for the previous
                 // flags producer: no RFLAGS source in the dependency model.
-                if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&i.dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[], &[fl]);
+                } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     Self::crack(e, IntAlu, Role::Rmw, Some((&m, a, s)), &[], &[fl]);
                 } else {
                     e.uop(IntAlu, &[op_reg(&i.dst)], &[op_reg(&i.dst), fl]);
@@ -1021,7 +1041,9 @@ impl X86Frontend {
                 if k != 0 {
                     self.write(&dst, sz, nv);
                 }
-                if let Some((m, a, s)) = self.mem_of(&dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[op_reg(&i.src)], &[REG_RFLAGS]);
+                } else if let Some((m, a, s)) = self.mem_of(&dst, sz) {
                     let role = if k == 0 { Role::Read } else { Role::Rmw };
                     Self::crack(e, IntAlu, role, Some((&m, a, s)), &[op_reg(&i.src)], &[REG_RFLAGS]);
                 } else {
@@ -1316,6 +1338,31 @@ impl X86Frontend {
                 self.exit = Some(self.gpr[0] as i32 as i64);
                 let u = e.uop(System, &[], &[]);
                 u.serialize = true;
+            }
+            Op::Fence(_) => {
+                let u = e.uop(Fence, &[], &[]);
+                u.serialize = true;
+            }
+            Op::Mxcsr { store } => {
+                let mo = if store { &i.dst } else { &i.src };
+                let (m, a, s) = self.mem_of(mo, 4).unwrap();
+                if store {
+                    self.write(mo, 4, self.mxcsr as u64);
+                    let ar = addr_regs(&m);
+                    e.uop(Store, &ar, &[]).mem = Some(MemInfo { addr: a, size: s });
+                } else {
+                    let v = self.read(mo, 4) as u32;
+                    if v & !0xffff != 0 {
+                        return Err(SimError::Other(format!("x86 #GP: reserved MXCSR bits {v:#x} at pc 0x{pc:x}")));
+                    }
+                    // Only round-to-nearest with all exceptions masked and no
+                    // FTZ/DAZ is modelled; the sticky flags are kept as written.
+                    if v & 0xffc0 != MXCSR_RESET {
+                        return Err(SimError::Unsupported { pc, what: format!("MXCSR mode {v:#x}") });
+                    }
+                    self.mxcsr = v;
+                    e.uop(Load, &addr_regs(&m), &[]).mem = Some(MemInfo { addr: a, size: s });
+                }
             }
             Op::Movs | Op::Stos | Op::Lods | Op::Cmps | Op::Scas => {
                 self.exec_string(i, pc, next, e);

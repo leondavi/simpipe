@@ -194,6 +194,12 @@ pub enum Op {
     Movmsk {
         dbl: bool,
     },
+    /// lfence (5) / mfence (6) / sfence (7): the 0F AE /reg number.
+    Fence(u8),
+    /// ldmxcsr (store=false) / stmxcsr (store=true) m32.
+    Mxcsr {
+        store: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -721,6 +727,19 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
     }
     i.len = c.p as u8;
     i.lock = pf.lock;
+    // LOCK is only valid on read-modify-write instructions with a memory
+    // destination; anything else raises #UD.
+    if pf.lock {
+        let lockable = match i.op {
+            Op::Alu(k) => k != 7,
+            Op::Inc | Op::Dec | Op::Not | Op::Neg | Op::Xchg | Op::Cmpxchg | Op::Xadd => true,
+            Op::Bt(k) => k != 0,
+            _ => false,
+        };
+        if !lockable || !i.dst.is_mem() {
+            return Err(ud(pc, bytes));
+        }
+    }
     if rip_rel {
         let next = pc.wrapping_add(i.len as u64) as i64;
         for o in [&mut i.dst, &mut i.src, &mut i.src2] {
@@ -1116,6 +1135,31 @@ fn decode_0f(
             i.size = vsize;
             i.dst = Operand::Reg(m.reg);
             i.src = m.rm_op;
+        }
+        0xae => {
+            let m = modrm(c, pf, false)?;
+            *rip_rel = m.rip_rel;
+            let reg_form = !m.rm_op.is_mem();
+            match (reg_form, pf.rep, pf.opsize, m.ext) {
+                (true, 0, false, 5..=7) => i = Inst::new(Op::Fence(m.ext)),
+                (false, 0, false, 2 | 3) => {
+                    i = Inst::new(Op::Mxcsr { store: m.ext == 3 });
+                    i.size = 4;
+                    if m.ext == 3 {
+                        i.dst = m.rm_op;
+                    } else {
+                        i.src = m.rm_op;
+                    }
+                }
+                // clflush / clflushopt: no architectural effect in this model.
+                (false, 0, _, 7) => i = Inst::new(Op::Nop),
+                (false, 0, false, ext) => {
+                    let what = ["fxsave", "fxrstor", "", "", "xsave", "xrstor", "xsaveopt", ""][ext as usize];
+                    return Err(unsupported(pc, what.into()));
+                }
+                (true, 1, _, 0..=3) => return Err(unsupported(pc, "rd/wr fs/gs base".into())),
+                _ => return Err(ud(pc, bytes)),
+            }
         }
         0xc8..=0xcf => {
             i = Inst::new(Op::Bswap);

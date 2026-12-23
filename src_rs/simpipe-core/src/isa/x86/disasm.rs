@@ -312,6 +312,9 @@ pub fn format(i: &Inst, pc: u64) -> String {
         Op::Movmsk { dbl } => {
             format!("movmskp{} {}, {}", if dbl { "d" } else { "s" }, opnd(&i.dst, 4), opnd(&i.src, 16))
         }
+        Op::Fence(k) => ["lfence", "mfence", "sfence"][(k as usize).saturating_sub(5).min(2)].into(),
+        Op::Mxcsr { store: true } => one("stmxcsr", &i.dst),
+        Op::Mxcsr { store: false } => one("ldmxcsr", &i.src),
     };
     format!("{lock}{rep}{body}")
 }
