@@ -180,7 +180,7 @@ struct MemOp {
 
 /// With `host_threads = 0`, launches on GPUs with at least this many SMs
 /// simulate the SMs in parallel.
-const AUTO_PARALLEL_MIN_SMS: usize = 8;
+const AUTO_PARALLEL_MIN_SMS: usize = 16;
 
 /// Read-only launch state shared by all SMs during a cycle.
 struct Ctx<'c> {
@@ -960,8 +960,10 @@ impl<'a> Engine<'a> {
     /// Host threads to use for `nsm` SMs.
     fn host_threads(&self, nsm: usize) -> usize {
         let n = match self.cfg.host_threads {
-            // Synchronizing every cycle only pays off with many SMs.
-            0 if nsm >= AUTO_PARALLEL_MIN_SMS => par::available_threads().min(nsm / 2),
+            // Threads synchronize every simulated cycle, which only pays off
+            // with several SMs per thread; beyond ~4 threads the sequential
+            // part (memory system, block dispatch) dominates.
+            0 if nsm >= AUTO_PARALLEL_MIN_SMS => (nsm / 8).clamp(2, 4).min(par::available_threads() / 2),
             0 => 1,
             n => n as usize,
         };
