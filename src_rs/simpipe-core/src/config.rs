@@ -185,6 +185,9 @@ pub struct InOrderConfig {
     /// Stage (cycles after issue) at which branches resolve.
     pub branch_resolve_stage: u32,
     pub mispredict_penalty: u32,
+    /// Store-buffer entries: a store holds one until its cache write
+    /// completes, and stores stall issue while all are busy.
+    pub store_buffer: u32,
     pub fus: Vec<FuPool>,
 }
 
@@ -203,6 +206,7 @@ impl Default for InOrderConfig {
             branch_prediction: true,
             branch_resolve_stage: 2,
             mispredict_penalty: 1,
+            store_buffer: 8,
             fus: default_fus(1, 1, 1, 1, 1),
         }
     }
@@ -470,6 +474,9 @@ pub fn preset(name: &str) -> Option<SimConfig> {
         "inorder-scalar" => {
             c.model = CoreModel::InOrder;
             c.inorder = InOrderConfig { fetch_width: 1, ..InOrderConfig::default() };
+            // Classic 5-stage pipeline: address in EX, data in MEM, forwarded
+            // to EX: a 2-cycle load-to-use (1 AGU cycle + 1-cycle L1D).
+            c.mem.l1d.hit_latency = 1;
             c.bpred.kind = DirKind::Bimodal;
             c.mem.l3 = None;
             c.mem.l2.as_mut().unwrap().size_kb = 256;
@@ -484,6 +491,9 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(2, 1, 1, 1, 1),
                 ..InOrderConfig::default()
             };
+            // Cortex-A55 / SiFive U74 class: 3-cycle load-to-use
+            // (1 AGU cycle + 2-cycle L1D).
+            c.mem.l1d.hit_latency = 2;
             c.bpred.kind = DirKind::Gshare;
             c.mem.l3 = None;
         }
@@ -502,6 +512,7 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 branch_prediction: false,
                 branch_resolve_stage: 3,
                 mispredict_penalty: 0,
+                store_buffer: 8,
                 fus: default_fus(1, 1, 1, 1, 1),
             };
             c.bpred.kind = DirKind::StaticNotTaken;
@@ -514,10 +525,15 @@ pub fn preset(name: &str) -> Option<SimConfig> {
 
 impl SimConfig {
     pub fn from_json(s: &str) -> SimResult<Self> {
-        serde_json::from_str(s).map_err(|e| SimError::Config(e.to_string()))
+        let v: Value = serde_json::from_str(s).map_err(|e| SimError::Config(e.to_string()))?;
+        reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
+        serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
     pub fn from_toml(s: &str) -> SimResult<Self> {
-        toml::from_str(s).map_err(|e| SimError::Config(e.to_string()))
+        let t: toml::Value = toml::from_str(s).map_err(|e| SimError::Config(e.to_string()))?;
+        let v = serde_json::to_value(t).map_err(|e| SimError::Config(e.to_string()))?;
+        reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
+        serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap()
@@ -544,6 +560,7 @@ impl SimConfig {
         let base_name = v.get("preset").and_then(|p| p.as_str()).unwrap_or("ooo-medium").to_string();
         let base = preset(&base_name).ok_or_else(|| SimError::Config(format!("unknown preset `{base_name}`")))?;
         let mut tree = serde_json::to_value(&base).unwrap();
+        reject_unknown_keys(&v, &tree)?;
         merge(&mut tree, &v);
         if let Some(o) = tree.as_object_mut() {
             o.remove("preset");
@@ -614,28 +631,246 @@ impl SimConfig {
         Some(node.clone())
     }
 
+    /// Check every parameter and report all problems at once, each with its
+    /// dotted path, instead of silently clamping degenerate values.
     pub fn validate(&self) -> SimResult<()> {
+        let mut errs: Vec<String> = Vec::new();
+        let mut need = |ok: bool, msg: String| {
+            if !ok {
+                errs.push(msg);
+            }
+        };
+        need(self.cores >= 1, "cores must be >= 1".into());
+        need(self.freq_ghz.is_finite() && self.freq_ghz > 0.0, format!("freq_ghz must be > 0 (got {})", self.freq_ghz));
         let o = &self.ooo;
-        let bad = |m: &str| Err(SimError::Config(m.to_string()));
-        if self.cores == 0 {
-            return bad("cores must be >= 1");
+        for (k, v) in [
+            ("fetch_width", o.fetch_width),
+            ("rename_width", o.rename_width),
+            ("issue_width", o.issue_width),
+            ("commit_width", o.commit_width),
+            ("iq_size", o.iq_size),
+            ("lq_size", o.lq_size),
+            ("sq_size", o.sq_size),
+            ("store_buffer", o.store_buffer),
+            ("max_taken_per_cycle", o.max_taken_per_cycle),
+        ] {
+            need(v >= 1, format!("ooo.{k} must be >= 1"));
         }
-        if o.fetch_width == 0 || o.rename_width == 0 || o.issue_width == 0 || o.commit_width == 0 {
-            return bad("ooo widths must be >= 1");
-        }
-        if o.rob_size < o.rename_width || o.iq_size == 0 || o.lq_size == 0 || o.sq_size == 0 {
-            return bad("ooo window sizes too small");
-        }
-        if o.int_phys_regs <= 32 || o.fp_phys_regs <= 32 {
-            return bad("physical register files must exceed the architectural registers \
-                 (int_phys_regs > 32 and fp_phys_regs > 32; RISC-V reserves 31/32, x86 17/16)");
-        }
+        need(o.fetch_buffer >= o.fetch_width, "ooo.fetch_buffer must be >= ooo.fetch_width".into());
+        need(o.rob_size >= o.rename_width.max(1), "ooo.rob_size must be >= ooo.rename_width".into());
+        need(
+            o.fetch_block_bytes >= 4 && o.fetch_block_bytes.is_power_of_two(),
+            format!("ooo.fetch_block_bytes must be a power of two >= 4 (got {})", o.fetch_block_bytes),
+        );
+        need(
+            o.int_phys_regs > 32 && o.fp_phys_regs > 32,
+            "ooo.int_phys_regs and ooo.fp_phys_regs must exceed the architectural registers (> 32; \
+             RISC-V reserves 31/32, x86 17/16)"
+                .into(),
+        );
+        check_fus("ooo.fus", &o.fus, &mut errs);
         let i = &self.inorder;
-        if i.threads == 0 || i.issue_width == 0 || i.fetch_width == 0 || i.fetch_queue == 0 {
-            return bad("inorder threads/widths/queue must be >= 1");
+        for (k, v) in [
+            ("threads", i.threads),
+            ("fetch_width", i.fetch_width),
+            ("issue_width", i.issue_width),
+            ("execute_stages", i.execute_stages),
+        ] {
+            if v == 0 {
+                errs.push(format!("inorder.{k} must be >= 1"));
+            }
         }
-        Ok(())
+        if i.store_buffer == 0 {
+            errs.push("inorder.store_buffer must be >= 1".into());
+        }
+        if i.fetch_queue < i.fetch_width.max(1) {
+            errs.push("inorder.fetch_queue must be >= inorder.fetch_width (fetch could never proceed)".into());
+        }
+        check_fus("inorder.fus", &i.fus, &mut errs);
+        let b = &self.bpred;
+        for (k, v, lo, hi) in [
+            ("table_bits", b.table_bits, 1, 24),
+            ("history_bits", b.history_bits, 1, 63),
+            ("indirect_bits", b.indirect_bits, 2, 20),
+            ("tage_tables", b.tage_tables, 1, 16),
+            ("tage_table_bits", b.tage_table_bits, 1, 24),
+            ("tage_tag_bits", b.tage_tag_bits, 4, 16),
+            ("btb_assoc", b.btb_assoc, 1, 64),
+            ("ras_entries", b.ras_entries, 1, 1 << 16),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                errs.push(format!("bpred.{k} must be in {lo}..={hi} (got {v})"));
+            }
+        }
+        if b.btb_entries < b.btb_assoc.max(1) {
+            errs.push(format!("bpred.btb_entries must be >= bpred.btb_assoc (got {})", b.btb_entries));
+        }
+        let m = &self.mem;
+        check_cache("mem.l1i", &m.l1i, &mut errs);
+        check_cache("mem.l1d", &m.l1d, &mut errs);
+        if let Some(c) = &m.l2 {
+            check_cache("mem.l2", c, &mut errs);
+        }
+        if let Some(c) = &m.l3 {
+            check_cache("mem.l3", c, &mut errs);
+        }
+        check_dram("mem.dram", &m.dram, &mut errs);
+        let sp = &self.sim.sampling;
+        if sp.unit_insts == 0 {
+            errs.push("sim.sampling.unit_insts must be >= 1".into());
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(SimError::Config(errs.join("; ")))
+        }
     }
+}
+
+fn check_fus(path: &str, fus: &[FuPool], errs: &mut Vec<String>) {
+    if fus.is_empty() {
+        errs.push(format!("{path} must define at least one functional-unit pool"));
+    }
+    for (k, p) in fus.iter().enumerate() {
+        if p.count == 0 {
+            errs.push(format!("{path}.{k}.count ({}) must be >= 1", p.name));
+        }
+        if p.ops.is_empty() {
+            errs.push(format!("{path}.{k}.ops ({}) must list at least one op class", p.name));
+        }
+        for (j, op) in p.ops.iter().enumerate() {
+            if op.latency == 0 {
+                errs.push(format!("{path}.{k}.ops.{j}.latency ({} {}) must be >= 1", p.name, op.class));
+            }
+        }
+    }
+}
+
+/// Validate one cache level (shared with the GPU configuration).
+pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
+    if c.size_kb == 0 {
+        errs.push(format!("{path}.size_kb must be >= 1"));
+    }
+    if c.assoc == 0 {
+        errs.push(format!("{path}.assoc must be >= 1"));
+    }
+    if c.line_bytes < 4 || !c.line_bytes.is_power_of_two() {
+        errs.push(format!("{path}.line_bytes must be a power of two >= 4 (got {})", c.line_bytes));
+    }
+    if c.size_kb > 0 && c.assoc > 0 && (c.size_kb as u64 * 1024) < c.assoc as u64 * c.line_bytes.max(1) as u64 {
+        errs.push(format!("{path}: size_kb too small for assoc x line_bytes (less than one set)"));
+    }
+    if c.mshrs == 0 {
+        errs.push(format!("{path}.mshrs must be >= 1"));
+    }
+    if c.ports == 0 {
+        errs.push(format!("{path}.ports must be >= 1"));
+    }
+    match c.prefetcher {
+        Prefetcher::None => {}
+        Prefetcher::NextLine { degree } if degree == 0 => {
+            errs.push(format!("{path}.prefetcher.degree must be >= 1"));
+        }
+        Prefetcher::Stride { degree, table } => {
+            if !(1..=8).contains(&degree) {
+                errs.push(format!(
+                    "{path}.prefetcher.degree must be in 1..=8 for the stride prefetcher (got {degree})"
+                ));
+            }
+            if table == 0 {
+                errs.push(format!("{path}.prefetcher.table must be >= 1"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate the DRAM model (shared with the GPU configuration).
+pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
+    for (k, v) in [("channels", d.channels), ("banks", d.banks), ("t_ccd", d.t_ccd), ("write_queue", d.write_queue)] {
+        if v == 0 {
+            errs.push(format!("{path}.{k} must be >= 1"));
+        }
+    }
+    if !(d.bytes_per_cycle.is_finite() && d.bytes_per_cycle >= 1.0) {
+        errs.push(format!("{path}.bytes_per_cycle must be >= 1 (got {})", d.bytes_per_cycle));
+    }
+    if d.interleave_bytes < 64 || !d.interleave_bytes.is_power_of_two() {
+        errs.push(format!("{path}.interleave_bytes must be a power of two >= 64 (got {})", d.interleave_bytes));
+    }
+    if d.row_bytes < d.interleave_bytes.max(64) || !d.row_bytes.is_power_of_two() {
+        errs.push(format!("{path}.row_bytes must be a power of two >= interleave_bytes (got {})", d.row_bytes));
+    }
+}
+
+/// Unknown keys would otherwise be ignored silently. Optional cache levels
+/// disabled in `base` are checked against the default ones.
+fn reject_unknown_keys(v: &Value, base: &Value) -> SimResult<()> {
+    let mut reference = base.clone();
+    let full = serde_json::to_value(SimConfig::default()).unwrap();
+    if let (Some(r), Some(f)) = (reference.pointer_mut("/mem"), full.pointer("/mem")) {
+        for lvl in ["l2", "l3"] {
+            if r.get(lvl).map(|x| x.is_null()).unwrap_or(false) {
+                r[lvl] = f[lvl].clone();
+            }
+        }
+    }
+    let mut errs = Vec::new();
+    check_keys(v, &reference, "", &mut errs);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(SimError::Config(errs.join("; ")))
+    }
+}
+
+/// Reject keys of a partial configuration that do not exist in `base`,
+/// suggesting the closest valid key.
+fn check_keys(partial: &Value, base: &Value, path: &str, errs: &mut Vec<String>) {
+    let (Value::Object(p), Value::Object(b)) = (partial, base) else {
+        if let (Value::Array(p), Value::Array(b)) = (partial, base) {
+            if let Some(proto) = b.first() {
+                for (i, v) in p.iter().enumerate() {
+                    check_keys(v, proto, &format!("{path}.{i}"), errs);
+                }
+            }
+        }
+        return;
+    };
+    // Internally tagged enums (`kind`) have per-variant fields.
+    if p.contains_key("kind") || b.contains_key("kind") {
+        return;
+    }
+    for (k, v) in p {
+        if path.is_empty() && k == "preset" {
+            continue;
+        }
+        let here = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+        match b.get(k) {
+            Some(bv) => check_keys(v, bv, &here, errs),
+            None => {
+                let near = b.keys().min_by_key(|c| edit_distance(c, k)).filter(|c| edit_distance(c, k) <= 3);
+                let at = if path.is_empty() { "the top level".to_string() } else { format!("`{path}`") };
+                let hint = near.map(|c| format!(", did you mean `{c}`?")).unwrap_or_default();
+                errs.push(format!("unknown key `{k}` in {at}{hint}"));
+            }
+        }
+    }
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for j in 0..b.len() {
+            let cur = row[j + 1];
+            row[j + 1] = if ca == b[j] { prev } else { 1 + prev.min(row[j]).min(row[j + 1]) };
+            prev = cur;
+        }
+    }
+    row[b.len()]
 }
 
 fn merge(dst: &mut Value, src: &Value) {
