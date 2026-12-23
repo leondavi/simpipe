@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenCL kernels | simpipe docs</title>
+<meta name="description" content="Write GPU kernels for simpipe in OpenCL C. Kernels are compiled with the open-source clang to SPIR-V and translated into simpipe&#x27;s SIMT ISA - no CUDA or vendor tools.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/guide/opencl.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="OpenCL kernels | simpipe docs">
+<meta property="og:description" content="Write GPU kernels for simpipe in OpenCL C. Kernels are compiled with the open-source clang to SPIR-V and translated into simpipe&#x27;s SIMT ISA - no CUDA or vendor tools.">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/site.css">
+<link rel="stylesheet" href="../assets/css/docs.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/docs.js" defer></script>
+</head>
+<body class="docs-body">
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol><symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol><symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></g></symbol><symbol id="i-tip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0012 3z"/></g></symbol><symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.01"/></g></symbol><symbol id="i-warning" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.2L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z"/><path d="M12 9.5v4.5M12 17.5v.01"/></g></symbol><symbol id="i-new" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l2.3 5.3L20 9l-4.3 3.9L17 19l-5-3-5 3 1.3-6.1L4 9l5.7-.7z"/></g></symbol><symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 006.4 0l3-3a4.5 4.5 0 00-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 00-6.4 0l-3 3a4.5 4.5 0 006.4 6.4l1-1"/></g></symbol><symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol><symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol><symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol><symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></g></symbol><symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol><symbol id="i-school" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9L12 4.5 21.5 9 12 13.5z"/><path d="M6.5 11v5c1.5 1.5 3.5 2.3 5.5 2.3s4-.8 5.5-2.3v-5M21.5 9v5"/></g></symbol><symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol></svg>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav nav--docs" id="top">
+  <div class="nav__inner nav__inner--wide">
+    <a class="brand" href="../index.html" aria-label="simpipe home"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/><rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg><span class="brand__name">simpipe</span><span class="brand__tag">docs</span></a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="true" class="is-active">Docs</a>
+      <a href="gpu-simt.html">GPU</a>
+      <a href="python.html">Python</a>
+      <a href="cite.html">Cite</a>
+    </nav>
+    <div class="search" data-search role="search">
+      <label class="sr-only" for="search-input">Search the docs</label>
+      <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" class="search__input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+      <kbd class="search__key" aria-hidden="true">/</kbd>
+      <div class="search__panel" id="search-results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="icon-btn" href="https://github.com/leondavi/simpipe" aria-label="simpipe on GitHub" title="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="docs-bar">
+  <button class="docs-bar__btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" data-sidebar-toggle>
+    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span>Guides</span>
+  </button>
+  <span class="docs-bar__here">GPU <span aria-hidden="true">/</span> OpenCL kernels</span>
+</div>
+
+<div class="docs">
+  <aside class="docs-sidebar" id="docs-sidebar" aria-label="Guides navigation">
+    <div class="docs-sidebar__head"><span>Guides</span>
+      <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html" aria-current="page">OpenCL kernels <span class="badge">New</span></a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul></nav>
+  </aside>
+  <div class="docs-scrim" data-sidebar-close hidden></div>
+
+  <main id="main" class="docs-main">
+    <article class="prose">
+      <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>GPU</li><li><span aria-current="page">OpenCL kernels</span></li></ol></nav>
+      <header class="prose__head">
+        <h1>OpenCL kernels <span class="badge badge--lg">New</span></h1>
+        <p class="lede">You can write simpipe GPU kernels in OpenCL C, the open, C-based kernel language. simpipe compiles them with the open-source clang to SPIR-V, the Khronos Group's open intermediate format, and translates the SPIR-V into its own SIMT ISA. No CUDA, no vendor driver and no GPU are needed.</p>
+      </header>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#how-it-works">How it works</a></li><li class="toc__l2"><a href="#setup">Setup</a></li><li class="toc__l2"><a href="#your-first-opencl-kernel">Your first OpenCL kernel</a></li><li class="toc__l2"><a href="#seeing-the-generated-simt">Seeing the generated SIMT</a></li><li class="toc__l2"><a href="#using-opencl-from-python">Using OpenCL from Python</a></li><li class="toc__l2"><a href="#parameter-mapping">Parameter mapping</a></li><li class="toc__l2"><a href="#supported-opencl-c">Supported OpenCL C</a></li><li class="toc__l2"><a href="#the-examples">The examples</a></li><li class="toc__l2"><a href="#simt-or-opencl-when-to-use-which">SIMT or OpenCL: when to use which</a></li></ul></nav>
+<aside class="callout callout--new" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-new"/></svg>This feature is new</p><p>OpenCL support is new in simpipe and is being completed right now. This page documents the agreed interface; details of the generated code may still change. Please report kernels that do not compile or translate as you expect on the <a href="https://github.com/leondavi/simpipe/issues" rel="noopener">issue tracker</a>.</p></aside>
+<h2 id="how-it-works">How it works<a class="anchor" href="#how-it-works" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<figure class="diagram">
+<svg viewBox="0 0 760 170" role="img" aria-labelledby="cl-t cl-d" class="archsvg">
+<title id="cl-t">From OpenCL C to the simulated GPU</title>
+<desc id="cl-d">An OpenCL C kernel (.cl) is compiled by open-source clang to SPIR-V (.spv), the Khronos open intermediate format. simpipe translates SPIR-V into SIMT assembly, assembles it with automatic reconvergence analysis, and runs it on the simulated GPU. Precompiled SPIR-V can enter directly at the second step.</desc>
+<rect x="1" y="40" width="130" height="70" rx="10" class="a-box a-box--soft"/>
+<text x="66" y="70" text-anchor="middle" class="a-t a-b">kernel.cl</text>
+<text x="66" y="90" text-anchor="middle" class="a-m">OpenCL C</text>
+<path d="M133 75H165" class="a-line"/><path d="M159 70l7 5-7 5" class="a-line"/>
+<rect x="168" y="40" width="130" height="70" rx="10" class="a-box"/>
+<text x="233" y="70" text-anchor="middle" class="a-t a-b">clang</text>
+<text x="233" y="90" text-anchor="middle" class="a-m">open source</text>
+<path d="M300 75H332" class="a-line"/><path d="M326 70l7 5-7 5" class="a-line"/>
+<rect x="335" y="40" width="130" height="70" rx="10" class="a-box"/>
+<text x="400" y="70" text-anchor="middle" class="a-t a-b">SPIR-V</text>
+<text x="400" y="90" text-anchor="middle" class="a-m">Khronos, open</text>
+<path d="M467 75H499" class="a-line"/><path d="M493 70l7 5-7 5" class="a-line"/>
+<rect x="502" y="40" width="120" height="70" rx="10" class="a-box a-box--acc"/>
+<text x="562" y="70" text-anchor="middle" class="a-t a-b">SIMT</text>
+<text x="562" y="90" text-anchor="middle" class="a-m">translated</text>
+<path d="M624 75H656" class="a-line"/><path d="M650 70l7 5-7 5" class="a-line"/>
+<rect x="659" y="40" width="100" height="70" rx="10" class="a-box a-box--gpu"/>
+<text x="709" y="70" text-anchor="middle" class="a-t a-b">GPU</text>
+<text x="709" y="90" text-anchor="middle" class="a-m">model</text>
+<text x="400" y="140" text-anchor="middle" class="a-m">kernel.spv (precompiled) enters here</text>
+<path d="M400 128V114" class="a-line"/><path d="M395 119l5-7 5 7" class="a-line"/>
+<text x="233" y="28" text-anchor="middle" class="a-m">step 1: compile</text>
+<text x="562" y="28" text-anchor="middle" class="a-m">step 2: translate and run</text>
+</svg>
+<figcaption>Everything in the chain is open: OpenCL C and SPIR-V are Khronos standards, clang is open source, and the SIMT ISA is documented.</figcaption>
+</figure>
+<ol><li><strong>Compile.</strong> simpipe runs clang with the <code>spirv64</code> target to turn your OpenCL C kernel into a SPIR-V module.</li><li><strong>Translate.</strong> simpipe reads the SPIR-V and emits an equivalent kernel in its SIMT assembly language.</li><li><strong>Assemble and run.</strong> The SIMT assembler computes reconvergence points and the kernel runs on the GPU model exactly like a hand-written <code>.simt</code> kernel, with the same statistics.</li></ol>
+<aside class="callout callout--note" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>What is SPIR-V?</p><p>SPIR-V is a binary intermediate language for GPU programs, defined by the Khronos Group (the consortium behind OpenCL and Vulkan). Compilers translate kernels written in high-level languages into SPIR-V, and drivers or tools translate SPIR-V into the instructions of a specific GPU. The "SPIR-V front end" of simpipe is exactly that last step, for simpipe's own GPU.</p></aside>
+<h2 id="setup">Setup<a class="anchor" href="#setup" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>simpipe needs a clang that can produce SPIR-V. The simplest way to get one on any platform is the <code>ziglang</code> Python package, which bundles a full clang:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>pip install ziglang</code></pre></div>
+<p>simpipe finds it automatically (it runs <code>python3 -m ziglang clang</code>). It looks for a compiler in this order, and the first match wins:</p>
+<ol><li>the <code>SIMPIPE_CLANG</code> environment variable: a clang executable, or a command such as <code>python3 -m ziglang clang</code>;</li><li><code>clang</code> on your <code>PATH</code>, if it can target SPIR-V;</li><li><code>zig clang</code>, if <code>zig</code> is on your <code>PATH</code>;</li><li><code>python3 -m ziglang clang</code>.</li></ol>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>export SIMPIPE_CLANG=/opt/llvm/bin/clang        <span class="c"># any clang built with the SPIR-V target</span></code></pre></div>
+<aside class="callout callout--warning" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>Apple's clang has no SPIR-V target</p><p>The <code>clang</code> that ships with Xcode on macOS cannot produce SPIR-V. simpipe skips it and uses zig instead, so on a Mac <code>pip install ziglang</code> is all you need. On Linux, an LLVM release from your distribution or llvm.org works as well.</p></aside>
+<p>Already have a <code>.spv</code> file? Precompiled SPIR-V needs no compiler at all.</p>
+<h2 id="your-first-opencl-kernel">Your first OpenCL kernel<a class="anchor" href="#your-first-opencl-kernel" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>This is <code>examples/gpu/opencl/vector_add.cl</code>:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">vector_add.cl</span><button class="copy-btn" type="button" aria-label="Copy vector_add.cl snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="c">// vector_add.cl -- c[i] = a[i] + b[i]</span>
+<span class="c">// The OpenCL &quot;hello world&quot;. Each work-item handles one element.</span>
+<span class="k">__kernel</span> <span class="k">void</span> vector_add(<span class="k">__global</span> <span class="k">const</span> <span class="k">float</span> *a, <span class="k">__global</span> <span class="k">const</span> <span class="k">float</span> *b,
+                         <span class="k">__global</span> <span class="k">float</span> *c, <span class="k">int</span> n) {
+    <span class="k">int</span> i = <span class="f">get_global_id</span>(0);
+    <span class="k">if</span> (i &lt; n)
+        c[i] = a[i] + b[i];
+}</code></pre></div>
+<p>Launch it exactly like a SIMT kernel. The buffers map to the <code>__global</code> pointer parameters in order, and the scalar to <code>n</code>:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024</code></pre></div>
+<div class="code"><div class="code__bar"><span class="code__lang">text</span><button class="copy-btn" type="button" aria-label="Copy text snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
+cycles 767  warp-insts 480  IPC 0.626  SIMD eff 100.0%
+occupancy achieved 24.1% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
+issue slots: issued 7.8% scoreboard 1.8% memory 79.3% pipeline 3.8% barrier 0.0% idle 1.0% drained 6.3%
+
+buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
+buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
+buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]</code></pre></div>
+<p><code>buffer 2</code> holds <code>a + b</code>. The output has the same form as for <code>.simt</code> kernels: cycles, IPC, SIMD efficiency, occupancy and its limiter, coalescing, cache statistics, the issue-slot breakdown and the first elements of each buffer. The <a href="gpu-simt.html">GPU guide</a> explains every number.</p>
+<p>In OpenCL terms, <code>--grid</code> is the number of <strong>work-groups</strong> and <code>--block</code> the <strong>work-group size</strong> (the local size); the global size is their product.</p>
+<h2 id="seeing-the-generated-simt">Seeing the generated SIMT<a class="anchor" href="#seeing-the-generated-simt" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p><code>simpipe opencl</code> shows what the GPU will run:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe opencl examples/gpu/opencl/vector_add.cl                 <span class="c"># print the SIMT assembly</span>
+simpipe opencl examples/gpu/opencl/vector_add.cl -o vector_add.simt
+simpipe opencl examples/gpu/opencl/vector_add.cl --listing       <span class="c"># assembled listing with reconvergence points</span>
+simpipe opencl kernels.cl --kernel matmul_tiled                  <span class="c"># pick one kernel from a file</span></code></pre></div>
+<p>For <code>vector_add</code>, the translation looks like this. It is <strong>illustrative</strong>: the exact registers, block labels and instruction choices depend on the clang version and on the translator, which is still evolving.</p>
+<div class="code"><div class="code__bar"><span class="code__lang">vector_add.simt (generated, illustrative)</span><button class="copy-btn" type="button" aria-label="Copy vector_add.simt (generated, illustrative) snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="c">// Generated by simpipe from SPIR-V (OpenCL C kernel `vector_add`).</span>
+<span class="c">// Parameters (ld.param index):</span>
+<span class="c">//   [0] __global float*</span>
+<span class="c">//   [1] __global float*</span>
+<span class="c">//   [2] __global float*</span>
+<span class="c">//   [3] int</span>
+<span class="k">.kernel</span> vector_add
+<span class="lbl">BB0:</span>
+    ld.param r0, [0]
+    ld.param r1, [1]
+    ld.param r2, [2]
+    ld.param r3, [3]
+    mad.lo.u32 r4, <span class="f">%ctaid.x</span>, <span class="f">%ntid.x</span>, <span class="f">%tid.x</span>    <span class="c">// get_global_id(0)</span>
+    setp.gt.s32 p7, r3, r4                      <span class="c">// i &lt; n</span>
+    <span class="s">@!p7</span> bra BB2
+<span class="lbl">BB1:</span>
+    mad.lo.u32 r0, r4, 4, r0                    <span class="c">// &amp;a[i]</span>
+    ld.global.f32 r0, [r0]
+    mad.lo.u32 r1, r4, 4, r1                    <span class="c">// &amp;b[i]</span>
+    ld.global.f32 r1, [r1]
+    add.f32 r0, r0, r1
+    mad.lo.u32 r1, r4, 4, r2                    <span class="c">// &amp;c[i]</span>
+    st.global.f32 [r1], r0
+<span class="lbl">BB2:</span>
+    exit</code></pre></div>
+<p>Compare it with the hand-written <a href="gpu-simt.html#your-first-kernel-vector-add"><code>vector_add.simt</code></a>: the structure is the same. Each SPIR-V basic block becomes a labelled block, <code>get_global_id(0)</code> becomes one <code>mad</code>, and the <code>if</code> becomes a guarded branch whose reconvergence point (<code>BB2</code>) the assembler computes. You can save the output with <code>-o</code>, edit it by hand, and run the <code>.simt</code> file: a good way to learn what a compiler does.</p>
+<h2 id="using-opencl-from-python">Using OpenCL from Python<a class="anchor" href="#using-opencl-from-python" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> gpu
+
+src = <span class="f">open</span>(<span class="s">&quot;examples/gpu/opencl/vector_add.cl&quot;</span>).read()
+k = gpu.Kernel.from_opencl(src)                 <span class="c"># or name=&quot;vector_add&quot; to pick one kernel</span>
+<span class="f">print</span>(k.simt_source)                            <span class="c"># the generated SIMT assembly</span>
+
+dev = gpu.Device(<span class="s">&quot;edu-small&quot;</span>)
+a = dev.array([<span class="f">float</span>(i) <span class="k">for</span> i <span class="k">in</span> <span class="f">range</span>(1024)], <span class="s">&quot;f32&quot;</span>)
+b = dev.array([1.0] * 1024, <span class="s">&quot;f32&quot;</span>)
+c = dev.zeros(1024, <span class="s">&quot;f32&quot;</span>)
+st = dev.launch(k, grid=4, block=256, args=[a, b, c, 1024])
+<span class="f">print</span>(st.cycles, c.read(4))</code></pre></div>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">API</th><th scope="col">What it does</th></tr></thead><tbody><tr><td data-label="API"><code>gpu.Kernel.from_opencl(source, name=None)</code></td><td data-label="What it does">Compile OpenCL C source text; <code>name</code> selects a kernel when the source defines several</td></tr><tr><td data-label="API"><code>gpu.Kernel.from_spirv(data, name=None)</code></td><td data-label="What it does">Translate a SPIR-V module given as bytes</td></tr><tr><td data-label="API"><code>gpu.Kernel.from_file(path)</code></td><td data-label="What it does">Load <code>.simt</code>, <code>.cl</code> or <code>.spv</code>, chosen by the file extension</td></tr><tr><td data-label="API"><code>kernel.simt_source</code></td><td data-label="What it does">The SIMT assembly the kernel was assembled from</td></tr></tbody></table></div>
+<p>In Python, arguments are passed in the kernel's parameter order and can be mixed freely: buffers for <code>__global</code> pointers, <code>int</code> for integer parameters, <code>float</code> for <code>float</code> parameters. That makes kernels such as <code>saxpy.cl</code>, whose parameters start with scalars (<code>int n, float a, __global const float *x, __global float *y</code>), easy to launch:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>k = gpu.Kernel.from_file(<span class="s">&quot;examples/gpu/opencl/saxpy.cl&quot;</span>)
+st = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])</code></pre></div>
+<h2 id="parameter-mapping">Parameter mapping<a class="anchor" href="#parameter-mapping" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">OpenCL parameter</th><th scope="col">Pass</th><th scope="col">CLI</th><th scope="col">Python</th></tr></thead><tbody><tr><td data-label="OpenCL parameter"><code>__global T *p</code></td><td data-label="Pass">A device buffer</td><td data-label="CLI"><code>--buffer TYPE:COUNT:INIT</code></td><td data-label="Python">a <code>Buffer</code> from <code>dev.array</code> or <code>dev.zeros</code></td></tr><tr><td data-label="OpenCL parameter"><code>int</code>, <code>uint</code></td><td data-label="Pass">A 32-bit integer</td><td data-label="CLI"><code>--scalar 1024</code></td><td data-label="Python"><code>int</code></td></tr><tr><td data-label="OpenCL parameter"><code>float</code></td><td data-label="Pass">A 32-bit float</td><td data-label="CLI"><code>--scalar 2.0</code> (with a decimal point)</td><td data-label="Python"><code>float</code></td></tr><tr><td data-label="OpenCL parameter"><code>__local T *p</code></td><td data-label="Pass">Not supported as a parameter: declare <code>__local</code> arrays inside the kernel</td><td data-label="CLI"></td><td data-label="Python"></td></tr></tbody></table></div>
+<p>On the command line, the parameter list is built as all buffers first, then all scalars, in the order given. Write kernels with pointer parameters first (like <code>vector_add.cl</code>), or use Python for any other order.</p>
+<h2 id="supported-opencl-c">Supported OpenCL C<a class="anchor" href="#supported-opencl-c" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Supported</th><th scope="col"></th></tr></thead><tbody><tr><td data-label="Supported">Work-item functions</td><td data-label=""><code>get_global_id</code>, <code>get_local_id</code>, <code>get_group_id</code>, <code>get_local_size</code>, <code>get_num_groups</code>, <code>get_global_size</code></td></tr><tr><td data-label="Supported">Types</td><td data-label=""><code>int</code>, <code>uint</code>, <code>float</code>, and narrower integers in memory (<code>char</code>, <code>uchar</code>, <code>short</code>, <code>ushort</code>)</td></tr><tr><td data-label="Supported">Arithmetic</td><td data-label="">Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions</td></tr><tr><td data-label="Supported">Math builtins</td><td data-label=""><code>fabs</code>, <code>fmin</code>, <code>fmax</code>, <code>sqrt</code>, <code>rsqrt</code>, <code>sin</code>, <code>cos</code>, <code>exp</code>, <code>log</code>, <code>mad</code>, <code>fma</code></td></tr><tr><td data-label="Supported">Control flow</td><td data-label=""><code>if</code>/<code>else</code>, loops, <code>break</code>, <code>continue</code></td></tr><tr><td data-label="Supported">Memory</td><td data-label=""><code>__global</code> buffers and <code>__local</code> arrays declared inside the kernel; private scalar variables live in registers</td></tr><tr><td data-label="Supported">Synchronization</td><td data-label=""><code>barrier(CLK_LOCAL_MEM_FENCE)</code> and <code>barrier(CLK_GLOBAL_MEM_FENCE)</code></td></tr><tr><td data-label="Supported">Atomics</td><td data-label=""><code>atomic_add</code>, <code>atomic_sub</code>, <code>atomic_inc</code>, <code>atomic_dec</code>, <code>atomic_min</code>, <code>atomic_max</code>, <code>atomic_xchg</code>, <code>atomic_cmpxchg</code> on <code>__global</code> and <code>__local</code> 32-bit integers</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Not supported</th><th scope="col">Why</th></tr></thead><tbody><tr><td data-label="Not supported"><code>double</code></td><td data-label="Why">The SIMT ISA has 32-bit registers only</td></tr><tr><td data-label="Not supported">64-bit integer arithmetic (<code>long</code>, <code>ulong</code>)</td><td data-label="Why">Same reason. Pointers are 32-bit device addresses</td></tr><tr><td data-label="Not supported">Images and samplers</td><td data-label="Why">The GPU model has no texture units</td></tr><tr><td data-label="Not supported"><code>printf</code></td><td data-label="Why">No device-side output; read results from buffers instead</td></tr><tr><td data-label="Not supported">Private arrays, <code>__constant</code> program-scope data</td><td data-label="Why">Use <code>__local</code> memory or registers, and pass constants as a <code>__global</code> buffer</td></tr></tbody></table></div>
+<p>When a kernel uses something outside the subset, the translator stops with an error that names the unsupported operation.</p>
+<h2 id="the-examples">The examples<a class="anchor" href="#the-examples" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">File</th><th scope="col">What it shows</th></tr></thead><tbody><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/vector_add.cl" rel="noopener"><code>vector_add.cl</code></a></td><td data-label="What it shows">The OpenCL "hello world" (with a precompiled <code>vector_add.spv</code>)</td></tr><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/saxpy.cl" rel="noopener"><code>saxpy.cl</code></a></td><td data-label="What it shows">A memory-bound kernel with scalar parameters first</td></tr><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/reduce_local.cl" rel="noopener"><code>reduce_local.cl</code></a></td><td data-label="What it shows"><code>__local</code> memory, <code>barrier()</code>, a tree reduction</td></tr><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/histogram.cl" rel="noopener"><code>histogram.cl</code></a></td><td data-label="What it shows">Byte data and <code>atomic_inc</code> contention</td></tr><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/divergence.cl" rel="noopener"><code>divergence.cl</code></a></td><td data-label="What it shows"><code>if</code>/<code>else</code> with loops on both paths: divergence and reconvergence</td></tr><tr><td data-label="File"><a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/matmul_tiled.cl" rel="noopener"><code>matmul_tiled.cl</code></a></td><td data-label="What it shows">Tiled and naive matrix multiplication in one file; select with <code>--kernel</code></td></tr></tbody></table></div>
+<p>For the 2-D matrix kernels, launch a 2-D grid, for example <code>--grid 4,4 --block 16,16</code> for 64 x 64 matrices.</p>
+<h2 id="simt-or-opencl-when-to-use-which">SIMT or OpenCL: when to use which<a class="anchor" href="#simt-or-opencl-when-to-use-which" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Both run on the same GPU model and produce the same statistics. Choose by what you want to learn or measure.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Use <code>.simt</code> when</th><th scope="col">Use OpenCL C when</th></tr></thead><tbody><tr><td data-label="Use .simt when">You are learning how a GPU executes: warps, predicates, the SIMT stack</td><td data-label="Use OpenCL C when">You want to write kernels quickly, in a familiar C-like language</td></tr><tr><td data-label="Use .simt when">You want exact control over every instruction and register</td><td data-label="Use OpenCL C when">You want to run existing OpenCL kernels, or compare against code written for other GPUs</td></tr><tr><td data-label="Use .simt when">You are studying an instruction-level effect (bank conflicts, a shuffle pattern)</td><td data-label="Use OpenCL C when">You are teaching parallel algorithms rather than assembly</td></tr><tr><td data-label="Use .simt when">You want the smallest, most readable listing for a lecture slide</td><td data-label="Use OpenCL C when">You want the compiler to handle address arithmetic and loops</td></tr></tbody></table></div>
+<p>A productive workflow combines them: write the kernel in OpenCL C, look at the generated SIMT with <code>simpipe opencl</code>, and hand-tune the <code>.simt</code> version where the statistics show a problem. The <a href="gpu-simt.html">GPU programming guide</a> explains what to look for.</p>
+      <footer class="prose__foot">
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/opencl.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: OpenCL kernels"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
+      </footer>
+      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="gpu-simt.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>GPU programming with SIMT</span></a><a class="pager__link pager__next" href="teaching.html" rel="next"><small>Next</small><span>Teaching with simpipe<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></span></a></nav>
+    </article>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#how-it-works">How it works</a></li><li class="toc__l2"><a href="#setup">Setup</a></li><li class="toc__l2"><a href="#your-first-opencl-kernel">Your first OpenCL kernel</a></li><li class="toc__l2"><a href="#seeing-the-generated-simt">Seeing the generated SIMT</a></li><li class="toc__l2"><a href="#using-opencl-from-python">Using OpenCL from Python</a></li><li class="toc__l2"><a href="#parameter-mapping">Parameter mapping</a></li><li class="toc__l2"><a href="#supported-opencl-c">Supported OpenCL C</a></li><li class="toc__l2"><a href="#the-examples">The examples</a></li><li class="toc__l2"><a href="#simt-or-opencl-when-to-use-which">SIMT or OpenCL: when to use which</a></li></ul></nav></aside>
+</div>
+
+<footer class="docs-footer">
+  <div class="docs-footer__inner">
+    <p>simpipe is created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.
+    Co-author: <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model.
+    Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license. <a href="cite.html">Cite simpipe</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

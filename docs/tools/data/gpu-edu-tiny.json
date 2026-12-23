@@ -1,0 +1,84 @@
+{
+  "name": "edu-tiny",
+  "num_sms": 1,
+  "warp_size": 8,
+  "max_warps_per_sm": 32,
+  "max_blocks_per_sm": 4,
+  "regs_per_sm": 8192,
+  "reg_alloc_granularity": 8,
+  "max_regs_per_thread": 255,
+  "shared_mem_per_sm": 16384,
+  "schedulers_per_sm": 1,
+  "issue_width": 1,
+  "scheduler": "lrr",
+  "two_level_active": 8,
+  "alu": {
+    "units": 1,
+    "lanes": 8,
+    "latency": 4
+  },
+  "sfu": {
+    "units": 1,
+    "lanes": 2,
+    "latency": 16
+  },
+  "ldst": {
+    "units": 1,
+    "lanes": 8,
+    "latency": 1
+  },
+  "int_div_latency": 40,
+  "shfl_latency": 6,
+  "shared_latency": 24,
+  "shared_banks": 8,
+  "shared_bank_bytes": 4,
+  "sector_bytes": 32,
+  "atomic_serialize_cycles": 4,
+  "block_launch_latency": 10,
+  "l1": {
+    "name": "l1d",
+    "size_kb": 8,
+    "assoc": 4,
+    "line_bytes": 32,
+    "hit_latency": 20,
+    "mshrs": 32,
+    "ports": 4,
+    "replacement": "lru",
+    "prefetcher": {
+      "kind": "none"
+    },
+    "write_miss": "no_allocate"
+  },
+  "l2": {
+    "name": "l2",
+    "size_kb": 64,
+    "assoc": 16,
+    "line_bytes": 32,
+    "hit_latency": 80,
+    "mshrs": 64,
+    "ports": 4,
+    "replacement": "lru",
+    "prefetcher": {
+      "kind": "none"
+    },
+    "write_miss": "validate"
+  },
+  "dram": {
+    "t_cas": 40,
+    "t_rcd": 40,
+    "t_rp": 40,
+    "t_ras": 60,
+    "t_rrd": 8,
+    "t_faw": 40,
+    "t_ccd": 4,
+    "banks": 16,
+    "row_bytes": 2048,
+    "bytes_per_cycle": 16.0,
+    "channels": 1,
+    "interleave_bytes": 256,
+    "overhead": 80,
+    "write_queue": 64
+  },
+  "timeline_interval": 0,
+  "max_cycles": 0
+}

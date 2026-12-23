@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Citing and credits | simpipe docs</title>
+<meta name="description" content="How to cite simpipe (BibTeX, APA and CITATION.cff), who develops it, and the licenses of simpipe and the bundled benchmarks.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/guide/cite.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Citing and credits | simpipe docs">
+<meta property="og:description" content="How to cite simpipe (BibTeX, APA and CITATION.cff), who develops it, and the licenses of simpipe and the bundled benchmarks.">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/site.css">
+<link rel="stylesheet" href="../assets/css/docs.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/docs.js" defer></script>
+</head>
+<body class="docs-body">
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol><symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol><symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></g></symbol><symbol id="i-tip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0012 3z"/></g></symbol><symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.01"/></g></symbol><symbol id="i-warning" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.2L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z"/><path d="M12 9.5v4.5M12 17.5v.01"/></g></symbol><symbol id="i-new" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l2.3 5.3L20 9l-4.3 3.9L17 19l-5-3-5 3 1.3-6.1L4 9l5.7-.7z"/></g></symbol><symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 006.4 0l3-3a4.5 4.5 0 00-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 00-6.4 0l-3 3a4.5 4.5 0 006.4 6.4l1-1"/></g></symbol><symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol><symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol><symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol><symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></g></symbol><symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol><symbol id="i-school" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9L12 4.5 21.5 9 12 13.5z"/><path d="M6.5 11v5c1.5 1.5 3.5 2.3 5.5 2.3s4-.8 5.5-2.3v-5M21.5 9v5"/></g></symbol><symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol></svg>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav nav--docs" id="top">
+  <div class="nav__inner nav__inner--wide">
+    <a class="brand" href="../index.html" aria-label="simpipe home"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/><rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg><span class="brand__name">simpipe</span><span class="brand__tag">docs</span></a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="true" class="is-active">Docs</a>
+      <a href="gpu-simt.html">GPU</a>
+      <a href="python.html">Python</a>
+      <a href="cite.html">Cite</a>
+    </nav>
+    <div class="search" data-search role="search">
+      <label class="sr-only" for="search-input">Search the docs</label>
+      <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" class="search__input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+      <kbd class="search__key" aria-hidden="true">/</kbd>
+      <div class="search__panel" id="search-results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="icon-btn" href="https://github.com/leondavi/simpipe" aria-label="simpipe on GitHub" title="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="docs-bar">
+  <button class="docs-bar__btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" data-sidebar-toggle>
+    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span>Guides</span>
+  </button>
+  <span class="docs-bar__here">Reference <span aria-hidden="true">/</span> Citing and credits</span>
+</div>
+
+<div class="docs">
+  <aside class="docs-sidebar" id="docs-sidebar" aria-label="Guides navigation">
+    <div class="docs-sidebar__head"><span>Guides</span>
+      <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html" aria-current="page">Citing and credits</a></li></ul></nav>
+  </aside>
+  <div class="docs-scrim" data-sidebar-close hidden></div>
+
+  <main id="main" class="docs-main">
+    <article class="prose">
+      <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Reference</li><li><span aria-current="page">Citing and credits</span></li></ol></nav>
+      <header class="prose__head">
+        <h1>Citing and credits</h1>
+        <p class="lede">If simpipe helps your research or teaching, please cite it. A citation helps others find the tool and supports its continued development.</p>
+      </header>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav>
+<h2 id="bibtex">BibTeX<a class="anchor" href="#bibtex" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<div class="code"><div class="code__bar"><span class="code__lang">BibTeX</span><button class="copy-btn" type="button" aria-label="Copy BibTeX snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">@software</span>{leon_simpipe_2026,
+  author    = <span class="s">{Leon, David and Eni, Yossi}</span>,
+  title     = <span class="s">{simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator}</span>,
+  year      = <span class="s">{2026}</span>,
+  version   = <span class="s">{2.0.0}</span>,
+  url       = <span class="s">{https://github.com/leondavi/simpipe}</span>,
+  license   = <span class="s">{GPL-3.0-or-later}</span>
+}</code></pre></div>
+<h2 id="apa">APA<a class="anchor" href="#apa" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe</p>
+<h2 id="citationcff">CITATION.cff<a class="anchor" href="#citationcff" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff" rel="noopener"><code>CITATION.cff</code></a> file, so GitHub's <strong>Cite this repository</strong> button (in the sidebar of the repository page) produces APA and BibTeX entries, and reference managers such as Zotero can import it directly.</p>
+<div class="code"><div class="code__bar"><span class="code__lang">CITATION.cff</span><button class="copy-btn" type="button" aria-label="Copy CITATION.cff snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cff-version: 1.2.0
+message: &quot;If you use simpipe in your research or teaching, please cite it as below.&quot;
+title: &quot;simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator&quot;
+type: software
+authors:
+  - family-names: Leon
+    given-names: David
+    website: &quot;https://github.com/leondavi&quot;
+  - family-names: Eni
+    given-names: Yossi
+    website: &quot;https://www.linkedin.com/in/yossi-eni-b2aa96133/&quot;
+version: 2.0.0
+date-released: 2026-12-23
+license: GPL-3.0-or-later
+repository-code: &quot;https://github.com/leondavi/simpipe&quot;
+url: &quot;https://leondavi.github.io/simpipe&quot;</code></pre></div>
+<aside class="callout callout--tip" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-tip"/></svg>Cite the version you used</p><p>Results can change between releases as models improve. Cite the version you used (the <code>version</code> field, or <code>simpipe --version</code>) and keep the configuration files of your experiments alongside your paper or course materials; <code>simpipe config &lt;preset&gt; --toml</code> dumps a complete configuration.</p></aside>
+<h2 id="credits">Credits<a class="anchor" href="#credits" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<ul><li><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi" rel="noopener">David Leon</a>, who created simpipe and develops and maintains it.</li><li><strong>Co-author:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model that this version grew out of.</li></ul>
+<p>The original Python model is preserved in <code>src_py/legacy</code>, and its gem5 traces and parameters still run on the new engine through <code>simpipe.legacy</code>.</p>
+<h2 id="license">License<a class="anchor" href="#license" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>simpipe is free software, released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE" rel="noopener">GNU General Public License v3.0 or later</a>.</p>
+<h2 id="third-party-software">Third-party software<a class="anchor" href="#third-party-software" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>The bundled benchmarks are third-party open-source programs under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe is kept separately in <a href="https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md" rel="noopener"><code>examples/third_party</code></a>.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Program</th><th scope="col">Source</th><th scope="col">License</th></tr></thead><tbody><tr><td data-label="Program">CoreMark</td><td data-label="Source"><a href="https://github.com/eembc/coremark" rel="noopener">EEMBC</a></td><td data-label="License">Apache-2.0 with EEMBC acceptable-use terms</td></tr><tr><td data-label="Program">Dhrystone 2.1</td><td data-label="Source">via <a href="https://github.com/riscv-software-src/riscv-tests" rel="noopener">riscv-tests</a></td><td data-label="License">BSD-3-Clause</td></tr><tr><td data-label="Program">Embench-IoT</td><td data-label="Source"><a href="https://github.com/embench/embench-iot" rel="noopener">embench-iot</a></td><td data-label="License">GPL-3.0-or-later</td></tr></tbody></table></div>
+<p>Simulated performance numbers are for research and teaching. They are not official CoreMark scores.</p>
+<p>The pipeline log format follows <a href="https://github.com/shioyadan/Konata" rel="noopener">Konata</a>'s Kanata format, so simpipe's logs open in that viewer.</p>
+      <footer class="prose__foot">
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/cite.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Citing and credits"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
+      </footer>
+      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="faq.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>FAQ and troubleshooting</span></a></nav>
+    </article>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav></aside>
+</div>
+
+<footer class="docs-footer">
+  <div class="docs-footer__inner">
+    <p>simpipe is created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.
+    Co-author: <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model.
+    Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license. <a href="cite.html">Cite simpipe</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

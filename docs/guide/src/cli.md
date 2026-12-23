@@ -1,0 +1,346 @@
+---
+title: CLI reference
+description: Every simpipe subcommand and option - run, sweep, exec, trace, asm, disasm, gpu, opencl, presets and config - with examples.
+lede: The `simpipe` command-line tool runs CPU simulations, parameter sweeps and GPU kernel launches. Every subcommand and option is listed here. `simpipe <command> --help` prints the same information in the terminal.
+---
+
+## Overview
+
+```text
+simpipe <COMMAND>
+
+Commands:
+  run      Simulate a program (ELF, x86-64 .o, RISC-V assembly, or gem5 CSV trace) on a CPU model
+  trace    Replay legacy simpipe gem5 traces (a CSV file or a directory of histtab_tid_*.csv)
+  exec     Run a program purely functionally (no timing) and report speed
+  sweep    Sweep configuration parameters (cartesian product) in parallel; writes CSV
+  asm      Assemble RISC-V source and print a listing
+  disasm   Disassemble instructions of a program starting at its entry (or --addr)
+  gpu      Run a GPU kernel: SIMT assembly (.simt), OpenCL C (.cl) or SPIR-V (.spv)
+  opencl   Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly
+  presets  List CPU and GPU presets
+  config   Print a preset configuration (JSON by default)
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+When simpipe itself fails it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit code, and the other commands with 0.
+
+## Configuration options
+
+`run`, `trace` and `sweep` share these options for choosing and changing the machine:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-p, --preset NAME` | `ooo-medium` | Start from a preset (see `simpipe presets`) |
+| `-c, --config FILE` | | Load a TOML or JSON file. It may name a `preset` and override any subset of fields |
+| `-s, --set KEY=VALUE` | | Override one value by dotted path. Repeatable |
+| `--max-insts N` | 0 (no limit) | Stop after N committed instructions per thread |
+| `--max-cycles N` | 0 (no limit) | Stop after N cycles |
+| `--warmup N` | 0 | Functionally warm caches and predictors for N instructions before timing |
+| `--fast-forward N` | 0 | Skip N instructions functionally, without warming |
+
+`-s` values are parsed as JSON, falling back to a plain string, so all of these work:
+
+```shell
+-s ooo.rob_size=256                       # number
+-s bpred.kind=gshare                      # string (no quotes needed)
+-s inorder.forwarding=false               # boolean
+-s mem.l3=null                            # remove a cache level
+-s mem.l1d.prefetcher='{"kind":"stride","degree":4,"table":64}'   # object: quote it for the shell
+-s ooo.fus.1.count=2                      # list element by index
+```
+
+A misspelled key is rejected with the list of valid keys at that level:
+
+```output
+simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, sq_size, store_buffer, store_forward_latency)
+```
+
+Options are applied in order: preset or file first, then each `-s`, then the stop and warm-up options. The [configuration reference](configuration.html) lists every key.
+
+## simpipe run
+
+Simulate a program on a CPU model and print a report.
+
+```text
+simpipe run [OPTIONS] <PROGRAM> [-- <ARGS>...]
+```
+
+| Option | Meaning |
+|---|---|
+| *configuration options* | `-p`, `-c`, `-s`, `--max-insts`, `--max-cycles`, `--warmup`, `--fast-forward` (above) |
+| `--json FILE` | Write the full statistics as JSON |
+| `--kanata FILE` | Record the last micro-ops and write a Kanata pipeline log (open it with Konata) |
+| `--pipeview N` | Window size for `--kanata`, in micro-ops (default 20000) |
+| `--profile N` | Print the N hottest PCs: commit count and cycles spent stalling retirement |
+| `--echo` | Stream the program's output while simulating |
+| `-q, --quiet` | Print one summary line instead of the report (program output is hidden unless `--echo` is given) |
+| `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` |
+| `-- ARGS...` | Arguments passed to the program |
+
+```shell
+simpipe run examples/bin/riscv/coremark                          # ooo-medium, full report
+simpipe run prog -p inorder-dual -s bpred.kind=tage -q           # one line
+simpipe run prog -c examples/configs/big_core.toml --json stats.json
+simpipe run prog --warmup 1000000 --max-insts 10000000
+simpipe run examples/riscv/build/kernels -- crc 2                # program arguments
+```
+
+### Profiling hot spots
+
+```shell
+simpipe run examples/riscv/dep_chain.s --profile 4 -q
+```
+
+```output
+ooo-medium: cycles=22169 insts=40005 ipc=1.8045 kips=10966
+--- hottest PCs (commit count, head-stall cycles)
+     0x10004       2000          1  chain+0x0                    addi a0, a0, 1
+     0x10020       2000          0  chain+0x1c                   addi a0, a0, 1
+     0x10040       2000          0  indep+0x10                   addi a5, a5, 1
+     0x10014       2000          0  chain+0x10                   addi a0, a0, 1
+```
+
+Each line shows the PC, how often it committed, the cycles it spent at the head of the ROB blocking retirement, the nearest symbol and the disassembly. Stripped binaries (such as the bundled benchmarks) show no symbol names.
+
+### Pipeline logs for Konata
+
+```shell
+simpipe run examples/riscv/dep_chain.s --kanata dep.kanata --pipeview 2000 -q
+```
+
+```output
+ooo-medium: cycles=22169 insts=40005 ipc=1.8045 kips=9821
+pipeline log written to dep.kanata (open with Konata)
+```
+
+Open the file in [Konata](https://github.com/shioyadan/Konata), an open-source pipeline viewer. The GUI's Pipeline tab shows the same information live.
+
+### Statistical sampling
+
+`--sample UNIT:INTERVAL` measures `UNIT` instructions in detail out of every `INTERVAL`, warming caches and predictors functionally in between, and reports CPI with a 95% confidence interval. Each unit is preceded by a short detailed warm-up, set with `-s sim.sampling.detail_warmup_insts=N` (default 2000).
+
+```shell
+simpipe run examples/riscv/build/kernels --sample 10000:200000
+```
+
+```output title="report (stderr)"
+sampled simulation: 177 units of 10000 insts every 200000 insts
+  estimated IPC 1.2652 (CPI 0.7904 ± 0.1235 at 95%, ±15.62%)
+  estimated cycles 27879257 for 35272821 instructions (1759095 measured), host 3.94s
+```
+
+On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.2652 against 1.2651 for the full detailed run, in about half the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
+
+## simpipe sweep
+
+Run every combination of parameter values (the cartesian product) in parallel and write one CSV row per run.
+
+```text
+simpipe sweep [OPTIONS] <PROGRAM> --param KEY=V1,V2,... [--param ...]
+```
+
+| Option | Meaning |
+|---|---|
+| *configuration options* | The base configuration for every point |
+| `--param KEY=V1,V2,...` | A parameter and its values. Repeat for more dimensions |
+| `--csv FILE` | Write the CSV to a file (stdout if omitted) |
+| `-j, --jobs N` | Parallel jobs (default: number of CPUs) |
+
+```shell
+simpipe sweep examples/riscv/mlp.s --param ooo.rob_size=64,256 --param mem.l1d.mshrs=1,4,16 --csv mlp.csv
+```
+
+```output title="mlp.csv"
+ooo.rob_size,mem.l1d.mshrs,cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error
+64,1,4372574,180026,0.04117,0.011,0.99940,0.99350,60,
+64,4,1166295,180026,0.15436,0.011,0.99940,0.99350,59,
+64,16,782973,180026,0.22993,0.011,0.99940,0.99350,42,
+256,1,4372574,180026,0.04117,0.011,0.99940,0.99350,62,
+256,4,1166285,180026,0.15436,0.011,0.99940,0.99350,55,
+256,16,752421,180026,0.23926,0.011,0.99940,0.99365,17,
+```
+
+The columns are the swept parameters followed by cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates, host speed in KIPS and an error message (empty when the run succeeded). With a single L1D MSHR every miss is serialized; 16 MSHRs let the core overlap misses and run 5.6 times faster.
+
+## simpipe exec
+
+Run a program functionally, with no timing model, and report the host speed. Useful to check that a binary runs at all, and to measure its instruction count.
+
+```text
+simpipe exec [--max-insts N] <PROGRAM> [-- <ARGS>...]
+```
+
+```shell
+simpipe exec examples/bin/riscv/coremark > /dev/null
+```
+
+```output
+[simpipe exec] 3553506 instructions in 0.025s (144.0 MIPS), exit code Some(0)
+```
+
+## simpipe trace
+
+Replay legacy simpipe v1 gem5 traces: one CSV file, or a directory of `histtab_tid_*.csv` files (one per hardware thread). Without `-p` or `-c`, the `simpipe-mt` preset is used.
+
+```text
+simpipe trace [OPTIONS] <PATH>
+```
+
+Takes the configuration options and `--json FILE`.
+
+```shell
+simpipe trace data/histtab_tid_0_ctr_0.csv -s inorder.forwarding=true
+```
+
+## simpipe asm
+
+Assemble a RISC-V source file with the built-in assembler and print a listing with addresses, encodings and disassembly.
+
+```shell
+simpipe asm examples/riscv/hello.s
+```
+
+## simpipe disasm
+
+Disassemble a program from its entry point, or from `--addr`, which accepts a hex address (`0x10030`), a symbol name or a decimal address.
+
+```text
+simpipe disasm [--addr ADDR] [-n N] <PROGRAM>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--addr ADDR` | entry point | Start address or symbol |
+| `-n, --n N` | 40 | Number of instructions |
+
+```shell
+simpipe disasm examples/riscv/dep_chain.s --addr indep -n 4
+```
+
+```output
+indep:
+  0x00010030:  addi a1, a1, 1
+  0x00010034:  addi a2, a2, 1
+  0x00010038:  addi a3, a3, 1
+  0x0001003c:  addi a4, a4, 1
+```
+
+## simpipe gpu
+
+Launch one kernel on the GPU model and print its statistics. The kernel can be SIMT assembly (`.simt`), OpenCL C (`.cl`) or SPIR-V (`.spv`).
+
+```text
+simpipe gpu [OPTIONS] <KERNEL>
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--kernel NAME` | the first kernel | Which kernel to run when the file defines several |
+| `-p, --preset NAME` | `edu-small` | GPU preset |
+| `-s, --set KEY=VALUE` | | Override a GPU parameter, for example `-s scheduler=lrr` or `-s l1.size_kb=64` |
+| `--grid X[,Y[,Z]]` | `1` | Grid size in blocks; `4,4` and `4x4` both work |
+| `--block X[,Y[,Z]]` | `32` | Block size in threads |
+| `--buffer TYPE:COUNT:INIT` | | Allocate a buffer and pass its address. `TYPE` is `f32`, `u32` or `i32`; `INIT` is `zero`, `ones`, `iota`, `rand` or a number. Repeatable |
+| `--scalar VALUE` | | A scalar parameter: a `u32`, or an `f32` if it contains a decimal point. Repeatable |
+| `--show N` | 8 | Print the first N elements of each buffer after the launch |
+| `--listing` | | Print the kernel listing with reconvergence points first |
+| `--json FILE` | | Write the launch statistics as JSON |
+
+:::warning Parameter order
+Kernel parameters are numbered in this order: **all buffers first** (in the order given), **then all scalars**. Write kernels whose parameter list matches, or use the [Python API](python.html#gpu-device-kernel-and-buffer) to pass arguments in any order.
+:::
+
+```shell
+simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
+```
+
+```output
+kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
+cycles 802  warp-insts 608  IPC 0.758  SIMD eff 100.0%
+occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
+issue slots: issued 9.5% scoreboard 3.2% memory 75.3% pipeline 5.0% barrier 0.0% idle 1.0% drained 6.0%
+
+buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
+buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
+buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
+```
+
+Errors inside a kernel stop the launch with the kernel line, block and thread, for example an out-of-bounds access:
+
+```output
+simpipe: kernel `vector_add` line 33 (pc 14): out-of-bounds global access at 0x10000800 [block (2,0,0) thread 0]
+```
+
+The [GPU programming guide](gpu-simt.html) explains every number in the summary.
+
+## simpipe opencl
+
+Compile an OpenCL C kernel (or translate a SPIR-V binary) to SIMT assembly, so you can read or edit what the GPU will execute. See [OpenCL kernels](opencl.html) for setup.
+
+```text
+simpipe opencl [OPTIONS] <FILE>
+```
+
+| Option | Meaning |
+|---|---|
+| `--kernel NAME` | Kernel to translate (default: the first) |
+| `-o, --output FILE` | Write the SIMT assembly to a file instead of stdout |
+| `--listing` | Print the assembled listing with reconvergence points instead |
+
+```shell
+simpipe opencl examples/gpu/opencl/vector_add.cl -o vector_add.simt
+```
+
+## simpipe presets
+
+List the CPU and GPU presets.
+
+```output
+CPU presets:
+  inorder-scalar   Scalar in-order pipeline, 4 execute stages, bimodal predictor (classic 5-stage RISC)
+  inorder-dual     Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class)
+  simpipe-mt       Original simpipe: 4-thread fine-grained MT in-order barrel, EVENT policy, no prediction
+  ooo-small        2-wide out-of-order, 64-entry ROB (efficiency core class)
+  ooo-medium       4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class)
+  ooo-large        8-wide fetch, 6-wide rename, 512-entry ROB (modern big-core class)
+  ideal            Very wide OoO with perfect caches and predictor (limit studies)
+
+GPU presets:
+  edu-tiny         1 SMs, warp 8, 32 warps/SM, 1 schedulers/SM (Lrr)
+  edu-small        4 SMs, warp 32, 32 warps/SM, 2 schedulers/SM (Gto)
+  research-medium  16 SMs, warp 32, 64 warps/SM, 4 schedulers/SM (Gto)
+  research-large   80 SMs, warp 32, 64 warps/SM, 4 schedulers/SM (Gto)
+```
+
+## simpipe config
+
+Print a complete preset configuration: every parameter with its value.
+
+```text
+simpipe config [PRESET] [--toml] [--gpu]
+```
+
+| Option | Meaning |
+|---|---|
+| `PRESET` | Preset name (default `ooo-medium`) |
+| `--toml` | Print TOML instead of JSON (CPU presets) |
+| `--gpu` | Treat `PRESET` as a GPU preset (JSON output) |
+
+The output is a valid configuration file, so a good way to write your own is to start from a dump:
+
+```shell
+simpipe config ooo-medium --toml > my-core.toml   # edit, then:
+simpipe run prog -c my-core.toml
+```
+
+## The Python command line
+
+The Python package installs a second, smaller front end, `simpipe-py` (also `python -m simpipe`), with `run`, `exec` and related subcommands that accept the same `-p`, `-c` and `-s` options. It is convenient where only the Python package is installed; the Rust `simpipe` binary has every feature described on this page.

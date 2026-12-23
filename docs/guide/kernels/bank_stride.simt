@@ -1,0 +1,21 @@
+// bank_stride.simt -- each lane reads shared word (lane * stride) % 1024
+// Parameters: [0] out (u32)  [1] stride
+.kernel bank_stride
+.shared 4096
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r2, %tid.x
+    shl r3, r2, 2
+    st.shared.u32 [r3], r2          // fill: word t = t
+    bar.sync 0
+    mul.lo.u32 r4, r2, r1           // t * stride
+    and r4, r4, 1023
+    shl r4, r4, 2
+    ld.shared.u32 r5, [r4]
+    mov r6, %ctaid.x
+    mov r7, %ntid.x
+    mad.lo.u32 r8, r6, r7, r2
+    shl r8, r8, 2
+    add r8, r0, r8
+    st.global.u32 [r8], r5
+    exit

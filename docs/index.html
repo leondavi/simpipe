@@ -79,6 +79,7 @@
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
+      <a href="guide/index.html">Docs</a>
       <a href="#accuracy">Accuracy</a>
       <a href="#teaching">Teaching</a>
       <a href="#cite">Cite</a>
@@ -114,6 +115,7 @@
     </p>
     <div class="hero__ctas">
       <a class="btn btn--primary btn--lg" href="#start">Get started<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a class="btn btn--ghost btn--lg" href="guide/index.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Read the guides</a>
       <a class="btn btn--ghost btn--lg" href="https://github.com/leondavi/simpipe"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
     </div>
     <ul class="hero__tags" aria-label="Highlights">
@@ -571,14 +573,14 @@ python -m ziglang cc -target x86_64-linux-musl  -static -O2 -o prog prog.c
     </div>
 
     <div class="next">
-      <a class="next__card" href="https://github.com/leondavi/simpipe#readme">
+      <a class="next__card" href="guide/index.html">
         <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
-        <span><strong>Read the README</strong><small>Models, configuration tree, CLI reference</small></span>
+        <span><strong>Read the guides</strong><small>Quick start, GUI tour, CLI, Python, GPU and teaching labs</small></span>
         <svg class="icon next__arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
       </a>
-      <a class="next__card" href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md">
+      <a class="next__card" href="guide/gpu-simt.html">
         <svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg>
-        <span><strong>GPU ISA reference</strong><small>Registers, instructions, example kernels</small></span>
+        <span><strong>GPU programming guide</strong><small>SIMT kernels, OpenCL, occupancy, coalescing</small></span>
         <svg class="icon next__arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
       </a>
       <a class="next__card" href="https://github.com/leondavi/simpipe/tree/master/examples">
@@ -725,6 +727,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
         </div>
       </article>
     </div>
+    <p class="teach__more"><a class="btn btn--ghost" href="guide/teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Nine ready-to-use labs with commands and questions<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
   </div>
 </section>
 
@@ -792,6 +795,9 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
     </nav>
     <nav class="footer__col" aria-label="Documentation">
       <h2>Documentation</h2>
+      <a href="guide/index.html">Guides</a>
+      <a href="guide/quick-start.html">Quick start</a>
+      <a href="guide/teaching.html">Teaching labs</a>
       <a href="https://github.com/leondavi/simpipe#readme">README</a>
       <a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md">GPU ISA reference</a>
       <a href="https://github.com/leondavi/simpipe/tree/master/examples/python">Python examples</a>

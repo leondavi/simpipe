@@ -1,0 +1,152 @@
+---
+title: Configuration reference
+wide: true
+description: Every simpipe CPU and GPU parameter with its type, default, meaning and typical range, plus presets and how to override values with -s, TOML and JSON files.
+lede: A simpipe machine is one tree of parameters. Start from a preset and change any field from the command line, a file, Python or the GUI. This page lists every parameter. The tables are generated from the output of `simpipe config`, so the defaults are exact.
+---
+
+## The configuration tree
+
+```text
+name, model, cores, freq_ghz        top level
+ooo.*                               out-of-order core       (used when model = "ooo")
+inorder.*                           in-order core           (used when model = "inorder")
+bpred.*                             branch prediction       (both models)
+mem.perfect, mem.l1i, mem.l1d,      memory system
+mem.l2, mem.l3, mem.dram
+sim.*                               stop conditions, warm-up, instrumentation, sampling
+```
+
+Every parameter has a **dotted path**, such as `ooo.rob_size`, `mem.l1d.mshrs` or `sim.sampling.unit_insts`. The same paths work everywhere:
+
+| Where | Syntax |
+|---|---|
+| Command line | `-s ooo.rob_size=256` |
+| Python | `cfg["ooo.rob_size"] = 256` or `sp.run(prog, "ooo-medium", ooo__rob_size=256)` |
+| TOML file | `[ooo]` then `rob_size = 256` |
+| JSON file | `{"ooo": {"rob_size": 256}}` |
+| GUI | the left configuration panel; search for `rob` |
+
+To see the complete tree of a preset, print it:
+
+```shell
+simpipe config ooo-medium --toml      # or without --toml for JSON
+```
+
+## Presets
+
+| Preset | Description |
+|---|---|
+| `inorder-scalar` | Scalar in-order pipeline, 4 execute stages, bimodal predictor (classic 5-stage RISC) |
+| `inorder-dual` | Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class) |
+| `simpipe-mt` | Original simpipe: 4-thread fine-grained MT in-order barrel, EVENT policy, no prediction |
+| `ooo-small` | 2-wide out-of-order, 64-entry ROB (efficiency core class) |
+| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class); the default |
+| `ooo-large` | 8-wide fetch, 6-wide rename, 512-entry ROB (modern big-core class) |
+| `ideal` | Very wide OoO with perfect caches and predictor (limit studies) |
+
+{{preset-table}}
+
+:::note Unused sections
+Every configuration contains both an `ooo` and an `inorder` section, but only the one selected by `model` is used. Changing `inorder.threads` on an `ooo` preset has no effect.
+:::
+
+## Overriding values
+
+### On the command line
+
+`-s KEY=VALUE` can be repeated. Values are parsed as JSON and fall back to a string:
+
+```shell
+simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s bpred.kind=gshare -s mem.l3=null
+simpipe run prog -s mem.l1d.prefetcher='{"kind":"none"}'
+```
+
+Set a cache level to `null` to remove it; for example `-s mem.l3=null` gives a two-level hierarchy. A removed level cannot be indexed (`mem.l3.size_kb` then fails), so set the whole object to bring it back.
+
+### In a file
+
+A TOML or JSON file may name a `preset` and override any subset of fields; everything else comes from the preset. These files ship in [`examples/configs`](https://github.com/leondavi/simpipe/tree/master/examples/configs):
+
+```toml title="examples/configs/big_core.toml"
+# A wide out-of-order core with a large window and an aggressive memory
+# system. Files may name a `preset` and override any subset of fields.
+#   simpipe run prog.elf -c examples/configs/big_core.toml
+preset = "ooo-large"
+name = "big-core"
+
+[ooo]
+rob_size = 640
+iq_size = 256
+mem_dep = "store_sets"
+
+[bpred]
+kind = "tage"
+tage_tables = 12
+tage_max_history = 1000
+
+[mem.l1d]
+size_kb = 64
+assoc = 16
+prefetcher = { kind = "stride", degree = 4, table = 128 }
+
+[mem.l2]
+size_kb = 4096
+```
+
+```toml title="examples/configs/teaching_inorder.toml"
+# A classic 5-stage-style scalar pipeline for teaching hazards:
+# no forwarding, predict-not-taken, single-cycle perfect memory.
+preset = "inorder-scalar"
+name = "teaching-5stage"
+
+[inorder]
+execute_stages = 3
+forwarding = false
+branch_prediction = false
+branch_resolve_stage = 2
+
+[mem]
+perfect = true
+```
+
+```json title="examples/configs/smt4_barrel.json"
+{
+  "preset": "simpipe-mt",
+  "name": "barrel-4t-icount",
+  "inorder": { "threads": 4, "thread_policy": "icount", "forwarding": true },
+  "mem": { "perfect": false }
+}
+```
+
+Use a file with `-c`, and combine it with `-s` for one-off changes:
+
+```shell
+simpipe run prog -c examples/configs/big_core.toml -s ooo.rob_size=512
+```
+
+Without a `preset` key, a file is merged over `ooo-medium`. The GUI's **Save configuration** writes the same format, and Python reads it with `Config.from_file`.
+
+### Validation
+
+The engine checks every configuration before it runs. Unknown keys are rejected with the list of valid keys, values must have the right type, and a few rules apply:
+
+- `cores` is at least 1;
+- out-of-order widths are at least 1 and the ROB is at least as large as the rename width;
+- the issue, load and store queues are not empty;
+- `int_phys_regs` and `fp_phys_regs` exceed 32 (the architectural registers must fit);
+- in-order threads, widths and fetch queue are at least 1.
+
+## Parameter reference
+
+Defaults in these tables are the values of the `ooo-medium` preset. The [preset table](#presets) above shows how other presets differ.
+
+{{config-tables}}
+
+## GPU configuration
+
+GPU presets are separate: `edu-tiny`, `edu-small` (the default), `research-medium` and `research-large`. Print one with `simpipe config edu-small --gpu`, override fields with `simpipe gpu ... -s KEY=VALUE`, or in Python with `gpu.Device("edu-small", scheduler="lrr", l1__size_kb=64)`. GPU cache and DRAM objects use the same fields as the CPU tables above.
+
+{{gpu-config-tables}}
+
+The [GPU programming guide](gpu-simt.html#occupancy-and-its-limiter) explains how the occupancy limits (`max_warps_per_sm`, `max_blocks_per_sm`, `regs_per_sm`, `shared_mem_per_sm`) interact.

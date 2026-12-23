@@ -1,0 +1,16 @@
+// parity_select.simt -- the divergence demo without a branch:
+// out[i] = 40 for even threads, 24 for odd threads, using selp.
+// Parameters: [0] out (u32)
+.kernel parity_select
+    ld.param r0, [0]
+    mov r1, %tid.x
+    mov r2, %ctaid.x
+    mov r3, %ntid.x
+    mad.lo.u32 r4, r2, r3, r1
+    and r5, r1, 1
+    setp.eq.u32 p0, r5, 0          // even lane?
+    selp.u32 r6, 40, 24, p0        // no branch: every lane stays active
+    shl r7, r4, 2
+    add r7, r7, r0
+    st.global.u32 [r7], r6
+    exit

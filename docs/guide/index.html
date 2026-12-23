@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>simpipe documentation</title>
+<meta name="description" content="What simpipe is, the concepts behind it, and where to start in the simpipe documentation.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/guide/index.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="simpipe documentation">
+<meta property="og:description" content="What simpipe is, the concepts behind it, and where to start in the simpipe documentation.">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/site.css">
+<link rel="stylesheet" href="../assets/css/docs.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/docs.js" defer></script>
+</head>
+<body class="docs-body">
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol><symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol><symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></g></symbol><symbol id="i-tip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0012 3z"/></g></symbol><symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.01"/></g></symbol><symbol id="i-warning" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.2L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z"/><path d="M12 9.5v4.5M12 17.5v.01"/></g></symbol><symbol id="i-new" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l2.3 5.3L20 9l-4.3 3.9L17 19l-5-3-5 3 1.3-6.1L4 9l5.7-.7z"/></g></symbol><symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 006.4 0l3-3a4.5 4.5 0 00-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 00-6.4 0l-3 3a4.5 4.5 0 006.4 6.4l1-1"/></g></symbol><symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol><symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol><symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol><symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></g></symbol><symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol><symbol id="i-school" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9L12 4.5 21.5 9 12 13.5z"/><path d="M6.5 11v5c1.5 1.5 3.5 2.3 5.5 2.3s4-.8 5.5-2.3v-5M21.5 9v5"/></g></symbol><symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol></svg>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav nav--docs" id="top">
+  <div class="nav__inner nav__inner--wide">
+    <a class="brand" href="../index.html" aria-label="simpipe home"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/><rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg><span class="brand__name">simpipe</span><span class="brand__tag">docs</span></a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="true" class="is-active">Docs</a>
+      <a href="gpu-simt.html">GPU</a>
+      <a href="python.html">Python</a>
+      <a href="cite.html">Cite</a>
+    </nav>
+    <div class="search" data-search role="search">
+      <label class="sr-only" for="search-input">Search the docs</label>
+      <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" class="search__input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+      <kbd class="search__key" aria-hidden="true">/</kbd>
+      <div class="search__panel" id="search-results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="icon-btn" href="https://github.com/leondavi/simpipe" aria-label="simpipe on GitHub" title="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="docs-bar">
+  <button class="docs-bar__btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" data-sidebar-toggle>
+    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span>Guides</span>
+  </button>
+  <span class="docs-bar__here">Getting started <span aria-hidden="true">/</span> Introduction</span>
+</div>
+
+<div class="docs">
+  <aside class="docs-sidebar" id="docs-sidebar" aria-label="Guides navigation">
+    <div class="docs-sidebar__head"><span>Guides</span>
+      <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html" aria-current="page">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul></nav>
+  </aside>
+  <div class="docs-scrim" data-sidebar-close hidden></div>
+
+  <main id="main" class="docs-main">
+    <article class="prose">
+      <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Getting started</li><li><span aria-current="page">Introduction</span></li></ol></nav>
+      <header class="prose__head">
+        <h1>Introduction</h1>
+        <p class="lede">simpipe is a cycle-level CPU and GPU micro-architecture simulator. It runs unmodified RISC-V and x86-64 Linux binaries on in-order and out-of-order cores with caches, DRAM and branch predictors, and it includes an open SIMT GPU. You can drive it from the command line, from Python, or from a desktop app.</p>
+      </header>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#what-simpipe-is">What simpipe is</a></li><li class="toc__l2"><a href="#core-concepts">Core concepts</a></li><li class="toc__l3"><a href="#functional-first-timing-second">Functional first, timing second</a></li><li class="toc__l3"><a href="#micro-ops">Micro-ops</a></li><li class="toc__l3"><a href="#cores">Cores</a></li><li class="toc__l3"><a href="#caches-dram-and-branch-predictors">Caches, DRAM and branch predictors</a></li><li class="toc__l3"><a href="#presets-and-parameters">Presets and parameters</a></li><li class="toc__l3"><a href="#the-simt-gpu">The SIMT GPU</a></li><li class="toc__l2"><a href="#three-ways-to-use-simpipe">Three ways to use simpipe</a></li><li class="toc__l2"><a href="#how-these-guides-are-organized">How these guides are organized</a></li></ul></nav>
+<div class="cards">
+<a class="card" href="quick-start.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Quick start</strong><span>Build simpipe and run a first benchmark in about five minutes.</span></span></a>
+<a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Watch instructions move through the pipeline and read the dashboards.</span></span></a>
+<a class="card" href="python.html"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Python guide</strong><span>Configurations, sweeps, statistics and GPU launches from a script or notebook.</span></span></a>
+<a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned shared-memory code.</span></span></a>
+<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Nine ready-to-use labs with commands, observations and questions.</span></span></a>
+<a class="card" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span><strong>Configuration reference</strong><span>Every parameter, its default and what it does.</span></span></a>
+</div>
+<h2 id="what-simpipe-is">What simpipe is<a class="anchor" href="#what-simpipe-is" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>A micro-architecture simulator answers the question <em>"how fast would this program run on that machine, and why?"</em>. simpipe does this at the level of individual clock cycles: it models how instructions are fetched, decoded, scheduled, executed and retired, how loads travel through the caches to DRAM, and how branch predictors guess the path ahead.</p>
+<p>simpipe is built to be:</p>
+<ul><li><strong>Easy to start with.</strong> One <code>cargo build</code>, no full-system images, no trace generation. Prebuilt CoreMark, Dhrystone and Embench-IoT binaries are included, and you can write small experiments in RISC-V assembly without a cross compiler.</li><li><strong>Accurate by construction.</strong> Programs execute exactly. Their output, exit code and instruction count are identical under every timing configuration, and the timing models are checked against throughput derived by hand from each configuration.</li><li><strong>Fast.</strong> The Rust engine simulates a detailed 4-wide out-of-order core at millions of instructions per second on compute-bound code, and statistical sampling estimates long runs in a fraction of the time.</li><li><strong>Transparent.</strong> Every parameter is visible and editable, and the results explain themselves: top-down breakdowns, per-instruction stall profiles, a pipeline diagram and cache statistics.</li></ul>
+<h2 id="core-concepts">Core concepts<a class="anchor" href="#core-concepts" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<h3 id="functional-first-timing-second">Functional first, timing second<a class="anchor" href="#functional-first-timing-second" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>simpipe separates <em>what</em> a program computes from <em>when</em> each step happens. An ISA frontend executes the program instruction by instruction, exactly as the hardware would, and emits a stream of micro-operations. The timing models consume that stream and decide in which cycle every micro-op is fetched, issued, executed and retired.</p>
+<figure class="diagram">
+<svg viewBox="0 24 760 182" role="img" aria-labelledby="ff-t ff-d" class="archsvg">
+<title id="ff-t">Functional-first simulation</title>
+<desc id="ff-d">A program is executed exactly by a functional frontend, which produces a correct-path micro-op stream. The timing model turns that stream into cycles, talking to branch predictors and the memory system, and produces statistics.</desc>
+<rect x="1" y="60" width="120" height="80" rx="10" class="a-box a-box--soft"/>
+<text x="61" y="94" text-anchor="middle" class="a-t a-b">Program</text>
+<text x="61" y="114" text-anchor="middle" class="a-m">ELF, .s, .o, .simt</text>
+<path d="M123 100H151" class="a-line"/><path d="M146 95l6 5-6 5" class="a-line"/>
+<rect x="155" y="40" width="172" height="120" rx="10" class="a-box"/>
+<text x="241" y="72" text-anchor="middle" class="a-h">FUNCTIONAL</text>
+<text x="241" y="96" text-anchor="middle" class="a-t">executes exactly</text>
+<text x="241" y="116" text-anchor="middle" class="a-m">registers, memory,</text>
+<text x="241" y="134" text-anchor="middle" class="a-m">Linux system calls</text>
+<path d="M329 100H419" class="a-flow"/><path d="M413 95l7 5-7 5" class="a-line" style="stroke:var(--accent)"/>
+<text x="374" y="88" text-anchor="middle" class="a-acc a-mono">micro-ops</text>
+<rect x="423" y="40" width="172" height="120" rx="10" class="a-box a-box--acc"/>
+<text x="509" y="72" text-anchor="middle" class="a-h">TIMING</text>
+<text x="509" y="96" text-anchor="middle" class="a-t">decides when</text>
+<text x="509" y="116" text-anchor="middle" class="a-m">pipeline, caches,</text>
+<text x="509" y="134" text-anchor="middle" class="a-m">DRAM, predictors</text>
+<path d="M597 100H625" class="a-line"/><path d="M620 95l6 5-6 5" class="a-line"/>
+<rect x="629" y="60" width="130" height="80" rx="10" class="a-box a-box--soft"/>
+<text x="694" y="94" text-anchor="middle" class="a-t a-b">Statistics</text>
+<text x="694" y="114" text-anchor="middle" class="a-m">IPC, top-down, MPKI</text>
+<text x="241" y="186" text-anchor="middle" class="a-m">what the program computes</text>
+<text x="509" y="186" text-anchor="middle" class="a-m">how long it takes</text>
+</svg>
+<figcaption>The frontend never depends on the timing model, so changing the machine never changes the program's results.</figcaption>
+</figure>
+<p>Two consequences are worth remembering:</p>
+<ul><li><strong>Results are deterministic and comparable.</strong> Two configurations commit exactly the same instructions, so a difference in cycles is caused by the machine, not by a different execution.</li><li><strong>Wrong-path instructions are not executed.</strong> A branch misprediction is charged in time (fetch is blocked until the branch resolves, plus a redirect penalty), but the wrong path does not touch the caches or predictors. The <a href="accuracy.html">accuracy page</a> lists this and other modelling choices.</li></ul>
+<h3 id="micro-ops">Micro-ops<a class="anchor" href="#micro-ops" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>Every instruction is turned into one or more <strong>micro-ops</strong> (uops): small operations with a class (integer ALU, load, store, branch, floating-point multiply...), source and destination registers, and for memory operations an address and size. RISC-V instructions are usually one micro-op. x86-64 instructions such as <code>add [rax], rbx</code> are <em>cracked</em> into several (load, add, store). The timing model schedules micro-ops, which is why reports count both instructions and uops.</p>
+<h3 id="cores">Cores<a class="anchor" href="#cores" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>simpipe has two CPU core models:</p>
+<ul><li>The <strong>in-order pipeline</strong> issues instructions in program order. It supports fine-grained multithreading with four thread-selection policies, configurable depth, optional forwarding and branch prediction. It is the descendant of the original simpipe model.</li><li>The <strong>out-of-order core</strong> renames registers, keeps up to hundreds of instructions in a reorder buffer (ROB), issues them as soon as their operands are ready, and retires them in order. It models fetch blocks, a unified scheduler, load and store queues with memory-dependence prediction, store-to-load forwarding and functional-unit pools.</li></ul>
+<p>You can run several independent cores (<code>cores = N</code>). Each runs its own copy of the program with private L1 and L2 caches and a shared L3.</p>
+<h3 id="caches-dram-and-branch-predictors">Caches, DRAM and branch predictors<a class="anchor" href="#caches-dram-and-branch-predictors" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>The memory system has any number of set-associative cache levels with MSHRs (outstanding-miss slots), prefetchers and replacement policies, backed by a banked open-page DRAM model with standard DDR timing parameters. Branch prediction includes TAGE, tournament, gshare, bimodal, static and perfect predictors, a BTB, a return-address stack and an indirect-target predictor.</p>
+<h3 id="presets-and-parameters">Presets and parameters<a class="anchor" href="#presets-and-parameters" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>A configuration is one tree of parameters. <strong>Presets</strong> are named starting points, from a scalar teaching pipeline to an 8-wide core:</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Preset</th><th scope="col">What it models</th></tr></thead><tbody><tr><td data-label="Preset"><code>inorder-scalar</code></td><td data-label="What it models">Scalar in-order pipeline, bimodal predictor (classic 5-stage RISC)</td></tr><tr><td data-label="Preset"><code>inorder-dual</code></td><td data-label="What it models">Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class)</td></tr><tr><td data-label="Preset"><code>simpipe-mt</code></td><td data-label="What it models">The original simpipe: 4-thread barrel processor, EVENT policy</td></tr><tr><td data-label="Preset"><code>ooo-small</code></td><td data-label="What it models">2-wide out-of-order, 64-entry ROB</td></tr><tr><td data-label="Preset"><code>ooo-medium</code></td><td data-label="What it models">4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class); the default</td></tr><tr><td data-label="Preset"><code>ooo-large</code></td><td data-label="What it models">8-wide fetch, 6-wide rename, 512-entry ROB</td></tr><tr><td data-label="Preset"><code>ideal</code></td><td data-label="What it models">Very wide core with perfect caches and prediction, for limit studies</td></tr></tbody></table></div>
+<p>You can override any field: <code>-s ooo.rob_size=256</code> on the command line, <code>cfg[&quot;ooo.rob_size&quot;] = 256</code> in Python, or the configuration panel in the GUI. The <a href="configuration.html">configuration reference</a> documents every parameter.</p>
+<h3 id="the-simt-gpu">The SIMT GPU<a class="anchor" href="#the-simt-gpu" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<p>The GPU is a separate device model: an NVIDIA-like SIMT GPU with streaming multiprocessors, warps, warp schedulers, shared memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open, PTX-flavoured assembly language (<code>.simt</code> files), or in <a href="opencl.html">OpenCL C</a> compiled through SPIR-V.</p>
+<h2 id="three-ways-to-use-simpipe">Three ways to use simpipe<a class="anchor" href="#three-ways-to-use-simpipe" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Interface</th><th scope="col">Best for</th><th scope="col">Start here</th></tr></thead><tbody><tr><td data-label="Interface"><code>simpipe</code> command line</td><td data-label="Best for">Batch runs, scripts, CI, quick checks</td><td data-label="Start here"><a href="cli.html">CLI reference</a></td></tr><tr><td data-label="Interface"><code>import simpipe</code></td><td data-label="Best for">Notebooks, design-space exploration, plots</td><td data-label="Start here"><a href="python.html">Python guide</a></td></tr><tr><td data-label="Interface"><code>simpipe-ui</code> desktop app</td><td data-label="Best for">Teaching, debugging, building intuition</td><td data-label="Start here"><a href="gui.html">GUI tour</a></td></tr></tbody></table></div>
+<p>All three use the same engine and the same configuration tree, so a configuration saved in the GUI can be loaded from Python or the command line.</p>
+<h2 id="how-these-guides-are-organized">How these guides are organized<a class="anchor" href="#how-these-guides-are-organized" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<ol><li><strong>Getting started</strong>: this page and the <a href="quick-start.html">quick start</a>.</li><li><strong>Using simpipe</strong>: the <a href="gui.html">GUI</a>, <a href="running-programs.html">running programs</a>, the <a href="cli.html">CLI</a>, <a href="configuration.html">configuration</a> and <a href="python.html">Python</a>.</li><li><strong>Analysis</strong>: <a href="results.html">understanding results</a>: IPC, top-down, MPKI, occupancy and more.</li><li><strong>GPU</strong>: <a href="gpu-simt.html">SIMT programming</a> and <a href="opencl.html">OpenCL kernels</a>.</li><li><strong>Teaching</strong>: <a href="teaching.html">labs and tips for instructors</a>.</li><li><strong>Reference</strong>: <a href="accuracy.html">accuracy</a>, the <a href="faq.html">FAQ</a> and <a href="cite.html">how to cite simpipe</a>.</li></ol>
+<aside class="callout callout--tip" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-tip"/></svg>Search</p><p>Press <kbd>/</kbd> anywhere in the docs to search. Parameter names such as <code>mshrs</code> or <code>thread_policy</code> work well as search terms.</p></aside>
+      <footer class="prose__foot">
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/index.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Introduction"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
+      </footer>
+      <nav class="pager" aria-label="Previous and next page"><span></span><a class="pager__link pager__next" href="quick-start.html" rel="next"><small>Next</small><span>Quick start<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></span></a></nav>
+    </article>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#what-simpipe-is">What simpipe is</a></li><li class="toc__l2"><a href="#core-concepts">Core concepts</a></li><li class="toc__l3"><a href="#functional-first-timing-second">Functional first, timing second</a></li><li class="toc__l3"><a href="#micro-ops">Micro-ops</a></li><li class="toc__l3"><a href="#cores">Cores</a></li><li class="toc__l3"><a href="#caches-dram-and-branch-predictors">Caches, DRAM and branch predictors</a></li><li class="toc__l3"><a href="#presets-and-parameters">Presets and parameters</a></li><li class="toc__l3"><a href="#the-simt-gpu">The SIMT GPU</a></li><li class="toc__l2"><a href="#three-ways-to-use-simpipe">Three ways to use simpipe</a></li><li class="toc__l2"><a href="#how-these-guides-are-organized">How these guides are organized</a></li></ul></nav></aside>
+</div>
+
+<footer class="docs-footer">
+  <div class="docs-footer__inner">
+    <p>simpipe is created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.
+    Co-author: <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model.
+    Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license. <a href="cite.html">Cite simpipe</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

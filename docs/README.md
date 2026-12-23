@@ -2,8 +2,10 @@
 
 This folder is the source of <https://leondavi.github.io/simpipe>, served by
 GitHub Pages from the `docs/` folder of the default branch. It is plain HTML,
-CSS and JavaScript: no build step, no framework, no external CDN, fonts or
-trackers.
+CSS and JavaScript: no framework, no external CDN, fonts or trackers. The
+guides under `guide/` are generated from Markdown by a small standard-library
+Python script, and the generated HTML is committed, so GitHub Pages serves
+them as-is.
 
 ```text
 docs/
@@ -19,7 +21,47 @@ docs/
   assets/video/demo.webm     demo video (VP9/Opus), optional
   tools/poster.html          source of demo-poster.png
   tools/optimize_screenshots.py  copies and recompresses GUI screenshots
+
+  guide/src/*.md             sources of the guides (edit these)
+  guide/*.html               generated guide pages (do not edit by hand)
+  guide/search-index.json    generated search index
+  guide/kernels/*.simt       small kernels used by the GPU guide and labs
+  assets/css/docs.css        guide layout: sidebar, table of contents, callouts, tables
+  assets/js/docs.js          guide search, sidebar drawer, table-of-contents highlighting
+  tools/build_docs.py        builds guide/*.html and the search index from guide/src
+  tools/config_reference.py  parameter descriptions for the configuration reference
+  tools/data/*.json          preset dumps (`simpipe config <preset>`), source of its defaults
+  tools/check_links.py       checks every internal link and anchor of the site
+  tools/check_contrast.py    checks WCAG AA contrast of the colour pairs in both themes
 ```
+
+## Guides
+
+The documentation lives in `guide/src/*.md`, one file per page. After editing,
+rebuild and check:
+
+```bash
+python3 docs/tools/build_docs.py      # writes guide/*.html and guide/search-index.json
+python3 docs/tools/check_links.py     # internal links and #anchors
+python3 docs/tools/check_contrast.py  # colour contrast, both themes
+```
+
+The sidebar order and section names are the `NAV` list at the top of
+`build_docs.py`. The Markdown dialect is documented in the script's docstring:
+front matter (`title`, `description`, `lede`, `badge`, `wide`), `##`/`###`
+headings, fenced code with a language and optional `title="..."`, callouts
+(`:::tip`, `:::note`, `:::warning`, `:::new`), pipe tables, `{.steps}` for
+numbered steps, raw HTML blocks for figures and diagrams, and generated
+blocks such as `{{config-tables}}`.
+
+The configuration reference is generated from `tools/data/*.json`, which are
+verbatim dumps of `simpipe config <preset>`. When parameters change, rebuild
+the CLI and run `python3 docs/tools/build_docs.py --refresh-config`; the build
+fails if a parameter has no description in `tools/config_reference.py`.
+
+Every page has an "Edit this page on GitHub" link pointing at its Markdown
+source. Commands and outputs in the guides were produced with the release
+CLI; re-run them when models change.
 
 ## Preview locally
 

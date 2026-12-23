@@ -1,0 +1,88 @@
+---
+title: Accuracy and validation
+description: How simpipe is validated - functional correctness against native execution, timing against first principles, the GPU suite and sampling error - and the modelling limitations to keep in mind.
+lede: A simulator is only useful if you know how far to trust it. simpipe's accuracy claims are automated tests in the repository, and its limitations are stated plainly so that results are interpreted correctly.
+---
+
+## Methodology
+
+simpipe is validated at three levels.
+
+{.steps}
+1. **Functional correctness.** The frontends execute programs exactly. Compiled C programs (musl libc, `printf`, `qsort`, libm, SSE2 doubles, CRC, sorting, matrix multiplication) must produce byte-identical output and exit codes to native execution. CoreMark, Dhrystone and the 17 Embench-IoT programs pass their own self-checks on both ISAs. Every timing configuration must commit exactly the functional instruction count.
+2. **Timing against first principles.** Microbenchmarks in `src_rs/simpipe-core/tests/timing_validation.rs` have throughput derived by hand from each configuration (widths, latencies, unit counts, cache and DRAM timings). The models must match within a stated tolerance.
+3. **Behaviour.** Directional effects that every architect expects are tested: random branches mispredict about half the time, more MSHRs give more memory-level parallelism, multithreading hides dependency stalls, sampling agrees with full detail.
+
+Run the whole suite yourself:
+
+```shell
+cargo test --workspace --release
+maturin develop --release && pytest
+```
+
+## Timing validation
+
+| Test | Expected | Checked |
+|---|---|---|
+| Dependent ALU chain (out-of-order) | 1 op/cycle | within 5% |
+| Independent operations on small, medium and large out-of-order cores | Fetch-block, width and ALU bound computed from the configuration | within 2% |
+| Dependent `mul` and non-pipelined `div` chains | 1/3 and 1/18 op/cycle | within 6 to 8% |
+| Load-to-use chain | AGU plus L1 latency per load | within 6%; measured latency exact |
+| In-order scalar and dual-issue width, no-bypass chain | at most 1, at most 2, and 1/(stages) | pass |
+| Fine-grained multithreading hides dependency stalls | 4 threads more than 2.5 times one thread | pass |
+| Random versus perfect branch prediction | About 50% mispredictions; perfect at least 1.3 times faster | pass |
+| Store-to-load forwarding | One forward per iteration | pass |
+| Store-set learning | Violations at least 1 and at most 4; conservative policy 0 | pass |
+| DRAM latency and memory-level parallelism | Misses above 80 cycles; 16 MSHRs much faster than 1 | pass |
+| Row-buffer locality | Sequential access much faster than conflicting rows | pass |
+| SMARTS sampling on a two-phase program | Full-detail IPC | within 6% (0.2% on the kernel suite) |
+
+You can reproduce several of these effects in a few seconds with the [teaching labs](teaching.html): branch predictors (Lab 3), MSHRs (Lab 5), store sets (Lab 6) and multithreading (Lab 7).
+
+## GPU validation
+
+The GPU suite checks closed-form results:
+
+- SIMD efficiency under divergence matches the analytic value;
+- shared-memory bank conflicts are 0, 2 and 62 for strides of 1, 2 and 32 words;
+- a coalesced warp moves 4 sectors and a strided warp 32;
+- a dependent chain takes N times the latency;
+- DRAM traffic equals the analytic minimum, and tiled matrix multiplication moves far less data than the naive version;
+- atomics to one address serialize;
+- every kernel's results are bit-exact.
+
+## Sampling accuracy
+
+SMARTS-style sampling measures short units in detail with functionally warmed caches and predictors in between. On the bundled kernel suite (35 million instructions), sampling 10,000-instruction units every 200,000 instructions estimates an IPC of 1.2652, against 1.2651 for the full detailed run. The reported 95% confidence interval (plus or minus 15.6% of CPI here) is a conservative statistical bound driven by strong program phases; take more units to tighten it.
+
+## Determinism
+
+The same binary and configuration always produce the same cycle count, on any host. System calls are emulated deterministically: time is derived from the retired instruction count, `getrandom` uses a fixed seed, and no host files are opened. Caches start cold, and nothing depends on host timing. This makes results reproducible and comparable across machines, and lets course staff publish expected answers.
+
+## Speed
+
+On one laptop core, with a release build: about 55 to 80 million instructions per second for functional execution, 4 to 12 million for a detailed 4-wide out-of-order core on compute-bound code, and about 150 million thread-instructions per second on the GPU. Programs that miss in the caches most of the time simulate much more slowly, because every miss, MSHR and DRAM bank is modelled cycle by cycle; use `--max-insts`, `--warmup` with `--fast-forward`, or `--sample` for long memory-bound runs.
+
+## Limitations
+
+These are deliberate modelling choices. Keep them in mind when you interpret results.
+
+| Area | Limitation |
+|---|---|
+| **Wrong path** | Wrong-path instructions are not executed. A misprediction costs fetch blocking until the branch resolves plus the redirect penalty, but the wrong path does not pollute caches or predictors |
+| **Multi-core** | Cores run independent programs. Caches are not coherent, and memory is not shared between cores. Multithreaded programs (pthreads) are not supported |
+| **System** | User-mode Linux emulation only: no operating system, devices, interrupts or virtual memory effects (no TLBs) |
+| **RISC-V floating point** | Arithmetic uses round-to-nearest-even; conversions honour every rounding mode. The inexact flag is set for conversions only |
+| **x86-64** | No x87, AVX/VEX, SSE3 and later, or 0F38/0F3A opcodes. The decode front end (instruction length, micro-op cache, macro-fusion) is reduced to width parameters |
+| **GPU** | Ideal instruction fetch, no constant cache, a classic SIMT stack without independent thread scheduling, and a single L2 with port contention but no interconnect model. Caches start cold at every launch |
+| **OpenCL** | A subset of OpenCL C 1.2: no `double`, 64-bit integer arithmetic, images or `printf`. See [OpenCL kernels](opencl.html#supported-opencl-c) |
+
+## How simpipe compares
+
+simpipe complements established simulators:
+
+- **gem5** offers full-system simulation and broad ISA coverage, at much higher complexity and lower speed. Use it when the operating system, devices or coherent shared memory matter.
+- **ChampSim** and **Sniper** are trace-driven or interval-based and suited to large studies of caches and predictors.
+- **GPGPU-Sim** and **Accel-Sim** model real NVIDIA GPUs and run CUDA.
+
+simpipe sits between them: execution-driven and cycle-level, yet small, fast and easy to modify, with an open GPU that suits teaching and early-stage research.

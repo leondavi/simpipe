@@ -1,0 +1,507 @@
+---
+title: GPU programming with SIMT
+description: A friendly tutorial for simpipe's open SIMT GPU - thread indexing, parameters, predication, global and shared memory, barriers, divergence and reconvergence, warp shuffles and votes, atomics, occupancy, coalescing, bank conflicts and profiling - plus an ISA quick reference.
+lede: simpipe's GPU is an open, NVIDIA-like SIMT machine for learning and research. You program it in `.simt`, a small assembly language in the spirit of PTX. This tutorial starts with a first kernel and ends with the optimizations that matter on every GPU. Every result on this page comes from simpipe and can be reproduced with the commands shown.
+---
+
+## The execution model in one minute
+
+A **kernel** is a function that many threads run at the same time. You launch it on a **grid** of **blocks**; every block has the same number of **threads**. Grids and blocks can be one-, two- or three-dimensional.
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-labelledby="em-t em-d">
+<title id="em-t">Grid, blocks, warps and threads</title>
+<desc id="em-d">A grid is made of blocks. Each block runs on one streaming multiprocessor and is split into warps of 32 threads. A warp executes one instruction at a time for all its active lanes.</desc>
+<rect x="1" y="20" width="300" height="210" rx="12" class="a-box"/>
+<text x="16" y="44" class="a-h">GRID</text>
+<g>
+<rect x="18" y="58" width="80" height="70" rx="8" class="d-violet"/><text x="58" y="98" text-anchor="middle" class="a-t">block 0</text>
+<rect x="110" y="58" width="80" height="70" rx="8" class="d-violet"/><text x="150" y="98" text-anchor="middle" class="a-t">block 1</text>
+<rect x="202" y="58" width="80" height="70" rx="8" class="d-violet"/><text x="242" y="98" text-anchor="middle" class="a-t">block 2</text>
+<rect x="18" y="140" width="80" height="70" rx="8" class="d-violet"/><text x="58" y="180" text-anchor="middle" class="a-t">block 3</text>
+<rect x="110" y="140" width="80" height="70" rx="8" class="d-violet"/><text x="150" y="180" text-anchor="middle" class="a-t">...</text>
+</g>
+<path d="M302 93H350" class="a-line"/><path d="M344 88l7 5-7 5" class="a-line"/>
+<rect x="354" y="20" width="404" height="210" rx="12" class="a-box a-box--gpu"/>
+<text x="370" y="44" class="a-h a-h--gpu">ONE BLOCK ON AN SM</text>
+<text x="370" y="72" class="a-m">warp 0  (threads 0-31)</text>
+<g transform="translate(540,60)">
+<rect x="0" y="0" width="200" height="16" rx="3" class="d-acc"/>
+</g>
+<text x="370" y="104" class="a-m">warp 1  (threads 32-63)</text>
+<g transform="translate(540,92)"><rect x="0" y="0" width="200" height="16" rx="3" class="d-acc"/></g>
+<text x="370" y="136" class="a-m">warp 2  (threads 64-95)</text>
+<g transform="translate(540,124)"><rect x="0" y="0" width="200" height="16" rx="3" class="d-acc"/></g>
+<text x="370" y="168" class="a-m">...</text>
+<text x="370" y="204" class="a-m">A warp runs one instruction for all active lanes at once.</text>
+<text x="370" y="222" class="a-m">Blocks share the SM's registers and shared memory.</text>
+</svg>
+<figcaption>A block runs on one streaming multiprocessor (SM) and is split into warps of 32 threads (8 on edu-tiny).</figcaption>
+</figure>
+
+The hardware runs threads in groups called **warps**. A warp executes one instruction at a time for all of its active **lanes**. Most of GPU performance comes down to keeping warps busy (enough of them, with enough independent work) and keeping their memory accesses compact.
+
+## Your first kernel: vector add
+
+Every thread adds one pair of elements, `c[i] = a[i] + b[i]`. Here is the complete kernel, `examples/gpu/vector_add.simt`:
+
+```simt title="vector_add.simt"
+.kernel vector_add
+    ld.param r0, [0]            // a
+    ld.param r1, [1]            // b
+    ld.param r2, [2]            // c
+    ld.param r3, [3]            // n
+
+    // global thread index: i = ctaid.x * ntid.x + tid.x
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6
+
+    // threads past the end of the array do nothing
+    setp.ge.u32 p0, r7, r3
+    @p0 exit
+
+    shl r8, r7, 2               // byte offset = i * 4
+    add r9, r0, r8
+    add r10, r1, r8
+    add r11, r2, r8
+    ld.global.f32 r12, [r9]
+    ld.global.f32 r13, [r10]
+    add.f32 r14, r12, r13
+    st.global.f32 [r11], r14
+    exit
+```
+
+Launch it on 1024 elements: 4 blocks of 256 threads. `a` starts as 0, 1, 2, ... (`iota`), `b` as all ones, and `c` as zeros:
+
+```shell
+simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
+```
+
+```output
+kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
+cycles 802  warp-insts 608  IPC 0.758  SIMD eff 100.0%
+occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
+issue slots: issued 9.5% scoreboard 3.2% memory 75.3% pipeline 5.0% barrier 0.0% idle 1.0% drained 6.0%
+
+buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
+buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
+buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
+```
+
+`c` holds 1, 2, 3, ...: correct. The summary already tells a story: SIMD efficiency is 100% (no divergence), coalescing is 100% (neighbouring threads read neighbouring words), and 75% of issue slots wait for memory. Vector add does one addition per 12 bytes moved, so it is memory bound, as it should be. The rest of this page explains each of these numbers.
+
+:::tip Try it in the GUI
+Open `examples/gpu/vector_add.simt` in the desktop app (or pick *vector add* from the GPU programs). The Kernel tab shows the listing, the Launch tab the grid and buffers, and the GPU Dashboard every statistic with explanations.
+:::
+
+## Thread indexing
+
+Each thread finds its work through special registers:
+
+| Register | Meaning |
+|---|---|
+| `%tid.x`, `%tid.y`, `%tid.z` | Thread index within its block |
+| `%ntid.x`, `.y`, `.z` | Block size |
+| `%ctaid.x`, `.y`, `.z` | Block index within the grid |
+| `%nctaid.x`, `.y`, `.z` | Grid size |
+| `%laneid`, `%warpid`, `%warpsize`, `%smid` | Lane in the warp, warp slot, warp size, SM index |
+| `%clock` | Current cycle (low 32 bits) |
+
+The global index of a 1-D launch is `ctaid.x * ntid.x + tid.x`, which `mad.lo.u32` computes in one instruction. For a 2-D problem such as a matrix, compute a row and a column (from `examples/gpu/matmul_naive.simt`):
+
+```simt
+    mov r4, %ctaid.y
+    mov r5, %ntid.y
+    mov r6, %tid.y
+    mad.lo.u32 r7, r4, r5, r6       // row = ctaid.y * ntid.y + tid.y
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r8, r4, r5, r6       // col = ctaid.x * ntid.x + tid.x
+```
+
+and launch with two-dimensional grid and block sizes: `--grid 4,4 --block 16,16` covers a 64 x 64 matrix.
+
+:::note Always guard the end
+Grids come in whole blocks, so the last block often has threads past the end of the data. Compare the index with the size and `exit` early, as `vector_add` does. An access outside an allocation stops the launch with an error naming the kernel line, block and thread.
+:::
+
+## Parameters
+
+A launch passes a list of 32-bit words. `ld.param rD, [i]` reads word `i`. Buffers are passed as their device address, integers as themselves, and floats as their bit pattern:
+
+| From | How to pass |
+|---|---|
+| CLI | `--buffer TYPE:COUNT:INIT` for buffers, `--scalar 1024` for a `u32`, `--scalar 2.0` for an `f32` (the decimal point matters). Buffers come first, then scalars |
+| Python | `dev.launch(k, grid, block, args=[x, y, 1024, 2.0])`: any order; `float` values are converted to `f32` bits |
+| GUI | The Launch tab: buffers first, then a list of scalars |
+
+Registers hold raw 32 bits; the instruction's type suffix says how to read them: `.u32`, `.s32`, `.f32` or `.b32`. `add.f32 r14, r12, r13` adds them as floats, `add.u32` as integers. When the type is omitted it is `.u32`.
+
+## Predication
+
+Every instruction can be guarded by a predicate register (`p0` to `p7`): `@p0 add ...` runs only in lanes where `p0` is true, and `@!p0` only where it is false. `setp` sets a predicate from a comparison, and `selp` picks one of two values without any branch:
+
+```simt
+    setp.lt.f32 p1, r12, 0.0        // p1 = (x < 0)
+    @p1 mov.f32 r12, 0.0            // ReLU: negative values become 0
+    selp.u32 r6, 40, 24, p0         // r6 = p0 ? 40 : 24
+```
+
+Predication is how short `if` statements avoid divergence entirely, as the next sections show.
+
+## Global and shared memory
+
+| Space | Scope | Speed | Instructions |
+|---|---|---|---|
+| **global** | All threads, persists across launches | Slow: through the L1, the L2 and DRAM | `ld.global`, `st.global`, `atom.global` |
+| **shared** | One block; declared with `.shared BYTES` | Fast on-chip scratchpad, banked | `ld.shared`, `st.shared`, `atom.shared` |
+| **param** | Read-only launch parameters | ALU latency | `ld.param` |
+
+Shared memory lets a block load data from global memory once and reuse it many times. The classic example is matrix multiplication: `matmul_naive.simt` reads every operand from global memory, while `matmul_tiled.simt` stages 16 x 16 tiles in shared memory. For a 64 x 64 multiplication:
+
+```shell
+simpipe gpu examples/gpu/matmul_naive.simt --grid 4,4 --block 16,16 \
+    --buffer f32:4096:ones --buffer f32:4096:ones --buffer f32:4096:zero --scalar 64
+simpipe gpu examples/gpu/matmul_tiled.simt --grid 4,4 --block 16,16 \
+    --buffer f32:4096:ones --buffer f32:4096:ones --buffer f32:4096:zero --scalar 64
+```
+
+| Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
+|---|---|---|---|---|
+| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,414 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,369 |
+
+Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size the L1 cache rescues the naive version, so the cycle counts are close; the traffic difference is what grows with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
+
+## Barriers
+
+Threads of a block often need to wait for each other, for example after writing shared memory and before reading what other threads wrote. `bar.sync` is a block-wide barrier: no warp continues until every live warp of the block has arrived. Warps that have already exited do not count, so an early `exit` cannot deadlock a barrier.
+
+`examples/gpu/reduce_shared.simt` sums 256 values per block with a tree in shared memory. Each step halves the number of active threads, with a barrier between steps:
+
+```simt
+    shl r9, r3, 2               // my shared slot = tid * 4
+    st.shared.u32 [r9], r7
+    bar.sync
+
+    shr r10, r5, 1              // s = ntid / 2
+LOOP:
+    setp.eq.u32 p1, r10, 0
+    @p1 bra DONE
+    setp.lt.u32 p2, r3, r10     // active if tid < s
+    @!p2 bra SKIP
+    add r11, r3, r10
+    shl r11, r11, 2
+    ld.shared.u32 r12, [r11]    // sdata[tid + s]
+    ld.shared.u32 r13, [r9]     // sdata[tid]
+    add r13, r13, r12
+    st.shared.u32 [r9], r13
+SKIP:
+    bar.sync
+    shr r10, r10, 1
+    bra LOOP
+```
+
+```shell
+simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
+    --buffer u32:4096:ones --buffer u32:1:zero --scalar 4096
+```
+
+```output
+kernel reduce_shared  grid [16, 1, 1] block [256, 1, 1]
+cycles 2273  warp-insts 10928  IPC 4.808  SIMD eff 96.0%
+occupancy achieved 70.2% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+global ld/st 128/0  transactions 528/0  coalescing 97.3%  shared bank conflicts 0
+L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 0
+issue slots: issued 60.1% scoreboard 15.3% memory 5.3% pipeline 4.9% barrier 9.2% idle 3.1% drained 2.1%
+
+buffer 0 (u32[4096]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
+buffer 1 (u32[1]): [4096]
+```
+
+The sum is 4096, as expected. 9.2% of the issue slots are spent waiting at barriers.
+
+## Divergence and automatic reconvergence
+
+When the lanes of a warp disagree on a branch, the warp **diverges**: it runs one path with the other lanes masked off, then the other path, and continues with all lanes once the paths meet again. That meeting point is the **reconvergence point**.
+
+You do not have to mark it. The simpipe assembler builds the control-flow graph of the kernel and computes the **immediate post-dominator** of every branch, the first instruction that every path from the branch must pass through, the same analysis production GPU compilers perform. `--listing` shows the result:
+
+```shell
+simpipe gpu examples/gpu/divergence_demo.simt --grid 2 --block 64 --buffer u32:128:zero --listing
+```
+
+```output
+.kernel divergence_demo
+// regs/thread: 8  shared: 0 B  params: 1
+     0  ld.param r0, [0]
+     1  mov r1, %tid.x
+     2  mov r2, %ctaid.x
+     3  mov r3, %ntid.x
+     4  mad.lo.u32 r4, r2, r3, r1
+     5  and r5, r1, 1
+     6  setp.eq.u32 p0, r5, 0
+     7  mov r6, 0
+     8  @p0 bra EVEN                                // reconverge at JOIN (pc 26)
+     9  add r6, r6, 3
+    10  add r6, r6, 3
+    11  add r6, r6, 3
+    12  add r6, r6, 3
+    13  add r6, r6, 3
+    14  add r6, r6, 3
+    15  add r6, r6, 3
+    16  add r6, r6, 3
+    17  bra JOIN
+EVEN:
+    18  add r6, r6, 5
+    19  add r6, r6, 5
+    20  add r6, r6, 5
+    21  add r6, r6, 5
+    22  add r6, r6, 5
+    23  add r6, r6, 5
+    24  add r6, r6, 5
+    25  add r6, r6, 5
+JOIN:
+    26  shl r7, r4, 2
+    27  add r7, r7, r0
+    28  st.global.u32 [r7], r6
+    29  exit
+
+kernel divergence_demo  grid [2, 1, 1] block [64, 1, 1]
+cycles 223  warp-insts 120  IPC 0.538  SIMD eff 71.7%
+occupancy achieved 6.2% / theoretical 50.0% (limited by blocks, 8 blocks/SM)
+global ld/st 0/4  transactions 0/16  coalescing 100.0%  shared bank conflicts 0
+L1 hit 0.0%  L2 hit 0.0%  DRAM reads 0 writes 0
+issue slots: issued 6.7% scoreboard 13.2% memory 26.7% pipeline 3.4% barrier 0.0% idle 0.0% drained 50.0%
+
+buffer 0 (u32[128]): [40, 24, 40, 24, 40, 24, 40, 24, ...]
+```
+
+<figure class="diagram">
+<svg viewBox="0 0 760 236" role="img" aria-labelledby="dv-t dv-d">
+<title id="dv-t">Divergence and reconvergence of one warp</title>
+<desc id="dv-d">A warp of eight lanes reaches a branch where even and odd lanes disagree. The SIMT stack runs the odd path with even lanes masked off, then the even path with odd lanes masked off, then reconverges at JOIN, the immediate post-dominator, with all lanes active again.</desc>
+<text x="0" y="30" class="a-m">all lanes</text>
+<g transform="translate(110,16)">
+<rect x="0" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="26" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="52" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="78" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="104" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="130" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="156" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="182" y="0" width="22" height="22" rx="4" class="d-lane-on"/>
+</g>
+<text x="330" y="32" class="a-t" style="font-family:var(--font-mono)">@p0 bra EVEN</text>
+<text x="0" y="88" class="a-m">odd path</text>
+<g transform="translate(110,74)">
+<rect x="0" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="26" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="52" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="78" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="104" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="130" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="156" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="182" y="0" width="22" height="22" rx="4" class="d-lane-on"/>
+</g>
+<text x="330" y="90" class="a-t" style="font-family:var(--font-mono)">add r6, r6, 3  (x8)</text>
+<text x="0" y="146" class="a-m">even path</text>
+<g transform="translate(110,132)">
+<rect x="0" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="26" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="52" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="78" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="104" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="130" y="0" width="22" height="22" rx="4" class="d-lane-off"/><rect x="156" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="182" y="0" width="22" height="22" rx="4" class="d-lane-off"/>
+</g>
+<text x="330" y="148" class="a-t" style="font-family:var(--font-mono)">EVEN: add r6, r6, 5  (x8)</text>
+<text x="0" y="204" class="a-m">reconverged</text>
+<g transform="translate(110,190)">
+<rect x="0" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="26" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="52" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="78" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="104" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="130" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="156" y="0" width="22" height="22" rx="4" class="d-lane-on"/><rect x="182" y="0" width="22" height="22" rx="4" class="d-lane-on"/>
+</g>
+<text x="330" y="206" class="a-t" style="font-family:var(--font-mono)">JOIN: shl r7, r4, 2</text>
+<text x="560" y="206" class="a-acc">immediate post-dominator</text>
+<path d="M545 90V148" stroke="var(--rose)" stroke-width="1.4" fill="none"/><text x="555" y="122" class="a-m" style="fill:var(--rose)">serialized: half the lanes idle</text>
+</svg>
+<figcaption>Eight lanes shown for clarity; a full warp has 32. Teal lanes are active, grey lanes are masked off.</figcaption>
+</figure>
+
+Both paths run one after the other with half the lanes idle, so SIMD efficiency drops to 71.7%. Branch divergence is free when all lanes of a warp agree; it costs when they do not. When the two paths are short, predication avoids the branch altogether. [`parity_select.simt`](kernels/parity_select.simt) computes the same result with one `selp`:
+
+```simt title="parity_select.simt"
+    and r5, r1, 1
+    setp.eq.u32 p0, r5, 0          // even lane?
+    selp.u32 r6, 40, 24, p0        // no branch: every lane stays active
+```
+
+| Kernel | Warp instructions | SIMD efficiency | Cycles |
+|---|---|---|---|
+| `divergence_demo` (branch) | 120 | 71.7% | 223 |
+| `parity_select` (predicated) | 48 | 100.0% | 161 |
+
+:::note A classic SIMT stack
+The simulated GPU uses a classic SIMT reconvergence stack, without the independent thread scheduling of recent NVIDIA GPUs. For well-structured kernels the results are the same; the difference only shows in code that relies on lanes of one warp making progress independently, such as spin locks between lanes.
+:::
+
+## Warp shuffles and votes
+
+Lanes of a warp can exchange registers directly, without shared memory or barriers:
+
+| Instruction | Meaning |
+|---|---|
+| `shfl.idx.b32 d, a, b` | `d` = `a` from lane `b` |
+| `shfl.up.b32 d, a, b` | from lane `laneid - b` |
+| `shfl.down.b32 d, a, b` | from lane `laneid + b` |
+| `shfl.xor.b32 d, a, b` | from lane `laneid ^ b` (butterfly) |
+| `vote.any.pred pD, p` / `vote.all.pred` | Warp-wide OR / AND of a predicate |
+| `vote.ballot.b32 d, p` | Bit mask of the lanes where `p` is true |
+
+An out-of-range or inactive source lane gives the caller its own value. `examples/gpu/warp_shuffle_reduce.simt` reduces a warp's values entirely in registers in log2(32) = 5 steps:
+
+```simt
+    mov r9, %warpsize
+    shr r9, r9, 1               // offset = warpsize / 2
+SHUFFLE:
+    setp.eq.u32 p1, r9, 0
+    @p1 bra REDUCED
+    shfl.down.b32 r10, r7, r9   // value from lane + offset
+    add r7, r7, r10
+    shr r9, r9, 1
+    bra SHUFFLE
+REDUCED:
+    mov r11, %laneid
+    setp.ne.u32 p2, r11, 0
+    @p2 exit
+    atom.global.add.u32 r12, [r1], r7
+    exit
+```
+
+On the same 4096 values it needs 6,528 warp instructions and 1,691 cycles, against 10,928 instructions and 2,273 cycles for the shared-memory tree, and it uses no barriers at all.
+
+## Atomics
+
+`atom.global.OP.T d, [addr], b` performs a read-modify-write at the L2 and returns the old value; `OP` is `add`, `min`, `max`, `exch`, `cas`, `and`, `or` or `xor` (`cas` takes a third operand). `atom.shared` does the same on shared memory. Atomics to the same 32-byte sector, from any warp or SM, are serialized, so contention matters. `examples/gpu/histogram_atomic.simt` counts values into bins:
+
+```shell
+simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
+    --buffer u32:4096:iota --buffer u32:256:zero --scalar 4096 --scalar 16
+```
+
+| Bins | Cycles | What happens |
+|---|---|---|
+| 1 | 17,092 | Every atomic hits the same word: fully serialized |
+| 16 | 8,904 | 16 hot words, still heavy contention |
+| 256 | 1,304 | Neighbouring lanes hit different bins: little contention |
+
+A common optimization is a per-block histogram in shared memory (`atom.shared.add`), merged into global memory once per block.
+
+## Occupancy and its limiter
+
+**Occupancy** is how many warps are resident on an SM compared with the maximum. More resident warps give the scheduler more independent instructions to pick from while other warps wait for memory. The number of blocks that fit on an SM is the minimum of four limits:
+
+| Limit | Parameter | Kernel property |
+|---|---|---|
+| Warp slots | `max_warps_per_sm` | Warps per block = block size / warp size |
+| Block slots | `max_blocks_per_sm` | One per block |
+| Registers | `regs_per_sm`, `reg_alloc_granularity` | Registers per thread (highest register used + 1, or `.reg N`) |
+| Shared memory | `shared_mem_per_sm` | `.shared` bytes per block |
+
+The resource that runs out first is the **limiter**, reported in every summary. On `edu-small`, `reduce_shared` (16 registers, 1 KiB shared memory, 256 threads) fits 4 blocks per SM, limited by warp slots. Shrink the register file and registers become the limiter:
+
+```shell
+simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
+    --buffer u32:4096:ones --buffer u32:1:zero --scalar 4096 -s regs_per_sm=8192
+```
+
+```output
+cycles 2795  warp-insts 10928  IPC 3.910  SIMD eff 96.0%
+occupancy achieved 41.2% / theoretical 50.0% (limited by registers, 2 blocks/SM)
+```
+
+Half the occupancy costs 23% more cycles here. Small blocks show another limit: with 64-thread blocks, `divergence_demo` reports *limited by blocks, 8 blocks/SM*: 8 blocks of 2 warps fill only half of the 32 warp slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
+
+:::tip Occupancy is a means, not a goal
+Higher occupancy helps when warps stall on latency. A kernel with plenty of independent work per thread can run at full speed with modest occupancy, and using more registers or shared memory per thread can be worth a lower occupancy.
+:::
+
+## Coalescing
+
+A warp's global access is split into 32-byte **sectors**. When consecutive lanes access consecutive 4-byte words, a 32-lane warp touches exactly 4 sectors: the access is **coalesced**. When lanes are far apart, every lane needs its own sector and most of each transfer is wasted. [`strided_copy.simt`](kernels/strided_copy.simt) reads `in[i * stride]`:
+
+```shell
+simpipe gpu docs/guide/kernels/strided_copy.simt --grid 16 --block 256 \
+    --buffer u32:131072:iota --buffer u32:4096:zero --scalar 4096 --scalar 32
+```
+
+| Stride (words) | Load transactions | Coalescing (loads and stores) | Cycles |
+|---|---|---|---|
+| 1 | 512 | 100.0% | 1,034 |
+| 2 | 1,024 | 66.7% | 1,206 |
+| 32 | 4,096 | 22.2% | 3,336 |
+
+The loads alone go from 4 to 32 sectors per warp at stride 32 (12.5% efficiency); the stores stay coalesced. The fix is almost always in the data layout: store arrays of structures as structures of arrays, or stage a tile through shared memory and read it transposed there.
+
+## Shared-memory bank conflicts
+
+Shared memory has 32 banks, each 4 bytes wide. Word `w` lives in bank `w mod 32`. Lanes that access *different* words in the *same* bank are serialized; lanes that read the *same* word get a free broadcast. [`bank_stride.simt`](kernels/bank_stride.simt) has each lane read word `lane * stride`:
+
+```shell
+simpipe gpu docs/guide/kernels/bank_stride.simt --grid 1 --block 1024 --buffer u32:1024:zero --scalar 2
+```
+
+| Stride | Extra cycles from conflicts (32 warps) | Per warp |
+|---|---|---|
+| 1 | 0 | none: 32 lanes, 32 banks |
+| 2 | 32 | 2-way conflict: 1 extra cycle |
+| 32 | 992 | 32-way conflict: 31 extra cycles |
+
+Padding a shared array by one word per row (for example a 16 x 17 tile instead of 16 x 16) is the standard fix for column accesses.
+
+## Profiling with the GPU dashboard
+
+Every launch reports where the issue slots went. Use it as a decision tree:
+
+| Dominant stall | Meaning | Try |
+|---|---|---|
+| **memory** | Warps wait for global memory | Better coalescing, shared-memory reuse, more occupancy to hide latency |
+| **scoreboard** | Warps wait for results of their own earlier instructions | More independent instructions per thread (unrolling, several elements per thread), more warps |
+| **pipeline** | A functional unit is saturated | Fewer SFU operations (`div`, `sqrt`, `sin`), cheaper instruction choices |
+| **barrier** | Warps wait at `bar.sync` | Balance work between warps, fewer barriers, warp shuffles instead of shared memory |
+| **idle**, **drained** | Schedulers have no warps | A larger grid, smaller blocks for better load balance |
+
+The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupancy, SIMD efficiency, coalescing, cache hit rates, a per-SM timeline (set `timeline_interval`) and IPC per SM. Compare warp schedulers with `-s scheduler=lrr`, `gto` or `two_level`.
+
+## ISA quick reference
+
+`T` is a type suffix: `.u32`, `.s32`, `.f32`, `.b32`; memory accesses also accept `.u8 .s8 .u16 .s16`. Operands are registers `r0`-`r255`, predicates `p0`-`p7`, special registers, or immediates (decimal, `0x` hex, `0b` binary, floats such as `1.5` for `.f32`).
+
+| Instruction | Semantics | Unit |
+|---|---|---|
+| `mov.T d, a` | `d = a` (register, immediate or special register) | ALU |
+| `add`, `sub`, `mul.T d, a, b` | Arithmetic; integers wrap around | ALU |
+| `mul.hi.{u32,s32} d, a, b` | High 32 bits of the 64-bit product | ALU |
+| `mad.T d, a, b, c`, `fma.f32 d, a, b, c` | `d = a * b + c` (`fma` rounds once) | ALU |
+| `div`, `rem.T d, a, b` | Division; integer division by 0 gives all ones (`div`) or `a` (`rem`) | SFU |
+| `neg`, `abs.T d, a`; `min`, `max.T d, a, b` | | ALU |
+| `and`, `or`, `xor d, a, b`; `not d, a` | Bitwise | ALU |
+| `shl d, a, b`; `shr.{u32,s32} d, a, b` | Shifts (logical or arithmetic) | ALU |
+| `setp.CMP.T pD, a, b` | `CMP` is `eq ne lt le gt ge` | ALU |
+| `selp.T d, a, b, [!]p` | `d = p ? a : b` | ALU |
+| `rcp`, `sqrt`, `rsqrt`, `sin`, `cos`, `ex2`, `lg2.f32 d, a` | Transcendentals | SFU |
+| `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | Type conversion | ALU |
+| `ld.{global,shared}.T d, [addr]`; `st.{global,shared}.T [addr], a` | Load and store; `[rN]`, `[rN+imm]`, `[imm]` | LDST |
+| `ld.param d, [i]` | Launch parameter `i` | ALU |
+| `atom.{global,shared}.OP.T d, [addr], b [, c]` | Atomic read-modify-write; returns the old value | LDST |
+| `vote.{any,all}.pred pD, [!]p`; `vote.ballot.b32 d, [!]p` | Warp votes | ALU |
+| `shfl.{idx,up,down,xor}.b32 d, a, b` | Warp shuffles | ALU |
+| `bra label` | Branch; diverges when guarded and lanes disagree | CTRL |
+| `bar.sync [id]` | Block-wide barrier | CTRL |
+| `membar` | Wait for this warp's outstanding memory operations | CTRL |
+| `exit`, `ret` | End the executing lanes | CTRL |
+| `nop` | | CTRL |
+
+Directives: `.kernel name` starts a kernel (a file may contain several; select one with `--kernel`), `.shared BYTES` declares shared memory per block, `.reg N` reserves registers. Comments start with `//` or `#`. Every kernel ends with an implicit `exit`.
+
+The complete reference, including the timing model, the GPU presets and the known simplifications, is in [`examples/gpu/README.md`](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md). Prefer to write C-like code? See [OpenCL kernels](opencl.html).
+
+## Example kernels
+
+| File | What it shows |
+|---|---|
+| `vector_add.simt` | Indexing, bounds checks, perfectly coalesced loads |
+| `saxpy.simt` | A memory-bound kernel, `fma`, `f32` parameters |
+| `reduce_shared.simt` | Shared memory, `bar.sync`, tree reduction, divergence inside a loop |
+| `matmul_naive.simt` | 2-D grids, broadcast and coalesced loads |
+| `matmul_tiled.simt` | Shared-memory tiling: 8 times fewer global transactions |
+| `histogram_atomic.simt` | Global atomics and contention |
+| `divergence_demo.simt` | Branch divergence and automatic reconvergence |
+| `warp_shuffle_reduce.simt` | Warp shuffles: a reduction without shared memory |
+
+All are in [`examples/gpu`](https://github.com/leondavi/simpipe/tree/master/examples/gpu). The three kernels written for this page are in [`docs/guide/kernels`](https://github.com/leondavi/simpipe/tree/master/docs/guide/kernels).

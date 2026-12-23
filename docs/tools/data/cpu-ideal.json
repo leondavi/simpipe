@@ -1,0 +1,426 @@
+{
+  "name": "ideal",
+  "model": "ooo",
+  "cores": 1,
+  "freq_ghz": 3.0,
+  "ooo": {
+    "fetch_width": 16,
+    "fetch_block_bytes": 128,
+    "max_taken_per_cycle": 16,
+    "fetch_buffer": 256,
+    "frontend_latency": 1,
+    "rename_width": 16,
+    "issue_width": 16,
+    "commit_width": 16,
+    "rob_size": 2048,
+    "iq_size": 1024,
+    "lq_size": 1024,
+    "sq_size": 1024,
+    "store_buffer": 256,
+    "int_phys_regs": 4096,
+    "fp_phys_regs": 4096,
+    "mispredict_penalty": 0,
+    "decode_redirect_penalty": 0,
+    "mem_dep": "oracle",
+    "store_forward_latency": 4,
+    "fus": [
+      {
+        "name": "alu",
+        "count": 16,
+        "ops": [
+          {
+            "class": "int_alu",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "branch",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "jump",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "nop",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "muldiv",
+        "count": 8,
+        "ops": [
+          {
+            "class": "int_mul",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "int_div",
+            "latency": 18,
+            "pipelined": false
+          }
+        ]
+      },
+      {
+        "name": "fpu",
+        "count": 8,
+        "ops": [
+          {
+            "class": "fp_add",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "fp_mul",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_fma",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_cvt",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "fp_misc",
+            "latency": 2,
+            "pipelined": true
+          },
+          {
+            "class": "simd_alu",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "simd_mul",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_div",
+            "latency": 12,
+            "pipelined": false
+          },
+          {
+            "class": "fp_sqrt",
+            "latency": 16,
+            "pipelined": false
+          }
+        ]
+      },
+      {
+        "name": "load",
+        "count": 8,
+        "ops": [
+          {
+            "class": "load",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "atomic",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "store",
+        "count": 8,
+        "ops": [
+          {
+            "class": "store",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "system",
+        "count": 1,
+        "ops": [
+          {
+            "class": "system",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "fence",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      }
+    ]
+  },
+  "inorder": {
+    "threads": 1,
+    "fetch_width": 2,
+    "fetch_queue": 8,
+    "fetch_delay": 0,
+    "fetch_blocking": false,
+    "issue_width": 1,
+    "execute_stages": 4,
+    "forwarding": true,
+    "thread_policy": "rr",
+    "branch_prediction": true,
+    "branch_resolve_stage": 2,
+    "mispredict_penalty": 1,
+    "fus": [
+      {
+        "name": "alu",
+        "count": 1,
+        "ops": [
+          {
+            "class": "int_alu",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "branch",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "jump",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "nop",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "muldiv",
+        "count": 1,
+        "ops": [
+          {
+            "class": "int_mul",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "int_div",
+            "latency": 18,
+            "pipelined": false
+          }
+        ]
+      },
+      {
+        "name": "fpu",
+        "count": 1,
+        "ops": [
+          {
+            "class": "fp_add",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "fp_mul",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_fma",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_cvt",
+            "latency": 3,
+            "pipelined": true
+          },
+          {
+            "class": "fp_misc",
+            "latency": 2,
+            "pipelined": true
+          },
+          {
+            "class": "simd_alu",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "simd_mul",
+            "latency": 4,
+            "pipelined": true
+          },
+          {
+            "class": "fp_div",
+            "latency": 12,
+            "pipelined": false
+          },
+          {
+            "class": "fp_sqrt",
+            "latency": 16,
+            "pipelined": false
+          }
+        ]
+      },
+      {
+        "name": "load",
+        "count": 1,
+        "ops": [
+          {
+            "class": "load",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "atomic",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "store",
+        "count": 1,
+        "ops": [
+          {
+            "class": "store",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      },
+      {
+        "name": "system",
+        "count": 1,
+        "ops": [
+          {
+            "class": "system",
+            "latency": 1,
+            "pipelined": true
+          },
+          {
+            "class": "fence",
+            "latency": 1,
+            "pipelined": true
+          }
+        ]
+      }
+    ]
+  },
+  "bpred": {
+    "kind": "perfect",
+    "table_bits": 13,
+    "history_bits": 16,
+    "btb_entries": 4096,
+    "btb_assoc": 4,
+    "ras_entries": 32,
+    "indirect_bits": 10,
+    "tage_tables": 7,
+    "tage_table_bits": 10,
+    "tage_tag_bits": 10,
+    "tage_max_history": 200
+  },
+  "mem": {
+    "perfect": true,
+    "l1i": {
+      "name": "l1i",
+      "size_kb": 32,
+      "assoc": 8,
+      "line_bytes": 64,
+      "hit_latency": 1,
+      "mshrs": 4,
+      "ports": 16,
+      "replacement": "lru",
+      "prefetcher": {
+        "kind": "next_line",
+        "degree": 1
+      },
+      "write_miss": "fetch"
+    },
+    "l1d": {
+      "name": "l1d",
+      "size_kb": 32,
+      "assoc": 8,
+      "line_bytes": 64,
+      "hit_latency": 4,
+      "mshrs": 16,
+      "ports": 16,
+      "replacement": "lru",
+      "prefetcher": {
+        "kind": "stride",
+        "degree": 2,
+        "table": 64
+      },
+      "write_miss": "fetch"
+    },
+    "l2": {
+      "name": "l2",
+      "size_kb": 512,
+      "assoc": 8,
+      "line_bytes": 64,
+      "hit_latency": 14,
+      "mshrs": 32,
+      "ports": 1,
+      "replacement": "plru",
+      "prefetcher": {
+        "kind": "next_line",
+        "degree": 1
+      },
+      "write_miss": "fetch"
+    },
+    "l3": {
+      "name": "l3",
+      "size_kb": 4096,
+      "assoc": 16,
+      "line_bytes": 64,
+      "hit_latency": 40,
+      "mshrs": 64,
+      "ports": 1,
+      "replacement": "srrip",
+      "prefetcher": {
+        "kind": "none"
+      },
+      "write_miss": "fetch"
+    },
+    "dram": {
+      "t_cas": 42,
+      "t_rcd": 42,
+      "t_rp": 42,
+      "t_ras": 96,
+      "t_rrd": 15,
+      "t_faw": 90,
+      "t_ccd": 8,
+      "banks": 16,
+      "row_bytes": 8192,
+      "bytes_per_cycle": 8.0,
+      "channels": 1,
+      "interleave_bytes": 256,
+      "overhead": 30,
+      "write_queue": 32
+    }
+  },
+  "sim": {
+    "max_insts": 0,
+    "max_cycles": 0,
+    "warmup_insts": 0,
+    "fast_forward_insts": 0,
+    "roi_only": false,
+    "pipeview_capacity": 0,
+    "sample_interval": 0,
+    "profile": false,
+    "echo_stdout": false,
+    "deadlock_cycles": 1000000,
+    "sampling": {
+      "unit_insts": 10000,
+      "detail_warmup_insts": 2000,
+      "interval_insts": 1000000
+    }
+  }
+}

@@ -1,0 +1,21 @@
+// strided_copy.simt -- out[i] = in[i * stride]
+// Parameters: [0] in (u32)  [1] out (u32)  [2] n  [3] stride
+.kernel strided_copy
+    ld.param r0, [0]
+    ld.param r1, [1]
+    ld.param r2, [2]
+    ld.param r3, [3]
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6       // i
+    setp.ge.u32 p0, r7, r2
+    @p0 exit
+    mul.lo.u32 r8, r7, r3           // i * stride
+    shl r8, r8, 2
+    add r8, r0, r8
+    ld.global.u32 r9, [r8]
+    shl r10, r7, 2
+    add r10, r1, r10
+    st.global.u32 [r10], r9
+    exit
