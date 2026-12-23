@@ -886,6 +886,25 @@ fn ooo_store_buffer_drain_width() {
     assert_eq!(preset("ooo-large").unwrap().ooo.store_drain_width, 2, "ooo-large has two store pipes");
 }
 
+/// A loop of 768 direct jumps 4 bytes apart fits a 1024-entry BTB. The set
+/// index used to drop the always-zero PC bit 1 of such code, so only half
+/// the sets were used and every jump missed.
+#[test]
+fn btb_uses_every_set_for_aligned_code() {
+    let src = |iters: u32| {
+        let mut s = format!(".text\n_start:\n  li t6, {iters}\nloop:\n");
+        for i in 0..768 {
+            s.push_str(&format!("  j k{i}\nk{i}:\n"));
+        }
+        s + "  addi t6, t6, -1\n  beqz t6, done\n  j loop\ndone:\n  li a0, 0\n  li a7, 93\n  ecall\n"
+    };
+    let mut cfg = perfect("ooo-medium");
+    cfg.bpred.btb_entries = 1024;
+    let misses = |n| run(cfg.clone(), &src(n)).cores[0].bpred.btb_misses;
+    let per_iter = (misses(60) - misses(20)) as f64 / 40.0;
+    assert!(per_iter < 2.0, "{per_iter} BTB misses per iteration of 770 branches");
+}
+
 /// load -> addi -> store through memory, where the store does not cover the
 /// load (forwarding fails): the load waits until the store has written the
 /// L1D from the store buffer, then reads it. Period = store (1) + L1D write

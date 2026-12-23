@@ -476,8 +476,16 @@ impl BranchUnit {
         }
     }
 
+    /// BTB set of a branch. The PC bits above the set index are folded in so
+    /// code aligned to 4 bytes (RISC-V without C) still uses every set.
+    #[inline]
+    fn btb_set(&self, pc: Addr) -> usize {
+        let p = pc >> 1;
+        ((p ^ (p >> self.btb_sets.trailing_zeros())) as usize) & (self.btb_sets - 1)
+    }
+
     fn btb_lookup(&mut self, pc: Addr) -> Option<Addr> {
-        let set = ((pc >> 1) as usize) & (self.btb_sets - 1);
+        let set = self.btb_set(pc);
         let base = set * self.btb_ways;
         self.btb_clock = self.btb_clock.wrapping_add(1);
         for i in base..base + self.btb_ways {
@@ -490,7 +498,7 @@ impl BranchUnit {
     }
 
     fn btb_insert(&mut self, pc: Addr, target: Addr) {
-        let set = ((pc >> 1) as usize) & (self.btb_sets - 1);
+        let set = self.btb_set(pc);
         let base = set * self.btb_ways;
         let clock = self.btb_clock;
         let victim = (base..base + self.btb_ways).find(|&i| self.btb[i].tag == pc).unwrap_or_else(|| {
