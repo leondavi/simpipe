@@ -214,18 +214,12 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null -s bpred.kind=
 
 ## How it works
 
-```text
-  program: ELF (RISC-V / x86-64) · assembly · x86 object · gem5 trace
-                                 │
-        functional frontends: exact execution, Linux syscalls, decode caches
-                                 │  correct-path micro-op stream
-                                 ▼  (class, registers, address, branch outcome)
-     timing models: in-order MT pipeline | out-of-order core  <──>  branch units
-                                 │
-       memory system: L1I / L1D -> L2 -> shared L3 -> DRAM (banks, rows, bus)
-
-       SIMT GPU device: assembler + CFG reconvergence -> SMs -> L1 -> L2 -> DRAM
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/how-it-works-dark.svg">
+    <img alt="How simpipe works: programs (RISC-V or x86-64 ELF, assembly, gem5 traces) enter functional frontends that execute them exactly and stream correct-path micro-ops to in-order multithreaded or out-of-order timing models with branch prediction, backed by an L1, L2, L3 and DRAM memory hierarchy. A separate GPU path runs SIMT assembly or OpenCL kernels on streaming multiprocessors (SIMT, ITS or MIMD) with their own memory. Both produce deterministic statistics, pipeline views and results for the CLI, Python API and GUI." src="docs/assets/figures/how-it-works-light.svg" width="100%">
+  </picture>
+</p>
 
 simpipe is **functional-first**. An ISA frontend executes the program exactly
 and streams correct-path micro-ops; the timing models decide when everything

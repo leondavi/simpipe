@@ -20,6 +20,7 @@ docs/
   assets/video/demo.mp4      demo video (H.264/AAC), added by the maintainer
   assets/video/demo.webm     demo video (VP9/Opus), optional
   tools/poster.html          source of demo-poster.png
+  tools/how_it_works.py      generates assets/figures/how-it-works-{light,dark}.svg (README figure)
   tools/optimize_screenshots.py  copies and recompresses GUI screenshots
 
   guide/src/*.md             sources of the guides (edit these)
