@@ -79,7 +79,7 @@ cargo run --release -p simpipe-ui
 Python:
 
 ```bash
-pip install maturin && maturin develop        # builds the engine into the `simpipe` package
+pip install maturin && maturin develop --release   # builds the engine into the `simpipe` package
 ```
 
 ```python
@@ -125,9 +125,11 @@ These programs work straight away, with no compiler needed.
 simpipe run <program> [-p preset] [-c config.toml] [-s key=value]... [--json stats.json]
                       [--kanata pipeline.log] [--profile N] [--warmup N] [--max-insts N]
                       [--sample UNIT:INTERVAL] [-- program args...]
-simpipe sweep <program>... --param ooo.rob_size=64,128,256 --param bpred.kind=gshare,tage [-j N]
+simpipe sweep <program>... [--param ooo.rob_size=64,128,256] [--param bpred.kind=gshare,tage] [-j N]
+                                             no --param: one run per program (a batch)
 simpipe exec <program>                       functional only, reports MIPS
 simpipe gpu kernel.simt --grid 64 --block 256 --buffer f32:16384:iota --scalar 2.0 [-t N]
+                      [-m simt|its|mimd|all]
 simpipe trace <csv|dir>                      legacy simpipe v1 / gem5 traces
 simpipe asm prog.s | simpipe disasm prog.elf --addr main
 simpipe presets | simpipe config ooo-medium --toml
@@ -343,7 +345,7 @@ The GPU suite checks:
 To run everything:
 
 ```bash
-cargo test --workspace --release && maturin develop && pytest
+cargo test --workspace --release && maturin develop --release && pytest
 ```
 
 ## Teaching with simpipe
@@ -468,7 +470,8 @@ These are listed so results are interpreted correctly:
 - **x86-64:** no x87, AVX or SSE3+ opcodes. The decoder front end (uop cache,
   macro-fusion) is simplified to fetch/decode width parameters.
 - **GPU:** instruction fetch is ideal, there is no constant cache, it uses a
-  classic SIMT stack, and it has a single L2 without an interconnect model.
+  classic SIMT stack by default (independent thread scheduling and MIMD are
+  optional models), and it has a single L2 without an interconnect model.
 
 ## Citing simpipe
 

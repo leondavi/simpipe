@@ -90,7 +90,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "sim.echo_stdout": ("bool", "Echo program output while simulating.", "`true`, `false`"),
     "sim.deadlock_cycles": ("int", "Abort if nothing commits for this many cycles (deadlock guard).", "10^5 to 10^7"),
     "sim.sampling.unit_insts": ("int", "SMARTS: instructions measured in detail per sampling unit.", "1000 to 100000"),
-    "sim.sampling.detail_warmup_insts": ("int", "SMARTS: detailed but unmeasured warm-up before each unit.", "0 to 10000"),
+    "sim.sampling.detail_warmup_insts": ("int", "SMARTS: detailed but unmeasured warm-up before each unit; below 2000 the IPC estimate is biased low.", "2000 to 10000"),
     "sim.sampling.interval_insts": ("int", "SMARTS: distance between unit starts; the gap is functionally warmed.", "10^5 to 10^7"),
 }
 

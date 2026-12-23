@@ -130,7 +130,9 @@ pub struct LaunchStats {
     /// Sector bytes moved for global loads and stores (atomics excluded).
     pub global_transferred_bytes: u64,
     /// requested / transferred bytes of global loads and stores (1.0 =
-    /// perfectly coalesced).
+    /// perfectly coalesced). Lanes reading the same word each count their
+    /// bytes as requested, so broadcast loads can exceed 1.0 (as NVIDIA's
+    /// global load efficiency can exceed 100%).
     pub coalescing_efficiency: f64,
     pub shared_insts: u64,
     /// Extra serialized cycles caused by shared-memory bank conflicts.

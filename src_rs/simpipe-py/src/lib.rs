@@ -14,6 +14,7 @@ use pyo3::types::{PyBytes, PyDict};
 use simpipe_core::config::{self, SimConfig};
 use simpipe_core::gpu;
 use simpipe_core::isa::run_functional;
+use simpipe_core::meta::file_name;
 use simpipe_core::sim::{Program, RunIo, Simulation};
 use simpipe_core::SimError;
 
@@ -56,6 +57,15 @@ fn make_program(
     })
 }
 
+/// The guest's argv: `args` as given, or else just the program's file name
+/// (never its directory, so results do not depend on where it lives).
+fn guest_argv(args: Option<Vec<String>>, path: Option<&str>) -> Vec<String> {
+    match args {
+        Some(a) if !a.is_empty() => a,
+        _ => vec![path.map(file_name).unwrap_or_else(|| "prog".into())],
+    }
+}
+
 /// A CPU simulation (one or more cores running a program).
 #[pyclass(module = "simpipe._core", name = "Simulation")]
 struct Simulation_ {
@@ -87,12 +97,14 @@ impl Simulation_ {
             py.detach(move || Simulation::from_trace_path(cfg, &tp, trace_max)).map_err(err)?
         } else {
             let prog = make_program(path, asm, elf, x86_code, csv)?;
-            let mut argv = args.unwrap_or_default();
-            if argv.is_empty() {
-                argv.push(path.unwrap_or("prog").to_string());
-            }
+            let argv = guest_argv(args, path);
             let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default() };
-            py.detach(move || Simulation::new_io(cfg, std::slice::from_ref(&prog), &argv, &io)).map_err(err)?
+            let mut sim =
+                py.detach(move || Simulation::new_io(cfg, std::slice::from_ref(&prog), &argv, &io)).map_err(err)?;
+            if let (Some(p), Some(m)) = (path, sim.meta.programs.first_mut()) {
+                m.name = file_name(p);
+            }
+            sim
         };
         Ok(Simulation_ { inner: Mutex::new(sim) })
     }
@@ -196,10 +208,7 @@ fn run_functional_(
     env: Option<Vec<String>>,
 ) -> PyResult<(u64, Option<i64>, String)> {
     let prog = make_program(path, asm, elf, x86_code, None)?;
-    let mut argv = args.unwrap_or_default();
-    if argv.is_empty() {
-        argv.push(path.unwrap_or("prog").to_string());
-    }
+    let argv = guest_argv(args, path);
     py.detach(move || {
         let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default() };
         let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;

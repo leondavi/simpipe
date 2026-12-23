@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use crate::bpred::BpredStats;
 use crate::mem::{CacheStats, DramStats};
+use crate::meta::RunMeta;
 use crate::types::{Addr, OpClass};
 
 /// Top-down (TMA level 1/2) issue-slot accounting at the rename/dispatch stage.
@@ -55,6 +56,8 @@ pub struct Sample {
     pub ipc: f64,
     pub l1d_miss_rate: f64,
     pub branch_mpki: f64,
+    /// Reorder-buffer entries in use at the sample, mean over the
+    /// out-of-order cores (0 with in-order cores).
     pub rob_occupancy: f64,
 }
 
@@ -121,11 +124,18 @@ pub struct NamedCacheStats {
     pub mpki: f64,
 }
 
+/// Detailed warm-up per sampling unit below which the sampled IPC estimate
+/// is measurably biased low (pipeline and speculative state start cold).
+pub const MIN_UNBIASED_DETAIL_WARMUP: u64 = 2000;
+
 /// Results of a sampled (SMARTS-style) simulation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SampledStats {
     pub units: u64,
     pub unit_insts: u64,
+    /// Detailed, unmeasured instructions before each unit.
+    #[serde(default)]
+    pub detail_warmup_insts: u64,
     pub interval_insts: u64,
     /// All instructions executed (functionally warmed + detailed).
     pub total_insts: u64,
@@ -148,12 +158,13 @@ pub struct SampledStats {
 
 impl SampledStats {
     pub fn report(&self) -> String {
-        format!(
-            "sampled simulation: {} units of {} insts every {} insts\n  \
+        let mut s = format!(
+            "sampled simulation: {} units of {} insts (after {} detailed warm-up insts) every {} insts\n  \
              estimated IPC {:.4} (CPI {:.4} ± {:.4} at 95%, ±{:.2}%)\n  \
              estimated cycles {:.0} for {} instructions ({} measured), host {:.2}s\n",
             self.units,
             self.unit_insts,
+            self.detail_warmup_insts,
             self.interval_insts,
             self.ipc_estimate,
             self.cpi_mean,
@@ -163,7 +174,15 @@ impl SampledStats {
             self.total_insts,
             self.measured_insts,
             self.host_seconds
-        )
+        );
+        if self.detail_warmup_insts < MIN_UNBIASED_DETAIL_WARMUP {
+            s.push_str(&format!(
+                "  warning: with less than {MIN_UNBIASED_DETAIL_WARMUP} detailed warm-up instructions per unit the \
+                 estimate is biased towards a lower IPC (by up to about 5% on an out-of-order core), which the \
+                 confidence interval does not include; raise sim.sampling.detail_warmup_insts\n"
+            ));
+        }
+        s
     }
 }
 
@@ -190,6 +209,9 @@ pub struct SimStats {
     /// summed over hardware threads: number -> count.
     #[serde(default)]
     pub unknown_syscalls: std::collections::BTreeMap<u64, u64>,
+    /// What produced these results (version, configuration, program digests).
+    #[serde(default)]
+    pub meta: RunMeta,
 }
 
 impl SimStats {
@@ -207,7 +229,7 @@ impl SimStats {
                 serde_json::Value::Bool(b) => out.push((prefix.to_string(), *b as u8 as f64)),
                 serde_json::Value::Object(m) => {
                     for (k, v) in m {
-                        if k == "samples" || k == "profile" || k == "threads" {
+                        if k == "samples" || k == "profile" || k == "threads" || k == "meta" {
                             continue;
                         }
                         let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
@@ -229,6 +251,101 @@ impl SimStats {
         }
         walk("", &v, &mut out);
         out
+    }
+
+    /// Miss rate of a cache level over all its instances: `"l1d"` covers
+    /// `l1d` (one core) or `l1d.0`, `l1d.1`, ... (one per core). `None` if
+    /// the level does not exist.
+    pub fn level_miss_rate(&self, level: &str) -> Option<f64> {
+        let (mut acc, mut miss, mut found) = (0u64, 0u64, false);
+        for c in &self.caches {
+            let same = c.name == level || c.name.strip_prefix(level).is_some_and(|r| r.starts_with('.'));
+            if same {
+                found = true;
+                acc += c.stats.accesses;
+                miss += c.stats.misses;
+            }
+        }
+        found.then(|| if acc > 0 { miss as f64 / acc as f64 } else { 0.0 })
+    }
+
+    /// All cores combined into one record, for chip-wide views of a
+    /// multi-core run (the only core of a single-core run unchanged).
+    ///
+    /// Event counts (instructions, branches, top-down slots, stall cycles,
+    /// loads...) are summed, `cycles` is the sum of the cores' cycles (so
+    /// stall counts divided by it are fractions of core-cycles), occupancies
+    /// are core-cycle-weighted means, the load latency is load-weighted, and
+    /// `ipc`/`cpi` are chip-wide (this run's `ipc`, and its inverse).
+    pub fn all_cores(&self) -> CoreStats {
+        if self.cores.len() <= 1 {
+            return self.cores.first().cloned().unwrap_or_default();
+        }
+        fn add(a: &mut serde_json::Value, b: &serde_json::Value) {
+            use serde_json::Value;
+            match (a, b) {
+                (Value::Number(x), Value::Number(y)) => {
+                    if let (Some(p), Some(q)) = (x.as_u64(), y.as_u64()) {
+                        *x = (p + q).into();
+                    }
+                }
+                (Value::Object(x), Value::Object(y)) => {
+                    for (k, v) in y {
+                        match x.get_mut(k) {
+                            Some(e) => add(e, v),
+                            None => {
+                                x.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                (Value::Array(x), Value::Array(y)) => x.extend(y.iter().cloned()),
+                _ => {}
+            }
+        }
+        let mut sum = serde_json::to_value(&self.cores[0]).unwrap_or_default();
+        for c in &self.cores[1..] {
+            add(&mut sum, &serde_json::to_value(c).unwrap_or_default());
+        }
+        let mut all: CoreStats = serde_json::from_value(sum).unwrap_or_default();
+        let wsum = |f: &dyn Fn(&CoreStats) -> (f64, f64)| {
+            let (num, den) = self.cores.iter().map(f).fold((0.0, 0.0), |a, b| (a.0 + b.0 * b.1, a.1 + b.1));
+            if den > 0.0 {
+                num / den
+            } else {
+                0.0
+            }
+        };
+        all.avg_rob_occupancy = wsum(&|c| (c.avg_rob_occupancy, c.cycles as f64));
+        all.avg_iq_occupancy = wsum(&|c| (c.avg_iq_occupancy, c.cycles as f64));
+        all.avg_load_latency = wsum(&|c| (c.avg_load_latency, c.loads as f64));
+        all.core = 0;
+        all.ipc = self.ipc;
+        all.cpi = if self.insts > 0 { self.cycles as f64 / self.insts as f64 } else { 0.0 };
+        all.branch_mpki = self.branch_mpki();
+        all
+    }
+
+    /// Misses per 1000 instructions of a cache level over all its instances
+    /// and all instructions (see [`SimStats::level_miss_rate`]).
+    pub fn level_mpki(&self, level: &str) -> Option<f64> {
+        let mut miss = None;
+        for c in &self.caches {
+            if c.name == level || c.name.strip_prefix(level).is_some_and(|r| r.starts_with('.')) {
+                *miss.get_or_insert(0u64) += c.stats.misses;
+            }
+        }
+        miss.map(|m| if self.insts > 0 { m as f64 * 1000.0 / self.insts as f64 } else { 0.0 })
+    }
+
+    /// Branch mispredictions per 1000 instructions over all cores.
+    pub fn branch_mpki(&self) -> f64 {
+        let mp: u64 = self.cores.iter().map(|c| c.bpred.mispredicts).sum();
+        if self.insts > 0 {
+            mp as f64 * 1000.0 / self.insts as f64
+        } else {
+            0.0
+        }
     }
 
     /// Human-readable summary report.

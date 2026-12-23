@@ -90,7 +90,7 @@ maturin develop --release
 
 - `maturin develop` installs into the **active virtual environment**; it refuses to run without one (or a conda environment). Activate one first.
 - Rust must be installed (`rustup`), because maturin compiles the engine.
-- Without `--release` the engine is built unoptimized and simulates many times slower.
+- The engine is always built optimized: plain `maturin develop` uses the `release-py` profile set in `pyproject.toml`, and `--release` uses Cargo's `release` profile. Only an explicit debug build (`--profile dev`) simulates many times slower.
 - After pulling new changes, run `maturin develop --release` again.
 - `ModuleNotFoundError: No module named 'simpipe._core'` means the extension was not built into the Python you are running: check `which python` inside the venv.
 
@@ -111,7 +111,7 @@ Detailed simulation of programs that miss in the caches most of the time is much
 - `--max-insts N` to stop early, `--fast-forward` and `--warmup` to pick a region;
 - region-of-interest markers with `-s sim.roi_only=true`;
 - `--sample UNIT:INTERVAL` for statistical sampling of long runs;
-- `simpipe exec` to check functional behaviour first (tens of MIPS).
+- `simpipe exec` to check functional behaviour first (tens of MIPS or more).
 
 ### Why is the L2 or L3 miss rate so high when performance is fine?
 

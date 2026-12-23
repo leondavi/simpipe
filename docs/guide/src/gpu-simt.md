@@ -82,18 +82,18 @@ simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
 
 ```output
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 802  warp-insts 608  IPC 0.758  SIMD eff 100.0%
+cycles 1002  warp-insts 608  IPC 0.607  SIMD eff 100.0%
 occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 9.5% scoreboard 3.2% memory 75.3% pipeline 5.0% barrier 0.0% idle 1.0% drained 6.0%
+issue slots: issued 7.6% scoreboard 2.6% memory 60.3% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 ```
 
-`c` holds 1, 2, 3, ...: correct. The summary already tells a story: SIMD efficiency is 100% (no divergence), coalescing is 100% (neighbouring threads read neighbouring words), and 75% of issue slots wait for memory. Vector add does one addition per 12 bytes moved, so it is memory bound, as it should be. The rest of this page explains each of these numbers.
+`c` holds 1, 2, 3, ...: correct. The summary already tells a story: SIMD efficiency is 100% (no divergence), coalescing is 100% (neighbouring threads read neighbouring words), and 60% of issue slots wait for memory. Vector add does one addition per 12 bytes moved, so it is memory bound, as it should be. Most of the 21% *idle* slots are the kernel launch overhead: every launch spends its first 200 cycles (`kernel_launch_latency`) setting up the grid before the first block starts. The rest of this page explains each of these numbers.
 
 :::tip Try it in the GUI
 Open `examples/gpu/vector_add.simt` in the desktop app (or pick *vector add* from the GPU programs). The Kernel tab shows the listing, the Launch tab the grid and buffers, and the GPU Dashboard every statistic with explanations.
@@ -174,8 +174,8 @@ simpipe gpu examples/gpu/matmul_tiled.simt --grid 4,4 --block 16,16 \
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
-| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,414 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,369 |
+| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,614 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,521 |
 
 Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size the L1 cache rescues the naive version, so the cycle counts are close; the traffic difference is what grows with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
 
@@ -215,17 +215,17 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 
 ```output
 kernel reduce_shared  grid [16, 1, 1] block [256, 1, 1]
-cycles 2273  warp-insts 10928  IPC 4.808  SIMD eff 96.0%
-occupancy achieved 70.2% / theoretical 100.0% (limited by warps, 4 blocks/SM)
-global ld/st 128/0  transactions 528/0  coalescing 97.3%  shared bank conflicts 0
+cycles 2471  warp-insts 10928  IPC 4.423  SIMD eff 96.0%
+occupancy achieved 69.9% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+global ld/st 128/0  transactions 512/0  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 0
-issue slots: issued 60.1% scoreboard 15.3% memory 5.3% pipeline 4.9% barrier 9.2% idle 3.1% drained 2.1%
+issue slots: issued 55.3% scoreboard 14.2% memory 4.9% pipeline 4.5% mem_throttle 0.0% barrier 8.4% idle 10.9% drained 1.8%
 
 buffer 0 (u32[4096]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 1 (u32[1]): [4096]
 ```
 
-The sum is 4096, as expected. 9.2% of the issue slots are spent waiting at barriers.
+The sum is 4096, as expected. 8.4% of the issue slots are spent waiting at barriers.
 
 ## Divergence and automatic reconvergence
 
@@ -274,11 +274,11 @@ JOIN:
     29  exit
 
 kernel divergence_demo  grid [2, 1, 1] block [64, 1, 1]
-cycles 223  warp-insts 120  IPC 0.538  SIMD eff 71.7%
+cycles 423  warp-insts 120  IPC 0.284  SIMD eff 71.7%
 occupancy achieved 6.2% / theoretical 50.0% (limited by blocks, 8 blocks/SM)
 global ld/st 0/4  transactions 0/16  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 0 writes 0
-issue slots: issued 6.7% scoreboard 13.2% memory 26.7% pipeline 3.4% barrier 0.0% idle 0.0% drained 50.0%
+issue slots: issued 3.5% scoreboard 7.0% memory 14.1% pipeline 1.7% mem_throttle 0.0% barrier 0.0% idle 47.5% drained 26.2%
 
 buffer 0 (u32[128]): [40, 24, 40, 24, 40, 24, 40, 24, ...]
 ```
@@ -323,8 +323,8 @@ Both paths run one after the other with half the lanes idle, so SIMD efficiency 
 
 | Kernel | Warp instructions | SIMD efficiency | Cycles |
 |---|---|---|---|
-| `divergence_demo` (branch) | 120 | 71.7% | 223 |
-| `parity_select` (predicated) | 48 | 100.0% | 161 |
+| `divergence_demo` (branch) | 120 | 71.7% | 423 |
+| `parity_select` (predicated) | 48 | 100.0% | 361 |
 
 :::note SIMT, ITS and MIMD
 By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling of recent NVIDIA GPUs (per-thread PCs and convergence barriers), or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same; the timing and statistics differ, and code that relies on lanes of one warp making progress independently, such as spin locks between lanes, only completes under ITS and MIMD. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
@@ -336,14 +336,14 @@ Lanes of a warp can exchange registers directly, without shared memory or barrie
 
 | Instruction | Meaning |
 |---|---|
-| `shfl.idx.b32 d, a, b` | `d` = `a` from lane `b` |
+| `shfl.idx.b32 d, a, b` | `d` = `a` from lane `b` modulo the warp size |
 | `shfl.up.b32 d, a, b` | from lane `laneid - b` |
 | `shfl.down.b32 d, a, b` | from lane `laneid + b` |
 | `shfl.xor.b32 d, a, b` | from lane `laneid ^ b` (butterfly) |
 | `vote.any.pred pD, p` / `vote.all.pred` | Warp-wide OR / AND of a predicate |
 | `vote.ballot.b32 d, p` | Bit mask of the lanes where `p` is true |
 
-An out-of-range or inactive source lane gives the caller its own value. `examples/gpu/warp_shuffle_reduce.simt` reduces a warp's values entirely in registers in log2(32) = 5 steps:
+For `up`, `down` and `xor`, a source lane outside the warp gives the caller its own value; so does an inactive source lane, for every mode. `examples/gpu/warp_shuffle_reduce.simt` reduces a warp's values entirely in registers in log2(32) = 5 steps:
 
 ```simt
     mov r9, %warpsize
@@ -363,7 +363,7 @@ REDUCED:
     exit
 ```
 
-On the same 4096 values it needs 6,528 warp instructions and 1,691 cycles, against 10,928 instructions and 2,273 cycles for the shared-memory tree, and it uses no barriers at all.
+On the same 4096 values it needs 6,528 warp instructions and 1,891 cycles, against 10,928 instructions and 2,471 cycles for the shared-memory tree, and it uses no barriers at all.
 
 ## Atomics
 
@@ -376,9 +376,9 @@ simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
 
 | Bins | Cycles | What happens |
 |---|---|---|
-| 1 | 17,092 | Every atomic hits the same word: fully serialized |
-| 16 | 8,904 | 16 hot words, still heavy contention |
-| 256 | 1,304 | Neighbouring lanes hit different bins: little contention |
+| 1 | 17,292 | All 32 lanes of every warp hit the same word: 32 serialized passes per atomic |
+| 16 | 1,936 | Two lanes per bin in each warp (two passes), and every warp shares the same two sectors |
+| 256 | 1,229 | Neighbouring lanes hit different bins: one pass, little contention |
 
 A common optimization is a per-block histogram in shared memory (`atom.shared.add`), merged into global memory once per block.
 
@@ -401,11 +401,11 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 ```
 
 ```output
-cycles 2795  warp-insts 10928  IPC 3.910  SIMD eff 96.0%
+cycles 2997  warp-insts 10928  IPC 3.646  SIMD eff 96.0%
 occupancy achieved 41.2% / theoretical 50.0% (limited by registers, 2 blocks/SM)
 ```
 
-Half the occupancy costs 23% more cycles here. Small blocks show another limit: with 64-thread blocks, `divergence_demo` reports *limited by blocks, 8 blocks/SM*: 8 blocks of 2 warps fill only half of the 32 warp slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
+Half the occupancy costs 21% more cycles here. Small blocks show another limit: with 64-thread blocks, `divergence_demo` reports *limited by blocks, 8 blocks/SM*: 8 blocks of 2 warps fill only half of the 32 warp slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
 
 :::tip Occupancy is a means, not a goal
 Higher occupancy helps when warps stall on latency. A kernel with plenty of independent work per thread can run at full speed with modest occupancy, and using more registers or shared memory per thread can be worth a lower occupancy.
@@ -422,9 +422,9 @@ simpipe gpu docs/guide/kernels/strided_copy.simt --grid 16 --block 256 \
 
 | Stride (words) | Load transactions | Coalescing (loads and stores) | Cycles |
 |---|---|---|---|
-| 1 | 512 | 100.0% | 1,034 |
-| 2 | 1,024 | 66.7% | 1,206 |
-| 32 | 4,096 | 22.2% | 3,336 |
+| 1 | 512 | 100.0% | 1,234 |
+| 2 | 1,024 | 66.7% | 1,406 |
+| 32 | 4,096 | 22.2% | 3,356 |
 
 The loads alone go from 4 to 32 sectors per warp at stride 32 (12.5% efficiency); the stores stay coalesced. The fix is almost always in the data layout: store arrays of structures as structures of arrays, or stage a tile through shared memory and read it transposed there.
 
@@ -453,8 +453,9 @@ Every launch reports where the issue slots went. Use it as a decision tree:
 | **memory** | Warps wait for global memory | Better coalescing, shared-memory reuse, more occupancy to hide latency |
 | **scoreboard** | Warps wait for results of their own earlier instructions | More independent instructions per thread (unrolling, several elements per thread), more warps |
 | **pipeline** | A functional unit is saturated | Fewer SFU operations (`div`, `sqrt`, `sin`), cheaper instruction choices |
+| **mem_throttle** | Memory back-pressure: the SM's load/store unit is held by an earlier request waiting for a free L1 MSHR or cache port | Fewer, wider or better coalesced accesses, more reuse in shared memory; or more `l1.mshrs` in the configuration |
 | **barrier** | Warps wait at `bar.sync` | Balance work between warps, fewer barriers, warp shuffles instead of shared memory |
-| **idle**, **drained** | Schedulers have no warps | A larger grid, smaller blocks for better load balance |
+| **idle**, **drained** | Schedulers have no warps (idle includes the 200-cycle launch overhead) | A larger grid, smaller blocks for better load balance; fewer, larger launches |
 
 The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupancy, SIMD efficiency, coalescing, cache hit rates, a per-SM timeline (set `timeline_interval`) and IPC per SM. Compare warp schedulers with `-s scheduler=lrr`, `gto` or `two_level`.
 
