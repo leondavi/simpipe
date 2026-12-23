@@ -596,3 +596,21 @@ fn scheduler_policies_issue_order() {
     assert!(two.iter().all(|&(s, e)| e - s == 2 * 41), "two-level {two:?}");
     assert!(two[2].0 > two[1].1 && two[2].0 < two[1].1 + l2, "two-level {two:?}");
 }
+
+#[test]
+fn mad_f32_is_fused() {
+    // (1 + eps) * (1 - eps) - 1 = -eps^2: an unfused mad rounds the product
+    // to 1.0 and returns 0.
+    let k = Gpu::assemble(
+        "ld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r5, [3]\n\
+         mad.rn.f32 r3, r0, r1, r2\nmad.f32 r4, r0, r1, r2\nst.global.f32 [r5], r3\nst.global.f32 [r5+4], r4\n",
+    )
+    .unwrap();
+    let mut g = gpu("edu-small");
+    let d = g.alloc(8);
+    let (a, b, c) = (1.0f32 + f32::EPSILON, 1.0f32 - f32::EPSILON, -1.0f32);
+    g.launch(&k, [1, 1, 1], [1, 1, 1], &[a.to_bits(), b.to_bits(), c.to_bits(), d as u32]).unwrap();
+    let want = a.mul_add(b, c);
+    assert!(want != 0.0);
+    assert_eq!(g.read_f32s(d, 2), vec![want, want]);
+}

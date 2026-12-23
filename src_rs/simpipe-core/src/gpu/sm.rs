@@ -311,7 +311,8 @@ fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
         Mul => a.wrapping_mul(bb),
         MulHi if sg => ((a as i32 as i64 * bb as i32 as i64) >> 32) as u32,
         MulHi => ((a as u64 * bb as u64) >> 32) as u32,
-        Mad if fl => b(f(a) * f(bb) + f(c)),
+        // PTX mad.rn.f32 (sm_20 and later) is a fused multiply-add.
+        Mad if fl => b(f(a).mul_add(f(bb), f(c))),
         Mad => a.wrapping_mul(bb).wrapping_add(c),
         Fma => b(f(a).mul_add(f(bb), f(c))),
         Div if fl => b(f(a) / f(bb)),
