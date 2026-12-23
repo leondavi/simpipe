@@ -1049,3 +1049,17 @@ _start:
     );
     assert!(c.stalls.store_buffer_full * 10 > lost * 9, "store_buffer_full {} of {lost}", c.stalls.store_buffer_full);
 }
+
+/// A fetch group never crosses a cache line: with 3-wide fetch (12-byte
+/// blocks) the loop below straddles a line boundary inside one block, and
+/// both lines must be read from the L1I every iteration.
+#[test]
+fn inorder_fetch_group_stays_within_a_cache_line() {
+    // `li t6` plus 14 nops put the loop at TEXT_BASE + 60, the block [60, 72).
+    let src = format!(".text\n_start:\n  li t6, 1000\n{}loop:\n  addi t6, t6, -1\n  bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n", repeat("nop", 14));
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.inorder.fetch_width = 3;
+    let st = run(cfg, &src);
+    let l1i = st.caches.iter().find(|c| c.name == "l1i").unwrap();
+    assert!(l1i.stats.accesses >= 2000, "L1I accesses {}", l1i.stats.accesses);
+}

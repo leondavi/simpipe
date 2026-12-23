@@ -361,7 +361,8 @@ impl InOrderCore {
         let mut prev_end = first_pc;
         while macros < fw {
             let Some(u) = th.ctx.peek() else { break };
-            if u.first_uop() && (u.pc / block_bytes != block || (macros > 0 && u.pc != prev_end)) {
+            // One fetch block per cycle, within the cache line accessed above.
+            if u.first_uop() && (u.pc / block_bytes != block || u.pc >> 6 != line || (macros > 0 && u.pc != prev_end)) {
                 break;
             }
             let mut stop = false;
