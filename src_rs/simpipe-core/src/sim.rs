@@ -390,6 +390,7 @@ impl Simulation {
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
         }
+        sim.limit_streams();
         Ok(sim)
     }
 
@@ -407,7 +408,23 @@ impl Simulation {
                 *th = ThreadCtx::new(th.tid, Box::new(t.clone()));
             }
         }
+        sim.limit_streams();
         Ok(sim)
+    }
+
+    /// `max_insts` is per thread: each stream ends after exactly that many
+    /// detailed instructions, so no thread overshoots (wide issue or commit)
+    /// or runs ahead of the others (multithreading).
+    fn limit_streams(&mut self) {
+        let limit = self.cfg.sim.max_insts;
+        if limit > 0 {
+            for c in self.cores.iter_mut() {
+                for th in c.threads() {
+                    let p = th.pulled();
+                    th.set_limit(p + limit);
+                }
+            }
+        }
     }
 
     /// Functional warm-up of caches and branch predictors.

@@ -1050,6 +1050,27 @@ _start:
     assert!(c.stalls.store_buffer_full * 10 > lost * 9, "store_buffer_full {} of {lost}", c.stalls.store_buffer_full);
 }
 
+/// `max_insts` is per thread and exact: wide issue/commit used to overshoot
+/// by one, and multithreaded cores stopped on the sum over threads.
+#[test]
+fn max_insts_is_exact_per_thread() {
+    let body: String =
+        (1..=7).map(|i| format!("  addi s{i}, s{i}, 1\n")).collect::<String>() + "  ld a2, 0(sp)\n  add a3, a3, a2\n";
+    let src = looped(&body, 100_000, "  addi sp, sp, -64");
+    for name in ["inorder-scalar", "inorder-dual", "simpipe-mt", "ooo-medium", "ooo-large"] {
+        for n in [1000u64, 12_345] {
+            let mut cfg = preset(name).unwrap();
+            cfg.sim.max_insts = n;
+            cfg.sim.warmup_insts = 500;
+            let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run().unwrap();
+            assert_eq!(st.stop_reason, "max_insts reached", "{name}");
+            for t in &st.cores[0].threads {
+                assert_eq!(t.insts, n, "{name}: thread {} committed {}", t.tid, t.insts);
+            }
+        }
+    }
+}
+
 /// A fetch group never crosses a cache line: with 3-wide fetch (12-byte
 /// blocks) the loop below straddles a line boundary inside one block, and
 /// both lines must be read from the L1I every iteration.
