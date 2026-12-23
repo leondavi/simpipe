@@ -48,16 +48,18 @@ fn mem(m: &MemRef, sz: u8) -> String {
         Seg::None => {}
     }
     s.push('[');
+    // The 0x67 prefix selects 32-bit address registers.
+    let names = if m.addr32 { &R32 } else { &R64 };
     let mut first = true;
     if m.base != NO_REG {
-        s.push_str(R64[m.base as usize]);
+        s.push_str(names[m.base as usize]);
         first = false;
     }
     if m.index != NO_REG {
         if !first {
             s.push('+');
         }
-        let _ = write!(s, "{}*{}", R64[m.index as usize], m.scale);
+        let _ = write!(s, "{}*{}", names[m.index as usize], m.scale);
         first = false;
     }
     if first {
@@ -116,6 +118,8 @@ pub fn format(i: &Inst, pc: u64) -> String {
     let body = match i.op {
         Op::Alu(k) => two(["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"][k as usize]),
         Op::Test => two("test"),
+        // 63 /r without REX.W is movsxd r32, r/m32 (a plain 32-bit move).
+        Op::Mov if i.size2 == 4 => format!("movsxd {}, {}", opnd(&i.dst, sz), opnd(&i.src, 4)),
         Op::Mov => two("mov"),
         Op::Movzx | Op::Movsx => {
             let m = if i.op == Op::Movzx {
@@ -306,7 +310,8 @@ pub fn format(i: &Inst, pc: u64) -> String {
             ["cvtdq2pd", "cvttpd2dq", "cvtpd2dq", "cvtdq2ps", "cvttps2dq", "cvtps2dq", "cvtps2pd", "cvtpd2ps"]
                 [k as usize],
             opnd(&i.dst, 16),
-            opnd(&i.src, 16)
+            // cvtdq2pd and cvtps2pd read a 64-bit memory operand.
+            opnd(&i.src, if matches!(k, 0 | 6) { 8 } else { 16 })
         ),
         Op::Pmovmskb => format!("pmovmskb {}, {}", opnd(&i.dst, 4), opnd(&i.src, 16)),
         Op::Movmsk { dbl } => {
@@ -329,7 +334,12 @@ pub fn format(i: &Inst, pc: u64) -> String {
             };
             format!("cmp{p}{t} {}, {}", opnd(&i.dst, sz), opnd(&i.src, sz))
         }
-        Op::Pinsrw => format!("pinsrw {}, {}, {}", opnd(&i.dst, 16), opnd(&i.src, 2), opnd(&i.src2, 1)),
+        Op::Pinsrw => format!(
+            "pinsrw {}, {}, {}",
+            opnd(&i.dst, 16),
+            opnd(&i.src, if i.src.is_mem() { 2 } else { 4 }),
+            opnd(&i.src2, 1)
+        ),
         Op::Pextrw => format!("pextrw {}, {}, {}", opnd(&i.dst, 4), opnd(&i.src, 16), opnd(&i.src2, 1)),
         Op::CmpxchgWide => one(if sz == 16 { "cmpxchg16b" } else { "cmpxchg8b" }, &i.dst),
     };

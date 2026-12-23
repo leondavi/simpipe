@@ -354,6 +354,7 @@ fn unsupported_reports_error() {
     let mut v = Vec::new();
     let err = fe.step(&mut v).unwrap_err();
     assert!(matches!(err, SimError::Unsupported { .. }), "{err}");
+    assert!(format!("{err}").contains("x87"), "{err}");
     assert!(v.is_empty());
 }
 
@@ -1238,4 +1239,69 @@ fn cmpxchg16b_and_cmpxchg8b() {
         fe.mem.write_u64(DATA, 0x2222_2222_1111_1111);
     });
     assert_eq!((fe.gpr[0], fe.gpr[2], fe.rflags & ZF), (0x1111_1111, 0x2222_2222, 0));
+}
+
+#[test]
+fn prefix_and_encoding_edge_cases() {
+    // A REX prefix followed by a legacy prefix is ignored: 48 66 89 c8 = mov ax, cx.
+    let fe = x86(&[0x48, 0x66, 0x89, 0xc8], |fe| {
+        fe.gpr[0] = 0x1111_1111_1111_1111;
+        fe.gpr[1] = 0x2222_2222_2222_3333;
+    });
+    assert_eq!(fe.gpr[0], 0x1111_1111_1111_3333);
+    // With two REX prefixes the last one counts: 41 48 89 c8 = mov rax, rcx.
+    let fe = x86(&[0x41, 0x48, 0x89, 0xc8], |fe| fe.gpr[1] = 0xabcd_0000_0000_0001);
+    assert_eq!(fe.gpr[0], 0xabcd_0000_0000_0001);
+    // The last segment prefix wins: 64 2e 8b 03 = mov eax, [rbx] without fs.
+    let fe = x86(&[0x64, 0x2e, 0x8b, 0x03], |fe| {
+        fe.fs_base = 0x1000;
+        fe.gpr[3] = DATA;
+        fe.mem.write_u64(DATA, 0x55);
+        fe.mem.write_u64(DATA + 0x1000, 0x66);
+    });
+    assert_eq!(fe.gpr[0], 0x55);
+    // moffs forms: mov rax, [abs64]; mov [abs64], al.
+    let mut code = vec![0x48, 0xa1];
+    code.extend_from_slice(&DATA.to_le_bytes());
+    code.push(0xa2);
+    code.extend_from_slice(&(DATA + 16).to_le_bytes());
+    let (mut fe, per) = x86_uops(&code, |fe| fe.mem.write_u64(DATA, 0x0102_0304_0506_0708));
+    assert_eq!(fe.gpr[0], 0x0102_0304_0506_0708);
+    assert_eq!(fe.mem.read_u64(DATA + 16), 0x08);
+    assert_eq!(per[0][0].mem, Some(MemInfo { addr: DATA, size: 8 }));
+    assert_eq!(decode::decode(&code, BASE).unwrap().len, 10);
+    // Illegal or unmodelled encodings fail instead of executing as something else.
+    for (code, illegal) in [
+        (&[0x8f, 0xc8][..], true),         // XOP escape, not pop
+        (&[0x0f, 0x17, 0xc1], true),       // movhps with a register destination
+        (&[0x66, 0x0f, 0x16, 0xc1], true), // movhpd xmm, xmm
+        (&[0x66, 0x0f, 0xc3, 0x03], true), // movnti has no 16-bit form
+        (&[0x66, 0x50], false),            // push ax
+        (&[0x66, 0x6a, 0x01], false),      // push imm16
+        (&[0x66, 0x9c], false),            // pushf (16-bit)
+    ] {
+        let e = x86_err(code, |fe| fe.gpr[3] = DATA);
+        let ok = if illegal {
+            matches!(e, SimError::IllegalInstruction { .. })
+        } else {
+            matches!(e, SimError::Unsupported { .. })
+        };
+        assert!(ok, "{code:02x?}: {e}");
+    }
+    // movlhps (0F 16 with a register source) is still valid.
+    let fe = x86(&[0x0f, 0x16, 0xc1], |fe| {
+        fe.xmm[0] = 1;
+        fe.xmm[1] = 2;
+    });
+    assert_eq!(fe.xmm[0], 1 | 2 << 64);
+}
+
+#[test]
+fn disassembly_of_less_common_forms() {
+    let f = |code: &[u8]| disasm::format(&decode::decode(code, BASE).unwrap(), BASE);
+    assert_eq!(f(&[0x63, 0xc1]), "movsxd eax, ecx");
+    assert_eq!(f(&[0x48, 0x63, 0xc1]), "movsxd rax, ecx");
+    assert_eq!(f(&[0x67, 0x8b, 0x04, 0x8b]), "mov eax, dword ptr [ebx+ecx*4]");
+    assert_eq!(f(&[0x66, 0x0f, 0xc4, 0xc0, 0x01]), "pinsrw xmm0, eax, 0x1");
+    assert_eq!(f(&[0x66, 0x0f, 0xc4, 0x03, 0x01]), "pinsrw xmm0, word ptr [rbx], 0x1");
 }
