@@ -146,3 +146,32 @@ def test_sampled_simulation():
     assert s.total_insts == full.insts
     assert s.units >= 3
     assert abs(s.ipc_estimate - full.ipc) / full.ipc < 0.15
+
+
+ECHO = """
+.data
+buf: .space 64
+.text
+_start:
+    li a0, 0
+    la a1, buf
+    li a2, 64
+    li a7, 63
+    ecall
+    mv a2, a0
+    li a0, 1
+    la a1, buf
+    li a7, 64
+    ecall
+    li a0, 0
+    li a7, 93
+    ecall
+"""
+
+
+def test_stdin_reaches_the_program():
+    prog = sp.Program.asm(ECHO)
+    assert sp.execute(prog, stdin="hello")[2] == "hello"
+    sim = sp.Simulator(prog, "ooo-small", stdin=b"bytes in", env={"FOO": "1"})
+    sim.run()
+    assert sim.output == "bytes in"
