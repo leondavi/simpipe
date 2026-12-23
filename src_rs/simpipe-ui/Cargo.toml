@@ -1,0 +1,19 @@
+[package]
+name = "simpipe-ui"
+description = "Graphical user interface for the simpipe simulator"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "simpipe-ui"
+path = "src/main.rs"
+
+[dependencies]
+simpipe-core = { path = "../simpipe-core" }
+serde_json.workspace = true
+eframe = "0.38"
+egui_plot = "0.39"
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }

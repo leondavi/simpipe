@@ -1,0 +1,14 @@
+# A classic 5-stage-style scalar pipeline for teaching hazards:
+# no forwarding, predict-not-taken, single-cycle perfect memory.
+#   simpipe run examples/riscv/dep_chain.s -c examples/configs/teaching_inorder.toml
+preset = "inorder-scalar"
+name = "teaching-5stage"
+
+[inorder]
+execute_stages = 3
+forwarding = false
+branch_prediction = false
+branch_resolve_stage = 2
+
+[mem]
+perfect = true

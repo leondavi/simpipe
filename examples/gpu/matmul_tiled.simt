@@ -1,0 +1,73 @@
+// matmul_tiled.simt -- C = A * B with 16x16 shared-memory tiles.
+//
+// The classic tiling optimization: a block cooperatively stages a 16x16 tile
+// of A and of B in shared memory, synchronizes, and then every thread reuses
+// those tiles 16 times. Global traffic drops by ~16x compared with
+// matmul_naive.simt.
+// Parameters: [0] A  [1] B  [2] C  [3] N   (N must be a multiple of 16)
+// Launch: block = (16, 16), grid = (N/16, N/16).
+// Shared layout: As at bytes [0, 1024), Bs at [1024, 2048), row-major 16x16.
+
+.kernel matmul_tiled
+.shared 2048
+    ld.param r0, [0]            // A
+    ld.param r1, [1]            // B
+    ld.param r2, [2]            // C
+    ld.param r3, [3]            // N
+    mov r4, %tid.x              // tx
+    mov r5, %tid.y              // ty
+    mov r6, %ctaid.x
+    mov r7, %ctaid.y
+    shl r8, r7, 4
+    add r8, r8, r5              // row = by*16 + ty
+    shl r9, r6, 4
+    add r9, r9, r4              // col = bx*16 + tx
+    mov.f32 r10, 0.0            // accumulator
+
+    shl r11, r5, 4
+    add r11, r11, r4
+    shl r11, r11, 2             // &As[ty][tx]
+    add r12, r11, 1024          // &Bs[ty][tx]
+    shl r19, r5, 6              // &As[ty][0]
+    shl r20, r4, 2
+    add r20, r20, 1024          // &Bs[0][tx]
+
+    mov r13, 0                  // k0: first column of the current tile
+TILE:
+    mad.lo.u32 r14, r8, r3, r13 // As[ty][tx] = A[row*N + k0 + tx]
+    add r14, r14, r4
+    shl r14, r14, 2
+    add r14, r14, r0
+    ld.global.f32 r15, [r14]
+    st.shared.f32 [r11], r15
+    add r16, r13, r5            // Bs[ty][tx] = B[(k0+ty)*N + col]
+    mad.lo.u32 r16, r16, r3, r9
+    shl r16, r16, 2
+    add r16, r16, r1
+    ld.global.f32 r17, [r16]
+    st.shared.f32 [r12], r17
+    bar.sync                    // tiles are loaded
+
+    mov r18, 0                  // k
+INNER:
+    shl r21, r18, 2
+    add r21, r21, r19
+    ld.shared.f32 r22, [r21]    // As[ty][k]  (broadcast within a row)
+    shl r23, r18, 6
+    add r23, r23, r20
+    ld.shared.f32 r24, [r23]    // Bs[k][tx]  (16 consecutive words)
+    fma.rn.f32 r10, r22, r24, r10
+    add r18, r18, 1
+    setp.lt.u32 p0, r18, 16
+    @p0 bra INNER
+    bar.sync                    // everyone is done with the tiles
+
+    add r13, r13, 16
+    setp.lt.u32 p1, r13, r3
+    @p1 bra TILE
+
+    mad.lo.u32 r25, r8, r3, r9
+    shl r25, r25, 2
+    add r25, r25, r2
+    st.global.f32 [r25], r10
+    exit

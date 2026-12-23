@@ -1,0 +1,868 @@
+//! Assembler, control-flow analysis and pretty printer for the SIMT ISA.
+//!
+//! Besides parsing, the assembler builds the control-flow graph of the
+//! kernel and computes the *immediate post-dominator* of every conditional
+//! branch. That is the point where diverged lanes are guaranteed to meet
+//! again, and it is what the hardware SIMT reconvergence stack uses (real
+//! GPU compilers insert the equivalent SSY/BSYNC markers automatically).
+
+use super::isa::*;
+use crate::types::{SimError, SimResult};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// An assembled kernel.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Kernel {
+    pub name: String,
+    pub instrs: Vec<Instr>,
+    /// Registers per thread (highest register used + 1, or `.reg N`).
+    pub regs_used: u32,
+    /// Static shared memory per block, in bytes (`.shared N`).
+    pub shared_bytes: u32,
+    /// Number of 32-bit parameters referenced (max `ld.param` index + 1).
+    pub params_used: u32,
+    /// Label name -> instruction index.
+    pub labels: Vec<(String, u32)>,
+}
+
+impl Kernel {
+    pub fn label_at(&self, pc: u32) -> Option<&str> {
+        self.labels.iter().find(|(_, p)| *p == pc).map(|(n, _)| n.as_str())
+    }
+
+    fn label_or_pc(&self, pc: u32) -> String {
+        if pc == NO_PC {
+            return "<exit>".into();
+        }
+        match self.label_at(pc) {
+            Some(n) => n.to_string(),
+            None => format!("@{pc}"),
+        }
+    }
+
+    /// Pretty-print the kernel, annotating each conditional branch with its
+    /// computed reconvergence point.
+    pub fn disasm(&self) -> String {
+        let mut out = format!(".kernel {}\n", self.name);
+        out.push_str(&format!(
+            "// regs/thread: {}  shared: {} B  params: {}\n",
+            self.regs_used, self.shared_bytes, self.params_used
+        ));
+        for (pc, ins) in self.instrs.iter().enumerate() {
+            for (name, _) in self.labels.iter().filter(|(_, p)| *p as usize == pc) {
+                out.push_str(&format!("{name}:\n"));
+            }
+            let text = ins.format(&|t| self.label_or_pc(t));
+            out.push_str(&format!("  {pc:4}  {text:<44}"));
+            if ins.is_cond_branch() {
+                out.push_str(&format!("// reconverge at {}", self.label_or_pc(ins.reconv)));
+                if ins.reconv != NO_PC {
+                    out.push_str(&format!(" (pc {})", ins.reconv));
+                }
+            }
+            out = out.trim_end().to_string();
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn err(line: usize, msg: impl Into<String>) -> SimError {
+    SimError::Asm(format!("line {line}: {}", msg.into()))
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let v = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        i64::from_str_radix(&h.replace('_', ""), 16).ok()?
+    } else if let Some(b) = body.strip_prefix("0b") {
+        i64::from_str_radix(&b.replace('_', ""), 2).ok()?
+    } else {
+        body.replace('_', "").parse::<i64>().ok()?
+    };
+    Some(if neg { -v } else { v })
+}
+
+/// Parse an immediate for an instruction of type `ty`.
+fn parse_imm(s: &str, ty: Ty, line: usize) -> SimResult<u32> {
+    let looks_float = !s.starts_with("0x")
+        && !s.starts_with("-0x")
+        && (s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("nan") || s.ends_with('f'));
+    if ty.is_float() {
+        if let Some(h) = s.strip_prefix("0f") {
+            return u32::from_str_radix(h, 16).map_err(|_| err(line, format!("bad float bit pattern `{s}`")));
+        }
+        if !looks_float {
+            if let Some(v) = parse_int(s) {
+                if s.starts_with("0x") {
+                    return Ok(v as u32);
+                }
+                return Ok((v as f32).to_bits());
+            }
+        }
+        let t = s.trim_end_matches('f');
+        return t.parse::<f32>().map(f32::to_bits).map_err(|_| err(line, format!("bad float immediate `{s}`")));
+    }
+    if looks_float && !s.starts_with("0x") {
+        return Err(err(line, format!("float immediate `{s}` used with integer type .{}", ty.name())));
+    }
+    let v = parse_int(s).ok_or_else(|| err(line, format!("bad immediate `{s}`")))?;
+    if v < i32::MIN as i64 || v > u32::MAX as i64 {
+        return Err(err(line, format!("immediate `{s}` does not fit in 32 bits")));
+    }
+    Ok(v as u32)
+}
+
+fn parse_reg(s: &str) -> Option<u8> {
+    let n = s.strip_prefix('r').or_else(|| s.strip_prefix("%r"))?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse::<u16>().ok().filter(|&v| v < 256).map(|v| v as u8)
+}
+
+fn parse_pred(s: &str) -> Option<(u8, bool)> {
+    let (neg, b) = match s.strip_prefix('!') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let n = b.strip_prefix('p').or_else(|| b.strip_prefix("%p"))?;
+    let v: u8 = n.parse().ok()?;
+    if v < 8 {
+        Some((v, neg))
+    } else {
+        None
+    }
+}
+
+/// Split operands on commas that are not inside brackets.
+fn split_operands(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0;
+    let mut cur = String::new();
+    for c in s.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                cur.push(c)
+            }
+            ']' => {
+                depth -= 1;
+                cur.push(c)
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+struct Ctx {
+    line: usize,
+    ty: Ty,
+}
+
+impl Ctx {
+    fn value(&self, s: &str) -> SimResult<Operand> {
+        if let Some(r) = parse_reg(s) {
+            return Ok(Operand::Reg(r));
+        }
+        if s.starts_with('%') {
+            if let Some(sr) = Sreg::parse(s) {
+                return Ok(Operand::Sreg(sr));
+            }
+            if let Some(r) = parse_reg(s) {
+                return Ok(Operand::Reg(r));
+            }
+            return Err(err(self.line, format!("unknown special register `{s}`")));
+        }
+        if s.starts_with('p') || s.starts_with("!p") {
+            if let Some((idx, neg)) = parse_pred(s) {
+                return Ok(Operand::Pred { idx, neg });
+            }
+        }
+        if s.starts_with('r') {
+            return Err(err(self.line, format!("bad register `{s}` (registers are r0..r255)")));
+        }
+        Ok(Operand::Imm(parse_imm(s, self.ty, self.line)?))
+    }
+
+    fn reg(&self, s: &str) -> SimResult<Operand> {
+        parse_reg(s)
+            .map(Operand::Reg)
+            .ok_or_else(|| err(self.line, format!("expected a register r0..r255, found `{s}`")))
+    }
+
+    fn pred(&self, s: &str, allow_neg: bool) -> SimResult<Operand> {
+        match parse_pred(s) {
+            Some((idx, neg)) if allow_neg || !neg => Ok(Operand::Pred { idx, neg }),
+            _ => Err(err(self.line, format!("expected a predicate p0..p7, found `{s}`"))),
+        }
+    }
+
+    fn mem(&self, s: &str) -> SimResult<Operand> {
+        let inner = s
+            .strip_prefix('[')
+            .and_then(|x| x.strip_suffix(']'))
+            .ok_or_else(|| err(self.line, format!("expected memory operand `[rN+imm]`, found `{s}`")))?
+            .replace(' ', "");
+        if let Some(r) = parse_reg(&inner) {
+            return Ok(Operand::Mem { base: Some(r), off: 0 });
+        }
+        let split = inner[1..].find(['+', '-']).map(|i| i + 1);
+        if let Some(i) = split {
+            let (b, o) = inner.split_at(i);
+            if let Some(r) = parse_reg(b) {
+                let off = parse_int(o).ok_or_else(|| err(self.line, format!("bad offset in `{s}`")))?;
+                return Ok(Operand::Mem { base: Some(r), off: off as i32 });
+            }
+        }
+        let off = parse_int(&inner).ok_or_else(|| err(self.line, format!("bad memory operand `{s}`")))?;
+        Ok(Operand::Mem { base: None, off: off as i32 })
+    }
+}
+
+fn expect_n(ops: &[String], n: usize, line: usize, mn: &str) -> SimResult<()> {
+    if ops.len() != n {
+        return Err(err(line, format!("`{mn}` expects {n} operand(s), found {}", ops.len())));
+    }
+    Ok(())
+}
+
+/// Assemble every kernel in `src`.
+pub fn assemble_all(src: &str) -> SimResult<Vec<Kernel>> {
+    let mut kernels = Vec::new();
+    let mut cur: Option<(String, usize)> = None; // name, start line
+    let mut body: Vec<(usize, String)> = Vec::new();
+    for (i, raw) in src.lines().enumerate() {
+        let line = i + 1;
+        let no_comment = raw.split("//").next().unwrap().split('#').next().unwrap().trim();
+        if let Some(rest) = no_comment.strip_prefix(".kernel") {
+            if let Some((name, start)) = cur.take() {
+                kernels.push(assemble_one(&name, start, &body)?);
+                body.clear();
+            }
+            let name = rest.trim();
+            if name.is_empty() {
+                return Err(err(line, "`.kernel` needs a name"));
+            }
+            cur = Some((name.to_string(), line));
+        } else if !no_comment.is_empty() {
+            if cur.is_none() {
+                cur = Some(("kernel".to_string(), line));
+            }
+            body.push((line, no_comment.to_string()));
+        }
+    }
+    if let Some((name, start)) = cur {
+        kernels.push(assemble_one(&name, start, &body)?);
+    }
+    if kernels.is_empty() {
+        return Err(SimError::Asm("no instructions found".into()));
+    }
+    Ok(kernels)
+}
+
+/// Assemble a single kernel (the first one if the source defines several).
+pub fn assemble(src: &str) -> SimResult<Kernel> {
+    Ok(assemble_all(src)?.remove(0))
+}
+
+fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimResult<Kernel> {
+    let mut instrs: Vec<Instr> = Vec::new();
+    let mut labels: Vec<(String, u32)> = Vec::new();
+    let mut label_map: HashMap<String, u32> = HashMap::new();
+    let mut pending: Vec<(usize, String, usize)> = Vec::new(); // (instr idx, label, line)
+    let mut shared_bytes = 0u32;
+    let mut reg_override: Option<u32> = None;
+
+    for (line, text) in body {
+        let line = *line;
+        let mut rest = text.as_str();
+        // Labels (possibly several) at the start of the line.
+        loop {
+            let t = rest.trim_start();
+            match t.find(':') {
+                Some(i)
+                    if t[..i].chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '$')
+                        && !t[..i].is_empty()
+                        && !t.starts_with('@') =>
+                {
+                    let l = t[..i].to_string();
+                    if label_map.insert(l.clone(), instrs.len() as u32).is_some() {
+                        return Err(err(line, format!("duplicate label `{l}`")));
+                    }
+                    labels.push((l, instrs.len() as u32));
+                    rest = &t[i + 1..];
+                }
+                _ => {
+                    rest = t;
+                    break;
+                }
+            }
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        if let Some(d) = rest.strip_prefix('.') {
+            let mut it = d.split_whitespace();
+            let dname = it.next().unwrap_or("");
+            let arg = it.next();
+            let num = || -> SimResult<u32> {
+                arg.and_then(parse_int)
+                    .filter(|&v| v >= 0 && v <= u32::MAX as i64)
+                    .map(|v| v as u32)
+                    .ok_or_else(|| err(line, format!("`.{dname}` needs a non-negative number")))
+            };
+            match dname {
+                "shared" => shared_bytes = num()?,
+                "reg" | "regs" => reg_override = Some(num()?),
+                "param" | "params" => {
+                    num()?;
+                }
+                _ => return Err(err(line, format!("unknown directive `.{dname}`"))),
+            }
+            continue;
+        }
+        instrs.push(parse_instr(rest, line, instrs.len(), &mut pending)?);
+    }
+
+    // Implicit exit so control never falls off the end.
+    let needs_exit = match instrs.last() {
+        None => true,
+        Some(l) => !((l.op == Opcode::Exit || l.op == Opcode::Bra) && l.guard.is_none()),
+    };
+    // A label pointing past the last instruction also needs a landing pad.
+    let label_at_end = labels.iter().any(|(_, p)| *p as usize == instrs.len());
+    if needs_exit || label_at_end {
+        let line = body.last().map(|b| b.0).unwrap_or(start_line) as u32;
+        instrs.push(Instr::new(Opcode::Exit, "exit", line));
+    }
+
+    for (idx, l, line) in pending {
+        let t = *label_map.get(&l).ok_or_else(|| err(line, format!("undefined label `{l}`")))?;
+        instrs[idx].target = t;
+    }
+
+    compute_reconvergence(&mut instrs);
+
+    let mut max_reg: i32 = -1;
+    let mut max_param: i32 = -1;
+    for ins in &instrs {
+        for r in ins.src_regs().chain(ins.dst_reg()) {
+            max_reg = max_reg.max(r as i32);
+        }
+        if ins.op == Opcode::Ld(Space::Param) {
+            if let Operand::Mem { off, .. } = ins.srcs[0] {
+                max_param = max_param.max(off);
+            }
+        }
+    }
+    let used = (max_reg + 1) as u32;
+    let regs_used = match reg_override {
+        Some(r) if r < used => {
+            return Err(SimError::Asm(format!("kernel `{name}`: `.reg {r}` is smaller than the {used} registers used")))
+        }
+        Some(r) => r,
+        None => used.max(1),
+    };
+    Ok(Kernel { name: name.to_string(), instrs, regs_used, shared_bytes, params_used: (max_param + 1) as u32, labels })
+}
+
+fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, String, usize)>) -> SimResult<Instr> {
+    let mut rest = text;
+    let mut guard = None;
+    if let Some(g) = rest.strip_prefix('@') {
+        let (p, r) =
+            g.split_once(char::is_whitespace).ok_or_else(|| err(line, "guard predicate without instruction"))?;
+        guard = Some(parse_pred(p).ok_or_else(|| err(line, format!("bad guard predicate `@{p}`")))?);
+        rest = r.trim_start();
+    }
+    let (mn, ops_s) = match rest.split_once(char::is_whitespace) {
+        Some((m, o)) => (m, o.trim()),
+        None => (rest, ""),
+    };
+    let ops = split_operands(ops_s);
+    let mut parts = mn.split('.');
+    let base = parts.next().unwrap().to_ascii_lowercase();
+    let mods: Vec<String> = parts.map(|s| s.to_ascii_lowercase()).collect();
+
+    let types: Vec<Ty> = mods.iter().filter_map(|m| Ty::parse(m)).collect();
+    let has = |m: &str| mods.iter().any(|x| x == m);
+    let space = if has("global") {
+        Some(Space::Global)
+    } else if has("shared") {
+        Some(Space::Shared)
+    } else if has("param") {
+        Some(Space::Param)
+    } else {
+        None
+    };
+    let cmp = mods.iter().find_map(|m| {
+        Some(match m.as_str() {
+            "eq" => Cmp::Eq,
+            "ne" => Cmp::Ne,
+            "lt" => Cmp::Lt,
+            "le" => Cmp::Le,
+            "gt" => Cmp::Gt,
+            "ge" => Cmp::Ge,
+            _ => return None,
+        })
+    });
+    let atom_op = mods.iter().find_map(|m| {
+        Some(match m.as_str() {
+            "add" => AtomOp::Add,
+            "min" => AtomOp::Min,
+            "max" => AtomOp::Max,
+            "exch" => AtomOp::Exch,
+            "cas" => AtomOp::Cas,
+            "and" => AtomOp::And,
+            "or" => AtomOp::Or,
+            "xor" => AtomOp::Xor,
+            _ => return None,
+        })
+    });
+
+    use Opcode as O;
+    let op = match base.as_str() {
+        "mov" => O::Mov,
+        "add" => O::Add,
+        "sub" => O::Sub,
+        "mul" if has("hi") => O::MulHi,
+        "mul" => O::Mul,
+        "mad" => O::Mad,
+        "fma" => O::Fma,
+        "div" => O::Div,
+        "rem" => O::Rem,
+        "neg" => O::Neg,
+        "abs" => O::Abs,
+        "min" => O::Min,
+        "max" => O::Max,
+        "and" => O::And,
+        "or" => O::Or,
+        "xor" => O::Xor,
+        "not" => O::Not,
+        "shl" => O::Shl,
+        "shr" => O::Shr,
+        "setp" => O::Setp(cmp.ok_or_else(|| err(line, "setp needs a comparison: .eq .ne .lt .le .gt .ge"))?),
+        "selp" => O::Selp,
+        "rcp" => O::Rcp,
+        "sqrt" => O::Sqrt,
+        "rsqrt" => O::Rsqrt,
+        "sin" => O::Sin,
+        "cos" => O::Cos,
+        "ex2" => O::Ex2,
+        "lg2" => O::Lg2,
+        "cvt" => O::Cvt,
+        "ld" => O::Ld(space.ok_or_else(|| err(line, "ld needs a state space: .global .shared .param"))?),
+        "st" => match space {
+            Some(Space::Param) => return Err(err(line, "cannot store to .param space")),
+            Some(s) => O::St(s),
+            None => return Err(err(line, "st needs a state space: .global .shared")),
+        },
+        "atom" => {
+            let s = match space {
+                Some(Space::Param) | None => return Err(err(line, "atom needs .global or .shared")),
+                Some(s) => s,
+            };
+            O::Atom(
+                s,
+                atom_op.ok_or_else(|| err(line, "atom needs an operation: .add .min .max .exch .cas .and .or .xor"))?,
+            )
+        }
+        "bra" => O::Bra,
+        "bar" => O::Bar,
+        "membar" => O::Membar,
+        "exit" | "ret" => O::Exit,
+        "nop" => O::Nop,
+        "vote" => O::Vote(if has("any") {
+            VoteMode::Any
+        } else if has("all") {
+            VoteMode::All
+        } else if has("ballot") {
+            VoteMode::Ballot
+        } else {
+            return Err(err(line, "vote needs a mode: .any .all .ballot"));
+        }),
+        "shfl" => O::Shfl(if has("idx") {
+            ShflMode::Idx
+        } else if has("up") {
+            ShflMode::Up
+        } else if has("down") {
+            ShflMode::Down
+        } else if has("bfly") || has("xor") {
+            ShflMode::Xor
+        } else {
+            return Err(err(line, "shfl needs a mode: .idx .up .down .xor"));
+        }),
+        _ => return Err(err(line, format!("unknown instruction `{base}`"))),
+    };
+
+    let mut ins = Instr::new(op, mn, line as u32);
+    ins.guard = guard;
+    let default_ty = match op {
+        O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma => Ty::F32,
+        _ => Ty::U32,
+    };
+    ins.ty = types.first().copied().unwrap_or(default_ty);
+    if op == O::Cvt {
+        if types.len() != 2 {
+            return Err(err(line, "cvt needs a destination and a source type, e.g. cvt.f32.s32"));
+        }
+        ins.src_ty = types[1];
+        for m in &mods {
+            ins.rnd = match m.as_str() {
+                "rni" | "rn" => Rnd::Nearest,
+                "rzi" | "rz" => Rnd::Zero,
+                "rmi" | "rm" => Rnd::Down,
+                "rpi" | "rp" => Rnd::Up,
+                _ => continue,
+            };
+        }
+    }
+    if matches!(op, O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma) && ins.ty != Ty::F32 {
+        return Err(err(line, format!("`{base}` only supports .f32")));
+    }
+    if matches!(op, O::And | O::Or | O::Xor | O::Not | O::Shl | O::Rem | O::MulHi) && ins.ty.is_float() {
+        return Err(err(line, format!("`{base}` does not support .f32")));
+    }
+    if matches!(op, O::Ld(_) | O::St(_)) && !matches!(op, O::Ld(Space::Param)) && types.is_empty() {
+        ins.ty = Ty::U32;
+    }
+    if let O::Atom(_, a) = op {
+        if !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::F32 | Ty::B32) {
+            return Err(err(line, "atomics operate on 32-bit types"));
+        }
+        if ins.ty.is_float() && a != AtomOp::Add && a != AtomOp::Exch {
+            return Err(err(line, "only atom.add and atom.exch support .f32"));
+        }
+    }
+
+    let ctx = Ctx { line, ty: if op == O::Cvt { ins.src_ty } else { ins.ty } };
+    let n = ops.len();
+    match op {
+        O::Mov
+        | O::Neg
+        | O::Abs
+        | O::Not
+        | O::Rcp
+        | O::Sqrt
+        | O::Rsqrt
+        | O::Sin
+        | O::Cos
+        | O::Ex2
+        | O::Lg2
+        | O::Cvt => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.value(&ops[1])?;
+        }
+        O::Add
+        | O::Sub
+        | O::Mul
+        | O::MulHi
+        | O::Div
+        | O::Rem
+        | O::Min
+        | O::Max
+        | O::And
+        | O::Or
+        | O::Xor
+        | O::Shl
+        | O::Shr => {
+            expect_n(&ops, 3, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.value(&ops[1])?;
+            ins.srcs[1] =
+                if matches!(op, O::Shl | O::Shr) { val(Ty::U32, &ops[2], line)? } else { ctx.value(&ops[2])? };
+        }
+        O::Mad | O::Fma => {
+            expect_n(&ops, 4, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            for k in 0..3 {
+                ins.srcs[k] = val(ins.ty, &ops[k + 1], line)?;
+            }
+        }
+        O::Setp(_) => {
+            expect_n(&ops, 3, line, mn)?;
+            ins.dst = ctx.pred(&ops[0], false)?;
+            ins.srcs[0] = val(ins.ty, &ops[1], line)?;
+            ins.srcs[1] = val(ins.ty, &ops[2], line)?;
+        }
+        O::Selp => {
+            expect_n(&ops, 4, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = val(ins.ty, &ops[1], line)?;
+            ins.srcs[1] = val(ins.ty, &ops[2], line)?;
+            ins.srcs[2] = ctx.pred(&ops[3], true)?;
+        }
+        O::Ld(Space::Param) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            let m = ctx.mem(&ops[1])?;
+            match m {
+                Operand::Mem { base: None, off } if off >= 0 => ins.srcs[0] = m,
+                _ => return Err(err(line, "ld.param takes a constant parameter index, e.g. `ld.param r1, [0]`")),
+            }
+        }
+        O::Ld(_) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.mem(&ops[1])?;
+        }
+        O::St(_) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.srcs[0] = ctx.mem(&ops[0])?;
+            ins.srcs[1] = ctx.value(&ops[1])?;
+        }
+        O::Atom(_, a) => {
+            let want = if a == AtomOp::Cas { 4 } else { 3 };
+            expect_n(&ops, want, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.mem(&ops[1])?;
+            ins.srcs[1] = ctx.value(&ops[2])?;
+            if a == AtomOp::Cas {
+                ins.srcs[2] = ctx.value(&ops[3])?;
+            }
+        }
+        O::Bra => {
+            expect_n(&ops, 1, line, mn)?;
+            let l = ops[0].trim();
+            if l.is_empty() || l.contains(char::is_whitespace) {
+                return Err(err(line, format!("bad branch target `{l}`")));
+            }
+            pending.push((idx, l.to_string(), line));
+        }
+        O::Bar => {
+            if n > 1 {
+                return Err(err(line, "bar.sync takes at most one (ignored) barrier id"));
+            }
+        }
+        O::Membar | O::Exit | O::Nop => expect_n(&ops, 0, line, mn)?,
+        O::Vote(VoteMode::Ballot) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.pred(&ops[1], true)?;
+        }
+        O::Vote(_) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.pred(&ops[0], false)?;
+            ins.srcs[0] = ctx.pred(&ops[1], true)?;
+        }
+        O::Shfl(_) => {
+            expect_n(&ops, 3, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.reg(&ops[1])?;
+            ins.srcs[1] = val(Ty::U32, &ops[2], line)?;
+        }
+    }
+    if ins.dst == Operand::None && matches!(op, O::Setp(_)) {
+        return Err(err(line, "missing destination"));
+    }
+    Ok(ins)
+}
+
+fn val(ty: Ty, s: &str, line: usize) -> SimResult<Operand> {
+    Ctx { line, ty }.value(s)
+}
+
+/// Compute the immediate post-dominator of every conditional branch.
+pub fn compute_reconvergence(instrs: &mut [Instr]) {
+    let n = instrs.len();
+    if n == 0 {
+        return;
+    }
+    let exit = n; // virtual exit node
+    let words = (n + 1).div_ceil(64);
+    let succs: Vec<Vec<usize>> = instrs
+        .iter()
+        .enumerate()
+        .map(|(i, ins)| {
+            let next = if i + 1 < n { i + 1 } else { exit };
+            match ins.op {
+                Opcode::Bra if ins.guard.is_some() => vec![ins.target as usize, next],
+                Opcode::Bra => vec![ins.target as usize],
+                Opcode::Exit if ins.guard.is_some() => vec![exit, next],
+                Opcode::Exit => vec![exit],
+                _ => vec![next],
+            }
+        })
+        .collect();
+    // pdom[i] = set of nodes post-dominating i (bitset). Init: all nodes.
+    let full = {
+        let mut v = vec![u64::MAX; words];
+        let extra = words * 64 - (n + 1);
+        if extra > 0 {
+            v[words - 1] >>= extra;
+        }
+        v
+    };
+    let mut pdom: Vec<Vec<u64>> = vec![full.clone(); n + 1];
+    pdom[exit] = vec![0; words];
+    pdom[exit][exit / 64] |= 1 << (exit % 64);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in (0..n).rev() {
+            let mut acc = full.clone();
+            for &s in &succs[i] {
+                for w in 0..words {
+                    acc[w] &= pdom[s][w];
+                }
+            }
+            acc[i / 64] |= 1 << (i % 64);
+            if acc != pdom[i] {
+                pdom[i] = acc;
+                changed = true;
+            }
+        }
+    }
+    let count = |v: &Vec<u64>| v.iter().map(|w| w.count_ones()).sum::<u32>();
+    for i in 0..n {
+        if !instrs[i].is_cond_branch() {
+            continue;
+        }
+        // Closest strict post-dominator == the one with the largest pdom set.
+        let mut best: Option<(usize, u32)> = None;
+        for d in 0..=n {
+            if d != i && pdom[i][d / 64] >> (d % 64) & 1 == 1 {
+                let c = count(&pdom[d]);
+                if best.map(|(_, bc)| c > bc).unwrap_or(true) {
+                    best = Some((d, c));
+                }
+            }
+        }
+        instrs[i].reconv = match best {
+            Some((d, _)) if d != exit => d as u32,
+            _ => NO_PC,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_have_line_numbers() {
+        let e = assemble("mov r1, 2\nfoo r1, r2\n").unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("unknown instruction"), "{e}");
+        let e = assemble("add.u32 r1, r2\n").unwrap_err().to_string();
+        assert!(e.contains("line 1") && e.contains("expects 3"), "{e}");
+        let e = assemble("bra nowhere\n").unwrap_err().to_string();
+        assert!(e.contains("undefined label `nowhere`"), "{e}");
+        let e = assemble("mov r300, 1\n").unwrap_err().to_string();
+        assert!(e.contains("expected a register"), "{e}");
+        let e = assemble("add.u32 r1, r2, 1.5\n").unwrap_err().to_string();
+        assert!(e.contains("float immediate"), "{e}");
+        let e = assemble("x:\nx:\nexit").unwrap_err().to_string();
+        assert!(e.contains("duplicate label"), "{e}");
+        let e = assemble("ld.param r1, [r2]\n").unwrap_err().to_string();
+        assert!(e.contains("constant parameter index"), "{e}");
+    }
+
+    #[test]
+    fn reconvergence_if_else() {
+        let k = assemble(
+            "mov r0, %laneid\n\
+             and r1, r0, 1\n\
+             setp.eq.u32 p0, r1, 0\n\
+             @p0 bra EVEN\n\
+             add r2, r0, 100\n\
+             bra JOIN\n\
+             EVEN:\n\
+             add r2, r0, 200\n\
+             JOIN:\n\
+             mov r3, r2\n\
+             exit\n",
+        )
+        .unwrap();
+        let br = &k.instrs[3];
+        assert!(br.is_cond_branch());
+        assert_eq!(br.target, 6);
+        assert_eq!(br.reconv, 7, "{}", k.disasm());
+        assert!(k.disasm().contains("reconverge at JOIN"));
+        assert_eq!(k.regs_used, 4);
+    }
+
+    #[test]
+    fn reconvergence_loop_and_exit() {
+        let k = assemble(
+            "mov r0, 0\nLOOP:\nadd r0, r0, 1\nsetp.lt.u32 p0, r0, %laneid\n@p0 bra LOOP\nmov r1, r0\n\
+             setp.eq.u32 p1, r1, 3\n@p1 exit\nmov r2, 1\n",
+        )
+        .unwrap();
+        assert_eq!(k.instrs[3].reconv, 4);
+        // the final implicit exit is appended
+        assert_eq!(k.instrs.last().unwrap().op, Opcode::Exit);
+    }
+
+    #[test]
+    fn parses_everything() {
+        let src = "
+            .kernel all
+            .shared 1024
+            ld.param r0, [0]
+            mov.u32 r1, %tid.x
+            mov.f32 r2, 1.5
+            mad.lo.s32 r3, r1, 4, r0
+            ld.global.f32 r4, [r3+8]
+            st.shared.u32 [r1-4], r4
+            atom.global.add.u32 r5, [r3], 1
+            atom.global.cas.b32 r5, [r3], r6, r7
+            fma.rn.f32 r6, r2, r4, r2
+            sqrt.approx.f32 r7, r6
+            cvt.rni.s32.f32 r8, r7
+            setp.ge.f32 p1, r7, 0.25
+            selp.u32 r9, 1, 0, !p1
+            vote.ballot.b32 r10, p1
+            vote.any.pred p2, !p1
+            shfl.sync.down.b32 r11, r10, 16
+            bar.sync 0
+            @!p2 exit
+            ret
+        ";
+        let k = assemble(src).unwrap();
+        assert_eq!(k.name, "all");
+        assert_eq!(k.shared_bytes, 1024);
+        assert_eq!(k.params_used, 1);
+        let d = k.disasm();
+        assert!(d.contains("ld.global.f32 r4, [r3+8]"), "{d}");
+        assert!(d.contains("st.shared.u32 [r1-4], r4"), "{d}");
+        assert!(d.contains("@!p2 exit"), "{d}");
+        // round trip: the pretty-printed program assembles to the same code
+        let body: String = d
+            .lines()
+            .skip(2)
+            .map(|l| {
+                let l = l.trim();
+                let l = l.split("//").next().unwrap();
+                let mut it = l.splitn(2, char::is_whitespace);
+                let first = it.next().unwrap_or("");
+                if first.chars().all(|c| c.is_ascii_digit()) && !first.is_empty() {
+                    it.next().unwrap_or("").trim().to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let k2 = assemble(&format!(".kernel all\n.shared 1024\n{body}")).unwrap();
+        assert_eq!(k.instrs.len(), k2.instrs.len());
+        for (a, b) in k.instrs.iter().zip(&k2.instrs) {
+            assert_eq!((a.op, a.dst, a.srcs, a.ty, a.guard), (b.op, b.dst, b.srcs, b.ty, b.guard));
+        }
+    }
+}

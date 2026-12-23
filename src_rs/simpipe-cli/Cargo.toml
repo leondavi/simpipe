@@ -1,0 +1,16 @@
+[package]
+name = "simpipe-cli"
+description = "Command-line interface for the simpipe simulator"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "simpipe"
+path = "src/main.rs"
+
+[dependencies]
+simpipe-core = { path = "../simpipe-core" }
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }

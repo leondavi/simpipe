@@ -1,0 +1,122 @@
+"""``python -m simpipe`` / ``simpipe-py`` command line."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from typing import List, Optional
+
+from . import __version__
+from .config import Config, gpu_presets, presets
+from .gpu import Device, Kernel
+from .sim import Simulator, execute, run_trace
+from .stats import table
+from .sweep import sweep
+
+
+def _parse_value(v: str):
+    try:
+        return json.loads(v)
+    except json.JSONDecodeError:
+        return v
+
+
+def _config(args) -> Config:
+    cfg = Config.from_file(args.config) if args.config else Config.preset(args.preset)
+    for kv in args.set or []:
+        k, _, v = kv.partition("=")
+        cfg.set(k.strip(), _parse_value(v.strip()))
+    if getattr(args, "max_insts", None):
+        cfg["sim.max_insts"] = args.max_insts
+    return cfg
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="simpipe-py", description="simpipe CPU/GPU simulator (Python front end)")
+    ap.add_argument("--version", action="version", version=f"simpipe {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def cfg_args(p):
+        p.add_argument("-p", "--preset", default="ooo-medium")
+        p.add_argument("-c", "--config")
+        p.add_argument("-s", "--set", action="append", metavar="KEY=VALUE")
+        p.add_argument("--max-insts", type=int)
+
+    r = sub.add_parser("run", help="simulate a program")
+    r.add_argument("program")
+    cfg_args(r)
+    r.add_argument("--json")
+    r.add_argument("args", nargs=argparse.REMAINDER)
+
+    e = sub.add_parser("exec", help="run functionally (no timing)")
+    e.add_argument("program")
+
+    t = sub.add_parser("trace", help="replay legacy gem5 CSV traces")
+    t.add_argument("path")
+    cfg_args(t)
+    t.set_defaults(preset="simpipe-mt")
+
+    s = sub.add_parser("sweep", help="parameter sweep")
+    s.add_argument("program")
+    cfg_args(s)
+    s.add_argument("--param", action="append", required=True, metavar="KEY=V1,V2")
+    s.add_argument("-j", "--jobs", type=int)
+
+    g = sub.add_parser("gpu", help="run a SIMT kernel with simple buffers")
+    g.add_argument("kernel")
+    g.add_argument("-p", "--preset", default="edu-small")
+    g.add_argument("--grid", type=int, default=1)
+    g.add_argument("--block", type=int, default=32)
+    g.add_argument("--n", type=int, default=1024, help="elements per buffer")
+    g.add_argument("--buffers", type=int, default=2, help="number of f32 buffers (iota initialized)")
+    g.add_argument("--scalar", action="append", default=[])
+
+    sub.add_parser("presets", help="list presets")
+    a = ap.parse_args(argv)
+
+    if a.cmd == "presets":
+        print(table([{"preset": n, "description": d} for n, d in presets()]))
+        print("\nGPU presets:", ", ".join(gpu_presets()))
+        return 0
+    if a.cmd == "run":
+        sim = Simulator(a.program, _config(a), args=[a.program, *a.args])
+        st = sim.run()
+        sys.stdout.write(sim.output)
+        sys.stderr.write(sim.report())
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump(st, f, indent=2)
+        return int(st.get("exit_code") or 0) & 0xFF
+    if a.cmd == "exec":
+        n, code, out = execute(a.program)
+        sys.stdout.write(out)
+        print(f"[{n} instructions, exit code {code}]", file=sys.stderr)
+        return int(code or 0) & 0xFF
+    if a.cmd == "trace":
+        st = run_trace(a.path, _config(a))
+        print(st.summary())
+        return 0
+    if a.cmd == "sweep":
+        params = {}
+        for p in a.param:
+            k, _, vs = p.partition("=")
+            params[k] = [_parse_value(v) for v in vs.split(",")]
+        rows = sweep(a.program, _config(a), params, jobs=a.jobs)
+        print(table(rows, list(params) + ["ipc", "cycles", "branch_mpki", "l1d_miss_rate", "error"]))
+        return 0
+    if a.cmd == "gpu":
+        dev = Device(a.preset)
+        k = Kernel.from_file(a.kernel)
+        bufs = [dev.array([float(i) for i in range(a.n)], "f32") for _ in range(a.buffers)]
+        scalars = [_parse_value(s) for s in a.scalar]
+        st = dev.launch(k, a.grid, a.block, [*bufs, *scalars])
+        print(json.dumps({k: st[k] for k in ("cycles", "ipc") if k in st}, indent=2))
+        for i, b in enumerate(bufs):
+            print(f"buffer {i}: {list(b.read(8, numpy=False))}")
+        return 0
+    return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

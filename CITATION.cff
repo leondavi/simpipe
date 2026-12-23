@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use simpipe in your research or teaching, please cite it as below."
+title: "simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator"
+type: software
+authors:
+  - family-names: Leon
+    given-names: David
+version: 2.0.0
+date-released: 2026-12-23
+license: GPL-3.0-or-later
+repository-code: "https://github.com/leondavi/simpipe"
+url: "https://leondavi.github.io/simpipe"
+keywords:
+  - computer architecture
+  - micro-architecture simulation
+  - out-of-order processor
+  - RISC-V
+  - x86-64
+  - GPU
+  - SIMT
+  - cache hierarchy
+  - branch prediction
+abstract: >-
+  simpipe is an execution-driven CPU/GPU micro-architecture simulator with a
+  Rust engine, a Python API and a native GUI. It runs unmodified static RISC-V
+  (RV64GC) and x86-64 Linux binaries, models multithreaded in-order and
+  out-of-order cores, a multi-level cache hierarchy with DRAM, modern branch
+  predictors, and an open SIMT GPU for research and teaching.

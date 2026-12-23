@@ -1,0 +1,1169 @@
+//! A two-pass RISC-V (RV64GC subset, 32-bit encodings) assembler.
+//!
+//! Supports labels (including numeric local labels `1:` / `1b` / `1f`),
+//! sections (`.text`, `.data`, `.rodata`, `.bss`), data directives, `.equ`,
+//! `%hi/%lo/%pcrel_hi/%pcrel_lo` relocations and the standard
+//! pseudo-instructions (`li`, `la`, `mv`, `call`, `ret`, `beqz`, ...).
+//! It allows simulating hand-written programs without any cross toolchain.
+
+use std::collections::HashMap;
+
+use super::decode::{Op, RegFile};
+use super::disasm::mnemonic;
+use crate::loader::{LoadedImage, Symbol};
+use crate::mem::GuestMemory;
+use crate::types::{Isa, SimError, SimResult};
+
+pub const TEXT_BASE: u64 = 0x1_0000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fmt {
+    R,
+    R1,
+    I,
+    Is6,
+    Is5,
+    L,
+    S,
+    B,
+    U,
+    J,
+    N,
+    Csr,
+    CsrI,
+    Amo,
+    Lr,
+    Fr,
+    Fr4,
+    F1,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Enc {
+    op: Op,
+    fmt: Fmt,
+    opcode: u32,
+    f3: u32,
+    f7: u32,
+    rs2: u32,
+    /// For FP ops: whether f3 is a rounding mode (assembler may override).
+    rm: bool,
+}
+
+const fn e(op: Op, fmt: Fmt, opcode: u32, f3: u32, f7: u32, rs2: u32, rm: bool) -> Enc {
+    Enc { op, fmt, opcode, f3, f7, rs2, rm }
+}
+
+#[rustfmt::skip]
+const TABLE: &[Enc] = {
+    use Op::*;
+    use Fmt::*;
+    &[
+        e(LUI, U, 0x37, 0, 0, 0, false), e(AUIPC, U, 0x17, 0, 0, 0, false),
+        e(JAL, J, 0x6f, 0, 0, 0, false), e(JALR, I, 0x67, 0, 0, 0, false),
+        e(BEQ, B, 0x63, 0, 0, 0, false), e(BNE, B, 0x63, 1, 0, 0, false), e(BLT, B, 0x63, 4, 0, 0, false),
+        e(BGE, B, 0x63, 5, 0, 0, false), e(BLTU, B, 0x63, 6, 0, 0, false), e(BGEU, B, 0x63, 7, 0, 0, false),
+        e(LB, L, 0x03, 0, 0, 0, false), e(LH, L, 0x03, 1, 0, 0, false), e(LW, L, 0x03, 2, 0, 0, false),
+        e(LD, L, 0x03, 3, 0, 0, false), e(LBU, L, 0x03, 4, 0, 0, false), e(LHU, L, 0x03, 5, 0, 0, false),
+        e(LWU, L, 0x03, 6, 0, 0, false),
+        e(SB, S, 0x23, 0, 0, 0, false), e(SH, S, 0x23, 1, 0, 0, false), e(SW, S, 0x23, 2, 0, 0, false),
+        e(SD, S, 0x23, 3, 0, 0, false),
+        e(ADDI, I, 0x13, 0, 0, 0, false), e(SLTI, I, 0x13, 2, 0, 0, false), e(SLTIU, I, 0x13, 3, 0, 0, false),
+        e(XORI, I, 0x13, 4, 0, 0, false), e(ORI, I, 0x13, 6, 0, 0, false), e(ANDI, I, 0x13, 7, 0, 0, false),
+        e(SLLI, Is6, 0x13, 1, 0x00, 0, false), e(SRLI, Is6, 0x13, 5, 0x00, 0, false),
+        e(SRAI, Is6, 0x13, 5, 0x10, 0, false), e(RORI, Is6, 0x13, 5, 0x18, 0, false),
+        e(SLLI_UW, Is6, 0x1b, 1, 0x02, 0, false),
+        e(ADDIW, I, 0x1b, 0, 0, 0, false),
+        e(SLLIW, Is5, 0x1b, 1, 0x00, 0, false), e(SRLIW, Is5, 0x1b, 5, 0x00, 0, false),
+        e(SRAIW, Is5, 0x1b, 5, 0x20, 0, false), e(RORIW, Is5, 0x1b, 5, 0x30, 0, false),
+        e(ADD, R, 0x33, 0, 0x00, 0, false), e(SUB, R, 0x33, 0, 0x20, 0, false), e(SLL, R, 0x33, 1, 0, 0, false),
+        e(SLT, R, 0x33, 2, 0, 0, false), e(SLTU, R, 0x33, 3, 0, 0, false), e(XOR, R, 0x33, 4, 0, 0, false),
+        e(SRL, R, 0x33, 5, 0, 0, false), e(SRA, R, 0x33, 5, 0x20, 0, false), e(OR, R, 0x33, 6, 0, 0, false),
+        e(AND, R, 0x33, 7, 0, 0, false),
+        e(MUL, R, 0x33, 0, 1, 0, false), e(MULH, R, 0x33, 1, 1, 0, false), e(MULHSU, R, 0x33, 2, 1, 0, false),
+        e(MULHU, R, 0x33, 3, 1, 0, false), e(DIV, R, 0x33, 4, 1, 0, false), e(DIVU, R, 0x33, 5, 1, 0, false),
+        e(REM, R, 0x33, 6, 1, 0, false), e(REMU, R, 0x33, 7, 1, 0, false),
+        e(SH1ADD, R, 0x33, 2, 0x10, 0, false), e(SH2ADD, R, 0x33, 4, 0x10, 0, false),
+        e(SH3ADD, R, 0x33, 6, 0x10, 0, false), e(ANDN, R, 0x33, 7, 0x20, 0, false),
+        e(ORN, R, 0x33, 6, 0x20, 0, false), e(XNOR, R, 0x33, 4, 0x20, 0, false),
+        e(MAX, R, 0x33, 6, 5, 0, false), e(MAXU, R, 0x33, 7, 5, 0, false), e(MIN, R, 0x33, 4, 5, 0, false),
+        e(MINU, R, 0x33, 5, 5, 0, false), e(ROL, R, 0x33, 1, 0x30, 0, false), e(ROR, R, 0x33, 5, 0x30, 0, false),
+        e(CZERO_EQZ, R, 0x33, 5, 7, 0, false), e(CZERO_NEZ, R, 0x33, 7, 7, 0, false),
+        e(ADDW, R, 0x3b, 0, 0, 0, false), e(SUBW, R, 0x3b, 0, 0x20, 0, false), e(SLLW, R, 0x3b, 1, 0, 0, false),
+        e(SRLW, R, 0x3b, 5, 0, 0, false), e(SRAW, R, 0x3b, 5, 0x20, 0, false),
+        e(MULW, R, 0x3b, 0, 1, 0, false), e(DIVW, R, 0x3b, 4, 1, 0, false), e(DIVUW, R, 0x3b, 5, 1, 0, false),
+        e(REMW, R, 0x3b, 6, 1, 0, false), e(REMUW, R, 0x3b, 7, 1, 0, false),
+        e(ADD_UW, R, 0x3b, 0, 4, 0, false), e(SH1ADD_UW, R, 0x3b, 2, 0x10, 0, false),
+        e(SH2ADD_UW, R, 0x3b, 4, 0x10, 0, false), e(SH3ADD_UW, R, 0x3b, 6, 0x10, 0, false),
+        e(ROLW, R, 0x3b, 1, 0x30, 0, false), e(RORW, R, 0x3b, 5, 0x30, 0, false),
+        e(ZEXT_H, R1, 0x3b, 4, 0x04, 0, false),
+        e(CLZ, R1, 0x13, 1, 0x30, 0, false), e(CTZ, R1, 0x13, 1, 0x30, 1, false),
+        e(CPOP, R1, 0x13, 1, 0x30, 2, false), e(SEXT_B, R1, 0x13, 1, 0x30, 4, false),
+        e(SEXT_H, R1, 0x13, 1, 0x30, 5, false),
+        e(CLZW, R1, 0x1b, 1, 0x30, 0, false), e(CTZW, R1, 0x1b, 1, 0x30, 1, false),
+        e(CPOPW, R1, 0x1b, 1, 0x30, 2, false),
+        e(ORC_B, R1, 0x13, 5, 0x14, 7, false), e(REV8, R1, 0x13, 5, 0x35, 0x18, false),
+        e(FENCE, N, 0x0ff0_000f, 0, 0, 0, false), e(FENCE_I, N, 0x0000_100f, 0, 0, 0, false),
+        e(ECALL, N, 0x0000_0073, 0, 0, 0, false), e(EBREAK, N, 0x0010_0073, 0, 0, 0, false),
+        e(CSRRW, Csr, 0x73, 1, 0, 0, false), e(CSRRS, Csr, 0x73, 2, 0, 0, false),
+        e(CSRRC, Csr, 0x73, 3, 0, 0, false), e(CSRRWI, CsrI, 0x73, 5, 0, 0, false),
+        e(CSRRSI, CsrI, 0x73, 6, 0, 0, false), e(CSRRCI, CsrI, 0x73, 7, 0, 0, false),
+        e(LR_W, Lr, 0x2f, 2, 0x02, 0, false), e(SC_W, Amo, 0x2f, 2, 0x03, 0, false),
+        e(AMOSWAP_W, Amo, 0x2f, 2, 0x01, 0, false), e(AMOADD_W, Amo, 0x2f, 2, 0x00, 0, false),
+        e(AMOXOR_W, Amo, 0x2f, 2, 0x04, 0, false), e(AMOAND_W, Amo, 0x2f, 2, 0x0c, 0, false),
+        e(AMOOR_W, Amo, 0x2f, 2, 0x08, 0, false), e(AMOMIN_W, Amo, 0x2f, 2, 0x10, 0, false),
+        e(AMOMAX_W, Amo, 0x2f, 2, 0x14, 0, false), e(AMOMINU_W, Amo, 0x2f, 2, 0x18, 0, false),
+        e(AMOMAXU_W, Amo, 0x2f, 2, 0x1c, 0, false),
+        e(LR_D, Lr, 0x2f, 3, 0x02, 0, false), e(SC_D, Amo, 0x2f, 3, 0x03, 0, false),
+        e(AMOSWAP_D, Amo, 0x2f, 3, 0x01, 0, false), e(AMOADD_D, Amo, 0x2f, 3, 0x00, 0, false),
+        e(AMOXOR_D, Amo, 0x2f, 3, 0x04, 0, false), e(AMOAND_D, Amo, 0x2f, 3, 0x0c, 0, false),
+        e(AMOOR_D, Amo, 0x2f, 3, 0x08, 0, false), e(AMOMIN_D, Amo, 0x2f, 3, 0x10, 0, false),
+        e(AMOMAX_D, Amo, 0x2f, 3, 0x14, 0, false), e(AMOMINU_D, Amo, 0x2f, 3, 0x18, 0, false),
+        e(AMOMAXU_D, Amo, 0x2f, 3, 0x1c, 0, false),
+        e(FLW, L, 0x07, 2, 0, 0, false), e(FLD, L, 0x07, 3, 0, 0, false),
+        e(FSW, S, 0x27, 2, 0, 0, false), e(FSD, S, 0x27, 3, 0, 0, false),
+        e(FMADD_S, Fr4, 0x43, 7, 0, 0, true), e(FMSUB_S, Fr4, 0x47, 7, 0, 0, true),
+        e(FNMSUB_S, Fr4, 0x4b, 7, 0, 0, true), e(FNMADD_S, Fr4, 0x4f, 7, 0, 0, true),
+        e(FMADD_D, Fr4, 0x43, 7, 1, 0, true), e(FMSUB_D, Fr4, 0x47, 7, 1, 0, true),
+        e(FNMSUB_D, Fr4, 0x4b, 7, 1, 0, true), e(FNMADD_D, Fr4, 0x4f, 7, 1, 0, true),
+        e(FADD_S, Fr, 0x53, 7, 0x00, 0, true), e(FSUB_S, Fr, 0x53, 7, 0x04, 0, true),
+        e(FMUL_S, Fr, 0x53, 7, 0x08, 0, true), e(FDIV_S, Fr, 0x53, 7, 0x0c, 0, true),
+        e(FADD_D, Fr, 0x53, 7, 0x01, 0, true), e(FSUB_D, Fr, 0x53, 7, 0x05, 0, true),
+        e(FMUL_D, Fr, 0x53, 7, 0x09, 0, true), e(FDIV_D, Fr, 0x53, 7, 0x0d, 0, true),
+        e(FSGNJ_S, Fr, 0x53, 0, 0x10, 0, false), e(FSGNJN_S, Fr, 0x53, 1, 0x10, 0, false),
+        e(FSGNJX_S, Fr, 0x53, 2, 0x10, 0, false), e(FSGNJ_D, Fr, 0x53, 0, 0x11, 0, false),
+        e(FSGNJN_D, Fr, 0x53, 1, 0x11, 0, false), e(FSGNJX_D, Fr, 0x53, 2, 0x11, 0, false),
+        e(FMIN_S, Fr, 0x53, 0, 0x14, 0, false), e(FMAX_S, Fr, 0x53, 1, 0x14, 0, false),
+        e(FMIN_D, Fr, 0x53, 0, 0x15, 0, false), e(FMAX_D, Fr, 0x53, 1, 0x15, 0, false),
+        e(FEQ_S, Fr, 0x53, 2, 0x50, 0, false), e(FLT_S, Fr, 0x53, 1, 0x50, 0, false),
+        e(FLE_S, Fr, 0x53, 0, 0x50, 0, false), e(FEQ_D, Fr, 0x53, 2, 0x51, 0, false),
+        e(FLT_D, Fr, 0x53, 1, 0x51, 0, false), e(FLE_D, Fr, 0x53, 0, 0x51, 0, false),
+        e(FSQRT_S, F1, 0x53, 7, 0x2c, 0, true), e(FSQRT_D, F1, 0x53, 7, 0x2d, 0, true),
+        e(FCVT_W_S, F1, 0x53, 7, 0x60, 0, true), e(FCVT_WU_S, F1, 0x53, 7, 0x60, 1, true),
+        e(FCVT_L_S, F1, 0x53, 7, 0x60, 2, true), e(FCVT_LU_S, F1, 0x53, 7, 0x60, 3, true),
+        e(FCVT_W_D, F1, 0x53, 7, 0x61, 0, true), e(FCVT_WU_D, F1, 0x53, 7, 0x61, 1, true),
+        e(FCVT_L_D, F1, 0x53, 7, 0x61, 2, true), e(FCVT_LU_D, F1, 0x53, 7, 0x61, 3, true),
+        e(FCVT_S_W, F1, 0x53, 7, 0x68, 0, true), e(FCVT_S_WU, F1, 0x53, 7, 0x68, 1, true),
+        e(FCVT_S_L, F1, 0x53, 7, 0x68, 2, true), e(FCVT_S_LU, F1, 0x53, 7, 0x68, 3, true),
+        e(FCVT_D_W, F1, 0x53, 7, 0x69, 0, true), e(FCVT_D_WU, F1, 0x53, 7, 0x69, 1, true),
+        e(FCVT_D_L, F1, 0x53, 7, 0x69, 2, true), e(FCVT_D_LU, F1, 0x53, 7, 0x69, 3, true),
+        e(FCVT_S_D, F1, 0x53, 7, 0x20, 1, true), e(FCVT_D_S, F1, 0x53, 7, 0x21, 0, true),
+        e(FMV_X_W, F1, 0x53, 0, 0x70, 0, false), e(FCLASS_S, F1, 0x53, 1, 0x70, 0, false),
+        e(FMV_X_D, F1, 0x53, 0, 0x71, 0, false), e(FCLASS_D, F1, 0x53, 1, 0x71, 0, false),
+        e(FMV_W_X, F1, 0x53, 0, 0x78, 0, false), e(FMV_D_X, F1, 0x53, 0, 0x79, 0, false),
+    ]
+};
+
+fn enc_map() -> HashMap<String, Enc> {
+    let mut m = HashMap::new();
+    for en in TABLE {
+        m.insert(mnemonic(en.op), *en);
+    }
+    // Common aliases.
+    m.insert("fmv.x.s".into(), *TABLE.iter().find(|e| e.op == Op::FMV_X_W).unwrap());
+    m.insert("fmv.s.x".into(), *TABLE.iter().find(|e| e.op == Op::FMV_W_X).unwrap());
+    m.insert("zext.w".into(), Enc { fmt: Fmt::R, ..*TABLE.iter().find(|e| e.op == Op::ADD_UW).unwrap() });
+    m
+}
+
+pub fn parse_xreg(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(n) = s.strip_prefix('x') {
+        if let Ok(v) = n.parse::<u8>() {
+            if v < 32 {
+                return Some(v);
+            }
+        }
+    }
+    if s == "fp" {
+        return Some(8);
+    }
+    super::ABI_NAMES.iter().position(|&n| n == s).map(|p| p as u8)
+}
+
+pub fn parse_freg(s: &str) -> Option<u8> {
+    let s = s.trim();
+    if let Some(n) = s.strip_prefix('f') {
+        if let Ok(v) = n.parse::<u8>() {
+            if v < 32 {
+                return Some(v);
+            }
+        }
+    }
+    super::FABI_NAMES.iter().position(|&n| n == s).map(|p| p as u8)
+}
+
+fn parse_rm(s: &str) -> Option<u32> {
+    Some(match s.trim() {
+        "rne" => 0,
+        "rtz" => 1,
+        "rdn" => 2,
+        "rup" => 3,
+        "rmm" => 4,
+        "dyn" => 7,
+        _ => return None,
+    })
+}
+
+fn csr_num(s: &str) -> Option<u32> {
+    Some(match s.trim() {
+        "fflags" => 1,
+        "frm" => 2,
+        "fcsr" => 3,
+        "cycle" => 0xc00,
+        "time" => 0xc01,
+        "instret" => 0xc02,
+        "mhartid" => 0xf14,
+        "misa" => 0x301,
+        other => return parse_int(other).map(|v| v as u32),
+    })
+}
+
+fn parse_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b.trim()),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let v = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        u64::from_str_radix(&h.replace('_', ""), 16).ok()? as i64
+    } else if let Some(b) = body.strip_prefix("0b") {
+        u64::from_str_radix(&b.replace('_', ""), 2).ok()? as i64
+    } else if body.len() >= 3 && body.starts_with('\'') && body.ends_with('\'') {
+        let inner = &body[1..body.len() - 1];
+        match inner {
+            "\\n" => 10,
+            "\\t" => 9,
+            "\\0" => 0,
+            "\\\\" => 92,
+            _ => inner.chars().next()? as i64,
+        }
+    } else {
+        body.replace('_', "").parse::<u64>().ok()? as i64
+    };
+    Some(if neg { v.wrapping_neg() } else { v })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+enum Sec {
+    Text,
+    Data,
+    Rodata,
+    Bss,
+}
+
+struct Stmt {
+    line: usize,
+    sec: Sec,
+    offset: u64,
+    kind: StmtKind,
+}
+
+enum StmtKind {
+    Inst { mnem: String, ops: Vec<String> },
+    Data { size: u8, exprs: Vec<String> },
+    Bytes(Vec<u8>),
+    Zero(u64),
+    Align,
+}
+
+/// Result of assembling a program.
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub sections: Vec<(u64, Vec<u8>, bool)>, // (addr, bytes, executable)
+    pub symbols: HashMap<String, u64>,
+    pub entry: u64,
+    pub end: u64,
+}
+
+impl Program {
+    /// Load the program into memory and produce a loader image.
+    pub fn load(&self, mem: &mut GuestMemory) -> LoadedImage {
+        let mut text_ranges = vec![];
+        for (addr, bytes, exec) in &self.sections {
+            mem.load_segment(*addr, bytes, bytes.len() as u64);
+            if *exec {
+                text_ranges.push((*addr, *addr + bytes.len() as u64));
+            }
+        }
+        LoadedImage {
+            isa: Isa::Riscv,
+            entry: self.entry,
+            phdr_addr: 0,
+            phnum: 0,
+            phentsize: 56,
+            brk: (self.end + 0xffff) & !0xfff,
+            symbols: self
+                .symbols
+                .iter()
+                .map(|(n, &a)| Symbol { name: n.clone(), addr: a, size: 0, is_func: false })
+                .collect(),
+            text_ranges,
+            tohost: self.symbols.get("tohost").copied(),
+        }
+    }
+
+    pub fn text(&self) -> &[u8] {
+        self.sections.iter().find(|s| s.2).map(|s| s.1.as_slice()).unwrap_or(&[])
+    }
+}
+
+struct Asm {
+    enc: HashMap<String, Enc>,
+    equ: HashMap<String, i64>,
+    labels: HashMap<String, (Sec, u64)>,
+    numeric: Vec<(String, usize, Sec, u64)>, // (num, stmt idx, sec, offset)
+    bases: HashMap<Sec, u64>,
+    pcrel: HashMap<u64, i64>,
+}
+
+fn err(line: usize, msg: impl Into<String>) -> SimError {
+    SimError::Asm(format!("line {line}: {}", msg.into()))
+}
+
+/// Split operands on commas that are not inside parentheses or quotes.
+fn split_ops(s: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut depth = 0;
+    let mut cur = String::new();
+    let mut in_str = false;
+    for c in s.chars() {
+        match c {
+            '"' => {
+                in_str = !in_str;
+                cur.push(c)
+            }
+            '(' if !in_str => {
+                depth += 1;
+                cur.push(c)
+            }
+            ')' if !in_str => {
+                depth -= 1;
+                cur.push(c)
+            }
+            ',' if depth == 0 && !in_str => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn strip_comment(l: &str) -> &str {
+    let mut in_str = false;
+    for (i, c) in l.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '#' if !in_str => return &l[..i],
+            '/' if !in_str && l[i..].starts_with("//") => return &l[..i],
+            ';' if !in_str => return &l[..i],
+            _ => {}
+        }
+    }
+    l
+}
+
+fn parse_string(s: &str, line: usize) -> SimResult<Vec<u8>> {
+    let s = s.trim();
+    if !(s.starts_with('"') && s.ends_with('"') && s.len() >= 2) {
+        return Err(err(line, format!("expected string literal, got `{s}`")));
+    }
+    let mut out = vec![];
+    let mut chars = s[1..s.len() - 1].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push(b'\n'),
+                Some('t') => out.push(b'\t'),
+                Some('r') => out.push(b'\r'),
+                Some('0') => out.push(0),
+                Some('\\') => out.push(b'\\'),
+                Some('"') => out.push(b'"'),
+                Some(o) => out.push(o as u8),
+                None => {}
+            }
+        } else {
+            let mut b = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn fits_signed(v: i64, bits: u32) -> bool {
+    let min = -(1i64 << (bits - 1));
+    let max = (1i64 << (bits - 1)) - 1;
+    v >= min && v <= max
+}
+
+#[inline]
+fn sext12(v: i64) -> i64 {
+    (v << 52) >> 52
+}
+
+/// Expand `li rd, imm` into a minimal instruction sequence (LLVM algorithm).
+pub fn li_seq(rd: u8, v: i64) -> Vec<u32> {
+    let mut out = vec![];
+    li_rec(rd, v, &mut out);
+    out
+}
+
+fn enc_i(opcode: u32, f3: u32, rd: u8, rs1: u8, imm: i64) -> u32 {
+    ((imm as u32 & 0xfff) << 20) | ((rs1 as u32) << 15) | (f3 << 12) | ((rd as u32) << 7) | opcode
+}
+fn enc_u(opcode: u32, rd: u8, imm20: u32) -> u32 {
+    ((imm20 & 0xfffff) << 12) | ((rd as u32) << 7) | opcode
+}
+
+fn li_rec(rd: u8, v: i64, out: &mut Vec<u32>) {
+    if fits_signed(v, 12) {
+        out.push(enc_i(0x13, 0, rd, 0, v));
+        return;
+    }
+    if fits_signed(v, 32) {
+        let hi = ((v + 0x800) >> 12) as u32 & 0xfffff;
+        let lo = sext12(v);
+        out.push(enc_u(0x37, rd, hi));
+        if lo != 0 {
+            out.push(enc_i(0x1b, 0, rd, rd, lo)); // addiw
+        }
+        return;
+    }
+    let lo12 = sext12(v);
+    let hi52 = (v as u64).wrapping_add(0x800) >> 12;
+    let shift = 12 + hi52.trailing_zeros();
+    let hi = ((hi52 >> (shift - 12)) << (shift)) as i64 >> shift; // sign-extend from (64 - shift) bits
+    li_rec(rd, hi, out);
+    out.push(enc_i(0x13, 1, rd, rd, shift as i64)); // slli
+    if lo12 != 0 {
+        out.push(enc_i(0x13, 0, rd, rd, lo12));
+    }
+}
+
+impl Asm {
+    fn label_addr(&self, name: &str) -> Option<u64> {
+        self.labels.get(name).map(|(s, o)| self.bases.get(s).copied().unwrap_or(0) + o)
+    }
+
+    fn numeric_ref(&self, name: &str, stmt: usize) -> Option<u64> {
+        let (num, dir) = name.split_at(name.len() - 1);
+        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let pick = match dir {
+            "f" => self.numeric.iter().find(|(n, idx, _, _)| n == num && *idx >= stmt),
+            "b" => self.numeric.iter().rev().find(|(n, idx, _, _)| n == num && *idx < stmt),
+            _ => None,
+        }?;
+        Some(self.bases.get(&pick.2).copied().unwrap_or(0) + pick.3)
+    }
+
+    /// Evaluate an expression: integers, symbols, `a+b`, `a-b`, %hi/%lo.
+    fn eval(&self, s: &str, pc: u64, stmt: usize, line: usize, final_pass: bool) -> SimResult<i64> {
+        let s = s.trim();
+        if let Some(v) = parse_int(s) {
+            return Ok(v);
+        }
+        for (pfx, kind) in [("%hi(", 0), ("%lo(", 1), ("%pcrel_hi(", 2), ("%pcrel_lo(", 3)] {
+            if let Some(inner) = s.strip_prefix(pfx) {
+                let inner = inner.strip_suffix(')').ok_or_else(|| err(line, "missing `)`"))?;
+                let v = self.eval(inner, pc, stmt, line, final_pass)?;
+                return Ok(match kind {
+                    0 => ((v + 0x800) >> 12) & 0xfffff,
+                    1 => sext12(v),
+                    2 => ((v - pc as i64 + 0x800) >> 12) & 0xfffff,
+                    _ => {
+                        // `v` is the address of the auipc label: recover its target.
+                        if !final_pass {
+                            return Ok(0);
+                        }
+                        let target = self.pcrel_target(v as u64).ok_or_else(|| {
+                            err(line, "%pcrel_lo must reference the label of an auipc with %pcrel_hi")
+                        })?;
+                        sext12(target - v)
+                    }
+                });
+            }
+        }
+        // Binary + / - (rightmost operator outside parentheses, not leading).
+        let bytes = s.as_bytes();
+        let mut depth = 0;
+        for i in (1..bytes.len()).rev() {
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => depth -= 1,
+                b'+' | b'-' if depth == 0 => {
+                    let prev = bytes[i - 1];
+                    if prev == b'e' || prev == b'E' {
+                        continue;
+                    }
+                    let l = self.eval(&s[..i], pc, stmt, line, final_pass)?;
+                    let r = self.eval(&s[i + 1..], pc, stmt, line, final_pass)?;
+                    return Ok(if bytes[i] == b'+' { l.wrapping_add(r) } else { l.wrapping_sub(r) });
+                }
+                b'*' if depth == 0 => {
+                    let l = self.eval(&s[..i], pc, stmt, line, final_pass)?;
+                    let r = self.eval(&s[i + 1..], pc, stmt, line, final_pass)?;
+                    return Ok(l.wrapping_mul(r));
+                }
+                _ => {}
+            }
+        }
+        if s.starts_with('(') && s.ends_with(')') {
+            return self.eval(&s[1..s.len() - 1], pc, stmt, line, final_pass);
+        }
+        if let Some(&v) = self.equ.get(s) {
+            return Ok(v);
+        }
+        if let Some(a) = self.label_addr(s) {
+            return Ok(a as i64);
+        }
+        if let Some(a) = self.numeric_ref(s, stmt) {
+            return Ok(a as i64);
+        }
+        if final_pass {
+            Err(err(line, format!("undefined symbol `{s}`")))
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn pcrel_target(&self, auipc_addr: u64) -> Option<i64> {
+        self.pcrel.get(&auipc_addr).copied()
+    }
+}
+
+/// Size in bytes of an instruction statement (pass 1).
+fn inst_size(asm: &Asm, mnem: &str, ops: &[String], line: usize) -> SimResult<u64> {
+    Ok(match mnem {
+        "li" => {
+            if ops.len() != 2 {
+                return Err(err(line, "li expects 2 operands"));
+            }
+            let v = asm
+                .eval(&ops[1], 0, 0, line, true)
+                .map_err(|_| err(line, "li needs a constant (use `la` for addresses)"))?;
+            4 * li_seq(1, v).len() as u64
+        }
+        "la" | "lla" | "call" | "tail" => 8,
+        _ => 4,
+    })
+}
+
+pub fn assemble(src: &str) -> SimResult<Program> {
+    let mut asm = Asm {
+        enc: enc_map(),
+        equ: HashMap::new(),
+        labels: HashMap::new(),
+        numeric: vec![],
+        bases: HashMap::new(),
+        pcrel: HashMap::new(),
+    };
+    let mut stmts: Vec<Stmt> = vec![];
+    let mut sec = Sec::Text;
+    let mut offs: HashMap<Sec, u64> = HashMap::new();
+
+    // ---------------------------------------------------------- pass 1
+    for (ln, raw) in src.lines().enumerate() {
+        let line = ln + 1;
+        let mut l = strip_comment(raw).trim();
+        // Labels (possibly several on one line).
+        while let Some(colon) = l.find(':') {
+            let name = l[..colon].trim();
+            if name.is_empty() || name.contains(char::is_whitespace) || name.contains('"') || name.contains('(') {
+                break;
+            }
+            let off = *offs.get(&sec).unwrap_or(&0);
+            if name.chars().all(|c| c.is_ascii_digit()) {
+                asm.numeric.push((name.to_string(), stmts.len(), sec, off));
+            } else {
+                if asm.labels.contains_key(name) {
+                    return Err(err(line, format!("duplicate label `{name}`")));
+                }
+                asm.labels.insert(name.to_string(), (sec, off));
+            }
+            l = l[colon + 1..].trim();
+        }
+        if l.is_empty() {
+            continue;
+        }
+        let (head, rest) = match l.find(char::is_whitespace) {
+            Some(p) => (&l[..p], l[p..].trim()),
+            None => (l, ""),
+        };
+        let head_lc = head.to_lowercase();
+        let off = offs.entry(sec).or_insert(0);
+        if let Some(d) = head_lc.strip_prefix('.') {
+            let ops = split_ops(rest);
+            let mut push = |kind: StmtKind, size: u64, off: &mut u64| {
+                stmts.push(Stmt { line, sec, offset: *off, kind });
+                *off += size;
+            };
+            match d {
+                "text" => sec = Sec::Text,
+                "data" => sec = Sec::Data,
+                "rodata" => sec = Sec::Rodata,
+                "bss" => sec = Sec::Bss,
+                "section" => {
+                    let n = ops.first().map(|s| s.as_str()).unwrap_or("");
+                    sec = if n.starts_with(".text") {
+                        Sec::Text
+                    } else if n.starts_with(".rodata") {
+                        Sec::Rodata
+                    } else if n.starts_with(".bss") || n.starts_with(".sbss") {
+                        Sec::Bss
+                    } else {
+                        Sec::Data
+                    };
+                }
+                "globl" | "global" | "type" | "size" | "file" | "ident" | "option" | "attribute" | "local" | "weak"
+                | "p2alignl" | "cfi_startproc" | "cfi_endproc" | "addrsig" | "addrsig_sym" => {}
+                "equ" | "set" => {
+                    if ops.len() != 2 {
+                        return Err(err(line, ".equ expects name, value"));
+                    }
+                    let v = asm.eval(&ops[1], 0, stmts.len(), line, true)?;
+                    asm.equ.insert(ops[0].clone(), v);
+                }
+                "align" | "p2align" | "balign" => {
+                    let n =
+                        asm.eval(ops.first().ok_or_else(|| err(line, "missing alignment"))?, 0, 0, line, true)? as u64;
+                    let a = if d == "balign" { n.max(1) } else { 1u64 << n.min(16) };
+                    let pad = (a - (*off % a)) % a;
+                    push(StmtKind::Align, pad, off);
+                }
+                "byte" | "half" | "short" | "2byte" | "word" | "long" | "4byte" | "dword" | "quad" | "8byte" => {
+                    let size: u8 = match d {
+                        "byte" => 1,
+                        "half" | "short" | "2byte" => 2,
+                        "word" | "long" | "4byte" => 4,
+                        _ => 8,
+                    };
+                    let n = ops.len() as u64;
+                    push(StmtKind::Data { size, exprs: ops }, n * size as u64, off);
+                }
+                "zero" | "space" | "skip" => {
+                    let n = asm.eval(ops.first().ok_or_else(|| err(line, "missing size"))?, 0, 0, line, true)? as u64;
+                    push(StmtKind::Zero(n), n, off);
+                }
+                "string" | "asciz" | "ascii" => {
+                    let mut bytes = vec![];
+                    for o in &ops {
+                        bytes.extend(parse_string(o, line)?);
+                        if d != "ascii" {
+                            bytes.push(0);
+                        }
+                    }
+                    let n = bytes.len() as u64;
+                    push(StmtKind::Bytes(bytes), n, off);
+                }
+                "float" | "double" => {
+                    let mut bytes = vec![];
+                    for o in &ops {
+                        let v: f64 = o.trim().parse().map_err(|_| err(line, format!("bad float `{o}`")))?;
+                        if d == "float" {
+                            bytes.extend((v as f32).to_le_bytes());
+                        } else {
+                            bytes.extend(v.to_le_bytes());
+                        }
+                    }
+                    let n = bytes.len() as u64;
+                    push(StmtKind::Bytes(bytes), n, off);
+                }
+                other => return Err(err(line, format!("unknown directive `.{other}`"))),
+            }
+            continue;
+        }
+        if sec != Sec::Text {
+            // Instructions are allowed in any section, but warn-free.
+        }
+        let ops = split_ops(rest);
+        let size = inst_size(&asm, &head_lc, &ops, line)?;
+        // Keep text 4-byte aligned for instructions.
+        stmts.push(Stmt { line, sec, offset: *off, kind: StmtKind::Inst { mnem: head_lc, ops } });
+        *off += size;
+    }
+
+    // Section layout.
+    let text_size = *offs.get(&Sec::Text).unwrap_or(&0);
+    let mut cur = TEXT_BASE;
+    asm.bases.insert(Sec::Text, cur);
+    cur = (cur + text_size + 0xfff) & !0xfff;
+    for s in [Sec::Rodata, Sec::Data, Sec::Bss] {
+        cur = (cur + 0xf) & !0xf;
+        asm.bases.insert(s, cur);
+        cur += *offs.get(&s).unwrap_or(&0);
+    }
+    let end = cur;
+
+    // ---------------------------------------------------------- pass 2
+    let mut bufs: HashMap<Sec, Vec<u8>> = HashMap::new();
+    // Pre-compute %pcrel_hi targets (auipc address -> symbol address).
+    for (idx, st) in stmts.iter().enumerate() {
+        if let StmtKind::Inst { mnem, ops } = &st.kind {
+            if mnem == "auipc" && ops.len() == 2 && ops[1].trim().starts_with("%pcrel_hi(") {
+                let pc = asm.bases[&st.sec] + st.offset;
+                let inner = ops[1].trim().trim_start_matches("%pcrel_hi(").trim_end_matches(')');
+                let v = asm.eval(inner, pc, idx, st.line, true)?;
+                asm.pcrel.insert(pc, v);
+            }
+        }
+    }
+    for (idx, st) in stmts.iter().enumerate() {
+        let base = asm.bases[&st.sec];
+        let pc = base + st.offset;
+        let buf = bufs.entry(st.sec).or_default();
+        if buf.len() < st.offset as usize {
+            buf.resize(st.offset as usize, 0);
+        }
+        match &st.kind {
+            StmtKind::Align => {}
+            StmtKind::Zero(n) => buf.extend(std::iter::repeat_n(0u8, *n as usize)),
+            StmtKind::Bytes(b) => buf.extend_from_slice(b),
+            StmtKind::Data { size, exprs } => {
+                for ex in exprs {
+                    let v = asm.eval(ex, pc, idx, st.line, true)? as u64;
+                    buf.extend_from_slice(&v.to_le_bytes()[..*size as usize]);
+                }
+            }
+            StmtKind::Inst { mnem, ops } => {
+                let words = encode(&asm, mnem, ops, pc, idx, st.line)?;
+                for w in words {
+                    buf.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut sections = vec![];
+    for (s, exec) in [(Sec::Text, true), (Sec::Rodata, false), (Sec::Data, false), (Sec::Bss, false)] {
+        let size = *offs.get(&s).unwrap_or(&0) as usize;
+        if size == 0 {
+            continue;
+        }
+        let mut b = bufs.remove(&s).unwrap_or_default();
+        b.resize(size, 0);
+        sections.push((asm.bases[&s], b, exec));
+    }
+    let mut symbols: HashMap<String, u64> = HashMap::new();
+    for name in asm.labels.keys() {
+        symbols.insert(name.clone(), asm.label_addr(name).unwrap());
+    }
+    let entry = symbols.get("_start").or_else(|| symbols.get("main")).copied().unwrap_or(TEXT_BASE);
+    Ok(Program { sections, symbols, entry, end })
+}
+
+fn reg_x(s: &str, line: usize) -> SimResult<u8> {
+    parse_xreg(s).ok_or_else(|| err(line, format!("expected integer register, got `{s}`")))
+}
+fn reg_f(s: &str, line: usize) -> SimResult<u8> {
+    parse_freg(s).ok_or_else(|| err(line, format!("expected FP register, got `{s}`")))
+}
+fn reg_by(file: RegFile, s: &str, line: usize) -> SimResult<u8> {
+    match file {
+        RegFile::F => reg_f(s, line),
+        _ => reg_x(s, line),
+    }
+}
+
+/// Parse `imm(reg)` or `(reg)`.
+fn mem_operand(s: &str, line: usize) -> SimResult<(&str, u8)> {
+    let s = s.trim();
+    let open = s.rfind('(').ok_or_else(|| err(line, format!("expected memory operand imm(reg), got `{s}`")))?;
+    let close = s.rfind(')').ok_or_else(|| err(line, "missing `)`"))?;
+    let reg = reg_x(&s[open + 1..close], line)?;
+    Ok((s[..open].trim(), reg))
+}
+
+fn r_type(en: &Enc, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    (en.f7 << 25) | ((rs2 as u32) << 20) | ((rs1 as u32) << 15) | (en.f3 << 12) | ((rd as u32) << 7) | en.opcode
+}
+
+fn s_type(opcode: u32, f3: u32, rs1: u8, rs2: u8, imm: i64) -> u32 {
+    let i = imm as u32;
+    (((i >> 5) & 0x7f) << 25) | ((rs2 as u32) << 20) | ((rs1 as u32) << 15) | (f3 << 12) | ((i & 0x1f) << 7) | opcode
+}
+
+fn b_type(f3: u32, rs1: u8, rs2: u8, off: i64, line: usize) -> SimResult<u32> {
+    if !fits_signed(off, 13) || off & 1 != 0 {
+        return Err(err(line, format!("branch target out of range ({off} bytes)")));
+    }
+    let i = off as u32;
+    Ok((((i >> 12) & 1) << 31)
+        | (((i >> 5) & 0x3f) << 25)
+        | ((rs2 as u32) << 20)
+        | ((rs1 as u32) << 15)
+        | (f3 << 12)
+        | (((i >> 1) & 0xf) << 8)
+        | (((i >> 11) & 1) << 7)
+        | 0x63)
+}
+
+fn j_type(rd: u8, off: i64, line: usize) -> SimResult<u32> {
+    if !fits_signed(off, 21) || off & 1 != 0 {
+        return Err(err(line, format!("jump target out of range ({off} bytes)")));
+    }
+    let i = off as u32;
+    Ok((((i >> 20) & 1) << 31)
+        | (((i >> 1) & 0x3ff) << 21)
+        | (((i >> 11) & 1) << 20)
+        | (((i >> 12) & 0xff) << 12)
+        | ((rd as u32) << 7)
+        | 0x6f)
+}
+
+fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usize) -> SimResult<Vec<u32>> {
+    let ev = |s: &str| asm.eval(s, pc, stmt, line, true);
+    let need = |n: usize| -> SimResult<()> {
+        if ops.len() != n {
+            Err(err(line, format!("`{mnem}` expects {n} operands, got {}", ops.len())))
+        } else {
+            Ok(())
+        }
+    };
+    let enc = |name: &str| asm.enc.get(name).copied().unwrap();
+    // ------------------------------------------------ pseudo-instructions
+    match mnem {
+        "nop" => return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]),
+        "li" => {
+            need(2)?;
+            return Ok(li_seq(reg_x(&ops[0], line)?, ev(&ops[1])?));
+        }
+        "la" | "lla" => {
+            need(2)?;
+            let rd = reg_x(&ops[0], line)?;
+            let off = ev(&ops[1])? - pc as i64;
+            let hi = ((off + 0x800) >> 12) as u32;
+            return Ok(vec![enc_u(0x17, rd, hi), enc_i(0x13, 0, rd, rd, sext12(off))]);
+        }
+        "call" | "tail" => {
+            need(1)?;
+            let off = ev(&ops[0])? - pc as i64;
+            let hi = ((off + 0x800) >> 12) as u32;
+            let (tmp, link) = if mnem == "call" { (1, 1) } else { (6, 0) };
+            return Ok(vec![enc_u(0x17, tmp, hi), enc_i(0x67, 0, link, tmp, sext12(off))]);
+        }
+        "mv" => {
+            need(2)?;
+            return Ok(vec![enc_i(0x13, 0, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 0)]);
+        }
+        "not" => {
+            need(2)?;
+            return Ok(vec![enc_i(0x13, 4, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, -1)]);
+        }
+        "neg" | "negw" => {
+            need(2)?;
+            let en = enc(if mnem == "neg" { "sub" } else { "subw" });
+            return Ok(vec![r_type(&en, reg_x(&ops[0], line)?, 0, reg_x(&ops[1], line)?)]);
+        }
+        "sext.w" => {
+            need(2)?;
+            return Ok(vec![enc_i(0x1b, 0, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 0)]);
+        }
+        "seqz" => {
+            need(2)?;
+            return Ok(vec![enc_i(0x13, 3, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 1)]);
+        }
+        "snez" => {
+            need(2)?;
+            return Ok(vec![r_type(&enc("sltu"), reg_x(&ops[0], line)?, 0, reg_x(&ops[1], line)?)]);
+        }
+        "sltz" => {
+            need(2)?;
+            return Ok(vec![r_type(&enc("slt"), reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 0)]);
+        }
+        "sgtz" => {
+            need(2)?;
+            return Ok(vec![r_type(&enc("slt"), reg_x(&ops[0], line)?, 0, reg_x(&ops[1], line)?)]);
+        }
+        "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" => {
+            need(2)?;
+            let r = reg_x(&ops[0], line)?;
+            let off = ev(&ops[1])? - pc as i64;
+            let (f3, a, b) = match mnem {
+                "beqz" => (0, r, 0),
+                "bnez" => (1, r, 0),
+                "blez" => (5, 0, r),
+                "bgez" => (5, r, 0),
+                "bltz" => (4, r, 0),
+                _ => (4, 0, r),
+            };
+            return Ok(vec![b_type(f3, a, b, off, line)?]);
+        }
+        "bgt" | "ble" | "bgtu" | "bleu" => {
+            need(3)?;
+            let (a, b) = (reg_x(&ops[0], line)?, reg_x(&ops[1], line)?);
+            let off = ev(&ops[2])? - pc as i64;
+            let f3 = match mnem {
+                "bgt" => 4,
+                "ble" => 5,
+                "bgtu" => 6,
+                _ => 7,
+            };
+            return Ok(vec![b_type(f3, b, a, off, line)?]);
+        }
+        "j" => {
+            need(1)?;
+            return Ok(vec![j_type(0, ev(&ops[0])? - pc as i64, line)?]);
+        }
+        "jal" if ops.len() == 1 => return Ok(vec![j_type(1, ev(&ops[0])? - pc as i64, line)?]),
+        "jr" => {
+            need(1)?;
+            return Ok(vec![enc_i(0x67, 0, 0, reg_x(&ops[0], line)?, 0)]);
+        }
+        "jalr" if ops.len() == 1 => return Ok(vec![enc_i(0x67, 0, 1, reg_x(&ops[0], line)?, 0)]),
+        "ret" => return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]),
+        "fmv.s" | "fmv.d" | "fabs.s" | "fabs.d" | "fneg.s" | "fneg.d" => {
+            need(2)?;
+            let (d, s) = (reg_f(&ops[0], line)?, reg_f(&ops[1], line)?);
+            let sfx = &mnem[mnem.len() - 1..];
+            let base = match &mnem[..mnem.len() - 2] {
+                "fmv" => "fsgnj",
+                "fabs" => "fsgnjx",
+                _ => "fsgnjn",
+            };
+            return Ok(vec![r_type(&enc(&format!("{base}.{sfx}")), d, s, s)]);
+        }
+        "csrr" => {
+            need(2)?;
+            let c = csr_num(&ops[1]).ok_or_else(|| err(line, "bad CSR"))?;
+            return Ok(vec![(c << 20) | (2 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73]);
+        }
+        "csrw" | "csrs" | "csrc" => {
+            need(2)?;
+            let c = csr_num(&ops[0]).ok_or_else(|| err(line, "bad CSR"))?;
+            let f3 = match mnem {
+                "csrw" => 1,
+                "csrs" => 2,
+                _ => 3,
+            };
+            return Ok(vec![(c << 20) | ((reg_x(&ops[1], line)? as u32) << 15) | (f3 << 12) | 0x73]);
+        }
+        "rdcycle" | "rdinstret" | "rdtime" => {
+            need(1)?;
+            let c = match mnem {
+                "rdcycle" => 0xc00,
+                "rdtime" => 0xc01,
+                _ => 0xc02,
+            };
+            return Ok(vec![(c << 20) | (2 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73]);
+        }
+        _ => {}
+    }
+    // ------------------------------------------------ real instructions
+    let (base, aqrl) = if let Some(b) = mnem.strip_suffix(".aqrl") {
+        (b, 3u32)
+    } else if let Some(b) = mnem.strip_suffix(".aq") {
+        (b, 2)
+    } else if let Some(b) = mnem.strip_suffix(".rl") {
+        (b, 1)
+    } else {
+        (mnem, 0)
+    };
+    let en = *asm.enc.get(base).ok_or_else(|| err(line, format!("unknown instruction `{mnem}`")))?;
+    let (fd, f1, f2, _f3) = en.op.reg_files();
+    let w = match en.fmt {
+        Fmt::R => {
+            if base == "zext.w" {
+                need(2)?;
+                r_type(&en, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 0)
+            } else {
+                need(3)?;
+                r_type(&en, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, reg_x(&ops[2], line)?)
+            }
+        }
+        Fmt::R1 => {
+            need(2)?;
+            let e2 = Enc { f7: en.f7, ..en };
+            r_type(&e2, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, en.rs2 as u8)
+        }
+        Fmt::I => {
+            if en.op == Op::JALR && ops.len() == 2 {
+                let (imm, rs1) = mem_operand(&ops[1], line)?;
+                let imm = if imm.is_empty() { 0 } else { ev(imm)? };
+                enc_i(0x67, 0, reg_x(&ops[0], line)?, rs1, imm)
+            } else {
+                need(3)?;
+                let imm = ev(&ops[2])?;
+                if !fits_signed(imm, 12) {
+                    return Err(err(line, format!("immediate {imm} does not fit in 12 bits")));
+                }
+                enc_i(en.opcode, en.f3, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, imm)
+            }
+        }
+        Fmt::Is6 | Fmt::Is5 => {
+            need(3)?;
+            let sh = ev(&ops[2])?;
+            let max = if en.fmt == Fmt::Is6 { 63 } else { 31 };
+            if !(0..=max).contains(&sh) {
+                return Err(err(line, format!("shift amount {sh} out of range")));
+            }
+            let upper = if en.fmt == Fmt::Is6 { en.f7 << 26 } else { en.f7 << 25 };
+            upper
+                | ((sh as u32) << 20)
+                | ((reg_x(&ops[1], line)? as u32) << 15)
+                | (en.f3 << 12)
+                | ((reg_x(&ops[0], line)? as u32) << 7)
+                | en.opcode
+        }
+        Fmt::L => {
+            need(2)?;
+            let rd = reg_by(fd, &ops[0], line)?;
+            let (imm, rs1) = mem_operand(&ops[1], line)?;
+            let imm = if imm.is_empty() { 0 } else { ev(imm)? };
+            if !fits_signed(imm, 12) {
+                return Err(err(line, format!("offset {imm} does not fit in 12 bits")));
+            }
+            enc_i(en.opcode, en.f3, rd, rs1, imm)
+        }
+        Fmt::S => {
+            need(2)?;
+            let rs2 = reg_by(f2, &ops[0], line)?;
+            let (imm, rs1) = mem_operand(&ops[1], line)?;
+            let imm = if imm.is_empty() { 0 } else { ev(imm)? };
+            if !fits_signed(imm, 12) {
+                return Err(err(line, format!("offset {imm} does not fit in 12 bits")));
+            }
+            s_type(en.opcode, en.f3, rs1, rs2, imm)
+        }
+        Fmt::B => {
+            need(3)?;
+            b_type(en.f3, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, ev(&ops[2])? - pc as i64, line)?
+        }
+        Fmt::U => {
+            need(2)?;
+            let v = ev(&ops[1])?;
+            enc_u(en.opcode, reg_x(&ops[0], line)?, v as u32)
+        }
+        Fmt::J => {
+            need(2)?;
+            j_type(reg_x(&ops[0], line)?, ev(&ops[1])? - pc as i64, line)?
+        }
+        Fmt::N => en.opcode,
+        Fmt::Csr | Fmt::CsrI => {
+            need(3)?;
+            let c = csr_num(&ops[1]).ok_or_else(|| err(line, format!("bad CSR `{}`", ops[1])))?;
+            let src = if en.fmt == Fmt::Csr { reg_x(&ops[2], line)? as u32 } else { (ev(&ops[2])? as u32) & 31 };
+            (c << 20) | (src << 15) | (en.f3 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73
+        }
+        Fmt::Lr => {
+            need(2)?;
+            let (_, rs1) = mem_operand(&ops[1], line)?;
+            (en.f7 << 27)
+                | (aqrl << 25)
+                | ((rs1 as u32) << 15)
+                | (en.f3 << 12)
+                | ((reg_x(&ops[0], line)? as u32) << 7)
+                | 0x2f
+        }
+        Fmt::Amo => {
+            need(3)?;
+            let (_, rs1) = mem_operand(&ops[2], line)?;
+            (en.f7 << 27)
+                | (aqrl << 25)
+                | ((reg_x(&ops[1], line)? as u32) << 20)
+                | ((rs1 as u32) << 15)
+                | (en.f3 << 12)
+                | ((reg_x(&ops[0], line)? as u32) << 7)
+                | 0x2f
+        }
+        Fmt::Fr => {
+            if ops.len() != 3 && !(en.rm && ops.len() == 4) {
+                return Err(err(line, format!("`{mnem}` expects 3 operands")));
+            }
+            let f3 = if en.rm && ops.len() == 4 {
+                parse_rm(&ops[3]).ok_or_else(|| err(line, "bad rounding mode"))?
+            } else {
+                en.f3
+            };
+            let e2 = Enc { f3, ..en };
+            r_type(&e2, reg_by(fd, &ops[0], line)?, reg_by(f1, &ops[1], line)?, reg_by(f2, &ops[2], line)?)
+        }
+        Fmt::Fr4 => {
+            if ops.len() != 4 && ops.len() != 5 {
+                return Err(err(line, format!("`{mnem}` expects 4 operands")));
+            }
+            let f3 = if ops.len() == 5 { parse_rm(&ops[4]).ok_or_else(|| err(line, "bad rounding mode"))? } else { 7 };
+            ((reg_f(&ops[3], line)? as u32) << 27)
+                | (en.f7 << 25)
+                | ((reg_f(&ops[2], line)? as u32) << 20)
+                | ((reg_f(&ops[1], line)? as u32) << 15)
+                | (f3 << 12)
+                | ((reg_f(&ops[0], line)? as u32) << 7)
+                | en.opcode
+        }
+        Fmt::F1 => {
+            if ops.len() != 2 && !(en.rm && ops.len() == 3) {
+                return Err(err(line, format!("`{mnem}` expects 2 operands")));
+            }
+            let f3 = if en.rm && ops.len() == 3 {
+                parse_rm(&ops[2]).ok_or_else(|| err(line, "bad rounding mode"))?
+            } else {
+                en.f3
+            };
+            let e2 = Enc { f3, ..en };
+            r_type(&e2, reg_by(fd, &ops[0], line)?, reg_by(f1, &ops[1], line)?, en.rs2 as u8)
+        }
+    };
+    Ok(vec![w])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::decode::decode32;
+    use super::*;
+
+    #[test]
+    fn table_roundtrip() {
+        // Every table entry must decode back to its own opcode.
+        for en in TABLE {
+            let w = match en.fmt {
+                Fmt::N => en.opcode,
+                Fmt::Fr4 => (3 << 27) | (en.f7 << 25) | (2 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+                Fmt::Is6 => (en.f7 << 26) | (3 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+                Fmt::Is5 => (en.f7 << 25) | (3 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+                Fmt::Lr | Fmt::Amo => {
+                    (en.f7 << 27)
+                        | ((if en.fmt == Fmt::Lr { 0 } else { 2 }) << 20)
+                        | (1 << 15)
+                        | (en.f3 << 12)
+                        | (5 << 7)
+                        | en.opcode
+                }
+                Fmt::R1 | Fmt::F1 => (en.f7 << 25) | (en.rs2 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+                _ => (en.f7 << 25) | (2 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+            };
+            let d = decode32(w);
+            assert_eq!(d.op, en.op, "encoding 0x{w:08x} for {:?}", en.op);
+        }
+    }
+
+    #[test]
+    fn li_values() {
+        for v in [
+            0i64,
+            1,
+            -1,
+            2047,
+            -2048,
+            2048,
+            0x7fff_ffff,
+            -0x8000_0000,
+            0x1234_5678_9abc_def0,
+            i64::MIN,
+            i64::MAX,
+            0xffff_ffff,
+        ] {
+            let p = assemble(&format!("li a0, {v}\nebreak")).unwrap();
+            let mut mem = GuestMemory::new();
+            let img = p.load(&mut mem);
+            let mut fe = super::super::RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+            crate::isa::run_functional(&mut fe, 100).unwrap();
+            assert_eq!(fe.x[10] as i64, v, "li {v}");
+        }
+    }
+}

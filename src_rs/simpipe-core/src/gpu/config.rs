@@ -1,0 +1,267 @@
+//! GPU configuration and presets.
+
+use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement, WriteMiss};
+use crate::types::{SimError, SimResult};
+use serde::{Deserialize, Serialize};
+
+/// Warp scheduling policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedPolicy {
+    /// Loose round-robin over ready warps.
+    Lrr,
+    /// Greedy-then-oldest: keep issuing from the same warp until it stalls,
+    /// then switch to the oldest ready warp.
+    Gto,
+    /// Two-level: only a small active set competes for issue; warps that
+    /// stall on memory are demoted to a pending pool.
+    TwoLevel,
+}
+
+/// A SIMD execution pipeline (one per scheduler partition, `units` total).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipeConfig {
+    /// Pipelines of this kind per SM (partitioned among schedulers).
+    pub units: u32,
+    /// SIMD lanes per pipeline: a warp occupies it for `warp_size / lanes` cycles.
+    pub lanes: u32,
+    /// Result latency in cycles.
+    pub latency: u32,
+}
+
+impl Default for PipeConfig {
+    fn default() -> Self {
+        PipeConfig { units: 4, lanes: 16, latency: 4 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuConfig {
+    pub name: String,
+    pub num_sms: u32,
+    /// Threads per warp (1..=64).
+    pub warp_size: u32,
+    pub max_warps_per_sm: u32,
+    pub max_blocks_per_sm: u32,
+    /// 32-bit registers per SM.
+    pub regs_per_sm: u32,
+    /// Registers are allocated per thread in multiples of this.
+    pub reg_alloc_granularity: u32,
+    pub max_regs_per_thread: u32,
+    /// Shared memory per SM in bytes.
+    pub shared_mem_per_sm: u32,
+    pub schedulers_per_sm: u32,
+    /// Instructions each scheduler may issue per cycle (from different warps).
+    pub issue_width: u32,
+    pub scheduler: SchedPolicy,
+    /// Active-set size per scheduler for the two-level policy.
+    pub two_level_active: u32,
+    pub alu: PipeConfig,
+    pub sfu: PipeConfig,
+    pub ldst: PipeConfig,
+    /// Latency of integer div/rem (executed on the SFU, as a microcoded sequence).
+    pub int_div_latency: u32,
+    /// Latency of warp shuffles / votes.
+    pub shfl_latency: u32,
+    /// Shared-memory access latency (no conflicts).
+    pub shared_latency: u32,
+    pub shared_banks: u32,
+    pub shared_bank_bytes: u32,
+    /// Global-memory sector size used for coalescing.
+    pub sector_bytes: u32,
+    /// Extra cycles per additional lane hitting the same address in an atomic.
+    pub atomic_serialize_cycles: u32,
+    /// Cycles from block dispatch until its warps may issue.
+    pub block_launch_latency: u32,
+    pub l1: CacheConfig,
+    pub l2: CacheConfig,
+    pub dram: DramConfig,
+    /// Sample the timeline every N cycles (0 disables it).
+    pub timeline_interval: u64,
+    /// Abort after this many cycles (0 = unlimited).
+    pub max_cycles: u64,
+}
+
+impl Default for GpuConfig {
+    fn default() -> Self {
+        preset("edu-small").unwrap()
+    }
+}
+
+/// Caches are sectored: tags/allocation track 32-byte sectors (modelled as
+/// 32-byte lines), so only touched sectors move between levels.
+fn l1(kb: u32, lat: u32, mshrs: u32) -> CacheConfig {
+    CacheConfig {
+        name: "l1d".into(),
+        size_kb: kb,
+        assoc: 4,
+        line_bytes: 32,
+        hit_latency: lat,
+        mshrs: mshrs * 4,
+        ports: 4,
+        replacement: Replacement::Lru,
+        prefetcher: Prefetcher::None,
+        // GPU L1s are write-through / no-write-allocate.
+        write_miss: WriteMiss::NoAllocate,
+    }
+}
+
+fn l2(kb: u32, lat: u32, mshrs: u32, ports: u32) -> CacheConfig {
+    CacheConfig {
+        name: "l2".into(),
+        size_kb: kb,
+        assoc: 16,
+        line_bytes: 32,
+        hit_latency: lat,
+        mshrs: mshrs * 4,
+        ports: ports * 4,
+        replacement: Replacement::Lru,
+        prefetcher: Prefetcher::None,
+        // Byte-masked write-back L2: stores allocate without fetching.
+        write_miss: WriteMiss::Validate,
+    }
+}
+
+/// GDDR-like DRAM timing in GPU core cycles (~1.4 GHz). `bytes_per_cycle`
+/// is per channel.
+fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramConfig {
+    DramConfig {
+        t_cas: 40,
+        t_rcd: 40,
+        t_rp: 40,
+        t_ras: 60,
+        t_rrd: 8,
+        t_faw: 40,
+        t_ccd: 4,
+        banks,
+        row_bytes: 2048,
+        bytes_per_cycle,
+        channels,
+        interleave_bytes: 256,
+        overhead,
+        write_queue: 64,
+    }
+}
+
+/// Names of the built-in presets.
+pub const PRESETS: [&str; 4] = ["edu-tiny", "edu-small", "research-medium", "research-large"];
+
+/// Built-in configurations. They are *like* contemporary GPUs, not models
+/// of any specific product.
+pub fn preset(name: &str) -> Option<GpuConfig> {
+    let base = GpuConfig {
+        name: name.to_string(),
+        num_sms: 4,
+        warp_size: 32,
+        max_warps_per_sm: 32,
+        max_blocks_per_sm: 8,
+        regs_per_sm: 32768,
+        reg_alloc_granularity: 8,
+        max_regs_per_thread: 255,
+        shared_mem_per_sm: 48 * 1024,
+        schedulers_per_sm: 2,
+        issue_width: 1,
+        scheduler: SchedPolicy::Gto,
+        two_level_active: 8,
+        alu: PipeConfig { units: 2, lanes: 16, latency: 4 },
+        sfu: PipeConfig { units: 2, lanes: 4, latency: 16 },
+        ldst: PipeConfig { units: 2, lanes: 16, latency: 1 },
+        int_div_latency: 40,
+        shfl_latency: 6,
+        shared_latency: 24,
+        shared_banks: 32,
+        shared_bank_bytes: 4,
+        sector_bytes: 32,
+        atomic_serialize_cycles: 4,
+        block_launch_latency: 10,
+        l1: l1(32, 28, 32),
+        l2: l2(512, 120, 256, 4),
+        // 4 channels x 16 B/cycle = 64 B/cycle peak.
+        dram: gddr(4, 16.0, 16, 80),
+        timeline_interval: 0,
+        max_cycles: 0,
+    };
+    Some(match name {
+        "edu-tiny" => GpuConfig {
+            num_sms: 1,
+            warp_size: 8,
+            max_warps_per_sm: 32,
+            max_blocks_per_sm: 4,
+            regs_per_sm: 8192,
+            shared_mem_per_sm: 16 * 1024,
+            schedulers_per_sm: 1,
+            scheduler: SchedPolicy::Lrr,
+            alu: PipeConfig { units: 1, lanes: 8, latency: 4 },
+            sfu: PipeConfig { units: 1, lanes: 2, latency: 16 },
+            ldst: PipeConfig { units: 1, lanes: 8, latency: 1 },
+            shared_banks: 8,
+            l1: l1(8, 20, 8),
+            l2: l2(64, 80, 16, 1),
+            dram: gddr(1, 16.0, 16, 80),
+            ..base
+        },
+        "edu-small" => base,
+        "research-medium" => GpuConfig {
+            num_sms: 16,
+            max_warps_per_sm: 64,
+            max_blocks_per_sm: 32,
+            regs_per_sm: 65536,
+            shared_mem_per_sm: 96 * 1024,
+            schedulers_per_sm: 4,
+            alu: PipeConfig { units: 4, lanes: 16, latency: 4 },
+            sfu: PipeConfig { units: 4, lanes: 4, latency: 16 },
+            ldst: PipeConfig { units: 4, lanes: 8, latency: 1 },
+            l1: l1(128, 28, 64),
+            l2: l2(4096, 160, 1024, 16),
+            // 8 channels x 36 B/cycle ~ 290 B/cycle (~400 GB/s at 1.4 GHz).
+            dram: gddr(8, 36.0, 16, 120),
+            ..base
+        },
+        "research-large" => GpuConfig {
+            num_sms: 80,
+            max_warps_per_sm: 64,
+            max_blocks_per_sm: 32,
+            regs_per_sm: 65536,
+            shared_mem_per_sm: 164 * 1024,
+            schedulers_per_sm: 4,
+            alu: PipeConfig { units: 4, lanes: 16, latency: 4 },
+            sfu: PipeConfig { units: 4, lanes: 4, latency: 16 },
+            ldst: PipeConfig { units: 4, lanes: 8, latency: 1 },
+            l1: l1(192, 30, 128),
+            l2: l2(40 * 1024, 200, 4096, 64),
+            // 32 channels x 34 B/cycle ~ 1.1 KB/cycle (~1.5 TB/s at 1.4 GHz).
+            dram: gddr(32, 34.0, 32, 150),
+            ..base
+        },
+        _ => return None,
+    })
+}
+
+impl GpuConfig {
+    pub fn validate(&self) -> SimResult<()> {
+        let e = |m: &str| Err(SimError::Config(format!("gpu: {m}")));
+        if self.warp_size == 0 || self.warp_size > 64 {
+            return e("warp_size must be in 1..=64");
+        }
+        if self.num_sms == 0 || self.schedulers_per_sm == 0 || self.issue_width == 0 {
+            return e("num_sms, schedulers_per_sm and issue_width must be > 0");
+        }
+        if self.max_warps_per_sm == 0 || self.max_blocks_per_sm == 0 {
+            return e("max_warps_per_sm and max_blocks_per_sm must be > 0");
+        }
+        for (n, p) in [("alu", &self.alu), ("sfu", &self.sfu), ("ldst", &self.ldst)] {
+            if p.units == 0 || p.lanes == 0 {
+                return Err(SimError::Config(format!("gpu: {n} needs units > 0 and lanes > 0")));
+            }
+        }
+        if self.shared_banks == 0 || self.shared_bank_bytes == 0 || self.sector_bytes == 0 {
+            return e("shared_banks, shared_bank_bytes and sector_bytes must be > 0");
+        }
+        if !self.l1.line_bytes.is_power_of_two() || self.l1.line_bytes < self.sector_bytes {
+            return e("l1.line_bytes must be a power of two >= sector_bytes");
+        }
+        Ok(())
+    }
+}

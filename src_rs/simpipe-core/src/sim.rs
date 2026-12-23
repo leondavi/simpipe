@@ -1,0 +1,806 @@
+//! High-level simulation facade used by the CLI, the Python API and the GUI.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use crate::bpred::BranchUnit;
+use crate::config::{CoreModel, SimConfig};
+use crate::cpu::inorder::InOrderCore;
+use crate::cpu::ooo::OooCore;
+use crate::cpu::{CoreMemPorts, ThreadCtx};
+use crate::isa::riscv::RiscvFrontend;
+use crate::isa::x86::X86Frontend;
+use crate::isa::{run_functional, Frontend, RegValue};
+use crate::loader::{elf_isa, is_elf, load_elf, LoadedImage};
+use crate::mem::{GuestMemory, MemSystem};
+use crate::pipeview::PipeRecord;
+use crate::stats::{NamedCacheStats, PcProfile, Sample, SimStats};
+use crate::trace::Gem5CsvTrace;
+use crate::types::*;
+
+/// A program to simulate.
+#[derive(Clone, Debug)]
+pub enum Program {
+    /// A statically linked ELF executable (RISC-V or x86-64) or an x86-64 object.
+    Elf(Vec<u8>),
+    /// RISC-V assembly source assembled by the built-in assembler.
+    RiscvAsm(String),
+    /// Raw x86-64 machine code loaded at 0x400000 (entry at its start).
+    X86Code(Vec<u8>),
+    /// Legacy gem5 CSV trace text.
+    Gem5Csv(String),
+}
+
+impl Program {
+    /// Guess the program kind from a file path.
+    pub fn from_file(path: &str) -> SimResult<Program> {
+        let p = std::path::Path::new(path);
+        if p.is_dir() {
+            let t = Gem5CsvTrace::from_path(path, "")?;
+            let _ = t;
+            return Err(SimError::Load(
+                "use Program::Gem5Csv per file, or Simulation::from_trace_dir for directories".into(),
+            ));
+        }
+        let data = std::fs::read(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
+        if is_elf(&data) {
+            return Ok(Program::Elf(data));
+        }
+        let lower = path.to_lowercase();
+        let text =
+            String::from_utf8(data).map_err(|_| SimError::Load(format!("{path}: unrecognized binary format")))?;
+        if lower.ends_with(".csv") {
+            Ok(Program::Gem5Csv(text))
+        } else if lower.ends_with(".simt") {
+            Err(SimError::Load("SIMT kernels run on the GPU model (`simpipe gpu`), not the CPU".into()))
+        } else {
+            Ok(Program::RiscvAsm(text))
+        }
+    }
+
+    pub fn isa(&self) -> SimResult<Isa> {
+        Ok(match self {
+            Program::Elf(d) => elf_isa(d)?,
+            Program::RiscvAsm(_) => Isa::Riscv,
+            Program::X86Code(_) => Isa::X86,
+            Program::Gem5Csv(_) => Isa::Trace,
+        })
+    }
+
+    /// Build a functional frontend for this program.
+    pub fn frontend(
+        &self,
+        args: &[String],
+        envs: &[String],
+        echo: bool,
+    ) -> SimResult<(Box<dyn Frontend>, BTreeMap<Addr, String>)> {
+        match self {
+            Program::Elf(data) => {
+                let mut mem = GuestMemory::new();
+                let img = load_elf(data, &mut mem)?;
+                let syms = img.symbol_map();
+                Ok((build_cpu_frontend(mem, &img, args, envs, echo)?, syms))
+            }
+            Program::RiscvAsm(src) => {
+                let prog = crate::isa::riscv::asm::assemble(src)?;
+                let mut mem = GuestMemory::new();
+                let img = prog.load(&mut mem);
+                let syms = img.symbol_map();
+                let mut fe = RiscvFrontend::new(mem, &img, args, envs)?;
+                fe.set_echo(echo);
+                Ok((Box::new(fe), syms))
+            }
+            Program::X86Code(code) => {
+                let mut fe = X86Frontend::from_code(code, 0x40_0000);
+                fe.set_echo(echo);
+                Ok((Box::new(fe), BTreeMap::new()))
+            }
+            Program::Gem5Csv(text) => Ok((Box::new(Gem5CsvTrace::from_csv(text)?), BTreeMap::new())),
+        }
+    }
+}
+
+fn build_cpu_frontend(
+    mem: GuestMemory,
+    img: &LoadedImage,
+    args: &[String],
+    envs: &[String],
+    echo: bool,
+) -> SimResult<Box<dyn Frontend>> {
+    match img.isa {
+        Isa::Riscv => {
+            let mut fe = RiscvFrontend::new(mem, img, args, envs)?;
+            fe.set_echo(echo);
+            Ok(Box::new(fe))
+        }
+        Isa::X86 => {
+            let mut fe = X86Frontend::new(mem, img, args, envs)?;
+            fe.set_echo(echo);
+            Ok(Box::new(fe))
+        }
+        other => Err(SimError::Load(format!("ISA {} cannot run on a CPU core", other.name()))),
+    }
+}
+
+enum Core {
+    Ooo(Box<OooCore>),
+    InOrder(Box<InOrderCore>),
+}
+
+impl Core {
+    fn tick(&mut self, now: Cycle, mem: &mut MemSystem) -> bool {
+        match self {
+            Core::Ooo(c) => c.tick(now, mem),
+            Core::InOrder(c) => c.tick(now, mem),
+        }
+    }
+    fn done(&self) -> bool {
+        match self {
+            Core::Ooo(c) => c.done,
+            Core::InOrder(c) => c.done,
+        }
+    }
+    fn next_event(&mut self, now: Cycle) -> Cycle {
+        match self {
+            Core::Ooo(c) => {
+                if c.done {
+                    Cycle::MAX
+                } else {
+                    c.next_event(now)
+                }
+            }
+            Core::InOrder(c) => {
+                if c.done {
+                    Cycle::MAX
+                } else {
+                    c.next_event(now)
+                }
+            }
+        }
+    }
+    fn skip_idle(&mut self, now: Cycle, k: u64) {
+        match self {
+            Core::Ooo(c) => c.skip_idle(now, k),
+            Core::InOrder(c) => c.skip_idle(now, k),
+        }
+    }
+    fn last_commit(&self) -> Cycle {
+        match self {
+            Core::Ooo(c) => c.last_commit,
+            Core::InOrder(c) => c.last_commit,
+        }
+    }
+    fn insts(&self) -> u64 {
+        match self {
+            Core::Ooo(c) => c.stats.insts,
+            Core::InOrder(c) => c.stats.insts,
+        }
+    }
+    fn threads(&mut self) -> Vec<&mut ThreadCtx> {
+        match self {
+            Core::Ooo(c) => vec![&mut c.thread],
+            Core::InOrder(c) => c.threads_mut().collect(),
+        }
+    }
+    fn pipeview(&self) -> &crate::pipeview::PipeView {
+        match self {
+            Core::Ooo(c) => &c.pipeview,
+            Core::InOrder(c) => &c.pipeview,
+        }
+    }
+    fn resume(&mut self) {
+        match self {
+            Core::Ooo(c) => c.resume(),
+            Core::InOrder(c) => c.resume(),
+        }
+    }
+    fn mispredicts(&self) -> u64 {
+        match self {
+            Core::Ooo(c) => c.bpred.stats.mispredicts,
+            Core::InOrder(c) => c.bpred.stats.mispredicts,
+        }
+    }
+}
+
+/// Live state of a running simulation.
+pub struct Simulation {
+    pub cfg: SimConfig,
+    pub mem: MemSystem,
+    cores: Vec<Core>,
+    pub now: Cycle,
+    pub isa: Isa,
+    pub symbols: BTreeMap<Addr, String>,
+    stop_reason: Option<String>,
+    error: Option<SimError>,
+    host_start: Option<Instant>,
+    host_elapsed: f64,
+    samples: Vec<Sample>,
+    sample_last: (Cycle, u64, u64, u64, u64),
+    l1d_nodes: Vec<usize>,
+}
+
+impl Simulation {
+    /// Create a simulation where every hardware thread of every core runs
+    /// its own copy of `program`.
+    pub fn new(cfg: SimConfig, program: &Program, args: &[String]) -> SimResult<Self> {
+        Self::new_multi(cfg, std::slice::from_ref(program), args)
+    }
+
+    /// Create a simulation with a list of programs assigned round-robin to
+    /// hardware threads (multi-programmed workloads).
+    pub fn new_multi(cfg: SimConfig, programs: &[Program], args: &[String]) -> SimResult<Self> {
+        cfg.validate()?;
+        if programs.is_empty() {
+            return Err(SimError::Config("no program given".into()));
+        }
+        let isa = programs[0].isa()?;
+        let mut mem = MemSystem::new(cfg.mem.dram.clone());
+        let mut shared_next = None;
+        if let Some(l3) = &cfg.mem.l3 {
+            shared_next = Some(mem.add_cache(l3.clone(), None));
+        }
+        // L2 is private per core; L3 (if any) is shared.
+        let threads_per_core = if cfg.model == CoreModel::InOrder { cfg.inorder.threads as usize } else { 1 };
+        let mut cores = Vec::new();
+        let mut symbols = BTreeMap::new();
+        let mut l1d_nodes = Vec::new();
+        let mut prog_idx = 0;
+        for core_id in 0..cfg.cores {
+            let l2 = cfg.mem.l2.as_ref().map(|l2| {
+                let mut c = l2.clone();
+                c.name = format!("{}{}", c.name, if cfg.cores > 1 { format!(".{core_id}") } else { String::new() });
+                mem.add_cache(c, shared_next)
+            });
+            let next = l2.or(shared_next);
+            let suffix = if cfg.cores > 1 { format!(".{core_id}") } else { String::new() };
+            let mut l1i = cfg.mem.l1i.clone();
+            l1i.name = format!("{}{suffix}", l1i.name);
+            let mut l1d = cfg.mem.l1d.clone();
+            l1d.name = format!("{}{suffix}", l1d.name);
+            let l1i_n = mem.add_cache(l1i, next);
+            let l1d_n = mem.add_cache(l1d, next);
+            l1d_nodes.push(l1d_n);
+            let ports = CoreMemPorts {
+                l1i: l1i_n,
+                l1d: l1d_n,
+                perfect: cfg.mem.perfect,
+                l1i_latency: cfg.mem.l1i.hit_latency,
+                l1d_latency: cfg.mem.l1d.hit_latency,
+                addr_offset: (core_id as u64) << 48,
+            };
+            let mut threads = Vec::new();
+            for t in 0..threads_per_core {
+                let prog = &programs[prog_idx % programs.len()];
+                prog_idx += 1;
+                let tid = (core_id as usize * threads_per_core + t) as u32;
+                let (mut fe, syms) = prog.frontend(args, &[], cfg.sim.echo_stdout && tid == 0)?;
+                if symbols.is_empty() {
+                    symbols = syms;
+                }
+                if cfg.sim.fast_forward_insts > 0 {
+                    run_functional(fe.as_mut(), cfg.sim.fast_forward_insts)?;
+                }
+                if cfg.sim.roi_only {
+                    // Fast-forward to the first ROI-begin marker.
+                    let mut buf = Vec::new();
+                    while fe.roi_events().iter().all(|e| !e.1) {
+                        buf.clear();
+                        if !fe.step(&mut buf)? {
+                            break;
+                        }
+                    }
+                }
+                let mut ctx = ThreadCtx::new(tid, fe);
+                ctx.stop_at_roi_end = cfg.sim.roi_only;
+                threads.push(ctx);
+            }
+            let bp = BranchUnit::new(cfg.bpred.clone());
+            let pv = cfg.sim.pipeview_capacity as usize;
+            let core = match cfg.model {
+                CoreModel::Ooo => {
+                    let t = threads.pop().unwrap();
+                    Core::Ooo(Box::new(OooCore::new(core_id, cfg.ooo.clone(), t, ports, bp, pv, cfg.sim.profile)))
+                }
+                CoreModel::InOrder => Core::InOrder(Box::new(InOrderCore::new(
+                    core_id,
+                    cfg.inorder.clone(),
+                    threads,
+                    ports,
+                    bp,
+                    pv,
+                    cfg.sim.profile,
+                ))),
+            };
+            cores.push(core);
+        }
+        let mut sim = Simulation {
+            cfg,
+            mem,
+            cores,
+            now: 0,
+            isa,
+            symbols,
+            stop_reason: None,
+            error: None,
+            host_start: None,
+            host_elapsed: 0.0,
+            samples: Vec::new(),
+            sample_last: (0, 0, 0, 0, 0),
+            l1d_nodes,
+        };
+        if sim.cfg.sim.warmup_insts > 0 {
+            sim.warmup(sim.cfg.sim.warmup_insts)?;
+        }
+        Ok(sim)
+    }
+
+    /// Simulate a legacy gem5 trace directory or file (`histtab_tid_*` files).
+    pub fn from_trace_path(cfg: SimConfig, path: &str, max_insts: usize) -> SimResult<Self> {
+        let mut t =
+            Gem5CsvTrace::from_path(path, if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" })?;
+        if max_insts > 0 {
+            t.truncate(max_insts);
+        }
+        // Re-serialize rows is wasteful; build directly.
+        let mut sim = Self::new(cfg, &Program::Gem5Csv("pc,m_inst\n".into()), &[])?;
+        for core in sim.cores.iter_mut() {
+            let n = core.threads().len();
+            for (i, th) in core.threads().into_iter().enumerate() {
+                let mut copy = Gem5CsvTrace::from_path(
+                    path,
+                    if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" },
+                )?;
+                if max_insts > 0 {
+                    copy.truncate(max_insts);
+                }
+                let _ = (i, n);
+                *th = ThreadCtx::new(th.tid, Box::new(copy));
+            }
+        }
+        let _ = t;
+        Ok(sim)
+    }
+
+    /// Functional warm-up of caches and branch predictors.
+    fn warmup(&mut self, n: u64) -> SimResult<()> {
+        let mut clock: Cycle = 0;
+        for core in self.cores.iter_mut() {
+            let (bp, threads, ports): (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) = match core {
+                Core::Ooo(c) => {
+                    let c = &mut **c;
+                    (&mut c.bpred, vec![&mut c.thread], c.ports)
+                }
+                Core::InOrder(c) => c.warm_parts(),
+            };
+            for th in threads {
+                warm_thread(th, bp, ports, &mut self.mem, n, &mut clock)?;
+            }
+            bp.stats = Default::default();
+        }
+        self.mem.reset_stats();
+        self.mem.reset_timing();
+        Ok(())
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.stop_reason.is_some() || self.cores.iter().all(|c| c.done())
+    }
+
+    pub fn error(&self) -> Option<&SimError> {
+        self.error.as_ref()
+    }
+
+    pub fn committed_insts(&self) -> u64 {
+        self.cores.iter().map(|c| c.insts()).sum()
+    }
+
+    /// Advance the simulation by at most `max_cycles` cycles.
+    /// Returns `Ok(true)` while the simulation can continue.
+    pub fn step(&mut self, max_cycles: u64) -> SimResult<bool> {
+        if self.is_done() {
+            return Ok(false);
+        }
+        let t0 = Instant::now();
+        self.host_start.get_or_insert(t0);
+        let limit = self.now.saturating_add(max_cycles);
+        let max_cyc = self.cfg.sim.max_cycles;
+        let max_insts = self.cfg.sim.max_insts;
+        let deadlock = self.cfg.sim.deadlock_cycles;
+        let interval = self.cfg.sim.sample_interval;
+        while self.now < limit {
+            if self.cores.iter().all(|c| c.done()) {
+                break;
+            }
+            let now = self.now;
+            let mut progress = false;
+            for c in self.cores.iter_mut() {
+                progress |= c.tick(now, &mut self.mem);
+            }
+            // Thread errors (illegal instruction, unsupported feature...).
+            for c in self.cores.iter_mut() {
+                for th in c.threads() {
+                    if let Some(e) = th.error.take() {
+                        let pc = th.fe.pc();
+                        let n = th.fe.instret();
+                        let msg = format!("{e} (thread {}, after {n} instructions, pc 0x{pc:x})", th.tid);
+                        self.error = Some(e);
+                        self.stop_reason = Some(format!("error: {msg}"));
+                        self.host_elapsed += t0.elapsed().as_secs_f64();
+                        return Err(SimError::Other(msg));
+                    }
+                }
+            }
+            if interval > 0 && now.is_multiple_of(interval) && now > 0 {
+                self.take_sample(now);
+            }
+            if max_cyc > 0 && now + 1 >= max_cyc {
+                self.stop_reason = Some("max_cycles reached".into());
+                self.now += 1;
+                break;
+            }
+            if max_insts > 0 && self.committed_insts() >= max_insts * self.total_threads() as u64 {
+                self.stop_reason = Some("max_insts reached".into());
+                self.now += 1;
+                break;
+            }
+            let last = self.cores.iter().filter(|c| !c.done()).map(|c| c.last_commit()).max().unwrap_or(now);
+            if deadlock > 0 && now > last + deadlock {
+                let msg = format!("deadlock: no instruction committed for {deadlock} cycles (cycle {now})");
+                self.stop_reason = Some(msg.clone());
+                return Err(SimError::Other(msg));
+            }
+            if !progress {
+                let next = self.cores.iter_mut().map(|c| c.next_event(now)).min().unwrap_or(now + 1);
+                let mut next = next.min(limit);
+                if let Some(q) = now.checked_div(interval) {
+                    next = next.min((q + 1) * interval);
+                }
+                if max_cyc > 0 {
+                    next = next.min(max_cyc.saturating_sub(1));
+                }
+                if next > now + 1 {
+                    let k = next - now - 1;
+                    for c in self.cores.iter_mut() {
+                        c.skip_idle(now, k);
+                    }
+                    self.now += k;
+                }
+            }
+            self.now += 1;
+        }
+        if self.cores.iter().all(|c| c.done()) && self.stop_reason.is_none() {
+            self.stop_reason = Some("program exited".into());
+        }
+        self.host_elapsed += t0.elapsed().as_secs_f64();
+        Ok(!self.is_done())
+    }
+
+    fn total_threads(&self) -> usize {
+        match self.cfg.model {
+            CoreModel::Ooo => self.cores.len(),
+            CoreModel::InOrder => self.cores.len() * self.cfg.inorder.threads as usize,
+        }
+    }
+
+    fn take_sample(&mut self, now: Cycle) {
+        let insts = self.committed_insts();
+        let (acc, miss) = self
+            .l1d_nodes
+            .iter()
+            .map(|&n| (self.mem.caches[n].stats.accesses, self.mem.caches[n].stats.misses))
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mp: u64 = self.cores.iter().map(|c| c.mispredicts()).sum();
+        let (lc, li, la, lm, lmp) = self.sample_last;
+        let dc = (now - lc).max(1);
+        let di = insts - li;
+        let rob = match &self.cores[0] {
+            Core::Ooo(c) => c.rob_len() as f64,
+            _ => 0.0,
+        };
+        self.samples.push(Sample {
+            cycle: now,
+            insts,
+            ipc: di as f64 / dc as f64,
+            l1d_miss_rate: if acc > la { (miss - lm) as f64 / (acc - la) as f64 } else { 0.0 },
+            branch_mpki: if di > 0 { (mp - lmp) as f64 * 1000.0 / di as f64 } else { 0.0 },
+            rob_occupancy: rob,
+        });
+        self.sample_last = (now, insts, acc, miss, mp);
+    }
+
+    /// SMARTS-style statistical sampling: alternate functional warming
+    /// (caches and branch predictors stay warm) with short detailed windows
+    /// (`detail_warmup_insts` unmeasured + `unit_insts` measured) every
+    /// `interval_insts`, and estimate CPI with a 95% confidence interval.
+    pub fn run_sampled(&mut self) -> SimResult<crate::stats::SampledStats> {
+        let sc = self.cfg.sim.sampling.clone();
+        let unit = sc.unit_insts.max(100);
+        let wu = sc.detail_warmup_insts;
+        let detail = unit + wu;
+        let interval = sc.interval_insts.max(detail);
+        let t0 = Instant::now();
+        let nthreads = self.total_threads() as u64;
+        let mut windows: Vec<(u64, u64)> = Vec::new();
+        loop {
+            // ---- detailed window
+            for c in self.cores.iter_mut() {
+                for th in c.threads() {
+                    let p = th.pulled();
+                    th.set_limit(p + detail);
+                }
+                c.resume();
+            }
+            let start_commit = self.committed_insts();
+            let target = start_commit + wu * nthreads;
+            let mut measuring: Option<(Cycle, u64)> = if wu == 0 { Some((self.now, start_commit)) } else { None };
+            while !self.cores.iter().all(|c| c.done()) {
+                self.step(64)?;
+                if self.stop_reason.as_deref() == Some("program exited") {
+                    self.stop_reason = None;
+                }
+                if self.stop_reason.is_some() {
+                    break;
+                }
+                if measuring.is_none() && self.committed_insts() >= target {
+                    measuring = Some((self.now, self.committed_insts()));
+                }
+            }
+            if let Some((c0, i0)) = measuring {
+                let insts = self.committed_insts() - i0;
+                let cycles = self.now - c0;
+                if insts * 2 >= unit * nthreads && cycles > 0 {
+                    windows.push((insts, cycles));
+                }
+            }
+            let ended = self.cores.iter_mut().any(|c| c.threads().iter().any(|t| t.program_ended()));
+            if ended || self.stop_reason.is_some() {
+                break;
+            }
+            // ---- functional warming until the next unit
+            let warm = interval - detail;
+            let mut clock = self.now;
+            // Warming updates predictor and cache *state* only: statistics
+            // must describe the detailed windows, so save and restore them.
+            let cache_stats: Vec<_> = self.mem.caches.iter().map(|c| c.stats.clone()).collect();
+            let dram_stats = self.mem.dram.stats.clone();
+            for core in self.cores.iter_mut() {
+                let (bp, threads, ports): (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) = match core {
+                    Core::Ooo(c) => {
+                        let c = &mut **c;
+                        (&mut c.bpred, vec![&mut c.thread], c.ports)
+                    }
+                    Core::InOrder(c) => c.warm_parts(),
+                };
+                let bp_stats = bp.stats.clone();
+                for th in threads {
+                    let p = th.pulled();
+                    th.set_limit(p + warm);
+                    warm_thread(th, bp, ports, &mut self.mem, warm, &mut clock)?;
+                }
+                bp.stats = bp_stats;
+            }
+            for (c, st) in self.mem.caches.iter_mut().zip(cache_stats) {
+                c.stats = st;
+            }
+            self.mem.dram.stats = dram_stats;
+            self.mem.reset_timing();
+            let ended = self.cores.iter_mut().any(|c| c.threads().iter().any(|t| t.program_ended()));
+            if ended {
+                break;
+            }
+        }
+        if self.stop_reason.is_none() {
+            self.stop_reason = Some("program exited".into());
+        }
+        let total_insts: u64 = self.cores.iter_mut().map(|c| c.threads().iter().map(|t| t.pulled()).sum::<u64>()).sum();
+        let n = windows.len() as f64;
+        let cpis: Vec<f64> = windows.iter().map(|&(i, c)| c as f64 / i as f64).collect();
+        let mean = if n > 0.0 { cpis.iter().sum::<f64>() / n } else { 0.0 };
+        let var = if n > 1.0 { cpis.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0) } else { 0.0 };
+        let sd = var.sqrt();
+        let ci = if n > 0.0 { 1.96 * sd / n.sqrt() } else { 0.0 };
+        let detailed = self.stats();
+        // CPI is per thread-instruction; total throughput scales with threads.
+        let ipc = if mean > 0.0 { 1.0 / mean } else { 0.0 };
+        Ok(crate::stats::SampledStats {
+            units: windows.len() as u64,
+            unit_insts: unit,
+            interval_insts: interval,
+            total_insts,
+            measured_insts: windows.iter().map(|w| w.0).sum(),
+            measured_cycles: windows.iter().map(|w| w.1).sum(),
+            cpi_mean: mean,
+            cpi_stddev: sd,
+            cpi_ci95: ci,
+            rel_error_95: if mean > 0.0 { ci / mean } else { 0.0 },
+            ipc_estimate: ipc,
+            cycles_estimate: mean * total_insts as f64,
+            unit_samples: windows,
+            host_seconds: t0.elapsed().as_secs_f64(),
+            detailed,
+        })
+    }
+
+    /// Run to completion (or until a stop condition) and return statistics.
+    pub fn run(&mut self) -> SimResult<SimStats> {
+        while self.step(1 << 20)? {}
+        Ok(self.stats())
+    }
+
+    /// Snapshot of the statistics so far.
+    pub fn stats(&mut self) -> SimStats {
+        let cycles = self.now.max(1);
+        let mut cores = Vec::new();
+        let mut profile: Vec<PcProfile> = Vec::new();
+        for c in self.cores.iter_mut() {
+            match c {
+                Core::Ooo(core) => {
+                    cores.push(core.finalize(cycles));
+                    profile.extend(core.profile());
+                }
+                Core::InOrder(core) => {
+                    cores.push(core.finalize(cycles));
+                    profile.extend(core.profile());
+                }
+            }
+        }
+        profile.sort_by_key(|p| std::cmp::Reverse(p.stall_cycles + p.count));
+        let insts: u64 = cores.iter().map(|c| c.insts).sum();
+        let cycles = cores.iter().map(|c| c.cycles).max().unwrap_or(cycles);
+        let caches = self
+            .mem
+            .caches
+            .iter()
+            .map(|c| NamedCacheStats {
+                name: c.cfg.name.clone(),
+                stats: c.stats.clone(),
+                miss_rate: c.stats.miss_rate(),
+                mpki: if insts > 0 { c.stats.misses as f64 * 1000.0 / insts as f64 } else { 0.0 },
+            })
+            .collect::<Vec<_>>();
+        let mut caches = caches;
+        caches.sort_by_key(|c| {
+            let order = ["l1i", "l1d", "l2", "l3"];
+            (order.iter().position(|o| c.name.starts_with(o)).unwrap_or(9), c.name.clone())
+        });
+        let exit_code =
+            self.cores.iter_mut().next().and_then(|c| c.threads().into_iter().next().and_then(|t| t.fe.exit_code()));
+        let host = self.host_elapsed;
+        SimStats {
+            config_name: self.cfg.name.clone(),
+            isa: self.isa.name().into(),
+            cycles,
+            insts,
+            ipc: if cycles > 0 { insts as f64 / cycles as f64 } else { 0.0 },
+            sim_seconds: cycles as f64 / (self.cfg.freq_ghz.max(0.001) * 1e9),
+            host_seconds: host,
+            kips: if host > 0.0 { insts as f64 / host / 1000.0 } else { 0.0 },
+            cores,
+            caches,
+            dram: self.mem.dram.stats.clone(),
+            samples: self.samples.clone(),
+            profile,
+            exit_code,
+            stop_reason: self.stop_reason.clone().unwrap_or_else(|| "running".into()),
+        }
+    }
+
+    /// Program output of thread 0 of core 0.
+    pub fn output(&mut self) -> String {
+        self.cores
+            .first_mut()
+            .and_then(|c| c.threads().into_iter().next().map(|t| String::from_utf8_lossy(t.fe.output()).into_owned()))
+            .unwrap_or_default()
+    }
+
+    /// Architectural registers of a hardware thread.
+    pub fn regs(&mut self, core: usize, thread: usize) -> Vec<RegValue> {
+        self.cores
+            .get_mut(core)
+            .and_then(|c| c.threads().into_iter().nth(thread).map(|t| t.fe.regs()))
+            .unwrap_or_default()
+    }
+
+    /// Disassemble `n` instructions starting at `pc` (using core 0 / thread 0 memory).
+    pub fn disasm(&mut self, pc: Addr, n: usize) -> Vec<(Addr, String)> {
+        let Some(core) = self.cores.first_mut() else { return vec![] };
+        let Some(th) = core.threads().into_iter().next() else { return vec![] };
+        let mut out = Vec::with_capacity(n);
+        let mut a = pc;
+        for _ in 0..n {
+            let (s, len) = th.fe.disasm(a);
+            out.push((a, s));
+            a += len.max(1) as u64;
+        }
+        out
+    }
+
+    /// Recent pipeline records (with disassembly) of a core.
+    pub fn pipeview(&mut self, core: usize) -> Vec<PipeRecord> {
+        let Some(c) = self.cores.get_mut(core) else { return vec![] };
+        let mut recs: Vec<PipeRecord> = c.pipeview().records.iter().cloned().collect();
+        let mut cache: std::collections::HashMap<(u32, Addr), String> = Default::default();
+        let mut ths = c.threads();
+        let base_tid = ths.first().map(|t| t.tid).unwrap_or(0);
+        for r in recs.iter_mut() {
+            let key = (r.tid, r.pc);
+            if let Some(s) = cache.get(&key) {
+                r.disasm = s.clone();
+                continue;
+            }
+            let idx = (r.tid.saturating_sub(base_tid)) as usize;
+            let last = ths.len().saturating_sub(1);
+            if let Some(t) = ths.get_mut(idx.min(last)) {
+                let s = t.fe.disasm(r.pc).0;
+                cache.insert(key, s.clone());
+                r.disasm = s;
+            }
+        }
+        recs
+    }
+
+    /// Kanata (Konata viewer) log of the recorded pipeline window.
+    pub fn kanata(&mut self, core: usize) -> String {
+        let recs = self.pipeview(core);
+        let pv = crate::pipeview::PipeView { capacity: recs.len(), records: recs.into() };
+        pv.to_kanata()
+    }
+
+    pub fn num_cores(&self) -> usize {
+        self.cores.len()
+    }
+
+    /// Current PC of a hardware thread.
+    pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
+        self.cores.get_mut(core).and_then(|c| c.threads().into_iter().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
+    }
+}
+
+fn warm_thread(
+    th: &mut ThreadCtx,
+    bp: &mut BranchUnit,
+    ports: CoreMemPorts,
+    mem: &mut MemSystem,
+    n: u64,
+    clock: &mut Cycle,
+) -> SimResult<()> {
+    let mut done = 0;
+    let mut last_line = u64::MAX;
+    while done < n {
+        let Some(u) = th.pop() else { break };
+        if u.first_uop() && u.pc >> 6 != last_line {
+            last_line = u.pc >> 6;
+            *clock += 200;
+            ports.fetch(mem, u.pc, *clock);
+        }
+        if let Some(b) = u.branch {
+            if u.class.is_ctrl() {
+                bp.predict_and_train(u.pc, &b);
+                if b.kind.is_call() {
+                    bp.set_call_return(u.pc + u.inst_bytes as u64);
+                }
+            }
+        }
+        if let Some(m) = u.mem {
+            *clock += 200;
+            if u.is_store() {
+                ports.store(mem, m.addr, u.pc, *clock);
+            } else {
+                ports.load(mem, m.addr, u.pc, *clock);
+            }
+        }
+        if u.last_uop {
+            done += 1;
+        }
+    }
+    match th.error.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Convenience: run a program with a preset and return statistics.
+pub fn simulate(program: &Program, preset: &str) -> SimResult<SimStats> {
+    let cfg = crate::config::preset(preset).ok_or_else(|| SimError::Config(format!("unknown preset {preset}")))?;
+    Simulation::new(cfg, program, &[])?.run()
+}

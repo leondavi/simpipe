@@ -1,0 +1,32 @@
+// saxpy.simt -- y[i] = a * x[i] + y[i]  (single-precision a*x plus y)
+//
+// Parameters:
+//   [0] n   number of elements
+//   [1] a   the scalar a, passed as the raw bits of an f32
+//   [2] x   device address of x
+//   [3] y   device address of y (updated in place)
+// Launch: grid = ceil(n / 256), block = 256.
+// SAXPY is memory bound: 2 loads + 1 store per fused multiply-add. Compare
+// the "memory" stall share with a compute-heavy kernel.
+
+.kernel saxpy
+    ld.param r0, [0]            // n
+    ld.param r1, [1]            // a (f32 bits)
+    ld.param r2, [2]            // x
+    ld.param r3, [3]            // y
+
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6   // i
+    setp.ge.u32 p0, r7, r0
+    @p0 exit
+
+    shl r8, r7, 2
+    add r9, r2, r8              // &x[i]
+    add r10, r3, r8             // &y[i]
+    ld.global.f32 r11, [r9]
+    ld.global.f32 r12, [r10]
+    fma.rn.f32 r13, r1, r11, r12
+    st.global.f32 [r10], r13
+    exit

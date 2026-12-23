@@ -1,9 +1,11 @@
+import os
+
 from Support import *
 
 VERSION = "1.0"
 
 # SIMULATION_FILE = "../data/dummy.csv"
-SIMULATION_FILE = "../data/histtab_tid_0_ctr_0.csv"
+SIMULATION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "data", "histtab_tid_0_ctr_0.csv")
 DEAFULT_TABLE_PREFIX = "histtab_tid_"
 
 # Simulation ARGS

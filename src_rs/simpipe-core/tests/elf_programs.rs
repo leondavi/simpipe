@@ -1,0 +1,33 @@
+//! Runs externally compiled programs when available.
+//! Set SIMPIPE_TEST_BIN_DIR to a directory containing `<name>.rv64` ELF files.
+use simpipe_core::isa::riscv::RiscvFrontend;
+use simpipe_core::isa::{run_functional, Frontend};
+use simpipe_core::loader::load_elf;
+use simpipe_core::mem::GuestMemory;
+
+fn run(name: &str) -> Option<(i64, String, u64)> {
+    let dir = std::env::var("SIMPIPE_TEST_BIN_DIR").ok()?;
+    let data = std::fs::read(format!("{dir}/{name}.rv64")).ok()?;
+    let mut mem = GuestMemory::new();
+    let img = load_elf(&data, &mut mem).unwrap();
+    let mut fe = RiscvFrontend::new(mem, &img, &[name.to_string()], &[]).unwrap();
+    let n = run_functional(&mut fe, 2_000_000_000).unwrap_or_else(|e| panic!("{name}: {e} at pc {:x}", fe.pc));
+    Some((fe.exit_code().expect("program did not exit"), String::from_utf8_lossy(fe.output()).into_owned(), n))
+}
+
+#[test]
+fn hello() {
+    if let Some((code, out, _)) = run("hello") {
+        assert_eq!(code, 0);
+        assert_eq!(out, "Hello from simpipe! argc=1 argv[0]=hello\n");
+    }
+}
+
+#[test]
+fn bench_mix() {
+    if let Some((code, out, n)) = run("bench_mix") {
+        eprintln!("bench_mix: {n} instructions");
+        assert_eq!(out, "isum=134377602887 dsum=4759.670020 chase=22176209 hash=93aeaac2\n");
+        assert_eq!(code, 66);
+    }
+}

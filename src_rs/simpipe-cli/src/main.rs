@@ -1,0 +1,564 @@
+//! `simpipe` — command-line front end of the simpipe simulator.
+
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use clap::{Parser, Subcommand};
+use simpipe_core::config::{self, SimConfig};
+use simpipe_core::gpu::{self, Gpu};
+use simpipe_core::isa::run_functional;
+use simpipe_core::sim::{Program, Simulation};
+use simpipe_core::SimError;
+
+#[derive(Parser)]
+#[command(name = "simpipe", version, about = "simpipe — fast, flexible CPU/GPU micro-architecture simulator", long_about = None)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct CfgArgs {
+    /// Configuration preset (see `simpipe presets`).
+    #[arg(short, long, default_value = "ooo-medium")]
+    preset: String,
+    /// JSON/TOML configuration file (may name a `preset` and override parts of it).
+    #[arg(short, long)]
+    config: Option<String>,
+    /// Override a configuration value by dotted path, e.g. `ooo.rob_size=256`.
+    #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
+    set: Vec<String>,
+    /// Stop after N committed instructions (per thread).
+    #[arg(long)]
+    max_insts: Option<u64>,
+    /// Stop after N cycles.
+    #[arg(long)]
+    max_cycles: Option<u64>,
+    /// Functionally warm caches and predictors for N instructions first.
+    #[arg(long)]
+    warmup: Option<u64>,
+    /// Fast-forward N instructions functionally (no warming).
+    #[arg(long)]
+    fast_forward: Option<u64>,
+}
+
+impl CfgArgs {
+    fn build(&self) -> Result<SimConfig, SimError> {
+        let mut c = match &self.config {
+            Some(path) => SimConfig::from_file(path)?,
+            None => config::preset(&self.preset)
+                .ok_or_else(|| SimError::Config(format!("unknown preset `{}` (see `simpipe presets`)", self.preset)))?,
+        };
+        for kv in &self.set {
+            let (k, v) =
+                kv.split_once('=').ok_or_else(|| SimError::Config(format!("--set expects KEY=VALUE, got `{kv}`")))?;
+            c.set(k.trim(), v.trim())?;
+        }
+        if let Some(n) = self.max_insts {
+            c.sim.max_insts = n;
+        }
+        if let Some(n) = self.max_cycles {
+            c.sim.max_cycles = n;
+        }
+        if let Some(n) = self.warmup {
+            c.sim.warmup_insts = n;
+        }
+        if let Some(n) = self.fast_forward {
+            c.sim.fast_forward_insts = n;
+        }
+        c.validate()?;
+        Ok(c)
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Simulate a program (ELF, x86-64 .o, RISC-V assembly, or gem5 CSV trace) on a CPU model.
+    Run {
+        program: String,
+        #[command(flatten)]
+        cfg: CfgArgs,
+        /// Write full statistics as JSON.
+        #[arg(long)]
+        json: Option<String>,
+        /// Record the last N instructions and write a Kanata log (open with Konata).
+        #[arg(long)]
+        kanata: Option<String>,
+        /// Pipeline window size for --kanata.
+        #[arg(long, default_value_t = 20000)]
+        pipeview: u32,
+        /// Print the top-N hottest PCs (cycle attribution).
+        #[arg(long)]
+        profile: Option<usize>,
+        /// Echo program output while simulating.
+        #[arg(long)]
+        echo: bool,
+        /// Only print the summary line.
+        #[arg(short, long)]
+        quiet: bool,
+        /// Statistical sampling (SMARTS): UNIT:INTERVAL instructions, e.g. 10000:1000000.
+        /// Configure detailed warm-up with -s sim.sampling.detail_warmup_insts=N.
+        #[arg(long, value_name = "UNIT:INTERVAL")]
+        sample: Option<String>,
+        /// Program arguments.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Replay legacy simpipe gem5 traces (a CSV file or a directory of histtab_tid_*.csv).
+    Trace {
+        path: String,
+        #[command(flatten)]
+        cfg: CfgArgs,
+        #[arg(long)]
+        json: Option<String>,
+    },
+    /// Run a program purely functionally (no timing) and report speed.
+    Exec {
+        program: String,
+        #[arg(long, default_value_t = u64::MAX)]
+        max_insts: u64,
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Sweep configuration parameters (cartesian product) in parallel; writes CSV.
+    Sweep {
+        program: String,
+        #[command(flatten)]
+        cfg: CfgArgs,
+        /// Parameter to sweep: KEY=V1,V2,... (repeatable).
+        #[arg(long = "param", value_name = "KEY=V1,V2")]
+        params: Vec<String>,
+        /// Output CSV path (stdout if omitted).
+        #[arg(long)]
+        csv: Option<String>,
+        /// Parallel jobs (default: number of CPUs).
+        #[arg(short, long)]
+        jobs: Option<usize>,
+    },
+    /// Assemble RISC-V source and print a listing.
+    Asm { file: String },
+    /// Disassemble instructions of a program starting at its entry (or --addr).
+    Disasm {
+        program: String,
+        #[arg(long)]
+        addr: Option<String>,
+        #[arg(short, long, default_value_t = 40)]
+        n: usize,
+    },
+    /// Run a SIMT kernel on the GPU model.
+    Gpu {
+        kernel: String,
+        #[arg(short, long, default_value = "edu-small")]
+        preset: String,
+        #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        /// Grid size X[,Y[,Z]].
+        #[arg(long, default_value = "1")]
+        grid: String,
+        /// Block size X[,Y[,Z]].
+        #[arg(long, default_value = "32")]
+        block: String,
+        /// Buffer parameter TYPE:COUNT:INIT, TYPE in f32|u32|i32, INIT in zero|iota|rand|ones|<value>.
+        #[arg(long = "buffer")]
+        buffers: Vec<String>,
+        /// Scalar parameter (u32, or f32 with a decimal point), appended after buffers.
+        #[arg(long = "scalar")]
+        scalars: Vec<String>,
+        /// Print the first N elements of each buffer after the launch.
+        #[arg(long, default_value_t = 8)]
+        show: usize,
+        /// Print the kernel listing with reconvergence points.
+        #[arg(long)]
+        listing: bool,
+        #[arg(long)]
+        json: Option<String>,
+    },
+    /// List CPU and GPU presets.
+    Presets,
+    /// Print a preset configuration (JSON by default).
+    Config {
+        #[arg(default_value = "ooo-medium")]
+        preset: String,
+        #[arg(long)]
+        toml: bool,
+        /// GPU preset instead of CPU.
+        #[arg(long)]
+        gpu: bool,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match real_main(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("simpipe: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn load_program(path: &str) -> Result<Program, SimError> {
+    Program::from_file(path)
+}
+
+fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
+    let v: Result<Vec<u32>, _> = s.split([',', 'x']).map(|p| p.trim().parse::<u32>()).collect();
+    let v = v.map_err(|_| SimError::Config(format!("bad dimensions `{s}`")))?;
+    if v.is_empty() || v.len() > 3 {
+        return Err(SimError::Config(format!("bad dimensions `{s}`")));
+    }
+    Ok([v[0], *v.get(1).unwrap_or(&1), *v.get(2).unwrap_or(&1)])
+}
+
+fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
+    match cli.cmd {
+        Cmd::Run { program, cfg, json, kanata, pipeview, profile, echo, quiet, sample, args } => {
+            let mut c = cfg.build()?;
+            if kanata.is_some() {
+                c.sim.pipeview_capacity = pipeview;
+            }
+            if profile.is_some() {
+                c.sim.profile = true;
+            }
+            c.sim.echo_stdout = echo;
+            let prog = load_program(&program)?;
+            let mut argv = vec![program.clone()];
+            argv.extend(args);
+            if let Some(spec) = &sample {
+                let (u, i) =
+                    spec.split_once(':').ok_or_else(|| SimError::Config("--sample expects UNIT:INTERVAL".into()))?;
+                c.sim.sampling.unit_insts =
+                    u.parse().map_err(|_| SimError::Config(format!("bad sample unit `{u}`")))?;
+                c.sim.sampling.interval_insts =
+                    i.parse().map_err(|_| SimError::Config(format!("bad sample interval `{i}`")))?;
+            }
+            let mut sim = Simulation::new(c, &prog, &argv)?;
+            if sample.is_some() {
+                let st = sim.run_sampled()?;
+                if !echo && !quiet {
+                    print!("{}", sim.output());
+                }
+                eprint!("{}", st.report());
+                if let Some(path) = json {
+                    std::fs::write(&path, serde_json::to_string_pretty(&st).unwrap())
+                        .map_err(|e| SimError::Other(format!("{path}: {e}")))?;
+                }
+                return Ok(ExitCode::from(st.detailed.exit_code.unwrap_or(0).clamp(0, 255) as u8));
+            }
+            let stats = sim.run()?;
+            if !echo && !quiet {
+                let out = sim.output();
+                if !out.is_empty() {
+                    print!("{out}");
+                    if !out.ends_with('\n') {
+                        println!();
+                    }
+                }
+            }
+            if quiet {
+                println!(
+                    "{}: cycles={} insts={} ipc={:.4} kips={:.0}",
+                    stats.config_name, stats.cycles, stats.insts, stats.ipc, stats.kips
+                );
+            } else {
+                eprint!("{}", stats.report());
+            }
+            if let Some(n) = profile {
+                eprintln!("--- hottest PCs (commit count, head-stall cycles)");
+                for p in stats.profile.iter().take(n) {
+                    let name = sim
+                        .symbols
+                        .range(..=p.pc)
+                        .next_back()
+                        .map(|(a, s)| format!("{s}+0x{:x}", p.pc - a))
+                        .unwrap_or_default();
+                    let dis = sim.disasm(p.pc, 1).first().map(|d| d.1.clone()).unwrap_or_default();
+                    eprintln!("  {:#10x} {:>10} {:>10}  {:<28} {}", p.pc, p.count, p.stall_cycles, name, dis);
+                }
+            }
+            if let Some(path) = json {
+                std::fs::write(&path, stats.to_json()).map_err(|e| SimError::Other(format!("{path}: {e}")))?;
+            }
+            if let Some(path) = kanata {
+                std::fs::write(&path, sim.kanata(0)).map_err(|e| SimError::Other(format!("{path}: {e}")))?;
+                eprintln!("pipeline log written to {path} (open with Konata)");
+            }
+            Ok(ExitCode::from(stats.exit_code.unwrap_or(0).clamp(0, 255) as u8))
+        }
+        Cmd::Trace { path, cfg, json } => {
+            let mut c = if cfg.config.is_none() && cfg.preset == "ooo-medium" {
+                config::preset("simpipe-mt").unwrap()
+            } else {
+                cfg.build()?
+            };
+            for kv in &cfg.set {
+                if let Some((k, v)) = kv.split_once('=') {
+                    c.set(k, v)?;
+                }
+            }
+            let max = cfg.max_insts.unwrap_or(0) as usize;
+            let mut sim = Simulation::from_trace_path(c, &path, max)?;
+            let stats = sim.run()?;
+            eprint!("{}", stats.report());
+            if let Some(p) = json {
+                std::fs::write(&p, stats.to_json()).map_err(|e| SimError::Other(e.to_string()))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Exec { program, max_insts, args } => {
+            let prog = load_program(&program)?;
+            let mut argv = vec![program.clone()];
+            argv.extend(args);
+            let (mut fe, _) = prog.frontend(&argv, &[], true)?;
+            let t = Instant::now();
+            let n = run_functional(fe.as_mut(), max_insts)?;
+            let dt = t.elapsed().as_secs_f64();
+            std::io::stdout().flush().ok();
+            eprintln!(
+                "[simpipe exec] {} instructions in {:.3}s ({:.1} MIPS), exit code {:?}",
+                n,
+                dt,
+                n as f64 / dt.max(1e-9) / 1e6,
+                fe.exit_code()
+            );
+            Ok(ExitCode::from(fe.exit_code().unwrap_or(0).clamp(0, 255) as u8))
+        }
+        Cmd::Sweep { program, cfg, params, csv, jobs } => {
+            let base = cfg.build()?;
+            let prog = load_program(&program)?;
+            let mut axes: Vec<(String, Vec<String>)> = vec![];
+            for p in &params {
+                let (k, vs) = p
+                    .split_once('=')
+                    .ok_or_else(|| SimError::Config(format!("--param expects KEY=V1,V2, got `{p}`")))?;
+                axes.push((k.to_string(), vs.split(',').map(|s| s.trim().to_string()).collect()));
+            }
+            let mut points: Vec<Vec<(String, String)>> = vec![vec![]];
+            for (k, vs) in &axes {
+                points = points
+                    .into_iter()
+                    .flat_map(|p| {
+                        vs.iter().map(move |v| {
+                            let mut q = p.clone();
+                            q.push((k.clone(), v.clone()));
+                            q
+                        })
+                    })
+                    .collect();
+            }
+            let jobs = jobs.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+            eprintln!("sweeping {} configurations on {} threads", points.len(), jobs);
+            let results = std::sync::Mutex::new(vec![None; points.len()]);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..jobs.min(points.len()).max(1) {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= points.len() {
+                            break;
+                        }
+                        let mut c = base.clone();
+                        let r = (|| {
+                            for (k, v) in &points[i] {
+                                c.set(k, v)?;
+                            }
+                            Simulation::new(c, &prog, std::slice::from_ref(&program))?.run()
+                        })();
+                        results.lock().unwrap()[i] = Some(r);
+                    });
+                }
+            });
+            let mut out = String::new();
+            let keys: Vec<&str> = axes.iter().map(|a| a.0.as_str()).collect();
+            out.push_str(&keys.join(","));
+            out.push_str(",cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error\n");
+            for (p, r) in points.iter().zip(results.into_inner().unwrap()) {
+                let vals: Vec<&str> = p.iter().map(|x| x.1.as_str()).collect();
+                out.push_str(&vals.join(","));
+                match r.unwrap() {
+                    Ok(st) => {
+                        let mr = |n: &str| st.caches.iter().find(|c| c.name == n).map(|c| c.miss_rate).unwrap_or(0.0);
+                        out.push_str(&format!(
+                            ",{},{},{:.5},{:.3},{:.5},{:.5},{:.0},\n",
+                            st.cycles,
+                            st.insts,
+                            st.ipc,
+                            st.cores.first().map(|c| c.branch_mpki).unwrap_or(0.0),
+                            mr("l1d"),
+                            mr("l2"),
+                            st.kips
+                        ));
+                    }
+                    Err(e) => out.push_str(&format!(",,,,,,,,\"{e}\"\n")),
+                }
+            }
+            match csv {
+                Some(path) => {
+                    std::fs::write(&path, out).map_err(|e| SimError::Other(e.to_string()))?;
+                    eprintln!("results written to {path}");
+                }
+                None => print!("{out}"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Asm { file } => {
+            let src = std::fs::read_to_string(&file).map_err(|e| SimError::Load(format!("{file}: {e}")))?;
+            let p = simpipe_core::isa::riscv::asm::assemble(&src)?;
+            for (addr, bytes, exec) in &p.sections {
+                println!("section @ {addr:#x} ({} bytes{})", bytes.len(), if *exec { ", code" } else { "" });
+                if *exec {
+                    for (i, w) in bytes.chunks(4).enumerate() {
+                        let word = u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)]);
+                        let pc = addr + 4 * i as u64;
+                        let inst = simpipe_core::isa::riscv::decode::decode(word);
+                        let label =
+                            p.symbols.iter().find(|(_, &a)| a == pc).map(|(n, _)| format!("{n}:")).unwrap_or_default();
+                        println!(
+                            "{label:<14}{pc:#010x}: {word:08x}  {}",
+                            simpipe_core::isa::riscv::disasm::disasm(&inst, pc)
+                        );
+                    }
+                }
+            }
+            println!("entry: {:#x}", p.entry);
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Disasm { program, addr, n } => {
+            let prog = load_program(&program)?;
+            let mut sim = Simulation::new(config::preset("ooo-small").unwrap(), &prog, &[])?;
+            let start = match addr {
+                Some(a) => {
+                    if let Some(h) = a.strip_prefix("0x") {
+                        u64::from_str_radix(h, 16).map_err(|_| SimError::Config("bad --addr".into()))?
+                    } else if let Some((&addr, _)) = sim.symbols.iter().find(|(_, name)| **name == a) {
+                        addr
+                    } else {
+                        a.parse().map_err(|_| SimError::Config(format!("unknown address or symbol `{a}`")))?
+                    }
+                }
+                None => sim.pc(0, 0),
+            };
+            for (pc, s) in sim.disasm(start, n) {
+                if let Some(name) = sim.symbols.get(&pc) {
+                    println!("\n{name}:");
+                }
+                println!("  {pc:#010x}:  {s}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Gpu { kernel, preset, set, grid, block, buffers, scalars, show, listing, json } => {
+            let mut gcfg =
+                gpu::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
+            if !set.is_empty() {
+                let mut v = serde_json::to_value(&gcfg).unwrap();
+                for kv in &set {
+                    let (k, val) =
+                        kv.split_once('=').ok_or_else(|| SimError::Config("--set expects KEY=VALUE".into()))?;
+                    let parsed: serde_json::Value =
+                        serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
+                    let mut node = &mut v;
+                    for part in k.split('.') {
+                        node = node
+                            .get_mut(part)
+                            .ok_or_else(|| SimError::Config(format!("unknown GPU config key `{k}`")))?;
+                    }
+                    *node = parsed;
+                }
+                gcfg = serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))?;
+            }
+            let src = std::fs::read_to_string(&kernel).map_err(|e| SimError::Load(format!("{kernel}: {e}")))?;
+            let k = Gpu::assemble(&src)?;
+            if listing {
+                println!("{}", k.disasm());
+            }
+            let mut dev = Gpu::new(gcfg)?;
+            let mut params = vec![];
+            let mut bufs = vec![];
+            let mut rng = 0x1234_5678u32;
+            for b in &buffers {
+                let parts: Vec<&str> = b.split(':').collect();
+                if parts.len() != 3 {
+                    return Err(SimError::Config(format!("--buffer expects TYPE:COUNT:INIT, got `{b}`")));
+                }
+                let n: usize = parts[1].parse().map_err(|_| SimError::Config("bad buffer count".into()))?;
+                let addr = dev.alloc(4 * n as u64);
+                let mut vals = vec![0u32; n];
+                for (i, v) in vals.iter_mut().enumerate() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 17;
+                    rng ^= rng << 5;
+                    *v = match (parts[0], parts[2]) {
+                        ("f32", "iota") => (i as f32).to_bits(),
+                        ("f32", "ones") => 1.0f32.to_bits(),
+                        ("f32", "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
+                        (_, "iota") => i as u32,
+                        (_, "ones") => 1,
+                        (_, "rand") => rng % 1000,
+                        (_, "zero") => 0,
+                        ("f32", x) => {
+                            x.parse::<f32>().map_err(|_| SimError::Config(format!("bad init `{x}`")))?.to_bits()
+                        }
+                        (_, x) => x.parse::<i64>().map_err(|_| SimError::Config(format!("bad init `{x}`")))? as u32,
+                    };
+                }
+                dev.write_u32s(addr, &vals);
+                params.push(addr as u32);
+                bufs.push((parts[0].to_string(), addr, n));
+            }
+            for s in &scalars {
+                params.push(if s.contains('.') {
+                    s.parse::<f32>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))?.to_bits()
+                } else {
+                    s.parse::<i64>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))? as u32
+                });
+            }
+            let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
+            println!("{}", st.summary());
+            for (i, (ty, addr, n)) in bufs.iter().enumerate() {
+                let m = show.min(*n);
+                if m == 0 {
+                    continue;
+                }
+                let vals: Vec<String> = match ty.as_str() {
+                    "f32" => dev.read_f32s(*addr, m).iter().map(|v| format!("{v}")).collect(),
+                    "i32" => dev.read_i32s(*addr, m).iter().map(|v| v.to_string()).collect(),
+                    _ => dev.read_u32s(*addr, m).iter().map(|v| v.to_string()).collect(),
+                };
+                println!("buffer {i} ({ty}[{n}]): [{}{}]", vals.join(", "), if m < *n { ", ..." } else { "" });
+            }
+            if let Some(p) = json {
+                std::fs::write(&p, st.to_json()).map_err(|e| SimError::Other(e.to_string()))?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Presets => {
+            println!("CPU presets:");
+            for (n, d) in config::PRESETS {
+                println!("  {n:<16} {d}");
+            }
+            println!("\nGPU presets:");
+            for n in gpu::PRESETS {
+                let c = gpu::preset(n).unwrap();
+                println!(
+                    "  {n:<16} {} SMs, warp {}, {} warps/SM, {} schedulers/SM ({:?})",
+                    c.num_sms, c.warp_size, c.max_warps_per_sm, c.schedulers_per_sm, c.scheduler
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Config { preset, toml, gpu: is_gpu } => {
+            if is_gpu {
+                let c =
+                    gpu::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
+                println!("{}", serde_json::to_string_pretty(&c).unwrap());
+            } else {
+                let c =
+                    config::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown preset `{preset}`")))?;
+                println!("{}", if toml { c.to_toml() } else { c.to_json() });
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}

@@ -1,0 +1,148 @@
+"""Tests of the simpipe Python API (requires the extension: `maturin develop`)."""
+
+from pathlib import Path
+
+import pytest
+
+import simpipe as sp
+from simpipe import gpu, legacy
+
+ROOT = Path(__file__).resolve().parents[2]
+
+LOOP = """
+.text
+_start:
+    li t0, 2000
+1:  addi a0, a0, 1
+    addi a1, a1, 2
+    addi t0, t0, -1
+    bnez t0, 1b
+    la a1, msg
+    li a0, 1
+    li a2, 3
+    li a7, 64
+    ecall
+    li a0, 7
+    li a7, 93
+    ecall
+.data
+msg: .string "ok\\n"
+"""
+
+
+def test_presets_and_config_paths():
+    names = [n for n, _ in sp.presets()]
+    assert {"ooo-medium", "inorder-scalar", "simpipe-mt"} <= set(names)
+    cfg = sp.Config.preset("ooo-small", ooo__rob_size=80)
+    assert cfg["ooo.rob_size"] == 80
+    cfg["bpred.kind"] = "gshare"
+    cfg.set("mem.l3", None)
+    assert cfg.get("mem.l3") is None
+    with pytest.raises(KeyError):
+        cfg["ooo.no_such_key"]
+    cfg.validate()
+    assert sp.Config.from_dict({"preset": "ooo-small", "ooo": {"rob_size": 70}})["ooo.fetch_width"] == 2
+    bad = sp.Config.preset("ooo-small").set("ooo.rob_size", 0)
+    with pytest.raises(ValueError):
+        bad.validate()
+
+
+def test_run_asm_and_stats():
+    sim = sp.Simulator(LOOP, "ooo-medium")
+    st = sim.run()
+    assert st.exit_code == 7
+    assert sim.output == "ok\n"
+    assert st.insts == st.core.insts > 8000
+    assert 0 < st.ipc <= 4
+    fr = st.topdown()
+    assert abs(sum(fr.values()) - 1.0) < 1e-6
+    assert st.cache("l1d") is not None
+    assert "IPC" in sim.report()
+    flat = st.flat()
+    assert flat["ipc"] == pytest.approx(st.ipc)
+
+
+def test_functional_matches_timing():
+    n, code, out = sp.execute(LOOP)
+    st = sp.run(LOOP, "inorder-dual")
+    assert (code, out) == (7, "ok\n")
+    assert st.insts == n
+
+
+def test_step_and_inspection():
+    sim = sp.Simulator(LOOP, "ooo-small", sim__pipeview_capacity=64)
+    assert sim.step(100)
+    assert sim.cycle >= 100
+    regs = sim.regs()
+    assert "a0" in regs and "pc" in regs
+    st = sim.run()
+    assert sim.done and st.stop_reason == "program exited"
+    pv = sim.pipeview()
+    assert len(pv) == 64 and pv[-1].disasm
+    assert sim.kanata().startswith("Kanata")
+    assert sim.disasm(sim.symbols()["_start"], 2)[0][1].startswith("li")
+
+
+def test_parallel_sweep():
+    rows = sp.sweep(LOOP, "ooo-medium", {"ooo.rename_width": [1, 2, 4], "bpred.kind": ["bimodal", "tage"]}, jobs=4)
+    assert len(rows) == 6 and all(r["error"] is None for r in rows)
+    by = {(r["ooo.rename_width"], r["bpred.kind"]): r["ipc"] for r in rows}
+    assert by[(1, "tage")] < by[(2, "tage")] <= by[(4, "tage")] + 1e-9
+    assert by[(1, "tage")] <= 1.0 + 1e-9
+    txt = sp.table(rows, ["ooo.rename_width", "bpred.kind", "ipc"])
+    assert "ipc" in txt
+    bad = sp.sweep(LOOP, "ooo-medium", {"ooo.rob_size": [0]})
+    assert bad[0]["error"]
+
+
+def test_assembler_helpers():
+    p = sp.assemble("_start: addi a0, zero, 42\n ret")
+    assert p["entry"] == p["symbols"]["_start"]
+    word = int.from_bytes(p["sections"][0][1][:4], "little")
+    assert sp.disassemble(word) == "li a0, 42"
+    with pytest.raises(ValueError):
+        sp.assemble("bogus x1, x2")
+
+
+def test_legacy_trace_and_mapping():
+    trace = ROOT / "data" / "histtab_tid_0_ctr_0.csv"
+    st = legacy.run(str(trace), NUM_THREADS=2, ISSUE_POLICY="RR", NUM_STAGES=5)
+    assert st.insts == 2 * 49
+    cfg = legacy.to_config(NUM_THREADS=4, FORWARD_EN=True, BP_EN=True)
+    assert cfg["inorder.threads"] == 4 and cfg["inorder.forwarding"] is True
+    assert cfg["bpred.kind"] == "bimodal"
+    rows = legacy.regression(str(trace), [("NUM_THREADS", [1, 2]), ("ISSUE_POLICY", ["RR", "EVENT"])])
+    assert len(rows) == 4 and all(r["IPC"] > 0 for r in rows)
+
+
+def test_gpu_vector_add_and_stats():
+    src = (ROOT / "examples" / "gpu" / "vector_add.simt").read_text()
+    k = gpu.Kernel(src)
+    assert k.name and k.regs_used > 0
+    dev = gpu.Device("edu-small")
+    n = 1000
+    a = dev.array([float(i) for i in range(n)], "f32")
+    b = dev.array([2.0 * i for i in range(n)], "f32")
+    c = dev.zeros(n, "f32")
+    params = [a, b, c, n]
+    st = dev.launch(k, grid=(n + 127) // 128, block=128, args=params)
+    out = c.read(numpy=False)
+    assert out[:4] == [0.0, 3.0, 6.0, 9.0] and out[-1] == pytest.approx(3.0 * (n - 1))
+    assert st.cycles > 0
+    blocks, limiter, frac = dev.occupancy(k, 128)
+    assert blocks >= 1 and 0 < frac <= 1 and limiter
+
+
+def test_gpu_errors():
+    with pytest.raises(ValueError):
+        gpu.Kernel(".kernel broken\n  addd r0, r1, r2\n")
+
+
+def test_sampled_simulation():
+    src = (ROOT / "examples" / "riscv" / "dep_chain.s").read_text()
+    sim = sp.Simulator(src, "ooo-medium")
+    s = sim.run_sampled(unit=1000, interval=8000, warmup=500)
+    full = sp.run(src, "ooo-medium")
+    assert s.total_insts == full.insts
+    assert s.units >= 3
+    assert abs(s.ipc_estimate - full.ipc) / full.ipc < 0.15

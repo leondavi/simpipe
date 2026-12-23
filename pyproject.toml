@@ -1,0 +1,42 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "simpipe"
+version = "2.0.0"
+description = "Fast, flexible and accurate CPU/GPU micro-architecture simulator with a Rust engine"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "David Leon" }]
+keywords = ["computer architecture", "simulator", "risc-v", "x86", "gpu", "out-of-order", "pipeline"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Hardware",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Education",
+]
+
+[project.optional-dependencies]
+analysis = ["pandas", "matplotlib", "numpy"]
+test = ["pytest"]
+
+[project.scripts]
+simpipe-py = "simpipe.cli:main"
+
+[project.urls]
+Repository = "https://github.com/leondavi/simpipe"
+
+[tool.maturin]
+manifest-path = "src_rs/simpipe-py/Cargo.toml"
+python-source = "src_py"
+module-name = "simpipe._core"
+features = ["extension-module"]
+profile = "release-py"
+exclude = ["src_py/legacy/**"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]

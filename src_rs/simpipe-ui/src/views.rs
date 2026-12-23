@@ -1,0 +1,1122 @@
+//! CPU-mode tabs: dashboard, pipeline, code, registers, memory, console, sweep.
+
+use std::collections::HashMap;
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind,
+};
+use egui_plot::{Corner, Legend, Line, Plot, Points};
+
+use crate::app::{App, Level, Tab};
+use crate::theme;
+use crate::widgets::{
+    self, bar_list, fmt_count, fmt_sep, kpi_grid, section, section_help, stacked_bar, Icon, Kind, Kpi,
+};
+use crate::worker::Cmd;
+
+pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, msg: &str) -> bool {
+    let mut go = false;
+    ui.add_space(70.0);
+    ui.vertical_centered(|ui| {
+        widgets::icon(ui, Icon::Cpu, 34.0, theme::TEXT_3);
+        ui.add_space(8.0);
+        ui.label(theme::h1(title));
+        ui.label(theme::dim(msg));
+        ui.add_space(10.0);
+        go = widgets::button_sized(ui, Some(Icon::Play), "Browse examples", Kind::Primary, 34.0).clicked();
+    });
+    go
+}
+
+/// A styled time-series plot with dark background and linked x axis.
+pub(crate) fn time_plot(id: &str, h: f32) -> Plot<'static> {
+    Plot::new(id.to_string())
+        .height(h)
+        .show_background(true)
+        .allow_scroll(false)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_boxed_zoom(false)
+        .include_y(0.0)
+        .x_axis_formatter(|m, _| widgets::fmt_axis(m.value))
+        .y_axis_min_width(36.0)
+}
+
+impl App {
+    fn go_home_if(&mut self, go: bool) {
+        if go {
+            self.tab = Tab::Home;
+        }
+    }
+
+    pub(crate) fn dashboard(&mut self, ui: &mut egui::Ui) {
+        let Some(snap) = self.snap.clone() else {
+            let go = empty_state(ui, "No simulation yet", "Load a program to see its performance live.");
+            return self.go_home_if(go);
+        };
+        let st = &snap.stats;
+        let core = st.cores.first().cloned().unwrap_or_default();
+        let cache = |n: &str| st.caches.iter().find(|c| c.name.starts_with(n));
+        let ipc_spark = self.ipc_history.clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut tiles = vec![
+                Kpi::new("IPC", format!("{:.3}", st.ipc)).color(theme::ACCENT_2).hint("Committed instructions per cycle").spark(ipc_spark),
+                Kpi::new("CPI", format!("{:.3}", core.cpi)).hint("Cycles per instruction"),
+                Kpi::new("Instructions", fmt_count(st.insts)).hint(fmt_sep(st.insts)),
+                Kpi::new("Cycles", fmt_count(st.cycles)).hint(fmt_sep(st.cycles)),
+                Kpi::new("Branch MPKI", format!("{:.2}", core.branch_mpki))
+                    .color(if core.branch_mpki > 5.0 { theme::WARN } else { theme::TEXT })
+                    .hint("Branch mispredictions per 1000 instructions"),
+                Kpi::new("Prediction accuracy", format!("{:.2}%", core.bpred.accuracy() * 100.0)),
+            ];
+            if let Some(c) = cache("l1d") {
+                tiles.push(
+                    Kpi::new("L1D miss rate", format!("{:.2}%", c.miss_rate * 100.0))
+                        .color(if c.miss_rate > 0.1 { theme::WARN } else { theme::TEXT })
+                        .hint(format!("MPKI {:.2}", c.mpki)),
+                );
+            }
+            if let Some(c) = cache("l2") {
+                tiles.push(Kpi::new("L2 miss rate", format!("{:.2}%", c.miss_rate * 100.0)).hint(format!("MPKI {:.2}", c.mpki)));
+            }
+            tiles.push(Kpi::new("Avg load latency", format!("{:.1} cyc", core.avg_load_latency)).hint("Issue to data, all loads"));
+            kpi_grid(ui, tiles);
+            ui.add_space(4.0);
+            let w = ui.available_width();
+            let two = w > 980.0;
+            let colw = if two { (w - 14.0) / 2.0 } else { w };
+            let left = |ui: &mut egui::Ui, me: &mut App| {
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section_help(ui, "Top-down analysis", "Where the dispatch slots of every cycle went (Intel TMA level 1/2).");
+                    let td = &core.topdown;
+                    if td.slots > 0 {
+                        stacked_bar(
+                            ui,
+                            &[
+                                ("Retiring", td.retiring as f64, theme::TOPDOWN[0]),
+                                ("Bad speculation", td.bad_speculation as f64, theme::TOPDOWN[1]),
+                                ("Frontend", td.frontend_bound as f64, theme::TOPDOWN[2]),
+                                ("Backend memory", td.backend_memory as f64, theme::TOPDOWN[3]),
+                                ("Backend core", td.backend_core as f64, theme::TOPDOWN[4]),
+                            ],
+                            Some(&theme::TOPDOWN_HELP),
+                        );
+                    } else {
+                        ui.label(theme::hint("Collected as the simulation runs."));
+                    }
+                });
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::h("Dispatch stalls"));
+                        ui.label(theme::hint("% of cycles"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut me.show_zero_stalls, theme::hint("show zero"));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let s = &core.stalls;
+                    let cyc = st.cycles.max(1) as f64;
+                    let mut items: Vec<(String, f64, Color32)> = [
+                        ("ROB full", s.rob_full),
+                        ("Issue queue full", s.iq_full),
+                        ("Load queue full", s.lq_full),
+                        ("Store queue full", s.sq_full),
+                        ("Int registers full", s.int_regs_full),
+                        ("FP registers full", s.fp_regs_full),
+                        ("Serialization", s.serialize),
+                        ("Fetch empty", s.fetch_empty),
+                        ("Mispredict recovery", s.mispredict_recovery),
+                        ("I-cache stall", s.icache_stall),
+                        ("Store buffer full", s.store_buffer_full),
+                    ]
+                    .iter()
+                    .filter(|(_, v)| me.show_zero_stalls || *v > 0)
+                    .map(|(n, v)| (n.to_string(), *v as f64 / cyc * 100.0, theme::ACCENT))
+                    .collect();
+                    items.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    if items.is_empty() {
+                        ui.label(theme::hint("No stalls recorded."));
+                    }
+                    bar_list(ui, &items, Some(100.0), &|v| format!("{v:.1}%"));
+                    if s.memory_order_violations > 0 {
+                        ui.label(theme::hint(format!("{} memory-order violations (squash and replay)", fmt_sep(s.memory_order_violations))));
+                    }
+                });
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section(ui, "Branch prediction");
+                    let b = &core.bpred;
+                    let rows: [(&str, u64); 10] = [
+                        ("Branches", b.branches),
+                        ("Conditional", b.cond_branches),
+                        ("Cond. mispredicts", b.cond_mispredicts),
+                        ("Returns", b.returns),
+                        ("Return mispredicts", b.return_mispredicts),
+                        ("Indirect", b.indirect),
+                        ("Indirect mispredicts", b.indirect_mispredicts),
+                        ("BTB misses", b.btb_misses),
+                        ("Decode redirects", b.decode_redirects),
+                        ("Total mispredicts", b.mispredicts),
+                    ];
+                    egui::Grid::new("bp").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
+                        for pair in rows.chunks(2) {
+                            for (name, val) in pair {
+                                ui.label(theme::dim(*name));
+                                ui.label(RichText::new(fmt_sep(*val)).monospace().color(theme::TEXT));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            };
+            let right = |ui: &mut egui::Ui, me: &mut App| {
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section(ui, "IPC over time");
+                    if st.samples.len() >= 2 {
+                        let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, s.ipc]).collect();
+                        let avg: Vec<[f64; 2]> =
+                            st.samples.iter().map(|s| [s.cycle as f64, s.insts as f64 / s.cycle.max(1) as f64]).collect();
+                        time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0).legend(Legend::default().position(Corner::RightBottom).background_alpha(0.85)).show(ui, |p| {
+                            p.line(Line::new("interval", pts).color(theme::ACCENT_2).width(1.25).fill(0.0));
+                            p.line(Line::new("cumulative", avg).color(theme::ACCENT).width(2.0));
+                        });
+                    } else {
+                        ui.label(theme::hint("Samples appear as the simulation runs."));
+                    }
+                });
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section(ui, "Memory and speculation over time");
+                    if st.samples.len() >= 2 {
+                        for (name, unit, col, f) in [
+                            ("L1D miss rate", "%", theme::SERIES[1], (|s: &simpipe_core::stats::Sample| s.l1d_miss_rate * 100.0) as fn(&simpipe_core::stats::Sample) -> f64),
+                            ("Branch MPKI", "", theme::SERIES[5], |s| s.branch_mpki),
+                            ("ROB occupancy", "", theme::SERIES[4], |s| s.rob_occupancy),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::caption(name));
+                                if let Some(last) = st.samples.last() {
+                                    ui.label(RichText::new(format!("{:.1}{unit}", f(last))).monospace().color(col));
+                                }
+                            });
+                            let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, f(s)]).collect();
+                            time_plot(&format!("sm_{name}{}", me.plot_epoch), 70.0).show(ui, |p| {
+                                p.line(Line::new(name, pts).color(col).width(1.5));
+                            });
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section(ui, "Operation mix");
+                    let mut mix: Vec<(String, u64)> = core.op_mix.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                    mix.sort_by_key(|m| std::cmp::Reverse(m.1));
+                    let total: u64 = mix.iter().map(|m| m.1).sum::<u64>().max(1);
+                    let items: Vec<(String, f64, Color32)> = mix
+                        .iter()
+                        .map(|(k, v)| (k.replace('_', " "), *v as f64 / total as f64 * 100.0, theme::ACCENT_2))
+                        .collect();
+                    bar_list(ui, &items, Some(100.0), &|v| format!("{v:.1}%"));
+                });
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(colw - 30.0);
+                    section(ui, "Functional-unit utilization");
+                    let counts: HashMap<String, f64> = me
+                        .cfg_value
+                        .pointer(if core.model == "ooo" { "/ooo/fus" } else { "/inorder/fus" })
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| Some((p.get("name")?.as_str()?.to_string(), p.get("count")?.as_f64()?)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut fu: Vec<(String, u64)> = core.fu_busy.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                    fu.sort();
+                    let items: Vec<(String, f64, Color32)> = fu
+                        .iter()
+                        .map(|(k, v)| {
+                            let n = counts.get(k).copied().unwrap_or(1.0).max(1.0);
+                            (format!("{k} x{n}"), *v as f64 / (st.cycles.max(1) as f64 * n) * 100.0, theme::ACCENT)
+                        })
+                        .collect();
+                    bar_list(ui, &items, Some(100.0), &|v| format!("{v:.1}%"));
+                    if core.avg_rob_occupancy > 0.0 {
+                        ui.add_space(4.0);
+                        ui.label(theme::hint(format!(
+                            "ROB occupancy {:.1}  ·  IQ occupancy {:.1}  ·  store-to-load forwards {}  ·  squashed uops {}",
+                            core.avg_rob_occupancy,
+                            core.avg_iq_occupancy,
+                            fmt_sep(core.store_forwards),
+                            fmt_sep(core.squashed_uops)
+                        )));
+                    }
+                });
+            };
+            if two {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.vertical(|ui| {
+                        ui.set_width(colw);
+                        left(ui, self);
+                    });
+                    ui.vertical(|ui| {
+                        ui.set_width(colw);
+                        right(ui, self);
+                    });
+                });
+            } else {
+                left(ui, self);
+                ui.add_space(12.0);
+                right(ui, self);
+            }
+            if st.cores.len() > 1 || core.threads.len() > 1 {
+                ui.add_space(12.0);
+                theme::card_frame().show(ui, |ui| {
+                    section(ui, "Cores and hardware threads");
+                    egui::Grid::new("threads").striped(true).num_columns(5).spacing([24.0, 5.0]).show(ui, |ui| {
+                        for h in ["Core", "Thread", "Instructions", "Micro-ops", "Exit"] {
+                            ui.label(theme::caption(h));
+                        }
+                        ui.end_row();
+                        for c in &st.cores {
+                            for t in &c.threads {
+                                ui.label(c.core.to_string());
+                                ui.label(t.tid.to_string());
+                                ui.label(RichText::new(fmt_sep(t.insts)).monospace());
+                                ui.label(RichText::new(fmt_sep(t.uops)).monospace());
+                                ui.label(t.exit_code.map(|e| e.to_string()).unwrap_or("-".into()));
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    pub(crate) fn pipeline_tab(&mut self, ui: &mut egui::Ui) {
+        if self.snap.is_none() {
+            let go = empty_state(ui, "No pipeline yet", "Load a program and run it to watch instructions flow.");
+            return self.go_home_if(go);
+        }
+        let n = self.snap.as_ref().map(|s| s.pipeview.len()).unwrap_or(0);
+        let mut export = false;
+        self.pipeline.toolbar(ui, n, &mut export);
+        if export {
+            self.send(Cmd::Kanata);
+        }
+        ui.add_space(6.0);
+        let (recs, key) = match &self.snap {
+            Some(s) => (s.pipeview.as_slice(), s.cycle),
+            None => (&[][..], 0),
+        };
+        self.pipeline.ui(ui, recs, &self.symbols, key);
+    }
+
+    pub(crate) fn code_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(snap) = self.snap.clone() else {
+            let go = empty_state(ui, "No program loaded", "Disassembly and per-instruction hot spots appear here.");
+            return self.go_home_if(go);
+        };
+        let prof: HashMap<u64, (u64, u64)> =
+            snap.stats.profile.iter().map(|p| (p.pc, (p.count, p.stall_cycles))).collect();
+        let max_stall = snap.stats.profile.iter().map(|p| p.stall_cycles).max().unwrap_or(1).max(1);
+        let total_cycles = snap.stats.cycles.max(1);
+        let mut new_focus: Option<Option<u64>> = None;
+        ui.horizontal(|ui| {
+            ui.label(theme::caption("PC"));
+            ui.label(RichText::new(format!("{:#x}", snap.pc)).monospace().color(theme::ACCENT_2));
+            if let Some((a, s)) = self.symbols.range(..=snap.pc).next_back() {
+                ui.label(theme::dim(format!("in {s}+{:#x}", snap.pc - a)));
+            }
+            ui.add_space(12.0);
+            let following = self.code_focus.is_none();
+            if widgets::button(
+                ui,
+                Some(Icon::Play),
+                "Follow PC",
+                if following { Kind::Primary } else { Kind::Secondary },
+            )
+            .clicked()
+                && !following
+            {
+                new_focus = Some(None);
+            }
+            if let Some(f) = self.code_focus {
+                ui.label(RichText::new(format!("viewing {f:#x}")).color(theme::WARN));
+            }
+        });
+        ui.add_space(8.0);
+        let w = ui.available_width();
+        let lw = (w * 0.56).max(420.0).min(w);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(lw - 8.0);
+                theme::card_frame().inner_margin(Margin::same(8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::h("Disassembly"));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            ui.label(theme::caption("stall cyc"));
+                            ui.add_space(18.0);
+                            ui.label(theme::caption("exec"));
+                        });
+                    });
+                    egui::ScrollArea::vertical().id_salt("code_list").auto_shrink([false, false]).show(ui, |ui| {
+                        for (pc, text) in &snap.code {
+                            if let Some(sym) = self.symbols.get(pc) {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(format!("{sym}:")).monospace().color(theme::ACCENT));
+                            }
+                            let (count, stall) = prof.get(pc).copied().unwrap_or((0, 0));
+                            let heat = stall as f32 / max_stall as f32;
+                            let is_pc = *pc == snap.pc;
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+                            let p = ui.painter();
+                            if heat > 0.0 {
+                                p.rect_filled(rect, CornerRadius::same(3), theme::mix(theme::CARD, theme::WARN, 0.06 + 0.32 * heat));
+                            }
+                            if resp.hovered() {
+                                p.rect_filled(rect, CornerRadius::same(3), Color32::from_white_alpha(8));
+                            }
+                            if is_pc {
+                                p.rect_filled(rect, CornerRadius::same(3), theme::mix(theme::CARD, theme::ACCENT, 0.16));
+                                p.rect_filled(Rect::from_min_size(rect.min, vec2(3.0, rect.height())), CornerRadius::same(1), theme::ACCENT);
+                            }
+                            p.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, format!("{pc:08x}"), FontId::monospace(12.0), theme::TEXT_3);
+                            let (mn, ops) = text.split_once(' ').unwrap_or((text.as_str(), ""));
+                            p.text(rect.left_center() + vec2(92.0, 0.0), Align2::LEFT_CENTER, mn, FontId::monospace(12.5), theme::TEXT);
+                            p.text(rect.left_center() + vec2(160.0, 0.0), Align2::LEFT_CENTER, ops, FontId::monospace(12.5), theme::TEXT_2);
+                            if count > 0 {
+                                p.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, fmt_count(stall), FontId::monospace(11.5), if heat > 0.3 { theme::WARN } else { theme::TEXT_2 });
+                                p.text(rect.right_center() - vec2(84.0, 0.0), Align2::RIGHT_CENTER, fmt_count(count), FontId::monospace(11.5), theme::TEXT_2);
+                            }
+                            if resp.clicked() {
+                                new_focus = Some(Some(*pc));
+                            }
+                        }
+                    });
+                });
+            });
+            ui.vertical(|ui| {
+                theme::card_frame().inner_margin(Margin::same(10)).show(ui, |ui| {
+                    section_help(ui, "Hot spots", "Instructions where the oldest micro-op waited the longest (head-of-window stall cycles). Click to show it in the listing.");
+                    egui::ScrollArea::vertical().id_salt("hot_list").auto_shrink([false, false]).show(ui, |ui| {
+                        if snap.hot.is_empty() {
+                            ui.label(theme::hint("Enable sim.profile to collect per-instruction statistics."));
+                        }
+                        for (pc, dis) in &snap.hot {
+                            let (_, stall) = prof.get(pc).copied().unwrap_or((0, 0));
+                            let frac = stall as f32 / total_cycles as f32;
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+                            let p = ui.painter();
+                            p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { theme::HOVER } else { theme::CARD });
+                            let loc = self.symbols.range(..=*pc).next_back().map(|(a, s)| format!("{s}+{:#x}", pc - a)).unwrap_or_default();
+                            p.text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, dis, FontId::monospace(12.5), theme::TEXT);
+                            p.text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}"), FontId::proportional(11.0), theme::TEXT_3);
+                            p.text(rect.right_top() + vec2(-8.0, 5.0), Align2::RIGHT_TOP, format!("{:.1}%", frac * 100.0), FontId::monospace(12.0), theme::WARN);
+                            let bar = Rect::from_min_size(pos2(rect.right() - 108.0, rect.bottom() - 11.0), vec2(100.0, 4.0));
+                            p.rect_filled(bar, CornerRadius::same(2), theme::BG);
+                            let rel = stall as f32 / max_stall as f32;
+                            if rel > 0.0 {
+                                p.rect_filled(Rect::from_min_size(bar.min, vec2((100.0 * rel).max(2.0), 4.0)), CornerRadius::same(2), theme::WARN);
+                            }
+                            if resp.clicked() {
+                                new_focus = Some(Some(*pc));
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+                });
+            });
+        });
+        if let Some(f) = new_focus {
+            self.code_focus = f;
+            self.send(Cmd::SetCodeFocus(f));
+        }
+    }
+
+    pub(crate) fn registers_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(snap) = self.snap.clone() else {
+            let go = empty_state(ui, "No program loaded", "Architectural registers appear here.");
+            return self.go_home_if(go);
+        };
+        ui.horizontal(|ui| {
+            ui.label(theme::h("Architectural state"));
+            ui.label(theme::hint("core 0, thread 0"));
+            ui.add_space(12.0);
+            if let Some(i) =
+                widgets::segmented(ui, "regfmt", &["Hex", "Decimal"], if self.hex_regs { 0 } else { 1 }, 28.0)
+            {
+                self.hex_regs = i == 0;
+            }
+            ui.label(theme::hint("Recently changed registers are highlighted."));
+        });
+        ui.add_space(8.0);
+        let fp: Vec<_> =
+            snap.regs.iter().filter(|r| r.name.starts_with('f') && r.name != "fp" && r.name != "fcsr").collect();
+        let ints: Vec<_> = snap
+            .regs
+            .iter()
+            .filter(|r| !(r.name.starts_with("xmm") || r.name.starts_with('f') && r.name != "fp" && r.name != "fcsr"))
+            .collect();
+        let xmm: Vec<_> = snap.regs.iter().filter(|r| r.name.starts_with("xmm")).collect();
+        let hex = self.hex_regs;
+        let changed = self.reg_changed.clone();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (title, regs) in [("Integer", ints), ("Floating point", fp), ("Vector", xmm)] {
+                if regs.is_empty() {
+                    continue;
+                }
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section(ui, title);
+                    let cols = ((ui.available_width() / 300.0).floor() as usize).clamp(1, 4);
+                    egui::Grid::new(("regs", title)).num_columns(cols * 2).spacing([12.0, 4.0]).show(ui, |ui| {
+                        for (i, r) in regs.iter().enumerate() {
+                            let age = changed.get(&r.name).map(|t| t.elapsed().as_secs_f32());
+                            ui.label(RichText::new(&r.name).monospace().color(if age.is_some() {
+                                theme::ACCENT_2
+                            } else {
+                                theme::TEXT_2
+                            }));
+                            let (rect, _) = ui.allocate_exact_size(vec2(210.0, 20.0), Sense::hover());
+                            let p = ui.painter();
+                            if let Some(a) = age {
+                                let alpha = (1.0 - a / 1.2).clamp(0.0, 1.0);
+                                p.rect_filled(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    theme::mix(theme::CARD, theme::ACCENT_2, 0.25 * alpha),
+                                );
+                            }
+                            if hex {
+                                let s = format!("{:016x}", r.value);
+                                let lead = s.chars().take_while(|c| *c == '0').count().min(15);
+                                let grouped: String = s
+                                    .chars()
+                                    .enumerate()
+                                    .flat_map(|(k, c)| if k > 0 && k % 4 == 0 { vec!['_', c] } else { vec![c] })
+                                    .collect();
+                                let lead_g = lead + lead / 4;
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &grouped[..lead_g.min(grouped.len())],
+                                    0.0,
+                                    egui::TextFormat::simple(FontId::monospace(12.5), theme::TEXT_3),
+                                );
+                                job.append(
+                                    &grouped[lead_g.min(grouped.len())..],
+                                    0.0,
+                                    egui::TextFormat::simple(FontId::monospace(12.5), theme::TEXT),
+                                );
+                                let g = ui.fonts_mut(|f| f.layout_job(job));
+                                p.galley(rect.left_center() + vec2(6.0, -g.size().y / 2.0), g, theme::TEXT);
+                            } else {
+                                p.text(
+                                    rect.left_center() + vec2(6.0, 0.0),
+                                    Align2::LEFT_CENTER,
+                                    (r.value as i64).to_string(),
+                                    FontId::monospace(12.5),
+                                    theme::TEXT,
+                                );
+                            }
+                            if (i + 1) % cols == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+            }
+        });
+    }
+
+    pub(crate) fn memory_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(snap) = self.snap.clone() else {
+            let go = empty_state(ui, "No program loaded", "Cache and DRAM behaviour appears here.");
+            return self.go_home_if(go);
+        };
+        let st = &snap.stats;
+        let perfect = self.cfg_value.pointer("/mem/perfect").and_then(|v| v.as_bool()).unwrap_or(false);
+        let cfg_of = |name: &str| -> String {
+            let key = ["l1i", "l1d", "l2", "l3"].iter().find(|k| name.starts_with(**k)).copied().unwrap_or("");
+            match self.cfg_value.pointer(&format!("/mem/{key}")) {
+                Some(v) if v.is_object() => format!(
+                    "{} KB · {}-way · {} cyc",
+                    v.get("size_kb").and_then(|x| x.as_u64()).unwrap_or(0),
+                    v.get("assoc").and_then(|x| x.as_u64()).unwrap_or(0),
+                    v.get("hit_latency").and_then(|x| x.as_u64()).unwrap_or(0)
+                ),
+                _ => String::new(),
+            }
+        };
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_help(
+                    ui,
+                    "Memory hierarchy",
+                    "Each level shows its hit/miss split. Arrows carry the misses to the next level.",
+                );
+                if perfect {
+                    ui.label(
+                        RichText::new("Perfect memory is enabled: every access hits with L1 latency.")
+                            .color(theme::WARN),
+                    );
+                }
+                hierarchy(ui, st, &cfg_of);
+            });
+            ui.add_space(12.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section(ui, "Caches");
+                egui::Grid::new("caches").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
+                    for h in [
+                        "Cache",
+                        "Accesses",
+                        "Hits",
+                        "Misses",
+                        "Miss rate",
+                        "MPKI",
+                        "MSHR merges",
+                        "MSHR stall",
+                        "Port stall",
+                        "Writebacks",
+                        "Prefetches",
+                        "Useful",
+                    ] {
+                        ui.label(theme::caption(h));
+                    }
+                    ui.end_row();
+                    for c in &st.caches {
+                        let s = &c.stats;
+                        ui.label(RichText::new(c.name.to_uppercase()).family(theme::semibold()).color(theme::TEXT));
+                        for v in [s.accesses, s.hits, s.misses] {
+                            ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
+                        }
+                        let mc = if c.miss_rate > 0.2 {
+                            theme::ERROR
+                        } else if c.miss_rate > 0.05 {
+                            theme::WARN
+                        } else {
+                            theme::SUCCESS
+                        };
+                        ui.label(RichText::new(format!("{:.2}%", c.miss_rate * 100.0)).monospace().color(mc));
+                        ui.label(RichText::new(format!("{:.2}", c.mpki)).monospace().color(theme::TEXT_2));
+                        for v in [
+                            s.mshr_merges,
+                            s.mshr_stall_cycles,
+                            s.port_stall_cycles,
+                            s.writebacks,
+                            s.prefetches,
+                            s.useful_prefetches,
+                        ] {
+                            ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section(ui, "DRAM");
+                let d = &st.dram;
+                let rows = (d.row_hits + d.row_misses + d.row_conflicts).max(1) as f64;
+                egui::Grid::new("dram").num_columns(6).spacing([24.0, 6.0]).show(ui, |ui| {
+                    ui.label(theme::dim("Reads"));
+                    ui.label(RichText::new(fmt_sep(d.reads)).monospace());
+                    ui.label(theme::dim("Writes"));
+                    ui.label(RichText::new(fmt_sep(d.writes)).monospace());
+                    ui.label(theme::dim("Avg read latency"));
+                    ui.label(
+                        RichText::new(format!("{:.1} cycles", d.total_latency as f64 / d.reads.max(1) as f64))
+                            .monospace(),
+                    );
+                    ui.end_row();
+                    ui.label(theme::dim("Bus busy"));
+                    ui.label(
+                        RichText::new(format!("{:.1}%", d.bus_busy_cycles as f64 * 100.0 / st.cycles.max(1) as f64))
+                            .monospace(),
+                    );
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                stacked_bar(
+                    ui,
+                    &[
+                        ("Row hits", d.row_hits as f64 / rows, theme::SERIES[2]),
+                        ("Row misses (closed)", d.row_misses as f64 / rows, theme::SERIES[1]),
+                        ("Row conflicts", d.row_conflicts as f64 / rows, theme::SERIES[5]),
+                    ],
+                    None,
+                );
+            });
+        });
+    }
+
+    pub(crate) fn console_tab(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        let out = self.snap.as_ref().map(|s| s.output.clone()).unwrap_or_default();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(w * 0.5 - 8.0);
+                ui.horizontal(|ui| {
+                    ui.label(theme::h("Program output"));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(ui, Icon::Copy, "Copy output").clicked() {
+                            ui.ctx().copy_text(out.clone());
+                        }
+                    });
+                });
+                theme::card_frame().fill(theme::BG).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("stdout")
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if out.is_empty() {
+                                ui.label(RichText::new("No output yet.").monospace().color(theme::TEXT_3));
+                            } else {
+                                ui.label(RichText::new(&out).monospace().color(theme::TEXT));
+                            }
+                        });
+                });
+            });
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(theme::h("Event log"));
+                    for (i, (n, c)) in
+                        [("Info", theme::ACCENT), ("Warning", theme::WARN), ("Error", theme::ERROR)].iter().enumerate()
+                    {
+                        let on = self.log_filter[i];
+                        if ui
+                            .add(egui::Button::selectable(
+                                on,
+                                RichText::new(*n).size(12.0).color(if on { *c } else { theme::TEXT_3 }),
+                            ))
+                            .clicked()
+                        {
+                            self.log_filter[i] = !on;
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::icon_button(ui, Icon::Close, "Clear the log").clicked() {
+                            self.log.clear();
+                        }
+                    });
+                });
+                let filter = self.log_filter;
+                theme::card_frame().fill(theme::BG).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(
+                        ui,
+                        |ui| {
+                            for (t, m, l) in &self.log {
+                                let (idx, c, tag) = match l {
+                                    Level::Info => (0, theme::ACCENT, "INFO"),
+                                    Level::Warn => (1, theme::WARN, "WARN"),
+                                    Level::Error => (2, theme::ERROR, "ERROR"),
+                                };
+                                if !filter[idx] {
+                                    continue;
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(t).monospace().size(11.5).color(theme::TEXT_3));
+                                    ui.label(RichText::new(tag).family(theme::semibold()).size(11.0).color(c));
+                                    ui.label(RichText::new(m).color(theme::TEXT));
+                                });
+                            }
+                        },
+                    );
+                });
+            });
+        });
+    }
+
+    pub(crate) fn sweep_tab(&mut self, ui: &mut egui::Ui) {
+        let mut numeric_keys: Vec<(String, String)> = vec![];
+        {
+            let mut flat = serde_json::Map::new();
+            crate::config_editor::flatten(&self.cfg_value, "", &mut flat);
+            for (k, v) in flat {
+                if (v.is_number() || v.is_string() || v.is_boolean()) && !k.starts_with("sim.") && k != "name" {
+                    numeric_keys.push((k, v.to_string()));
+                }
+            }
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                section_help(
+                    ui,
+                    "Parameter sweep",
+                    "Runs the loaded program once per value, in parallel, using the current configuration as the base.",
+                );
+                egui::Grid::new("sweep_form").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
+                    ui.label(theme::dim("Parameter"));
+                    ui.horizontal(|ui| {
+                        let cur = numeric_keys
+                            .iter()
+                            .find(|(k, _)| *k == self.sweep.path)
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        egui::ComboBox::from_id_salt("sweep_path")
+                            .selected_text(RichText::new(&self.sweep.path).monospace())
+                            .width(260.0)
+                            .height(400.0)
+                            .show_ui(ui, |ui| {
+                                for (k, v) in &numeric_keys {
+                                    ui.selectable_value(&mut self.sweep.path, k.clone(), format!("{k}   ({v})"));
+                                }
+                            });
+                        ui.label(theme::hint(format!("current: {cur}")));
+                    });
+                    ui.end_row();
+                    ui.label(theme::dim("Values"));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.sweep.values)
+                                .hint_text("comma separated; ranges a..b..step")
+                                .desired_width(320.0),
+                        );
+                        if widgets::button(ui, None, "Powers of two", Kind::Ghost)
+                            .on_hover_text("Generate 16, 32, ..., 512")
+                            .clicked()
+                        {
+                            self.sweep.values = "16, 32, 64, 128, 256, 512".into();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label(theme::dim("Instruction limit"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.sweep.max_insts).speed(10_000.0).suffix(" insts (0 = full run)"),
+                    );
+                    ui.end_row();
+                    ui.label(theme::dim("Metrics"));
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("metric")
+                            .selected_text(crate::sweep::METRICS[self.sweep.metric])
+                            .show_ui(ui, |ui| {
+                                for (i, m) in crate::sweep::METRICS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.sweep.metric, i, *m);
+                                }
+                            });
+                        let sel = self.sweep.metric2.map(|i| crate::sweep::METRICS[i]).unwrap_or("none");
+                        egui::ComboBox::from_id_salt("metric2").selected_text(format!("second: {sel}")).show_ui(
+                            ui,
+                            |ui| {
+                                ui.selectable_value(&mut self.sweep.metric2, None, "none");
+                                for (i, m) in crate::sweep::METRICS.iter().enumerate() {
+                                    ui.selectable_value(&mut self.sweep.metric2, Some(i), *m);
+                                }
+                            },
+                        );
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can = !self.sweep.running && self.source.is_some();
+                    ui.add_enabled_ui(can, |ui| {
+                        if widgets::button_sized(ui, Some(Icon::Play), "Run sweep", Kind::Run, 32.0).clicked() {
+                            match (self.cpu_cfg(), self.source.clone()) {
+                                (Ok(cfg), Some(src)) => {
+                                    self.sweep.start(cfg, src);
+                                    let msg = format!(
+                                        "sweep of {} over {} values started",
+                                        self.sweep.path, self.sweep.total
+                                    );
+                                    self.log(Level::Info, msg);
+                                }
+                                (Err(e), _) => self.log(Level::Error, e),
+                                _ => self.toast(Level::Warn, "Load a program first."),
+                            }
+                        }
+                    });
+                    if self.source.is_none() {
+                        ui.label(theme::hint("Load a program first."));
+                    }
+                    if self.sweep.running {
+                        ui.spinner();
+                        let done = self.sweep.results.iter().filter(|r| r.is_some()).count();
+                        ui.add(
+                            egui::ProgressBar::new(done as f32 / self.sweep.total.max(1) as f32)
+                                .text(format!("{done} of {}", self.sweep.total))
+                                .desired_width(220.0),
+                        );
+                    }
+                    if !self.sweep.results.is_empty()
+                        && widgets::button(ui, Some(Icon::Export), "Export CSV", Kind::Secondary).clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new().set_file_name("sweep.csv").save_file() {
+                            if let Err(e) = std::fs::write(&p, self.sweep.csv()) {
+                                self.log(Level::Error, e.to_string());
+                            }
+                        }
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            if self.sweep.results.is_empty() {
+                theme::card_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(20.0);
+                        widgets::icon(ui, Icon::Sliders, 28.0, theme::TEXT_3);
+                        ui.label(theme::h("No results yet"));
+                        ui.label(theme::hint(
+                            "Pick a parameter and values, then press Run sweep. Results are plotted here.",
+                        ));
+                        ui.add_space(20.0);
+                    });
+                });
+                return;
+            }
+            let pts: Vec<crate::sweep::SweepPoint> = self.sweep.results.iter().flatten().cloned().collect();
+            let numeric = pts.iter().all(|p| p.x.is_some());
+            let m = self.sweep.metric;
+            let w = ui.available_width();
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(w * 0.58 - 8.0);
+                    theme::card_frame().show(ui, |ui| {
+                        section(ui, &format!("{} vs {}", crate::sweep::METRICS[m], self.sweep.path));
+                        if numeric {
+                            let mut xy: Vec<[f64; 2]> =
+                                pts.iter().filter(|p| p.error.is_none()).map(|p| [p.x.unwrap(), p.metric(m)]).collect();
+                            xy.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                            let best = xy.iter().copied().max_by(|a, b| {
+                                if m == 0 {
+                                    a[1].total_cmp(&b[1])
+                                } else {
+                                    b[1].total_cmp(&a[1])
+                                }
+                            });
+                            let m2 = self.sweep.metric2;
+                            Plot::new("sweep_plot")
+                                .height(300.0)
+                                .show_background(true)
+                                .legend(Legend::default().position(Corner::LeftTop).background_alpha(0.0))
+                                .include_y(0.0)
+                                .x_axis_label(self.sweep.path.clone())
+                                .show(ui, |p| {
+                                    p.line(
+                                        Line::new(crate::sweep::METRICS[m], xy.clone())
+                                            .color(theme::ACCENT_2)
+                                            .width(2.0),
+                                    );
+                                    p.points(Points::new("points", xy).radius(4.0).color(theme::ACCENT_2));
+                                    if let Some(b) = best {
+                                        p.points(Points::new("best", vec![b]).radius(7.0).color(theme::WARN));
+                                    }
+                                    if let Some(m2) = m2 {
+                                        let mut xy2: Vec<[f64; 2]> = pts
+                                            .iter()
+                                            .filter(|p| p.error.is_none())
+                                            .map(|p| [p.x.unwrap(), p.metric(m2)])
+                                            .collect();
+                                        xy2.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                                        p.line(
+                                            Line::new(crate::sweep::METRICS[m2], xy2)
+                                                .color(theme::SERIES[1])
+                                                .width(2.0),
+                                        );
+                                    }
+                                });
+                        } else {
+                            let items: Vec<(String, f64, Color32)> =
+                                pts.iter().map(|p| (p.value.clone(), p.metric(m), theme::ACCENT)).collect();
+                            bar_list(ui, &items, None, &|v| format!("{v:.4}"));
+                        }
+                    });
+                });
+                ui.vertical(|ui| {
+                    theme::card_frame().show(ui, |ui| {
+                        section(ui, "Results");
+                        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                            egui::Grid::new("sweep_res").striped(true).num_columns(7).spacing([14.0, 5.0]).show(
+                                ui,
+                                |ui| {
+                                    for h in ["Value", "IPC", "Cycles", "MPKI", "L1D miss", "L2 miss", "Load lat"] {
+                                        ui.label(theme::caption(h));
+                                    }
+                                    ui.end_row();
+                                    for p in &pts {
+                                        ui.label(RichText::new(&p.value).monospace().color(theme::TEXT));
+                                        if let Some(e) = &p.error {
+                                            ui.label(RichText::new(e).color(theme::ERROR));
+                                        } else {
+                                            ui.label(RichText::new(format!("{:.4}", p.ipc)).monospace());
+                                            ui.label(
+                                                RichText::new(fmt_count(p.cycles)).monospace().color(theme::TEXT_2),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}", p.branch_mpki))
+                                                    .monospace()
+                                                    .color(theme::TEXT_2),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}%", p.l1d_miss * 100.0))
+                                                    .monospace()
+                                                    .color(theme::TEXT_2),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.2}%", p.l2_miss * 100.0))
+                                                    .monospace()
+                                                    .color(theme::TEXT_2),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{:.1}", p.load_latency))
+                                                    .monospace()
+                                                    .color(theme::TEXT_2),
+                                            );
+                                        }
+                                        ui.end_row();
+                                    }
+                                },
+                            );
+                        });
+                    });
+                });
+            });
+        });
+    }
+}
+
+/// Memory hierarchy as level cards connected by labelled arrows.
+fn hierarchy(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats, cfg_of: &dyn Fn(&str) -> String) {
+    let mut levels: Vec<Vec<&simpipe_core::stats::NamedCacheStats>> = vec![vec![], vec![], vec![]];
+    for c in &st.caches {
+        let l = if c.name.starts_with("l1") {
+            0
+        } else if c.name.starts_with("l2") {
+            1
+        } else {
+            2
+        };
+        levels[l].push(c);
+    }
+    levels.retain(|l| !l.is_empty());
+    let card_w = 240.0;
+    let card_h = 70.0;
+    let vgap = 44.0;
+    let n = levels.len() + 1;
+    let h = n as f32 * card_h + (n - 1) as f32 * vgap + 8.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let p = ui.painter();
+    let mut prev: Vec<(egui::Pos2, u64)> = vec![];
+    for (li, lvl) in levels.iter().enumerate() {
+        let y = rect.top() + li as f32 * (card_h + vgap);
+        let total_w = lvl.len() as f32 * (card_w + 20.0) - 20.0;
+        let mut centers = vec![];
+        for (i, c) in lvl.iter().enumerate() {
+            let x = rect.center().x - total_w / 2.0 + i as f32 * (card_w + 20.0);
+            let r = Rect::from_min_size(pos2(x, y), vec2(card_w, card_h));
+            p.rect(
+                r,
+                CornerRadius::same(10),
+                theme::RAISED,
+                Stroke::new(1.0, theme::BORDER_STRONG),
+                StrokeKind::Inside,
+            );
+            p.text(
+                r.left_top() + vec2(12.0, 10.0),
+                Align2::LEFT_TOP,
+                c.name.to_uppercase(),
+                FontId::new(14.0, theme::semibold()),
+                theme::TEXT,
+            );
+            p.text(
+                r.right_top() + vec2(-12.0, 12.0),
+                Align2::RIGHT_TOP,
+                cfg_of(&c.name),
+                FontId::proportional(11.0),
+                theme::TEXT_3,
+            );
+            let bar = Rect::from_min_size(r.left_top() + vec2(12.0, 34.0), vec2(card_w - 24.0, 8.0));
+            p.rect_filled(bar, CornerRadius::same(4), theme::BG);
+            let hit = 1.0 - c.miss_rate.clamp(0.0, 1.0) as f32;
+            p.rect_filled(
+                Rect::from_min_size(bar.min, vec2(bar.width() * hit, bar.height())),
+                CornerRadius::same(4),
+                theme::SERIES[2],
+            );
+            if hit < 1.0 {
+                let mr = Rect::from_min_max(pos2(bar.left() + bar.width() * hit, bar.top()), bar.max);
+                p.rect_filled(mr, CornerRadius::same(4), theme::SERIES[5]);
+            }
+            p.text(
+                r.left_bottom() + vec2(12.0, -9.0),
+                Align2::LEFT_BOTTOM,
+                format!("{:.1}% miss  ·  MPKI {:.2}", c.miss_rate * 100.0, c.mpki),
+                FontId::proportional(11.5),
+                theme::TEXT_2,
+            );
+            for (pc, misses) in &prev {
+                arrow(p, *pc, pos2(r.center().x, r.top()), &format!("{} misses", fmt_count(*misses)));
+            }
+            centers.push((pos2(r.center().x, r.bottom()), c.stats.misses));
+        }
+        prev = centers;
+    }
+    // DRAM.
+    let y = rect.top() + levels.len() as f32 * (card_h + vgap);
+    let r = Rect::from_min_size(pos2(rect.center().x - card_w / 2.0, y), vec2(card_w, card_h));
+    p.rect(r, CornerRadius::same(10), theme::CARD, Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+    p.text(
+        r.left_top() + vec2(12.0, 10.0),
+        Align2::LEFT_TOP,
+        "DRAM",
+        FontId::new(14.0, theme::semibold()),
+        theme::TEXT,
+    );
+    let d = &st.dram;
+    let rows = (d.row_hits + d.row_misses + d.row_conflicts).max(1) as f64;
+    p.text(
+        r.left_bottom() + vec2(12.0, -9.0),
+        Align2::LEFT_BOTTOM,
+        format!(
+            "{} reads  ·  row hits {:.0}%  ·  {:.0} cyc",
+            fmt_count(d.reads),
+            d.row_hits as f64 * 100.0 / rows,
+            d.total_latency as f64 / d.reads.max(1) as f64
+        ),
+        FontId::proportional(11.5),
+        theme::TEXT_2,
+    );
+    for (pc, misses) in &prev {
+        arrow(p, *pc, pos2(r.center().x, r.top()), &format!("{} misses", fmt_count(*misses)));
+    }
+}
+
+fn arrow(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, label: &str) {
+    let st = Stroke::new(2.0, theme::BORDER_STRONG);
+    let mid_y = (a.y + b.y) / 2.0;
+    p.line_segment([a, pos2(a.x, mid_y)], st);
+    p.line_segment([pos2(a.x, mid_y), pos2(b.x, mid_y)], st);
+    p.line_segment([pos2(b.x, mid_y), pos2(b.x, b.y - 2.0)], st);
+    p.add(egui::Shape::convex_polygon(
+        vec![pos2(b.x - 5.0, b.y - 8.0), pos2(b.x + 5.0, b.y - 8.0), pos2(b.x, b.y - 1.0)],
+        theme::BORDER_STRONG,
+        Stroke::NONE,
+    ));
+    p.text(
+        pos2(a.x + 8.0, (a.y + mid_y) / 2.0 + 1.0),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        theme::TEXT_3,
+    );
+}

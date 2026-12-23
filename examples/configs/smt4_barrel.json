@@ -1,0 +1,6 @@
+{
+  "preset": "simpipe-mt",
+  "name": "barrel-4t-icount",
+  "inorder": { "threads": 4, "thread_policy": "icount", "forwarding": true },
+  "mem": { "perfect": false }
+}

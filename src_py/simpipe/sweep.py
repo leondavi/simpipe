@@ -1,0 +1,103 @@
+"""Design-space exploration: parallel parameter sweeps.
+
+The engine releases the GIL while simulating, so sweeps run truly in
+parallel on a thread pool::
+
+    rows = sweep("prog.elf", "ooo-medium",
+                 {"ooo.rob_size": [64, 128, 256], "bpred.kind": ["gshare", "tage"]})
+    print(table(rows, ["ooo.rob_size", "bpred.kind", "ipc"]))
+"""
+
+from __future__ import annotations
+
+import itertools
+import os
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+
+from .config import Config
+from .sim import ProgramLike, Simulator
+from .stats import Stats
+
+Metric = Union[str, Callable[[Stats], Any]]
+
+DEFAULT_METRICS: Dict[str, Metric] = {
+    "cycles": "cycles",
+    "insts": "insts",
+    "ipc": "ipc",
+    "branch_mpki": lambda s: s.core["branch_mpki"],
+    "l1d_miss_rate": lambda s: (s.cache("l1d") or {}).get("miss_rate", 0.0),
+    "l2_miss_rate": lambda s: (s.cache("l2") or {}).get("miss_rate", 0.0),
+}
+
+
+def grid(params: Mapping[str, Sequence[Any]]) -> List[Dict[str, Any]]:
+    """Cartesian product of parameter values."""
+    keys = list(params)
+    return [dict(zip(keys, combo)) for combo in itertools.product(*(params[k] for k in keys))]
+
+
+def _metric(stats: Stats, m: Metric) -> Any:
+    if callable(m):
+        return m(stats)
+    v: Any = stats
+    for part in m.split("."):
+        v = v[int(part)] if isinstance(v, list) else v[part]
+    return v
+
+
+def sweep(
+    program: ProgramLike,
+    config: Union[Config, str, Dict[str, Any], None],
+    params: Union[Mapping[str, Sequence[Any]], Iterable[Mapping[str, Any]]],
+    metrics: Optional[Mapping[str, Metric]] = None,
+    jobs: Optional[int] = None,
+    keep_stats: bool = False,
+    args: Sequence[str] = (),
+    on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> List[Dict[str, Any]]:
+    """Run ``program`` for every parameter point and collect metrics.
+
+    ``params`` is either ``{"path": [values...]}`` (cartesian product) or an
+    explicit list of ``{"path": value}`` points. Each row contains the
+    parameters, the requested metrics (default: cycles, insts, IPC, branch
+    MPKI, L1D/L2 miss rates), ``error`` (if the run failed) and optionally the
+    full ``stats``.
+    """
+    points = grid(params) if isinstance(params, Mapping) else [dict(p) for p in params]
+    base = config if isinstance(config, Config) else Config.preset(config) if isinstance(config, str) else Config.from_dict(config or {})
+    metrics = dict(metrics or DEFAULT_METRICS)
+    jobs = jobs or min(len(points), os.cpu_count() or 4) or 1
+
+    def one(point: Dict[str, Any]) -> Dict[str, Any]:
+        row: Dict[str, Any] = dict(point)
+        try:
+            cfg = base.copy().update(point)
+            st = Simulator(program, cfg, args).run()
+            for name, m in metrics.items():
+                row[name] = _metric(st, m)
+            row["error"] = None
+            if keep_stats:
+                row["stats"] = st
+        except Exception as e:  # noqa: BLE001 - report per-point failures
+            row["error"] = str(e)
+        if on_result:
+            on_result(row)
+        return row
+
+    if jobs <= 1:
+        return [one(p) for p in points]
+    with ThreadPoolExecutor(max_workers=jobs) as ex:
+        return list(ex.map(one, points))
+
+
+def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str]], jobs: Optional[int] = None, **kw: Any) -> List[Dict[str, Any]]:
+    """Run the same program on several named configurations."""
+    names = list(configs)
+
+    def one(name: str) -> Dict[str, Any]:
+        st = Simulator(program, configs[name], **kw).run()
+        return {"config": name, **{k: _metric(st, m) for k, m in DEFAULT_METRICS.items()}, "stats": st}
+
+    with ThreadPoolExecutor(max_workers=jobs or len(names)) as ex:
+        return list(ex.map(one, names))

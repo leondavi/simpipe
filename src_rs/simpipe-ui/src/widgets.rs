@@ -1,0 +1,579 @@
+//! Reusable widgets: a painter-drawn icon set, styled buttons, segmented
+//! controls, KPI tiles with sparklines, bar lists and stacked bars.
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    Vec2,
+};
+
+use crate::theme;
+
+// --------------------------------------------------------------------- icons
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Step,
+    Reset,
+    Open,
+    Save,
+    Export,
+    Search,
+    Close,
+    Plus,
+    Check,
+    Warn,
+    Chevron,
+    Copy,
+    Cpu,
+    Gpu,
+    Sliders,
+    Info,
+    Dot,
+}
+
+/// Draw `icon` centred in `r` with colour `c`.
+pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
+    let (cx, cy) = (r.center().x, r.center().y);
+    let s = r.width().min(r.height()) * 0.5;
+    let st = Stroke::new(1.6, c);
+    let pt = |x: f32, y: f32| pos2(cx + x * s, cy + y * s);
+    match icon {
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![pt(-0.5, -0.72), pt(0.72, 0.0), pt(-0.5, 0.72)], c, Stroke::NONE));
+        }
+        Icon::Pause => {
+            for dx in [-0.36, 0.36] {
+                p.rect_filled(Rect::from_center_size(pt(dx, 0.0), vec2(s * 0.34, s * 1.36)), 1.0, c);
+            }
+        }
+        Icon::Step => {
+            p.add(Shape::convex_polygon(vec![pt(-0.72, -0.66), pt(0.28, 0.0), pt(-0.72, 0.66)], c, Stroke::NONE));
+            p.rect_filled(Rect::from_center_size(pt(0.56, 0.0), vec2(s * 0.28, s * 1.32)), 1.0, c);
+        }
+        Icon::Reset => {
+            let pts: Vec<Pos2> = (0..=22)
+                .map(|k| {
+                    let a = -0.9 + k as f32 / 22.0 * 5.0;
+                    pt(0.68 * a.cos(), 0.68 * a.sin())
+                })
+                .collect();
+            let e = pts[0];
+            p.add(Shape::line(pts, st));
+            p.add(Shape::convex_polygon(
+                vec![e + vec2(-s * 0.42, -s * 0.18), e + vec2(s * 0.22, -s * 0.42), e + vec2(s * 0.18, s * 0.22)],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Open => {
+            let pts = vec![
+                pt(-0.8, -0.55),
+                pt(-0.25, -0.55),
+                pt(-0.1, -0.35),
+                pt(0.8, -0.35),
+                pt(0.8, 0.6),
+                pt(-0.8, 0.6),
+                pt(-0.8, -0.55),
+            ];
+            p.add(Shape::line(pts, st));
+        }
+        Icon::Save => {
+            let rr = Rect::from_center_size(pt(0.0, 0.0), vec2(s * 1.5, s * 1.5));
+            p.rect_stroke(rr, 2.0, st, StrokeKind::Middle);
+            p.rect_filled(Rect::from_min_max(pt(-0.42, -0.75), pt(0.42, -0.25)), 1.0, c);
+            p.rect_stroke(Rect::from_min_max(pt(-0.45, 0.15), pt(0.45, 0.75)), 1.0, st, StrokeKind::Middle);
+        }
+        Icon::Export => {
+            p.line_segment([pt(0.0, -0.8), pt(0.0, 0.25)], st);
+            p.add(Shape::line(vec![pt(-0.38, -0.1), pt(0.0, 0.3), pt(0.38, -0.1)], st));
+            p.add(Shape::line(vec![pt(-0.8, 0.25), pt(-0.8, 0.75), pt(0.8, 0.75), pt(0.8, 0.25)], st));
+        }
+        Icon::Search => {
+            p.circle_stroke(pt(-0.15, -0.15), s * 0.52, st);
+            p.line_segment([pt(0.24, 0.24), pt(0.75, 0.75)], Stroke::new(2.0, c));
+        }
+        Icon::Close => {
+            let d = 0.55;
+            p.line_segment([pt(-d, -d), pt(d, d)], st);
+            p.line_segment([pt(-d, d), pt(d, -d)], st);
+        }
+        Icon::Plus => {
+            p.line_segment([pt(-0.65, 0.0), pt(0.65, 0.0)], st);
+            p.line_segment([pt(0.0, -0.65), pt(0.0, 0.65)], st);
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![pt(-0.65, 0.05), pt(-0.18, 0.5), pt(0.7, -0.5)], Stroke::new(2.0, c)));
+        }
+        Icon::Warn => {
+            p.add(Shape::closed_line(vec![pt(0.0, -0.8), pt(0.85, 0.7), pt(-0.85, 0.7)], st));
+            p.line_segment([pt(0.0, -0.3), pt(0.0, 0.2)], Stroke::new(1.8, c));
+            p.circle_filled(pt(0.0, 0.45), s * 0.1, c);
+        }
+        Icon::Info => {
+            p.circle_stroke(pt(0.0, 0.0), s * 0.8, st);
+            p.line_segment([pt(0.0, -0.1), pt(0.0, 0.45)], Stroke::new(1.8, c));
+            p.circle_filled(pt(0.0, -0.38), s * 0.1, c);
+        }
+        Icon::Chevron => {
+            p.add(Shape::line(vec![pt(-0.5, -0.22), pt(0.0, 0.3), pt(0.5, -0.22)], st));
+        }
+        Icon::Copy => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.35, -0.35), pt(0.75, 0.75)), 2.0, st, StrokeKind::Middle);
+            p.add(Shape::line(vec![pt(-0.75, 0.35), pt(-0.75, -0.75), pt(0.35, -0.75)], st));
+        }
+        Icon::Cpu => {
+            p.rect_stroke(Rect::from_center_size(pt(0.0, 0.0), vec2(s * 1.1, s * 1.1)), 2.0, st, StrokeKind::Middle);
+            p.rect_filled(Rect::from_center_size(pt(0.0, 0.0), vec2(s * 0.45, s * 0.45)), 1.0, c);
+            for k in [-0.3, 0.0, 0.3] {
+                p.line_segment([pt(k, -0.55), pt(k, -0.85)], st);
+                p.line_segment([pt(k, 0.55), pt(k, 0.85)], st);
+                p.line_segment([pt(-0.55, k), pt(-0.85, k)], st);
+                p.line_segment([pt(0.55, k), pt(0.85, k)], st);
+            }
+        }
+        Icon::Gpu => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.85, -0.5), pt(0.85, 0.5)), 2.0, st, StrokeKind::Middle);
+            for k in [-0.45, 0.0, 0.45] {
+                p.rect_filled(Rect::from_center_size(pt(k, 0.0), vec2(s * 0.26, s * 0.5)), 1.0, c);
+            }
+        }
+        Icon::Sliders => {
+            for (y, x) in [(-0.5, -0.3), (0.0, 0.35), (0.5, -0.05)] {
+                p.line_segment([pt(-0.8, y), pt(0.8, y)], st);
+                p.circle_filled(pt(x, y), s * 0.18, c);
+            }
+        }
+        Icon::Dot => {
+            p.circle_filled(pt(0.0, 0.0), s * 0.42, c);
+        }
+    }
+}
+
+/// An icon-only widget of `size` points.
+pub fn icon(ui: &mut egui::Ui, i: Icon, size: f32, c: Color32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    paint_icon(ui.painter(), r, i, c);
+    resp
+}
+
+// ------------------------------------------------------------------- buttons
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Primary,
+    Run,
+    Secondary,
+    Ghost,
+}
+
+/// A styled button with an optional leading icon.
+pub fn button(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, kind: Kind) -> Response {
+    button_sized(ui, icon, label, kind, 28.0)
+}
+
+pub fn button_sized(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, kind: Kind, height: f32) -> Response {
+    let font = FontId::new(13.5, theme::semibold());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
+    let isz = 13.0;
+    let pad = 12.0;
+    let gap = if icon.is_some() && !label.is_empty() { 7.0 } else { 0.0 };
+    let w = pad * 2.0 + if icon.is_some() { isz } else { 0.0 } + gap + galley.size().x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w.max(height), height), Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = resp.hovered() && enabled;
+    let pressed = resp.is_pointer_button_down_on() && enabled;
+    let (mut fill, mut fg, stroke) = match kind {
+        Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
+        Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
+    };
+    if hovered {
+        fill = match kind {
+            Kind::Ghost => theme::HOVER,
+            Kind::Secondary => theme::HOVER,
+            _ => theme::mix(fill, Color32::WHITE, 0.12),
+        };
+        if kind == Kind::Ghost {
+            fg = theme::TEXT;
+        }
+    }
+    if pressed {
+        fill = theme::mix(fill, Color32::BLACK, 0.15);
+    }
+    if !enabled {
+        fill = if kind == Kind::Ghost { Color32::TRANSPARENT } else { theme::RAISED };
+        fg = theme::TEXT_3;
+    }
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+    let mut x = rect.left() + pad;
+    if let Some(i) = icon {
+        let ir = Rect::from_center_size(pos2(x + isz / 2.0, rect.center().y), Vec2::splat(isz));
+        paint_icon(p, ir, i, fg);
+        x += isz + gap;
+    }
+    if !label.is_empty() {
+        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), CornerRadius::same(8), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    }
+    resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+}
+
+/// Square icon-only ghost button.
+pub fn icon_button(ui: &mut egui::Ui, i: Icon, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, CornerRadius::same(6), theme::HOVER);
+    }
+    let c = if hovered { theme::TEXT } else { theme::TEXT_2 };
+    paint_icon(p, rect.shrink(6.5), i, c);
+    resp.on_hover_text(tooltip)
+}
+
+/// Segmented control. Returns the newly selected index if it changed.
+pub fn segmented(ui: &mut egui::Ui, id: &str, items: &[&str], selected: usize, height: f32) -> Option<usize> {
+    segmented_ex(ui, id, items, selected, height).0
+}
+
+/// Segmented control that also returns each segment's rectangle.
+pub fn segmented_ex(
+    ui: &mut egui::Ui,
+    id: &str,
+    items: &[&str],
+    selected: usize,
+    height: f32,
+) -> (Option<usize>, Vec<Rect>) {
+    let font = FontId::new(12.5, theme::semibold());
+    let widths: Vec<f32> = items
+        .iter()
+        .map(|t| ui.painter().layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x + 22.0)
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + 4.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect(rect, CornerRadius::same(7), theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    let mut x = rect.left() + 2.0;
+    let mut out = None;
+    let mut rects = Vec::with_capacity(items.len());
+    for (i, (t, w)) in items.iter().zip(widths.iter()).enumerate() {
+        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(*w, height - 4.0));
+        rects.push(r);
+        let resp = ui.interact(r, ui.scope_id().with((id, i)), Sense::click());
+        let sel = i == selected;
+        if sel {
+            p.rect_filled(r, CornerRadius::same(5), theme::ACCENT_FILL);
+        } else if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(5), theme::HOVER);
+        }
+        p.text(r.center(), Align2::CENTER_CENTER, *t, font.clone(), if sel { theme::ON_FILL } else { theme::TEXT_2 });
+        if resp.clicked() && !sel {
+            out = Some(i);
+        }
+        x += w;
+    }
+    (out, rects)
+}
+
+/// A small rounded pill with a caption and a monospace value.
+pub fn stat_pill(ui: &mut egui::Ui, caption: &str, value: &str, value_color: Color32) -> Response {
+    let fc = FontId::new(10.0, theme::semibold());
+    let fv = FontId::monospace(12.5);
+    let gc = ui.painter().layout_no_wrap(caption.to_uppercase(), fc.clone(), theme::TEXT_3);
+    let gv = ui.painter().layout_no_wrap(value.to_string(), fv.clone(), value_color);
+    let w = gc.size().x + gv.size().x + 26.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(14), theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    p.galley(pos2(rect.left() + 10.0, rect.center().y - gc.size().y / 2.0), gc, theme::TEXT_3);
+    p.galley(pos2(rect.right() - 10.0 - gv.size().x, rect.center().y - gv.size().y / 2.0), gv, value_color);
+    resp
+}
+
+/// Card title (semibold) with an optional info tooltip.
+pub fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(theme::h(title));
+    ui.add_space(6.0);
+}
+
+pub fn section_help(ui: &mut egui::Ui, title: &str, help: &str) {
+    ui.horizontal(|ui| {
+        ui.label(theme::h(title));
+        let r = icon(ui, Icon::Info, 14.0, theme::TEXT_3);
+        r.on_hover_text(help);
+    });
+    ui.add_space(6.0);
+}
+
+// ----------------------------------------------------------------------- KPI
+pub struct Kpi<'a> {
+    pub caption: &'a str,
+    pub value: String,
+    pub color: Color32,
+    pub hint: String,
+    pub spark: Vec<f64>,
+}
+
+impl<'a> Kpi<'a> {
+    pub fn new(caption: &'a str, value: impl Into<String>) -> Self {
+        Kpi { caption, value: value.into(), color: theme::TEXT, hint: String::new(), spark: vec![] }
+    }
+    pub fn color(mut self, c: Color32) -> Self {
+        self.color = c;
+        self
+    }
+    pub fn hint(mut self, h: impl Into<String>) -> Self {
+        self.hint = h.into();
+        self
+    }
+    pub fn spark(mut self, s: Vec<f64>) -> Self {
+        self.spark = s;
+        self
+    }
+}
+
+/// Responsive grid of KPI tiles (equal widths, no orphans).
+pub fn kpi_grid(ui: &mut egui::Ui, tiles: Vec<Kpi>) {
+    let gap = 10.0;
+    let w = ui.available_width();
+    let min_w = 168.0;
+    let cols = (((w + gap) / (min_w + gap)).floor() as usize).clamp(1, tiles.len().max(1));
+    let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
+    for row in tiles.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for t in row {
+                kpi_tile(ui, t, tile_w);
+            }
+        });
+        ui.add_space(gap - 6.0);
+    }
+}
+
+fn kpi_tile(ui: &mut egui::Ui, t: &Kpi, w: f32) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(10), theme::CARD, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    p.text(
+        rect.min + vec2(14.0, 12.0),
+        Align2::LEFT_TOP,
+        t.caption.to_uppercase(),
+        FontId::new(10.5, theme::semibold()),
+        theme::TEXT_3,
+    );
+    p.text(rect.min + vec2(14.0, 32.0), Align2::LEFT_TOP, &t.value, FontId::new(24.0, theme::semibold()), t.color);
+    if t.spark.len() >= 2 {
+        let sr = Rect::from_min_size(pos2(rect.right() - 82.0, rect.bottom() - 30.0), vec2(68.0, 18.0));
+        sparkline(p, sr, &t.spark, theme::ACCENT);
+    }
+    if !t.hint.is_empty() {
+        resp.on_hover_text(&t.hint);
+    }
+}
+
+/// Tiny line chart in `r`.
+pub fn sparkline(p: &egui::Painter, r: Rect, vals: &[f64], c: Color32) {
+    let n = vals.len().min(64);
+    let vals = &vals[vals.len() - n..];
+    let (lo, hi) = vals.iter().fold((f64::MAX, f64::MIN), |a, &v| (a.0.min(v), a.1.max(v)));
+    let span = (hi - lo).max(1e-9);
+    let pts: Vec<Pos2> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            pos2(
+                r.left() + r.width() * i as f32 / (n - 1).max(1) as f32,
+                r.bottom() - r.height() * ((v - lo) / span) as f32,
+            )
+        })
+        .collect();
+    let mut fillp = pts.clone();
+    fillp.push(r.right_bottom());
+    fillp.push(r.left_bottom());
+    p.add(Shape::line(pts, Stroke::new(1.5, c)));
+}
+
+// ------------------------------------------------------------------- charts
+/// Horizontal labelled bars normalised to the largest value (or `max`).
+pub fn bar_list(ui: &mut egui::Ui, items: &[(String, f64, Color32)], max: Option<f64>, fmt: &dyn Fn(f64) -> String) {
+    let maxv = max.unwrap_or_else(|| items.iter().map(|i| i.1).fold(0.0, f64::max)).max(1e-12);
+    let label_w = 140.0;
+    let value_w = 76.0;
+    for (name, v, c) in items {
+        let w = ui.available_width().max(label_w + value_w + 40.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(rect.expand2(vec2(4.0, 0.0)), CornerRadius::same(4), theme::RAISED);
+        }
+        p.text(rect.left_center(), Align2::LEFT_CENTER, name, FontId::proportional(12.5), theme::TEXT_2);
+        let track = Rect::from_min_max(
+            pos2(rect.left() + label_w, rect.top() + 6.0),
+            pos2(rect.right() - value_w, rect.bottom() - 6.0),
+        );
+        p.rect_filled(track, CornerRadius::same(4), theme::BG);
+        let frac = (v / maxv).clamp(0.0, 1.0) as f32;
+        if frac > 0.0 {
+            let fill = Rect::from_min_size(track.min, vec2((track.width() * frac).max(3.0), track.height()));
+            p.rect_filled(fill, CornerRadius::same(4), *c);
+        }
+        p.text(rect.right_center(), Align2::RIGHT_CENTER, fmt(*v), FontId::monospace(12.0), theme::TEXT);
+        resp.on_hover_text(format!("{name}: {}", fmt(*v)));
+    }
+}
+
+/// A stacked horizontal bar with labels inside wide segments and a legend grid.
+pub fn stacked_bar(ui: &mut egui::Ui, parts: &[(&str, f64, Color32)], help: Option<&[&str]>) {
+    let total: f64 = parts.iter().map(|p| p.1).sum::<f64>().max(1e-12);
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(6), theme::BG);
+    let mut x = rect.left();
+    let mut hover = String::new();
+    let n = parts.len();
+    for (i, (name, v, c)) in parts.iter().enumerate() {
+        let fw = (v / total) as f32 * rect.width();
+        if fw <= 0.0 {
+            continue;
+        }
+        let seg = Rect::from_min_max(pos2(x, rect.top()), pos2(x + fw, rect.bottom()));
+        let cr = CornerRadius {
+            nw: if i == 0 { 6 } else { 0 },
+            sw: if i == 0 { 6 } else { 0 },
+            ne: if i == n - 1 { 6 } else { 0 },
+            se: if i == n - 1 { 6 } else { 0 },
+        };
+        p.rect_filled(seg, cr, *c);
+        let pct = v / total * 100.0;
+        let font = FontId::new(11.5, theme::semibold());
+        if fw > 120.0 {
+            p.text(seg.center(), Align2::CENTER_CENTER, format!("{name}  {pct:.0}%"), font, theme::ON_LIGHT);
+        } else if fw > 36.0 {
+            p.text(seg.center(), Align2::CENTER_CENTER, format!("{pct:.0}%"), font, theme::ON_LIGHT);
+        }
+        hover.push_str(&format!("{name}: {pct:.1}%\n"));
+        x += fw;
+        if i + 1 < n {
+            p.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, theme::BG));
+        }
+    }
+    resp.on_hover_text(hover.trim_end().to_string());
+    ui.add_space(6.0);
+    let avail = ui.available_width();
+    let cols = if avail > 640.0 { 3 } else { 2 };
+    let item_w = (avail / cols as f32).floor();
+    for row in parts.chunks(cols).enumerate() {
+        let (ri, items) = row;
+        let (rr, _) = ui.allocate_exact_size(vec2(avail, 20.0), Sense::hover());
+        for (ci, (name, v, c)) in items.iter().enumerate() {
+            let i = ri * cols + ci;
+            let cell = Rect::from_min_size(pos2(rr.left() + ci as f32 * item_w, rr.top()), vec2(item_w - 12.0, 20.0));
+            let resp = ui.interact(cell, ui.scope_id().with(("legend", i)), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(
+                Rect::from_center_size(pos2(cell.left() + 5.0, cell.center().y), Vec2::splat(10.0)),
+                CornerRadius::same(3),
+                *c,
+            );
+            p.text(
+                pos2(cell.left() + 18.0, cell.center().y),
+                Align2::LEFT_CENTER,
+                *name,
+                FontId::proportional(12.5),
+                theme::TEXT_2,
+            );
+            p.text(
+                cell.right_center(),
+                Align2::RIGHT_CENTER,
+                format!("{:.1}%", v / total * 100.0),
+                FontId::monospace(12.0),
+                theme::TEXT,
+            );
+            if let Some(h) = help.and_then(|h| h.get(i)) {
+                resp.on_hover_text(*h);
+            }
+        }
+    }
+}
+
+/// A thin gauge 0..1 with caption.
+pub fn gauge(ui: &mut egui::Ui, caption: &str, frac: f64, color: Color32) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+    let p = ui.painter();
+    let label_w = 170.0;
+    p.text(rect.left_center(), Align2::LEFT_CENTER, caption, FontId::proportional(12.5), theme::TEXT_2);
+    let track = Rect::from_min_max(
+        pos2(rect.left() + label_w, rect.top() + 7.0),
+        pos2(rect.right() - 60.0, rect.bottom() - 7.0),
+    );
+    p.rect_filled(track, CornerRadius::same(4), theme::BG);
+    let f = Rect::from_min_size(track.min, vec2(track.width() * frac.clamp(0.0, 1.0) as f32, track.height()));
+    p.rect_filled(f, CornerRadius::same(4), color);
+    p.text(
+        rect.right_center(),
+        Align2::RIGHT_CENTER,
+        format!("{:.1}%", frac * 100.0),
+        FontId::monospace(12.0),
+        theme::TEXT,
+    );
+}
+
+// ------------------------------------------------------------------- format
+pub fn fmt_count(v: u64) -> String {
+    let f = v as f64;
+    if f >= 1e9 {
+        format!("{:.2}G", f / 1e9)
+    } else if f >= 1e6 {
+        format!("{:.2}M", f / 1e6)
+    } else if f >= 1e4 {
+        format!("{:.1}K", f / 1e3)
+    } else {
+        v.to_string()
+    }
+}
+
+/// Thousands separators: 8142109 -> "8,142,109".
+pub fn fmt_sep(v: u64) -> String {
+    let s = v.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Axis formatter: 1200000 -> "1.2M".
+pub fn fmt_axis(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1e9 {
+        format!("{:.1}G", v / 1e9)
+    } else if a >= 1e6 {
+        format!("{:.1}M", v / 1e6)
+    } else if a >= 1e3 {
+        format!("{:.0}K", v / 1e3)
+    } else {
+        format!("{v:.0}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn formatting() {
+        assert_eq!(fmt_sep(8142109), "8,142,109");
+        assert_eq!(fmt_sep(12), "12");
+        assert_eq!(fmt_sep(1000), "1,000");
+        assert_eq!(fmt_axis(1_200_000.0), "1.2M");
+        assert_eq!(fmt_count(12_345), "12.3K");
+    }
+}

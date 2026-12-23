@@ -1,0 +1,61 @@
+// reduce_shared.simt -- sum of n u32 values using a shared-memory tree.
+//
+// Each block loads up to 256 values into shared memory, reduces them with a
+// tree ("sequential addressing": thread t adds element t+s, s halves every
+// step) and thread 0 atomically adds the block's partial sum to *out.
+// Parameters:
+//   [0] in   device address of the input (u32)
+//   [1] out  device address of one u32 accumulator (must start at 0)
+//   [2] n    number of elements
+// Launch: grid = ceil(n / 256), block = 256 (shared memory is sized for it).
+// Things to observe:
+//   * bar.sync separates the steps; watch the "barrier" stall share.
+//   * Sequential addressing is bank-conflict free. Try the interleaved
+//     variant (thread t adds element t + s at index 2*s*t) and compare
+//     shared_bank_conflicts.
+//   * The `@!p2 bra SKIP` branch diverges once s < warp size; the assembler
+//     computes the reconvergence point (SKIP) automatically.
+
+.kernel reduce_shared
+.shared 1024                    // 256 threads * 4 bytes
+    ld.param r0, [0]            // in
+    ld.param r1, [1]            // out
+    ld.param r2, [2]            // n
+    mov r3, %tid.x
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mad.lo.u32 r6, r4, r5, r3   // global index i
+
+    mov r7, 0                   // value (0 if out of range)
+    setp.lt.u32 p0, r6, r2
+    @p0 shl r8, r6, 2
+    @p0 add r8, r8, r0
+    @p0 ld.global.u32 r7, [r8]
+
+    shl r9, r3, 2               // my shared slot = tid * 4
+    st.shared.u32 [r9], r7
+    bar.sync
+
+    shr r10, r5, 1              // s = ntid / 2
+LOOP:
+    setp.eq.u32 p1, r10, 0
+    @p1 bra DONE
+    setp.lt.u32 p2, r3, r10     // active if tid < s
+    @!p2 bra SKIP
+    add r11, r3, r10
+    shl r11, r11, 2
+    ld.shared.u32 r12, [r11]    // sdata[tid + s]
+    ld.shared.u32 r13, [r9]     // sdata[tid]
+    add r13, r13, r12
+    st.shared.u32 [r9], r13
+SKIP:
+    bar.sync
+    shr r10, r10, 1
+    bra LOOP
+
+DONE:
+    setp.ne.u32 p3, r3, 0
+    @p3 exit                    // only thread 0 continues
+    ld.shared.u32 r14, [0]
+    atom.global.add.u32 r15, [r1], r14
+    exit

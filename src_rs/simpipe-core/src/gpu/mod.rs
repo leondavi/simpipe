@@ -1,0 +1,158 @@
+//! Simpipe SIMT GPU: an open, NVIDIA-*like* (but not NVIDIA-exact) GPU
+//! model for research and teaching.
+//!
+//! * [`isa`]: the SIMT ISA (PTX-flavoured, 32-bit registers, predicates).
+//! * [`asm`]: assembler, CFG analysis (automatic reconvergence points) and
+//!   pretty printer.
+//! * [`config`]: [`GpuConfig`] and built-in presets.
+//! * [`sm`]: the cycle-level streaming-multiprocessor timing model.
+//! * [`stats`]: [`LaunchStats`] and the sampled timeline.
+//!
+//! ```
+//! use simpipe_core::gpu::{Gpu, preset};
+//! let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
+//! let k = Gpu::assemble("
+//!     .kernel fill
+//!     ld.param r0, [0]          // output pointer
+//!     mov r1, %tid.x
+//!     shl r2, r1, 2
+//!     add r2, r2, r0
+//!     st.global.u32 [r2], r1
+//! ").unwrap();
+//! let out = gpu.alloc(4 * 8);
+//! let stats = gpu.launch(&k, [1, 1, 1], [8, 1, 1], &[out as u32]).unwrap();
+//! assert_eq!(gpu.read_u32s(out, 8), (0..8).collect::<Vec<u32>>());
+//! assert!(stats.cycles > 0);
+//! ```
+
+pub mod asm;
+pub mod config;
+pub mod isa;
+pub mod sm;
+pub mod stats;
+
+#[cfg(test)]
+mod tests;
+
+pub use asm::{assemble, assemble_all, Kernel};
+pub use config::{preset, GpuConfig, PipeConfig, SchedPolicy, PRESETS};
+pub use stats::{LaunchStats, StallBreakdown, TimelineSample, UnitMix};
+
+use crate::mem::GuestMemory;
+use crate::types::{SimError, SimResult};
+
+/// Base of the device global address space (addresses are 32-bit).
+pub const GLOBAL_BASE: u64 = 0x1000_0000;
+/// Top of the device global address space.
+pub const GLOBAL_LIMIT: u64 = 0xF000_0000;
+const ALLOC_ALIGN: u64 = 256;
+
+/// A simulated GPU device: global memory plus the timing model.
+pub struct Gpu {
+    pub cfg: GpuConfig,
+    pub mem: GuestMemory,
+    alloc_top: u64,
+    allocations: Vec<(u64, u64)>,
+    /// Statistics of the most recent launch.
+    pub last_stats: Option<LaunchStats>,
+}
+
+impl Gpu {
+    pub fn new(cfg: GpuConfig) -> SimResult<Self> {
+        cfg.validate()?;
+        Ok(Gpu { cfg, mem: GuestMemory::new(), alloc_top: GLOBAL_BASE, allocations: Vec::new(), last_stats: None })
+    }
+
+    /// Create a device from a preset name.
+    pub fn from_preset(name: &str) -> SimResult<Self> {
+        let cfg = preset(name).ok_or_else(|| {
+            SimError::Config(format!("unknown GPU preset `{name}` (available: {})", PRESETS.join(", ")))
+        })?;
+        Self::new(cfg)
+    }
+
+    /// Assemble SIMT source into a kernel (first kernel in the source).
+    pub fn assemble(src: &str) -> SimResult<Kernel> {
+        asm::assemble(src)
+    }
+
+    /// Allocate `bytes` of zeroed global memory; returns the device address.
+    pub fn alloc(&mut self, bytes: u64) -> u64 {
+        let addr = self.alloc_top;
+        let size = bytes.max(1).div_ceil(ALLOC_ALIGN) * ALLOC_ALIGN;
+        assert!(addr + size <= GLOBAL_LIMIT, "device out of memory");
+        self.alloc_top += size;
+        self.allocations.push((addr, bytes));
+        // Explicitly zero (memory may be reused after `free_all`).
+        let zeros = vec![0u8; size as usize];
+        self.mem.write_bytes(addr, &zeros);
+        addr
+    }
+
+    /// Release every allocation.
+    pub fn free_all(&mut self) {
+        self.alloc_top = GLOBAL_BASE;
+        self.allocations.clear();
+    }
+
+    /// Live allocations as (address, requested bytes).
+    pub fn allocations(&self) -> &[(u64, u64)] {
+        &self.allocations
+    }
+
+    pub fn write(&mut self, addr: u64, data: &[u8]) {
+        self.mem.write_bytes(addr, data);
+    }
+
+    pub fn read(&mut self, addr: u64, out: &mut [u8]) {
+        self.mem.read_bytes(addr, out);
+    }
+
+    pub fn write_u32s(&mut self, addr: u64, v: &[u32]) {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.write(addr, &bytes);
+    }
+
+    pub fn write_i32s(&mut self, addr: u64, v: &[i32]) {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.write(addr, &bytes);
+    }
+
+    pub fn write_f32s(&mut self, addr: u64, v: &[f32]) {
+        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        self.write(addr, &bytes);
+    }
+
+    pub fn read_u32s(&mut self, addr: u64, n: usize) -> Vec<u32> {
+        let mut b = vec![0u8; n * 4];
+        self.read(addr, &mut b);
+        b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    pub fn read_i32s(&mut self, addr: u64, n: usize) -> Vec<i32> {
+        self.read_u32s(addr, n).into_iter().map(|v| v as i32).collect()
+    }
+
+    pub fn read_f32s(&mut self, addr: u64, n: usize) -> Vec<f32> {
+        self.read_u32s(addr, n).into_iter().map(f32::from_bits).collect()
+    }
+
+    /// Theoretical occupancy for a kernel and block size:
+    /// (blocks per SM, limiting resource, fraction of max warps).
+    pub fn occupancy(&self, k: &Kernel, block: [u32; 3]) -> SimResult<(u32, String, f64)> {
+        let tpb = block[0] * block[1] * block[2];
+        let (n, lim, _) = sm::occupancy(&self.cfg, k, tpb)?;
+        let wpb = tpb.div_ceil(self.cfg.warp_size);
+        Ok((n, lim.to_string(), (n * wpb) as f64 / self.cfg.max_warps_per_sm as f64))
+    }
+
+    /// Launch `k` on a `grid` of `block`-sized thread blocks. `params` are
+    /// the kernel's 32-bit parameters (read with `ld.param rN, [index]`);
+    /// pass device addresses as `addr as u32`. Caches start cold.
+    pub fn launch(&mut self, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> SimResult<LaunchStats> {
+        let eng = sm::Engine::new(&self.cfg, k, params, grid, block, &mut self.mem, &self.allocations)?;
+        let stats = eng.run()?;
+        self.last_stats = Some(stats.clone());
+        Ok(stats)
+    }
+}

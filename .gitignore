@@ -68,3 +68,15 @@ fastlane/test_output
 iOSInjectionProject/
 /.idea
 /src/__pycache__
+
+## Rust / Python build artifacts
+/target/
+**/*.rs.bk
+__pycache__/
+*.pyc
+*.so
+*.egg-info/
+.venv/
+/dist/
+*_results_*.csv
+/examples/*/build/

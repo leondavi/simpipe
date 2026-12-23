@@ -1,0 +1,28 @@
+// histogram_atomic.simt -- bins[data[i] % nbins] += 1 using global atomics.
+//
+// Parameters: [0] data (u32)  [1] bins (u32, zeroed)  [2] n  [3] nbins
+// Launch: grid = ceil(n / 256), block = 256.
+// Things to observe: lanes that hit the same bin are serialized at the L2
+// (see atomic_insts and the memory stall share). Fewer bins => more
+// contention. A common optimization is a per-block histogram in shared
+// memory (atom.shared.add) merged into global memory at the end.
+
+.kernel histogram_atomic
+    ld.param r0, [0]            // data
+    ld.param r1, [1]            // bins
+    ld.param r2, [2]            // n
+    ld.param r3, [3]            // nbins
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6
+    setp.ge.u32 p0, r7, r2
+    @p0 exit
+    shl r8, r7, 2
+    add r8, r8, r0
+    ld.global.u32 r9, [r8]
+    rem.u32 r10, r9, r3         // bin index
+    shl r10, r10, 2
+    add r10, r10, r1
+    atom.global.add.u32 r11, [r10], 1
+    exit

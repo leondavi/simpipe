@@ -1,0 +1,1283 @@
+//! Out-of-order superscalar core model.
+//!
+//! Pipeline: fetch (BTB/direction/RAS/indirect prediction, L1I, fetch
+//! blocks, taken-branch limits) → decode pipe (fixed latency) → rename /
+//! dispatch (ROB, unified issue queue, load/store queues, physical register
+//! pressure, serialization) → issue/select (oldest-first, functional-unit
+//! pools with latency/initiation interval) → execute (memory disambiguation
+//! with conservative / store-set / oracle policies, store-to-load
+//! forwarding, cache hierarchy) → commit (in order, store buffer drain).
+//!
+//! The model is functional-first: it consumes the correct-path micro-op
+//! stream. Branch mispredictions block fetch until the branch resolves
+//! (wrong-path instructions occupy no resources but their cycles are fully
+//! charged). Memory-order violations squash the offending load and every
+//! younger micro-op, which are then re-fetched exactly.
+//!
+//! Engine notes: the ROB is a power-of-two ring indexed by `id & mask`
+//! (commit and squash move nothing), operand wakeup is event-driven
+//! (producer → consumer lists, a wake heap and an age-ordered ready bitmap)
+//! and the load/store queues are indexed by address block, so the cost per
+//! cycle is independent of the window size.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
+
+use crate::bpred::{BranchUnit, Outcome};
+use crate::config::{MemDepPolicy, OooConfig};
+use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
+use crate::mem::guest::FastMap;
+use crate::mem::MemSystem;
+use crate::pipeview::PipeView;
+use crate::stats::{CoreStats, PcProfile, ThreadStats};
+use crate::types::*;
+
+const NONE: u64 = u64::MAX;
+const NOT_DONE: Cycle = Cycle::MAX;
+const NWAIT: usize = 6;
+
+#[derive(Clone)]
+struct FetchEntry {
+    uop: MicroOp,
+    fetch_cycle: Cycle,
+    ready: Cycle,
+    mispredicted: bool,
+}
+
+#[derive(Clone)]
+struct Entry {
+    uop: MicroOp,
+    id: u64,
+    issued: bool,
+    complete: Cycle,
+    stages: [Cycle; 6],
+    mispredicted: bool,
+    int_dsts: u8,
+    fp_dsts: u8,
+    /// Store id that forwarded to this load (NONE otherwise).
+    fwd_from: u64,
+    mem_lat: u32,
+    /// Unissued producers still to wake this entry.
+    pending: u8,
+    /// Max completion cycle of already-issued producers.
+    ready_at: Cycle,
+    waiters: [u64; NWAIT],
+    nwait: u8,
+}
+
+impl Entry {
+    fn empty() -> Self {
+        Entry {
+            uop: MicroOp::default(),
+            id: NONE,
+            issued: false,
+            complete: NOT_DONE,
+            stages: [0; 6],
+            mispredicted: false,
+            int_dsts: 0,
+            fp_dsts: 0,
+            fwd_from: NONE,
+            mem_lat: 0,
+            pending: 0,
+            ready_at: 0,
+            waiters: [0; NWAIT],
+            nwait: 0,
+        }
+    }
+}
+
+#[inline]
+fn blocks(m: MemInfo) -> std::ops::RangeInclusive<u64> {
+    (m.addr >> 3)..=((m.addr + m.size.max(1) as u64 - 1) >> 3)
+}
+
+/// Hashed buckets of uop ids keyed by 8-byte address block. Bucket vectors
+/// keep their capacity, so steady state performs no allocation. Collisions
+/// only add candidates (callers re-check real overlap).
+struct AddrIndex {
+    buckets: Vec<Vec<u64>>,
+    mask: usize,
+}
+
+impl AddrIndex {
+    fn new(buckets: usize) -> Self {
+        let b = buckets.next_power_of_two();
+        AddrIndex { buckets: (0..b).map(|_| Vec::new()).collect(), mask: b - 1 }
+    }
+    #[inline]
+    fn bucket(&self, blk: u64) -> usize {
+        ((blk ^ (blk >> 11)) as usize) & self.mask
+    }
+    #[inline]
+    fn add(&mut self, m: MemInfo, id: u64) {
+        for blk in blocks(m) {
+            let b = self.bucket(blk);
+            self.buckets[b].push(id);
+        }
+    }
+    #[inline]
+    fn remove(&mut self, m: MemInfo, id: u64) {
+        for blk in blocks(m) {
+            let b = self.bucket(blk);
+            let v = &mut self.buckets[b];
+            if let Some(p) = v.iter().position(|&x| x == id) {
+                v.swap_remove(p);
+            }
+        }
+    }
+    #[inline]
+    fn for_each(&self, m: MemInfo, mut f: impl FnMut(u64)) {
+        for blk in blocks(m) {
+            for &id in &self.buckets[self.bucket(blk)] {
+                f(id);
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_fp(r: ArchReg) -> bool {
+    (32..64).contains(&r)
+}
+
+/// Store-set memory dependence predictor (Chrysos & Emer).
+struct StoreSets {
+    ssit: Vec<u32>, // pc hash -> set id (0 = none)
+    next_id: u32,
+}
+
+impl StoreSets {
+    fn new() -> Self {
+        StoreSets { ssit: vec![0; 4096], next_id: 1 }
+    }
+    #[inline]
+    fn idx(pc: Addr) -> usize {
+        ((pc >> 1) ^ (pc >> 13)) as usize & 4095
+    }
+    #[inline]
+    fn set_of(&self, pc: Addr) -> u32 {
+        self.ssit[Self::idx(pc)]
+    }
+    fn train(&mut self, load_pc: Addr, store_pc: Addr) {
+        let (li, si) = (Self::idx(load_pc), Self::idx(store_pc));
+        let id = match (self.ssit[li], self.ssit[si]) {
+            (0, 0) => {
+                let id = self.next_id;
+                self.next_id = self.next_id % 1_000_000 + 1;
+                id
+            }
+            (0, s) => s,
+            (l, _) => l,
+        };
+        self.ssit[li] = id;
+        self.ssit[si] = id;
+    }
+}
+
+pub struct OooCore {
+    pub cfg: OooConfig,
+    pub core_id: u32,
+    pub thread: ThreadCtx,
+    pub ports: CoreMemPorts,
+    pub bpred: BranchUnit,
+    fus: FuTable,
+    fetch_q: VecDeque<FetchEntry>,
+    rob: Vec<Entry>,
+    mask: u64,
+    head_id: u64,
+    next_id: u64,
+    /// Age-ordered ready bitmap over ROB slots.
+    ready_bits: Vec<u64>,
+    ready_count: usize,
+    /// Entries whose operands become ready at a known future cycle.
+    wake_heap: BinaryHeap<Reverse<(Cycle, u64)>>,
+    /// Waiter overflow (producer, consumer) when an entry has > NWAIT consumers.
+    wait_overflow: Vec<(u64, u64)>,
+    /// Completion times of issued uops (for idle skipping).
+    completions: BinaryHeap<Reverse<Cycle>>,
+    iq_len: usize,
+    st_index: AddrIndex,
+    ld_index: AddrIndex,
+    unissued_stores: usize,
+    lq: VecDeque<u64>,
+    sq: VecDeque<u64>,
+    store_buf: VecDeque<Cycle>,
+    sb_last: Cycle,
+    rat: Vec<u64>,
+    int_inflight: u32,
+    fp_inflight: u32,
+    int_free: u32,
+    fp_free: u32,
+    /// Flags register sharing the physical entry of an integer result (x86).
+    flags_reg: ArchReg,
+    fetch_stall_until: Cycle,
+    fetch_waiting_mispredict: bool,
+    fetch_block_on: u64,
+    badspec_until: Cycle,
+    /// Dispatch-stall counter bumped in the last simulated cycle (0 = none),
+    /// replayed for skipped idle cycles.
+    last_stall: u8,
+    /// Original misprediction flags of replayed uops (front = next fetched).
+    replay_flags: std::collections::VecDeque<bool>,
+    last_backend_block: bool,
+    last_sb_full: bool,
+    last_line: u64,
+    /// Line an I-cache stall was waiting for, and when it arrives.
+    pending_line: (u64, Cycle),
+    serialize_inflight: u32,
+    store_sets: StoreSets,
+    pub pipeview: PipeView,
+    pub stats: CoreStats,
+    op_mix: [u64; OpClass::COUNT],
+    rob_occ_acc: u64,
+    iq_occ_acc: u64,
+    load_lat_acc: u64,
+    profile: Option<FastMap<Addr, (u64, u64)>>,
+    scratch: Vec<u64>,
+    pub last_commit: Cycle,
+    pub done: bool,
+}
+
+impl OooCore {
+    pub fn new(
+        core_id: u32,
+        cfg: OooConfig,
+        thread: ThreadCtx,
+        ports: CoreMemPorts,
+        bpred: BranchUnit,
+        pipeview_cap: usize,
+        profile: bool,
+    ) -> Self {
+        // Architectural registers reserved out of the physical files.
+        let int_free = cfg.int_phys_regs.saturating_sub(thread.fe.arch_int_regs()).max(1);
+        let fp_free = cfg.fp_phys_regs.saturating_sub(thread.fe.arch_fp_regs()).max(1);
+        let flags_reg = thread.fe.flags_reg().unwrap_or(REG_NONE);
+        let cap = (cfg.rob_size.max(2) as usize).next_power_of_two().max(64);
+        let idx_buckets = ((cfg.lq_size.max(cfg.sq_size) as usize) * 8).clamp(256, 1 << 16);
+        OooCore {
+            fus: FuTable::new(&cfg.fus),
+            fetch_q: VecDeque::with_capacity(cfg.fetch_buffer as usize + 16),
+            rob: vec![Entry::empty(); cap],
+            mask: cap as u64 - 1,
+            head_id: 0,
+            next_id: 0,
+            ready_bits: vec![0; cap.div_ceil(64)],
+            ready_count: 0,
+            wake_heap: BinaryHeap::with_capacity(cfg.iq_size as usize),
+            wait_overflow: Vec::new(),
+            completions: BinaryHeap::with_capacity(cfg.rob_size as usize),
+            iq_len: 0,
+            st_index: AddrIndex::new(idx_buckets),
+            ld_index: AddrIndex::new(idx_buckets),
+            unissued_stores: 0,
+            lq: VecDeque::with_capacity(cfg.lq_size as usize),
+            sq: VecDeque::with_capacity(cfg.sq_size as usize),
+            store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
+            sb_last: 0,
+            rat: vec![NONE; MAX_ARCH_REGS],
+            int_inflight: 0,
+            fp_inflight: 0,
+            int_free,
+            fp_free,
+            flags_reg,
+            fetch_stall_until: 0,
+            fetch_waiting_mispredict: false,
+            fetch_block_on: NONE,
+            badspec_until: 0,
+            last_stall: 0,
+            replay_flags: Default::default(),
+            last_backend_block: false,
+            last_sb_full: false,
+            last_line: u64::MAX,
+            pending_line: (u64::MAX, 0),
+            serialize_inflight: 0,
+            store_sets: StoreSets::new(),
+            pipeview: PipeView::new(pipeview_cap),
+            stats: CoreStats { core: core_id, model: "ooo".into(), ..Default::default() },
+            op_mix: [0; OpClass::COUNT],
+            rob_occ_acc: 0,
+            iq_occ_acc: 0,
+            load_lat_acc: 0,
+            profile: if profile { Some(Default::default()) } else { None },
+            scratch: Vec::with_capacity(256),
+            last_commit: 0,
+            done: false,
+            core_id,
+            cfg,
+            thread,
+            ports,
+            bpred,
+        }
+    }
+
+    #[inline(always)]
+    fn entry(&self, id: u64) -> &Entry {
+        &self.rob[(id & self.mask) as usize]
+    }
+    #[inline(always)]
+    fn entry_mut(&mut self, id: u64) -> &mut Entry {
+        let m = self.mask;
+        &mut self.rob[(id & m) as usize]
+    }
+    #[inline(always)]
+    fn in_rob(&self, id: u64) -> bool {
+        id >= self.head_id && id < self.next_id
+    }
+    #[inline]
+    pub fn rob_len(&self) -> usize {
+        (self.next_id - self.head_id) as usize
+    }
+
+    #[inline]
+    fn set_ready(&mut self, id: u64) {
+        let s = (id & self.mask) as usize;
+        let w = &mut self.ready_bits[s >> 6];
+        let bit = 1u64 << (s & 63);
+        if *w & bit == 0 {
+            *w |= bit;
+            self.ready_count += 1;
+        }
+    }
+    #[inline]
+    fn clear_ready(&mut self, id: u64) {
+        let s = (id & self.mask) as usize;
+        let w = &mut self.ready_bits[s >> 6];
+        let bit = 1u64 << (s & 63);
+        if *w & bit != 0 {
+            *w &= !bit;
+            self.ready_count -= 1;
+        }
+    }
+
+    /// Ready entries in age order (bounded by `max`).
+    fn ready_in_age_order(&self, out: &mut Vec<u64>, max: usize) {
+        out.clear();
+        if self.ready_count == 0 {
+            return;
+        }
+        let cap = self.rob.len();
+        let head = (self.head_id & self.mask) as usize;
+        let len = self.rob_len();
+        let mut found = 0;
+        let mut off = 0usize;
+        while off < len && found < self.ready_count && out.len() < max {
+            let slot = (head + off) & (cap - 1);
+            let word = self.ready_bits[slot >> 6] >> (slot & 63);
+            if word == 0 {
+                // Skip to the next word boundary.
+                off += 64 - (slot & 63);
+                continue;
+            }
+            let tz = word.trailing_zeros() as usize;
+            off += tz;
+            if off >= len {
+                break;
+            }
+            out.push(self.head_id + off as u64);
+            found += 1;
+            off += 1;
+        }
+    }
+
+    // ------------------------------------------------------------- commit
+    fn commit(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
+        let mut n = 0;
+        let mut sb_full = false;
+        while let Some(&t) = self.store_buf.front() {
+            if t <= now {
+                self.store_buf.pop_front();
+            } else {
+                break;
+            }
+        }
+        while n < self.cfg.commit_width as usize && self.head_id < self.next_id {
+            let id = self.head_id;
+            let (issued, complete, is_store) = {
+                let e = self.entry(id);
+                (e.issued, e.complete, e.uop.is_store())
+            };
+            if !issued || complete > now {
+                break;
+            }
+            if is_store {
+                if self.store_buf.len() >= self.cfg.store_buffer.max(1) as usize {
+                    sb_full = true;
+                    self.stats.stalls.store_buffer_full += 1;
+                    break;
+                }
+                let e = self.entry(id);
+                let m = e.uop.mem.unwrap_or(MemInfo { addr: 0, size: 8 });
+                let pc = e.uop.pc;
+                let start = now.max(self.sb_last + 1);
+                self.sb_last = start;
+                let done = self.ports.store(mem, m.addr, pc, start);
+                self.store_buf.push_back(done);
+            }
+            self.head_id += 1;
+            let e = &self.rob[(id & self.mask) as usize];
+            let uop = e.uop;
+            if uop.is_load() {
+                self.lq.pop_front();
+                if let Some(m) = uop.mem {
+                    self.ld_index.remove(m, id);
+                }
+                // Counted at commit so squashed executions are excluded.
+                self.stats.loads += 1;
+                self.load_lat_acc += e.mem_lat as u64;
+            }
+            if uop.is_store() {
+                self.stats.stores += 1;
+                self.sq.pop_front();
+                if let Some(m) = uop.mem {
+                    self.st_index.remove(m, id);
+                }
+            }
+            self.int_inflight -= e.int_dsts as u32;
+            self.fp_inflight -= e.fp_dsts as u32;
+            if uop.serialize {
+                self.serialize_inflight -= 1;
+            }
+            self.stats.uops += 1;
+            if uop.last_uop {
+                self.stats.insts += 1;
+            }
+            self.op_mix[uop.class.idx()] += 1;
+            if let Some(p) = self.profile.as_mut() {
+                if uop.first_uop() {
+                    p.entry(uop.pc).or_default().0 += 1;
+                }
+            }
+            if self.pipeview.enabled() {
+                let e = &self.rob[(id & self.mask) as usize];
+                let mut st = e.stages;
+                st[5] = now;
+                let (mp, ml) = (e.mispredicted, e.mem_lat);
+                self.pipeview.push(id, self.thread.tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
+            }
+            n += 1;
+        }
+        if n > 0 {
+            self.last_commit = now;
+        } else if self.head_id < self.next_id {
+            if let Some(p) = self.profile.as_mut() {
+                let pc = self.rob[(self.head_id & self.mask) as usize].uop.pc;
+                p.entry(pc).or_default().1 += 1;
+            }
+        }
+        (n, sb_full)
+    }
+
+    // -------------------------------------------------------------- issue
+    /// Wake the consumers of `id`, which completes at `complete`.
+    fn wake_consumers(&mut self, id: u64, complete: Cycle) {
+        let (ws, n) = {
+            let e = self.entry(id);
+            (e.waiters, e.nwait as usize)
+        };
+        let wake = |me: &mut Self, w: u64| {
+            if !me.in_rob(w) {
+                return;
+            }
+            let c = me.entry_mut(w);
+            c.pending -= 1;
+            c.ready_at = c.ready_at.max(complete);
+            if c.pending == 0 {
+                let r = c.ready_at;
+                me.wake_heap.push(Reverse((r, w)));
+            }
+        };
+        for &w in &ws[..n] {
+            wake(self, w);
+        }
+        if !self.wait_overflow.is_empty() {
+            let mut i = 0;
+            while i < self.wait_overflow.len() {
+                if self.wait_overflow[i].0 == id {
+                    let (_, w) = self.wait_overflow.swap_remove(i);
+                    wake(self, w);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    fn issue(&mut self, now: Cycle, mem: &mut MemSystem, scratch: &mut Vec<u64>) -> usize {
+        while let Some(&Reverse((t, id))) = self.wake_heap.peek() {
+            if t > now {
+                break;
+            }
+            self.wake_heap.pop();
+            if self.in_rob(id) && !self.entry(id).issued {
+                self.set_ready(id);
+            }
+        }
+        if self.ready_count == 0 {
+            return 0;
+        }
+        let width = self.cfg.issue_width as usize;
+        // Examine at most a bounded number of ready candidates per cycle
+        // (select logic scans oldest-first).
+        // Select examines every ready entry (oldest first) up to the IQ size.
+        self.ready_in_age_order(scratch, self.cfg.iq_size as usize + width);
+        let mut issued = 0;
+        let mut violation: Option<(u64, Cycle)> = None;
+        for &id in scratch.iter() {
+            if issued >= width {
+                break;
+            }
+            let (class, serialize, is_load) = {
+                let e = self.entry(id);
+                (e.uop.class, e.uop.serialize, e.uop.is_load())
+            };
+            if (serialize || class == OpClass::Atomic) && id != self.head_id {
+                continue;
+            }
+            let mut fwd = NONE;
+            if is_load && class != OpClass::Atomic {
+                match self.disambiguate(id) {
+                    Some(f) => fwd = f,
+                    None => continue,
+                }
+            }
+            let Some(lat) = self.fus.try_issue(class, now) else { continue };
+            let uop = self.entry(id).uop;
+            let complete = match class {
+                OpClass::Load => {
+                    let m = uop.mem.unwrap();
+                    if fwd != NONE {
+                        self.stats.store_forwards += 1;
+                        // Forwarding from the store queue takes about as long as
+                        // an L1 hit, and cannot finish before the store data
+                        // exists.
+                        let sc = self.entry(fwd).complete;
+                        (now + lat as u64 + self.cfg.store_forward_latency as u64).max(sc + 1)
+                    } else {
+                        self.ports.load(mem, m.addr, uop.pc, now + lat as u64)
+                    }
+                }
+                OpClass::Atomic => {
+                    // An AMO also writes memory: younger loads that bypassed
+                    // it are memory-order violations.
+                    if let Some(v) = self.check_violation(id) {
+                        if violation.map(|(vid, _)| v < vid).unwrap_or(true) {
+                            violation = Some((v, now + lat as u64));
+                        }
+                    }
+                    let m = uop.mem.unwrap();
+                    self.ports.load(mem, m.addr, uop.pc, now + lat as u64) + 1
+                }
+                OpClass::Store => {
+                    // Address now known: detect younger loads that already
+                    // executed with stale data.
+                    if let Some(v) = self.check_violation(id) {
+                        if violation.map(|(vid, _)| v < vid).unwrap_or(true) {
+                            violation = Some((v, now + lat as u64));
+                        }
+                    }
+                    now + lat as u64
+                }
+                _ => now + lat as u64,
+            };
+            let e = self.entry_mut(id);
+            e.issued = true;
+            e.complete = complete;
+            e.stages[3] = now;
+            e.stages[4] = complete;
+            if is_load {
+                e.fwd_from = fwd;
+                e.mem_lat = (complete - now) as u32;
+                if let Some(m) = uop.mem {
+                    self.ld_index.add(m, id);
+                }
+            }
+            if uop.is_store() {
+                self.unissued_stores -= 1;
+            }
+            self.clear_ready(id);
+            self.completions.push(Reverse(complete));
+            self.wake_consumers(id, complete);
+            issued += 1;
+        }
+        self.iq_len -= issued;
+        if let Some((load_id, when)) = violation {
+            self.squash_from(load_id, when + self.cfg.mispredict_penalty as u64);
+            self.stats.stalls.memory_order_violations += 1;
+        }
+        issued
+    }
+
+    /// Decide whether a load may issue. `Some(store)` forwards from that
+    /// store, `Some(NONE)` reads the cache, `None` must wait.
+    fn disambiguate(&self, load_id: u64) -> Option<u64> {
+        let le = self.entry(load_id);
+        let lm = le.uop.mem.unwrap();
+        if self.unissued_stores > 0 {
+            match self.cfg.mem_dep {
+                MemDepPolicy::Conservative => {
+                    if self.sq.iter().take_while(|&&s| s < load_id).any(|&s| !self.entry(s).issued) {
+                        return None;
+                    }
+                }
+                MemDepPolicy::StoreSets => {
+                    let lset = self.store_sets.set_of(le.uop.pc);
+                    if lset != 0
+                        && self.sq.iter().take_while(|&&s| s < load_id).any(|&s| {
+                            let e = self.entry(s);
+                            !e.issued && self.store_sets.set_of(e.uop.pc) == lset
+                        })
+                    {
+                        return None;
+                    }
+                }
+                MemDepPolicy::Oracle => {}
+            }
+        }
+        // Youngest older store whose bytes overlap the load.
+        let mut youngest = NONE;
+        self.st_index.for_each(lm, |sid| {
+            if sid < load_id && self.in_rob(sid) && (youngest == NONE || sid > youngest) {
+                let sm = self.entry(sid).uop.mem.unwrap();
+                if overlaps(sm.addr, sm.size, lm.addr, lm.size) {
+                    youngest = sid;
+                }
+            }
+        });
+        if youngest == NONE {
+            return Some(NONE);
+        }
+        let s = self.entry(youngest);
+        if !s.issued {
+            return match self.cfg.mem_dep {
+                MemDepPolicy::Oracle | MemDepPolicy::Conservative => None,
+                // Speculate past it; a violation is detected when it resolves.
+                MemDepPolicy::StoreSets => Some(NONE),
+            };
+        }
+        let sm = s.uop.mem.unwrap();
+        if covers(sm.addr, sm.size, lm.addr, lm.size) {
+            Some(youngest)
+        } else {
+            // Partial overlap: wait for the store to drain.
+            None
+        }
+    }
+
+    /// A store just resolved its address: find the oldest younger load that
+    /// already executed without seeing it.
+    fn check_violation(&mut self, store_id: u64) -> Option<u64> {
+        if self.cfg.mem_dep != MemDepPolicy::StoreSets {
+            return None;
+        }
+        let s = self.entry(store_id);
+        let sm = s.uop.mem.unwrap();
+        let spc = s.uop.pc;
+        let mut oldest = NONE;
+        self.ld_index.for_each(sm, |lid| {
+            if lid > store_id && lid < oldest && self.in_rob(lid) {
+                let l = self.entry(lid);
+                let lm = l.uop.mem.unwrap();
+                if l.issued
+                    && overlaps(sm.addr, sm.size, lm.addr, lm.size)
+                    && (l.fwd_from == NONE || l.fwd_from < store_id)
+                {
+                    oldest = lid;
+                }
+            }
+        });
+        if oldest == NONE {
+            return None;
+        }
+        let lpc = self.entry(oldest).uop.pc;
+        self.store_sets.train(lpc, spc);
+        Some(oldest)
+    }
+
+    /// Squash `from_id` and everything younger; re-fetch them at `resume`.
+    fn squash_from(&mut self, from_id: u64, resume: Cycle) {
+        let mut replay: Vec<MicroOp> = Vec::with_capacity((self.next_id - from_id) as usize + self.fetch_q.len());
+        let mut flags: Vec<bool> = Vec::with_capacity(replay.capacity());
+        let n = self.next_id - from_id;
+        for id in from_id..self.next_id {
+            let e = self.rob[(id & self.mask) as usize].clone();
+            if let Some(m) = e.uop.mem {
+                if e.uop.is_store() {
+                    self.st_index.remove(m, id);
+                    if !e.issued {
+                        self.unissued_stores -= 1;
+                    }
+                }
+                if e.uop.is_load() && e.issued {
+                    self.ld_index.remove(m, id);
+                }
+            }
+            if !e.issued {
+                self.iq_len -= 1;
+            }
+            self.clear_ready(id);
+            self.int_inflight -= e.int_dsts as u32;
+            self.fp_inflight -= e.fp_dsts as u32;
+            if e.uop.serialize {
+                self.serialize_inflight -= 1;
+            }
+            if self.pipeview.enabled() {
+                let mut st = e.stages;
+                st[5] = resume;
+                self.pipeview.push(
+                    id,
+                    self.thread.tid,
+                    e.uop.seq,
+                    e.uop.pc,
+                    e.uop.uop_idx,
+                    e.uop.class,
+                    st,
+                    true,
+                    e.mispredicted,
+                    e.mem_lat,
+                );
+            }
+            replay.push(e.uop);
+            flags.push(e.mispredicted);
+        }
+        for f in self.fetch_q.drain(..) {
+            replay.push(f.uop);
+            flags.push(f.mispredicted);
+        }
+        // Replayed uops keep their original prediction outcome: the predictor
+        // already saw them and must not be trained (or the RAS updated) twice.
+        let mut rf: std::collections::VecDeque<bool> = flags.into();
+        rf.extend(self.replay_flags.drain(..));
+        self.replay_flags = rf;
+        self.stats.squashed_uops += n;
+        self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(n);
+        self.stats.topdown.bad_speculation += n;
+        let heap = std::mem::take(&mut self.wake_heap);
+        self.wake_heap = heap.into_iter().filter(|r| r.0 .1 < from_id).collect();
+        self.wait_overflow.retain(|&(p, c)| p < from_id && c < from_id);
+        self.lq.retain(|&id| id < from_id);
+        self.sq.retain(|&id| id < from_id);
+        self.next_id = from_id;
+        self.rat.fill(NONE);
+        for id in self.head_id..self.next_id {
+            let e = &mut self.rob[(id & self.mask) as usize];
+            let mut k = 0;
+            for j in 0..e.nwait as usize {
+                if e.waiters[j] < from_id {
+                    e.waiters[k] = e.waiters[j];
+                    k += 1;
+                }
+            }
+            e.nwait = k as u8;
+            for d in e.uop.dsts {
+                if d != REG_NONE {
+                    self.rat[d as usize] = id;
+                }
+            }
+        }
+        if self.fetch_block_on != NONE && self.fetch_block_on >= from_id {
+            self.fetch_block_on = NONE;
+        }
+        self.fetch_waiting_mispredict = false;
+        self.thread.replay(replay.into_iter());
+        self.fetch_stall_until = self.fetch_stall_until.max(resume);
+        self.badspec_until = self.badspec_until.max(resume + self.cfg.frontend_latency as u64);
+        self.last_line = u64::MAX;
+        self.pending_line = (u64::MAX, 0);
+    }
+
+    // ------------------------------------------------------------- rename
+    /// Returns (dispatched, blocked by a backend resource).
+    fn rename(&mut self, now: Cycle) -> (usize, bool) {
+        let mut n = 0;
+        let mut backend_block = false;
+        while n < self.cfg.rename_width as usize {
+            let Some(f) = self.fetch_q.front() else { break };
+            if f.ready > now {
+                break;
+            }
+            let u = f.uop;
+            let st = &mut self.stats.stalls;
+            let rob_len = (self.next_id - self.head_id) as usize;
+            // Serializing ops wait for an empty window; fences also wait for
+            // the store buffer to drain.
+            let fence_wait = u.class == OpClass::Fence && !self.store_buf.is_empty();
+            if self.serialize_inflight > 0 || (u.serialize && rob_len > 0) || fence_wait {
+                st.serialize += 1;
+                self.last_stall = 1;
+                backend_block = true;
+                break;
+            }
+            if rob_len >= self.cfg.rob_size as usize {
+                st.rob_full += 1;
+                self.last_stall = 2;
+                backend_block = true;
+                break;
+            }
+            if self.iq_len >= self.cfg.iq_size as usize {
+                st.iq_full += 1;
+                self.last_stall = 3;
+                backend_block = true;
+                break;
+            }
+            if u.is_load() && self.lq.len() >= self.cfg.lq_size as usize {
+                st.lq_full += 1;
+                self.last_stall = 4;
+                backend_block = true;
+                break;
+            }
+            // Committed ("senior") stores keep their SQ entry until they drain
+            // from the store buffer.
+            if u.is_store() && self.sq.len() + self.store_buf.len() >= self.cfg.sq_size as usize {
+                st.sq_full += 1;
+                self.last_stall = 5;
+                backend_block = true;
+                break;
+            }
+            let (mut ni, mut nf) = (0u8, 0u8);
+            let mut flags_only = false;
+            for d in u.dst_iter() {
+                if is_fp(d) {
+                    nf += 1
+                } else if d == self.flags_reg {
+                    flags_only = true;
+                } else {
+                    ni += 1
+                }
+            }
+            // Flags live in the result's physical entry; a flags-only writer
+            // (cmp/test) still needs one.
+            if flags_only && ni == 0 {
+                ni = 1;
+            }
+            if self.int_inflight + ni as u32 > self.int_free {
+                st.int_regs_full += 1;
+                self.last_stall = 6;
+                backend_block = true;
+                break;
+            }
+            if self.fp_inflight + nf as u32 > self.fp_free {
+                st.fp_regs_full += 1;
+                self.last_stall = 7;
+                backend_block = true;
+                break;
+            }
+            let f = self.fetch_q.pop_front().unwrap();
+            let id = self.next_id;
+            self.next_id += 1;
+            // Link to producers.
+            let mut pending = 0u8;
+            let mut ready_at: Cycle = 0;
+            let mut seen = [NONE; 3];
+            for (k, r) in u.srcs.iter().enumerate() {
+                if *r == REG_NONE {
+                    continue;
+                }
+                let p = self.rat[*r as usize];
+                if p == NONE || p < self.head_id || seen[..k].contains(&p) {
+                    continue;
+                }
+                seen[k] = p;
+                let pe = self.entry_mut(p);
+                if pe.issued {
+                    ready_at = ready_at.max(pe.complete);
+                } else {
+                    pending += 1;
+                    if (pe.nwait as usize) < NWAIT {
+                        pe.waiters[pe.nwait as usize] = id;
+                        pe.nwait += 1;
+                    } else {
+                        self.wait_overflow.push((p, id));
+                    }
+                }
+            }
+            for d in u.dst_iter() {
+                self.rat[d as usize] = id;
+            }
+            self.int_inflight += ni as u32;
+            self.fp_inflight += nf as u32;
+            if u.serialize {
+                self.serialize_inflight += 1;
+            }
+            let decode = (f.fetch_cycle + 1).min(now);
+            let is_nop = u.class == OpClass::Nop;
+            {
+                let e = self.entry_mut(id);
+                e.uop = u;
+                e.id = id;
+                e.issued = is_nop;
+                e.complete = if is_nop { now + 1 } else { NOT_DONE };
+                e.stages =
+                    [f.fetch_cycle, decode, now, if is_nop { now } else { 0 }, if is_nop { now + 1 } else { 0 }, 0];
+                e.mispredicted = f.mispredicted;
+                e.int_dsts = ni;
+                e.fp_dsts = nf;
+                e.fwd_from = NONE;
+                e.mem_lat = 0;
+                e.pending = pending;
+                e.ready_at = ready_at;
+                e.nwait = 0;
+            }
+            if is_nop {
+                self.completions.push(Reverse(now + 1));
+            } else {
+                self.iq_len += 1;
+                if pending == 0 {
+                    self.wake_heap.push(Reverse((ready_at.max(now), id)));
+                }
+            }
+            if u.is_load() {
+                self.lq.push_back(id);
+            }
+            if u.is_store() {
+                self.sq.push_back(id);
+                if let Some(m) = u.mem {
+                    self.st_index.add(m, id);
+                }
+                self.unissued_stores += 1;
+            }
+            if f.mispredicted {
+                self.fetch_block_on = id;
+            }
+            n += 1;
+        }
+        (n, backend_block)
+    }
+
+    // -------------------------------------------------------------- fetch
+    fn fetch(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        // Resolve a pending misprediction once the branch has executed.
+        if self.fetch_block_on != NONE {
+            let id = self.fetch_block_on;
+            if self.in_rob(id) {
+                let e = self.entry(id);
+                if e.issued {
+                    let resume = e.complete + self.cfg.mispredict_penalty as u64;
+                    self.fetch_stall_until = resume;
+                    self.badspec_until = resume + self.cfg.frontend_latency as u64;
+                    self.fetch_block_on = NONE;
+                    self.fetch_waiting_mispredict = false;
+                    self.last_line = u64::MAX;
+                }
+            } else {
+                self.fetch_block_on = NONE;
+                self.fetch_waiting_mispredict = false;
+            }
+        }
+        if self.fetch_waiting_mispredict || self.fetch_block_on != NONE || now < self.fetch_stall_until {
+            return 0;
+        }
+        let block_bytes = self.cfg.fetch_block_bytes.max(4) as u64;
+        let line_shift = 6;
+        let mut macros = 0;
+        let mut uops = 0;
+        let mut blocks = 0u32;
+        let mut cur_block = u64::MAX;
+        let ready = now + self.cfg.frontend_latency as u64;
+        while macros < self.cfg.fetch_width as usize {
+            if self.fetch_q.len() >= self.cfg.fetch_buffer as usize {
+                break;
+            }
+            let Some(u) = self.thread.peek() else { break };
+            let pc = u.pc;
+            if u.first_uop() {
+                let blk = pc / block_bytes;
+                if blk != cur_block {
+                    blocks += 1;
+                    if blocks > self.cfg.max_taken_per_cycle.max(1) {
+                        break;
+                    }
+                    cur_block = blk;
+                }
+                let line = pc >> line_shift;
+                if line != self.last_line {
+                    if line == self.pending_line.0 && now >= self.pending_line.1 {
+                        // The line we stalled on has arrived.
+                        self.pending_line = (u64::MAX, 0);
+                    } else {
+                        let t = self.ports.fetch(mem, pc, now);
+                        let hit_t = now + self.ports.l1i_latency as u64;
+                        if t > hit_t {
+                            let resume = t - self.ports.l1i_latency as u64;
+                            self.fetch_stall_until = resume;
+                            self.pending_line = (line, resume);
+                            self.stats.stalls.icache_stall += t - hit_t;
+                            break;
+                        }
+                    }
+                    self.last_line = line;
+                }
+            }
+            // Fetch the whole macro-instruction (all of its uops).
+            let mut stop = false;
+            loop {
+                let u = self.thread.pop().unwrap();
+                let mut mispredicted = false;
+                let replayed = self.replay_flags.pop_front();
+                if let Some(b) = u.branch {
+                    if u.class.is_ctrl() {
+                        let o = match replayed {
+                            Some(true) => Outcome::Mispredict,
+                            Some(false) => Outcome::Correct,
+                            None => {
+                                let o = self.bpred.predict_and_train(u.pc, &b);
+                                if b.kind.is_call() {
+                                    self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
+                                }
+                                o
+                            }
+                        };
+                        match o {
+                            Outcome::Mispredict => {
+                                mispredicted = true;
+                                self.fetch_waiting_mispredict = true;
+                                stop = true;
+                            }
+                            Outcome::DecodeRedirect => {
+                                self.fetch_stall_until = now + 1 + self.cfg.decode_redirect_penalty as u64;
+                                stop = true;
+                            }
+                            Outcome::Correct => {
+                                if b.taken {
+                                    cur_block = u64::MAX;
+                                }
+                            }
+                        }
+                    }
+                }
+                let last = u.last_uop;
+                self.fetch_q.push_back(FetchEntry { uop: u, fetch_cycle: now, ready, mispredicted });
+                uops += 1;
+                if last {
+                    break;
+                }
+                match self.thread.peek() {
+                    Some(n) if !n.first_uop() => continue,
+                    _ => break,
+                }
+            }
+            macros += 1;
+            if stop {
+                break;
+            }
+        }
+        uops
+    }
+
+    /// Re-activate a core that drained because its stream hit a limit.
+    pub fn resume(&mut self) {
+        self.done = false;
+        self.last_line = u64::MAX;
+    }
+
+    /// Simulate one cycle. Returns true if any stage made progress.
+    pub fn tick(&mut self, now: Cycle, mem: &mut MemSystem) -> bool {
+        if self.done {
+            return false;
+        }
+        self.last_stall = 0;
+        let (committed, sb_full) = self.commit(now, mem);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let issued = self.issue(now, mem, &mut scratch);
+        self.scratch = scratch;
+        let (renamed, backend_block) = self.rename(now);
+        let fetched = self.fetch(now, mem);
+        self.account(now, renamed, backend_block, sb_full, 1);
+        self.last_backend_block = backend_block;
+        self.last_sb_full = sb_full;
+        if self.head_id == self.next_id
+            && self.fetch_q.is_empty()
+            && self.store_buf.is_empty()
+            && self.thread.finished()
+        {
+            self.done = true;
+            self.stats.cycles = now + 1;
+        }
+        committed + issued + renamed + fetched > 0
+    }
+
+    /// Top-down slot accounting for `k` identical cycles.
+    fn account(&mut self, now: Cycle, renamed: usize, backend_block: bool, sb_full: bool, k: u64) {
+        let w = self.cfg.rename_width as u64;
+        let rob_len = self.rob_len() as u64;
+        let head_mem = rob_len > 0 && {
+            let e = self.entry(self.head_id);
+            e.uop.class.is_mem() && e.complete > now
+        };
+        let td = &mut self.stats.topdown;
+        td.slots += w * k;
+        td.retiring += renamed as u64 * k;
+        let lost = (w - renamed as u64) * k;
+        if lost > 0 {
+            if backend_block || sb_full {
+                if head_mem || sb_full {
+                    td.backend_memory += lost;
+                } else {
+                    td.backend_core += lost;
+                }
+            } else if self.fetch_waiting_mispredict || self.fetch_block_on != NONE || now < self.badspec_until {
+                td.bad_speculation += lost;
+                self.stats.stalls.mispredict_recovery += k;
+            } else {
+                td.frontend_bound += lost;
+                self.stats.stalls.fetch_empty += k;
+            }
+        }
+        self.rob_occ_acc += rob_len * k;
+        self.iq_occ_acc += self.iq_len as u64 * k;
+    }
+
+    /// Earliest future cycle at which something can change (for idle skipping).
+    pub fn next_event(&mut self, now: Cycle) -> Cycle {
+        let mut t = Cycle::MAX;
+        if self.fetch_stall_until > now {
+            t = t.min(self.fetch_stall_until);
+        }
+        // The top-down classification changes when the recovery window ends.
+        if self.badspec_until > now {
+            t = t.min(self.badspec_until);
+        }
+        if let Some(f) = self.fetch_q.front() {
+            if f.ready > now {
+                t = t.min(f.ready);
+            }
+        }
+        while let Some(&Reverse(c)) = self.completions.peek() {
+            if c <= now {
+                self.completions.pop();
+            } else {
+                t = t.min(c);
+                break;
+            }
+        }
+        if let Some(&Reverse((c, _))) = self.wake_heap.peek() {
+            t = t.min(c.max(now + 1));
+        }
+        if let Some(&s) = self.store_buf.front() {
+            if s > now {
+                t = t.min(s);
+            }
+        }
+        if self.ready_count > 0 {
+            for c in [OpClass::IntDiv, OpClass::FpDiv, OpClass::FpSqrt] {
+                let f = self.fus.next_free(c);
+                if f > now {
+                    t = t.min(f);
+                }
+            }
+        }
+        if t == Cycle::MAX {
+            now + 1
+        } else {
+            t
+        }
+    }
+
+    /// Account for `k` skipped idle cycles starting after `now`.
+    pub fn skip_idle(&mut self, now: Cycle, k: u64) {
+        if k == 0 || self.done {
+            return;
+        }
+        // Nothing changes during skipped cycles, so each one repeats exactly
+        // what the last simulated cycle recorded.
+        self.account(now, 0, self.last_backend_block, self.last_sb_full, k);
+        if self.last_sb_full {
+            self.stats.stalls.store_buffer_full += k;
+        }
+        let st = &mut self.stats.stalls;
+        match self.last_stall {
+            1 => st.serialize += k,
+            2 => st.rob_full += k,
+            3 => st.iq_full += k,
+            4 => st.lq_full += k,
+            5 => st.sq_full += k,
+            6 => st.int_regs_full += k,
+            7 => st.fp_regs_full += k,
+            _ => {}
+        }
+        if self.head_id < self.next_id {
+            if let Some(p) = self.profile.as_mut() {
+                let pc = self.rob[(self.head_id & self.mask) as usize].uop.pc;
+                p.entry(pc).or_default().1 += k;
+            }
+        }
+    }
+
+    pub fn finalize(&mut self, cycles: Cycle) -> CoreStats {
+        let mut s = self.stats.clone();
+        if s.cycles == 0 {
+            s.cycles = cycles;
+        }
+        s.bpred = self.bpred.stats.clone();
+        s.op_mix = OpClass::ALL
+            .iter()
+            .filter(|c| self.op_mix[c.idx()] > 0)
+            .map(|c| (c.name().to_string(), self.op_mix[c.idx()]))
+            .collect();
+        s.avg_rob_occupancy = self.rob_occ_acc as f64 / s.cycles.max(1) as f64;
+        s.avg_iq_occupancy = self.iq_occ_acc as f64 / s.cycles.max(1) as f64;
+        s.avg_load_latency = self.load_lat_acc as f64 / s.loads.max(1) as f64;
+        s.fu_busy = self.fus.pools.iter().map(|p| (p.name.clone(), p.busy)).collect();
+        s.threads = vec![ThreadStats {
+            tid: self.thread.tid,
+            insts: s.insts,
+            uops: s.uops,
+            exit_code: self.thread.fe.exit_code(),
+        }];
+        s.finalize();
+        s
+    }
+
+    pub fn profile(&self) -> Vec<PcProfile> {
+        match &self.profile {
+            Some(p) => p.iter().map(|(&pc, &(count, stall))| PcProfile { pc, count, stall_cycles: stall }).collect(),
+            None => vec![],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bpred::BpredConfig;
+    use crate::isa::riscv::asm::assemble;
+    use crate::isa::riscv::RiscvFrontend;
+    use crate::isa::x86::X86Frontend;
+    use crate::mem::GuestMemory;
+
+    fn ports() -> CoreMemPorts {
+        CoreMemPorts { l1i: 0, l1d: 0, perfect: true, l1i_latency: 1, l1d_latency: 4, addr_offset: 0 }
+    }
+
+    #[test]
+    fn architectural_registers_are_reserved_per_isa() {
+        // Finding 3: RISC-V keeps 31 integer / 32 FP registers architectural,
+        // x86-64 16 GPRs + RFLAGS / 16 XMM (internal temporaries are not).
+        let cfg = OooConfig { int_phys_regs: 100, fp_phys_regs: 80, ..OooConfig::default() };
+        let p = assemble("_start: ebreak").unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let rv = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        let core = OooCore::new(
+            0,
+            cfg.clone(),
+            ThreadCtx::new(0, Box::new(rv)),
+            ports(),
+            BranchUnit::new(BpredConfig::default()),
+            0,
+            false,
+        );
+        assert_eq!((core.int_free, core.fp_free), (69, 48));
+        let x86 = X86Frontend::from_code(&[0xc3], 0x40_0000);
+        let core = OooCore::new(
+            0,
+            cfg,
+            ThreadCtx::new(0, Box::new(x86)),
+            ports(),
+            BranchUnit::new(BpredConfig::default()),
+            0,
+            false,
+        );
+        assert_eq!((core.int_free, core.fp_free), (83, 64));
+        assert_eq!(core.flags_reg, crate::isa::x86::REG_RFLAGS);
+    }
+}

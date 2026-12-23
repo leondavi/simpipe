@@ -1,0 +1,616 @@
+//! Timing-model validation against analytically known results.
+//!
+//! Each microbenchmark is a RISC-V loop whose steady-state throughput can be
+//! derived by hand from the configuration (latencies, widths, policies).
+//! These tests pin the models to those first-principles numbers.
+
+use simpipe_core::bpred::DirKind;
+use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig};
+use simpipe_core::isa::riscv::asm::assemble;
+use simpipe_core::isa::riscv::RiscvFrontend;
+use simpipe_core::isa::{run_functional, Frontend};
+use simpipe_core::mem::GuestMemory;
+use simpipe_core::sim::{Program, Simulation};
+use simpipe_core::stats::SimStats;
+
+/// A loop running `body` `iters` times (t6 is the loop counter).
+fn looped(body: &str, iters: u32, setup: &str) -> String {
+    format!(
+        ".text\n_start:\n{setup}\n  li t6, {iters}\nloop:\n{body}\n  addi t6, t6, -1\n  bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n"
+    )
+}
+
+fn run(cfg: SimConfig, src: &str) -> SimStats {
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.to_string()), &[]).unwrap();
+    let st = sim.run().unwrap();
+    assert_eq!(st.exit_code, Some(0), "program must exit cleanly: {}", st.stop_reason);
+    st
+}
+
+fn perfect(name: &str) -> SimConfig {
+    let mut c = preset(name).unwrap();
+    c.mem.perfect = true;
+    c
+}
+
+fn repeat(line: &str, n: usize) -> String {
+    (0..n).map(|_| format!("  {line}\n")).collect()
+}
+
+const N: u32 = 2000;
+
+#[test]
+fn ooo_dependent_add_chain_is_one_per_cycle() {
+    let src = looped(&repeat("addi a0, a0, 1", 16), N, "");
+    let st = run(perfect("ooo-medium"), &src);
+    // 18 instructions per iteration, the 16-long chain takes 16 cycles.
+    let expect = 18.0 / 16.0;
+    assert!((st.ipc - expect).abs() / expect < 0.05, "ipc {} expected ~{expect}", st.ipc);
+}
+
+/// Fetch cycles per loop iteration for `n` 4-byte instructions starting at
+/// `start`, with `block`-byte fetch blocks and `width` instructions per cycle
+/// (one fetch block per cycle; the taken back-edge ends a cycle).
+fn fetch_cycles(start: u64, n: u64, block: u64, width: u64) -> u64 {
+    let mut cycles = 0;
+    let mut pc = start;
+    let end = start + 4 * n;
+    while pc < end {
+        let blk_end = (pc / block + 1) * block;
+        let in_blk = ((blk_end.min(end) - pc) / 4).max(1);
+        cycles += in_blk.div_ceil(width);
+        pc += 4 * in_blk;
+    }
+    cycles
+}
+
+#[test]
+fn ooo_independent_ops_reach_machine_width() {
+    let regs = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+    let body: String = regs.iter().map(|r| format!("  addi {r}, {r}, 1\n")).collect();
+    let src = looped(&body, N, "");
+    // `li t6, N` is one instruction, so the loop starts at TEXT_BASE + 4.
+    let start = simpipe_core::isa::riscv::asm::TEXT_BASE + 4;
+    for name in ["ooo-small", "ooo-medium", "ooo-large"] {
+        let cfg = perfect(name);
+        let o = &cfg.ooo;
+        let fetch = fetch_cycles(start, 18, o.fetch_block_bytes as u64, o.fetch_width as u64) as f64;
+        let alus = o.fus.iter().find(|p| p.name == "alu").unwrap().count as f64;
+        let cycles = fetch.max(18.0 / o.rename_width as f64).max(18.0 / alus).max(18.0 / o.commit_width as f64);
+        let expect = 18.0 / cycles;
+        let st = run(cfg, &src);
+        assert!((st.ipc - expect).abs() / expect < 0.02, "{name}: ipc {} expected {expect}", st.ipc);
+    }
+}
+
+#[test]
+fn ooo_mul_and_div_latency() {
+    let cfg = perfect("ooo-medium");
+    let src = looped(&repeat("mul a0, a0, a1", 16), N, "  li a0, 3\n  li a1, 1");
+    let st = run(cfg.clone(), &src);
+    let expect = 18.0 / (16.0 * 3.0);
+    assert!((st.ipc - expect).abs() / expect < 0.06, "mul ipc {} expected ~{expect}", st.ipc);
+    let src = looped(&repeat("div a0, a0, a1", 8), N / 4, "  li a0, 1000000\n  li a1, 1");
+    let st = run(cfg, &src);
+    let expect = 10.0 / (8.0 * 18.0);
+    assert!((st.ipc - expect).abs() / expect < 0.08, "div ipc {} expected ~{expect}", st.ipc);
+}
+
+#[test]
+fn ooo_load_to_use_latency() {
+    // Self-referencing pointer: ld a0, 0(a0) forms a chain of L1 hits.
+    let setup = "  la a0, cell\n  sd a0, 0(a0)";
+    let mut src = looped(&repeat("ld a0, 0(a0)", 16), N, setup);
+    src.push_str(".data\ncell: .dword 0\n");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+    let st = run(cfg.clone(), &src);
+    // AGU (1) + L1 hit latency (4) = 5 cycles per load.
+    let lat = 1.0 + cfg.mem.l1d.hit_latency as f64;
+    let expect = 18.0 / (16.0 * lat);
+    assert!((st.ipc - expect).abs() / expect < 0.06, "ipc {} expected ~{expect}", st.ipc);
+    assert!((st.cores[0].avg_load_latency - lat).abs() < 0.1, "avg load latency {}", st.cores[0].avg_load_latency);
+}
+
+#[test]
+fn inorder_width_and_forwarding() {
+    let regs = ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8"];
+    let body: String = regs.iter().map(|r| format!("  addi {r}, {r}, 1\n")).collect();
+    let indep = looped(&body, N, "");
+    let st = run(perfect("inorder-scalar"), &indep);
+    assert!(st.ipc > 0.85 && st.ipc <= 1.0, "scalar ipc {}", st.ipc);
+    let st = run(perfect("inorder-dual"), &indep);
+    assert!(st.ipc > 1.5 && st.ipc <= 2.0, "dual ipc {}", st.ipc);
+
+    let chain = looped(&repeat("addi a0, a0, 1", 16), N, "");
+    let st = run(perfect("inorder-scalar"), &chain);
+    assert!(st.ipc > 0.85, "forwarding chain ipc {}", st.ipc);
+    let mut nofwd = perfect("inorder-scalar");
+    nofwd.inorder.forwarding = false;
+    let st = run(nofwd.clone(), &chain);
+    // Without bypass each dependent op waits for writeback (execute_stages).
+    let expect = 18.0 / (16.0 * nofwd.inorder.execute_stages as f64 + 2.0);
+    assert!((st.ipc - expect).abs() / expect < 0.15, "no-forwarding ipc {} expected ~{expect}", st.ipc);
+}
+
+#[test]
+fn multithreading_hides_dependency_latency() {
+    // Without forwarding a single thread stalls on every dependence; four
+    // threads interleaved by a fine-grained barrel fill those bubbles.
+    let chain = looped(&repeat("addi a0, a0, 1", 16), 500, "");
+    let mut one = perfect("simpipe-mt");
+    one.inorder.threads = 1;
+    let mut four = perfect("simpipe-mt");
+    four.inorder.threads = 4;
+    four.inorder.thread_policy = simpipe_core::config::ThreadPolicy::Rr;
+    let s1 = run(one, &chain);
+    let s4 = run(four, &chain);
+    assert!(s4.ipc > 2.5 * s1.ipc, "MT ipc {} vs single {}", s4.ipc, s1.ipc);
+    assert_eq!(s4.insts, 4 * s1.insts);
+}
+
+#[test]
+fn branch_prediction_matters() {
+    // Data-dependent branch on a pseudo-random bit (xorshift).
+    let body = "  slli t0, a0, 13\n  xor a0, a0, t0\n  srli t0, a0, 7\n  xor a0, a0, t0\n  slli t0, a0, 17\n  xor a0, a0, t0\n  andi t1, a0, 1\n  beqz t1, 1f\n  addi a1, a1, 1\n1:\n";
+    let src = looped(body, N, "  li a0, 88172645463325252");
+    let st = run(perfect("ooo-medium"), &src);
+    let mut oracle = perfect("ooo-medium");
+    oracle.bpred.kind = simpipe_core::bpred::DirKind::Perfect;
+    let so = run(oracle, &src);
+    let mp = st.cores[0].bpred.cond_mispredicts as f64 / N as f64;
+    assert!(mp > 0.35 && mp < 0.65, "random branch mispredict rate {mp}");
+    assert_eq!(so.cores[0].bpred.mispredicts, 0);
+    assert!(so.ipc > st.ipc * 1.3, "perfect prediction ipc {} vs real {}", so.ipc, st.ipc);
+    assert!(st.cores[0].topdown.bad_speculation > 0);
+}
+
+#[test]
+fn store_to_load_forwarding() {
+    let body = "  addi a1, a1, 1\n  sd a1, 0(sp)\n  ld a2, 0(sp)\n  add a3, a3, a2\n";
+    let src = looped(body, N, "  addi sp, sp, -16");
+    let st = run(preset("ooo-medium").unwrap(), &src);
+    assert!(st.cores[0].store_forwards >= N as u64 - 2, "forwards {}", st.cores[0].store_forwards);
+}
+
+#[test]
+fn memory_order_violations_and_store_sets() {
+    // The store address depends on a slow divide; the load to the same
+    // address is ready immediately and speculates past the store.
+    let body = "  div t2, t3, t4\n  add t5, sp, t2\n  sd a1, 0(t5)\n  ld a2, 0(sp)\n  add a3, a3, a2\n";
+    let src = looped(body, 500, "  addi sp, sp, -16\n  li t3, 0\n  li t4, 1");
+    let mut ss = preset("ooo-medium").unwrap();
+    ss.ooo.mem_dep = MemDepPolicy::StoreSets;
+    let st = run(ss, &src);
+    let v = st.cores[0].stalls.memory_order_violations;
+    assert!(v >= 1, "expected at least one violation");
+    assert!(v <= 4, "store sets should learn quickly, got {v} violations");
+    let mut cons = preset("ooo-medium").unwrap();
+    cons.ooo.mem_dep = MemDepPolicy::Conservative;
+    let sc = run(cons, &src);
+    assert_eq!(sc.cores[0].stalls.memory_order_violations, 0);
+    assert_eq!(sc.insts, st.insts);
+}
+
+#[test]
+fn dram_latency_and_mlp() {
+    // Independent loads to distinct lines of a 32 MiB region: performance is
+    // bound by memory-level parallelism (MSHRs).
+    let body = "  ld a1, 0(a0)\n  add a2, a2, a1\n  addi a0, a0, 64\n";
+    let src = looped(body, 4000, "  li a0, 0x40000000");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+    cfg.mem.l2.as_mut().unwrap().prefetcher = simpipe_core::mem::Prefetcher::None;
+    let many = run(cfg.clone(), &src);
+    cfg.mem.l1d.mshrs = 1;
+    let one = run(cfg, &src);
+    assert!(one.cores[0].avg_load_latency > 80.0, "DRAM latency {}", one.cores[0].avg_load_latency);
+    assert!(many.ipc > 3.0 * one.ipc, "MLP: ipc {} with 16 MSHRs vs {} with 1", many.ipc, one.ipc);
+}
+
+#[test]
+fn timing_never_changes_architectural_results() {
+    // A mixed program; every model must commit exactly the functional
+    // instruction count and produce identical output.
+    let src = r#"
+.text
+_start:
+    li s0, 0
+    li s1, 300
+    la s2, buf
+outer:
+    andi t0, s0, 63
+    slli t0, t0, 3
+    add t1, s2, t0
+    ld t2, 0(t1)
+    mul t3, s0, s0
+    add t2, t2, t3
+    sd t2, 0(t1)
+    andi t4, t3, 4
+    beqz t4, skip
+    div t5, t3, s1
+    add s3, s3, t5
+skip:
+    addi s0, s0, 1
+    blt s0, s1, outer
+    la a1, msg
+    li a0, 1
+    li a2, 5
+    li a7, 64
+    ecall
+    andi a0, s3, 127
+    li a7, 93
+    ecall
+.data
+msg: .string "done\n"
+buf: .zero 512
+"#;
+    let prog = assemble(src).unwrap();
+    let mut mem = GuestMemory::new();
+    let img = prog.load(&mut mem);
+    let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+    let n = run_functional(&mut fe, 10_000_000).unwrap();
+    let code = fe.exit_code().unwrap();
+    for (name, _) in simpipe_core::config::PRESETS {
+        let cfg = preset(name).unwrap();
+        let threads = if cfg.model == CoreModel::InOrder { cfg.inorder.threads as u64 } else { 1 };
+        let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
+        let st = sim.run().unwrap();
+        assert_eq!(st.insts, n * threads, "preset {name}: committed instruction count");
+        assert_eq!(st.exit_code, Some(code), "preset {name}: exit code");
+        assert_eq!(sim.output(), "done\n", "preset {name}: output");
+        assert!(st.ipc > 0.0);
+    }
+}
+
+#[test]
+fn warmup_and_limits() {
+    let src = looped(&repeat("addi a0, a0, 1", 4), 100_000, "");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.sim.warmup_insts = 1000;
+    cfg.sim.max_insts = 50_000;
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src), &[]).unwrap();
+    let st = sim.run().unwrap();
+    assert!(st.insts >= 50_000 && st.insts < 50_100, "insts {}", st.insts);
+    assert_eq!(st.stop_reason, "max_insts reached");
+}
+
+#[test]
+fn pipeview_and_kanata() {
+    let src = looped(&repeat("addi a0, a0, 1", 4), 50, "");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.sim.pipeview_capacity = 100;
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src), &[]).unwrap();
+    sim.run().unwrap();
+    let recs = sim.pipeview(0);
+    assert_eq!(recs.len(), 100);
+    for r in &recs {
+        let s = r.stages;
+        assert!(s[0] <= s[2] && s[2] <= s[3] && s[3] < s[4] && s[4] <= s[5], "stage order {:?}", s);
+        assert!(!r.disasm.is_empty());
+    }
+    let k = sim.kanata(0);
+    assert!(k.starts_with("Kanata\t0004"));
+}
+
+#[test]
+fn legacy_gem5_trace_runs() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/histtab_tid_0_ctr_0.csv");
+    let cfg = preset("simpipe-mt").unwrap();
+    let mut sim = Simulation::from_trace_path(cfg, path, 0).unwrap();
+    let st = sim.run().unwrap();
+    let rows = std::fs::read_to_string(path).unwrap().lines().filter(|l| !l.trim().is_empty()).count() as u64 - 1;
+    assert_eq!(st.insts, rows * 4);
+    assert!(st.ipc > 0.0 && st.ipc <= 1.0);
+}
+
+#[test]
+fn smarts_sampling_matches_full_detail() {
+    // A program with two distinct phases (compute-bound then memory-bound),
+    // so the estimate must average correctly across phases.
+    let src = r#"
+.text
+_start:
+    li t6, 60000
+compute:
+    mul a1, a1, a2
+    addi a3, a3, 1
+    addi a4, a4, 2
+    xor a5, a5, a3
+    addi t6, t6, -1
+    bnez t6, compute
+    li s0, 0x40000000
+    li s1, 0x3ffffc0
+    li s2, 6364136223846793005
+    li a0, 99
+    li t6, 30000
+memory:
+    mul a0, a0, s2
+    addi a0, a0, 1
+    srli t0, a0, 20
+    and t0, t0, s1
+    add t0, t0, s0
+    ld t1, 0(t0)
+    add a6, a6, t1
+    addi t6, t6, -1
+    bnez t6, memory
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let cfg = preset("ooo-medium").unwrap();
+    let full = run(cfg.clone(), src);
+    let mut sc = cfg;
+    sc.sim.sampling.unit_insts = 2000;
+    sc.sim.sampling.detail_warmup_insts = 1000;
+    sc.sim.sampling.interval_insts = 20_000;
+    let mut sim = Simulation::new(sc, &Program::RiscvAsm(src.into()), &[]).unwrap();
+    let s = sim.run_sampled().unwrap();
+    assert_eq!(s.total_insts, full.insts, "sampling must execute the whole program");
+    assert!(s.units >= 20, "units {}", s.units);
+    let err = (s.ipc_estimate - full.ipc).abs() / full.ipc;
+    assert!(err < 0.06, "sampled IPC {} vs full {} (err {:.1}%)", s.ipc_estimate, full.ipc, err * 100.0);
+    assert!(s.rel_error_95 > 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for the CPU accuracy review.
+// ---------------------------------------------------------------------------
+
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// Independent DRAM misses in a dependent chain (memory-latency bound).
+const MISS_CHAIN: &str = r#"
+.text
+_start:
+    li s0, 0x40000000
+    li s1, 0x3ffffc0
+    li s2, 6364136223846793005
+    li s3, 1442695040888963407
+    li a0, 12345
+    li t6, 300
+1:  mul a0, a0, s2
+    add a0, a0, s3
+    srli t0, a0, 20
+    and t0, t0, s1
+    add t0, t0, s0
+    ld t1, 0(t0)
+    add a0, a0, t1
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+
+const FENCE_LOOP: &str = r#"
+.text
+_start:
+    li t6, 5000
+1:  addi a1, a1, 1
+    fence
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+
+#[test]
+fn inorder_mt_threads_do_not_block_each_other() {
+    // Finding 1: a serializing op on thread B must not wait for thread A's misses.
+    let mut cfg = preset("inorder-dual").unwrap();
+    let a = run(cfg.clone(), MISS_CHAIN).cycles;
+    let b = run(cfg.clone(), FENCE_LOOP).cycles;
+    cfg.inorder.threads = 2;
+    let progs = [Program::RiscvAsm(MISS_CHAIN.into()), Program::RiscvAsm(FENCE_LOOP.into())];
+    let both = Simulation::new_multi(cfg, &progs, &[]).unwrap().run().unwrap().cycles;
+    let max = a.max(b) as f64;
+    assert!((both as f64) < max * 1.10, "together {both} vs standalone {a} / {b}: should be ~max, not sum");
+}
+
+fn stats_fingerprint(st: &SimStats) -> String {
+    let c = &st.cores[0];
+    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores)).unwrap()
+}
+
+#[test]
+fn idle_skipping_never_changes_statistics() {
+    // Finding 2: skipped idle cycles must be accounted exactly like simulated ones.
+    let store_stream = r#"
+.text
+_start:
+    li s0, 0x40000000
+    li s1, 0x3ffffc0
+    li s2, 6364136223846793005
+    li s3, 1442695040888963407
+    li a0, 12345
+    li t6, 2000
+1:  mul a0, a0, s2
+    add a0, a0, s3
+    srli t0, a0, 20
+    and t0, t0, s1
+    add t0, t0, s0
+    sd t6, 0(t0)
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let branchy = r#"
+.text
+_start:
+    li a0, 88172645463325252
+    li t6, 3000
+1:  slli t0, a0, 13
+    xor a0, a0, t0
+    srli t0, a0, 7
+    xor a0, a0, t0
+    slli t0, a0, 17
+    xor a0, a0, t0
+    andi t1, a0, 1
+    beqz t1, 2f
+    div a2, a2, t6
+2:  addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    for (name, src) in [("store stream", store_stream), ("miss chain", MISS_CHAIN), ("branchy", branchy)] {
+        for p in ["ooo-medium", "inorder-dual"] {
+            let cfg = preset(p).unwrap();
+            let skip = run(cfg.clone(), src);
+            let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
+            while sim.step(1).unwrap() {}
+            let exact = sim.stats();
+            assert_eq!(stats_fingerprint(&skip), stats_fingerprint(&exact), "{name} on {p}");
+        }
+    }
+}
+
+/// sqrtsd chain head followed by 12 integer ops: the window is limited by the
+/// physical integer registers, so per-uop register cost shows in ROB occupancy.
+const X86_ADD_FLAGS: &str = "31c0b9d0070000f20f51c04883c3014883c3014883c3014883c3014883c3014883c3014883c3014883c3014883c3014883c3014883c3014883c301ffc975c831c0c3";
+const X86_LEA_NOFLAGS: &str = "31c0b9d0070000f20f51c0488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01488d5b01ffc975c831c0c3";
+/// 12 inc vs 12 add-immediate over 6 registers.
+const X86_INC: &str =
+    "b9d007000048ffc048ffc248ffc348ffc648ffc748ffc548ffc048ffc248ffc348ffc648ffc748ffc5ffc975d831c0c3";
+const X86_ADD6: &str = "b9d00700004883c0014883c2014883c3014883c6014883c7014883c5014883c0014883c2014883c3014883c6014883c7014883c501ffc975cc31c0c3";
+
+fn run_x86(cfg: SimConfig, code: &str) -> SimStats {
+    Simulation::new(cfg, &Program::X86Code(hex(code)), &[]).unwrap().run().unwrap()
+}
+
+#[test]
+fn x86_flags_share_the_result_register() {
+    // Finding 4: `add` (writes GPR + RFLAGS) must cost one physical register,
+    // like `lea` (no flags).
+    let cfg = preset("ooo-medium").unwrap();
+    let add = run_x86(cfg.clone(), X86_ADD_FLAGS).cores[0].avg_rob_occupancy;
+    let lea = run_x86(cfg, X86_LEA_NOFLAGS).cores[0].avg_rob_occupancy;
+    assert!((add - lea).abs() / lea < 0.05, "ROB occupancy add {add:.1} vs lea {lea:.1}");
+}
+
+#[test]
+fn x86_inc_dec_have_no_false_flag_dependency() {
+    // Finding 5: 12 independent incs on 6 registers run like add-immediate.
+    let cfg = preset("ooo-medium").unwrap();
+    let inc = run_x86(cfg.clone(), X86_INC);
+    let add = run_x86(cfg, X86_ADD6);
+    assert!(inc.ipc > 0.75 * add.ipc, "inc ipc {} vs add ipc {}", inc.ipc, add.ipc);
+    assert!(inc.ipc > 2.0, "inc ipc {}", inc.ipc);
+}
+
+#[test]
+fn replay_does_not_retrain_predictors() {
+    // Finding 6: a memory-order violation inside a called function must not
+    // double-push/pop the RAS or count branches twice.
+    let src = r#"
+.text
+_start:
+    addi sp, sp, -64
+    li t3, 0
+    li t4, 1
+    call outer
+    li a0, 0
+    li a7, 93
+    ecall
+outer:
+    addi sp, sp, -16
+    sd ra, 8(sp)
+    li s1, 200
+1:  call f
+    addi s1, s1, -1
+    bnez s1, 1b
+    ld ra, 8(sp)
+    addi sp, sp, 16
+    ret
+f:
+    div t2, t3, t4
+    add t5, sp, t2
+    sd s1, 0(t5)
+    ld a2, 0(sp)
+    ret
+"#;
+    let mut ss = preset("ooo-medium").unwrap();
+    ss.ooo.mem_dep = MemDepPolicy::StoreSets;
+    let mut cons = ss.clone();
+    cons.ooo.mem_dep = MemDepPolicy::Conservative;
+    let a = run(ss, src);
+    let b = run(cons, src);
+    assert!(a.cores[0].stalls.memory_order_violations > 0, "the test needs at least one violation");
+    assert_eq!(a.cores[0].bpred.branches, b.cores[0].bpred.branches);
+    assert_eq!(a.cores[0].bpred.return_mispredicts, 0);
+    assert_eq!(a.cores[0].loads, b.cores[0].loads, "loads are counted once, at commit");
+}
+
+#[test]
+fn cold_not_taken_branches_are_free() {
+    // Finding 7: a never-taken branch missing in the BTB falls through at
+    // fetch; no predictor may charge a mispredict for it.
+    let mut src = String::from(".text\n_start:\n");
+    for i in 0..500 {
+        src.push_str(&format!("    bne x0, x0, e{i}\ne{i}:\n    addi a1, a1, 1\n"));
+    }
+    src.push_str("    li a0, 0\n    li a7, 93\n    ecall\n");
+    for kind in [DirKind::Tage, DirKind::Gshare, DirKind::Bimodal, DirKind::Tournament] {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.bpred.kind = kind;
+        let st = run(cfg, &src);
+        assert_eq!(st.cores[0].bpred.cond_mispredicts, 0, "{kind:?}");
+    }
+}
+
+#[test]
+fn sampled_statistics_cover_detailed_windows_only() {
+    // Finding 8: functional warming must not leak into the reported stats.
+    let src = looped("  andi t0, t6, 3\n  beqz t0, 2f\n  addi a1, a1, 1\n2:\n", 200_000, "");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.sim.sampling.unit_insts = 2000;
+    cfg.sim.sampling.detail_warmup_insts = 500;
+    cfg.sim.sampling.interval_insts = 50_000;
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src), &[]).unwrap();
+    let s = sim.run_sampled().unwrap();
+    let d = &s.detailed;
+    assert!(d.insts < s.total_insts / 10, "detailed {} of {}", d.insts, s.total_insts);
+    // At most one branch per ~2 instructions in this loop.
+    assert!(
+        d.cores[0].bpred.branches * 2 <= d.insts + 1000,
+        "branches {} insts {}",
+        d.cores[0].bpred.branches,
+        d.insts
+    );
+}
+
+#[test]
+fn inorder_fetch_is_pipelined() {
+    // Finding 9: with I-cache hits, a longer L1I latency adds pipeline depth,
+    // not a throughput limit.
+    let regs = ["a1", "a2", "a3", "a4", "a5", "a6"];
+    let body: String = (0..30).map(|i| format!("  addi {r}, {r}, 1\n", r = regs[i % 6])).collect();
+    let src = looped(&body, 1000, "");
+    for p in ["inorder-scalar", "inorder-dual"] {
+        let mut c1 = perfect(p);
+        c1.mem.l1i.hit_latency = 1;
+        let mut c3 = c1.clone();
+        c3.mem.l1i.hit_latency = 3;
+        let (a, b) = (run(c1, &src).ipc, run(c3, &src).ipc);
+        assert!((a - b).abs() / a < 0.02, "{p}: ipc {a} at L1I=1 vs {b} at L1I=3");
+    }
+}
+
+#[test]
+fn store_forwarding_costs_about_an_l1_hit() {
+    // Finding 10: load -> addi -> store through memory. With store sets the
+    // load waits for the store, then forwards in AGU + store_forward_latency:
+    // period = 1 (AGU) + 4 (forward) + 1 (addi) = 6 cycles per iteration.
+    let body = "  ld a0, 0(sp)\n  addi a0, a0, 1\n  sd a0, 0(sp)\n";
+    let src = looped(body, 2000, "  addi sp, sp, -64\n  sd x0, 0(sp)");
+    let st = run(preset("ooo-medium").unwrap(), &src);
+    let per_iter = st.cycles as f64 / 2000.0;
+    assert!((5.6..=6.6).contains(&per_iter), "cycles/iteration {per_iter}");
+}

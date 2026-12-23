@@ -1,0 +1,809 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>simpipe: a fast, flexible and accurate CPU/GPU micro-architecture simulator</title>
+<meta name="description" content="simpipe is an execution-driven CPU/GPU micro-architecture simulator with a Rust engine, a Python API and a native GUI. It runs unmodified RISC-V (RV64GC) and x86-64 Linux binaries on in-order, multithreaded and out-of-order cores, with a cache hierarchy, DRAM, modern branch predictors and an open SIMT GPU.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="simpipe: CPU/GPU micro-architecture simulator">
+<meta property="og:description" content="Rust engine, Python API, native GUI. Runs real RISC-V and x86-64 Linux binaries on in-order and out-of-order cores, with caches, DRAM, TAGE and an open SIMT GPU.">
+<meta property="og:url" content="https://leondavi.github.io/simpipe/">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="assets/css/site.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="assets/js/site.js" defer></script>
+</head>
+<body>
+
+<!-- Shared icon sprite (decorative; every use is aria-hidden) -->
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 01-1 1H5a1 1 0 01-1-1V7a1 1 0 011-1h5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path fill="currentColor" d="M8 5.6v12.8c0 .8.9 1.3 1.6.8l10-6.4a1 1 0 000-1.6l-10-6.4C8.9 4.3 8 4.8 8 5.6z"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 4.5-9 4.5-9-4.5z"/><path d="M3 12l9 4.5 9-4.5"/><path d="M3 16.5L12 21l9-4.5"/></g></symbol>
+  <symbol id="i-binary" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8z"/><path d="M14 3v5h5"/><path d="M10 12.5l-2 2 2 2M14 12.5l2 2-2 2"/></g></symbol>
+  <symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol>
+  <symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol>
+  <symbol id="i-sample" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12h19"/><path d="M5 8v8M11 8v8M17 8v8" stroke-width="2.4"/><path d="M8 10.5v3M14 10.5v3M20 10.5v3"/></g></symbol>
+  <symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol>
+  <symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></g></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 12a8.5 8.5 0 102.5-6L3.5 8.5"/><path d="M3.5 4v4.5H8"/><path d="M12 7.5V12l3 2"/></g></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></g></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5v.01"/></g></symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol>
+</svg>
+
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav" id="top">
+  <div class="nav__inner">
+    <a class="brand" href="#top" aria-label="simpipe home">
+      <svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/><rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg>
+      <span class="brand__name">simpipe</span>
+    </a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="#demo">Demo</a>
+      <a href="#features">Features</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#start">Get started</a>
+      <a href="#accuracy">Accuracy</a>
+      <a href="#teaching">Teaching</a>
+      <a href="#cite">Cite</a>
+    </nav>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="btn btn--ghost btn--sm nav__gh" href="https://github.com/leondavi/simpipe">
+        <svg class="icon" aria-hidden="true"><use href="#i-github"/></svg><span>GitHub</span>
+      </a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ============================== HERO ============================== -->
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
+  <div class="container hero__inner">
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 2.0 &middot; open source &middot; GPL-3.0-or-later</p>
+    <h1 id="hero-title" class="hero__title">Cycle-level CPU and GPU simulation <span class="grad">for real programs.</span></h1>
+    <p class="hero__lede">
+      simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
+      unmodified RISC-V (RV64GC) and x86-64 Linux binaries on multithreaded in-order and
+      out-of-order cores, with a full cache hierarchy, DRAM, modern branch predictors and an open
+      SIMT GPU. No gem5 required. Drive it from the command line, from Python, or from a native GUI.
+    </p>
+    <div class="hero__ctas">
+      <a class="btn btn--primary btn--lg" href="#start">Get started<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a class="btn btn--ghost btn--lg" href="https://github.com/leondavi/simpipe"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
+    </div>
+    <ul class="hero__tags" aria-label="Highlights">
+      <li>Rust engine</li><li>Python API</li><li>Native GUI</li><li>RISC-V &middot; x86-64 &middot; SIMT</li><li>Deterministic</li>
+    </ul>
+
+    <figure class="term" aria-labelledby="term-cap">
+      <div class="term__bar">
+        <span class="term__dots" aria-hidden="true"><i></i><i></i><i></i></span>
+        <span class="term__title">simpipe run &mdash; ooo-medium</span>
+        <button class="copy-btn copy-btn--bar" type="button" data-copy-text="simpipe run examples/riscv/build/kernels -p ooo-medium" aria-label="Copy command">
+          <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy command</span>
+        </button>
+      </div>
+<pre class="term__body" tabindex="0"><code><span class="t-p">$</span> <span class="t-cmd">simpipe run examples/riscv/build/kernels -p ooo-medium</span>
+<span class="t-out">matmul  2673362.590</span>
+<span class="t-out">stream  1245184</span>
+<span class="t-dim">...</span>
+<span class="t-k">config        :</span> ooo-medium (riscv)
+<span class="t-k">cycles        :</span> <span class="t-n">27882310</span>
+<span class="t-k">instructions  :</span> <span class="t-n">35273044</span>
+<span class="t-k">IPC           :</span> <span class="t-hi">1.2651</span>
+<span class="t-dim">--- core 0 [ooo]</span>
+  <span class="t-k">branches</span> 4401394  <span class="t-k">mispredicts</span> 454760  <span class="t-k">MPKI</span> 12.89  <span class="t-k">accuracy</span> 89.67%
+  <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.6%</span>  <span class="td-bad">bad-spec 31.1%</span>  <span class="td-fe">frontend 3.0%</span>  <span class="td-mem">backend-mem 31.1%</span>  <span class="td-core">backend-core 3.2%</span>
+  <span class="t-k">avg ROB occ</span> 77.4  <span class="t-k">IQ occ</span> 35.3  <span class="t-k">avg load latency</span> 10.0  <span class="t-k">store-&gt;load forwards</span> 4506
+<span class="t-k">l1d</span>   accesses    8051725  miss rate  15.77%  MPKI   35.99  mshr-merge 848301  prefetch 99918/85864 useful
+<span class="t-k">l2</span>    accesses     864789  miss rate  26.30%  MPKI    6.45  mshr-merge 92170  prefetch 152705/106470 useful
+<span class="t-k">dram</span>  reads 40447  writes 0  row-hit 98.5%  avg latency 85.4</code></pre>
+      <div class="term__foot">
+        <span class="term__foot-label">Top-down slots</span>
+        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 31.6 percent, bad speculation 31.1 percent, frontend bound 3.0 percent, backend memory 31.1 percent, backend core 3.2 percent">
+          <span class="td-ret" style="--w:31.6"></span><span class="td-bad" style="--w:31.1"></span><span class="td-fe" style="--w:3.0"></span><span class="td-mem" style="--w:31.1"></span><span class="td-core" style="--w:3.2"></span>
+        </div>
+        <ul class="tdlegend" aria-hidden="true">
+          <li class="td-ret">retiring</li><li class="td-bad">bad speculation</li><li class="td-fe">frontend</li><li class="td-mem">backend memory</li><li class="td-core">backend core</li>
+        </ul>
+      </div>
+      <figcaption id="term-cap" class="sr-only">Real output of simpipe running the bundled RISC-V kernel suite on the ooo-medium preset.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============================== NUMBERS ============================== -->
+<section class="stats" aria-label="Key numbers">
+  <div class="container">
+    <dl class="stats__grid">
+      <div class="stat"><dt>RISC-V functional</dt><dd><span class="stat__num">~78</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>Detailed 4-wide out&#8209;of&#8209;order</dt><dd><span class="stat__num">4&ndash;12</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>GPU thread-instructions</dt><dd><span class="stat__num">~150</span><span class="stat__unit">M/s</span></dd></div>
+      <div class="stat"><dt>SMARTS sampling error, in 1/9 of the time</dt><dd><span class="stat__num">0.2</span><span class="stat__unit">%</span></dd></div>
+      <div class="stat"><dt>ISAs: RV64GC, x86-64, SIMT, plus gem5 traces</dt><dd><span class="stat__num">3</span><span class="stat__unit">ISAs</span></dd></div>
+      <div class="stat"><dt>CPU and GPU presets, every parameter editable</dt><dd><span class="stat__num">7 + 4</span><span class="stat__unit">presets</span></dd></div>
+    </dl>
+    <p class="stats__note">Measured on one laptop core, release build. Architectural results are bit-exact under every timing configuration.</p>
+  </div>
+</section>
+
+<!-- ============================== DEMO ============================== -->
+<section class="section" id="demo" aria-labelledby="demo-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Watch the demo</p>
+      <h2 id="demo-title">From a binary to a top&#8209;down breakdown in minutes</h2>
+      <p class="section__lede">Load a program, pick a core, and watch the pipeline, caches and branch predictors at work, then switch to GPU mode and launch a kernel.</p>
+    </header>
+    <figure class="video" data-video>
+      <div class="video__frame">
+        <video controls preload="metadata" playsinline poster="assets/video/demo-poster.png" width="1600" height="900" aria-describedby="video-cap">
+          <source src="assets/video/demo.webm" type="video/webm">
+          <source src="assets/video/demo.mp4" type="video/mp4">
+          <p>Your browser cannot play this video. <a href="assets/video/demo.mp4">Download the demo (MP4)</a>.</p>
+        </video>
+        <div class="video__pending" hidden>
+          <p class="video__pending-title">The demo video is on its way</p>
+          <p>The recording is being prepared. In the meantime, take the <a href="#gallery">screenshot tour</a> or <a href="#start">run simpipe yourself</a>.</p>
+        </div>
+      </div>
+      <figcaption id="video-cap" class="video__cap">
+        A walkthrough of the simpipe desktop app: CPU mode with the dashboard, Konata-style pipeline view and memory hierarchy, a parameter sweep, and GPU mode with the kernel editor and occupancy statistics.
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============================== FEATURES ============================== -->
+<section class="section section--alt" id="features" aria-labelledby="features-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Features</p>
+      <h2 id="features-title">A complete machine, every parameter in reach</h2>
+      <p class="section__lede">simpipe is functional-first: an ISA frontend executes the program exactly, and the timing models decide only <em>when</em> things happen. Program output, exit codes and instruction counts are identical under every configuration.</p>
+    </header>
+    <div class="features">
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+        <h3>CPU models</h3>
+        <p>A multithreaded in-order pipeline with RR, EVENT, COARSE and ICOUNT thread selection, and an out-of-order superscalar core.</p>
+        <ul class="feature__list"><li>ROB, unified scheduler, event-driven wakeup</li><li>LSQ with store-set dependence prediction</li><li>Store-to-load forwarding, violation replay</li><li>Physical register pressure, FU pools</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+        <h3>Memory and branch prediction</h3>
+        <p>Any number of set-associative cache levels with MSHRs, prefetchers and a banked open-page DRAM model.</p>
+        <ul class="feature__list"><li>LRU, tree-PLRU, SRRIP, random</li><li>Next-line and PC-indexed stride prefetch</li><li>TAGE, tournament, gshare, bimodal, perfect</li><li>BTB, return-address stack, indirect predictor</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
+        <h3>Real ISAs, real programs</h3>
+        <p>Static Linux ELF executables run directly, with deterministic syscall emulation that makes every run reproducible bit for bit.</p>
+        <ul class="feature__list"><li>RV64GC + Zba, Zbb, Zicond, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl libc, printf, qsort, libm run bit-exact</li><li>ROI markers, warm-up and fast-forward</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
+        <h3>Open SIMT GPU</h3>
+        <p>An NVIDIA-like GPU for teaching and research that models no vendor product, so every parameter is visible.</p>
+        <ul class="feature__list"><li>SIMT stack with automatic reconvergence</li><li>LRR, GTO and two-level warp schedulers</li><li>Coalescing and shared-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
+        <h3>Analysis built in</h3>
+        <p>Understand <em>why</em> a design performs the way it does, not only how fast it is.</p>
+        <ul class="feature__list"><li>Top-down slot accounting</li><li>Per-PC cycle profiles and time series</li><li>Konata pipeline logs</li><li>Dispatch stalls, op mix, JSON stats</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
+        <h3>Statistical sampling</h3>
+        <p>SMARTS-style sampling with functional warming of caches and predictors, reporting CPI with a 95% confidence interval.</p>
+        <ul class="feature__list"><li>About 10&times; faster than full detail</li><li>Under 1% error on the bundled suite</li><li><code>--sample UNIT:INTERVAL</code> or <code>run_sampled()</code></li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+        <h3>Python API</h3>
+        <p><code>import simpipe</code> gives you presets, dotted-path overrides validated by the engine, stepping and inspection.</p>
+        <ul class="feature__list"><li>Parallel sweeps with the GIL released</li><li>Results straight into pandas DataFrames</li><li>Register, disassembly and pipeline access</li><li>GPU device, buffers and kernel launches</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
+        <h3>Native desktop GUI</h3>
+        <p>An egui app whose simulation runs on a background worker, so the interface never blocks.</p>
+        <ul class="feature__list"><li>Live dashboard and Konata-style pipeline</li><li>Code view with stall heat, registers, memory</li><li>Schema-driven config editor with diffs</li><li>Sweeps, GPU kernel editor and buffers</li></ul>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== ARCHITECTURE ============================== -->
+<section class="section" id="architecture" aria-labelledby="arch-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Architecture</p>
+      <h2 id="arch-title">Functional first, timing second</h2>
+      <p class="section__lede">Frontends execute the program and emit a correct-path micro-op stream. Cycle-level timing models consume it and talk to the branch units and the memory system. Wrong-path effects are charged in cycles, and memory-order violations are squashed and replayed exactly.</p>
+    </header>
+
+    <figure class="arch" aria-labelledby="arch-cap">
+      <div class="arch__ifaces">
+        <span class="arch__ifaces-label">Drive it from</span>
+        <span class="arch__iface"><code>simpipe</code><small>command line</small></span>
+        <span class="arch__iface"><code>import simpipe</code><small>Python</small></span>
+        <span class="arch__iface"><code>simpipe-ui</code><small>desktop GUI</small></span>
+      </div>
+      <div class="arch__grid">
+        <div class="arch__cpu" tabindex="0" aria-label="CPU simulation path diagram (scrollable on small screens)">
+        <svg class="archsvg" viewBox="0 0 640 540" role="img" aria-labelledby="arch-cpu-title arch-cpu-desc">
+          <title id="arch-cpu-title">CPU simulation path</title>
+          <desc id="arch-cpu-desc">A program (static ELF for RISC-V or x86-64, assembly, object file or gem5 trace) feeds the exact functional frontends: RISC-V RV64GC, x86-64 with micro-op cracking, and gem5 CSV trace replay, on top of Linux syscall emulation, sparse guest memory and decode caches. They emit a correct-path MicroOp stream into the cycle-level timing models, the in-order multithreaded pipeline and the out-of-order superscalar core, which exchange predictions and updates with the branch units. The timing models access the memory system: L1I and L1D, L2, a shared L3 and DRAM.</desc>
+          <defs>
+            <marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="a-ahead"/></marker>
+            <marker id="ah-acc" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" class="a-ahead-acc"/></marker>
+          </defs>
+
+          <!-- Program -->
+          <rect x="1" y="1" width="638" height="50" rx="10" class="a-box a-box--soft"/>
+          <text x="20" y="31" class="a-h">PROGRAM</text>
+          <text x="110" y="31" class="a-t">Static ELF (RISC-V, x86-64)  &#183;  assembly .s  &#183;  object .o  &#183;  gem5 trace</text>
+          <path d="M320 52V76" class="a-line" marker-end="url(#ah)"/>
+
+          <!-- Frontends -->
+          <rect x="1" y="80" width="638" height="126" rx="12" class="a-box"/>
+          <text x="20" y="106" class="a-h">FUNCTIONAL FRONTENDS</text>
+          <rect x="560" y="92" width="62" height="20" rx="10" class="a-pill"/>
+          <text x="591" y="106" class="a-pill-t" text-anchor="middle">exact</text>
+          <rect x="16" y="120" width="194" height="52" rx="8" class="a-sub"/>
+          <text x="113" y="142" class="a-t a-b" text-anchor="middle">RISC-V RV64GC</text>
+          <text x="113" y="160" class="a-m" text-anchor="middle">+ Zba  Zbb  Zicond</text>
+          <rect x="223" y="120" width="194" height="52" rx="8" class="a-sub"/>
+          <text x="320" y="142" class="a-t a-b" text-anchor="middle">x86-64</text>
+          <text x="320" y="160" class="a-m" text-anchor="middle">micro-op cracking</text>
+          <rect x="430" y="120" width="194" height="52" rx="8" class="a-sub"/>
+          <text x="527" y="142" class="a-t a-b" text-anchor="middle">gem5 CSV trace</text>
+          <text x="527" y="160" class="a-m" text-anchor="middle">simpipe v1 replay</text>
+          <text x="320" y="194" class="a-m" text-anchor="middle">Linux syscall emulation  &#183;  sparse guest memory  &#183;  decode caches</text>
+
+          <!-- MicroOp stream -->
+          <path d="M210 208V262" class="a-flow" marker-end="url(#ah-acc)"/>
+          <text x="230" y="232" class="a-acc a-mono">correct-path MicroOp stream</text>
+          <text x="230" y="252" class="a-m">class  &#183;  regs  &#183;  mem addr/size  &#183;  branch outcome</text>
+
+          <!-- Timing models -->
+          <rect x="1" y="268" width="420" height="120" rx="12" class="a-box a-box--acc"/>
+          <text x="20" y="294" class="a-h">TIMING MODELS</text>
+          <text x="404" y="294" class="a-m" text-anchor="end">cycle-level</text>
+          <rect x="16" y="306" width="186" height="66" rx="8" class="a-sub"/>
+          <text x="109" y="333" class="a-t a-b" text-anchor="middle">In-order MT pipeline</text>
+          <text x="109" y="354" class="a-m" text-anchor="middle">RR  EVENT  COARSE  ICOUNT</text>
+          <rect x="218" y="306" width="187" height="66" rx="8" class="a-sub"/>
+          <text x="311" y="333" class="a-t a-b" text-anchor="middle">Out-of-order core</text>
+          <text x="311" y="354" class="a-m" text-anchor="middle">ROB  &#183;  scheduler  &#183;  LSQ</text>
+
+          <!-- Branch units -->
+          <path d="M425 328H466" class="a-line" marker-start="url(#ah)" marker-end="url(#ah)"/>
+          <rect x="470" y="268" width="169" height="120" rx="12" class="a-box"/>
+          <text x="486" y="294" class="a-h">BRANCH UNITS</text>
+          <text x="486" y="320" class="a-t">TAGE  &#183;  tournament</text>
+          <text x="486" y="342" class="a-t">gshare  &#183;  bimodal</text>
+          <text x="486" y="364" class="a-t">BTB  &#183;  RAS  &#183;  indirect</text>
+
+          <!-- to memory -->
+          <path d="M109 390V414" class="a-line" marker-end="url(#ah)"/>
+          <path d="M311 390V414" class="a-line" marker-end="url(#ah)"/>
+
+          <!-- Memory system -->
+          <rect x="1" y="418" width="638" height="120" rx="12" class="a-box"/>
+          <text x="20" y="444" class="a-h">MEMORY SYSTEM</text>
+          <text x="622" y="444" class="a-m" text-anchor="end">per-cycle reservation calendars</text>
+          <rect x="16" y="458" width="125" height="50" rx="8" class="a-sub a-sub--mem"/>
+          <text x="78.5" y="480" class="a-t a-b" text-anchor="middle">L1I / L1D</text>
+          <text x="78.5" y="498" class="a-m" text-anchor="middle">private</text>
+          <path d="M143 483H173" class="a-line" marker-end="url(#ah)"/>
+          <rect x="177" y="458" width="125" height="50" rx="8" class="a-sub a-sub--mem"/>
+          <text x="239.5" y="480" class="a-t a-b" text-anchor="middle">L2</text>
+          <text x="239.5" y="498" class="a-m" text-anchor="middle">private</text>
+          <path d="M304 483H334" class="a-line" marker-end="url(#ah)"/>
+          <rect x="338" y="458" width="125" height="50" rx="8" class="a-sub a-sub--mem"/>
+          <text x="400.5" y="480" class="a-t a-b" text-anchor="middle">L3</text>
+          <text x="400.5" y="498" class="a-m" text-anchor="middle">shared, optional</text>
+          <path d="M465 483H495" class="a-line" marker-end="url(#ah)"/>
+          <rect x="499" y="458" width="125" height="50" rx="8" class="a-sub a-sub--mem"/>
+          <text x="561.5" y="480" class="a-t a-b" text-anchor="middle">DRAM</text>
+          <text x="561.5" y="498" class="a-m" text-anchor="middle">banked, open-page</text>
+          <text x="320" y="527" class="a-m" text-anchor="middle">MSHRs  &#183;  prefetchers  &#183;  LRU / PLRU / SRRIP / random</text>
+        </svg>
+        </div>
+
+        <div class="arch__gpu">
+        <svg class="archsvg" viewBox="0 0 300 540" role="img" aria-labelledby="arch-gpu-title arch-gpu-desc">
+          <title id="arch-gpu-title">SIMT GPU device model</title>
+          <desc id="arch-gpu-desc">A separate GPU device model: a kernel written in the open SIMT ISA is assembled with CFG-based reconvergence analysis, then runs on streaming multiprocessors with warp schedulers, ALU, SFU and load/store pipelines and per-warp scoreboards. Memory accesses are coalesced into 32-byte sectors and shared memory models bank conflicts, backed by per-SM L1 caches, a shared L2 and DRAM.</desc>
+          <defs>
+            <marker id="ahg" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 0L10 5L0 10z" class="a-ahead-gpu"/></marker>
+          </defs>
+          <rect x="1" y="1" width="298" height="537" rx="12" class="a-box a-box--gpu"/>
+          <text x="18" y="28" class="a-h a-h--gpu">SIMT GPU DEVICE</text>
+          <text x="282" y="28" class="a-m" text-anchor="end">separate model</text>
+
+          <rect x="16" y="44" width="268" height="52" rx="8" class="a-sub"/>
+          <text x="150" y="66" class="a-t a-b" text-anchor="middle">Kernel (.simt)</text>
+          <text x="150" y="84" class="a-m" text-anchor="middle">open, PTX-flavoured ISA</text>
+          <path d="M150 98V114" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
+
+          <rect x="16" y="118" width="268" height="52" rx="8" class="a-sub"/>
+          <text x="150" y="140" class="a-t a-b" text-anchor="middle">Assembler + CFG</text>
+          <text x="150" y="158" class="a-m" text-anchor="middle">post-dominator reconvergence</text>
+          <path d="M150 172V188" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
+
+          <rect x="16" y="192" width="268" height="118" rx="8" class="a-sub a-sub--gpu"/>
+          <text x="150" y="216" class="a-t a-b" text-anchor="middle">Streaming multiprocessors</text>
+          <rect x="30" y="228" width="240" height="22" rx="5" class="a-chip"/>
+          <text x="150" y="243" class="a-m" text-anchor="middle">LRR  &#183;  GTO  &#183;  two-level schedulers</text>
+          <rect x="30" y="254" width="240" height="22" rx="5" class="a-chip"/>
+          <text x="150" y="269" class="a-m" text-anchor="middle">ALU  &#183;  SFU  &#183;  LDST pipelines</text>
+          <rect x="30" y="280" width="240" height="22" rx="5" class="a-chip"/>
+          <text x="150" y="295" class="a-m" text-anchor="middle">per-warp scoreboards  &#183;  SIMT stack</text>
+          <path d="M150 312V328" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
+
+          <rect x="16" y="332" width="268" height="52" rx="8" class="a-sub"/>
+          <text x="150" y="354" class="a-t a-b" text-anchor="middle">Coalescing + shared memory</text>
+          <text x="150" y="372" class="a-m" text-anchor="middle">32-byte sectors  &#183;  bank conflicts</text>
+          <path d="M150 386V402" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
+
+          <rect x="16" y="406" width="268" height="52" rx="8" class="a-sub a-sub--mem"/>
+          <text x="150" y="428" class="a-t a-b" text-anchor="middle">L1 per SM  &#8594;  L2  &#8594;  DRAM</text>
+          <text x="150" y="446" class="a-m" text-anchor="middle">shared L2, banked DRAM</text>
+
+          <text x="150" y="486" class="a-m" text-anchor="middle">occupancy and its limiter  &#183;  SIMD efficiency</text>
+          <text x="150" y="506" class="a-m" text-anchor="middle">stall reasons for every issue slot</text>
+          <text x="150" y="526" class="a-m" text-anchor="middle">edu-tiny  &#183;  edu-small  &#183;  research-*</text>
+        </svg>
+        </div>
+      </div>
+      <p class="arch__hint">Scroll the diagram sideways to see all of it.</p>
+      <figcaption id="arch-cap" class="arch__cap">One engine, three interfaces. The GPU is a separate device model with its own assembler and memory hierarchy. Multi-core CPU runs (<code>cores = N</code>) give each core private L1 and L2 caches and a shared L3.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============================== GALLERY ============================== -->
+<section class="section section--alt" id="gallery" aria-labelledby="gallery-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Screenshot tour</p>
+      <h2 id="gallery-title">A desktop app that shows the machine at work</h2>
+      <p class="section__lede">Select a view to preview it. Open any screenshot full size with the expand button, then browse with the arrow keys.</p>
+    </header>
+    <div class="tour" data-tour>
+      <div class="tour__list" role="tablist" aria-label="GUI views" aria-orientation="vertical">
+        <p class="tour__group">Start</p>
+        <button role="tab" class="tour__tab" aria-selected="true" data-src="assets/screenshots/00-home.png" data-alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks">
+          <span class="tour__name">Home</span><span class="tour__desc">One-click demos and bundled open-source benchmarks</span></button>
+        <p class="tour__group">CPU mode</p>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/01-cpu-dashboard.png" data-alt="simpipe GUI dashboard with KPI tiles, top-down breakdown and time series of IPC, L1D miss rate, MPKI and ROB occupancy">
+          <span class="tour__name">Dashboard</span><span class="tour__desc">KPIs, top-down breakdown, IPC and miss-rate time series</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/02-cpu-pipeline.png" data-alt="Konata-style pipeline diagram of in-flight micro-ops with per-stage colours">
+          <span class="tour__name">Pipeline</span><span class="tour__desc">Konata-style diagram, long-latency loads, squashes and mispredicts</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/03-cpu-code.png" data-alt="Disassembly view with symbols and per-instruction stall heat">
+          <span class="tour__name">Code</span><span class="tour__desc">Disassembly with symbols and stall heat</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/04-cpu-registers.png" data-alt="Register file view with change highlighting">
+          <span class="tour__name">Registers</span><span class="tour__desc">Change highlighting, hex and decimal</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/05-cpu-memory.png" data-alt="Memory hierarchy diagram coloured by miss rate, with cache table and DRAM statistics">
+          <span class="tour__name">Memory</span><span class="tour__desc">Hierarchy coloured by miss rate, DRAM stats</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/06-cpu-console.png" data-alt="Console with program output and event log">
+          <span class="tour__name">Console</span><span class="tour__desc">Program output and event log</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/07-cpu-sweep.png" data-alt="Parameter sweep plotted against IPC">
+          <span class="tour__name">Sweep</span><span class="tour__desc">Any parameter, parallel runs, CSV export</span></button>
+        <p class="tour__group">GPU mode</p>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/08-gpu-kernel.png" data-alt="GPU kernel editor with syntax highlighting and live assembly listing showing reconvergence points">
+          <span class="tour__name">Kernel editor</span><span class="tour__desc">Live assembly with reconvergence points</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/09-gpu-launch.png" data-alt="GPU launch setup with grid, block, buffers and scalars">
+          <span class="tour__name">Launch</span><span class="tour__desc">Grid, block, buffers and scalars</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-SM IPC">
+          <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/11-gpu-buffers.png" data-alt="GPU buffer viewer showing device memory contents">
+          <span class="tour__name">Buffers</span><span class="tour__desc">Inspect device memory after a launch</span></button>
+      </div>
+      <div class="tour__stage" role="tabpanel" aria-live="polite">
+        <div class="tour__frame">
+          <img class="tour__img" src="assets/screenshots/00-home.png" width="1600" height="900" alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks" decoding="async">
+          <button class="tour__expand icon-btn" type="button" aria-label="Open screenshot full size" title="View full size">
+            <svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg>
+          </button>
+        </div>
+        <p class="tour__caption"><span class="tour__count">1 / 12</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<dialog class="lightbox" aria-label="Screenshot viewer">
+  <div class="lightbox__inner">
+    <img class="lightbox__img" alt="">
+    <p class="lightbox__cap"></p>
+    <button class="lightbox__btn lightbox__prev" type="button" aria-label="Previous screenshot"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
+    <button class="lightbox__btn lightbox__next" type="button" aria-label="Next screenshot"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+    <button class="lightbox__btn lightbox__close" type="button" aria-label="Close viewer"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+</dialog>
+
+<!-- ============================== GET STARTED ============================== -->
+<section class="section" id="start" aria-labelledby="start-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Get started</p>
+      <h2 id="start-title">Running in a few minutes</h2>
+      <p class="section__lede">You need Rust 1.82 or newer (<code>rustup</code>) and, for the Python API, Python 3.9 or newer. Small experiments can be written in RISC-V assembly and need no cross toolchain at all.</p>
+    </header>
+
+    <div class="tabs" data-tabs>
+      <div class="tabs__list" role="tablist" aria-label="Ways to run simpipe">
+        <button role="tab" id="tab-cli" aria-controls="panel-cli" aria-selected="true" class="tabs__tab">Command line</button>
+        <button role="tab" id="tab-py" aria-controls="panel-py" aria-selected="false" tabindex="-1" class="tabs__tab">Python</button>
+        <button role="tab" id="tab-gui" aria-controls="panel-gui" aria-selected="false" tabindex="-1" class="tabs__tab">Desktop GUI</button>
+        <button role="tab" id="tab-zig" aria-controls="panel-zig" aria-selected="false" tabindex="-1" class="tabs__tab">Build programs</button>
+      </div>
+
+      <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel">
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy command-line snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>git clone https://github.com/leondavi/simpipe &amp;&amp; cd simpipe
+cargo build --release
+
+<span class="c"># run bundled CoreMark (prebuilt RISC-V binary) on a 4-wide out-of-order core</span>
+./target/release/simpipe run examples/bin/riscv/coremark -p ooo-medium
+
+<span class="c"># Dhrystone and 17 Embench-IoT programs are bundled too, for RISC-V and x86-64</span>
+./target/release/simpipe run examples/bin/x86/embench-crc32 -p inorder-dual
+
+<span class="c"># list presets, print a full configuration tree, override any field</span>
+./target/release/simpipe presets
+./target/release/simpipe config ooo-medium --toml
+./target/release/simpipe run prog.elf -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null</code></pre>
+        </div>
+        <p class="tabs__note">Program output goes to stdout, reports go to stderr, and the exit code of <code>simpipe run</code> is the program's exit code. Add <code>--json out.json</code>, <code>--kanata out.log</code> or <code>--sample 10000:200000</code> as needed.</p>
+      </div>
+
+      <div role="tabpanel" id="panel-py" aria-labelledby="tab-py" class="tabs__panel" hidden>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>pip install maturin
+maturin develop      <span class="c"># builds the optimized Rust engine into the `simpipe` package</span>
+python examples/python/quickstart.py</code></pre>
+        </div>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code><span class="k">import</span> simpipe <span class="k">as</span> sp
+
+<span class="c"># compare instruction-level parallelism across cores</span>
+<span class="k">for</span> preset <span class="k">in</span> [<span class="s">"inorder-scalar"</span>, <span class="s">"inorder-dual"</span>, <span class="s">"ooo-small"</span>, <span class="s">"ooo-medium"</span>, <span class="s">"ooo-large"</span>]:
+    st = sp.run(<span class="s">"examples/riscv/dep_chain.s"</span>, preset)
+    <span class="f">print</span>(<span class="s">f"</span>{preset:16}<span class="s"> IPC </span>{st.ipc:.2f}<span class="s">  </span>{st.topdown()}<span class="s">"</span>)
+
+<span class="c"># parallel design-space exploration (the GIL is released while simulating)</span>
+rows = sp.sweep(<span class="s">"examples/riscv/mlp.s"</span>, <span class="s">"ooo-medium"</span>,
+                {<span class="s">"ooo.rob_size"</span>: [32, 64, 128, 256], <span class="s">"mem.l1d.mshrs"</span>: [4, 16]})
+<span class="f">print</span>(sp.table(rows, [<span class="s">"ooo.rob_size"</span>, <span class="s">"mem.l1d.mshrs"</span>, <span class="s">"ipc"</span>]))</code></pre>
+        </div>
+      </div>
+
+      <div role="tabpanel" id="panel-gui" aria-labelledby="tab-gui" class="tabs__panel" hidden>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy GUI launch snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>cargo run --release -p simpipe-ui
+
+<span class="c"># or open a program or GPU kernel directly</span>
+cargo run --release -p simpipe-ui examples/gpu/saxpy.simt</code></pre>
+        </div>
+        <div class="gui-help">
+          <p>Use the <strong>Examples</strong> menu for embedded demos, or open an ELF, RISC-V <code>.s</code>, x86-64 <code>.o</code>, gem5 trace or <code>.simt</code> kernel. Pick CPU or GPU mode and a preset, then run.</p>
+          <table class="keys">
+            <caption class="sr-only">Keyboard shortcuts</caption>
+            <thead><tr><th scope="col">Key</th><th scope="col">Action</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>Space</kbd></td><td>Run or pause (launch in GPU mode)</td></tr>
+              <tr><td><kbd>S</kbd></td><td>Step</td></tr>
+              <tr><td><kbd>R</kbd></td><td>Reset, applying pending configuration</td></tr>
+              <tr><td><kbd>Ctrl/Cmd</kbd> + <kbd>O</kbd></td><td>Open a file</td></tr>
+              <tr><td><kbd>Ctrl/Cmd</kbd> + <kbd>Enter</kbd></td><td>Launch kernel</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div role="tabpanel" id="panel-zig" aria-labelledby="tab-zig" class="tabs__panel" hidden>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy zig build snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code><span class="c"># zig ships static cross compilers for both ISAs</span>
+pip install ziglang
+python -m ziglang cc -target riscv64-linux-musl -static -O2 -o prog prog.c
+python -m ziglang cc -target x86_64-linux-musl  -static -O2 -o prog prog.c
+
+./target/release/simpipe run prog -p ooo-medium</code></pre>
+        </div>
+        <p class="tabs__note">Any static RV64GC or x86-64 Linux toolchain works. <code>examples/riscv/build.sh</code> and <code>examples/x86/build.sh</code> build the bundled C examples.</p>
+      </div>
+    </div>
+
+    <div class="next">
+      <a class="next__card" href="https://github.com/leondavi/simpipe#readme">
+        <svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>
+        <span><strong>Read the README</strong><small>Models, configuration tree, CLI reference</small></span>
+        <svg class="icon next__arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a>
+      <a class="next__card" href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md">
+        <svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg>
+        <span><strong>GPU ISA reference</strong><small>Registers, instructions, example kernels</small></span>
+        <svg class="icon next__arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a>
+      <a class="next__card" href="https://github.com/leondavi/simpipe/tree/master/examples">
+        <svg class="icon" aria-hidden="true"><use href="#i-binary"/></svg>
+        <span><strong>Example programs</strong><small>RISC-V, x86-64, kernels, configs, scripts</small></span>
+        <svg class="icon next__arrow" aria-hidden="true"><use href="#i-arrow"/></svg>
+      </a>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== ACCURACY ============================== -->
+<section class="section section--alt" id="accuracy" aria-labelledby="accuracy-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Accuracy you can verify</p>
+      <h2 id="accuracy-title">Validated against first principles, not folklore</h2>
+      <p class="section__lede">Every claim below is an automated test in the repository. Run them yourself with <code>cargo test --workspace --release</code> and <code>pytest</code>.</p>
+    </header>
+
+    <div class="levels">
+      <article class="level">
+        <span class="level__n">1</span>
+        <div>
+          <h3>Functional correctness</h3>
+          <p>Every frontend is checked against native execution. Real compiled programs (musl libc, <code>printf</code>, <code>qsort</code>, libm, SSE2 doubles, CRC, sorting, matrix multiply) produce byte-identical output and exit codes, and every timing configuration commits exactly the functional instruction count.</p>
+        </div>
+      </article>
+      <article class="level">
+        <span class="level__n">2</span>
+        <div>
+          <h3>Timing against first principles</h3>
+          <p>Microbenchmarks in <code>src_rs/simpipe-core/tests/timing_validation.rs</code> have analytically derived throughput, and the models must match it within a stated tolerance.</p>
+        </div>
+      </article>
+    </div>
+
+    <div class="table-wrap" tabindex="0" role="region" aria-labelledby="val-cap">
+      <table class="vtable">
+        <caption id="val-cap">Timing validation microbenchmarks</caption>
+        <thead>
+          <tr><th scope="col">Test</th><th scope="col">Expected</th><th scope="col">Checked</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Dependent ALU chain (OoO)</th><td data-label="Expected">1 op/cycle</td><td data-label="Checked"><span class="tol">within 5%</span></td></tr>
+          <tr><th scope="row">Independent ops, small / medium / large OoO</th><td data-label="Expected">fetch-block, width and ALU bound computed from the config</td><td data-label="Checked"><span class="tol">within 2%</span></td></tr>
+          <tr><th scope="row">Dependent <code>mul</code> / non-pipelined <code>div</code> chain</th><td data-label="Expected">1/3 and 1/18 op/cycle</td><td data-label="Checked"><span class="tol">within 6&ndash;8%</span></td></tr>
+          <tr><th scope="row">Load-to-use chain</th><td data-label="Expected">AGU + L1 latency per load</td><td data-label="Checked"><span class="tol">within 6%; measured latency exact</span></td></tr>
+          <tr><th scope="row">In-order scalar / dual width, no-bypass chain</th><td data-label="Expected">&le;1, &le;2, 1/(stages)</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">Fine-grained MT hides dependency stalls</th><td data-label="Expected">4 threads &gt; 2.5&times; one thread</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">Random vs perfect branch prediction</th><td data-label="Expected">~50% mispredicts, perfect &ge;1.3&times; faster</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">Store-to-load forwarding</th><td data-label="Expected">one forward per iteration</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">Store-set learning</th><td data-label="Expected">violations &ge;1 and &le;4; conservative = 0</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">DRAM latency and MLP</th><td data-label="Expected">&gt;80-cycle misses; 16 MSHRs &#8811; 1 MSHR</td><td data-label="Checked"><span class="pass"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>pass</span></td></tr>
+          <tr><th scope="row">SMARTS sampling on a two-phase program</th><td data-label="Expected">full-detail IPC</td><td data-label="Checked"><span class="tol">within 6% (0.2% on the kernel suite)</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="acc-foot">
+      <p><strong>GPU suite.</strong> Closed-form SIMD efficiency under divergence, bank conflicts of 0/2/62 for stride 1/2/32, coalescing of 4 vs 32 sectors, a dependent-chain latency of N&times;latency, tiled vs naive matmul traffic, and bit-exact kernel results.</p>
+      <div class="code code--compact">
+        <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy test commands"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>cargo test --workspace --release
+maturin develop &amp;&amp; pytest</code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== TEACHING ============================== -->
+<section class="section" id="teaching" aria-labelledby="teaching-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">For teaching and research</p>
+      <h2 id="teaching-title">Built for the lecture hall and the paper deadline</h2>
+      <p class="section__lede">Transparent models, small programs that make one idea visible, and enough fidelity to answer real design questions.</p>
+    </header>
+
+    <div class="teach">
+      <article class="teach__card teach__card--wide">
+        <div class="teach__text">
+          <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-branch"/></svg></span>
+          <h3>A GPU ISA with automatic reconvergence</h3>
+          <p>The assembler builds the control-flow graph and computes each branch's immediate post-dominator, which the SIMT stack uses the same way compilers insert SSY/BSYNC. Students write plain branches; the listing shows where the warp reconverges.</p>
+          <p>Every statistic is explained by a parameter you can see: achieved vs theoretical occupancy and its limiter, SIMD efficiency, coalescing, bank conflicts and a stall reason for every issue slot.</p>
+        </div>
+        <div class="code code--flush">
+          <div class="code__bar"><span class="code__lang">examples/gpu/divergence_demo.simt</span></div>
+<pre tabindex="0"><code>    and r5, r1, 1
+    setp.eq.u32 p0, r5, 0       <span class="c">// even lane?</span>
+    mov r6, 0
+    @p0 bra EVEN
+    add r6, r6, 3               <span class="c">// odd lanes; even lanes masked</span>
+    ...
+    bra JOIN
+<span class="lbl">EVEN:</span>
+    add r6, r6, 5               <span class="c">// even path</span>
+    ...
+<span class="lbl lbl--hi">JOIN:</span>                           <span class="c">// post-dominator: reconverge</span>
+    shl r7, r4, 2
+    add r7, r7, r0
+    st.global.u32 [r7], r6
+    exit</code></pre>
+        </div>
+      </article>
+
+      <article class="teach__card teach__card--presets">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+        <h3>Presets for every lecture</h3>
+        <p>Start from a well-known class of machine and change one parameter at a time.</p>
+        <dl class="presets">
+          <div><dt><code>inorder-scalar</code></dt><dd>Scalar, 4 execute stages, bimodal</dd></div>
+          <div><dt><code>inorder-dual</code></dt><dd>Dual-issue with gshare (Cortex-A55 / U74 class)</dd></div>
+          <div><dt><code>simpipe-mt</code></dt><dd>4-thread barrel, EVENT policy</dd></div>
+          <div><dt><code>ooo-small</code></dt><dd>2-wide, 64-entry ROB</dd></div>
+          <div><dt><code>ooo-medium</code></dt><dd>4-wide, 192-entry ROB, TAGE (A76 / SonicBOOM class)</dd></div>
+          <div><dt><code>ooo-large</code></dt><dd>8-wide fetch, 512-entry ROB</dd></div>
+          <div><dt><code>ideal</code></dt><dd>Perfect caches and prediction, for limit studies</dd></div>
+        </dl>
+        <p class="teach__meta">GPU: <code>edu-tiny</code>, <code>edu-small</code>, <code>research-medium</code>, <code>research-large</code></p>
+      </article>
+
+      <article class="teach__card">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span>
+        <h3>Compatible with simpipe v1</h3>
+        <p>The original Python model is kept verbatim in <code>src_py/legacy</code>, and its gem5 CSV traces replay on the new in-order pipeline with exact register dependencies. Every v1 parameter maps onto v2, and the original regression permutations still run.</p>
+        <div class="code code--flush code--compact">
+<pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> legacy
+stats = legacy.run(<span class="s">"data/histtab_tid_0_ctr_0.csv"</span>,
+                   NUM_THREADS=4, ISSUE_POLICY=<span class="s">"EVENT"</span>)
+rows = legacy.regression(<span class="s">"data/histtab_tid_0_ctr_0.csv"</span>)</code></pre>
+        </div>
+      </article>
+
+      <article class="teach__card">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
+        <h3>Notebooks and sweeps</h3>
+        <p>Sweep any dotted parameter in parallel from Python, from the CLI with <code>simpipe sweep --csv</code>, or from the GUI, and land the results in a DataFrame or CSV for plotting.</p>
+        <div class="code code--flush code--compact">
+<pre tabindex="0"><code>rows = sp.sweep(<span class="s">"prog.elf"</span>, <span class="s">"ooo-medium"</span>,
+                {<span class="s">"bpred.kind"</span>: [<span class="s">"gshare"</span>, <span class="s">"tage"</span>]})
+df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span></code></pre>
+        </div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== CITE ============================== -->
+<section class="section section--alt" id="cite" aria-labelledby="cite-title">
+  <div class="container cite">
+    <div class="cite__text">
+      <p class="eyebrow">Cite simpipe</p>
+      <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
+      <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
+      <p class="cite__apa">Leon, D. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 2.0.0) [Computer software]. https://github.com/leondavi/simpipe</p>
+    </div>
+    <div class="code cite__code">
+      <div class="code__bar"><span class="code__lang">BibTeX</span><button class="copy-btn" type="button" aria-label="Copy BibTeX entry"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy BibTeX</span></button></div>
+<pre tabindex="0"><code><span class="k">@software</span>{leon_simpipe_2026,
+  author  = {<span class="s">Leon, David</span>},
+  title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
+  year    = {<span class="s">2026</span>},
+  version = {<span class="s">2.0.0</span>},
+  license = {<span class="s">GPL-3.0-or-later</span>},
+  url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
+}</code></pre>
+    </div>
+  </div>
+</section>
+
+<!-- ============================== LIMITATIONS ============================== -->
+<section class="section" id="limitations" aria-labelledby="limits-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Limitations</p>
+      <h2 id="limits-title">Know what is modelled</h2>
+      <p class="section__lede">Stated plainly, so results are interpreted correctly.</p>
+    </header>
+    <ul class="limits">
+      <li><h3>Wrong path</h3><p>Wrong-path instructions are not executed. Their cost is fetch blocking until resolution plus the redirect penalty; they do not pollute caches or predictors.</p></li>
+      <li><h3>Multi-core</h3><p>Cores run independent programs. Caches are not coherent, and shared memory between cores is not modelled.</p></li>
+      <li><h3>RISC-V floating point</h3><p>Arithmetic uses round-to-nearest-even only; conversions honour every rounding mode. The inexact flag is set for conversions only.</p></li>
+      <li><h3>x86-64</h3><p>No x87, AVX/VEX, SSE3+ or 0F38/0F3A opcodes. The decode front end (length, uop cache, macro-fusion) is reduced to width parameters.</p></li>
+      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack without independent thread scheduling, and a single-ported L2 without interconnect contention.</p></li>
+    </ul>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="container footer__inner">
+    <div class="footer__brand">
+      <a class="brand" href="#top" aria-label="Back to top">
+        <svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/><rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg>
+        <span class="brand__name">simpipe</span>
+      </a>
+      <p>A fast, flexible and accurate CPU/GPU micro-architecture simulator.</p>
+      <p class="footer__meta">Created by David Leon. Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license.</p>
+    </div>
+    <nav class="footer__col" aria-label="Project">
+      <h2>Project</h2>
+      <a href="https://github.com/leondavi/simpipe">Source code</a>
+      <a href="https://github.com/leondavi/simpipe/issues">Issues</a>
+      <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">License</a>
+      <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff">CITATION.cff</a>
+    </nav>
+    <nav class="footer__col" aria-label="Documentation">
+      <h2>Documentation</h2>
+      <a href="https://github.com/leondavi/simpipe#readme">README</a>
+      <a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md">GPU ISA reference</a>
+      <a href="https://github.com/leondavi/simpipe/tree/master/examples/python">Python examples</a>
+      <a href="https://github.com/leondavi/simpipe/tree/master/examples/configs">Example configs</a>
+    </nav>
+    <nav class="footer__col" aria-label="On this page">
+      <h2>On this page</h2>
+      <a href="#demo">Demo</a>
+      <a href="#start">Get started</a>
+      <a href="#accuracy">Accuracy</a>
+      <a href="#cite">Cite</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

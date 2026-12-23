@@ -1,0 +1,23 @@
+# A wide out-of-order core with a large window and an aggressive memory
+# system. Files may name a `preset` and override any subset of fields.
+#   simpipe run prog.elf -c examples/configs/big_core.toml
+preset = "ooo-large"
+name = "big-core"
+
+[ooo]
+rob_size = 640
+iq_size = 256
+mem_dep = "store_sets"
+
+[bpred]
+kind = "tage"
+tage_tables = 12
+tage_max_history = 1000
+
+[mem.l1d]
+size_kb = 64
+assoc = 16
+prefetcher = { kind = "stride", degree = 4, table = 128 }
+
+[mem.l2]
+size_kb = 4096

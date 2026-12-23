@@ -1,0 +1,51 @@
+// matmul_naive.simt -- C = A * B for N x N row-major f32 matrices.
+//
+// One thread per output element; each thread walks a full row of A and a
+// full column of B straight from global memory.
+// Parameters: [0] A  [1] B  [2] C  [3] N
+// Launch: block = (16, 16), grid = (ceil(N/16), ceil(N/16)).
+// Things to observe: loads of B are coalesced (consecutive columns), loads
+// of A are broadcasts (every lane of a row reads the same word). Compare
+// global transactions and DRAM traffic with matmul_tiled.simt.
+
+.kernel matmul_naive
+    ld.param r0, [0]            // A
+    ld.param r1, [1]            // B
+    ld.param r2, [2]            // C
+    ld.param r3, [3]            // N
+
+    mov r4, %ctaid.y
+    mov r5, %ntid.y
+    mov r6, %tid.y
+    mad.lo.u32 r7, r4, r5, r6   // row
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r8, r4, r5, r6   // col
+    setp.ge.u32 p0, r7, r3
+    @p0 exit
+    setp.ge.u32 p0, r8, r3
+    @p0 exit
+
+    mov.f32 r9, 0.0             // accumulator
+    mov r10, 0                  // k
+    mul.lo.u32 r11, r7, r3      // row * N
+LOOP:
+    add r12, r11, r10           // A[row*N + k]
+    shl r12, r12, 2
+    add r12, r12, r0
+    ld.global.f32 r13, [r12]
+    mad.lo.u32 r14, r10, r3, r8 // B[k*N + col]
+    shl r14, r14, 2
+    add r14, r14, r1
+    ld.global.f32 r15, [r14]
+    fma.rn.f32 r9, r13, r15, r9
+    add r10, r10, 1
+    setp.lt.u32 p1, r10, r3
+    @p1 bra LOOP
+
+    mad.lo.u32 r16, r7, r3, r8  // C[row*N + col]
+    shl r16, r16, 2
+    add r16, r16, r2
+    st.global.f32 [r16], r9
+    exit

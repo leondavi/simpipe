@@ -1,0 +1,14 @@
+[package]
+name = "simpipe-core"
+description = "Simpipe: a fast, flexible CPU/GPU micro-architecture simulation engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]

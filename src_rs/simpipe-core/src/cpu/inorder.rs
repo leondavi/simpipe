@@ -1,0 +1,528 @@
+//! Multithreaded in-order pipeline — the original simpipe model, rebuilt.
+//!
+//! * Fine-grained multithreading with selectable thread policies
+//!   (RR / EVENT / COARSE / ICOUNT).
+//! * Per-thread fetch queues fed by a shared fetch port with configurable
+//!   fetch width, extra fetch delay and real L1I accesses.
+//! * In-order issue (optionally superscalar) with a per-register scoreboard,
+//!   optional bypass network and functional-unit structural hazards.
+//! * Configurable execute depth; branches resolve at a configurable stage;
+//!   optional branch prediction (otherwise every taken branch flushes).
+
+use std::collections::VecDeque;
+
+use crate::bpred::{BranchUnit, Outcome};
+use crate::config::{InOrderConfig, ThreadPolicy};
+use crate::cpu::{CoreMemPorts, FuTable, ThreadCtx};
+use crate::mem::MemSystem;
+use crate::pipeview::PipeView;
+use crate::stats::{CoreStats, PcProfile, ThreadStats};
+use crate::types::*;
+
+#[derive(Clone)]
+struct FEntry {
+    uop: MicroOp,
+    fetch_cycle: Cycle,
+    ready: Cycle,
+    mispredicted: bool,
+}
+
+struct HwThread {
+    ctx: ThreadCtx,
+    fq: VecDeque<FEntry>,
+    /// Cycle at which each architectural register's value is available.
+    sb: Vec<Cycle>,
+    /// Register written by a load still in flight (for top-down attribution).
+    sb_load: Vec<bool>,
+    fetch_busy_until: Cycle,
+    fetch_stall_until: Cycle,
+    waiting_branch: bool,
+    last_commit: Cycle,
+    last_line: u64,
+    /// Commit cycles of this thread's in-flight ops (monotonic per thread).
+    commits: VecDeque<Cycle>,
+    insts: u64,
+    uops: u64,
+    done: bool,
+}
+
+pub struct InOrderCore {
+    pub cfg: InOrderConfig,
+    pub core_id: u32,
+    threads: Vec<HwThread>,
+    pub ports: CoreMemPorts,
+    pub bpred: BranchUnit,
+    fus: FuTable,
+    fetch_rr: usize,
+    cur: usize,
+    next_id: u64,
+    pub pipeview: PipeView,
+    pub stats: CoreStats,
+    op_mix: [u64; OpClass::COUNT],
+    profile: Option<crate::mem::guest::FastMap<Addr, (u64, u64)>>,
+    load_lat_acc: u64,
+    pub last_commit: Cycle,
+    pub done: bool,
+}
+
+#[inline]
+fn is_event(u: &MicroOp) -> bool {
+    matches!(u.class, OpClass::Load | OpClass::Branch | OpClass::Jump | OpClass::IntMul | OpClass::IntDiv)
+}
+
+impl InOrderCore {
+    pub fn new(
+        core_id: u32,
+        cfg: InOrderConfig,
+        threads: Vec<ThreadCtx>,
+        ports: CoreMemPorts,
+        bpred: BranchUnit,
+        pipeview_cap: usize,
+        profile: bool,
+    ) -> Self {
+        let hw = threads
+            .into_iter()
+            .map(|ctx| HwThread {
+                ctx,
+                fq: VecDeque::with_capacity(cfg.fetch_queue as usize + 8),
+                sb: vec![0; MAX_ARCH_REGS],
+                sb_load: vec![false; MAX_ARCH_REGS],
+                fetch_busy_until: 0,
+                fetch_stall_until: 0,
+                waiting_branch: false,
+                last_commit: 0,
+                last_line: u64::MAX,
+                commits: VecDeque::new(),
+                insts: 0,
+                uops: 0,
+                done: false,
+            })
+            .collect();
+        InOrderCore {
+            fus: FuTable::new(&cfg.fus),
+            threads: hw,
+            fetch_rr: 0,
+            cur: 0,
+            next_id: 0,
+            pipeview: PipeView::new(pipeview_cap),
+            stats: CoreStats { core: core_id, model: "inorder".into(), ..Default::default() },
+            op_mix: [0; OpClass::COUNT],
+            profile: if profile { Some(Default::default()) } else { None },
+            load_lat_acc: 0,
+            last_commit: 0,
+            done: false,
+            core_id,
+            cfg,
+            ports,
+            bpred,
+        }
+    }
+
+    pub fn thread_ctx(&mut self, tid: usize) -> &mut ThreadCtx {
+        &mut self.threads[tid].ctx
+    }
+    pub fn num_threads(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Can the head of thread `t` issue at `now`?
+    fn head_ready(&self, t: usize, now: Cycle) -> bool {
+        let th = &self.threads[t];
+        let Some(f) = th.fq.front() else { return false };
+        if f.ready > now {
+            return false;
+        }
+        if f.uop.src_iter().any(|r| th.sb[r as usize] > now) {
+            return false;
+        }
+        if f.uop.serialize && !th.commits.is_empty() {
+            return false;
+        }
+        self.fus.next_free(f.uop.class) <= now
+    }
+
+    fn select_thread(&mut self, now: Cycle) -> Option<usize> {
+        let n = self.threads.len();
+        let ready: Vec<bool> = (0..n).map(|t| self.head_ready(t, now)).collect();
+        if !ready.iter().any(|&r| r) {
+            return None;
+        }
+        let rr_from = |start: usize| (1..=n).map(|k| (start + k) % n).find(|&t| ready[t]);
+        let pick = match self.cfg.thread_policy {
+            ThreadPolicy::Rr => rr_from(self.cur),
+            ThreadPolicy::Event => {
+                let keep =
+                    ready[self.cur] && self.threads[self.cur].fq.front().map(|f| is_event(&f.uop)).unwrap_or(false);
+                if keep {
+                    Some(self.cur)
+                } else {
+                    rr_from(self.cur)
+                }
+            }
+            ThreadPolicy::Coarse => {
+                if ready[self.cur] {
+                    Some(self.cur)
+                } else {
+                    rr_from(self.cur)
+                }
+            }
+            ThreadPolicy::Icount => (0..n)
+                .filter(|&t| ready[t])
+                .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur) % n)),
+        };
+        if let Some(p) = pick {
+            self.cur = p;
+        }
+        pick
+    }
+
+    fn issue(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        let Some(t) = self.select_thread(now) else { return 0 };
+        let mut issued = 0;
+        let stages = self.cfg.execute_stages.max(1) as u64;
+        while issued < self.cfg.issue_width as usize {
+            if !self.head_ready(t, now) {
+                break;
+            }
+            let f = self.threads[t].fq.front().unwrap().clone();
+            let u = f.uop;
+            let Some(lat) = self.fus.try_issue(u.class, now) else { break };
+            let mut complete = now + lat as u64;
+            let mut mem_lat = 0;
+            if let Some(m) = u.mem {
+                if u.is_load() {
+                    complete = self.ports.load(mem, m.addr, u.pc, now + lat as u64);
+                    mem_lat = (complete - now) as u32;
+                    self.load_lat_acc += complete - now;
+                    self.stats.loads += 1;
+                } else {
+                    self.ports.store(mem, m.addr, u.pc, now + lat as u64);
+                    self.stats.stores += 1;
+                }
+            } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
+                // Trace input without addresses: assume an L1 hit.
+                complete = now + lat as u64 + self.ports.l1d_latency as u64;
+            }
+            let avail = if self.cfg.forwarding { complete } else { complete.max(now + stages) };
+            let th = &mut self.threads[t];
+            th.fq.pop_front();
+            for d in u.dst_iter() {
+                th.sb[d as usize] = avail;
+                th.sb_load[d as usize] = u.is_load();
+            }
+            if f.mispredicted {
+                let resolve = now + self.cfg.branch_resolve_stage as u64;
+                th.fetch_stall_until = resolve + self.cfg.mispredict_penalty as u64;
+                th.waiting_branch = false;
+            }
+            let commit = th.last_commit.max(complete).max(now + stages);
+            th.last_commit = commit;
+            th.commits.push_back(commit);
+            th.uops += 1;
+            if u.last_uop {
+                th.insts += 1;
+            }
+            self.last_commit = self.last_commit.max(now);
+            self.op_mix[u.class.idx()] += 1;
+            if let Some(p) = self.profile.as_mut() {
+                if u.first_uop() {
+                    let e = p.entry(u.pc).or_default();
+                    e.0 += 1;
+                    e.1 += now.saturating_sub(f.ready);
+                }
+            }
+            if self.pipeview.enabled() {
+                let id = self.next_id;
+                self.pipeview.push(
+                    id,
+                    t as u32,
+                    u.seq,
+                    u.pc,
+                    u.uop_idx,
+                    u.class,
+                    [f.fetch_cycle, f.ready, 0, now, complete, commit],
+                    false,
+                    f.mispredicted,
+                    mem_lat,
+                );
+            }
+            self.next_id += 1;
+            issued += 1;
+            // A serializing op or a taken control transfer ends the issue group.
+            if u.serialize || u.branch.map(|b| b.taken).unwrap_or(false) {
+                break;
+            }
+        }
+        issued
+    }
+
+    fn fetch(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        let n = self.threads.len();
+        let fw = self.cfg.fetch_width.max(1) as usize;
+        // Shared fetch port: pick the next thread (round robin) able to fetch.
+        let mut chosen = None;
+        for k in 1..=n {
+            let t = (self.fetch_rr + k) % n;
+            let th = &mut self.threads[t];
+            if th.done || th.waiting_branch || now < th.fetch_stall_until || now < th.fetch_busy_until {
+                continue;
+            }
+            if th.fq.len() + fw > self.cfg.fetch_queue as usize {
+                continue;
+            }
+            if th.ctx.peek().is_none() {
+                continue;
+            }
+            chosen = Some(t);
+            break;
+        }
+        let Some(t) = chosen else { return 0 };
+        self.fetch_rr = t;
+        let block_bytes = (fw * 4) as u64;
+        let first_pc = self.threads[t].ctx.peek().unwrap().pc;
+        let line = first_pc >> 6;
+        let t_line = self.ports.fetch(mem, first_pc, now);
+        let ready = t_line.max(now + self.ports.l1i_latency as u64) + self.cfg.fetch_delay as u64;
+        let block = first_pc / block_bytes;
+        let th = &mut self.threads[t];
+        th.last_line = line;
+        let miss = t_line > now + self.ports.l1i_latency as u64;
+        // The fetch pipeline accepts one request per cycle; an I-cache miss
+        // (or the legacy blocking mode) holds the port until the data returns.
+        th.fetch_busy_until = if miss || self.cfg.fetch_blocking { ready } else { now + 1 };
+        if miss {
+            self.stats.stalls.icache_stall += t_line - now - self.ports.l1i_latency as u64;
+        }
+        let mut macros = 0;
+        let mut uops = 0;
+        let mut prev_end = first_pc;
+        while macros < fw {
+            let Some(u) = th.ctx.peek() else { break };
+            if u.first_uop() && (u.pc / block_bytes != block || (macros > 0 && u.pc != prev_end)) {
+                break;
+            }
+            let mut stop = false;
+            loop {
+                let u = th.ctx.pop().unwrap();
+                let mut mispredicted = false;
+                if let Some(b) = u.branch {
+                    if u.class.is_ctrl() {
+                        let o = if self.cfg.branch_prediction {
+                            let o = self.bpred.predict_and_train(u.pc, &b);
+                            if b.kind.is_call() {
+                                self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
+                            }
+                            o
+                        } else {
+                            self.bpred.stats.branches += 1;
+                            if b.kind == BranchKind::Cond {
+                                self.bpred.stats.cond_branches += 1;
+                            }
+                            if b.taken {
+                                self.bpred.stats.mispredicts += 1;
+                                if b.kind == BranchKind::Cond {
+                                    self.bpred.stats.cond_mispredicts += 1;
+                                }
+                                Outcome::Mispredict
+                            } else {
+                                Outcome::Correct
+                            }
+                        };
+                        match o {
+                            Outcome::Mispredict => {
+                                mispredicted = true;
+                                th.waiting_branch = true;
+                                stop = true;
+                            }
+                            Outcome::DecodeRedirect => {
+                                th.fetch_stall_until = ready + 1;
+                                stop = true;
+                            }
+                            Outcome::Correct => {
+                                if b.taken {
+                                    stop = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                prev_end = u.pc + u.inst_bytes as u64;
+                let last = u.last_uop;
+                th.fq.push_back(FEntry { uop: u, fetch_cycle: now, ready, mispredicted });
+                uops += 1;
+                if last {
+                    break;
+                }
+                match th.ctx.peek() {
+                    Some(n) if !n.first_uop() => continue,
+                    _ => break,
+                }
+            }
+            macros += 1;
+            if stop {
+                break;
+            }
+        }
+        uops
+    }
+
+    /// Re-activate a core that drained because its streams hit a limit.
+    pub fn resume(&mut self) {
+        self.done = false;
+        for th in self.threads.iter_mut() {
+            th.done = false;
+        }
+    }
+
+    pub fn tick(&mut self, now: Cycle, mem: &mut MemSystem) -> bool {
+        if self.done {
+            return false;
+        }
+        for th in self.threads.iter_mut() {
+            while th.commits.front().is_some_and(|&c| c <= now) {
+                th.commits.pop_front();
+            }
+        }
+        let issued = self.issue(now, mem);
+        let fetched = self.fetch(now, mem);
+        self.account(now, issued, 1);
+        let mut all_done = true;
+        for th in self.threads.iter_mut() {
+            if !th.done && th.fq.is_empty() && !th.waiting_branch && th.ctx.finished() {
+                th.done = true;
+            }
+            all_done &= th.done;
+        }
+        if all_done && self.threads.iter().all(|t| t.commits.is_empty()) {
+            self.done = true;
+            let end = self.threads.iter().map(|t| t.last_commit).max().unwrap_or(now);
+            self.stats.cycles = end.max(now) + 1;
+        }
+        issued + fetched > 0
+    }
+
+    fn account(&mut self, now: Cycle, issued: usize, k: u64) {
+        let w = self.cfg.issue_width as u64;
+        let td = &mut self.stats.topdown;
+        td.slots += w * k;
+        td.retiring += issued as u64 * k;
+        let lost = (w - issued as u64) * k;
+        if lost == 0 {
+            return;
+        }
+        // Attribute lost slots to the most "advanced" reason among threads.
+        let mut have_inst = false;
+        let mut mem_wait = false;
+        let mut badspec = false;
+        for th in &self.threads {
+            if th.waiting_branch || (now < th.fetch_stall_until && th.fq.is_empty()) {
+                badspec = true;
+            }
+            if let Some(f) = th.fq.front() {
+                if f.ready <= now {
+                    have_inst = true;
+                    if f.uop.src_iter().any(|r| th.sb[r as usize] > now && th.sb_load[r as usize]) {
+                        mem_wait = true;
+                    }
+                }
+            }
+        }
+        if have_inst {
+            if mem_wait {
+                td.backend_memory += lost;
+            } else {
+                td.backend_core += lost;
+            }
+        } else if badspec {
+            td.bad_speculation += lost;
+            self.stats.stalls.mispredict_recovery += k;
+        } else {
+            td.frontend_bound += lost;
+            self.stats.stalls.fetch_empty += k;
+        }
+    }
+
+    pub fn next_event(&self, now: Cycle) -> Cycle {
+        let mut t = Cycle::MAX;
+        for th in &self.threads {
+            for c in [th.fetch_busy_until, th.fetch_stall_until] {
+                if c > now {
+                    t = t.min(c);
+                }
+            }
+            if let Some(f) = th.fq.front() {
+                if f.ready > now {
+                    t = t.min(f.ready);
+                }
+                for r in f.uop.src_iter() {
+                    let c = th.sb[r as usize];
+                    if c > now {
+                        t = t.min(c);
+                    }
+                }
+                let fu = self.fus.next_free(f.uop.class);
+                if fu > now {
+                    t = t.min(fu);
+                }
+            }
+        }
+        for th in &self.threads {
+            if let Some(&c) = th.commits.front() {
+                if c > now {
+                    t = t.min(c);
+                }
+            }
+        }
+        if t == Cycle::MAX {
+            now + 1
+        } else {
+            t
+        }
+    }
+
+    pub fn skip_idle(&mut self, now: Cycle, k: u64) {
+        if k > 0 && !self.done {
+            self.account(now, 0, k);
+        }
+    }
+
+    pub fn finalize(&mut self, cycles: Cycle) -> CoreStats {
+        let mut s = self.stats.clone();
+        if s.cycles == 0 {
+            s.cycles = cycles;
+        }
+        s.bpred = self.bpred.stats.clone();
+        s.insts = self.threads.iter().map(|t| t.insts).sum();
+        s.uops = self.threads.iter().map(|t| t.uops).sum();
+        s.threads = self
+            .threads
+            .iter()
+            .map(|t| ThreadStats { tid: t.ctx.tid, insts: t.insts, uops: t.uops, exit_code: t.ctx.fe.exit_code() })
+            .collect();
+        s.op_mix = OpClass::ALL
+            .iter()
+            .filter(|c| self.op_mix[c.idx()] > 0)
+            .map(|c| (c.name().to_string(), self.op_mix[c.idx()]))
+            .collect();
+        s.avg_load_latency = self.load_lat_acc as f64 / s.loads.max(1) as f64;
+        s.fu_busy = self.fus.pools.iter().map(|p| (p.name.clone(), p.busy)).collect();
+        s.finalize();
+        s
+    }
+
+    pub fn profile(&self) -> Vec<PcProfile> {
+        match &self.profile {
+            Some(p) => p.iter().map(|(&pc, &(count, stall))| PcProfile { pc, count, stall_cycles: stall }).collect(),
+            None => vec![],
+        }
+    }
+
+    pub fn threads_mut(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {
+        self.threads.iter_mut().map(|t| &mut t.ctx)
+    }
+
+    /// Disjoint borrows used by functional warm-up.
+    pub fn warm_parts(&mut self) -> (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) {
+        (&mut self.bpred, self.threads.iter_mut().map(|t| &mut t.ctx).collect(), self.ports)
+    }
+}
