@@ -39,6 +39,8 @@ type Page = Box<[u8; PAGE_SIZE]>;
 pub struct GuestMemory {
     pages: FastMap<u64, usize>,
     store: Vec<Page>,
+    /// Indices of zeroed pages in `store` released by `unmap_range`.
+    free: Vec<usize>,
     tlb_tag: [u64; TLB_ENTRIES],
     tlb_idx: [usize; TLB_ENTRIES],
     /// Lowest/highest address written by the loader (informational).
@@ -57,6 +59,7 @@ impl GuestMemory {
         GuestMemory {
             pages: FastMap::default(),
             store: Vec::new(),
+            free: Vec::new(),
             tlb_tag: [u64::MAX; TLB_ENTRIES],
             tlb_idx: [0; TLB_ENTRIES],
             image_lo: u64::MAX,
@@ -64,8 +67,53 @@ impl GuestMemory {
         }
     }
 
+    /// Number of allocated (mapped) pages.
     pub fn num_pages(&self) -> usize {
-        self.store.len()
+        self.store.len() - self.free.len()
+    }
+
+    /// Unmap `[addr, addr + len)`: pages entirely inside the range are
+    /// released (and recycled by later allocations) and the parts of partially
+    /// covered pages are zeroed, so the whole range reads as zero afterwards.
+    pub fn unmap_range(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let first_full = addr.div_ceil(PAGE_SIZE as u64);
+        let end_full = end >> PAGE_BITS; // exclusive
+
+        // Partial pages at either end.
+        let zero_part = |m: &mut Self, lo: u64, hi: u64| {
+            if lo < hi {
+                if let Some(i) = m.lookup(lo >> PAGE_BITS) {
+                    let off = (lo & PAGE_MASK) as usize;
+                    m.store[i][off..off + (hi - lo) as usize].fill(0);
+                }
+            }
+        };
+        if first_full > end_full {
+            // The range lies inside a single page.
+            zero_part(self, addr, end);
+            return;
+        }
+        zero_part(self, addr, first_full << PAGE_BITS);
+        zero_part(self, end_full << PAGE_BITS, end);
+        let victims: Vec<u64> = if end_full - first_full > self.pages.len() as u64 {
+            self.pages.keys().copied().filter(|v| (first_full..end_full).contains(v)).collect()
+        } else {
+            (first_full..end_full).filter(|v| self.pages.contains_key(v)).collect()
+        };
+        for vpn in victims {
+            if let Some(i) = self.pages.remove(&vpn) {
+                self.store[i].fill(0);
+                self.free.push(i);
+                let slot = (vpn as usize) & (TLB_ENTRIES - 1);
+                if self.tlb_tag[slot] == vpn {
+                    self.tlb_tag[slot] = u64::MAX;
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -85,8 +133,13 @@ impl GuestMemory {
         if let Some(i) = self.lookup(vpn) {
             return i;
         }
-        let idx = self.store.len();
-        self.store.push(Box::new([0u8; PAGE_SIZE]));
+        let idx = match self.free.pop() {
+            Some(i) => i,
+            None => {
+                self.store.push(Box::new([0u8; PAGE_SIZE]));
+                self.store.len() - 1
+            }
+        };
         self.pages.insert(vpn, idx);
         let slot = (vpn as usize) & (TLB_ENTRIES - 1);
         self.tlb_tag[slot] = vpn;
@@ -257,5 +310,32 @@ mod tests {
         assert_eq!(m.read_u32(0x9999_0000), 0);
         m.write_u16(0xdead_beef, 0xabcd);
         assert_eq!(m.read_sized(0xdead_beef, 2), 0xabcd);
+    }
+
+    #[test]
+    fn unmap_range_zeroes_and_recycles() {
+        let mut m = GuestMemory::new();
+        let data = vec![0xa5u8; 5 * PAGE_SIZE];
+        m.write_bytes(0x10_0000, &data);
+        assert_eq!(m.num_pages(), 5);
+        // Unmap from the middle of page 0 to the middle of page 3.
+        m.unmap_range(0x10_0800, 3 * PAGE_SIZE as u64);
+        assert_eq!(m.num_pages(), 3); // pages 1 and 2 released
+        assert_eq!(m.read_u8(0x10_07ff), 0xa5);
+        assert_eq!(m.read_u8(0x10_0800), 0);
+        assert_eq!(m.read_u8(0x10_1800), 0);
+        assert_eq!(m.read_u8(0x10_37ff), 0);
+        assert_eq!(m.read_u8(0x10_3800), 0xa5);
+        assert!(!m.is_mapped(0x10_1000));
+        // Released pages are reused, zeroed.
+        m.write_u8(0x50_0000, 1);
+        m.write_u8(0x60_0000, 1);
+        assert_eq!(m.num_pages(), 5);
+        assert_eq!(m.read_u64(0x50_0008), 0);
+        assert_eq!(m.store.len(), 5);
+        // A huge range only visits mapped pages.
+        m.unmap_range(0, 1 << 47);
+        assert_eq!(m.num_pages(), 0);
+        assert_eq!(m.read_u8(0x10_3800), 0);
     }
 }
