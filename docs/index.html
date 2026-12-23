@@ -12,7 +12,7 @@
 <link rel="canonical" href="https://leondavi.github.io/simpipe/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="simpipe: CPU/GPU micro-architecture simulator">
-<meta property="og:description" content="Rust engine, Python API, native GUI. Runs real RISC-V and x86-64 Linux binaries on in-order and out-of-order cores, with caches, DRAM, TAGE and an open SIMT GPU.">
+<meta property="og:description" content="Rust engine, Python API, native GUI. Runs unmodified RISC-V and x86-64 Linux binaries on in-order and out-of-order cores, with caches, DRAM, TAGE and an open SIMT GPU.">
 <meta property="og:url" content="https://leondavi.github.io/simpipe/">
 <meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
 <meta name="twitter:card" content="summary_large_image">
@@ -105,7 +105,7 @@
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
     <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 2.0 &middot; open source &middot; GPL-3.0-or-later</p>
-    <h1 id="hero-title" class="hero__title">Cycle-level CPU and GPU simulation <span class="grad">for real programs.</span></h1>
+    <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
       unmodified RISC-V (RV64GC) and x86-64 Linux binaries on multithreaded in-order and
@@ -222,7 +222,7 @@
       </article>
       <article class="feature">
         <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
-        <h3>Real ISAs, real programs</h3>
+        <h3>Execution-driven, no traces</h3>
         <p>Static Linux ELF executables run directly, with deterministic syscall emulation that makes every run reproducible bit for bit.</p>
         <ul class="feature__list"><li>RV64GC + Zba, Zbb, Zicond, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl libc, printf, qsort, libm run bit-exact</li><li>ROI markers, warm-up and fast-forward</li></ul>
       </article>

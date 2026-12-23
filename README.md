@@ -2,7 +2,7 @@
 
 # simpipe
 
-**Cycle-level CPU and GPU simulation for real programs.**
+**Cycle-level simulation for CPU and GPU research.**
 
 A fast, flexible and accurate micro-architecture simulator with a Rust engine,
 a Python API and a native GUI. It runs real RISC-V and x86-64 binaries and
@@ -31,7 +31,7 @@ Architecture simulators are usually either fast but abstract, or accurate but
 slow and hard to set up. simpipe aims to be all three: fast, accurate and easy
 to use. It also lets you see exactly what the machine is doing.
 
-- **Real programs, no setup.** Run unmodified static Linux binaries (RISC-V
+- **Execution-driven, no setup.** Run unmodified static Linux binaries (RISC-V
   RV64GC or x86-64), hand-written assembly, or the bundled CoreMark,
   Dhrystone and Embench-IoT programs. gem5, full-system images and trace
   generation are not needed.
