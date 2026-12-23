@@ -317,7 +317,6 @@ fn x86_elf_programs_honour_the_microop_contract() {
 /// address register record the address computed after the write-back (the
 /// loaded value), so the timing model accesses the wrong address.
 #[test]
-#[ignore = "x86 frontend: open finding, the memory address is taken after the destination is written"]
 fn x86_load_addresses_are_the_addresses_read() {
     check("x86-addr", programs("x86"), BUDGET, &[]);
 }
