@@ -238,7 +238,7 @@ fn csr_num(s: &str) -> Option<u32> {
         "instret" => 0xc02,
         "mhartid" => 0xf14,
         "misa" => 0x301,
-        other => return parse_int(other).map(|v| v as u32),
+        other => return parse_int(other).filter(|v| (0..=0xfff).contains(v)).map(|v| v as u32),
     })
 }
 
@@ -884,7 +884,10 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
     let enc = |name: &str| asm.enc.get(name).copied().unwrap();
     // ------------------------------------------------ pseudo-instructions
     match mnem {
-        "nop" => return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]),
+        "nop" => {
+            need(0)?;
+            return Ok(vec![enc_i(0x13, 0, 0, 0, 0)]);
+        }
         "fence" => {
             // `fence` alone is `fence iorw, iorw`.
             let (pred, succ) = match ops.len() {
@@ -989,7 +992,10 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             return Ok(vec![enc_i(0x67, 0, 0, reg_x(&ops[0], line)?, 0)]);
         }
         "jalr" if ops.len() == 1 => return Ok(vec![enc_i(0x67, 0, 1, reg_x(&ops[0], line)?, 0)]),
-        "ret" => return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]),
+        "ret" => {
+            need(0)?;
+            return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]);
+        }
         "fmv.s" | "fmv.d" | "fabs.s" | "fabs.d" | "fneg.s" | "fneg.d" => {
             need(2)?;
             let (d, s) = (reg_f(&ops[0], line)?, reg_f(&ops[1], line)?);
@@ -1110,6 +1116,9 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
         Fmt::U => {
             need(2)?;
             let v = ev(&ops[1])?;
+            if !(0..=0xfffff).contains(&v) {
+                return Err(err(line, format!("immediate {v} does not fit in 20 bits (use %hi/%pcrel_hi)")));
+            }
             enc_u(en.opcode, reg_x(&ops[0], line)?, v as u32)
         }
         Fmt::J => {
@@ -1123,7 +1132,15 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
         Fmt::Csr | Fmt::CsrI => {
             need(3)?;
             let c = csr_num(&ops[1]).ok_or_else(|| err(line, format!("bad CSR `{}`", ops[1])))?;
-            let src = if en.fmt == Fmt::Csr { reg_x(&ops[2], line)? as u32 } else { (ev(&ops[2])? as u32) & 31 };
+            let src = if en.fmt == Fmt::Csr {
+                reg_x(&ops[2], line)? as u32
+            } else {
+                let v = ev(&ops[2])?;
+                if !(0..32).contains(&v) {
+                    return Err(err(line, format!("CSR immediate {v} out of range [0, 31]")));
+                }
+                v as u32
+            };
             (c << 20) | (src << 15) | (en.f3 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73
         }
         Fmt::Lr => {
@@ -1281,6 +1298,25 @@ mod tests {
         let p = assemble(".byte 1, 2\n.balign 4\nnop\n.data\n.byte 7\n.align 3\n.byte 8").unwrap();
         assert_eq!(&p.text()[..4], &[1, 2, 1, 0]);
         assert_eq!(&p.sections[1].1[..9], &[7, 0, 0, 0, 0, 0, 0, 0, 8]);
+    }
+
+    #[test]
+    fn operand_range_errors() {
+        for bad in [
+            "lui a0, 0x100000",
+            "lui a0, -1",
+            "auipc a0, 0x123456",
+            "csrrwi a0, fcsr, 32",
+            "csrr a0, 0x1000",
+            "ret a0",
+            "nop 1",
+        ] {
+            assert!(assemble(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            words("lui a0, 0xfffff\ncsrrwi a0, fcsr, 31\ncsrr a1, 0xc00"),
+            [0xffff_f537, 0x003f_d573, 0xc000_25f3]
+        );
     }
 
     #[test]
