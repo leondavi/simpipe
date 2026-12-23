@@ -17,6 +17,7 @@
     "lq_size": 64,
     "sq_size": 48,
     "store_buffer": 16,
+    "store_drain_width": 1,
     "int_phys_regs": 180,
     "fp_phys_regs": 160,
     "mispredict_penalty": 3,
@@ -175,6 +176,7 @@
     "branch_prediction": true,
     "branch_resolve_stage": 2,
     "mispredict_penalty": 1,
+    "store_buffer": 8,
     "fus": [
       {
         "name": "alu",
@@ -417,6 +419,7 @@
     "profile": false,
     "echo_stdout": false,
     "deadlock_cycles": 1000000,
+    "strict_syscalls": false,
     "sampling": {
       "unit_insts": 10000,
       "detail_warmup_insts": 2000,

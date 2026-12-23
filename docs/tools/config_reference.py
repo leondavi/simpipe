@@ -36,6 +36,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "ooo.lq_size": ("int", "Load-queue entries.", "16 to 192"),
     "ooo.sq_size": ("int", "Store-queue entries.", "16 to 128"),
     "ooo.store_buffer": ("int", "Retired stores waiting to drain to the L1D.", "8 to 64"),
+    "ooo.store_drain_width": ("int", "Stores the store buffer can write to the L1D per cycle.", "1 to 4"),
     "ooo.int_phys_regs": ("int", "Integer physical registers. Must exceed the architectural registers (more than 32).", "64 to 400"),
     "ooo.fp_phys_regs": ("int", "Floating-point and SIMD physical registers (more than 32).", "64 to 400"),
     "ooo.mispredict_penalty": ("int", "Extra cycles to redirect fetch after a branch resolves as mispredicted.", "0 to 10"),
@@ -45,6 +46,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "ooo.fus": ("list", "Functional-unit pools; see the table below.", "see below"),
     # inorder
     "inorder.threads": ("int", "Hardware threads (fine-grained multithreading). Each thread runs a copy of the program.", "1 to 8"),
+    "inorder.store_buffer": ("int", "Stores waiting to write the L1D; loads fully covered by a buffered store forward from it.", "1 to 32"),
     "inorder.fetch_width": ("int", "Instructions fetched per cycle.", "1 to 4"),
     "inorder.fetch_queue": ("int", "Per-thread fetch (instruction) queue entries.", "4 to 16"),
     "inorder.fetch_delay": ("int", "Extra fetch delay in cycles on top of the L1I access (v1 `PREFETCH_DELAY`).", "0 to 4"),
@@ -82,6 +84,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "sim.fast_forward_insts": ("int", "Instructions skipped purely functionally, without warming.", "0 or more"),
     "sim.roi_only": ("bool", "Time only the region between `simpipe_roi(1)` and `simpipe_roi(0)`.", "`true`, `false`"),
     "sim.pipeview_capacity": ("int", "Keep pipeline timestamps for the last N micro-ops (0 = off). Needed for Kanata logs and `Simulator.pipeview()`.", "0 to 100000"),
+    "sim.strict_syscalls": ("bool", "Stop with an error at the first unimplemented Linux system call instead of returning ENOSYS (calls are always counted in the statistics).", "`true`, `false`"),
     "sim.sample_interval": ("int", "Time-series sample interval in cycles (0 = off).", "0, 1000 to 100000"),
     "sim.profile": ("bool", "Per-PC cycle attribution profile (hot spots).", "`true`, `false`"),
     "sim.echo_stdout": ("bool", "Echo program output while simulating.", "`true`, `false`"),
@@ -148,6 +151,12 @@ GPU: dict[str, tuple[str, str, str]] = {
     "atomic_unit": ("enum", "L2 atomic serialization points: `sector` (atomics to one 32-byte sector take turns) or `address`.", "`sector`, `address`"),
     "warm_caches": ("bool", "Keep cache contents and DRAM open rows between launches on the same device (default: cold caches).", "false, true"),
     "block_launch_latency": ("int", "Cycles before a newly dispatched block starts.", "0 to 100"),
+    "cta_dispatch_per_cycle": ("int", "New thread blocks each SM accepts per cycle.", "1 to 4"),
+    "kernel_launch_latency": ("int", "Fixed cycles paid by every kernel launch before the first block starts.", "0 to 5000"),
+    "host_threads": ("int", "Host threads that simulate SMs in parallel (0 = automatic). Results are identical for any value.", "0 to the host core count"),
+    "exec_model": ("enum", "Execution model: `simt` (lockstep warps with a reconvergence stack), `its` (per-thread PCs with convergence barriers, Volta-style) or `mimd` (every thread an independent scalar context).", "`simt`, `its`, `mimd`"),
+    "its": ("table", "ITS settings: `yield_backedges` = backward branches a waiting group may take before waiting lanes are released (forward progress).", "`yield_backedges` 4 to 256"),
+    "mimd": ("table", "MIMD settings: `cores_per_sm` (0 = ALU units x lanes), `threads_per_core` (0 = SIMT thread capacity / cores), `thread_policy` (`rr` or `gto`), `coalesce_window` (cycles; 0 = no merging of requests from different threads).", "see the GPU README"),
     "l1": ("cache", "Per-SM L1 data cache (write-through, no-write-allocate).", "see cache fields"),
     "l2": ("cache", "Shared L2 (write-back, write-validate).", "see cache fields"),
     "dram": ("dram", "Device DRAM, same fields as the CPU DRAM model.", "see DRAM fields"),
@@ -329,8 +338,10 @@ def gpu_tables(data: Path) -> str:
             d = f"<code>{v['units']}</code> units, <code>{v['lanes']}</code> lanes, latency <code>{v['latency']}</code>"
         elif isinstance(v, dict) and "size_kb" in v:
             d = f"<code>{v['size_kb']}</code> KiB, {v['assoc']}-way, {v['line_bytes']} B lines, hit <code>{v['hit_latency']}</code>"
-        elif isinstance(v, dict):
+        elif isinstance(v, dict) and "t_cas" in v:
             d = f"tCAS <code>{v['t_cas']}</code>, {v['channels']} channels, {v['bytes_per_cycle']:g} B/cycle each"
+        elif isinstance(v, dict):
+            d = ", ".join(f"{kk} <code>{html.escape(str(vv))}</code>" for kk, vv in v.items())
         else:
             d = _fmt(v)
         rows.append([f"<code>{k}</code>", typ, d, _md_code(meaning), _md_code(rng)])
