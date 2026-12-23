@@ -62,7 +62,7 @@ impl Gem5CsvTrace {
                 ticks.push(get(c).unwrap_or(0));
             }
         }
-        if ticks.len() > 1 && ticks[0] > ticks[ticks.len() - 1] {
+        if reversed(&rows, &ticks) {
             rows.reverse();
         }
         Ok(Gem5CsvTrace { rows, pos: 0, mem: GuestMemory::new(), empty: Vec::new() })
@@ -109,6 +109,24 @@ impl Gem5CsvTrace {
     pub fn truncate(&mut self, n: usize) {
         self.rows.truncate(n);
     }
+}
+
+/// Is the trace newest-first? Decided by the tick column; when the ticks do
+/// not tell (all rows in one tick, or no tick column), by which direction
+/// more consecutive rows continue at the next sequential PC.
+fn reversed(rows: &[TraceRow], ticks: &[u64]) -> bool {
+    if let (Some(&a), Some(&b)) = (ticks.first(), ticks.last()) {
+        if a != b {
+            return a > b;
+        }
+    }
+    let len = |r: &TraceRow| decode(r.raw).len as u64;
+    let (mut fwd, mut back) = (0, 0);
+    for w in rows.windows(2) {
+        fwd += usize::from(w[1].pc == w[0].pc.wrapping_add(len(&w[0])));
+        back += usize::from(w[0].pc == w[1].pc.wrapping_add(len(&w[1])));
+    }
+    back > fwd
 }
 
 impl Frontend for Gem5CsvTrace {
@@ -192,5 +210,25 @@ mod tests {
         assert!(t.step(&mut out).unwrap());
         assert_eq!(out[0].pc, 68128); // reversed into program order
         assert_eq!(out[0].class, OpClass::IntAlu);
+    }
+
+    #[test]
+    fn newest_first_trace_with_one_tick_is_reordered() {
+        // All rows share a tick: the order comes from PC continuity.
+        // lbu a5,0(a0); addi a0,a0,1; bne a5,zero,-8 (taken back to lbu).
+        let csv = "tick_rec,pc,m_inst,br_taken\n\
+                   7,4104,4261911779,1\n\
+                   7,4100,1377555,0\n\
+                   7,4096,345987,0\n";
+        let mut t = Gem5CsvTrace::from_csv(csv).unwrap();
+        let mut out = vec![];
+        while t.step(&mut out).unwrap() {}
+        assert_eq!(out.iter().map(|u| u.pc).collect::<Vec<_>>(), [4096, 4100, 4104]);
+        // Register dependencies come from the decoded instruction.
+        assert_eq!((out[0].class, out[0].srcs[0], out[0].dsts[0]), (OpClass::Load, 10, 15));
+        assert_eq!((out[1].srcs[0], out[1].dsts[0]), (10, 10));
+        assert_eq!(out[2].src_iter().collect::<Vec<_>>(), [15]);
+        let b = out[2].branch.unwrap();
+        assert!(b.taken && b.target == 4096);
     }
 }
