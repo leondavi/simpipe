@@ -435,3 +435,430 @@ fn sweep_unsupported() {
         eprintln!("{v:6}  {k}");
     }
 }
+
+// ----- SDM reference vectors --------------------------------------------------
+
+/// Scratch data address used by the reference-vector tests.
+const DATA: u64 = 0x60_0000;
+
+/// Run `code` followed by `ret`, after `setup` has initialised the state.
+fn x86(code: &[u8], setup: impl FnOnce(&mut X86Frontend)) -> X86Frontend {
+    x86_uops(code, setup).0
+}
+
+/// Like [`x86`], also returning the uops grouped per dynamic instruction.
+fn x86_uops(code: &[u8], setup: impl FnOnce(&mut X86Frontend)) -> (X86Frontend, Vec<Vec<MicroOp>>) {
+    let mut c = code.to_vec();
+    c.push(0xc3);
+    let mut fe = X86Frontend::from_code(&c, BASE);
+    setup(&mut fe);
+    let mut uops = Vec::new();
+    while fe.step(&mut uops).unwrap() {}
+    let mut per: Vec<Vec<MicroOp>> = Vec::new();
+    for u in uops {
+        match per.last_mut() {
+            Some(v) if v[0].seq == u.seq => v.push(u),
+            _ => per.push(vec![u]),
+        }
+    }
+    (fe, per)
+}
+
+/// Execute the first instruction of `code` and return its error.
+fn x86_err(code: &[u8], setup: impl FnOnce(&mut X86Frontend)) -> SimError {
+    let mut fe = X86Frontend::from_code(code, BASE);
+    setup(&mut fe);
+    let mut v = Vec::new();
+    let err = fe.step(&mut v).unwrap_err();
+    assert!(v.is_empty());
+    err
+}
+
+const ALL_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
+
+#[test]
+fn sdm_alu_flags() {
+    // (code, rax, rbx, carry in, expected rax, expected flags, checked flags)
+    let logic = CF | OF | SF | ZF | PF; // AF is undefined after logic ops
+    let cases: &[(&[u8], u64, u64, bool, u64, u64, u64)] = &[
+        (&[0x00, 0xd8], 0x1234_5678_9abc_de7f, 1, false, 0x1234_5678_9abc_de80, OF | SF | AF, ALL_FLAGS), // add al,bl
+        (&[0x01, 0xd8], 0xdead_beef_ffff_ffff, 1, false, 0, CF | ZF | AF | PF, ALL_FLAGS),                // add eax,ebx
+        (&[0x48, 0x11, 0xd8], i64::MAX as u64, 0, true, 1 << 63, OF | SF | AF | PF, ALL_FLAGS),           // adc rax,rbx
+        (&[0x28, 0xd8], 0x80, 1, false, 0x7f, OF | AF, ALL_FLAGS),                                        // sub al,bl
+        (&[0x19, 0xd8], 0xffff_ffff_0000_0000, 0, true, 0xffff_ffff, CF | SF | AF | PF, ALL_FLAGS),       // sbb eax,ebx
+        (&[0x48, 0x39, 0xd8], 1, 2, false, 1, CF | SF | AF | PF, ALL_FLAGS),                              // cmp rax,rbx
+        (&[0x48, 0xf7, 0xd8], 0, 0, true, 0, ZF | PF, ALL_FLAGS),                                         // neg rax
+        (&[0x48, 0xf7, 0xd8], 1 << 63, 0, false, 1 << 63, CF | OF | SF | PF, ALL_FLAGS),
+        (&[0x48, 0xf7, 0xd8], 1, 0, false, u64::MAX, CF | SF | AF | PF, ALL_FLAGS),
+        (&[0x21, 0xd8], 0xffff_ffff_8000_0001, 0x8000_0000, true, 0x8000_0000, SF | PF, logic), // and eax,ebx
+        (&[0x08, 0xd8], 0x100, 0, true, 0x100, ZF | PF, logic),                                 // or al,bl
+        (&[0x48, 0x31, 0xd8], 5, 5, true, 0, ZF | PF, logic),                                   // xor rax,rbx
+        (&[0x84, 0xc3], 0x0f, 0xf0, true, 0x0f, ZF | PF, logic),                                // test bl,al
+        (&[0xfe, 0xc0], 0x1ff, 0, true, 0x100, CF | ZF | AF | PF, ALL_FLAGS),                   // inc al keeps CF
+        (&[0xfe, 0xc8], 0x80, 0, true, 0x7f, CF | OF | AF, ALL_FLAGS),                          // dec al keeps CF
+    ];
+    for (k, &(code, a, b, cin, r, f, m)) in cases.iter().enumerate() {
+        let fe = x86(code, |fe| {
+            fe.gpr[0] = a;
+            fe.gpr[3] = b;
+            fe.rflags = 0x202 | if cin { CF } else { 0 };
+        });
+        assert_eq!(fe.gpr[0], r, "case {k}: result");
+        assert_eq!(fe.rflags & m, f, "case {k}: flags");
+    }
+}
+
+#[test]
+fn sdm_shifts_rotates() {
+    // AF is undefined after shifts.
+    let szp = CF | OF | SF | ZF | PF;
+    // (code, rax, rcx, flags in, expected rax, expected flags, checked flags)
+    let cases: &[(&[u8], u64, u64, u64, u64, u64, u64)] = &[
+        (&[0xd0, 0xe0], 0xc0, 0, 0, 0x80, CF | SF, szp),      // shl al,1
+        (&[0xd0, 0xe0], 0x40, 0, 0, 0x80, OF | SF, szp),      // shl al,1
+        (&[0xd0, 0xe8], 0x81, 0, 0, 0x40, CF | OF, szp),      // shr al,1: OF = old MSB
+        (&[0xd0, 0xf8], 0x81, 0, 0, 0xc0, CF | SF | PF, szp), // sar al,1: OF = 0
+        (&[0xc1, 0xe0, 0x21], 0x4000_0000, 0, 0, 0x8000_0000, OF | SF | PF, szp), // shl eax,33 (count & 31)
+        (&[0xd0, 0xc0], 0x80, 0, 0, 0x01, CF | OF, CF | OF),  // rol al,1
+        (&[0xd0, 0xc8], 0x01, 0, 0, 0x80, CF | OF, CF | OF),  // ror al,1
+        (&[0xd0, 0xd0], 0x80, 0, CF, 0x01, CF | OF, CF | OF), // rcl al,1
+        (&[0xd0, 0xd8], 0x01, 0, 0, 0x00, CF, CF | OF),       // rcr al,1
+        (&[0xc0, 0xd0, 0x09], 0x55, 0, CF, 0x55, CF, CF),     // rcl al,9: 9 mod 9 = 0
+        (&[0x48, 0xd3, 0xe0], 1, 65, 0, 2, 0, szp),           // shl rax,cl: count & 63
+        // shl ax,cl with cl=0: no change to the operand or to any flag.
+        (&[0x66, 0xd3, 0xe0], 0xffff_0000_0000_8001, 0, CF | OF | SF, 0xffff_0000_0000_8001, CF | OF | SF, ALL_FLAGS),
+    ];
+    for (k, &(code, a, cl, fin, r, f, m)) in cases.iter().enumerate() {
+        let fe = x86(code, |fe| {
+            fe.gpr[0] = a;
+            fe.gpr[1] = cl;
+            fe.rflags = 0x202 | fin;
+        });
+        assert_eq!(fe.gpr[0], r, "case {k}: result");
+        assert_eq!(fe.rflags & m, f, "case {k}: flags");
+    }
+    // shld rax,rbx,4 / shrd eax,ebx,cl
+    let fe = x86(&[0x48, 0x0f, 0xa4, 0xd8, 0x04], |fe| {
+        fe.gpr[0] = 0x0123_4567_89ab_cdef;
+        fe.gpr[3] = 0xf000_0000_0000_0000;
+    });
+    assert_eq!(fe.gpr[0], 0x1234_5678_9abc_deff);
+    assert_eq!(fe.rflags & CF, 0);
+    let fe = x86(&[0x0f, 0xad, 0xd8], |fe| {
+        fe.gpr[0] = 0xffff_ffff_1234_5678;
+        fe.gpr[3] = 0xab;
+        fe.gpr[1] = 8;
+    });
+    assert_eq!(fe.gpr[0], 0xab12_3456);
+    assert_eq!(fe.rflags & CF, 0);
+}
+
+#[test]
+fn sdm_mul_div() {
+    // (code, rax, rbx/rcx, expected rax, expected rdx (None: unchecked), CF|OF (None: undefined))
+    let cases: &[(&[u8], u64, u64, u64, Option<u64>, Option<u64>)] = &[
+        (&[0xf6, 0xe3], 0xffff_0080, 2, 0xffff_0100, None, Some(CF | OF)), // mul bl -> ax
+        (&[0xf6, 0xeb], 0x1234_00ff, 2, 0x1234_fffe, None, Some(0)),       // imul bl: -1*2
+        (&[0x6b, 0xc3, 0x02], 0, 0x4000_0000, 0x8000_0000, None, Some(CF | OF)), // imul eax,ebx,2
+        (&[0xf6, 0xf3], 0x0105, 2, 0x0182, None, None),                    // div bl: al=q ah=r
+        (&[0xf6, 0xfb], 0xfff9, 2, 0xfffd, None, None),                    // idiv bl: -7/2
+        (&[0x48, 0xf7, 0xe1], u64::MAX, u64::MAX, 1, Some(u64::MAX - 1), Some(CF | OF)), // mul rcx
+        (&[0x48, 0xf7, 0xe9], u64::MAX, u64::MAX, 1, Some(0), Some(0)),    // imul rcx: -1*-1
+    ];
+    for (k, &(code, a, b, r, d, f)) in cases.iter().enumerate() {
+        let fe = x86(code, |fe| {
+            fe.gpr[0] = a;
+            fe.gpr[3] = b;
+            fe.gpr[1] = b;
+            fe.gpr[2] = 0;
+        });
+        assert_eq!(fe.gpr[0], r, "case {k}: rax");
+        if let Some(d) = d {
+            assert_eq!(fe.gpr[2], d, "case {k}: rdx");
+        }
+        if let Some(f) = f {
+            assert_eq!(fe.rflags & (CF | OF), f, "case {k}: flags");
+        }
+    }
+    // #DE: 8-bit quotient overflow and divide by zero.
+    let e = x86_err(&[0xf6, 0xf3], |fe| {
+        fe.gpr[0] = 0x0200;
+        fe.gpr[3] = 2;
+    });
+    assert!(format!("{e}").contains("#DE"), "{e}");
+    let e = x86_err(&[0x48, 0xf7, 0xf1], |fe| fe.gpr[1] = 0);
+    assert!(format!("{e}").contains("#DE"), "{e}");
+}
+
+#[test]
+fn sdm_moves_and_extensions() {
+    // (code, rax, rbx, rdx, checked reg, expected); rsi starts as 0x4444...
+    let cases: &[(&[u8], u64, u64, u64, usize, u64)] = &[
+        (&[0x48, 0x0f, 0xbe, 0xc3], 0, 0x80, 0, 0, 0xffff_ffff_ffff_ff80), // movsx rax,bl
+        (&[0x0f, 0xb6, 0xc4], 0xffff_ffff_ffff_abcd, 0, 0, 0, 0xab),       // movzx eax,ah
+        (&[0x98], 0xffff_ffff_1234_8000, 0, 0, 0, 0xffff_8000),            // cwde
+        (&[0x99], 0x8000_0000, 0, 0x1234_5678_0000_0000, 2, 0xffff_ffff),  // cdq
+        (&[0x66, 0x98], 0x1234_5678_9abc_de80, 0, 0, 0, 0x1234_5678_9abc_ff80), // cbw
+        (&[0x48, 0x98], 0x8000_0000, 0, 0, 0, 0xffff_ffff_8000_0000),      // cdqe
+        (&[0x48, 0x99], 1 << 63, 0, 0, 2, u64::MAX),                       // cqo
+        (&[0x88, 0xdc], 0x1111_1111_1111_1111, 0x22, 0, 0, 0x1111_1111_1111_2211), // mov ah,bl
+        (&[0x40, 0x88, 0xc6], 0x33, 0, 0, 6, 0x4444_4444_4444_4433),       // mov sil,al
+        (&[0x66, 0x89, 0xd8], 0x5555_5555_5555_5555, 0x1234, 0, 0, 0x5555_5555_5555_1234), // mov ax,bx
+        (&[0x89, 0xd8], 0x5555_5555_5555_5555, 0xffff_ffff_0000_1234, 0, 0, 0x1234), // mov eax,ebx
+        (&[0x87, 0xc0], 0xffff_ffff_0000_0001, 0, 0, 0, 1),                // xchg eax,eax zero-extends
+        (&[0x90], 0xffff_ffff_0000_0001, 0, 0, 0, 0xffff_ffff_0000_0001),  // nop does not
+        (&[0x0f, 0xc8], 0xffff_ffff_1122_3344, 0, 0, 0, 0x4433_2211),      // bswap eax
+    ];
+    for (k, &(code, a, b, d, reg, r)) in cases.iter().enumerate() {
+        let fe = x86(code, |fe| {
+            fe.gpr[0] = a;
+            fe.gpr[3] = b;
+            fe.gpr[2] = d;
+            fe.gpr[6] = 0x4444_4444_4444_4444;
+        });
+        assert_eq!(fe.gpr[reg], r, "case {k}");
+    }
+    // cmovne eax,ebx with ZF=1: not moved, but the 32-bit destination is still zero-extended.
+    let fe = x86(&[0x0f, 0x45, 0xc3], |fe| {
+        fe.gpr[0] = 0xdead_beef_0000_0001;
+        fe.gpr[3] = 7;
+        fe.rflags |= ZF;
+    });
+    assert_eq!(fe.gpr[0], 1);
+    // setb al / sete byte [rbx]
+    let mut fe = x86(&[0x0f, 0x92, 0xc0, 0x0f, 0x94, 0x03], |fe| {
+        fe.gpr[0] = 0xffff;
+        fe.gpr[3] = DATA;
+        fe.rflags |= CF | ZF;
+        fe.mem.write_u64(DATA, u64::MAX);
+    });
+    assert_eq!(fe.gpr[0], 0xff01);
+    assert_eq!(fe.mem.read_u64(DATA), 0xffff_ffff_ffff_ff01);
+    // lahf; sahf with ah=0 clears SF ZF AF PF CF but keeps OF.
+    let fe = x86(&[0x9f], |fe| fe.rflags = 0x202 | SF | ZF | CF | OF);
+    assert_eq!((fe.gpr[0] >> 8) & 0xff, 0xc3);
+    let fe = x86(&[0x9e], |fe| {
+        fe.gpr[0] = 0;
+        fe.rflags = 0x202 | ALL_FLAGS;
+    });
+    assert_eq!(fe.rflags & ALL_FLAGS, OF);
+}
+
+#[test]
+fn sdm_bit_ops() {
+    // bt dword [rbx], ecx with ecx=35 tests bit 3 of the dword at rbx+4.
+    let fe = x86(&[0x0f, 0xa3, 0x0b], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[1] = 35;
+        fe.mem.write_u64(DATA, 0x8_0000_0000);
+    });
+    assert_eq!(fe.rflags & CF, CF);
+    // bt qword [rbx], rcx with rcx=-1 tests bit 63 of the qword at rbx-8.
+    let fe = x86(&[0x48, 0x0f, 0xa3, 0x0b], |fe| {
+        fe.gpr[3] = DATA + 8;
+        fe.gpr[1] = u64::MAX;
+        fe.mem.write_u64(DATA, 1 << 63);
+    });
+    assert_eq!(fe.rflags & CF, CF);
+    // bts dword [rbx], 35: the immediate is taken modulo 32 (bit 3 of [rbx]).
+    let mut fe = x86(&[0x0f, 0xba, 0x2b, 0x23], |fe| {
+        fe.gpr[3] = DATA;
+        fe.rflags |= CF;
+    });
+    assert_eq!(fe.rflags & CF, 0);
+    assert_eq!(fe.mem.read_u64(DATA), 8);
+    // (code, rbx, rax before, expected rax, expected flags, checked flags)
+    let cases: &[(&[u8], u64, u64, u64, u64, u64)] = &[
+        (&[0xf3, 0x0f, 0xbc, 0xc3], 0, 0, 32, CF, CF | ZF), // tzcnt eax,0
+        (&[0xf3, 0x0f, 0xbc, 0xc3], 1, 0, 0, ZF, CF | ZF),  // tzcnt eax,1
+        (&[0xf3, 0x0f, 0xbd, 0xc3], 0x1_0000, 0, 15, 0, CF | ZF), // lzcnt eax
+        (&[0xf3, 0x0f, 0xbd, 0xc3], 0x8000_0000, 0, 0, ZF, CF | ZF),
+        (&[0xf3, 0x0f, 0xb8, 0xc3], 0, 0, 0, ZF, ALL_FLAGS), // popcnt eax,0
+        (&[0xf3, 0x0f, 0xb8, 0xc3], 0x00ff_00ff, 0, 16, 0, ALL_FLAGS),
+        (&[0x0f, 0xbc, 0xc3], 0x80, 0, 7, 0, ZF),         // bsf eax
+        (&[0x0f, 0xbc, 0xc3], 0, 0x1234, 0x1234, ZF, ZF), // bsf: src 0 sets ZF
+        (&[0x48, 0x0f, 0xbd, 0xc3], 0x8000_0000_0000_0001, 0, 63, 0, ZF), // bsr rax
+    ];
+    for (k, &(code, b, a, r, f, m)) in cases.iter().enumerate() {
+        let fe = x86(code, |fe| {
+            fe.gpr[3] = b;
+            fe.gpr[0] = a;
+            fe.rflags = 0x202 | ALL_FLAGS;
+        });
+        assert_eq!(fe.gpr[0], r, "case {k}: result");
+        assert_eq!(fe.rflags & m, f, "case {k}: flags");
+    }
+}
+
+#[test]
+fn sdm_sse() {
+    let d = |x: f64| x.to_bits() as u128;
+    let hi = 0x1111_2222_3333_4444u128 << 64;
+    // cvttsd2si: out-of-range and NaN give the integer indefinite value.
+    for (x, r64, r32) in [
+        (1e20, 1u64 << 63, 0x8000_0000u64),
+        (f64::NAN, 1 << 63, 0x8000_0000),
+        (-1.9, (-1i64) as u64, 0xffff_ffff),
+        (3e9, 3_000_000_000, 0x8000_0000),
+        (-2147483648.0, (-2147483648i64) as u64, 0x8000_0000),
+        (-2147483649.0, (-2147483649i64) as u64, 0x8000_0000),
+    ] {
+        let fe = x86(&[0xf2, 0x48, 0x0f, 0x2c, 0xc0], |fe| fe.xmm[0] = d(x));
+        assert_eq!(fe.gpr[0], r64, "cvttsd2si rax, {x}");
+        let fe = x86(&[0xf2, 0x0f, 0x2c, 0xc0], |fe| {
+            fe.xmm[0] = d(x);
+            fe.gpr[0] = u64::MAX;
+        });
+        assert_eq!(fe.gpr[0], r32, "cvttsd2si eax, {x}");
+    }
+    // minsd/maxsd return the second (source) operand on NaN and on equal zeros.
+    let nan = f64::from_bits(0x7ff8_0000_0000_0123);
+    for (code, a, b, r) in [
+        ([0xf2, 0x0f, 0x5d, 0xc1], nan, 1.0, 1.0f64.to_bits()),
+        ([0xf2, 0x0f, 0x5d, 0xc1], 1.0, nan, nan.to_bits()),
+        ([0xf2, 0x0f, 0x5d, 0xc1], 0.0, -0.0, (-0.0f64).to_bits()),
+        ([0xf2, 0x0f, 0x5f, 0xc1], -0.0, 0.0, 0.0f64.to_bits()),
+        ([0xf2, 0x0f, 0x5f, 0xc1], 2.0, 1.0, 2.0f64.to_bits()),
+        ([0xf2, 0x0f, 0x5f, 0xc1], nan, 1.0, 1.0f64.to_bits()),
+    ] {
+        let fe = x86(&code, |fe| {
+            fe.xmm[0] = hi | d(a);
+            fe.xmm[1] = d(b);
+        });
+        assert_eq!(fe.xmm[0], hi | r as u128, "{code:02x?} {a} {b}");
+    }
+    // ucomisd / comisd: ZF PF CF from the compare, OF SF AF cleared.
+    for code in [[0x66, 0x0f, 0x2e, 0xc1], [0x66, 0x0f, 0x2f, 0xc1]] {
+        for (a, b, f) in [(nan, 1.0, ZF | PF | CF), (1.0, 2.0, CF), (2.0, 2.0, ZF), (3.0, 2.0, 0)] {
+            let fe = x86(&code, |fe| {
+                fe.xmm[0] = d(a);
+                fe.xmm[1] = d(b);
+                fe.rflags = 0x202 | ALL_FLAGS;
+            });
+            assert_eq!(fe.rflags & ALL_FLAGS, f, "{code:02x?} {a} {b}");
+        }
+    }
+    // pxor; movq rax,xmm1; movq xmm2,rax (zeroes the upper lane); movd ecx,xmm1.
+    let fe = x86(
+        &[
+            0x66, 0x0f, 0xef, 0xc0, // pxor xmm0,xmm0
+            0x66, 0x48, 0x0f, 0x7e, 0xc8, // movq rax,xmm1
+            0x66, 0x48, 0x0f, 0x6e, 0xd0, // movq xmm2,rax
+            0x66, 0x0f, 0x7e, 0xc9, // movd ecx,xmm1
+        ],
+        |fe| {
+            fe.xmm[0] = u128::MAX;
+            fe.xmm[1] = hi | 0x8765_4321_dead_beef;
+            fe.xmm[2] = u128::MAX;
+            fe.gpr[1] = u64::MAX;
+        },
+    );
+    assert_eq!(fe.xmm[0], 0);
+    assert_eq!(fe.gpr[0], 0x8765_4321_dead_beef);
+    assert_eq!(fe.xmm[2], 0x8765_4321_dead_beef);
+    assert_eq!(fe.gpr[1], 0xdead_beef);
+    // pcmpgtb is a signed compare; pcmpeqd; pshufd 0x1b reverses the dwords.
+    let fe = x86(&[0x66, 0x0f, 0x64, 0xc1], |fe| {
+        fe.xmm[0] = 0x7f_01;
+        fe.xmm[1] = 0x80_02;
+    });
+    assert_eq!(fe.xmm[0], 0xff_00);
+    let fe = x86(&[0x66, 0x0f, 0x76, 0xc1], |fe| {
+        fe.xmm[0] = 5 | (6 << 32);
+        fe.xmm[1] = 5 | (7 << 32);
+    });
+    assert_eq!(fe.xmm[0], 0xffff_ffff_ffff_ffff_0000_0000_ffff_ffff);
+    let fe = x86(&[0x66, 0x0f, 0x70, 0xc1, 0x1b], |fe| fe.xmm[1] = 1 | (2 << 32) | (3 << 64) | (4 << 96));
+    assert_eq!(fe.xmm[0], 4 | (3 << 32) | (2 << 64) | (1 << 96));
+}
+
+#[test]
+fn sdm_stack_string_misc() {
+    // push rsp pushes the value before the decrement.
+    let mut rsp0 = 0;
+    let fe = x86(&[0x54, 0x58], |fe| rsp0 = fe.gpr[4]);
+    assert_eq!(fe.gpr[0], rsp0);
+    // pop rsp loads rsp from the popped value (here the same slot).
+    let fe = x86(&[0x54, 0x5c, 0x48, 0x89, 0xe0], |fe| rsp0 = fe.gpr[4]);
+    assert_eq!(fe.gpr[0], rsp0);
+    // leave: rsp = rbp + 8, rbp = [rbp].
+    let fe = x86(&[0xc9], |fe| {
+        fe.gpr[5] = DATA + 16;
+        fe.mem.write_u64(DATA + 16, 0x1234);
+        fe.mem.write_u64(DATA + 24, EXIT_TRAMPOLINE);
+    });
+    assert_eq!(fe.gpr[5], 0x1234);
+    assert_eq!(fe.gpr[4], DATA + 32);
+    // syscall clobbers rcx (return rip) and r11 (rflags).
+    let fe = x86(&[0x0f, 0x05], |fe| {
+        fe.gpr[0] = 39; // getpid
+        fe.rflags = 0x202 | CF | SF;
+    });
+    assert_eq!(fe.gpr[1], BASE + 2);
+    assert_eq!(fe.gpr[11], 0x202 | CF | SF);
+    // std; rep movsb copies backwards.
+    let mut fe = x86(&[0xfd, 0xf3, 0xa4, 0xfc], |fe| {
+        fe.mem.write_bytes(DATA, b"abcd");
+        fe.gpr[6] = DATA + 3;
+        fe.gpr[7] = DATA + 0x103;
+        fe.gpr[1] = 4;
+    });
+    let mut b = [0u8; 4];
+    fe.mem.read_bytes(DATA + 0x100, &mut b);
+    assert_eq!(&b, b"abcd");
+    assert_eq!((fe.gpr[6], fe.gpr[7], fe.gpr[1]), (DATA - 1, DATA + 0xff, 0));
+    // rep movsb with rcx=0 does nothing (flags unchanged).
+    let fe = x86(&[0xf3, 0xa4], |fe| {
+        fe.gpr[6] = DATA;
+        fe.gpr[7] = DATA + 8;
+        fe.gpr[1] = 0;
+        fe.rflags = 0x202 | CF | ZF;
+    });
+    assert_eq!((fe.gpr[6], fe.gpr[7], fe.rflags & ALL_FLAGS), (DATA, DATA + 8, CF | ZF));
+    // repe cmpsb stops after the first mismatch.
+    let fe = x86(&[0xf3, 0xa6], |fe| {
+        fe.mem.write_bytes(DATA, b"abcX");
+        fe.mem.write_bytes(DATA + 8, b"abcY");
+        fe.gpr[6] = DATA;
+        fe.gpr[7] = DATA + 8;
+        fe.gpr[1] = 10;
+    });
+    assert_eq!((fe.gpr[1], fe.gpr[6], fe.gpr[7]), (6, DATA + 4, DATA + 12));
+    assert_eq!(fe.rflags & (ZF | CF), CF);
+    // repne scasb (strlen idiom).
+    let fe = x86(&[0xf2, 0xae], |fe| {
+        fe.mem.write_bytes(DATA, b"hello\0");
+        fe.gpr[0] = 0;
+        fe.gpr[7] = DATA;
+        fe.gpr[1] = u64::MAX;
+    });
+    assert_eq!((fe.gpr[1], fe.gpr[7]), (u64::MAX - 6, DATA + 6));
+    assert_eq!(fe.rflags & ZF, ZF);
+    // rep stosq
+    let mut fe = x86(&[0xf3, 0x48, 0xab], |fe| {
+        fe.gpr[0] = 0x1122_3344_5566_7788;
+        fe.gpr[7] = DATA;
+        fe.gpr[1] = 3;
+    });
+    assert_eq!(fe.mem.read_u64(DATA + 16), 0x1122_3344_5566_7788);
+    assert_eq!(fe.gpr[7], DATA + 24);
+    // xchg with memory, lock xadd and lock cmpxchg values.
+    let mut fe = x86(&[0x48, 0x87, 0x03, 0xf0, 0x0f, 0xc1, 0x4b, 0x08], |fe| {
+        fe.gpr[3] = DATA;
+        fe.gpr[0] = 11;
+        fe.gpr[1] = 0xffff_ffff_0000_0003;
+        fe.mem.write_u64(DATA, 22);
+        fe.mem.write_u64(DATA + 8, 5);
+    });
+    assert_eq!((fe.gpr[0], fe.mem.read_u64(DATA)), (22, 11));
+    assert_eq!((fe.gpr[1], fe.mem.read_u64(DATA + 8)), (5, 8));
+    for (rax, mem, new_mem, new_rax, zf) in [(7u64, 7u64, 99u64, 7u64, ZF), (6, 7, 7, 7, 0)] {
+        let mut fe = x86(&[0xf0, 0x48, 0x0f, 0xb1, 0x0b], |fe| {
+            fe.gpr[3] = DATA;
+            fe.gpr[0] = rax;
+            fe.gpr[1] = 99;
+            fe.mem.write_u64(DATA, mem);
+        });
+        assert_eq!((fe.mem.read_u64(DATA), fe.gpr[0], fe.rflags & ZF), (new_mem, new_rax, zf));
+    }
+}
