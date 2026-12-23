@@ -220,7 +220,7 @@ impl Ctx {
         if let Some(r) = parse_reg(&inner) {
             return Ok(Operand::Mem { base: Some(r), off: 0 });
         }
-        let split = inner[1..].find(['+', '-']).map(|i| i + 1);
+        let split = inner.char_indices().skip(1).find(|&(_, c)| c == '+' || c == '-').map(|(i, _)| i);
         if let Some(i) = split {
             let (b, o) = inner.split_at(i);
             if let Some(r) = parse_reg(b) {
@@ -882,6 +882,22 @@ mod tests {
         assert!(e.contains("duplicate label"), "{e}");
         let e = assemble("ld.param r1, [r2]\n").unwrap_err().to_string();
         assert!(e.contains("constant parameter index"), "{e}");
+    }
+
+    #[test]
+    fn malformed_memory_operands_are_errors() {
+        // These used to panic (slicing an empty or non-ASCII operand), which
+        // crashed the GUI's live assembler.
+        for src in
+            ["ld.global.u32 r1, []", "ld.global.u32 r1, [ ]", "st.global.u32 [\u{e9}+4], r1", "ld.shared.u32 r1, [+]"]
+        {
+            let e = assemble(src).unwrap_err().to_string();
+            assert!(e.contains("line 1") && e.contains("memory operand"), "{src}: {e}");
+        }
+        assert_eq!(
+            assemble("ld.global.u32 r1, [r2-8]").unwrap().instrs[0].srcs[0],
+            Operand::Mem { base: Some(2), off: -8 }
+        );
     }
 
     #[test]
