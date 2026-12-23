@@ -380,7 +380,8 @@ fn cmp(c: Cmp, ty: Ty, a: u32, bb: u32) -> bool {
     let ord = if ty.is_float() {
         match f(a).partial_cmp(&f(bb)) {
             Some(o) => o,
-            // Unordered: only `ne` is true (like PTX's ordered comparisons).
+            // Unordered (NaN): only `ne` is true, as for C's `!=`. PTX's
+            // ordered `setp.ne` would be false; it spells this one `neu`.
             None => return c == Cmp::Ne,
         }
     } else if ty.is_signed() {

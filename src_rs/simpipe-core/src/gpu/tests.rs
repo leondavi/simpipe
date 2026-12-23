@@ -472,6 +472,355 @@ fn all_examples_assemble_and_print() {
     assert!(k.disasm().contains("reconverge at JOIN"), "{}", k.disasm());
 }
 
+/// Nested and irregular control flow: a loop with a lane-dependent trip
+/// count containing continue, an if/else, break, an early return and a
+/// nested loop; then an if after the loop. See `control_flow_reference`.
+const CONTROL_FLOW: &str = "
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r2, %ctaid.x
+    mov r7, %ntid.x
+    mov r8, %tid.x
+    mad.lo.u32 r2, r2, r7, r8
+    shl r11, r2, 2
+    add r7, r0, r11
+    ld.global.u32 r3, [r7]
+    add r11, r1, r11
+    rem.u32 r4, r3, 7
+    rem.u32 r7, r2, 5
+    add r4, r4, r7
+    mov r5, 0
+    mov r6, 0
+LOOP:
+    setp.ge.u32 p0, r5, r4
+    @p0 bra DONE            // loop exit (lane-dependent trip count)
+    rem.u32 r7, r5, 3
+    setp.eq.u32 p1, r7, 0
+    @p1 bra NEXT            // continue
+    shr r7, r3, r5
+    and r7, r7, 1
+    setp.ne.u32 p2, r7, 0
+    @p2 bra ODD             // if/else inside the loop
+    xor r6, r6, r5
+    setp.gt.u32 p3, r6, 12
+    @p3 bra DONE            // break
+    bra INNER0
+ODD:
+    shl r7, r5, 1
+    add r6, r6, r7
+    setp.gt.u32 p4, r6, 20
+    @p4 bra EARLY           // early return of some lanes
+INNER0:
+    rem.u32 r10, r5, 3
+    mov r9, 0
+INNER:
+    setp.ge.u32 p5, r9, r10
+    @p5 bra NEXT            // nested loop exit
+    add r6, r6, r9
+    add r6, r6, 1
+    add r9, r9, 1
+    bra INNER
+NEXT:
+    add r5, r5, 1
+    bra LOOP
+EARLY:
+    add r7, r6, 1000
+    st.global.u32 [r11], r7
+    exit
+DONE:
+    and r7, r6, 7
+    setp.eq.u32 p6, r7, 3
+    @p6 bra MARK
+    st.global.u32 [r11], r6
+    exit
+MARK:
+    mov r7, 0xdead
+    st.global.u32 [r11], r7
+";
+
+fn control_flow_reference(tid: u32, x: u32) -> u32 {
+    let n = x % 7 + tid % 5;
+    let mut acc = 0u32;
+    let mut i = 0;
+    while i < n {
+        if i % 3 == 0 {
+            i += 1;
+            continue;
+        }
+        if (x >> i) & 1 != 0 {
+            acc += 2 * i;
+            if acc > 20 {
+                return acc + 1000;
+            }
+        } else {
+            acc ^= i;
+            if acc > 12 {
+                break;
+            }
+        }
+        for j in 0..i % 3 {
+            acc += j + 1;
+        }
+        i += 1;
+    }
+    if acc & 7 == 3 {
+        0xdead
+    } else {
+        acc
+    }
+}
+
+#[test]
+fn simt_control_flow_matches_scalar_reference() {
+    let k = Gpu::assemble(CONTROL_FLOW).unwrap();
+    let n = 2048u32;
+    let mut seed = 5;
+    let data: Vec<u32> = (0..n).map(|_| lcg(&mut seed)).collect();
+    let want: Vec<u32> = (0..n).map(|i| control_flow_reference(i, data[i as usize])).collect();
+    // Every path is taken by many lanes.
+    assert!(want.iter().filter(|&&v| v >= 1000 && v != 0xdead).count() > 200);
+    assert!(want.iter().filter(|&&v| v == 0xdead).count() > 200);
+    for p in PRESETS {
+        let mut g = gpu(p);
+        let (dd, dout) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+        g.write_u32s(dd, &data);
+        let s = g.launch(&k, [n / 128, 1, 1], [128, 1, 1], &[dd as u32, dout as u32]).unwrap();
+        assert_eq!(g.read_u32s(dout, n as usize), want, "preset {p}");
+        assert!(s.divergent_branches > 0 && s.simd_efficiency < 0.5);
+    }
+}
+
+#[test]
+fn barrier_semantics() {
+    let mut g = gpu("edu-small");
+    let d = g.alloc(4 * 64);
+    // Warps 2 and 3 exit before the barrier and lanes 40..63 of warp 1 too:
+    // exited lanes and warps do not count, the rest exchange through shared
+    // memory after the barrier.
+    let src = ".shared 256
+        ld.param r0, [0]
+        mov r1, %tid.x
+        setp.ge.u32 p0, r1, 40
+        @p0 exit
+        shl r2, r1, 2
+        st.shared.u32 [r2], r1
+        bar.sync
+        sub r3, r1, 39
+        neg.s32 r3, r3          // 39 - tid
+        shl r3, r3, 2
+        ld.shared.u32 r4, [r3]
+        add r5, r0, r2
+        st.global.u32 [r5], r4
+    ";
+    let s = g.launch(&Gpu::assemble(src).unwrap(), [1, 1, 1], [128, 1, 1], &[d as u32]).unwrap();
+    assert_eq!(s.barriers, 1);
+    let out = g.read_u32s(d, 40);
+    assert!((0..40).all(|i| out[i] == 39 - i as u32), "{out:?}");
+    // A barrier in divergent code counts warps, not threads (pre-Volta
+    // semantics): the warp arrives when its first path reaches a `bar.sync`.
+    // if/else with a barrier on each side: two barrier phases, no deadlock.
+    let both =
+        "mov r1, %tid.x\nand r2, r1, 1\nsetp.eq.u32 p0, r2, 0\n@p0 bra E\nbar.sync\nbra J\nE:\nbar.sync\nJ:\nexit\n";
+    assert_eq!(g.launch(&Gpu::assemble(both).unwrap(), [1, 1, 1], [64, 1, 1], &[]).unwrap().barriers, 2);
+    // A whole warp skipping a barrier pairs it with that warp's next one.
+    let skip = "mov r1, %tid.x\nsetp.ge.u32 p0, r1, 32\n@p0 bra J\nbar.sync\nJ:\nbar.sync\n";
+    assert_eq!(g.launch(&Gpu::assemble(skip).unwrap(), [1, 1, 1], [64, 1, 1], &[]).unwrap().barriers, 2);
+}
+
+#[test]
+fn coalescing_sector_counts() {
+    let mut g = gpu("edu-small");
+    let d = g.alloc(32 * 32 * 4 + 256);
+    let mut tx = |ld: &str, block: u32| {
+        let src = format!("ld.param r0, [0]\nmov r1, %tid.x\n{ld}\n");
+        let s = g.launch(&Gpu::assemble(&src).unwrap(), [1, 1, 1], [block, 1, 1], &[d as u32]).unwrap();
+        (s.global_load_transactions, s.global_requested_bytes)
+    };
+    let strided = |stride: u32, off: u32| {
+        format!("mul.lo.u32 r2, r1, {}\nadd r2, r2, r0\nld.global.u32 r3, [r2+{off}]", stride * 4)
+    };
+    // One warp of 32 lanes reading 4-byte words; sectors are 32 bytes.
+    assert_eq!(tx(&strided(1, 0), 32), (4, 128));
+    assert_eq!(tx(&strided(2, 0), 32), (8, 128));
+    assert_eq!(tx(&strided(32, 0), 32), (32, 128));
+    // Misaligned by one word: bytes 4..131 touch 5 sectors in 2 segments.
+    assert_eq!(tx(&strided(1, 4), 32), (5, 128));
+    // Shifted by a whole sector: still 4.
+    assert_eq!(tx(&strided(1, 32), 32), (4, 128));
+    // Bytes: 32 lanes x 1 byte = one sector; all lanes on one word = one sector.
+    assert_eq!(tx("add r2, r0, r1\nld.global.u8 r3, [r2]", 32), (1, 32));
+    assert_eq!(tx("ld.global.u32 r3, [r0+36]", 32), (1, 128));
+    // A 40-thread block: 4 sectors for warp 0, 1 for the 8 lanes of warp 1.
+    assert_eq!(tx(&strided(1, 0), 40), (5, 160));
+}
+
+#[test]
+fn atomics_match_scalar_reference() {
+    // 32 lanes, 4 addresses (8 lanes each), every operation and both
+    // spaces. Lanes of a warp apply in lane order.
+    for space in ["global", "shared"] {
+        for (op, ty) in [
+            ("add", "u32"),
+            ("min", "u32"),
+            ("max", "u32"),
+            ("min", "s32"),
+            ("max", "s32"),
+            ("and", "b32"),
+            ("or", "b32"),
+            ("xor", "b32"),
+            ("exch", "u32"),
+            ("cas", "b32"),
+            ("add", "f32"),
+        ] {
+            let init: Vec<u32> = if ty == "f32" {
+                (0..4).map(|i| (i as f32 + 0.5).to_bits()).collect()
+            } else {
+                vec![0x5555_5555, 100, 0xffff_fff0, 3]
+            };
+            let val = |lane: u32| match ty {
+                "f32" => (lane as f32 * 0.25).to_bits(),
+                "s32" => (lane as i32 - 16) as u32,
+                _ if op == "cas" => lane / 4, // compare value: lanes 0..3 see 0, 4..7 see 1, ...
+                _ => lane * 7 + 3,
+            };
+            let v = match ty {
+                "f32" => "cvt.f32.u32 r5, r1\nmul.f32 r5, r5, 0.25",
+                "s32" => "sub r5, r1, 16",
+                _ if op == "cas" => "shr r5, r1, 2",
+                _ => "mad.lo.u32 r5, r1, 7, 3",
+            };
+            let extra = if op == "cas" { ", r1" } else { "" }; // cas stores the lane id
+                                                               // The shared variant copies the 4 words to shared memory first and back after.
+            let (setup, addr, finish) = if space == "global" {
+                ("", "shl r3, r2, 2\nadd r3, r3, r0", "")
+            } else {
+                (
+                    ".shared 16\nsetp.lt.u32 p0, r1, 4\nshl r8, r1, 2\nadd r9, r0, r8\n\
+                     @p0 ld.global.u32 r10, [r9]\n@p0 st.shared.u32 [r8], r10\nbar.sync\n",
+                    "shl r3, r2, 2",
+                    "bar.sync\n@p0 ld.shared.u32 r10, [r8]\n@p0 st.global.u32 [r9], r10\n",
+                )
+            };
+            let src = format!(
+                "ld.param r0, [0]\nmov r1, %laneid\n{setup}and r2, r1, 3\n{addr}\n{v}\n\
+                 atom.{space}.{op}.{ty} r6, [r3], r5{extra}\n{finish}shl r7, r1, 2\nadd r7, r7, r0\nst.global.u32 [r7+16], r6\n"
+            );
+            let mut g = gpu("edu-small");
+            let d = g.alloc(4 * 36);
+            g.write_u32s(d, &init);
+            g.launch(&Gpu::assemble(&src).unwrap(), [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
+            let mut mem = init.clone();
+            let mut olds = [0u32; 32];
+            for lane in 0..32u32 {
+                let a = (lane & 3) as usize;
+                let (old, b) = (mem[a], val(lane));
+                olds[lane as usize] = old;
+                mem[a] = match (op, ty) {
+                    ("add", "f32") => (f32::from_bits(old) + f32::from_bits(b)).to_bits(),
+                    ("add", _) => old.wrapping_add(b),
+                    ("min", "s32") => (old as i32).min(b as i32) as u32,
+                    ("max", "s32") => (old as i32).max(b as i32) as u32,
+                    ("min", _) => old.min(b),
+                    ("max", _) => old.max(b),
+                    ("and", _) => old & b,
+                    ("or", _) => old | b,
+                    ("xor", _) => old ^ b,
+                    ("exch", _) => b,
+                    ("cas", _) => {
+                        if old == b {
+                            lane
+                        } else {
+                            old
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+            }
+            let out = g.read_u32s(d, 36);
+            assert_eq!(out[..4], mem[..], "{space} atom.{op}.{ty}: memory");
+            assert_eq!(out[4..], olds[..], "{space} atom.{op}.{ty}: returned values");
+        }
+    }
+}
+
+#[test]
+fn occupancy_matches_analytic_minimum() {
+    // Resident blocks = min(warp slots, block slots, registers, shared
+    // memory); the highest warp slot any block uses confirms the limit.
+    for (p, regs, shared, tpb, lim) in [
+        ("edu-small", 8u32, 0u32, 256u32, "warps"),
+        ("edu-small", 64, 0, 256, "registers"),
+        ("edu-small", 8, 40000, 64, "shared_memory"),
+        ("edu-small", 8, 10000, 96, "shared_memory"),
+        ("edu-small", 8, 0, 64, "blocks"),
+        ("research-medium", 100, 20000, 192, "registers"),
+        ("edu-tiny", 16, 0, 24, "blocks"),
+    ] {
+        let mut g = gpu(p);
+        let c = g.cfg.clone();
+        let wpb = tpb.div_ceil(c.warp_size);
+        let r = regs.div_ceil(c.reg_alloc_granularity) * c.reg_alloc_granularity;
+        let mut want = (c.max_warps_per_sm / wpb).min(c.max_blocks_per_sm).min(c.regs_per_sm / (r * wpb * c.warp_size));
+        if let Some(n) = c.shared_mem_per_sm.checked_div(shared) {
+            want = want.min(n);
+        }
+        let src = format!(
+            ".reg {regs}\n.shared {shared}\nld.param r0, [0]\nmov r1, %warpid\nmov r2, %smid\nshl r2, r2, 2\n\
+             add r2, r2, r0\nmov r3, 0\nL:\nadd r3, r3, 1\nsetp.lt.u32 p0, r3, 200\n@p0 bra L\n\
+             atom.global.max.u32 r4, [r2], r1\n"
+        );
+        let d = g.alloc(4 * c.num_sms as u64);
+        let k = Gpu::assemble(&src).unwrap();
+        let s = g.launch(&k, [c.num_sms * want * 3, 1, 1], [tpb, 1, 1], &[d as u32]).unwrap();
+        assert_eq!((s.blocks_per_sm, s.occupancy_limiter.as_str()), (want, lim), "{p} {regs} {shared} {tpb}");
+        let max_slot = g.read_u32s(d, c.num_sms as usize).into_iter().max().unwrap();
+        assert_eq!(max_slot + 1, want * wpb, "{p} {regs} {shared} {tpb}");
+    }
+}
+
+#[test]
+fn instruction_count_definitions() {
+    // 40 threads = a full warp and an 8-lane warp; 7 instructions each, two
+    // of them guarded so that half of the lanes execute them.
+    let k = Gpu::assemble(
+        "mov r1, %laneid\nand r2, r1, 1\nsetp.eq.u32 p0, r2, 0\n@p0 add r3, r1, 1\n@!p0 add r3, r1, 2\nadd r4, r3, 1\n",
+    )
+    .unwrap();
+    let s = gpu("edu-small").launch(&k, [1, 1, 1], [40, 1, 1], &[]).unwrap();
+    assert_eq!(s.warp_insts, 2 * 7);
+    // thread_insts: active lanes whose guard is true.
+    assert_eq!(s.thread_insts, 5 * 40 + 2 * 20);
+    // simd_efficiency: active lanes (guard ignored) / (warp insts x warp size).
+    assert!((s.simd_efficiency - (7.0 * 40.0) / (14.0 * 32.0)).abs() < 1e-12);
+    assert!((s.ipc - s.warp_insts as f64 / s.cycles as f64).abs() < 1e-12);
+}
+
+#[test]
+fn deterministic_full_stats() {
+    // Every statistic, including the timeline and the cache/DRAM counters,
+    // is identical across runs.
+    let run = |src: &str, p: &str| {
+        let mut cfg = preset(p).unwrap();
+        cfg.timeline_interval = 100;
+        let mut g = Gpu::new(cfg).unwrap();
+        let k = Gpu::assemble(src).unwrap();
+        let n = 8192u32;
+        let data: Vec<u32> = (0..n).map(|i| i.wrapping_mul(2654435761)).collect();
+        let (dd, db, dc) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+        g.write_u32s(dd, &data);
+        g.launch(&k, [n / 128, 1, 1], [128, 1, 1], &[dd as u32, db as u32, n, 64, dc as u32]).unwrap()
+    };
+    for (src, p) in [
+        (example!("histogram_atomic.simt"), "research-medium"),
+        (example!("reduce_shared.simt"), "edu-small"),
+        (CONTROL_FLOW, "edu-tiny"),
+    ] {
+        let a = run(src, p);
+        assert!(a.cycles > 0 && !a.timeline.is_empty());
+        assert_eq!(a, run(src, p));
+    }
+}
+
 /// Throughput check: `cargo test --release -- --ignored --nocapture perf_report`.
 #[test]
 #[ignore]
