@@ -396,13 +396,13 @@ simpipe is created, developed and maintained by **David Leon**. If simpipe helps
 research or teaching, please cite it. GitHub's "Cite this repository" button
 uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
 
-> Leon, D. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
+> Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
 > Micro-architecture Simulator* (Version 2.0.0) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
 @software{leon_simpipe_2026,
-  author    = {Leon, David},
+  author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
   version   = {2.0.0},
@@ -424,7 +424,7 @@ simpipe is released under the GNU General Public License v3.0 or later
 ([LICENSE](LICENSE)).
 
 - **Author, main developer and maintainer:** [David Leon](https://github.com/leondavi)
-- **Credits:** [Yossi Eni](https://www.linkedin.com/in/yossi-eni-b2aa96133/)
+- **Co-author and credits:** [Yossi Eni](https://www.linkedin.com/in/yossi-eni-b2aa96133/)
   co-developed the original simpipe (v1) pipeline model, which this version
   grew out of.
 

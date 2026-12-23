@@ -5,6 +5,10 @@ type: software
 authors:
   - family-names: Leon
     given-names: David
+    website: "https://github.com/leondavi"
+  - family-names: Eni
+    given-names: Yossi
+    website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
 version: 2.0.0
 date-released: 2026-12-23
 license: GPL-3.0-or-later
