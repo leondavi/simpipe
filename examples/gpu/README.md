@@ -82,7 +82,8 @@ label:
 
 Immediates can be decimal, `0x` hex or `0b` binary. Float immediates
 (`1.5`, `2e-3`, `inf`) are accepted for `.f32` instructions. `0fXXXXXXXX` gives
-raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`.
+raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`;
+the offset must fit in 32 bits and the address wraps around 32 bits.
 
 The assembler is strict: a type or modifier an instruction does not support
 (for example `add.u64`, `add.f16` or `ld.global.v4.f32`) is an error that
@@ -119,11 +120,11 @@ patterns (`x.to_bits()`).
 | `mul.hi.{u32,s32} d, a, b` | high 32 bits of the 64-bit product | ALU |
 | `mad.T d, a, b, c` | d = a*b + c (`mad.lo` for integers) | ALU |
 | `fma.f32 d, a, b, c` | fused multiply-add, single rounding | ALU |
-| `div/rem.T d, a, b` | integer division by 0 gives all ones (div) or `a` (rem) | SFU |
+| `div/rem.T d, a, b` | integer division by 0 gives all ones (div) or `a` (rem); `INT_MIN / -1` wraps to `INT_MIN` (rem 0) | SFU |
 | `neg/abs.T d, a`, `min/max.T d, a, b` | | ALU |
 | `and/or/xor d, a, b`, `not d, a` | bitwise | ALU |
-| `shl d, a, b`, `shr.{u32,s32} d, a, b` | shifts (logical/arithmetic; shift >= 32 saturates) | ALU |
-| `setp.CMP.T pD, a, b` | CMP is `eq ne lt le gt ge`; f32 comparisons with NaN are false except `ne` | ALU |
+| `shl d, a, b`, `shr.{u32,s32} d, a, b` | shifts (logical/arithmetic; a shift of 32 or more gives 0, or all sign bits for `shr.s32`) | ALU |
+| `setp.CMP.T pD, a, b` | CMP is `eq ne lt le gt ge`; f32 comparisons with NaN are false except `ne`. For `.f32` only: the unordered `equ neu ltu leu gtu geu` (true when an operand is NaN), `num` (neither is NaN) and `nan` (either is) | ALU |
 | `selp.T d, a, b, [!]p` | d = p ? a : b | ALU |
 | `rcp/sqrt/rsqrt/sin/cos/ex2/lg2.f32 d, a` | transcendental functions (see *Floating point*) | SFU |
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | convert between types (float to int truncates by default and saturates) | ALU |

@@ -570,9 +570,12 @@ fn cmp(c: Cmp, ty: Ty, a: u32, bb: u32) -> bool {
     let ord = if ty.is_float() {
         match f(a).partial_cmp(&f(bb)) {
             Some(o) => o,
-            // Unordered (NaN): only `ne` is true, as for C's `!=`. PTX's
-            // ordered `setp.ne` would be false; it spells this one `neu`.
-            None => return c == Cmp::Ne,
+            // Unordered (NaN): `ne` is true, as for C's `!=` (PTX's ordered
+            // `setp.ne` would be false; it spells this one `neu`), and so are
+            // the unordered `u` forms and `nan`.
+            None => {
+                return matches!(c, Cmp::Ne | Cmp::Equ | Cmp::Neu | Cmp::Ltu | Cmp::Leu | Cmp::Gtu | Cmp::Geu | Cmp::Nan)
+            }
         }
     } else if ty.is_signed() {
         (a as i32).cmp(&(bb as i32))
@@ -580,12 +583,14 @@ fn cmp(c: Cmp, ty: Ty, a: u32, bb: u32) -> bool {
         a.cmp(&bb)
     };
     match c {
-        Cmp::Eq => ord == Ordering::Equal,
-        Cmp::Ne => ord != Ordering::Equal,
-        Cmp::Lt => ord == Ordering::Less,
-        Cmp::Le => ord != Ordering::Greater,
-        Cmp::Gt => ord == Ordering::Greater,
-        Cmp::Ge => ord != Ordering::Less,
+        Cmp::Eq | Cmp::Equ => ord == Ordering::Equal,
+        Cmp::Ne | Cmp::Neu => ord != Ordering::Equal,
+        Cmp::Lt | Cmp::Ltu => ord == Ordering::Less,
+        Cmp::Le | Cmp::Leu => ord != Ordering::Greater,
+        Cmp::Gt | Cmp::Gtu => ord == Ordering::Greater,
+        Cmp::Ge | Cmp::Geu => ord != Ordering::Less,
+        Cmp::Num => true,
+        Cmp::Nan => false,
     }
 }
 

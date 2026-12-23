@@ -1049,3 +1049,236 @@ fn sfu_results_are_portable_bit_patterns() {
     assert_eq!(run_op("neg.f32", 1, &rows[2..3]), vec![nan]);
     assert_eq!(run_op("abs.f32", 1, &rows[2..3]), vec![nan]);
 }
+
+/// Independent reference for the documented semantics of the ALU/SFU
+/// instructions (see examples/gpu/README.md).
+fn isa_reference(op: &str, a: u32, b: u32, c: u32) -> u32 {
+    let (fa, fb, fc) = (f32::from_bits(a), f32::from_bits(b), f32::from_bits(c));
+    let canon = |x: f32| if x.is_nan() { 0x7fff_ffff } else { x.to_bits() };
+    let (sa, sb) = (a as i32, b as i32);
+    let unord = fa.is_nan() || fb.is_nan();
+    let fcmp = |ord: bool, unordered_result: bool| (if unord { unordered_result } else { ord }) as u32;
+    match op {
+        "add.u32" => a.wrapping_add(b),
+        "sub.s32" => a.wrapping_sub(b),
+        "mul.lo.u32" => a.wrapping_mul(b),
+        "mul.hi.u32" => ((a as u64 * b as u64) >> 32) as u32,
+        "mul.hi.s32" => ((sa as i64 * sb as i64) >> 32) as u32,
+        "mad.lo.s32" => a.wrapping_mul(b).wrapping_add(c),
+        "div.u32" => a.checked_div(b).unwrap_or(u32::MAX),
+        "div.s32" => {
+            if b == 0 {
+                u32::MAX
+            } else {
+                sa.wrapping_div(sb) as u32
+            }
+        }
+        "rem.u32" => a.checked_rem(b).unwrap_or(a),
+        "rem.s32" => {
+            if b == 0 {
+                a
+            } else {
+                sa.wrapping_rem(sb) as u32
+            }
+        }
+        "neg.s32" => sa.wrapping_neg() as u32,
+        "abs.s32" => sa.wrapping_abs() as u32,
+        "min.u32" => a.min(b),
+        "max.s32" => sa.max(sb) as u32,
+        "min.s32" => sa.min(sb) as u32,
+        "and.b32" => a & b,
+        "or.b32" => a | b,
+        "xor.b32" => a ^ b,
+        "not.b32" => !a,
+        "shl.b32" => {
+            if b >= 32 {
+                0
+            } else {
+                a << b
+            }
+        }
+        "shr.u32" => {
+            if b >= 32 {
+                0
+            } else {
+                a >> b
+            }
+        }
+        "shr.s32" => (sa >> b.min(31)) as u32,
+        "add.f32" => canon(fa + fb),
+        "sub.f32" => canon(fa - fb),
+        "mul.f32" => canon(fa * fb),
+        "div.f32" => canon(fa / fb),
+        "fma.rn.f32" | "mad.f32" => canon(fa.mul_add(fb, fc)),
+        "sqrt.f32" => canon(fa.sqrt()),
+        "rcp.f32" => canon(1.0 / fa),
+        "rsqrt.f32" => canon(1.0 / fa.sqrt()),
+        "setp.eq.u32" => (a == b) as u32,
+        "setp.ne.s32" => (a != b) as u32,
+        "setp.lt.u32" => (a < b) as u32,
+        "setp.lt.s32" => (sa < sb) as u32,
+        "setp.ge.s32" => (sa >= sb) as u32,
+        "setp.le.u32" => (a <= b) as u32,
+        "setp.gt.s32" => (sa > sb) as u32,
+        "setp.eq.f32" => fcmp(fa == fb, false),
+        "setp.ne.f32" => fcmp(fa != fb, true),
+        "setp.lt.f32" => fcmp(fa < fb, false),
+        "setp.le.f32" => fcmp(fa <= fb, false),
+        "setp.gt.f32" => fcmp(fa > fb, false),
+        "setp.ge.f32" => fcmp(fa >= fb, false),
+        "setp.equ.f32" => fcmp(fa == fb, true),
+        "setp.neu.f32" => fcmp(fa != fb, true),
+        "setp.ltu.f32" => fcmp(fa < fb, true),
+        "setp.leu.f32" => fcmp(fa <= fb, true),
+        "setp.gtu.f32" => fcmp(fa > fb, true),
+        "setp.geu.f32" => fcmp(fa >= fb, true),
+        "setp.num.f32" => !unord as u32,
+        "setp.nan.f32" => unord as u32,
+        // float -> int: truncate (or round), saturate, NaN -> 0
+        "cvt.s32.f32" => fa as i32 as u32,
+        "cvt.u32.f32" => fa as u32,
+        "cvt.rni.s32.f32" => fa.round_ties_even() as i32 as u32,
+        "cvt.rmi.s32.f32" => fa.floor() as i32 as u32,
+        "cvt.rpi.u32.f32" => fa.ceil() as u32,
+        "cvt.u8.f32" => fa as u8 as u32,
+        "cvt.s16.f32" => fa as i16 as i32 as u32,
+        "cvt.rni.f32.f32" => canon(fa.round_ties_even()),
+        "cvt.rzi.f32.f32" => canon(fa.trunc()),
+        "cvt.f32.s32" => (sa as f32).to_bits(),
+        "cvt.f32.u32" => (a as f32).to_bits(),
+        "cvt.f32.s8" => (a as u8 as i8 as f32).to_bits(),
+        "cvt.s32.s8" => a as u8 as i8 as i32 as u32,
+        "cvt.u32.u16" => a & 0xffff,
+        "cvt.u8.u32" => a & 0xff,
+        "cvt.s16.s32" => a as u16 as i16 as i32 as u32,
+        "cvt.u32.s16" => a as u16 as i16 as i32 as u32,
+        _ => panic!("no reference for {op}"),
+    }
+}
+
+#[test]
+fn isa_semantics_match_reference() {
+    let ints: [u32; 14] = [
+        0,
+        1,
+        2,
+        7,
+        31,
+        32,
+        33,
+        0x7fff_ffff,
+        0x8000_0000,
+        0x8000_0001,
+        0xffff_ffff,
+        0xffff_fff9,
+        0x1_80ff,
+        0xdead_beef,
+    ];
+    let floats: Vec<u32> = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -1.5,
+        2.5,
+        3.5,
+        -2.5,
+        1e-40, // denormal
+        1e30,
+        -3e9,
+        4.3e9,
+        255.5,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        f32::MIN_POSITIVE,
+    ]
+    .iter()
+    .map(|x| x.to_bits())
+    .collect();
+    let int_ops: &[(&str, usize)] = &[
+        ("add.u32", 2),
+        ("sub.s32", 2),
+        ("mul.lo.u32", 2),
+        ("mul.hi.u32", 2),
+        ("mul.hi.s32", 2),
+        ("mad.lo.s32", 3),
+        ("div.u32", 2),
+        ("div.s32", 2),
+        ("rem.u32", 2),
+        ("rem.s32", 2),
+        ("neg.s32", 1),
+        ("abs.s32", 1),
+        ("min.u32", 2),
+        ("max.s32", 2),
+        ("min.s32", 2),
+        ("and.b32", 2),
+        ("or.b32", 2),
+        ("xor.b32", 2),
+        ("not.b32", 1),
+        ("shl.b32", 2),
+        ("shr.u32", 2),
+        ("shr.s32", 2),
+        ("setp.eq.u32", 2),
+        ("setp.ne.s32", 2),
+        ("setp.lt.u32", 2),
+        ("setp.lt.s32", 2),
+        ("setp.ge.s32", 2),
+        ("setp.le.u32", 2),
+        ("setp.gt.s32", 2),
+        ("cvt.f32.s32", 1),
+        ("cvt.f32.u32", 1),
+        ("cvt.f32.s8", 1),
+        ("cvt.s32.s8", 1),
+        ("cvt.u32.u16", 1),
+        ("cvt.u8.u32", 1),
+        ("cvt.s16.s32", 1),
+        ("cvt.u32.s16", 1),
+    ];
+    let float_ops: &[(&str, usize)] = &[
+        ("add.f32", 2),
+        ("sub.f32", 2),
+        ("mul.f32", 2),
+        ("div.f32", 2),
+        ("fma.rn.f32", 3),
+        ("mad.f32", 3),
+        ("sqrt.f32", 1),
+        ("rcp.f32", 1),
+        ("rsqrt.f32", 1),
+        ("setp.eq.f32", 2),
+        ("setp.ne.f32", 2),
+        ("setp.lt.f32", 2),
+        ("setp.le.f32", 2),
+        ("setp.gt.f32", 2),
+        ("setp.ge.f32", 2),
+        ("setp.equ.f32", 2),
+        ("setp.neu.f32", 2),
+        ("setp.ltu.f32", 2),
+        ("setp.leu.f32", 2),
+        ("setp.gtu.f32", 2),
+        ("setp.geu.f32", 2),
+        ("setp.num.f32", 2),
+        ("setp.nan.f32", 2),
+        ("cvt.s32.f32", 1),
+        ("cvt.u32.f32", 1),
+        ("cvt.rni.s32.f32", 1),
+        ("cvt.rmi.s32.f32", 1),
+        ("cvt.rpi.u32.f32", 1),
+        ("cvt.u8.f32", 1),
+        ("cvt.s16.f32", 1),
+        ("cvt.rni.f32.f32", 1),
+        ("cvt.rzi.f32.f32", 1),
+    ];
+    for (vals, ops) in [(&ints[..], int_ops), (&floats[..], float_ops)] {
+        // Every pair of values; the third operand cycles through the list.
+        let rows: Vec<[u32; 3]> = (0..vals.len() * vals.len())
+            .map(|i| [vals[i / vals.len()], vals[i % vals.len()], vals[(i * 7 + 3) % vals.len()]])
+            .collect();
+        for &(op, nsrc) in ops {
+            let got = run_op(op, nsrc, &rows);
+            for (r, g) in rows.iter().zip(&got) {
+                let want = isa_reference(op, r[0], r[1], r[2]);
+                assert_eq!(*g, want, "{op} {:#x} {:#x} {:#x}: got {g:#x}, want {want:#x}", r[0], r[1], r[2]);
+            }
+        }
+    }
+}
