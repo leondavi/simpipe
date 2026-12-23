@@ -98,7 +98,14 @@ fn make_entry(pc: u64, inst: Inst) -> DEntry {
     if srcs[2] == srcs[0] || srcs[2] == srcs[1] {
         srcs[2] = REG_NONE;
     }
-    let dsts = [reg_of(fd, inst.rd), REG_NONE];
+    let mut dsts = [reg_of(fd, inst.rd), REG_NONE];
+    if inst.op == Op::ECALL {
+        // A syscall reads its number (a7) and arguments (a0..a5) and returns
+        // its result in a0. Only three sources fit; as a serializing op every
+        // older instruction has completed anyway, so a7, a0 and a1 suffice.
+        srcs = [17, 10, 11];
+        dsts[0] = 10;
+    }
     let serialize = matches!(class, OpClass::System | OpClass::Fence);
     DEntry { tag: pc, inst, class, srcs, dsts, serialize }
 }
@@ -1497,6 +1504,18 @@ mod tests {
         let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
         let r = crate::isa::run_functional(&mut fe, 100);
         assert_eq!(r, Err(SimError::MemoryFault { pc: 0x1_0000_0000, addr: 0x1_0000_0000 }));
+    }
+
+    #[test]
+    fn ecall_uop_reads_syscall_registers_and_writes_a0() {
+        let ecall = decode(0x0000_0073);
+        let u = uop_template(0x1000, &ecall);
+        assert_eq!((u.srcs, u.dsts, u.serialize), ([17, 10, 11], [10, REG_NONE], true));
+        // x0 is never a dependency, FP registers are offset by FREG_BASE.
+        let u = uop_template(0x1000, &decode(0x0000_0013)); // nop
+        assert_eq!((u.srcs, u.dsts), ([REG_NONE; 3], [REG_NONE; 2]));
+        let u = uop_template(0x1000, &decode(0x00b5_7553)); // fadd.s fa0, fa0, fa1
+        assert_eq!((u.srcs, u.dsts), ([FREG_BASE + 10, FREG_BASE + 11, REG_NONE], [FREG_BASE + 10, REG_NONE]));
     }
 
     #[test]
