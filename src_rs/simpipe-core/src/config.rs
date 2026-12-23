@@ -651,6 +651,8 @@ impl SimConfig {
             }
         };
         need(self.cores >= 1, "cores must be >= 1".into());
+        // Cores and hardware threads get disjoint address-space tags in bits 48..56 and 56..64.
+        need(self.cores <= 256, format!("cores must be <= 256 (got {})", self.cores));
         need(self.freq_ghz.is_finite() && self.freq_ghz > 0.0, format!("freq_ghz must be > 0 (got {})", self.freq_ghz));
         let o = &self.ooo;
         for (k, v) in [
@@ -690,6 +692,9 @@ impl SimConfig {
             if v == 0 {
                 errs.push(format!("inorder.{k} must be >= 1"));
             }
+        }
+        if i.threads > 256 {
+            errs.push(format!("inorder.threads must be <= 256 (got {})", i.threads));
         }
         if i.store_buffer == 0 {
             errs.push("inorder.store_buffer must be >= 1".into());
@@ -955,6 +960,8 @@ mod tests {
             ("freq_ghz", "0"),
             ("bpred.btb_entries", "0"),
             ("inorder.fetch_queue", "1"),
+            ("inorder.threads", "100000"),
+            ("cores", "300"),
         ] {
             c.set(k, v).unwrap();
         }
@@ -968,6 +975,8 @@ mod tests {
             "freq_ghz",
             "bpred.btb_entries",
             "inorder.fetch_queue",
+            "inorder.threads must be <= 256",
+            "cores must be <= 256",
         ] {
             assert!(e.contains(want), "missing `{want}` in: {e}");
         }
