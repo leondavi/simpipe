@@ -391,7 +391,7 @@ impl Tage {
 #[inline]
 fn pc_index(pc: Addr, bits: u32) -> usize {
     let p = pc >> 1;
-    (p as usize) & ((1usize << bits) - 1)
+    ((p ^ (p >> bits)) as usize) & ((1usize << bits) - 1)
 }
 
 // ---------------------------------------------------------------- the unit
@@ -822,6 +822,21 @@ mod tests {
         b.predict(0, 0x2000, 0x2004, &taken);
         b.commit(0, 0x2000);
         assert!(b.pending[0].is_empty());
+    }
+
+    #[test]
+    fn aligned_code_uses_every_pht_entry() {
+        // 16 branches 4 bytes apart in a 16-entry bimodal table: the first
+        // eight are always taken, the others never. Indexing by `pc >> 1`
+        // alone would map branch i and i + 8 to the same counter.
+        let mut b = BranchUnit::new(BpredConfig { kind: DirKind::Bimodal, table_bits: 4, ..Default::default() });
+        for _ in 0..100 {
+            for i in 0..16u64 {
+                let info = BranchInfo { kind: BranchKind::Cond, taken: i < 8, target: 0x800 };
+                b.predict_and_train(0x1000 + 4 * i, &info);
+            }
+        }
+        assert!(b.stats.cond_mispredicts < 40, "{} mispredicts", b.stats.cond_mispredicts);
     }
 
     #[test]
