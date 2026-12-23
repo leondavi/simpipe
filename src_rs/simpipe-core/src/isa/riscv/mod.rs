@@ -950,6 +950,16 @@ fn has_rm(op: Op) -> bool {
 }
 
 impl Frontend for RiscvFrontend {
+    fn set_hart_id(&mut self, id: u64) {
+        RiscvFrontend::set_hart_id(self, id);
+    }
+    fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
+        RiscvFrontend::unknown_syscalls(self).clone()
+    }
+    fn set_strict_syscalls(&mut self, on: bool) {
+        RiscvFrontend::set_strict_syscalls(self, on);
+    }
+
     fn isa(&self) -> Isa {
         Isa::Riscv
     }

@@ -1280,6 +1280,19 @@ mod tests {
     }
 
     #[test]
+    fn store_set_table_is_cleared_periodically() {
+        let mut s = StoreSets::new();
+        s.train(0x1000, 0x2000);
+        assert_ne!(s.set_of(0x1000), 0);
+        for _ in 0..SSIT_CLEAR_PERIOD - 1 {
+            s.note_mem_op();
+        }
+        assert_ne!(s.set_of(0x1000), 0);
+        s.note_mem_op();
+        assert_eq!((s.set_of(0x1000), s.set_of(0x2000)), (0, 0));
+    }
+
+    #[test]
     fn architectural_registers_are_reserved_per_isa() {
         // Finding 3: RISC-V keeps 31 integer / 32 FP registers architectural,
         // x86-64 16 GPRs + RFLAGS / 16 XMM (internal temporaries are not).

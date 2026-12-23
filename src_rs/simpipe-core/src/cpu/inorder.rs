@@ -240,6 +240,8 @@ impl InOrderCore {
             th.uops += 1;
             if u.last_uop {
                 th.insts += 1;
+                // Live count: instruction limits and sampling read it.
+                self.stats.insts += 1;
             }
             self.last_commit = self.last_commit.max(now);
             self.op_mix[u.class.idx()] += 1;

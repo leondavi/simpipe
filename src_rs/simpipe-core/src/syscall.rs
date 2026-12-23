@@ -147,6 +147,14 @@ impl LinuxEnv {
         self.strict = on;
     }
 
+    /// Record an unimplemented syscall (`num` in the calling ISA's numbering).
+    pub fn note_unknown(&mut self, num: u64) {
+        *self.unknown.entry(num).or_insert(0) += 1;
+        if self.strict {
+            self.strict_error = Some(num);
+        }
+    }
+
     /// The number of an unimplemented syscall hit in strict mode (cleared on read).
     pub fn take_strict_error(&mut self) -> Option<u64> {
         self.strict_error.take()
@@ -512,10 +520,7 @@ impl LinuxEnv {
             }
             RISCV_FLUSH_ICACHE => 0, // the frontend drops its decode cache
             _ => {
-                *self.unknown.entry(num).or_insert(0) += 1;
-                if self.strict {
-                    self.strict_error = Some(num);
-                }
+                self.note_unknown(num);
                 -ENOSYS
             }
         };

@@ -614,3 +614,198 @@ fn store_forwarding_costs_about_an_l1_hit() {
     let per_iter = st.cycles as f64 / 2000.0;
     assert!((5.6..=6.6).contains(&per_iter), "cycles/iteration {per_iter}");
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for the accuracy and correctness audit.
+// ---------------------------------------------------------------------------
+
+/// examples/riscv/pointer_chase.s used to run for tens of minutes (and
+/// gigabytes of memory) on presets with an L3: DRAM activates were checked in
+/// booking order, so the backlog grew without bound. In-order cores had no
+/// store buffer and built an unbounded MSHR backlog. Every preset must now
+/// finish quickly and commit exactly the functional instruction count.
+#[test]
+fn pointer_chase_example_finishes_on_every_preset() {
+    let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/riscv/pointer_chase.s"));
+    let functional = {
+        let p = assemble(src).unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        run_functional(&mut fe, u64::MAX).unwrap()
+    };
+    for (name, _) in simpipe_core::config::PRESETS {
+        let t = std::time::Instant::now();
+        let st = run(preset(name).unwrap(), src);
+        let threads = st.cores[0].threads.len() as u64;
+        assert_eq!(st.insts, functional * threads, "{name}");
+        // 20,000 dependent hops: at most a few hundred cycles each.
+        assert!(st.cycles < 20_000 * 400, "{name}: {} cycles", st.cycles);
+        assert!(t.elapsed().as_secs() < 60, "{name}: took {:?}", t.elapsed());
+    }
+}
+
+/// Load-to-use latency of the in-order presets: a dependent chain of L1 hits.
+#[test]
+fn inorder_load_to_use_latency() {
+    let src = |k: usize| {
+        looped(&repeat("ld a0, 0(a0)", k), N, "  la a0, cell\n  sd a0, 0(a0)\n")
+            .replace(".text\n", ".data\ncell: .dword 0\n.text\n")
+    };
+    for (name, expect) in [("inorder-scalar", 2.0), ("inorder-dual", 3.0)] {
+        // The difference between 16 and 8 chained loads removes loop overhead.
+        let c8 = run(preset(name).unwrap(), &src(8)).cycles as f64;
+        let c16 = run(preset(name).unwrap(), &src(16)).cycles as f64;
+        let per_load = (c16 - c8) / (8.0 * N as f64);
+        assert!((per_load - expect).abs() < 0.05, "{name}: {per_load} cycles per load, expected {expect}");
+    }
+}
+
+/// An atomic performs at the ROB head only after older stores have drained
+/// from the store buffer, so a store miss before every AMO serializes them.
+#[test]
+fn ooo_atomics_wait_for_the_store_buffer() {
+    let setup = "  li s0, 0x30000000\n  li s1, 0x40000000\n  li a2, 1\n";
+    let body = |second: &str| format!("  sd a2, 0(s1)\n  li t0, 4096\n  add s1, s1, t0\n  {second}\n");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+    let n = 400;
+    let amo = run(cfg.clone(), &looped(&body("amoadd.d a1, a2, (s0)"), n, setup));
+    let load = run(cfg, &looped(&body("ld a1, 0(s0)"), n, setup));
+    let (pa, pl) = (amo.cycles as f64 / n as f64, load.cycles as f64 / n as f64);
+    // Each store misses to DRAM (~150+ cycles); only the AMO waits for it.
+    assert!(pa > 120.0, "AMO did not wait for the store buffer: {pa} cycles/iteration");
+    assert!(pa > 2.0 * pl, "AMO {pa} vs load {pl} cycles/iteration");
+}
+
+/// SMARTS sampling must keep sampling until every thread has ended.
+#[test]
+fn sampling_runs_until_every_thread_ends() {
+    let count = |src: &str| {
+        let p = assemble(src).unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        run_functional(&mut fe, u64::MAX).unwrap()
+    };
+    let (s1, s2) = (looped("  addi a0, a0, 1", 2_000, ""), looped("  addi a0, a0, 1", 60_000, ""));
+    let expect = count(&s1) + count(&s2);
+    let (short, long) = (Program::RiscvAsm(s1), Program::RiscvAsm(s2));
+    let mut cfg = preset("inorder-dual").unwrap();
+    cfg.inorder.threads = 2;
+    cfg.sim.sampling.unit_insts = 1000;
+    cfg.sim.sampling.detail_warmup_insts = 0;
+    cfg.sim.sampling.interval_insts = 10_000;
+    let mut sim = Simulation::new_multi(cfg, &[short, long], &[]).unwrap();
+    let s = sim.run_sampled().unwrap();
+    assert_eq!(s.total_insts, expect, "sampling stopped early");
+    assert!(s.units >= 10, "only {} units", s.units);
+}
+
+/// Standard input, the default environment and hart IDs reach the program.
+#[test]
+fn stdin_env_and_hart_ids_reach_the_program() {
+    // Echo stdin, then print the first environment string.
+    let src = "
+.data
+buf: .space 64
+.text
+_start:
+  ld t0, 0(sp)
+  addi t0, t0, 2
+  slli t0, t0, 3
+  add t0, t0, sp
+  ld s1, 0(t0)
+  li a0, 0
+  la a1, buf
+  li a2, 64
+  li a7, 63
+  ecall
+  mv a2, a0
+  li a0, 1
+  la a1, buf
+  li a7, 64
+  ecall
+  mv a1, s1
+  li a2, 0
+len:
+  add t1, a1, a2
+  lbu t1, 0(t1)
+  beqz t1, out
+  addi a2, a2, 1
+  j len
+out:
+  li a0, 1
+  li a7, 64
+  ecall
+  csrr a0, mhartid
+  li a7, 93
+  ecall
+";
+    let io = simpipe_core::sim::RunIo { env: vec!["FOO=1".into()], stdin: b"hello|".to_vec() };
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.inorder.threads = 2;
+    let mut sim = Simulation::new_io(cfg, &[Program::RiscvAsm(src.into())], &[], &io).unwrap();
+    let st = sim.run().unwrap();
+    assert_eq!(sim.output(), "hello|PATH=/usr/bin:/bin");
+    let codes: Vec<_> = st.cores[0].threads.iter().map(|t| t.exit_code).collect();
+    assert_eq!(codes, vec![Some(0), Some(1)], "mhartid must differ per hardware thread");
+    assert_eq!(
+        simpipe_core::sim::guest_env(&["HOME=/root".into(), "FOO=1".into()]),
+        ["PATH=/usr/bin:/bin", "HOME=/root", "LANG=C", "FOO=1"]
+    );
+}
+
+/// Unimplemented syscalls are counted in the statistics, or stop the run in
+/// strict mode.
+#[test]
+fn unimplemented_syscalls_are_reported() {
+    let src = ".text\n_start:\n  li a7, 4242\n  ecall\n  ecall\n  li a0, 0\n  li a7, 93\n  ecall\n";
+    let st = run(perfect("ooo-small"), src);
+    assert_eq!(st.unknown_syscalls.get(&4242), Some(&2));
+    let mut cfg = perfect("ooo-small");
+    cfg.sim.strict_syscalls = true;
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
+    let e = sim.run().unwrap_err().to_string();
+    assert!(e.contains("syscall 4242"), "{e}");
+}
+
+/// Streaming copy on the GPU (one load and one store per thread): cycles
+/// must grow with N and stay close to the DRAM bandwidth bound. Before the
+/// DRAM fixes, N = 524,288 took longer than N = 786,432 and some sizes never
+/// finished.
+#[test]
+fn gpu_streaming_copy_scales_with_size() {
+    use simpipe_core::gpu::Gpu;
+    let k = Gpu::assemble(
+        "
+.kernel copy
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6
+    shl r8, r7, 2
+    add r9, r0, r8
+    add r11, r1, r8
+    ld.global.u32 r12, [r9]
+    st.global.u32 [r11], r12
+    exit
+",
+    )
+    .unwrap();
+    let mut prev = 0u64;
+    for step in 1..=16u64 {
+        let n = step * 65_536;
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let peak: f64 = g.cfg.dram.bytes_per_cycle * g.cfg.dram.channels as f64;
+        let (a, b) = (g.alloc(4 * n), g.alloc(4 * n));
+        let s = g.launch(&k, [(n / 256) as u32, 1, 1], [256, 1, 1], &[a as u32, b as u32]).unwrap();
+        let bound = (8 * n) as f64 / peak;
+        assert!(s.cycles as f64 >= bound, "N={n}: faster than the DRAM bound");
+        assert!((s.cycles as f64) < 1.75 * bound + 2000.0, "N={n}: {} cycles vs bound {bound}", s.cycles);
+        assert!(s.cycles as f64 >= 0.85 * prev as f64, "N={n}: {} cycles after {prev}", s.cycles);
+        prev = s.cycles;
+    }
+}

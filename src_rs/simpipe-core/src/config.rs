@@ -317,6 +317,9 @@ pub struct SimControl {
     pub echo_stdout: bool,
     /// Abort if no instruction commits for this many cycles (deadlock guard).
     pub deadlock_cycles: u64,
+    /// Stop with an error at the first unimplemented syscall (otherwise it
+    /// returns -ENOSYS and is counted in `unknown_syscalls`).
+    pub strict_syscalls: bool,
     pub sampling: SamplingConfig,
 }
 
@@ -333,6 +336,7 @@ impl Default for SimControl {
             profile: false,
             echo_stdout: false,
             deadlock_cycles: 1_000_000,
+            strict_syscalls: false,
             sampling: SamplingConfig::default(),
         }
     }
@@ -768,7 +772,7 @@ pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
     }
     match c.prefetcher {
         Prefetcher::None => {}
-        Prefetcher::NextLine { degree } if degree == 0 => {
+        Prefetcher::NextLine { degree: 0 } => {
             errs.push(format!("{path}.prefetcher.degree must be >= 1"));
         }
         Prefetcher::Stride { degree, table } => {
@@ -912,5 +916,53 @@ mod tests {
         let p = SimConfig::from_partial(serde_json::json!({"preset": "ooo-small", "ooo": {"rob_size": 80}})).unwrap();
         assert_eq!(p.ooo.rob_size, 80);
         assert_eq!(p.ooo.fetch_width, 2);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_with_a_suggestion() {
+        let e = SimConfig::from_partial(serde_json::json!({"ooo": {"rob_sise": 999}})).unwrap_err().to_string();
+        assert!(e.contains("unknown key `rob_sise` in `ooo`, did you mean `rob_size`?"), "{e}");
+        // Levels disabled in the base preset are checked against the default.
+        let e = SimConfig::from_partial(serde_json::json!({"preset": "ooo-small", "mem": {"l3": {"asoc": 4}}}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`asoc` in `mem.l3`"), "{e}");
+        let e = SimConfig::from_toml("name = \"x\"\n[sim]\nmax_inst = 5\n").unwrap_err().to_string();
+        assert!(e.contains("did you mean `max_insts`?"), "{e}");
+        // Tagged enums keep their per-variant fields.
+        SimConfig::from_partial(
+            serde_json::json!({"mem": {"l1d": {"prefetcher": {"kind": "stride", "degree": 4, "table": 32}}}}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn degenerate_values_are_reported_with_paths() {
+        let mut c = SimConfig::default();
+        for (k, v) in [
+            ("mem.l1d.assoc", "0"),
+            ("mem.l1d.line_bytes", "48"),
+            ("mem.l2.mshrs", "0"),
+            ("ooo.fus.0.count", "0"),
+            ("mem.dram.channels", "0"),
+            ("freq_ghz", "0"),
+            ("bpred.btb_entries", "0"),
+            ("inorder.fetch_queue", "1"),
+        ] {
+            c.set(k, v).unwrap();
+        }
+        let e = c.validate().unwrap_err().to_string();
+        for want in [
+            "mem.l1d.assoc",
+            "mem.l1d.line_bytes",
+            "mem.l2.mshrs",
+            "ooo.fus.0.count",
+            "mem.dram.channels",
+            "freq_ghz",
+            "bpred.btb_entries",
+            "inorder.fetch_queue",
+        ] {
+            assert!(e.contains(want), "missing `{want}` in: {e}");
+        }
     }
 }

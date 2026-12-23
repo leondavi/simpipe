@@ -295,6 +295,13 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             } else {
                 eprint!("{}", stats.report());
             }
+            if !stats.unknown_syscalls.is_empty() {
+                let list: Vec<String> = stats.unknown_syscalls.iter().map(|(n, k)| format!("{n} (x{k})")).collect();
+                eprintln!(
+                    "warning: unimplemented syscalls returned -ENOSYS: {} (stop instead with -s sim.strict_syscalls=true)",
+                    list.join(", ")
+                );
+            }
             if let Some(n) = profile {
                 eprintln!("--- hottest PCs (commit count, head-stall cycles)");
                 for p in stats.profile.iter().take(n) {

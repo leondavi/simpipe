@@ -186,6 +186,10 @@ pub struct SimStats {
     pub profile: Vec<PcProfile>,
     pub exit_code: Option<i64>,
     pub stop_reason: String,
+    /// Unimplemented syscalls (the ISA's numbers) answered with -ENOSYS,
+    /// summed over hardware threads: number -> count.
+    #[serde(default)]
+    pub unknown_syscalls: std::collections::BTreeMap<u64, u64>,
 }
 
 impl SimStats {

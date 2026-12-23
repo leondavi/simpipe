@@ -322,6 +322,8 @@ impl Simulation {
                 prog_idx += 1;
                 let tid = (core_id as usize * threads_per_core + t) as u32;
                 let (mut fe, syms) = prog.frontend_io(args, io, cfg.sim.echo_stdout && tid == 0)?;
+                fe.set_hart_id(tid as u64);
+                fe.set_strict_syscalls(cfg.sim.strict_syscalls);
                 if symbols.is_empty() {
                     symbols = syms;
                 }
@@ -710,6 +712,14 @@ impl Simulation {
         let exit_code =
             self.cores.iter_mut().next().and_then(|c| c.threads().into_iter().next().and_then(|t| t.fe.exit_code()));
         let host = self.host_elapsed;
+        let mut unknown_syscalls = BTreeMap::new();
+        for c in self.cores.iter_mut() {
+            for th in c.threads() {
+                for (n, k) in th.fe.unknown_syscalls() {
+                    *unknown_syscalls.entry(n).or_insert(0) += k;
+                }
+            }
+        }
         SimStats {
             config_name: self.cfg.name.clone(),
             isa: self.isa.name().into(),
@@ -726,6 +736,7 @@ impl Simulation {
             profile,
             exit_code,
             stop_reason: self.stop_reason.clone().unwrap_or_else(|| "running".into()),
+            unknown_syscalls,
         }
     }
 

@@ -680,6 +680,7 @@ impl X86Frontend {
                 _ => 0, // kill, tkill
             }
         } else if generic == u64::MAX - 1 {
+            self.env.note_unknown(n);
             -38 // ENOSYS
         } else {
             match self.env.syscall(generic, a, &mut self.mem, self.instret) {
@@ -691,6 +692,9 @@ impl X86Frontend {
             }
         };
         self.gpr[0] = ret as u64;
+        if let Some(num) = self.env.take_strict_error() {
+            return Err(SimError::Unsupported { pc: self.rip, what: format!("syscall {num}") });
+        }
         Ok(())
     }
 
@@ -2177,6 +2181,13 @@ fn sse_minmax_f32(op: u8, x: f32, y: f32) -> f32 {
 }
 
 impl Frontend for X86Frontend {
+    fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
+        self.env.unknown_syscalls().clone()
+    }
+    fn set_strict_syscalls(&mut self, on: bool) {
+        self.env.set_strict(on);
+    }
+
     fn isa(&self) -> Isa {
         Isa::X86
     }
