@@ -97,6 +97,31 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "units" => ("Units", "", "Pipelines of this kind per SM."),
         "lanes" => ("Lanes", "", "SIMD lanes per pipeline."),
         "latency" => ("Latency", " cyc", "Result latency."),
+        "exec_model" => (
+            "Execution model",
+            "",
+            "simt: lockstep warps with a reconvergence stack; its: per-thread PCs and convergence barriers \
+             (Volta-style); mimd: every thread on its own scalar core context.",
+        ),
+        "its.yield_backedges" => (
+            "Yield after back-edges",
+            "",
+            "ITS: threads waiting at a convergence barrier are released when the running threads of their warp \
+             take this many backward branches (forward progress for spin locks).",
+        ),
+        "mimd.cores_per_sm" => ("Cores / SM", "", "MIMD: scalar in-order cores per SM (0 = alu.units x alu.lanes)."),
+        "mimd.threads_per_core" => (
+            "Threads / core",
+            "",
+            "MIMD: hardware thread contexts per core (0 = max_warps_per_sm x warp_size / cores).",
+        ),
+        "mimd.thread_policy" => ("Thread policy", "", "MIMD: rr = fine-grained round robin; gto = switch on stall."),
+        "mimd.coalesce_window" => (
+            "Coalescing window",
+            " cyc",
+            "MIMD: merge a global request into one to the same sector made by a core of the SM within this many \
+             cycles (0 = no coalescing across threads).",
+        ),
         _ => {
             let leaf = path.rsplit('.').next().unwrap_or(path);
             return match leaf {
@@ -152,7 +177,9 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
     Some(match (parent, key) {
         (_, "model") => &["inorder", "ooo"],
         ("bpred", "kind") => &["static_not_taken", "static_btfn", "bimodal", "gshare", "tournament", "tage", "perfect"],
+        ("mimd", "thread_policy") => &["rr", "gto"],
         (_, "thread_policy") => &["rr", "event", "coarse", "icount"],
+        (_, "exec_model") => &["simt", "its", "mimd"],
         (_, "mem_dep") => &["conservative", "store_sets", "oracle"],
         (_, "replacement") => &["lru", "plru", "srrip", "random"],
         (_, "write_miss") => &["fetch", "validate", "no_allocate"],
@@ -344,12 +371,15 @@ impl ConfigEditor {
                 }
             },
         );
+        // GPU: only the parameters of the selected execution model.
+        let model = map.get("exec_model").and_then(|m| m.as_str()).map(str::to_string);
+        let inactive = |k: &str| model.as_deref().is_some_and(|m| matches!(k, "its" | "mimd") && k != m);
         // Caches in hierarchy order.
         let mut subs: Vec<String> = keys
             .iter()
             .filter(|k| {
                 let c = &map[k.as_str()];
-                c.is_object() || c.is_array() || (c.is_null() && matches!(k.as_str(), "l2" | "l3"))
+                (c.is_object() || c.is_array() || (c.is_null() && matches!(k.as_str(), "l2" | "l3"))) && !inactive(k)
             })
             .cloned()
             .collect();
@@ -679,6 +709,16 @@ mod tests {
             let mut v = serde_json::to_value(preset("ooo-small").unwrap()).unwrap();
             set_path(&mut v, "bpred.kind", json!(kind));
             serde_json::from_value::<SimConfig>(v).unwrap();
+        }
+        // GPU execution models and MIMD thread policies.
+        for m in enum_variants(&p(&["exec_model"])).unwrap() {
+            for pol in enum_variants(&p(&["mimd", "thread_policy"])).unwrap() {
+                let mut v = serde_json::to_value(simpipe_core::gpu::preset("edu-small").unwrap()).unwrap();
+                set_path(&mut v, "exec_model", json!(m));
+                set_path(&mut v, "mimd.thread_policy", json!(pol));
+                let c: simpipe_core::gpu::GpuConfig = serde_json::from_value(v).unwrap();
+                c.validate().unwrap();
+            }
         }
         for pf in ["none", "next_line", "stride"] {
             let mut v = serde_json::to_value(preset("ooo-small").unwrap()).unwrap();

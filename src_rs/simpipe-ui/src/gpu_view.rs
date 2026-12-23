@@ -315,6 +315,11 @@ impl App {
                 }
             });
             ui.add_space(12.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.exec_model_card(ui);
+            });
+            ui.add_space(12.0);
             ui.add_enabled_ui(!self.gpu_busy && self.kernel.is_ok(), |ui| {
                 let label = if self.gpu_busy { "Running..." } else { "Launch kernel" };
                 if widgets::button_sized(ui, Some(Icon::Play), label, Kind::Run, 38.0).clicked() {
@@ -322,6 +327,95 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Execution-model selector and its parameters (edits the GPU configuration).
+    fn exec_model_card(&mut self, ui: &mut egui::Ui) {
+        section_help(
+            ui,
+            "Execution model",
+            "How threads are scheduled for issue. The same kernel gives the same results under every model; only \
+             the timing and the statistics change. Every parameter is also in the GPU configuration editor.",
+        );
+        const MODELS: [(&str, &str); 3] = [
+            ("simt", "SIMT: warps issue in lockstep with one PC; divergent paths run one after the other on a reconvergence stack."),
+            ("its", "Independent thread scheduling (Volta-style): every thread has its own PC; lanes that share a PC issue together and reconverge at convergence barriers."),
+            ("mimd", "MIMD: every thread is an independent scalar context on an array of in-order cores per SM; no warps issue together and nothing is coalesced across threads."),
+        ];
+        let v = &mut self.gpu_cfg_value;
+        let cur = v.get("exec_model").and_then(|m| m.as_str()).unwrap_or("simt").to_string();
+        let sel = MODELS.iter().position(|m| m.0 == cur).unwrap_or(0);
+        if let Some(i) = widgets::segmented(ui, "exec_model", &["SIMT", "ITS", "MIMD"], sel, 30.0) {
+            v["exec_model"] = serde_json::json!(MODELS[i].0);
+        }
+        ui.add_space(4.0);
+        ui.label(theme::dim(MODELS[sel].1));
+        ui.add_space(4.0);
+        let num = |ui: &mut egui::Ui, v: &mut serde_json::Value, label: &str, tip: &str, max: u64| {
+            ui.label(theme::dim(label)).on_hover_text(tip);
+            let mut x = v.as_u64().unwrap_or(0);
+            if ui.add(egui::DragValue::new(&mut x).range(0..=max)).changed() {
+                *v = serde_json::json!(x);
+            }
+            ui.end_row();
+        };
+        match MODELS[sel].0 {
+            "its" => {
+                egui::Grid::new("its_params").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    num(
+                        ui,
+                        &mut v["its"]["yield_backedges"],
+                        "Yield after back-edges",
+                        "Waiting threads are released when the running threads of their warp take this many backward branches (forward progress for spin locks).",
+                        1 << 20,
+                    );
+                });
+            }
+            "mimd" => {
+                egui::Grid::new("mimd_params").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    num(
+                        ui,
+                        &mut v["mimd"]["cores_per_sm"],
+                        "Cores per SM",
+                        "0 = one per ALU lane (alu.units x alu.lanes).",
+                        4096,
+                    );
+                    num(
+                        ui,
+                        &mut v["mimd"]["threads_per_core"],
+                        "Threads per core",
+                        "Hardware thread contexts per core (0 = the SIMT thread capacity spread over the cores).",
+                        4096,
+                    );
+                    ui.label(theme::dim("Thread policy"))
+                        .on_hover_text("rr: fine-grained round robin; gto: switch on stall.");
+                    let pol = v["mimd"]["thread_policy"].as_str().unwrap_or("rr").to_string();
+                    egui::ComboBox::from_id_salt("mimd_policy").selected_text(&pol).show_ui(ui, |ui| {
+                        for p in ["rr", "gto"] {
+                            if ui.selectable_label(pol == p, p).clicked() {
+                                v["mimd"]["thread_policy"] = serde_json::json!(p);
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    num(
+                        ui,
+                        &mut v["mimd"]["coalesce_window"],
+                        "Coalescing window",
+                        "Merge global requests to a sector another core requested within this many cycles (0 = off).",
+                        1024,
+                    );
+                });
+                if let Ok(c) = self.gpu_cfg() {
+                    let (cores, tpc) = c.mimd_shape();
+                    ui.label(theme::hint(format!(
+                        "{cores} cores x {tpc} threads = {} thread contexts per SM",
+                        widgets::fmt_sep(cores as u64 * tpc as u64)
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn gpu_dashboard(&mut self, ui: &mut egui::Ui) {
@@ -336,26 +430,42 @@ impl App {
         };
         let s = r.stats.clone();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mimd = s.exec_model == "mimd";
             ui.label(theme::dim(format!(
-                "Kernel {}  ·  grid {:?}  ·  block {:?}  ·  {} warps per block  ·  {} registers per thread",
-                s.kernel, s.grid, s.block, s.warps_per_block, s.regs_per_thread
+                "Kernel {}  ·  {} model  ·  grid {:?}  ·  block {:?}  ·  {} {} per block  ·  {} registers per thread",
+                s.kernel,
+                s.exec_model.to_uppercase(),
+                s.grid,
+                s.block,
+                s.warps_per_block,
+                if mimd { "threads" } else { "warps" },
+                s.regs_per_thread
             )));
             ui.add_space(6.0);
             kpi_grid(
                 ui,
                 vec![
                     Kpi::new("Cycles", fmt_count(s.cycles)).hint(widgets::fmt_sep(s.cycles)),
-                    Kpi::new("IPC", format!("{:.2}", s.ipc))
-                        .color(theme::ACCENT_2)
-                        .hint("Warp instructions issued per cycle, all SMs"),
+                    Kpi::new("IPC", format!("{:.2}", s.ipc)).color(theme::ACCENT_2).hint(if mimd {
+                        "Thread instructions issued per cycle (every issue slot holds one thread), all SMs"
+                    } else {
+                        "Warp instructions issued per cycle, all SMs"
+                    }),
+                    Kpi::new("Thread IPC", format!("{:.2}", s.thread_ipc))
+                        .hint("Thread instructions (active lanes, guard true) per cycle, all SMs"),
                     Kpi::new("Thread instructions", fmt_count(s.thread_insts)),
                     Kpi::new("Achieved occupancy", format!("{:.0}%", s.achieved_occupancy * 100.0)).hint(format!(
                         "Theoretical {:.0}%, limited by {}",
                         s.theoretical_occupancy * 100.0,
                         s.occupancy_limiter
                     )),
-                    Kpi::new("SIMD efficiency", format!("{:.0}%", s.simd_efficiency * 100.0))
-                        .hint("Average active lanes / warp size"),
+                    if mimd {
+                        Kpi::new("Core utilization", format!("{:.0}%", s.issue_utilization * 100.0))
+                            .hint("Issue slots of the MIMD cores that issued an instruction")
+                    } else {
+                        Kpi::new("SIMD efficiency", format!("{:.0}%", s.simd_efficiency * 100.0))
+                            .hint("Average active lanes / warp size")
+                    },
                     Kpi::new("Coalescing", format!("{:.0}%", s.coalescing_efficiency * 100.0))
                         .hint("Requested / transferred bytes"),
                     Kpi::new("Bank conflicts", fmt_count(s.shared_bank_conflicts)).hint("Extra shared-memory cycles"),
@@ -394,7 +504,11 @@ impl App {
                             s.theoretical_occupancy,
                             theme::mix(theme::CARD, theme::ACCENT, 0.55),
                         );
-                        gauge(ui, "SIMD efficiency", s.simd_efficiency, theme::SERIES[2]);
+                        if mimd {
+                            gauge(ui, "Core utilization", s.issue_utilization, theme::SERIES[2]);
+                        } else {
+                            gauge(ui, "SIMD efficiency", s.simd_efficiency, theme::SERIES[2]);
+                        }
                         gauge(ui, "Coalescing", s.coalescing_efficiency, theme::SERIES[1]);
                         gauge(ui, "L1 hit rate", s.l1_hit_rate, theme::SERIES[4]);
                         gauge(ui, "L2 hit rate", s.l2_hit_rate, theme::SERIES[6]);
@@ -450,6 +564,11 @@ impl App {
                                 });
                             }
                         }
+                    });
+                    ui.add_space(12.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(colw - 30.0);
+                        exec_model_panel(ui, &s);
                     });
                     ui.add_space(12.0);
                     theme::card_frame().show(ui, |ui| {
@@ -603,6 +722,123 @@ impl App {
 }
 
 /// Extract "line N" from an assembler error message.
+/// Execution-model statistics: counters, the lane-activity histogram
+/// (SIMT/ITS) and a heatmap of every scheduler's or core's issue utilization.
+fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
+    let mimd = s.exec_model == "mimd";
+    let unit = if mimd { "core" } else { "scheduler" };
+    section_help(
+        ui,
+        &format!("Execution model: {}", s.exec_model.to_uppercase()),
+        "Compare the same kernel under SIMT, ITS and MIMD (Launch tab, or simpipe gpu --model all).",
+    );
+    let pills: Vec<(&str, String)> = match s.exec_model.as_str() {
+        "mimd" => vec![
+            ("cores / SM", s.issue_units_per_sm.to_string()),
+            ("threads / core", s.threads_per_issue_unit.to_string()),
+            ("collectives", fmt_count(s.collectives)),
+            ("merged requests", fmt_count(s.coalesce_merges)),
+        ],
+        "its" => vec![
+            ("divergent branches", fmt_count(s.divergent_branches)),
+            ("reconvergences", fmt_count(s.reconvergences)),
+            ("yields", fmt_count(s.its_yields)),
+        ],
+        _ => vec![
+            ("divergent branches", fmt_count(s.divergent_branches)),
+            ("schedulers / SM", s.issue_units_per_sm.to_string()),
+        ],
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (c, v) in &pills {
+            widgets::stat_pill(ui, c, v, theme::TEXT);
+        }
+    });
+    ui.add_space(8.0);
+    if !mimd && s.lane_activity.len() > 1 {
+        ui.label(theme::caption("Active lanes per issued warp instruction"));
+        lane_histogram(ui, &s.lane_activity);
+        ui.add_space(8.0);
+    }
+    let per_sm = s.issue_units_per_sm.max(1) as usize;
+    if !s.scheduler_stalls.is_empty() {
+        ui.label(theme::caption(&format!("Issue utilization per {unit} (rows: SMs)")));
+        let rows: Vec<&[simpipe_core::gpu::StallBreakdown]> = s.scheduler_stalls.chunks(per_sm).collect();
+        let shown = rows.len().min(32);
+        let w = ui.available_width();
+        let cell = ((w - 44.0) / per_sm as f32).clamp(3.0, 18.0);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, cell * shown as f32 + 2.0), egui::Sense::hover());
+        let p = ui.painter();
+        let mut hover = None;
+        for (r, row) in rows.iter().take(shown).enumerate() {
+            let y = rect.top() + r as f32 * cell;
+            p.text(
+                egui::pos2(rect.left(), y + cell / 2.0),
+                egui::Align2::LEFT_CENTER,
+                format!("SM{r}"),
+                FontId::monospace(9.5),
+                theme::TEXT_3,
+            );
+            for (c, b) in row.iter().enumerate() {
+                let u = b.issued as f64 / b.total().max(1) as f64;
+                let cr = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + 40.0 + c as f32 * cell, y),
+                    egui::vec2(cell - 1.0, cell - 1.0),
+                );
+                p.rect_filled(cr, 1.5, theme::mix(theme::BG, theme::ACCENT_2, (0.12 + 0.88 * u) as f32));
+                if resp.hovered() && resp.hover_pos().is_some_and(|h| cr.contains(h)) {
+                    hover = Some((r, c, *b));
+                }
+            }
+        }
+        if let Some((r, c, b)) = hover {
+            let f = b.fractions();
+            let txt = f.iter().map(|(n, v)| format!("{n} {:.1}%", v * 100.0)).collect::<Vec<_>>().join("\n");
+            resp.on_hover_text(format!("SM {r} {unit} {c}\n{txt}"));
+        }
+        if rows.len() > shown {
+            ui.label(theme::hint(format!("First {shown} of {} SMs", rows.len())));
+        }
+    }
+}
+
+/// Bars of the lane-activity histogram (index = active lanes).
+fn lane_histogram(ui: &mut egui::Ui, hist: &[u64]) {
+    let w = ui.available_width();
+    let h = 64.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h + 14.0), egui::Sense::hover());
+    let p = ui.painter();
+    let n = hist.len();
+    let max = hist.iter().copied().max().unwrap_or(1).max(1) as f32;
+    let total = hist.iter().sum::<u64>().max(1);
+    let bw = w / n as f32;
+    let mut hover = None;
+    for (i, &v) in hist.iter().enumerate() {
+        let bh = h * v as f32 / max;
+        let x = rect.left() + i as f32 * bw;
+        let r = egui::Rect::from_min_max(
+            egui::pos2(x + 0.5, rect.top() + h - bh),
+            egui::pos2(x + bw - 0.5, rect.top() + h),
+        );
+        p.rect_filled(r, 1.0, theme::SERIES[2]);
+        if resp.hover_pos().is_some_and(|q| q.x >= x && q.x < x + bw) {
+            hover = Some((i, v));
+        }
+    }
+    for i in [1, n / 2, n - 1] {
+        p.text(
+            egui::pos2(rect.left() + (i as f32 + 0.5) * bw, rect.bottom()),
+            egui::Align2::CENTER_BOTTOM,
+            i.to_string(),
+            FontId::monospace(9.5),
+            theme::TEXT_3,
+        );
+    }
+    if let Some((i, v)) = hover {
+        resp.on_hover_text(format!("{i} active lanes: {} instructions ({:.1}%)", v, v as f64 * 100.0 / total as f64));
+    }
+}
+
 pub fn parse_err_line(e: &str) -> Option<usize> {
     let i = e.find("line ")?;
     e[i + 5..].chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
