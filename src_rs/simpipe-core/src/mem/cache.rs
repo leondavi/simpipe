@@ -119,7 +119,10 @@ pub struct DramConfig {
     pub interleave_bytes: u32,
     /// Fixed controller + interconnect overhead in cycles (split request/response).
     pub overhead: u32,
-    /// Write-queue high watermark: writes are buffered and drained in bursts.
+    /// Write-queue high watermark *per channel*: posted writes are buffered
+    /// and, once a channel holds this many, drained in a row-sorted burst down
+    /// to half of it. Writes that hit an open row of an idle bank are issued
+    /// right away (opportunistic drain).
     pub write_queue: u32,
 }
 
@@ -165,8 +168,15 @@ pub struct CacheStats {
     pub useful_prefetches: u64,
     /// Useful prefetches whose data had not yet arrived when demanded.
     pub late_prefetches: u64,
-    /// Prefetches dropped because no MSHR was free.
+    /// Prefetches dropped because no MSHR was free and the prefetch queue
+    /// was full.
     pub dropped_prefetches: u64,
+    /// Requests from an upper level's prefetcher (not demand accesses).
+    #[serde(default)]
+    pub prefetch_requests: u64,
+    /// Upper-level prefetch requests that missed here.
+    #[serde(default)]
+    pub prefetch_request_misses: u64,
 }
 
 impl CacheStats {
@@ -314,6 +324,21 @@ struct Line {
 
 const EMPTY_LINE: Line = Line { tag: INVALID, stamp: 0, rrpv: 3, dirty: false, prefetched: false };
 
+#[derive(Clone, Copy)]
+struct MshrEntry {
+    line: u64,
+    /// Cycle the entry was allocated (the miss left for the next level).
+    alloc: Cycle,
+    /// Cycle the data arrives and the entry is freed.
+    ready: Cycle,
+    /// Allocated by this cache's prefetcher.
+    prefetch: bool,
+}
+
+/// Prefetches that may wait for a free MSHR at once (the prefetch queue);
+/// further prefetches are dropped while it is full.
+const PREFETCH_QUEUE: usize = 8;
+
 #[derive(Clone)]
 pub struct Cache {
     pub cfg: CacheConfig,
@@ -324,9 +349,8 @@ pub struct Cache {
     plru: Vec<u64>,
     clock: u32,
     rng: u64,
-    /// In-flight misses: (line address, data-ready cycle). Entries live until
-    /// their data arrives.
-    mshr: Vec<(u64, Cycle)>,
+    /// In-flight misses. Entries live until their data arrives.
+    mshr: Vec<MshrEntry>,
     /// Port reservations per cycle.
     ports: Calendar,
     stride_table: Vec<(u64, u64, i64, u8)>, // (pc tag, last addr, stride, confidence)
@@ -487,25 +511,37 @@ impl Cache {
     }
 
     /// Earliest cycle >= `now` at which an MSHR is available. Entries are
-    /// never removed before their data arrives.
+    /// never removed before their data arrives, and occupy their MSHR only
+    /// from their allocation on (requests are not simulated in time order).
     #[inline]
     fn mshr_slot(&mut self, now: Cycle) -> Cycle {
-        self.mshr.retain(|&(_, r)| r > now);
+        self.mshr.retain(|e| e.ready > now);
         let n = self.cfg.mshrs.max(1) as usize;
         if self.mshr.len() < n {
             return now;
         }
-        // Wait until (len - n + 1) of the in-flight misses have completed.
-        let mut readies: Vec<Cycle> = self.mshr.iter().map(|&(_, r)| r).collect();
-        let k = self.mshr.len() - n;
-        readies.select_nth_unstable(k);
-        readies[k]
+        let mut t = now;
+        let mut readies: Vec<Cycle> = Vec::with_capacity(self.mshr.len());
+        // Each step moves to the next completion; a long backlog of future
+        // allocations is resolved approximately after a bounded number.
+        for _ in 0..=self.mshr.len().min(32) {
+            readies.clear();
+            readies.extend(self.mshr.iter().filter(|e| e.alloc <= t && e.ready > t).map(|e| e.ready));
+            if readies.len() < n {
+                return t;
+            }
+            // Wait until (live - n + 1) of the live misses have completed.
+            let k = readies.len() - n;
+            readies.select_nth_unstable(k);
+            t = readies[k];
+        }
+        t
     }
 
+    /// Prefetches allocated for a future cycle (waiting in the prefetch queue).
     #[inline]
-    fn mshr_free_now(&mut self, now: Cycle) -> bool {
-        self.mshr.retain(|&(_, r)| r > now);
-        self.mshr.len() < self.cfg.mshrs.max(1) as usize
+    fn queued_prefetches(&self, now: Cycle) -> usize {
+        self.mshr.iter().filter(|e| e.prefetch && e.alloc > now).count()
     }
 
     /// Probe without changing state (for inspection).
@@ -522,6 +558,10 @@ impl Cache {
         self.mshr.clear();
     }
 }
+
+/// Activates remembered per channel for tRRD / tFAW checks.
+const ACT_HISTORY: usize = 16;
+const NO_ACT: Cycle = Cycle::MAX;
 
 #[derive(Clone, Copy, Default)]
 struct BankState {
@@ -541,9 +581,14 @@ pub struct Dram {
     bank_cal: Vec<Calendar>,
     /// Data-bus occupancy per channel, in bytes per cycle.
     bus: Vec<Calendar>,
-    /// Recent activate times per channel (tRRD / tFAW).
-    acts: Vec<[Cycle; 4]>,
-    write_q: Vec<(Addr, u32)>,
+    /// Recently booked activate times per channel (tRRD / tFAW), a ring of
+    /// the last `ACT_HISTORY` bookings. Requests are not booked in time order,
+    /// so constraints are checked against the activates near the candidate
+    /// time, not against the most recently booked ones.
+    acts: Vec<[Cycle; ACT_HISTORY]>,
+    act_pos: Vec<usize>,
+    /// Posted writes per channel.
+    write_q: Vec<Vec<(Addr, u32)>>,
     pub stats: DramStats,
 }
 
@@ -556,8 +601,9 @@ impl Dram {
             banks: vec![BankState::default(); nb],
             bank_cal: (0..nb).map(|_| Calendar::new(1)).collect(),
             bus: (0..ch).map(|_| Calendar::new(bw)).collect(),
-            acts: vec![[0; 4]; ch],
-            write_q: Vec::new(),
+            acts: vec![[NO_ACT; ACT_HISTORY]; ch],
+            act_pos: vec![0; ch],
+            write_q: vec![Vec::new(); ch],
             stats: DramStats::default(),
             cfg,
         }
@@ -574,10 +620,59 @@ impl Dram {
         let local = chunk / channels;
         let chunks_per_row = (self.cfg.row_bytes as u64 / il).max(1);
         let row_group = local / chunks_per_row;
-        // XOR bank hashing spreads strided streams across banks.
-        let bank = (row_group ^ (row_group / banks) ^ (row_group / (banks * banks))) % banks;
+        // Hashed bank rotation: consecutive row groups go to consecutive banks,
+        // offset by a hash of the row, so strided streams spread across banks
+        // and two streams a fixed distance apart do not persistently land in
+        // the same bank (digit-XOR folding cancels for some distances).
         let row = row_group / banks;
+        let mut h = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 29;
+        let bank = row_group.wrapping_add(h) % banks;
         (ch as usize, (ch * banks + bank) as usize, row)
+    }
+
+    /// Earliest activate time >= `t` on channel `ch` that keeps tRRD (no
+    /// other activate closer than `t_rrd`) and tFAW (at most four activates in
+    /// any `t_faw` window) against the activates booked around it.
+    fn act_slot(&self, ch: usize, t: Cycle, t_rrd: Cycle, t_faw: Cycle) -> Cycle {
+        let acts = &self.acts[ch];
+        let valid = |c: Cycle| {
+            let mut near = [0u64; ACT_HISTORY + 1];
+            let mut n = 0;
+            for &a in acts.iter() {
+                if a == NO_ACT {
+                    continue;
+                }
+                if a.abs_diff(c) < t_rrd {
+                    return false;
+                }
+                if a.abs_diff(c) < t_faw {
+                    near[n] = a;
+                    n += 1;
+                }
+            }
+            if n < 4 {
+                return true;
+            }
+            near[n] = c;
+            n += 1;
+            let near = &mut near[..n];
+            near.sort_unstable();
+            // Any five consecutive activates spanning less than tFAW violate it.
+            near.windows(5).all(|w| w[4] - w[0] >= t_faw)
+        };
+        if valid(t) {
+            return t;
+        }
+        // The earliest valid time is `t` or just clears some booked activate.
+        let mut cands: Vec<Cycle> =
+            acts.iter().filter(|&&a| a != NO_ACT).flat_map(|&a| [a + t_rrd, a + t_faw]).filter(|&c| c > t).collect();
+        cands.sort_unstable();
+        cands
+            .into_iter()
+            .find(|&c| valid(c))
+            .unwrap_or_else(|| acts.iter().filter(|&&a| a != NO_ACT).max().map_or(t, |&m| m.max(t) + t_rrd.max(t_faw)))
     }
 
     /// Issue one column access; returns (data-ready cycle at the pins).
@@ -591,7 +686,7 @@ impl Dram {
             cfg.t_ras as u64,
             cfg.t_rrd as u64,
             cfg.t_faw as u64,
-            cfg.t_ccd.max(1),
+            cfg.t_ccd.max(1) as u64,
         );
         let xfer = (bytes as f64 / cfg.bytes_per_cycle.max(0.01)).ceil() as u32;
         let st = self.banks[b];
@@ -599,41 +694,32 @@ impl Dram {
         let hit = st.open_row == Some(row);
         // Commands start once the bank is free.
         let s0 = self.bank_cal[b].first_free(now);
-        let mut t = s0;
-        let mut activated = false;
-        let lat_extra = if hit {
+        let col = t_ccd.max(xfer as u64).max(1);
+        let (start, act_time, lat_extra) = if hit {
             self.stats.row_hits += 1;
-            0
+            (self.bank_cal[b].reserve_span(s0, col as u32), 0, 0)
         } else {
-            activated = true;
+            // Precharge (on a conflict) cannot start before tRAS has elapsed;
+            // the activate then respects tRRD / tFAW on this channel.
+            let mut pre = s0;
             if st.open_row.is_some() {
                 self.stats.row_conflicts += 1;
-                // Precharge cannot start before tRAS has elapsed.
-                t = t.max(st.act + t_ras);
-                t += t_rp;
+                pre = pre.max(st.act + t_ras);
             } else {
                 self.stats.row_misses += 1;
             }
-            // Activate: respect tRRD / tFAW on this channel.
-            let a = &self.acts[ch];
-            let newest = *a.iter().max().unwrap();
-            let oldest = *a.iter().min().unwrap();
-            t = t.max(newest + t_rrd).max(oldest + t_faw);
-            t_rcd
-        };
-        // Bank occupancy, measured from when the bank became free: a row hit
-        // holds it for one column slot (tCCD or the burst); a miss/conflict
-        // also through precharge and activate.
-        let col = t_ccd.max(xfer).max(1);
-        let occ = ((t - s0) + lat_extra) as u32 + col;
-        let start = self.bank_cal[b].reserve_span(s0, occ);
-        let shift = start - s0;
-        let act_time = t + shift;
-        if activated {
+            let ready = pre + if st.open_row.is_some() { t_rp } else { 0 };
+            let act = self.act_slot(ch, ready, t_rrd, t_faw);
+            // The bank is busy from the precharge through the column slot.
+            let occ = (act - pre) + t_rcd + col;
+            let start = self.bank_cal[b].reserve_span(pre, occ as u32);
+            let act_time = act + (start - pre);
             let a = &mut self.acts[ch];
-            let pos = (0..4).min_by_key(|&i| a[i]).unwrap();
-            a[pos] = act_time;
-        }
+            a[self.act_pos[ch]] = act_time;
+            self.act_pos[ch] = (self.act_pos[ch] + 1) % ACT_HISTORY;
+            (act_time, act_time, t_rcd)
+        };
+        let activated = !hit;
         if in_order {
             let s = &mut self.banks[b];
             if activated {
@@ -642,7 +728,7 @@ impl Dram {
             s.open_row = Some(row);
             s.state_time = now;
         }
-        let data_ready = t + shift + lat_extra + t_cas;
+        let data_ready = start + lat_extra + t_cas;
         let bus_done = self.bus[ch].reserve_amount(data_ready, bytes.max(1));
         self.stats.bus_busy_cycles += xfer as u64;
         self.stats.bytes += bytes as u64;
@@ -663,23 +749,35 @@ impl Dram {
         done
     }
 
-    /// Post a write. Writes are buffered and drained in bursts when the
-    /// queue reaches its high watermark (read priority, like real controllers).
+    /// Post a write. Writes are buffered per channel and drained in
+    /// row-sorted bursts between a high and a low watermark, so reads keep
+    /// priority and the row switches between read and write streams are
+    /// amortized over a batch (write batching, as in FR-FCFS controllers).
+    /// A write to the open row of a bank that is idle at that moment costs
+    /// one column slot and disturbs no read stream, so it is issued at once.
     pub fn write(&mut self, addr: Addr, bytes: u32, now: Cycle) {
         self.stats.writes += 1;
-        self.write_q.push((addr, bytes));
-        if self.write_q.len() >= self.cfg.write_queue.max(1) as usize {
-            self.drain_writes(now, self.cfg.write_queue as usize / 2);
+        let (ch, b, row) = self.map(addr);
+        let at = now + self.cfg.overhead as u64 / 2;
+        let st = self.banks[b];
+        if st.open_row == Some(row) && at >= st.state_time && self.bank_cal[b].first_free(at) == at {
+            self.column(addr, bytes, true, at);
+            return;
+        }
+        self.write_q[ch].push((addr, bytes));
+        let high = self.cfg.write_queue.max(1) as usize;
+        if self.write_q[ch].len() >= high {
+            self.drain_writes(ch, now, high / 2);
         }
     }
 
-    fn drain_writes(&mut self, now: Cycle, keep: usize) {
-        if self.write_q.len() <= keep {
+    fn drain_writes(&mut self, ch: usize, now: Cycle, keep: usize) {
+        if self.write_q[ch].len() <= keep {
             return;
         }
         self.stats.write_drains += 1;
-        let n = self.write_q.len() - keep;
-        let mut batch: Vec<(Addr, u32)> = self.write_q.drain(..n).collect();
+        let n = self.write_q[ch].len() - keep;
+        let mut batch: Vec<(Addr, u32)> = self.write_q[ch].drain(..n).collect();
         // Schedule row-hit-friendly: group by bank/row.
         batch.sort_by_key(|&(a, _)| {
             let (_, b, r) = self.map(a);
@@ -704,7 +802,7 @@ impl Dram {
             b.state_time = 0;
         }
         for a in self.acts.iter_mut() {
-            *a = [0; 4];
+            *a = [NO_ACT; ACT_HISTORY];
         }
     }
 }
@@ -737,11 +835,15 @@ impl MemSystem {
     /// Perform a timed access starting at cache `node`. Returns the cycle at
     /// which the requested data is available to the requester.
     pub fn access(&mut self, node: usize, addr: Addr, kind: AccessKind, pc: Addr, now: Cycle) -> Cycle {
-        self.access_inner(node, addr, kind, pc, now, false)
+        self.access_inner(node, addr, kind, pc, now, false, false)
     }
 
     /// One access at one level. `is_prefetch` marks this level's own
-    /// prefetches (they bypass port and demand statistics).
+    /// prefetches (they bypass port and demand statistics); `upper_prefetch`
+    /// marks a request sent on behalf of an upper level's prefetcher, which
+    /// uses a port but is not a demand access: it is counted separately, does
+    /// not promote the line and does not train this level's prefetcher.
+    #[allow(clippy::too_many_arguments)]
     fn access_inner(
         &mut self,
         node: usize,
@@ -750,13 +852,18 @@ impl MemSystem {
         pc: Addr,
         now: Cycle,
         is_prefetch: bool,
+        upper_prefetch: bool,
     ) -> Cycle {
         let write = kind == AccessKind::Write;
+        let demand = !is_prefetch && !upper_prefetch;
         let c = &mut self.caches[node];
         let line = c.line_addr(addr);
         let start = if is_prefetch { now } else { c.reserve_port(now) };
         let hit_lat = c.cfg.hit_latency as u64;
-        if !is_prefetch {
+        if upper_prefetch {
+            c.stats.prefetch_requests += 1;
+        }
+        if demand {
             c.stats.accesses += 1;
             if write {
                 c.stats.writes += 1;
@@ -765,9 +872,9 @@ impl MemSystem {
             }
         }
         // In-flight miss to the same line: merge.
-        if let Some(&(_, ready)) = c.mshr.iter().find(|&&(l, r)| l == line && r > start) {
+        if let Some(ready) = c.mshr.iter().find(|e| e.line == line && e.ready > start).map(|e| e.ready) {
             let mut trigger = false;
-            if !is_prefetch {
+            if demand {
                 c.stats.misses += 1;
                 c.stats.mshr_merges += 1;
                 if let Some(i) = c.find(line) {
@@ -790,7 +897,7 @@ impl MemSystem {
         }
         if let Some(i) = c.find(line) {
             let mut trigger = false;
-            if !is_prefetch {
+            if demand {
                 c.stats.hits += 1;
                 if c.lines[i].prefetched {
                     c.stats.useful_prefetches += 1;
@@ -802,7 +909,7 @@ impl MemSystem {
                     c.lines[i].dirty = true;
                 }
             }
-            if !is_prefetch {
+            if demand {
                 self.maybe_prefetch(node, addr, pc, now, trigger);
             }
             return start + hit_lat;
@@ -812,13 +919,17 @@ impl MemSystem {
         let line_bytes = c.line_bytes();
         let line_base = line << c.line_shift;
         if is_prefetch {
-            if !c.mshr_free_now(start) {
+            // A prefetch waits for an MSHR in the prefetch queue, and is
+            // dropped only when that queue is full.
+            if c.mshr_slot(start) > start && c.queued_prefetches(start) >= PREFETCH_QUEUE {
                 c.stats.dropped_prefetches += 1;
                 return start;
             }
             c.stats.prefetches += 1;
-        } else {
+        } else if demand {
             c.stats.misses += 1;
+        } else {
+            c.stats.prefetch_request_misses += 1;
         }
         if write && !is_prefetch && c.cfg.write_miss != WriteMiss::Fetch {
             // No fetch: either allocate dirty (write-validate) or forward.
@@ -836,22 +947,24 @@ impl MemSystem {
             return done;
         }
         let slot = c.mshr_slot(start);
-        if !is_prefetch {
+        if demand {
             c.stats.mshr_stall_cycles += slot - start;
         }
         let req_time = slot + hit_lat;
         let ready = match next {
-            Some(n) => self.access_inner(n, line_base, AccessKind::Read, pc, req_time, false),
+            Some(n) => {
+                self.access_inner(n, line_base, AccessKind::Read, pc, req_time, false, is_prefetch || upper_prefetch)
+            }
             None => self.dram.access(line_base, line_bytes, false, req_time),
         };
         let c = &mut self.caches[node];
-        c.mshr.push((line, ready));
+        c.mshr.push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch });
         if let Some(v) = c.install(line, write, is_prefetch) {
             c.stats.writebacks += 1;
             let vaddr = v << c.line_shift;
             self.writeback_to(next, vaddr, line_bytes, req_time);
         }
-        if !is_prefetch {
+        if demand {
             self.maybe_prefetch(node, addr, pc, now, true);
         }
         ready
@@ -873,9 +986,11 @@ impl MemSystem {
         c.stats.accesses += 1;
         let line = c.line_addr(addr);
         if let Some(i) = c.find(line) {
+            // A write-back hit marks the line dirty without promoting it: the
+            // line has just left the upper level, which says nothing about
+            // its reuse (as in ChampSim's replacement policies).
             c.stats.hits += 1;
             c.lines[i].dirty = true;
-            c.touch(i);
             return;
         }
         c.stats.misses += 1;
@@ -905,7 +1020,7 @@ impl MemSystem {
                 for d in 1..=degree as u64 {
                     let pa = (line + d) * lb;
                     if !self.caches[node].contains(pa) {
-                        self.access_inner(node, pa, AccessKind::Read, pc, now, true);
+                        self.access_inner(node, pa, AccessKind::Read, pc, now, true, false);
                     }
                 }
             }
@@ -939,7 +1054,7 @@ impl MemSystem {
                 }
                 for &t in &targets[..nt] {
                     if !self.caches[node].contains(t) {
-                        self.access_inner(node, t, AccessKind::Read, pc, now, true);
+                        self.access_inner(node, t, AccessKind::Read, pc, now, true, false);
                     }
                 }
             }
@@ -1034,7 +1149,6 @@ mod tests {
     fn dram_row_hits_have_higher_bandwidth_than_conflicts() {
         let cfg = DramConfig::default();
         let row = cfg.row_bytes as u64;
-        let banks = cfg.banks as u64;
         // Same row: sequential lines.
         let mut d = Dram::new(cfg.clone());
         let mut last = 0;
@@ -1044,9 +1158,11 @@ mod tests {
         let seq_bw = 100.0 * 64.0 / last as f64;
         // Same bank, different rows every access.
         let mut d = Dram::new(cfg.clone());
+        let target = d.map(0).1;
+        let conflicting: Vec<u64> = (0..).map(|k: u64| k * row).filter(|&a| d.map(a).1 == target).take(100).collect();
         let mut last2 = 0;
-        for i in 0..100u64 {
-            last2 = last2.max(d.access(i * row * banks * banks * banks, 64, false, i));
+        for (i, &a) in conflicting.iter().enumerate() {
+            last2 = last2.max(d.access(a, 64, false, i as u64));
         }
         let conf_bw = 100.0 * 64.0 / last2 as f64;
         assert!(seq_bw > 4.0 * conf_bw, "row hits {seq_bw:.2} B/cyc vs conflicts {conf_bw:.2} B/cyc");
@@ -1077,6 +1193,132 @@ mod tests {
         }
         let s = &m.caches[l1].stats;
         assert!(s.useful_prefetches > 150, "useful {} of {} prefetches", s.useful_prefetches, s.prefetches);
+    }
+
+    #[test]
+    fn dram_activate_limits_follow_time_not_booking_order() {
+        // A request booked first but far in the future must not delay an
+        // earlier request to another bank through tRRD / tFAW.
+        let cfg = DramConfig::default();
+        let mut d = Dram::new(cfg.clone());
+        let far = d.access(0, 64, false, 100_000);
+        assert!(far > 100_000);
+        let other = (1..).map(|k: u64| k * cfg.row_bytes as u64).find(|&a| d.map(a).1 != d.map(0).1).unwrap();
+        let t = d.access(other, 64, false, 0);
+        // overhead + tRCD + tCAS + burst on a closed bank.
+        let burst = (64.0 / cfg.bytes_per_cycle).ceil() as u64;
+        let expect = cfg.overhead as u64 + cfg.t_rcd as u64 + cfg.t_cas as u64 + burst;
+        assert_eq!(t, expect, "an idle bank must not wait for a later booking");
+    }
+
+    #[test]
+    fn dram_tfaw_limits_activates_per_window() {
+        let cfg = DramConfig { t_rrd: 1, t_faw: 100, ..DramConfig::default() };
+        let mut d = Dram::new(cfg.clone());
+        // Five row misses to five different banks at the same time: the
+        // fifth activate waits for the tFAW window.
+        let mut banks = std::collections::BTreeSet::new();
+        let addrs: Vec<u64> =
+            (0..).map(|k: u64| k * cfg.row_bytes as u64).filter(|&a| banks.insert(d.map(a).1)).take(5).collect();
+        let t: Vec<u64> = addrs.iter().map(|&a| d.access(a, 64, false, 0)).collect();
+        assert!(t[..4].iter().all(|&x| x < t[0] + 4 * 8 + 4), "first four overlap: {t:?}");
+        assert!(t[4] >= t[0] + 100, "fifth activate must respect tFAW: {t:?}");
+    }
+
+    #[test]
+    fn dram_reads_keep_pace_with_an_aliased_write_stream() {
+        // Reads and writes to rows that share banks (buffers 4 GiB apart), at a
+        // third of the peak bandwidth: the stream must keep up. Before the
+        // fix, booking-order activates and bank spans reserved across tFAW
+        // waits made it take twice the arrival time and grow without bound.
+        let cfg = DramConfig {
+            t_cas: 40,
+            t_rcd: 40,
+            t_rp: 40,
+            t_ras: 60,
+            t_rrd: 8,
+            t_faw: 40,
+            t_ccd: 4,
+            banks: 16,
+            row_bytes: 2048,
+            bytes_per_cycle: 16.0,
+            channels: 4,
+            interleave_bytes: 256,
+            overhead: 80,
+            write_queue: 64,
+        };
+        let mut d = Dram::new(cfg);
+        let n = 4000u64;
+        let mut last = 0;
+        for i in 0..n {
+            last = last.max(d.access(i * 32, 32, false, 3 * i));
+            d.access((1 << 32) + i * 32, 32, true, 3 * i);
+        }
+        assert!(last < 3 * n + 1500, "stream finished at {last}, arrivals end at {}", 3 * n);
+    }
+
+    #[test]
+    fn upper_level_prefetches_are_not_l2_demand_accesses() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(CacheConfig { name: "l2".into(), size_kb: 256, mshrs: 32, ..Default::default() }, None);
+        let l1 = m.add_cache(
+            CacheConfig { prefetcher: Prefetcher::NextLine { degree: 2 }, mshrs: 16, ..Default::default() },
+            Some(l2),
+        );
+        for i in 0..400u64 {
+            m.access(l1, 0x10_0000 + i * 64, AccessKind::Read, 0, i * 40);
+        }
+        let (a, b) = (m.caches[l1].stats.clone(), m.caches[l2].stats.clone());
+        assert!(a.prefetches > 300);
+        // Demand traffic reaching L2 = L1 demand misses that allocated.
+        assert_eq!(b.accesses, a.misses - a.mshr_merges);
+        assert_eq!(b.prefetch_requests, a.prefetches);
+        assert_eq!(b.hits + b.misses, b.accesses);
+    }
+
+    #[test]
+    fn prefetches_wait_for_an_mshr_instead_of_being_dropped() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l1 = m.add_cache(
+            CacheConfig { prefetcher: Prefetcher::NextLine { degree: 1 }, mshrs: 1, ..Default::default() },
+            None,
+        );
+        // The demand miss holds the only MSHR; the prefetch of the next line
+        // queues behind it instead of being dropped.
+        let t0 = m.access(l1, 0x4000, AccessKind::Read, 0, 0);
+        let s = &m.caches[l1].stats;
+        assert_eq!((s.prefetches, s.dropped_prefetches), (1, 0));
+        m.access(l1, 0x4040, AccessKind::Read, 0, 4 * t0);
+        assert_eq!(m.caches[l1].stats.useful_prefetches, 1);
+    }
+
+    #[test]
+    fn writeback_hits_do_not_promote_the_line() {
+        let mut m = MemSystem::new(DramConfig::default());
+        // One set of 16 ways, LRU.
+        let l2 = m.add_cache(CacheConfig { size_kb: 1, assoc: 16, line_bytes: 64, ..Default::default() }, None);
+        let ways = 16u64;
+        let mut t = 0;
+        for k in 0..ways {
+            t = m.access(l2, k * 64, AccessKind::Read, 0, t);
+        }
+        // Line 0 is LRU; a write-back hit on it must not make it MRU.
+        m.writeback(l2, 0, t);
+        m.access(l2, ways * 64, AccessKind::Read, 0, t + 1);
+        assert!(!m.caches[l2].contains(0), "written-back line was promoted to MRU");
+        assert!(m.caches[l2].contains(64));
+    }
+
+    #[test]
+    fn mshr_occupancy_starts_at_allocation() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l1 = m.add_cache(CacheConfig { mshrs: 1, ..Default::default() }, None);
+        // A miss simulated first but issued at cycle 10000 must not hold the
+        // only MSHR at cycle 0.
+        let late = m.access(l1, 0x1000, AccessKind::Read, 0, 10_000);
+        let early = m.access(l1, 0x9000, AccessKind::Read, 0, 0);
+        assert!(early < 1000, "early miss waited for a later one: {early} (late {late})");
+        assert_eq!(m.caches[l1].stats.mshr_stall_cycles, 0);
     }
 
     #[test]

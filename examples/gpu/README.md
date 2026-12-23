@@ -84,6 +84,17 @@ Immediates can be decimal, `0x` hex or `0b` binary. Float immediates
 (`1.5`, `2e-3`, `inf`) are accepted for `.f32` instructions. `0fXXXXXXXX` gives
 raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`.
 
+The assembler is strict: a type or modifier an instruction does not support
+(for example `add.u64`, `add.f16` or `ld.global.v4.f32`) is an error that
+names the line, the token and what the instruction accepts. A few PTX-style
+modifiers are accepted everywhere and **ignored on purpose**, because they do
+not change results in this model: `.lo .rn .approx .sync .pred .nc .ca .cg .uni`.
+
+`mad.f32` is a fused multiply-add (one rounding), like `fma.f32`. `cvt`
+takes an optional rounding modifier: `.rzi` (toward zero), `.rni` (nearest,
+ties to even), `.rmi` (toward -inf) and `.rpi` (toward +inf). Without one,
+float-to-int conversion truncates and float-to-float conversion is exact.
+
 ### Parameters
 
 A launch passes a list of 32-bit words. `ld.param rD, [i]` reads word `i`.
@@ -190,7 +201,14 @@ moment it issues. Its effects on time are then modelled:
 * **Occupancy**: blocks per SM is the minimum allowed by warp slots, block
   slots, registers (allocated per thread in multiples of
   `reg_alloc_granularity`) and shared memory. New blocks are dispatched as soon
-  as a block retires; they start after `block_launch_latency` cycles.
+  as a block retires; they start after `block_launch_latency` cycles. Each SM
+  accepts at most `cta_dispatch_per_cycle` new blocks per cycle (default 1),
+  and every launch pays a fixed `kernel_launch_latency` (default 200 cycles),
+  so a kernel of `B` blocks on `S` SMs takes at least
+  `kernel_launch_latency + ceil(B / S)` cycles.
+* **Barriers** count warps, not threads: a warp arrives at `bar.sync` when its
+  active lanes reach it, so a barrier inside divergent code releases once every
+  warp of the block has arrived on some path.
 * **Speed**: per-warp and per-SM event caching lets the simulator skip cycles
   in which nothing can change. Their statistics are replicated exactly, so
   memory-bound kernels simulate quickly.
@@ -204,7 +222,8 @@ The statistics include:
 * SIMD efficiency, branches and divergent branches
 * a breakdown of every issue slot: issued, scoreboard, memory, pipeline,
   barrier, idle, drained
-* global transactions and coalescing efficiency
+* global transactions and coalescing efficiency (atomics are counted
+  separately, as `global_atomic_transactions`)
 * shared-memory bank conflicts, atomics and barriers
 * L1, L2 and DRAM statistics
 * an optional per-SM timeline, sampled every `timeline_interval` cycles

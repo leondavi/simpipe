@@ -69,6 +69,18 @@ pub trait Frontend: Send {
         None
     }
 
+    /// Hardware thread id seen by the program (RISC-V `mhartid`).
+    fn set_hart_id(&mut self, _id: u64) {}
+
+    /// Unimplemented syscalls the program made: number -> count.
+    fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
+        Default::default()
+    }
+
+    /// Stop with an error at the first unimplemented syscall instead of
+    /// returning -ENOSYS to the program.
+    fn set_strict_syscalls(&mut self, _on: bool) {}
+
     /// Region-of-interest markers seen so far: (instret, begin?).
     fn roi_events(&self) -> &[(u64, bool)] {
         &[]

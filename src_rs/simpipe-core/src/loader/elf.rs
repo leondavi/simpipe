@@ -97,6 +97,7 @@ const SHT_NOBITS: u32 = 8;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 
@@ -186,7 +187,7 @@ pub fn load_elf(data: &[u8], mem: &mut GuestMemory) -> SimResult<LoadedImage> {
         return Err(SimError::Load("not an ELF file".into()));
     }
     if r.u8(4)? != 2 {
-        return Err(SimError::Load("only ELF64 is supported".into()));
+        return Err(SimError::Load("32-bit ELF is not supported; only 64-bit (RV64, x86-64) executables run".into()));
     }
     if r.u8(5)? != 1 {
         return Err(SimError::Load("only little-endian ELF is supported".into()));
@@ -222,6 +223,11 @@ fn load_exec(r: &Reader, isa: Isa, pie: bool, mem: &mut GuestMemory) -> SimResul
         let memsz = r.u64(o + 40)?;
         if p_type == PT_PHDR {
             phdr_addr = vaddr;
+        }
+        if p_type == PT_INTERP {
+            return Err(SimError::Load(
+                "dynamically linked executable (it needs a program interpreter); link with -static".into(),
+            ));
         }
         if p_type != PT_LOAD {
             continue;

@@ -220,7 +220,7 @@ impl Ctx {
         if let Some(r) = parse_reg(&inner) {
             return Ok(Operand::Mem { base: Some(r), off: 0 });
         }
-        let split = inner[1..].find(['+', '-']).map(|i| i + 1);
+        let split = inner.char_indices().skip(1).find(|&(_, c)| c == '+' || c == '-').map(|(i, _)| i);
         if let Some(i) = split {
             let (b, o) = inner.split_at(i);
             if let Some(r) = parse_reg(b) {
@@ -231,6 +231,102 @@ impl Ctx {
         let off = parse_int(&inner).ok_or_else(|| err(self.line, format!("bad memory operand `{s}`")))?;
         Ok(Operand::Mem { base: None, off: off as i32 })
     }
+}
+
+/// Modifiers accepted on any instruction and ignored on purpose: they only
+/// matter on real hardware. `.rn` is already the IEEE rounding of every f32
+/// operation (it does select a rounding mode on `cvt`), `.lo` is the default
+/// half of an integer product, `.approx` results are computed exactly, the
+/// cache operators `.nc .ca .cg` have no functional effect, and `.sync`,
+/// `.uni` and `.pred` are hints or redundant type names.
+pub const IGNORED_MODIFIERS: [&str; 9] = ["lo", "rn", "approx", "sync", "pred", "nc", "ca", "cg", "uni"];
+
+/// Type names that exist in PTX but not in this 32-bit ISA.
+const UNSUPPORTED_TYPES: [&str; 12] =
+    ["u64", "s64", "b64", "f64", "f16", "f16x2", "bf16", "bf16x2", "b16", "b8", "b128", "tf32"];
+
+const SPACES: &[&str] = &["global", "shared", "param"];
+
+/// Instruction-specific modifiers, in groups of which at most one may appear.
+fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
+    use Opcode as O;
+    match op {
+        O::Ld(_) | O::St(_) => &[SPACES],
+        O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"]],
+        O::Setp(_) => &[&["eq", "ne", "lt", "le", "gt", "ge"]],
+        O::Mul | O::MulHi => &[&["hi"]],
+        O::Cvt => &[&["rni", "rzi", "rmi", "rpi", "rn", "rz", "rm", "rp"]],
+        O::Vote(_) => &[&["any", "all", "ballot"]],
+        O::Shfl(_) => &[&["idx", "up", "down", "bfly", "xor"]],
+        O::Membar => &[&["cta", "gl", "sys"]],
+        _ => &[],
+    }
+}
+
+/// Reject types and modifiers the model does not implement, instead of
+/// silently executing them as 32-bit scalar code.
+fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usize) -> SimResult<()> {
+    use Opcode as O;
+    let groups = modifier_groups(op);
+    let mut seen = vec![None::<&str>; groups.len()];
+    let mut ntypes = 0;
+    let narrow_ok = matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_) | O::Cvt);
+    let typeless = matches!(op, O::Bra | O::Bar | O::Membar | O::Exit | O::Nop);
+    for m in mods {
+        let m = m.as_str();
+        if let Some(t) = Ty::parse(m) {
+            if typeless {
+                return Err(err(line, format!("`{base}` does not take a type, found `.{m}` in `{mn}`")));
+            }
+            if t.bytes() < 4 && !narrow_ok {
+                return Err(err(
+                    line,
+                    format!("type `.{m}` in `{mn}` is only supported by global/shared ld/st and cvt; registers are 32-bit (use .u32 .s32 .f32 .b32)"),
+                ));
+            }
+            ntypes += 1;
+            continue;
+        }
+        if UNSUPPORTED_TYPES.contains(&m) {
+            return Err(err(
+                line,
+                format!(
+                    "unsupported type `.{m}` in `{mn}`: registers are 32-bit; supported types are .u32 .s32 .f32 .b32 (and .u8 .s8 .u16 .s16 for ld/st/cvt)"
+                ),
+            ));
+        }
+        if matches!(m, "v2" | "v4" | "v8") {
+            return Err(err(
+                line,
+                format!("vector access `.{m}` in `{mn}` is not supported; use one scalar ld/st per element"),
+            ));
+        }
+        if let Some(g) = groups.iter().position(|g| g.contains(&m)) {
+            if let Some(prev) = seen[g] {
+                return Err(err(line, format!("conflicting modifiers `.{prev}` and `.{m}` in `{mn}`")));
+            }
+            seen[g] = Some(m);
+            continue;
+        }
+        if IGNORED_MODIFIERS.contains(&m) {
+            continue;
+        }
+        let own: Vec<String> = groups.iter().flat_map(|g| g.iter()).map(|x| format!(".{x}")).collect();
+        let own = if own.is_empty() { "no modifiers besides its type".to_string() } else { own.join(" ") };
+        let ign: Vec<String> = IGNORED_MODIFIERS.iter().map(|x| format!(".{x}")).collect();
+        return Err(err(
+            line,
+            format!(
+                "unsupported modifier `.{m}` in `{mn}`: `{base}` accepts {own} (ignored on purpose: {})",
+                ign.join(" ")
+            ),
+        ));
+    }
+    let max_types = if op == O::Cvt { 2 } else { 1 };
+    if ntypes > max_types {
+        return Err(err(line, format!("`{mn}` has more than {max_types} type(s)")));
+    }
+    Ok(())
 }
 
 fn expect_n(ops: &[String], n: usize, line: usize, mn: &str) -> SimResult<()> {
@@ -510,6 +606,7 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         _ => return Err(err(line, format!("unknown instruction `{base}`"))),
     };
 
+    check_modifiers(op, &base, mn, &mods, line)?;
     let mut ins = Instr::new(op, mn, line as u32);
     ins.guard = guard;
     let default_ty = match op {
@@ -522,6 +619,7 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             return Err(err(line, "cvt needs a destination and a source type, e.g. cvt.f32.s32"));
         }
         ins.src_ty = types[1];
+        let mut int_rnd = false;
         for m in &mods {
             ins.rnd = match m.as_str() {
                 "rni" | "rn" => Rnd::Nearest,
@@ -530,6 +628,19 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
                 "rpi" | "rp" => Rnd::Up,
                 _ => continue,
             };
+            int_rnd = m.ends_with('i');
+        }
+        match (ins.ty.is_float(), ins.src_ty.is_float()) {
+            // Same-size float rounding (.rn .rz .rm .rp) loses no precision:
+            // only the integer roundings (.rni ...) change the value.
+            (true, true) if !int_rnd => ins.rnd = Rnd::None,
+            (true, false) if !matches!(ins.rnd, Rnd::None | Rnd::Nearest) => {
+                return Err(err(line, format!("`{mn}`: integer-to-float cvt only supports .rn (round to nearest)")))
+            }
+            (false, false) if ins.rnd != Rnd::None => {
+                return Err(err(line, format!("`{mn}`: integer-to-integer cvt takes no rounding modifier")))
+            }
+            _ => {}
         }
     }
     if matches!(op, O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma) && ins.ty != Ty::F32 {
@@ -771,6 +882,81 @@ mod tests {
         assert!(e.contains("duplicate label"), "{e}");
         let e = assemble("ld.param r1, [r2]\n").unwrap_err().to_string();
         assert!(e.contains("constant parameter index"), "{e}");
+    }
+
+    #[test]
+    fn malformed_memory_operands_are_errors() {
+        // These used to panic (slicing an empty or non-ASCII operand), which
+        // crashed the GUI's live assembler.
+        for src in
+            ["ld.global.u32 r1, []", "ld.global.u32 r1, [ ]", "st.global.u32 [\u{e9}+4], r1", "ld.shared.u32 r1, [+]"]
+        {
+            let e = assemble(src).unwrap_err().to_string();
+            assert!(e.contains("line 1") && e.contains("memory operand"), "{src}: {e}");
+        }
+        assert_eq!(
+            assemble("ld.global.u32 r1, [r2-8]").unwrap().instrs[0].srcs[0],
+            Operand::Mem { base: Some(2), off: -8 }
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_types_and_modifiers() {
+        let bad = |src: &str, want: &[&str]| {
+            let e = assemble(&format!("mov r0, 1\n{src}\n")).unwrap_err().to_string();
+            assert!(e.contains("line 2"), "{src}: {e}");
+            for w in want {
+                assert!(e.contains(w), "{src}: missing `{w}` in: {e}");
+            }
+        };
+        bad("add.u64 r1, r2, r3", &["`.u64`", "add.u64", ".u32 .s32 .f32 .b32"]);
+        bad("add.f16 r1, r2, r3", &["`.f16`", "32-bit"]);
+        bad("ld.global.v4.f32 r1, [r2]", &["`.v4`", "scalar"]);
+        bad("st.global.u64 [r1], r2", &["`.u64`"]);
+        bad("add.foo.u32 r1, r2, r3", &["`.foo`", "ignored on purpose: .lo .rn .approx .sync .pred .nc .ca .cg"]);
+        bad("mad.hi.u32 r1, r2, r3, r4", &["`.hi`"]);
+        bad("mul.wide.u32 r1, r2, r3", &["`.wide`", ".hi"]);
+        bad("add.u8 r1, r2, r3", &["`.u8`"]);
+        bad("ld.param.u16 r1, [0]", &["`.u16`"]);
+        bad("bra.u32 L\nL: exit", &["does not take a type"]);
+        bad("ld.global.shared.u32 r1, [r2]", &["conflicting", ".global", ".shared"]);
+        bad("setp.lt.gt.u32 p0, r1, r2", &["conflicting"]);
+        bad("atom.global.add.min.u32 r1, [r2], 1", &["conflicting"]);
+        bad("add.u32.s32 r1, r2, r3", &["more than 1 type"]);
+        bad("setp.lo.u32 p0, r1, r2", &["setp needs a comparison"]);
+        bad("setp.eq.hi.u32 p0, r1, r2", &["`.hi`", ".eq .ne .lt .le .gt .ge"]);
+        bad("cvt.rz.f32.s32 r1, r2", &["only supports .rn"]);
+        bad("cvt.rni.u32.s32 r1, r2", &["no rounding"]);
+        bad("ld.global.volatile.u32 r1, [r2]", &["`.volatile`"]);
+        // Accepted: everything the examples, tests and docs use, plus the
+        // modifiers that are ignored on purpose.
+        for ok in [
+            "mad.lo.s32 r1, r2, r3, r4",
+            "mul.lo.u32 r1, r2, 4",
+            "mul.hi.s32 r1, r2, r3",
+            "fma.rn.f32 r1, r2, r3, r4",
+            "add.rn.f32 r1, r2, r3",
+            "sqrt.approx.f32 r1, r2",
+            "ld.global.nc.f32 r1, [r2]",
+            "ld.global.ca.u32 r1, [r2]",
+            "ld.global.cg.u8 r1, [r2]",
+            "st.shared.s16 [r1], r2",
+            "shfl.sync.down.b32 r1, r2, 1",
+            "shfl.bfly.b32 r1, r2, 1",
+            "vote.sync.any.pred p0, p1",
+            "vote.ballot.b32 r1, p0",
+            "bar.sync 0",
+            "membar.gl",
+            "cvt.rni.s32.f32 r1, r2",
+            "cvt.rn.f32.s32 r1, r2",
+            "cvt.u8.u32 r1, r2",
+            "atom.shared.cas.b32 r1, [r2], r3, r4",
+        ] {
+            assemble(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        // Same-size float rounding is a no-op; integer rounding is not.
+        assert_eq!(assemble("cvt.rn.f32.f32 r1, r2").unwrap().instrs[0].rnd, Rnd::None);
+        assert_eq!(assemble("cvt.rni.f32.f32 r1, r2").unwrap().instrs[0].rnd, Rnd::Nearest);
     }
 
     #[test]

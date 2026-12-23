@@ -311,7 +311,8 @@ fn alu(op: Opcode, ty: Ty, a: u32, bb: u32, c: u32) -> u32 {
         Mul => a.wrapping_mul(bb),
         MulHi if sg => ((a as i32 as i64 * bb as i32 as i64) >> 32) as u32,
         MulHi => ((a as u64 * bb as u64) >> 32) as u32,
-        Mad if fl => b(f(a) * f(bb) + f(c)),
+        // PTX mad.rn.f32 (sm_20 and later) is a fused multiply-add.
+        Mad if fl => b(f(a).mul_add(f(bb), f(c))),
         Mad => a.wrapping_mul(bb).wrapping_add(c),
         Fma => b(f(a).mul_add(f(bb), f(c))),
         Div if fl => b(f(a) / f(bb)),
@@ -379,7 +380,8 @@ fn cmp(c: Cmp, ty: Ty, a: u32, bb: u32) -> bool {
     let ord = if ty.is_float() {
         match f(a).partial_cmp(&f(bb)) {
             Some(o) => o,
-            // Unordered: only `ne` is true (like PTX's ordered comparisons).
+            // Unordered (NaN): only `ne` is true, as for C's `!=`. PTX's
+            // ordered `setp.ne` would be false; it spells this one `neu`.
             None => return c == Cmp::Ne,
         }
     } else if ty.is_signed() {
@@ -589,11 +591,26 @@ impl<'a> Engine<'a> {
         })
     }
 
-    fn dispatch(&mut self, smi: usize, t: u64) -> bool {
+    /// Dispatch pending blocks round-robin over the SMs, one block per SM per
+    /// round and at most `cta_dispatch_per_cycle` rounds (0 = until full).
+    fn dispatch(&mut self, t: u64) -> bool {
+        let rounds = match self.cfg.cta_dispatch_per_cycle {
+            0 => u32::MAX,
+            n => n,
+        };
         let mut any = false;
-        while self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-            self.dispatch_one(smi, t);
-            any = true;
+        for _ in 0..rounds {
+            let mut this_round = false;
+            for smi in 0..self.sms.len() {
+                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
+                    self.dispatch_one(smi, t);
+                    this_round = true;
+                }
+            }
+            any |= this_round;
+            if !this_round {
+                break;
+            }
         }
         any
     }
@@ -825,6 +842,9 @@ impl<'a> Engine<'a> {
                             sc.warps.push(d);
                         }
                     }
+                    // Pending warps just entered the active set: they were not
+                    // part of `next_event`, so look at them next cycle.
+                    next_event = next_event.min(t + 1);
                 }
             }
             self.sms[smi].sched[s].order = order;
@@ -1144,15 +1164,16 @@ impl<'a> Engine<'a> {
                     Operand::Mem { base, off } => (base, off),
                     _ => unreachable!(),
                 };
-                // Addresses are read before the instruction writes its
-                // destination (which may be its own base register, as in
-                // `ld r0, [r0]`), so snapshot them per lane.
+                // Addresses are read once, before the functional effect: a load
+                // or atomic may overwrite its own address register (`ld r2, [r2]`).
                 let mut lane_addr = [0u64; 64];
-                for (lane, la) in lane_addr.iter_mut().enumerate().take(ws.min(64)) {
+                let mut m = gmask;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    m &= m - 1;
                     let bv = base.map(|r| w.regs[r as usize * ws + lane]).unwrap_or(0);
-                    *la = bv.wrapping_add(off as u32) as u64;
+                    lane_addr[lane] = bv.wrapping_add(off as u32) as u64;
                 }
-                let addr_of = |_w: &Warp, lane: usize| -> u64 { lane_addr[lane] };
                 let is_store = matches!(ins.op, O::St(_));
                 let is_atom = matches!(ins.op, O::Atom(..));
                 let nact = gmask.count_ones() as u64;
@@ -1161,7 +1182,7 @@ impl<'a> Engine<'a> {
                 while m != 0 {
                     let lane = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let a = addr_of(w, lane);
+                    let a = lane_addr[lane];
                     if a % size != 0 {
                         return Err(thread_err(lane, format!("misaligned {}-byte access at 0x{a:x}", size)));
                     }
@@ -1188,7 +1209,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         addrs.push(a);
                         let bv = opv(w, &ins.srcs[1], lane, ws, &sp);
                         let cv = opv(w, &ins.srcs[2], lane, ws, &sp);
@@ -1220,7 +1241,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         if is_store {
                             let v = opv(w, &ins.srcs[1], lane, ws, &sp);
                             match space {
@@ -1264,7 +1285,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let a = addr_of(w, lane);
+                        let a = lane_addr[lane];
                         let line = a / line_bytes;
                         let bit = 1u64 << (((a % line_bytes) / sector) & 63);
                         match self.lines.iter_mut().find(|(l, _)| *l == line) {
@@ -1282,7 +1303,7 @@ impl<'a> Engine<'a> {
                         st.global_load_insts += 1;
                         st.global_load_transactions += sectors;
                     } else {
-                        st.global_load_transactions += sectors;
+                        st.global_atomic_transactions += sectors;
                     }
                     let mut done = t + 1;
                     let serialize = cfg.atomic_serialize_cycles as u64;
@@ -1304,7 +1325,7 @@ impl<'a> Engine<'a> {
                                 while mm != 0 {
                                     let lane = mm.trailing_zeros() as usize;
                                     mm &= mm - 1;
-                                    if addr_of(w, lane) / sector == a / sector {
+                                    if lane_addr[lane] / sector == a / sector {
                                         ops += 1;
                                     }
                                 }
@@ -1332,7 +1353,7 @@ impl<'a> Engine<'a> {
                     while m != 0 {
                         let lane = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        words.push(addr_of(w, lane) / bank_bytes);
+                        words.push(lane_addr[lane] / bank_bytes);
                     }
                     words.sort_unstable();
                     words.dedup();
@@ -1455,14 +1476,10 @@ impl<'a> Engine<'a> {
 
     pub(crate) fn run(mut self) -> SimResult<LaunchStats> {
         let nsm = self.sms.len();
-        // Initial round-robin block distribution, one block per SM per round.
-        for _ in 0..self.blocks_per_sm {
-            for smi in 0..nsm {
-                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-                    self.dispatch_one(smi, 0);
-                }
-            }
-        }
+        // Blocks are dispatched round-robin over the SMs, at most
+        // `cta_dispatch_per_cycle` per SM per cycle, starting after the
+        // kernel launch overhead.
+        let launch = self.cfg.kernel_launch_latency as u64;
         let mut t: u64 = 0;
         let mut per_sm: Vec<(StallBreakdown, u32)> = vec![(StallBreakdown::default(), 0); nsm];
         loop {
@@ -1483,9 +1500,11 @@ impl<'a> Engine<'a> {
                 next_event = next_event.min(ne);
                 *slot = (reasons, issued);
             }
-            for smi in 0..nsm {
-                if self.next_block < self.total_blocks && self.sms[smi].nblocks < self.blocks_per_sm {
-                    progress |= self.dispatch(smi, t);
+            if self.next_block < self.total_blocks {
+                if t < launch {
+                    next_event = next_event.min(launch);
+                } else {
+                    progress |= self.dispatch(t);
                 }
             }
             let skip = if progress {

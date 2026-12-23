@@ -28,9 +28,27 @@ fn csr_name(c: u16) -> String {
     }
 }
 
+/// FENCE ordering set as `iorw` letters (`0` when empty).
+fn fence_set(v: u32) -> String {
+    let s: String = "iorw".chars().enumerate().filter(|(k, _)| v & (8 >> k) != 0).map(|(_, c)| c).collect();
+    if s.is_empty() {
+        "0".into()
+    } else {
+        s
+    }
+}
+
+fn rm_name(rm: u8) -> &'static str {
+    ["rne", "rtz", "rdn", "rup", "rmm", "rm5", "rm6", "dyn"][rm as usize & 7]
+}
+
 pub fn disasm(i: &Inst, pc: u64) -> String {
     use Op::*;
-    let m = mnemonic(i.op);
+    let mut m = mnemonic(i.op);
+    // Acquire/release suffix of atomics (the aq/rl bits are kept in `rm`).
+    if i.op.is_amo() || matches!(i.op, LR_W | LR_D | SC_W | SC_D) {
+        m += ["", ".rl", ".aq", ".aqrl"][i.rm as usize & 3];
+    }
     let tgt = pc.wrapping_add(i.imm as u64);
     match i.op {
         Illegal => format!(".word 0x{:08x}", i.raw),
@@ -64,7 +82,15 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
         ADDIW if i.imm == 0 => format!("sext.w {}, {}", x(i.rd), x(i.rs1)),
         XORI if i.imm == -1 => format!("not {}, {}", x(i.rd), x(i.rs1)),
         SUB if i.rs1 == 0 => format!("neg {}, {}", x(i.rd), x(i.rs2)),
-        ECALL | EBREAK | FENCE | FENCE_I => m,
+        FENCE => {
+            let (fm, pred, succ) = (i.raw >> 28, (i.raw >> 24) & 0xf, (i.raw >> 20) & 0xf);
+            match (fm, pred, succ) {
+                (0b1000, 0b0011, 0b0011) => "fence.tso".into(),
+                (0, 0b0001, 0) => "pause".into(),
+                _ => format!("fence {}, {}", fence_set(pred), fence_set(succ)),
+            }
+        }
+        ECALL | EBREAK | FENCE_I => m,
         CSRRS if i.rs1 == 0 => format!("csrr {}, {}", x(i.rd), csr_name(i.csr())),
         CSRRW if i.rd == 0 => format!("csrw {}, {}", csr_name(i.csr()), x(i.rs1)),
         CSRRW | CSRRS | CSRRC => format!("{m} {}, {}, {}", x(i.rd), csr_name(i.csr()), x(i.rs1)),
@@ -116,7 +142,54 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
             if has_imm {
                 parts.push(i.imm.to_string());
             }
+            // Static rounding mode (the dynamic mode is implied).
+            if super::has_rm(i.op) && i.rm != 7 {
+                parts.push(rm_name(i.rm).into());
+            }
             format!("{m} {}", parts.join(", "))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::asm::assemble;
+    use super::super::decode::decode;
+    use super::*;
+
+    /// Assemble one instruction and return its encoding and disassembly.
+    fn rt(src: &str) -> (u32, String) {
+        let p = assemble(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+        let t = p.text();
+        let w = u32::from_le_bytes([t[0], t[1], t[2], t[3]]);
+        (w, disasm(&decode(w), super::super::asm::TEXT_BASE))
+    }
+
+    #[test]
+    fn fence_encoding_and_disasm() {
+        assert_eq!(rt("fence"), (0x0ff0_000f, "fence iorw, iorw".into()));
+        assert_eq!(rt("fence r, rw"), (0x0230_000f, "fence r, rw".into()));
+        assert_eq!(rt("fence rw, w"), (0x0310_000f, "fence rw, w".into()));
+        assert_eq!(rt("fence iorw, 0"), (0x0f00_000f, "fence iorw, 0".into()));
+        assert_eq!(rt("fence.tso"), (0x8330_000f, "fence.tso".into()));
+        assert_eq!(rt("pause"), (0x0100_000f, "pause".into()));
+        assert_eq!(rt("fence.i"), (0x0000_100f, "fence.i".into()));
+        assert!(assemble("fence x, r").is_err());
+        assert!(assemble("fence.i a0").is_err());
+    }
+
+    #[test]
+    fn atomics_keep_ordering_bits() {
+        assert_eq!(rt("amoadd.w.aqrl a0, a1, (a2)"), (0x06b6_252f, "amoadd.w.aqrl a0, a1, (a2)".into()));
+        assert_eq!(rt("lr.d.aq a0, (a1)").1, "lr.d.aq a0, (a1)");
+        assert_eq!(rt("sc.w.rl a0, a2, (a1)").1, "sc.w.rl a0, a2, (a1)");
+        assert_eq!(rt("amoswap.d a0, a1, (a2)").1, "amoswap.d a0, a1, (a2)");
+    }
+
+    #[test]
+    fn rounding_mode_shown() {
+        assert_eq!(rt("fcvt.w.d a0, fa0, rtz").1, "fcvt.w.d a0, fa0, rtz");
+        assert_eq!(rt("fadd.s fa0, fa1, fa2").1, "fadd.s fa0, fa1, fa2");
+        assert_eq!(rt("fmadd.d fa0, fa1, fa2, fa3, rup").1, "fmadd.d fa0, fa1, fa2, fa3, rup");
     }
 }

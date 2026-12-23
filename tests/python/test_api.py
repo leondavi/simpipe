@@ -183,3 +183,32 @@ def test_gpu_kernel_from_opencl():
     assert k2.name == "matmul_naive"
     with pytest.raises(ValueError):
         gpu.Kernel.from_opencl("__kernel void k(__global int *o) { o[0] = nope; }")
+
+
+ECHO = """
+.data
+buf: .space 64
+.text
+_start:
+    li a0, 0
+    la a1, buf
+    li a2, 64
+    li a7, 63
+    ecall
+    mv a2, a0
+    li a0, 1
+    la a1, buf
+    li a7, 64
+    ecall
+    li a0, 0
+    li a7, 93
+    ecall
+"""
+
+
+def test_stdin_reaches_the_program():
+    prog = sp.Program.asm(ECHO)
+    assert sp.execute(prog, stdin="hello")[2] == "hello"
+    sim = sp.Simulator(prog, "ooo-small", stdin=b"bytes in", env={"FOO": "1"})
+    sim.run()
+    assert sim.output == "bytes in"

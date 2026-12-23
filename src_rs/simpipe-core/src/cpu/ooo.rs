@@ -140,15 +140,32 @@ fn is_fp(r: ArchReg) -> bool {
     (32..64).contains(&r)
 }
 
+/// Memory instructions between cyclic clears of the store-set table, so
+/// stale dependences do not persist (Chrysos & Emer; gem5's default).
+const SSIT_CLEAR_PERIOD: u64 = 250_000;
+
 /// Store-set memory dependence predictor (Chrysos & Emer).
+///
+/// There is no explicit LFST: a load waits for every older unissued store of
+/// its set, which is what the LFST achieves when the stores of a set issue in
+/// order, and is conservative otherwise.
 struct StoreSets {
     ssit: Vec<u32>, // pc hash -> set id (0 = none)
     next_id: u32,
+    mem_ops: u64,
 }
 
 impl StoreSets {
     fn new() -> Self {
-        StoreSets { ssit: vec![0; 4096], next_id: 1 }
+        StoreSets { ssit: vec![0; 4096], next_id: 1, mem_ops: 0 }
+    }
+    /// Count a dispatched load or store; clears the table periodically.
+    #[inline]
+    fn note_mem_op(&mut self) {
+        self.mem_ops += 1;
+        if self.mem_ops.is_multiple_of(SSIT_CLEAR_PERIOD) {
+            self.ssit.fill(0);
+        }
     }
     #[inline]
     fn idx(pc: Addr) -> usize {
@@ -394,7 +411,8 @@ impl OooCore {
             let id = self.head_id;
             let (issued, complete, is_store) = {
                 let e = self.entry(id);
-                (e.issued, e.complete, e.uop.is_store())
+                // An atomic performed its write at the head (see `issue`).
+                (e.issued, e.complete, e.uop.class == OpClass::Store)
             };
             if !issued || complete > now {
                 break;
@@ -533,6 +551,12 @@ impl OooCore {
             if (serialize || class == OpClass::Atomic) && id != self.head_id {
                 continue;
             }
+            // An atomic performs at the head once every older store has left
+            // the store buffer (a locked RMW / AMO is a full barrier for
+            // stores on x86-TSO and in common RISC-V implementations).
+            if class == OpClass::Atomic && self.store_buf.iter().any(|&t| t > now) {
+                continue;
+            }
             let mut fwd = NONE;
             if is_load && class != OpClass::Atomic {
                 match self.disambiguate(id) {
@@ -565,7 +589,11 @@ impl OooCore {
                         }
                     }
                     let m = uop.mem.unwrap();
-                    self.ports.load(mem, m.addr, uop.pc, now + lat as u64) + 1
+                    let data = self.ports.load(mem, m.addr, uop.pc, now + lat as u64);
+                    // The write hits the line just obtained and completes the
+                    // read-modify-write in the cache, not via the store buffer.
+                    self.ports.store(mem, m.addr, uop.pc, data);
+                    data + 1
                 }
                 OpClass::Store => {
                     // Address now known: detect younger loads that already
@@ -925,6 +953,9 @@ impl OooCore {
                     self.wake_heap.push(Reverse((ready_at.max(now), id)));
                 }
             }
+            if u.class.is_mem() && self.cfg.mem_dep == MemDepPolicy::StoreSets {
+                self.store_sets.note_mem_op();
+            }
             if u.is_load() {
                 self.lq.push_back(id);
             }
@@ -1246,6 +1277,19 @@ mod tests {
 
     fn ports() -> CoreMemPorts {
         CoreMemPorts { l1i: 0, l1d: 0, perfect: true, l1i_latency: 1, l1d_latency: 4, addr_offset: 0 }
+    }
+
+    #[test]
+    fn store_set_table_is_cleared_periodically() {
+        let mut s = StoreSets::new();
+        s.train(0x1000, 0x2000);
+        assert_ne!(s.set_of(0x1000), 0);
+        for _ in 0..SSIT_CLEAR_PERIOD - 1 {
+            s.note_mem_op();
+        }
+        assert_ne!(s.set_of(0x1000), 0);
+        s.note_mem_op();
+        assert_eq!((s.set_of(0x1000), s.set_of(0x2000)), (0, 0));
     }
 
     #[test]

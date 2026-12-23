@@ -20,6 +20,7 @@
 //! reads/writes (e.g. `sub rsp, 32`, `mov rbp, rsp`) are ordinary uops.
 //! * `mul`/`imul r/m` (1-op)    → 2 IntMul uops (high half+flags, low half)
 //! * `rep` string ops           → one dynamic instance per iteration (same PC)
+//! * `lock` RMW, `xchg r,m`     → 1 Atomic uop (like a RISC-V AMO)
 //!
 //! Unified register numbering: RAX..R15 = 0..15, RFLAGS = 16,
 //! XMM0..XMM15 = 32..47, internal temporaries = 64..71.
@@ -52,6 +53,7 @@ const OF: u64 = 1 << 11;
 const ARITH_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
 
 const DCACHE_SIZE: usize = 4096;
+const MXCSR_RESET: u32 = 0x1f80;
 
 pub const GPR_NAMES: [&str; 16] =
     ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
@@ -76,6 +78,11 @@ fn sext(v: u64, sz: u8) -> i64 {
         4 => v as u32 as i32 as i64,
         _ => v as i64,
     }
+}
+/// Mask selecting the instruction bytes beyond the first 8 of a `len`-byte instruction.
+#[inline(always)]
+fn tail_mask(len: u8) -> u64 {
+    mask(len.saturating_sub(8))
 }
 #[inline(always)]
 fn parity(v: u64) -> u64 {
@@ -195,8 +202,11 @@ pub struct X86Frontend {
     seq: u64,
     dc_tag: Vec<u64>,
     dc_raw: Vec<u64>,
+    /// Instruction bytes 8..15 (masked to the instruction length) for long instructions.
+    dc_raw2: Vec<u64>,
     dc_inst: Vec<Inst>,
     tsc: u64,
+    pub mxcsr: u32,
 }
 
 impl X86Frontend {
@@ -226,8 +236,10 @@ impl X86Frontend {
             seq: 0,
             dc_tag: vec![u64::MAX; DCACHE_SIZE],
             dc_raw: vec![0; DCACHE_SIZE],
+            dc_raw2: vec![0; DCACHE_SIZE],
             dc_inst: vec![nop; DCACHE_SIZE],
             tsc: 0,
+            mxcsr: MXCSR_RESET,
         }
     }
 
@@ -448,13 +460,20 @@ impl X86Frontend {
         let slot = (pc as usize ^ (pc >> 12) as usize) & (DCACHE_SIZE - 1);
         let raw = self.mem.read_u64(pc);
         if self.dc_tag[slot] == pc && self.dc_raw[slot] == raw {
-            return Ok(self.dc_inst[slot]);
+            let inst = self.dc_inst[slot];
+            if inst.len <= 8 || self.dc_raw2[slot] == self.mem.read_u64(pc + 8) & tail_mask(inst.len) {
+                return Ok(inst);
+            }
+        }
+        if !self.mem.is_mapped(pc) {
+            return Err(SimError::MemoryFault { pc, addr: pc });
         }
         let mut buf = [0u8; 16];
         self.mem.read_bytes(pc, &mut buf);
         let inst = decode(&buf, pc)?;
         self.dc_tag[slot] = pc;
         self.dc_raw[slot] = raw;
+        self.dc_raw2[slot] = u64::from_le_bytes(buf[8..].try_into().unwrap()) & tail_mask(inst.len);
         self.dc_inst[slot] = inst;
         Ok(inst)
     }
@@ -537,6 +556,18 @@ impl X86Frontend {
                 u.mem = mi;
             }
         }
+    }
+
+    /// Emit a locked read-modify-write of `m` as one Atomic uop. The address
+    /// registers come first; at most three sources fit.
+    fn atomic(e: &mut Emit, m: &MemRef, addr: u64, size: u8, srcs: &[ArchReg], dsts: &[ArchReg]) {
+        let ar = addr_regs(m);
+        let mut all = [ar[0], ar[1], REG_NONE, REG_NONE, REG_NONE];
+        for (k, s) in srcs.iter().take(3).enumerate() {
+            all[2 + k] = *s;
+        }
+        let u = e.uop(OpClass::Atomic, &all, dsts);
+        u.mem = Some(MemInfo { addr, size });
     }
 
     #[inline]
@@ -649,6 +680,7 @@ impl X86Frontend {
                 _ => 0, // kill, tkill
             }
         } else if generic == u64::MAX - 1 {
+            self.env.note_unknown(n);
             -38 // ENOSYS
         } else {
             match self.env.syscall(generic, a, &mut self.mem, self.instret) {
@@ -660,6 +692,9 @@ impl X86Frontend {
             }
         };
         self.gpr[0] = ret as u64;
+        if let Some(num) = self.env.take_strict_error() {
+            return Err(SimError::Unsupported { pc: self.rip, what: format!("syscall {num}") });
+        }
         Ok(())
     }
 
@@ -706,6 +741,9 @@ impl X86Frontend {
                 if m.index != NO_REG {
                     a = a.wrapping_add(self.gpr[m.index as usize].wrapping_mul(m.scale as u64));
                 }
+                if m.addr32 {
+                    a &= 0xffff_ffff;
+                }
                 self.write(&i.dst, sz, a);
                 let ar = addr_regs(&m);
                 e.uop(IntAlu, &ar, &[op_reg(&i.dst)]);
@@ -720,7 +758,9 @@ impl X86Frontend {
                 let rf = if k == 2 || k == 3 { REG_RFLAGS } else { REG_NONE };
                 // xor/sub reg,reg is a dependency-breaking zero idiom.
                 let zero_idiom = (k == 6 || k == 5) && i.dst == i.src && !i.dst.is_mem();
-                if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&i.dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[op_reg(&i.src), rf], &[REG_RFLAGS]);
+                } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     let role = if k == 7 { Role::Read } else { Role::Rmw };
                     Self::crack(e, IntAlu, role, Some((&m, a, s)), &[op_reg(&i.src), rf], &[REG_RFLAGS]);
                 } else if let Some((m, a, s)) = self.mem_of(&i.src, sz) {
@@ -769,7 +809,9 @@ impl X86Frontend {
                 // inc/dec preserve CF architecturally, but like modern cores
                 // (flag renaming in groups) they do not wait for the previous
                 // flags producer: no RFLAGS source in the dependency model.
-                if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&i.dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[], &[fl]);
+                } else if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     Self::crack(e, IntAlu, Role::Rmw, Some((&m, a, s)), &[], &[fl]);
                 } else {
                     e.uop(IntAlu, &[op_reg(&i.dst)], &[op_reg(&i.dst), fl]);
@@ -857,7 +899,8 @@ impl X86Frontend {
                     let n = (((num_hi as u128) << bits) | num_lo as u128) as i128;
                     let n = (n << (128 - 2 * bits)) >> (128 - 2 * bits);
                     let dv = sext(d, sz) as i128;
-                    let q = n / dv;
+                    // i128::MIN / -1 (64-bit operands) overflows i128 itself.
+                    let q = n.checked_div(dv).unwrap_or(i128::MAX);
                     let lim = 1i128 << (bits - 1);
                     if q >= lim || q < -lim {
                         return Err(SimError::Other(format!("x86 #DE: quotient overflow at pc 0x{pc:x}")));
@@ -954,6 +997,9 @@ impl X86Frontend {
                     }
                     self.rflags = f;
                     self.write(&i.dst, sz, r);
+                } else if sz == 4 && !i.dst.is_mem() {
+                    // A 32-bit result is zero-extended even when the count is 0.
+                    self.write(&i.dst, 4, a);
                 }
                 let cnt_reg = op_reg(&i.src);
                 let rf_src = if matches!(i.src, Operand::Reg(_)) || k == 2 || k == 3 { REG_RFLAGS } else { REG_NONE };
@@ -982,6 +1028,8 @@ impl X86Frontend {
                     let of = if (r ^ a) & sign_bit(sz) != 0 { OF } else { 0 };
                     self.rflags = (self.rflags & !ARITH_FLAGS) | cf | of | szp(r, sz);
                     self.write(&i.dst, sz, r);
+                } else if cnt == 0 && sz == 4 && !i.dst.is_mem() {
+                    self.write(&i.dst, 4, a);
                 }
                 if let Some((m, a, s)) = self.mem_of(&i.dst, sz) {
                     Self::crack(
@@ -1021,7 +1069,9 @@ impl X86Frontend {
                 if k != 0 {
                     self.write(&dst, sz, nv);
                 }
-                if let Some((m, a, s)) = self.mem_of(&dst, sz) {
+                if let (true, Some((m, a, s))) = (i.lock, self.mem_of(&dst, sz)) {
+                    Self::atomic(e, &m, a, s, &[op_reg(&i.src)], &[REG_RFLAGS]);
+                } else if let Some((m, a, s)) = self.mem_of(&dst, sz) {
                     let role = if k == 0 { Role::Read } else { Role::Rmw };
                     Self::crack(e, IntAlu, role, Some((&m, a, s)), &[op_reg(&i.src)], &[REG_RFLAGS]);
                 } else {
@@ -1291,10 +1341,16 @@ impl X86Frontend {
             }
             Op::Cpuid => {
                 let leaf = self.gpr[0] as u32;
+                // Only features the model implements are advertised. x87 (FPU),
+                // MMX and FXSR stay set: they are architectural in x86-64 and
+                // runtimes assume them; executing one fails with a clear error.
                 let (a, b, c, d) = match leaf {
                     0 => (1u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32), // "GenuineIntel"-style
-                    // family 6, SSE/SSE2 + cmov + tsc; no AVX.
-                    1 => (0x0006_06a0, 0, 0x0000_0201, 0x0780_8011 | (1 << 25) | (1 << 26)),
+                    // family 6: FPU TSC CX8 CMOV MMX FXSR SSE SSE2 (edx), CX16 POPCNT (ecx); no SSE3+.
+                    1 => (0x0006_06a0, 0, (1 << 13) | (1 << 23), 0x0780_8111 | (1 << 25) | (1 << 26)),
+                    0x8000_0000 => (0x8000_0001, 0, 0, 0),
+                    // LAHF/SAHF and LZCNT (ecx); SYSCALL, NX and long mode (edx).
+                    0x8000_0001 => (0, 0, 1 | (1 << 5), (1 << 11) | (1 << 20) | (1 << 29)),
                     _ => (0, 0, 0, 0),
                 };
                 self.gpr[0] = a as u64;
@@ -1312,10 +1368,31 @@ impl X86Frontend {
                 u.serialize = true;
             }
             Op::Ud2 => return Err(SimError::IllegalInstruction { pc, raw: 0x0b0f }),
-            Op::Hlt => {
-                self.exit = Some(self.gpr[0] as i32 as i64);
-                let u = e.uop(System, &[], &[]);
+            Op::Hlt => return Err(SimError::Other(format!("x86 #GP: hlt is privileged in user mode at pc 0x{pc:x}"))),
+            Op::Fence(_) => {
+                let u = e.uop(Fence, &[], &[]);
                 u.serialize = true;
+            }
+            Op::Mxcsr { store } => {
+                let mo = if store { &i.dst } else { &i.src };
+                let (m, a, s) = self.mem_of(mo, 4).unwrap();
+                if store {
+                    self.write(mo, 4, self.mxcsr as u64);
+                    let ar = addr_regs(&m);
+                    e.uop(Store, &ar, &[]).mem = Some(MemInfo { addr: a, size: s });
+                } else {
+                    let v = self.read(mo, 4) as u32;
+                    if v & !0xffff != 0 {
+                        return Err(SimError::Other(format!("x86 #GP: reserved MXCSR bits {v:#x} at pc 0x{pc:x}")));
+                    }
+                    // Only round-to-nearest with all exceptions masked and no
+                    // FTZ/DAZ is modelled; the sticky flags are kept as written.
+                    if v & 0xffc0 != MXCSR_RESET {
+                        return Err(SimError::Unsupported { pc, what: format!("MXCSR mode {v:#x}") });
+                    }
+                    self.mxcsr = v;
+                    e.uop(Load, &addr_regs(&m), &[]).mem = Some(MemInfo { addr: a, size: s });
+                }
             }
             Op::Movs | Op::Stos | Op::Lods | Op::Cmps | Op::Scas => {
                 self.exec_string(i, pc, next, e);
@@ -1711,6 +1788,93 @@ impl X86Frontend {
                     e.uop(FpCvt, &[op_reg(&i.src)], &[d]);
                 }
             }
+            Op::SseCmp { packed, dbl } => {
+                let a = self.read128(&i.dst);
+                let b = if packed || !i.src.is_mem() {
+                    self.read128(&i.src)
+                } else {
+                    self.read(&i.src, if dbl { 8 } else { 4 }) as u128
+                };
+                let pred = self.read(&i.src2, 1) as u8;
+                let (lanes, w) = match (packed, dbl) {
+                    (false, _) => (1, if dbl { 64 } else { 32 }),
+                    (true, true) => (2, 64),
+                    (true, false) => (4, 32),
+                };
+                let lm: u128 = if w == 64 { u64::MAX as u128 } else { u32::MAX as u128 };
+                let mut r = a;
+                for l in 0..lanes {
+                    let (x, y) = if dbl {
+                        (f64::from_bits((a >> (64 * l)) as u64), f64::from_bits((b >> (64 * l)) as u64))
+                    } else {
+                        (f32::from_bits((a >> (32 * l)) as u32) as f64, f32::from_bits((b >> (32 * l)) as u32) as f64)
+                    };
+                    let un = x.is_nan() || y.is_nan();
+                    let t = match pred {
+                        0 => x == y,
+                        1 => x < y,
+                        2 => x <= y,
+                        3 => un,
+                        4 => x != y,
+                        5 => un || x >= y, // nlt
+                        6 => un || x > y,  // nle
+                        _ => !un,
+                    };
+                    r = (r & !(lm << (w * l))) | if t { lm << (w * l) } else { 0 };
+                }
+                self.write128(&i.dst, r);
+                let msz = if packed {
+                    16
+                } else if dbl {
+                    8
+                } else {
+                    4
+                };
+                self.crack_xmm(e, FpAdd, i, msz);
+            }
+            Op::Pinsrw => {
+                let v = self.read(&i.src, 2) as u128;
+                let sh = 16 * (self.read(&i.src2, 1) & 7) as u32;
+                let a = self.read128(&i.dst);
+                self.write128(&i.dst, (a & !(0xffffu128 << sh)) | (v << sh));
+                let d = op_reg(&i.dst);
+                if let Some((m, a, s)) = self.mem_of(&i.src, 2) {
+                    Self::crack(e, SimdAlu, Role::Read, Some((&m, a, s)), &[d], &[d]);
+                } else {
+                    e.uop(SimdAlu, &[d, op_reg(&i.src)], &[d]);
+                }
+            }
+            Op::Pextrw => {
+                let sh = 16 * (self.read(&i.src2, 1) & 7) as u32;
+                let v = (self.read128(&i.src) >> sh) as u64 & 0xffff;
+                self.write(&i.dst, 4, v);
+                e.uop(SimdAlu, &[op_reg(&i.src)], &[op_reg(&i.dst)]);
+            }
+            Op::CmpxchgWide => {
+                let (m, a, s) = self.mem_of(&i.dst, sz).unwrap();
+                if sz == 16 && a % 16 != 0 {
+                    return Err(SimError::Other(format!("x86 #GP: misaligned cmpxchg16b operand at pc 0x{pc:x}")));
+                }
+                let h = sz / 2;
+                let lo = self.mem.read_sized(a, h);
+                let hi = self.mem.read_sized(a + h as u64, h);
+                let (rax, rdx) = (self.get_reg(0, h), self.get_reg(2, h));
+                if lo == rax && hi == rdx {
+                    self.set_flags(ZF, ZF);
+                    let (nl, nh) = (self.get_reg(3, h), self.get_reg(1, h));
+                    self.mem.write_sized(a, h, nl);
+                    self.mem.write_sized(a + h as u64, h, nh);
+                } else {
+                    self.set_flags(ZF, 0);
+                    // The destination is always written back (locked RMW).
+                    self.mem.write_sized(a, h, lo);
+                    self.mem.write_sized(a + h as u64, h, hi);
+                    self.set_reg(0, h, lo);
+                    self.set_reg(2, h, hi);
+                }
+                Self::atomic(e, &m, a, s, &[3, 1], &[REG_TMP0, REG_RFLAGS]);
+                e.uop(IntAlu, &[REG_TMP0, 0, 2], &[0, 2]);
+            }
             Op::Pmovmskb | Op::Movmsk { .. } => {
                 let v = self.read128(&i.src);
                 let (n, w) = match i.op {
@@ -1926,14 +2090,41 @@ impl X86Frontend {
     }
 }
 
+/// x86 NaN result of an SSE arithmetic op (`op` as in [`sse_f64`]) whose
+/// host result was NaN: the first NaN operand quietened (the destination
+/// before the source; sqrt has only the source), else the default NaN,
+/// which on x86 has the sign bit set.
+#[inline]
+fn sse_nan(op: u8, x: u64, y: u64, x_nan: bool, y_nan: bool, quiet: u64, default: u64) -> u64 {
+    if op != 4 && x_nan {
+        x | quiet
+    } else if y_nan {
+        y | quiet
+    } else {
+        default
+    }
+}
+
 #[inline]
 fn sse_f64(op: u8, x: f64, y: f64) -> f64 {
-    match op {
+    let r = match op {
         0 => x + y,
         1 => x * y,
         2 => x - y,
         3 => x / y,
         4 => y.sqrt(),
+        _ => return sse_minmax_f64(op, x, y),
+    };
+    if r.is_nan() {
+        f64::from_bits(sse_nan(op, x.to_bits(), y.to_bits(), x.is_nan(), y.is_nan(), 1 << 51, 0xfff8 << 48))
+    } else {
+        r
+    }
+}
+
+#[inline]
+fn sse_minmax_f64(op: u8, x: f64, y: f64) -> f64 {
+    match op {
         5 => {
             if x < y {
                 x
@@ -1953,12 +2144,25 @@ fn sse_f64(op: u8, x: f64, y: f64) -> f64 {
 
 #[inline]
 fn sse_f32(op: u8, x: f32, y: f32) -> f32 {
-    match op {
+    let r = match op {
         0 => x + y,
         1 => x * y,
         2 => x - y,
         3 => x / y,
         4 => y.sqrt(),
+        _ => return sse_minmax_f32(op, x, y),
+    };
+    if r.is_nan() {
+        let n = sse_nan(op, x.to_bits() as u64, y.to_bits() as u64, x.is_nan(), y.is_nan(), 1 << 22, 0xffc0_0000);
+        f32::from_bits(n as u32)
+    } else {
+        r
+    }
+}
+
+#[inline]
+fn sse_minmax_f32(op: u8, x: f32, y: f32) -> f32 {
+    match op {
         5 => {
             if x < y {
                 x
@@ -1977,6 +2181,13 @@ fn sse_f32(op: u8, x: f32, y: f32) -> f32 {
 }
 
 impl Frontend for X86Frontend {
+    fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
+        self.env.unknown_syscalls().clone()
+    }
+    fn set_strict_syscalls(&mut self, on: bool) {
+        self.env.set_strict(on);
+    }
+
     fn isa(&self) -> Isa {
         Isa::X86
     }

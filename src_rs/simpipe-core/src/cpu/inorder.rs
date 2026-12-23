@@ -53,6 +53,9 @@ pub struct InOrderCore {
     pub ports: CoreMemPorts,
     pub bpred: BranchUnit,
     fus: FuTable,
+    /// Completion cycles of stores still being written to the cache (the
+    /// store buffer, shared by the hardware threads).
+    store_buf: VecDeque<Cycle>,
     fetch_rr: usize,
     cur: usize,
     next_id: u64,
@@ -100,6 +103,7 @@ impl InOrderCore {
             .collect();
         InOrderCore {
             fus: FuTable::new(&cfg.fus),
+            store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
             threads: hw,
             fetch_rr: 0,
             cur: 0,
@@ -138,7 +142,16 @@ impl InOrderCore {
         if f.uop.serialize && !th.commits.is_empty() {
             return false;
         }
+        if f.uop.class == OpClass::Store && self.store_buffer_full(now) {
+            return false;
+        }
         self.fus.next_free(f.uop.class) <= now
+    }
+
+    /// A store cannot issue while every store-buffer entry still waits for
+    /// its cache write (for example behind write-allocate misses).
+    fn store_buffer_full(&self, now: Cycle) -> bool {
+        self.store_buf.len() >= self.cfg.store_buffer.max(1) as usize && self.store_buf.iter().all(|&t| t > now)
     }
 
     fn select_thread(&mut self, now: Cycle) -> Option<usize> {
@@ -192,11 +205,17 @@ impl InOrderCore {
             if let Some(m) = u.mem {
                 if u.is_load() {
                     complete = self.ports.load(mem, m.addr, u.pc, now + lat as u64);
+                    if u.class == OpClass::Atomic {
+                        // The read-modify-write also writes the line.
+                        self.ports.store(mem, m.addr, u.pc, complete);
+                    }
                     mem_lat = (complete - now) as u32;
                     self.load_lat_acc += complete - now;
                     self.stats.loads += 1;
                 } else {
-                    self.ports.store(mem, m.addr, u.pc, now + lat as u64);
+                    let done = self.ports.store(mem, m.addr, u.pc, now + lat as u64);
+                    self.store_buf.retain(|&t| t > now);
+                    self.store_buf.push_back(done);
                     self.stats.stores += 1;
                 }
             } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
@@ -221,6 +240,8 @@ impl InOrderCore {
             th.uops += 1;
             if u.last_uop {
                 th.insts += 1;
+                // Live count: instruction limits and sampling read it.
+                self.stats.insts += 1;
             }
             self.last_commit = self.last_commit.max(now);
             self.op_mix[u.class.idx()] += 1;
@@ -472,6 +493,9 @@ impl InOrderCore {
                     t = t.min(c);
                 }
             }
+        }
+        if let Some(&c) = self.store_buf.iter().filter(|&&c| c > now).min() {
+            t = t.min(c);
         }
         if t == Cycle::MAX {
             now + 1

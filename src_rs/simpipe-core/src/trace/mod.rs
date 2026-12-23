@@ -21,6 +21,7 @@ pub struct TraceRow {
     pub name: String,
 }
 
+#[derive(Clone)]
 pub struct Gem5CsvTrace {
     rows: Vec<TraceRow>,
     pos: usize,
