@@ -494,7 +494,8 @@ impl OooCore {
                 let e = &self.rob[(id & self.mask) as usize];
                 let mut st = e.stages;
                 st[5] = now;
-                let (mp, ml) = (e.mispredicted, e.mem_lat);
+                // A mispredicted branch redirects fetch when it completes.
+                let (mp, ml) = (e.mispredicted.then_some(st[4]), e.mem_lat);
                 self.pipeview.push(id, self.thread.tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
             }
             n += 1;
@@ -802,8 +803,14 @@ impl OooCore {
                 self.serialize_inflight -= 1;
             }
             if self.pipeview.enabled() {
-                let mut st = e.stages;
-                st[5] = resume;
+                // The flush happens when the violation is detected; fetch
+                // resumes a mispredict penalty later. Stages the micro-op
+                // would only have reached after the flush did not happen.
+                let flush = resume.saturating_sub(self.cfg.mispredict_penalty as u64);
+                let mut st = e.stages.map(|c| if c > flush { 0 } else { c });
+                st[0] = e.stages[0];
+                st[5] = flush;
+                let mp = e.mispredicted.then_some(st[4]);
                 self.pipeview.push(
                     id,
                     self.thread.tid,
@@ -813,7 +820,7 @@ impl OooCore {
                     e.uop.class,
                     st,
                     true,
-                    e.mispredicted,
+                    mp,
                     e.mem_lat,
                 );
             }

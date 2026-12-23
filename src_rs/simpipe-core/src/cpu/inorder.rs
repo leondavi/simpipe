@@ -265,16 +265,17 @@ impl InOrderCore {
             }
             if self.pipeview.enabled() {
                 let id = self.next_id;
+                let resolve = now + self.cfg.branch_resolve_stage as u64;
                 self.pipeview.push(
                     id,
-                    t as u32,
+                    self.threads[t].ctx.tid,
                     u.seq,
                     u.pc,
                     u.uop_idx,
                     u.class,
                     [f.fetch_cycle, f.ready, 0, now, complete, commit],
                     false,
-                    f.mispredicted,
+                    f.mispredicted.then_some(resolve),
                     mem_lat,
                 );
             }

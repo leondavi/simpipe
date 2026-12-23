@@ -798,10 +798,12 @@ impl Simulation {
         out
     }
 
-    /// Recent pipeline records (with disassembly) of a core.
+    /// Recent pipeline records (with disassembly) of a core, in fetch order
+    /// (then program order), so a replay follows the squashed attempt.
     pub fn pipeview(&mut self, core: usize) -> Vec<PipeRecord> {
         let Some(c) = self.cores.get_mut(core) else { return vec![] };
         let mut recs: Vec<PipeRecord> = c.pipeview().records.iter().cloned().collect();
+        recs.sort_by_key(|r| r.fetch_order());
         let mut cache: std::collections::HashMap<(u32, Addr), String> = Default::default();
         let mut ths: Vec<&mut ThreadCtx> = c.threads().collect();
         let base_tid = ths.first().map(|t| t.tid).unwrap_or(0);
