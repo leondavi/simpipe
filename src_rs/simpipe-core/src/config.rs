@@ -393,7 +393,12 @@ pub fn preset(name: &str) -> Option<SimConfig> {
     };
     let mut c = base;
     match name {
-        "ooo-medium" => {}
+        "ooo-medium" => {
+            // Cortex-A76 class: 4-cycle load-to-use (1 AGU cycle + 3-cycle L1D);
+            // store-to-load forwarding is no slower than an L1D hit.
+            c.mem.l1d.hit_latency = 3;
+            c.ooo.store_forward_latency = 3;
+        }
         "ooo-small" => {
             c.ooo = OooConfig {
                 fetch_width: 2,
@@ -446,8 +451,9 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             c.bpred.btb_entries = 8192;
             c.mem.l1d.size_kb = 48;
             c.mem.l1d.assoc = 12;
-            c.mem.l1d.hit_latency = 5;
-            c.ooo.store_forward_latency = 5;
+            // Modern big-core class: 5-cycle load-to-use (1 AGU cycle + 4-cycle L1D).
+            c.mem.l1d.hit_latency = 4;
+            c.ooo.store_forward_latency = 4;
             c.mem.l2.as_mut().unwrap().size_kb = 2048;
             c.mem.l2.as_mut().unwrap().assoc = 16;
             c.mem.l3.as_mut().unwrap().size_kb = 16384;

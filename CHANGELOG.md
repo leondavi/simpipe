@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+### Calibration
+- `ooo-medium` and `ooo-large` now have a 4- and 5-cycle load-to-use latency
+  (L1D hit 3 and 4 cycles, store-to-load forwarding no slower than an L1D hit),
+  matching their Cortex-A76 and modern big-core classes. CoreMark IPC rises by
+  about 6-8% on `ooo-medium` and 8-10% on `ooo-large`.
+
+### GPU
+- Execution models: `exec_model = simt | its | mimd` (lockstep SIMT, Volta-style
+  independent thread scheduling, or one scalar context per thread), with CLI
+  (`simpipe gpu --model all`), Python and GUI support.
+- Timing:
+  - memory back-pressure (`mem_throttle` stall reason);
+  - per-SM shared-memory banks;
+  - per-address atomic serialization within a sector;
+  - exact event skipping;
+  - the two-level scheduler no longer deadlocks at barriers.
+- New options: `atomic_unit`, `warm_caches`. Faster memory-bound and lightly loaded launches.
+- Functional fixes:
+  - OpenCL integer index products, unordered comparisons, `round`, `pow`, `fmod`, saturating and rounding conversions, narrow integer built-ins, `clz`/`ctz`/`popcount`;
+  - portable SFU results and canonical NaNs;
+  - stricter assembler;
+  - Python buffer and argument checks.
+
+### CPU and ISA
+- x86-64:
+  - load/store micro-ops now carry the address read before the destination register is written;
+  - complete micro-op dependencies (partial registers, cmpxchg, syscall, cpuid);
+  - decoder edge cases;
+  - GOT relocations in relocatable objects.
+- RISC-V:
+  - exact directed-rounding FP addition near the top of the range;
+  - assembler fixes (expression precedence, numeric local labels, `.align` padding, operand range checks);
+  - `getcwd`;
+  - `ecall` writes `a0`.
+- In-order cores:
+  - loads forward from the store buffer, and fences and atomics drain it;
+  - `--max-insts` is exact per thread;
+  - hardware threads have private address spaces in the shared caches.
+- At most 256 cores and 256 hardware threads.
+
+### Pipeline view
+- Truthful records for squashed micro-ops, cycle-0 fetches and branch resolve cycles.
+- Kanata export in fetch order.
+- An instruction filter with Hide and Dim modes.
+- The memory hierarchy is drawn per core.
+- Fixed-width numbers in the status banner.
+
 ## v0.1.0 (2026-12-23)
 
 First public release of simpipe as a Rust engine with a Python API and a

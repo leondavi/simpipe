@@ -614,12 +614,14 @@ fn inorder_fetch_is_pipelined() {
 fn store_forwarding_costs_about_an_l1_hit() {
     // Finding 10: load -> addi -> store through memory. With store sets the
     // load waits for the store, then forwards in AGU + store_forward_latency:
-    // period = 1 (AGU) + 4 (forward) + 1 (addi) = 6 cycles per iteration.
+    // period = 1 (AGU) + store_forward_latency + 1 (addi) cycles per iteration.
     let body = "  ld a0, 0(sp)\n  addi a0, a0, 1\n  sd a0, 0(sp)\n";
     let src = looped(body, 2000, "  addi sp, sp, -64\n  sd x0, 0(sp)");
-    let st = run(preset("ooo-medium").unwrap(), &src);
+    let cfg = preset("ooo-medium").unwrap();
+    let expect = 2.0 + cfg.ooo.store_forward_latency as f64;
+    let st = run(cfg, &src);
     let per_iter = st.cycles as f64 / 2000.0;
-    assert!((5.6..=6.6).contains(&per_iter), "cycles/iteration {per_iter}");
+    assert!((per_iter - expect).abs() <= 0.5, "cycles/iteration {per_iter}, expected about {expect}");
 }
 
 // ---------------------------------------------------------------------------
@@ -907,13 +909,15 @@ fn btb_uses_every_set_for_aligned_code() {
 
 /// load -> addi -> store through memory, where the store does not cover the
 /// load (forwarding fails): the load waits until the store has written the
-/// L1D from the store buffer, then reads it. Period = store (1) + L1D write
-/// + AGU (1) + L1D read + addi (1); a covering store forwards (period 6).
+/// L1D from the store buffer, then reads it. Period = store (1) + L1D write +
+/// AGU (1) + L1D read + addi (1); a covering store forwards in
+/// 2 + store_forward_latency cycles.
 #[test]
 fn partial_store_overlap_waits_for_the_store_buffer() {
     let setup = "  addi sp, sp, -64\n  sd x0, 0(sp)";
-    for (name, l1) in [("ooo-medium", 4.0), ("ooo-large", 5.0)] {
+    for name in ["ooo-medium", "ooo-large"] {
         let cfg = preset(name).unwrap();
+        let l1 = cfg.mem.l1d.hit_latency as f64;
         let per_iter = |store: &str| {
             let body = format!("  ld a0, 0(sp)\n  addi a0, a0, 1\n  {store}\n");
             let c = |n| run(cfg.clone(), &looped(&body, n, setup)).cycles;
@@ -1235,4 +1239,21 @@ fn inorder_threads_do_not_alias_in_shared_caches() {
     let l1d = |st: &SimStats| st.caches.iter().find(|c| c.name == "l1d").unwrap().stats.misses;
     assert_eq!(l1d(&four), 4 * l1d(&one), "L1D misses");
     assert_eq!(four.dram.reads, 4 * one.dram.reads, "DRAM reads");
+}
+
+/// The out-of-order presets' load-to-use latency (AGU + L1D hit) matches
+/// their stated core classes: 4 cycles for ooo-medium (Cortex-A76 class) and
+/// 5 for ooo-large (modern big-core class).
+#[test]
+fn ooo_preset_load_to_use_latency() {
+    for (name, want) in [("ooo-medium", 4.0), ("ooo-large", 5.0)] {
+        let cfg = perfect(name);
+        // A pointer chase through one self-referencing word: each load's
+        // address depends on the previous load's result.
+        let body = "  ld a0, 0(a0)\n";
+        let setup = "  addi sp, sp, -64\n  mv a0, sp\n  sd a0, 0(sp)";
+        let c = |n| run(cfg.clone(), &looped(&body.repeat(8), n, setup)).cycles;
+        let per_load = (c(3000) - c(1000)) as f64 / (2000.0 * 8.0);
+        assert!((per_load - want).abs() < 0.05, "{name}: load-to-use {per_load} cycles, expected {want}");
+    }
 }

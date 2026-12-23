@@ -23,7 +23,7 @@
     "mispredict_penalty": 3,
     "decode_redirect_penalty": 2,
     "mem_dep": "store_sets",
-    "store_forward_latency": 5,
+    "store_forward_latency": 4,
     "fus": [
       {
         "name": "alu",
@@ -351,7 +351,7 @@
       "size_kb": 48,
       "assoc": 12,
       "line_bytes": 64,
-      "hit_latency": 5,
+      "hit_latency": 4,
       "mshrs": 16,
       "ports": 3,
       "replacement": "lru",
