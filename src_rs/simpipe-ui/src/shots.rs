@@ -129,6 +129,19 @@ impl App {
                 }
             }
         }
+        // SIMPIPE_UI_GPU_SET="exec_model=mimd" does the same for the GPU configuration.
+        if let Ok(sets) = std::env::var("SIMPIPE_UI_GPU_SET") {
+            for kv in sets.split(',') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    let val: serde_json::Value = serde_json::from_str(v).unwrap_or(serde_json::Value::String(v.into()));
+                    let mut cur = &mut self.gpu_cfg_value;
+                    for part in k.split('.') {
+                        cur = &mut cur[part];
+                    }
+                    *cur = val;
+                }
+            }
+        }
         // SIMPIPE_UI_PIPE_FILTER="ld sp" (optionally prefixed "dim:") pre-fills the pipeline filter.
         if let Ok(f) = std::env::var("SIMPIPE_UI_PIPE_FILTER") {
             let (dim, text) = match f.strip_prefix("dim:") {

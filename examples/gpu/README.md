@@ -162,6 +162,172 @@ same analysis when they insert their reconvergence markers.
 Barriers count warps. All live warps of the block must arrive; warps that
 have exited do not count, so an early `exit` cannot deadlock a barrier.
 
+## Execution models: SIMT, ITS and MIMD
+
+GPUs trade flexibility for efficiency by issuing one instruction for many
+threads at once. simpipe lets you move along that spectrum with one setting,
+`exec_model`, and run the *same* kernel (hand-written or OpenCL) under each
+model. The results in memory are identical; the timing and the statistics
+show what each design costs.
+
+```text
+              one instruction issues for ...         divergence             memory requests
+simt   (default)  all active lanes of a warp      paths run one after      coalesced per warp
+                  (one PC per warp)               the other (SIMT stack)   instruction
+its    (Volta)    the lanes of a warp that share  paths interleave,        coalesced per group
+                  a PC (one PC per thread)        reconverge at barriers
+mimd              one thread (one PC per thread,  free: each thread runs   one per thread
+                  on its own core slot)           only its own path        (optional window)
+```
+
+### simt: lockstep warps
+
+This is the model described above. A warp has one PC and an active mask;
+a divergent branch pushes both paths on the reconvergence stack and the warp
+executes them one after the other, then pops back to the full mask at the
+immediate post-dominator.
+
+```text
+lanes 0-31   ████████ if ████████████████████ join ████████
+taken (16)            ████████                   (waits)
+not taken (16)                  ████████████     (waits)
+                      ^ divergent: SIMD efficiency 50% until join
+```
+
+### its: independent thread scheduling
+
+`exec_model = "its"` models Volta-style independent thread scheduling. Every
+lane has its own PC. At each issue opportunity the scheduler groups the
+lanes of a warp by PC and issues one group, the oldest ready one first, so
+divergent paths **interleave** instead of running back to back.
+Reconvergence uses **convergence barriers** instead of a stack. A divergent
+branch registers a barrier at its reconvergence point for the lanes that
+took it; this is where a compiler would put `BSSY`/`BSYNC`. A lane that
+reaches the barrier waits until every live participant has arrived, then
+they continue together. Lanes that happen to reach the same PC also issue
+together.
+
+```text
+warp PCs:   lane 0..15 -> pc 12   lane 16..31 -> pc 20
+issue:      [0-15]@12  [16-31]@20  [0-15]@13  [16-31]@21 ...   (interleaved)
+join (pc 30): convergence barrier {0..31}: first arrivals wait, last arrival releases
+```
+
+Waiting at a convergence barrier must not block a warp forever. In an
+intra-warp spin lock, the lane holding the lock waits at the barrier while
+the other lanes spin, waiting for the lock. Under SIMT that kernel never
+finishes: the spinning lanes are on top of the stack, so the holder never
+runs again (set `max_cycles` to stop such a launch). Under ITS, when the running lanes take
+`its.yield_backedges` backward branches (default 64) while other lanes wait,
+the waiting lanes are released to continue on their own (a *yield*,
+counted in `its_yields`). The lock holder then leaves the critical section
+and the lock passes on. The price is that lanes released this way no longer
+reconverge at that barrier; a lower setting makes spin locks faster and
+loops with divergent trip counts less efficient.
+
+`bar.sync` counts threads under ITS: a warp arrives once all of its live
+lanes wait at a barrier. The scoreboard stays per warp, so interleaved
+groups wait for each other's in-flight registers, as on real hardware.
+
+### mimd: an array of scalar cores
+
+`exec_model = "mimd"` turns every SM into an array of simple in-order cores:
+
+```text
+SM ┌─ core 0 ─ threads 0, 32, 64, ...  (threads_per_core contexts, one issue slot)
+   ├─ core 1 ─ threads 1, 33, 65, ...
+   │   ...                                  shared: scalar ALU/SFU/LDST units,
+   └─ core N-1                              L1, shared memory, barrier unit
+```
+
+* `mimd.cores_per_sm` cores (default 0 = one per ALU lane, `alu.units * alu.lanes`)
+  each issue `issue_width` instructions per cycle, from different threads;
+* each core holds `mimd.threads_per_core` hardware thread contexts (default
+  0 = the SIMT thread capacity of the SM spread over the cores) and picks one
+  with `mimd.thread_policy`: `rr` (fine-grained round robin) or `gto`
+  (switch on stall);
+* every SIMD lane of a pipeline becomes a scalar unit, so the SM's
+  arithmetic throughput is unchanged. Units are split among the cores when
+  there are at least as many units as cores, otherwise they are shared;
+* every thread has its own PC and scoreboard, so divergence costs nothing,
+  and every memory access is a request of its own: nothing is coalesced
+  across threads. `mimd.coalesce_window = N` merges a global load or store
+  into a request for the same sector that a core of the SM made within the
+  last N cycles, to study how much a coalescer buys back;
+* warp collectives (`shfl`, `vote`) still act on the threads of a logical
+  warp of `warp_size` threads (`%laneid` and `%warpsize` keep their meaning).
+  A thread that reaches one waits until every other live thread of its
+  logical warp waits at a collective or a barrier, or has exited.
+
+Under MIMD the "warp" counters of `LaunchStats` count threads: `warp_insts`
+is the number of issue slots used (one thread each), `warps_per_block` is
+the block size, and SIMD efficiency is 100% by construction. Use
+`issue_utilization` (the fraction of core issue slots used) and `thread_ipc`
+instead.
+
+### Comparing the models
+
+```bash
+simpipe gpu examples/gpu/divergence_demo.simt --grid 2 --block 128 \
+    --buffer u32:256:zero --model all          # side-by-side table
+simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero \
+    --scalar 1024 --model mimd --set mimd.coalesce_window=4
+python examples/python/gpu_exec_models.py 8    # 8-way divergence + strided copy
+```
+
+The GUI has the same selector in the Launch tab, and the dashboard shows the
+model's counters, the histogram of active lanes per issued instruction and a
+heatmap of every scheduler's (or core's) issue utilization.
+
+What the validation tests measure (`gpu/exec_model_tests.rs`, edu-small, one
+warp or one SM):
+
+| Experiment | simt | its | mimd |
+|------------|------|-----|------|
+| k-way divergence, 96 instructions per path: cycles of the paths | 2·k·96 (sum of paths) | 2·k·96 | 96 (longest path) |
+| intra-warp spin lock, 32 lanes | never finishes | completes (31 yields) | completes |
+| unit-stride load, 2048 threads: transactions | 256 | 256 | 2048 (256 with a 4-cycle window) |
+| independent adds: thread IPC per SM | | | `cores x issue_width` |
+
+### Teaching guidance
+
+* **Divergence.** Run `divergence_demo.simt` or the k-way kernel of
+  `gpu_exec_models.py` under all three models. SIMT and ITS issue the same
+  number of warp instructions (the paths are serialized or interleaved, but
+  every path is issued once per warp), so their SIMD efficiency is the same.
+  MIMD needs many more issue slots, but each thread issues only its own path,
+  so with enough cores it finishes in the time of the longest path.
+* **Why warps at all?** Run `vector_add.simt` or `saxpy.simt` under MIMD:
+  every thread makes its own memory request, so transactions grow 8x
+  (coalescing efficiency 12.5% for 4-byte elements). Then raise
+  `mimd.coalesce_window` and watch the transactions come back down. Compare
+  the issue slots used: a SIMT scheduler issues 32 threads' work per slot.
+* **Forward progress.** The spin-lock kernel in `exec_model_tests.rs`
+  shows why Volta introduced independent thread scheduling. Vary
+  `its.yield_backedges` and watch `its_yields` and the cycle count.
+* **Collectives.** `warp_shuffle_reduce.simt` gives the same sum under every
+  model. Under MIMD the `collectives` counter shows how often the threads of
+  a logical warp had to wait for each other.
+* **Latency hiding.** Under MIMD, vary `mimd.threads_per_core` (fewer
+  contexts per core means less latency hiding) and `mimd.thread_policy`, and
+  look at the per-core issue-slot breakdown (`scheduler_stalls`).
+
+### Simplifications of the alternative models
+
+* ITS keeps one convergence barrier per reconvergence PC and warp. When a
+  yield releases waiting lanes, the barrier is given up for all of them.
+  Collectives under ITS act on the lanes of the issuing group, exactly as
+  under SIMT for structured code.
+* MIMD collectives in divergent code evaluate the collective at the lowest
+  waiting PC first. For structured code this gives the SIMT result; for
+  unstructured code the participants may differ, just as `__shfl_sync`
+  requires an explicit mask on real hardware.
+* A MIMD thread waiting at a collective polls every cycle (the SM cannot skip
+  idle cycles while it waits), so such kernels simulate more slowly.
+* Instruction fetch is ideal under every model, so the extra instruction
+  bandwidth MIMD would need is not charged.
+
 ## Timing model
 
 Warps issue in order, so each instruction is executed functionally at the
@@ -227,6 +393,10 @@ The statistics include:
 * shared-memory bank conflicts, atomics and barriers
 * L1, L2 and DRAM statistics
 * an optional per-SM timeline, sampled every `timeline_interval` cycles
+* per execution model: thread IPC, issue-slot utilization, a histogram of
+  active lanes per issued instruction, the issue-slot breakdown of every
+  scheduler (or MIMD core), ITS reconvergences and yields, MIMD collectives
+  and coalescing-window merges (see *Execution models* below)
 
 ### Presets
 
@@ -244,8 +414,9 @@ field can be changed from Rust, Python, JSON or TOML.
 
 * The instruction cache and instruction fetch are ideal, and there is no
   constant cache. Parameters are read with ALU latency.
-* There is no independent thread scheduling (Volta-style per-thread PCs). The
-  classic SIMT stack is used.
+* The default execution model is the classic SIMT stack. Independent thread
+  scheduling and MIMD execution are available as alternative models (see
+  *Execution models* below).
 * The interconnect between the SMs and the L2 is not modelled beyond L2 port
   contention. The L2 is a single cache with `ports` accesses per cycle, not
   sliced.

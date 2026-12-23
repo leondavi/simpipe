@@ -18,6 +18,90 @@ pub enum SchedPolicy {
     TwoLevel,
 }
 
+/// How the threads of a kernel are scheduled for issue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecModel {
+    /// Lockstep warps: one PC per warp, divergence handled by a SIMT
+    /// reconvergence stack (pre-Volta style).
+    #[default]
+    Simt,
+    /// Independent thread scheduling (Volta style): per-thread PCs and
+    /// convergence barriers at the reconvergence points; the scheduler picks
+    /// one PC group of a warp per issue.
+    Its,
+    /// Every thread is an independent scalar context on an array of simple
+    /// in-order cores per SM (see [`MimdConfig`]). No warps issue together.
+    Mimd,
+}
+
+impl ExecModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            ExecModel::Simt => "simt",
+            ExecModel::Its => "its",
+            ExecModel::Mimd => "mimd",
+        }
+    }
+}
+
+/// Independent thread scheduling parameters (`exec_model = "its"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ItsConfig {
+    /// Forward-progress guarantee: when the running threads of a warp take
+    /// this many backward branches while other threads of the warp wait at a
+    /// convergence barrier, the waiting threads are released to run on their
+    /// own (a yield). This is what lets an intra-warp spin lock complete.
+    pub yield_backedges: u32,
+}
+
+impl Default for ItsConfig {
+    fn default() -> Self {
+        ItsConfig { yield_backedges: 64 }
+    }
+}
+
+/// Thread selection of a MIMD core among its hardware thread contexts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MimdThreadPolicy {
+    /// Fine-grained multithreading: round robin over the ready threads,
+    /// starting after the thread that issued last.
+    #[default]
+    Rr,
+    /// Switch on stall: keep issuing from the same thread until it stalls,
+    /// then switch to the oldest ready thread.
+    Gto,
+}
+
+/// MIMD parameters (`exec_model = "mimd"`). Each SM becomes an array of
+/// `cores_per_sm` scalar in-order cores, each with `threads_per_core`
+/// hardware thread contexts and its own `issue_width` issue slots. The cores
+/// share the SM's pipelines (every SIMD lane becomes a scalar unit), L1,
+/// shared memory and barrier unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MimdConfig {
+    /// Scalar cores per SM (0 = one per ALU lane: `alu.units * alu.lanes`).
+    pub cores_per_sm: u32,
+    /// Thread contexts per core (0 = the SIMT thread capacity of the SM
+    /// spread over the cores: `max_warps_per_sm * warp_size / cores`).
+    pub threads_per_core: u32,
+    pub thread_policy: MimdThreadPolicy,
+    /// Memory requests are per thread, so nothing is coalesced across
+    /// threads by default (0). With N > 0, a global load or store to a sector
+    /// that another core of the SM requested (same kind) within the last N
+    /// cycles is merged into that request: no new transaction.
+    pub coalesce_window: u32,
+}
+
+impl Default for MimdConfig {
+    fn default() -> Self {
+        MimdConfig { cores_per_sm: 0, threads_per_core: 0, thread_policy: MimdThreadPolicy::Rr, coalesce_window: 0 }
+    }
+}
+
 /// A SIMD execution pipeline (one per scheduler partition, `units` total).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -98,6 +182,10 @@ pub struct GpuConfig {
     /// 2-4 threads for GPUs with 16 or more SMs, else sequential; 1 =
     /// sequential). Results are identical for every value.
     pub host_threads: u32,
+    /// Execution model: `simt` (default), `its` or `mimd`.
+    pub exec_model: ExecModel,
+    pub its: ItsConfig,
+    pub mimd: MimdConfig,
 }
 
 impl Default for GpuConfig {
@@ -201,6 +289,9 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         timeline_interval: 0,
         max_cycles: 0,
         host_threads: 0,
+        exec_model: ExecModel::Simt,
+        its: ItsConfig::default(),
+        mimd: MimdConfig::default(),
     };
     Some(match name {
         "edu-tiny" => GpuConfig {
@@ -281,6 +372,55 @@ impl GpuConfig {
         if !self.l1.line_bytes.is_power_of_two() || self.l1.line_bytes < self.sector_bytes {
             return e("l1.line_bytes must be a power of two >= sector_bytes");
         }
+        if self.exec_model == ExecModel::Its && self.its.yield_backedges == 0 {
+            return e("its.yield_backedges must be > 0");
+        }
+        if self.exec_model == ExecModel::Mimd {
+            let (cores, tpc) = self.mimd_shape();
+            if cores > 4096 || cores as u64 * tpc as u64 > 1 << 16 {
+                return e("mimd: at most 4096 cores and 65536 thread contexts per SM");
+            }
+        }
         Ok(())
+    }
+
+    /// MIMD cores per SM and thread contexts per core, with the automatic
+    /// defaults resolved.
+    pub fn mimd_shape(&self) -> (u32, u32) {
+        let cores = match self.mimd.cores_per_sm {
+            0 => (self.alu.units * self.alu.lanes).max(1),
+            n => n,
+        };
+        let tpc = match self.mimd.threads_per_core {
+            0 => (self.max_warps_per_sm * self.warp_size / cores).max(1),
+            n => n,
+        };
+        (cores, tpc)
+    }
+
+    /// The configuration the SM model actually simulates. SIMT and ITS use
+    /// this configuration unchanged. MIMD maps every thread onto a one-lane
+    /// "warp" (its own PC, scoreboard and issue slot), every scheduler onto a
+    /// core, and every SIMD lane of a pipeline onto a scalar unit, so the
+    /// arithmetic throughput of the SM is unchanged.
+    pub(crate) fn effective(&self) -> std::borrow::Cow<'_, GpuConfig> {
+        if self.exec_model != ExecModel::Mimd {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let (cores, tpc) = self.mimd_shape();
+        let scalar = |p: PipeConfig| PipeConfig { units: p.units * p.lanes, lanes: 1, latency: p.latency };
+        std::borrow::Cow::Owned(GpuConfig {
+            warp_size: 1,
+            schedulers_per_sm: cores,
+            max_warps_per_sm: cores * tpc,
+            scheduler: match self.mimd.thread_policy {
+                MimdThreadPolicy::Rr => SchedPolicy::Lrr,
+                MimdThreadPolicy::Gto => SchedPolicy::Gto,
+            },
+            alu: scalar(self.alu),
+            sfu: scalar(self.sfu),
+            ldst: scalar(self.ldst),
+            ..self.clone()
+        })
     }
 }

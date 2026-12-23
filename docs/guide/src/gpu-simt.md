@@ -326,8 +326,8 @@ Both paths run one after the other with half the lanes idle, so SIMD efficiency 
 | `divergence_demo` (branch) | 120 | 71.7% | 223 |
 | `parity_select` (predicated) | 48 | 100.0% | 161 |
 
-:::note A classic SIMT stack
-The simulated GPU uses a classic SIMT reconvergence stack, without the independent thread scheduling of recent NVIDIA GPUs. For well-structured kernels the results are the same; the difference only shows in code that relies on lanes of one warp making progress independently, such as spin locks between lanes.
+:::note SIMT, ITS and MIMD
+By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling of recent NVIDIA GPUs (per-thread PCs and convergence barriers), or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same; the timing and statistics differ, and code that relies on lanes of one warp making progress independently, such as spin locks between lanes, only completes under ITS and MIMD. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
 :::
 
 ## Warp shuffles and votes

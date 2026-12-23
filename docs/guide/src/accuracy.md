@@ -74,7 +74,7 @@ These are deliberate modelling choices. Keep them in mind when you interpret res
 | **System** | User-mode Linux emulation only: no operating system, devices, interrupts or virtual memory effects (no TLBs) |
 | **RISC-V floating point** | Arithmetic uses round-to-nearest-even; conversions honour every rounding mode. The inexact flag is set for conversions only |
 | **x86-64** | No x87, AVX/VEX, SSE3 and later, or 0F38/0F3A opcodes. The decode front end (instruction length, micro-op cache, macro-fusion) is reduced to width parameters |
-| **GPU** | Ideal instruction fetch, no constant cache, a classic SIMT stack without independent thread scheduling, and a single L2 with port contention but no interconnect model. Caches start cold at every launch |
+| **GPU** | Ideal instruction fetch, no constant cache, a classic SIMT stack by default (independent thread scheduling and MIMD execution are optional models, with simplified convergence barriers and collectives), and a single L2 with port contention but no interconnect model. Caches start cold at every launch |
 | **OpenCL** | A subset of OpenCL C 1.2: no `double`, 64-bit integer arithmetic, images or `printf`. See [OpenCL kernels](opencl.html#supported-opencl-c) |
 
 ## How simpipe compares

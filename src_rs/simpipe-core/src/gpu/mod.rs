@@ -34,12 +34,16 @@ pub mod spirv;
 pub mod stats;
 
 #[cfg(test)]
+mod exec_model_tests;
+#[cfg(test)]
 mod opencl_tests;
 #[cfg(test)]
 mod tests;
 
 pub use asm::{assemble, assemble_all, Kernel};
-pub use config::{preset, GpuConfig, PipeConfig, SchedPolicy, PRESETS};
+pub use config::{
+    preset, ExecModel, GpuConfig, ItsConfig, MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
+};
 pub use stats::{LaunchStats, StallBreakdown, TimelineSample, UnitMix};
 
 use crate::mem::GuestMemory;
@@ -189,16 +193,21 @@ impl Gpu {
     /// (blocks per SM, limiting resource, fraction of max warps).
     pub fn occupancy(&self, k: &Kernel, block: [u32; 3]) -> SimResult<(u32, String, f64)> {
         let tpb = block[0] * block[1] * block[2];
-        let (n, lim, _) = sm::occupancy(&self.cfg, k, tpb)?;
-        let wpb = tpb.div_ceil(self.cfg.warp_size);
-        Ok((n, lim.to_string(), (n * wpb) as f64 / self.cfg.max_warps_per_sm as f64))
+        let cfg = self.cfg.effective();
+        let (n, lim, _) = sm::occupancy(&cfg, k, tpb)?;
+        let wpb = tpb.div_ceil(cfg.warp_size);
+        Ok((n, lim.to_string(), (n * wpb) as f64 / cfg.max_warps_per_sm as f64))
     }
 
     /// Launch `k` on a `grid` of `block`-sized thread blocks. `params` are
     /// the kernel's 32-bit parameters (read with `ld.param rN, [index]`);
     /// pass device addresses as `addr as u32`. Caches start cold.
     pub fn launch(&mut self, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> SimResult<LaunchStats> {
-        let eng = sm::Engine::new(&self.cfg, k, params, grid, block, &mut self.mem, &self.allocations)?;
+        // MIMD simulates a derived configuration (see `GpuConfig::effective`);
+        // collectives still act on warps of the configured `warp_size`.
+        let cfg = self.cfg.effective();
+        let mut eng = sm::Engine::new(&cfg, k, params, grid, block, &mut self.mem, &self.allocations)?;
+        eng.set_logical_warp(self.cfg.warp_size);
         let stats = eng.run()?;
         self.last_stats = Some(stats.clone());
         Ok(stats)

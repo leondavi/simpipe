@@ -214,6 +214,10 @@ enum Cmd {
         /// Results do not depend on it.
         #[arg(short = 't', long)]
         threads: Option<u32>,
+        /// Execution model: simt, its or mimd (default: the preset's, simt).
+        /// `all` runs the kernel under each model and prints a comparison.
+        #[arg(short, long, value_name = "MODEL")]
+        model: Option<String>,
     },
     /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
     Opencl {
@@ -265,6 +269,104 @@ fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
         return Err(SimError::Config(format!("bad dimensions `{s}`")));
     }
     Ok([v[0], *v.get(1).unwrap_or(&1), *v.get(2).unwrap_or(&1)])
+}
+
+/// Allocate and initialize `--buffer TYPE:COUNT:INIT` buffers; returns
+/// (type, address, count) of each.
+fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usize)>, SimError> {
+    let mut bufs = vec![];
+    let mut rng = 0x1234_5678u32;
+    for b in specs {
+        let parts: Vec<&str> = b.split(':').collect();
+        if parts.len() != 3 {
+            return Err(SimError::Config(format!("--buffer expects TYPE:COUNT:INIT, got `{b}`")));
+        }
+        let n: usize = parts[1].parse().map_err(|_| SimError::Config("bad buffer count".into()))?;
+        let addr = dev.alloc(4 * n as u64);
+        let mut vals = vec![0u32; n];
+        for (i, v) in vals.iter_mut().enumerate() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            *v = match (parts[0], parts[2]) {
+                ("f32", "iota") => (i as f32).to_bits(),
+                ("f32", "ones") => 1.0f32.to_bits(),
+                ("f32", "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
+                (_, "iota") => i as u32,
+                (_, "ones") => 1,
+                (_, "rand") => rng % 1000,
+                (_, "zero") => 0,
+                ("f32", x) => x.parse::<f32>().map_err(|_| SimError::Config(format!("bad init `{x}`")))?.to_bits(),
+                (_, x) => x.parse::<i64>().map_err(|_| SimError::Config(format!("bad init `{x}`")))? as u32,
+            };
+        }
+        dev.write_u32s(addr, &vals);
+        bufs.push((parts[0].to_string(), addr, n));
+    }
+    Ok(bufs)
+}
+
+/// `--scalar` values: u32, or f32 with a decimal point.
+fn parse_scalars(scalars: &[String]) -> Result<Vec<u32>, SimError> {
+    scalars
+        .iter()
+        .map(|s| {
+            Ok(if s.contains('.') {
+                s.parse::<f32>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))?.to_bits()
+            } else {
+                s.parse::<i64>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))? as u32
+            })
+        })
+        .collect()
+}
+
+/// A row of the model comparison: label and how to format it.
+type StatRow = (&'static str, Box<dyn Fn(&gpu::LaunchStats) -> String>);
+
+/// Side-by-side statistics of one kernel under several execution models.
+fn gpu_model_table(rows: &[(gpu::LaunchStats, Vec<Vec<u32>>)]) -> String {
+    let pct = |v: f64| format!("{:.1}%", v * 100.0);
+    let lines: Vec<StatRow> = vec![
+        ("cycles", Box::new(|s| s.cycles.to_string())),
+        ("issue slots used", Box::new(|s| s.warp_insts.to_string())),
+        ("thread instructions", Box::new(|s| s.thread_insts.to_string())),
+        ("thread IPC", Box::new(|s| format!("{:.2}", s.thread_ipc))),
+        ("issue IPC", Box::new(|s| format!("{:.2}", s.ipc))),
+        ("issue-slot utilization", Box::new(move |s| pct(s.issue_utilization))),
+        ("issue units / SM", Box::new(|s| s.issue_units_per_sm.to_string())),
+        ("SIMD efficiency", Box::new(move |s| pct(s.simd_efficiency))),
+        ("divergent branches", Box::new(|s| s.divergent_branches.to_string())),
+        ("reconvergences (its)", Box::new(|s| s.reconvergences.to_string())),
+        ("yields (its)", Box::new(|s| s.its_yields.to_string())),
+        ("collectives (mimd)", Box::new(|s| s.collectives.to_string())),
+        ("global load transactions", Box::new(|s| s.global_load_transactions.to_string())),
+        ("global store transactions", Box::new(|s| s.global_store_transactions.to_string())),
+        ("coalescing efficiency", Box::new(move |s| pct(s.coalescing_efficiency))),
+        ("merged requests (mimd)", Box::new(|s| s.coalesce_merges.to_string())),
+        ("L1 accesses", Box::new(|s| s.l1.accesses.to_string())),
+        ("L1 hit rate", Box::new(move |s| pct(s.l1_hit_rate))),
+        ("memory stall slots", Box::new(move |s| pct(s.stalls.fractions()[2].1))),
+        ("barrier/sync stall slots", Box::new(move |s| pct(s.stalls.fractions()[4].1))),
+    ];
+    let mut out = format!("kernel {}  grid {:?} block {:?}\n\n", rows[0].0.kernel, rows[0].0.grid, rows[0].0.block);
+    out.push_str(&format!("{:<28}", "execution model"));
+    for (s, _) in rows {
+        out.push_str(&format!("{:>14}", s.exec_model));
+    }
+    out.push('\n');
+    for (name, f) in &lines {
+        out.push_str(&format!("{name:<28}"));
+        for (s, _) in rows {
+            out.push_str(&format!("{:>14}", f(s)));
+        }
+        out.push('\n');
+    }
+    let same = rows.iter().all(|r| r.1 == rows[0].1);
+    out.push_str(&format!(
+        "\nbuffers after the launch: {}\n",
+        if same { "identical under every model" } else { "DIFFER between models" }
+    ));
+    out
 }
 
 fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
@@ -514,7 +616,21 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Gpu { kernel, kernel_name, preset, set, grid, block, buffers, scalars, show, listing, json, threads } => {
+        Cmd::Gpu {
+            kernel,
+            kernel_name,
+            preset,
+            set,
+            grid,
+            block,
+            buffers,
+            scalars,
+            show,
+            listing,
+            json,
+            threads,
+            model,
+        } => {
             let mut gcfg =
                 gpu::preset(&preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
             if !set.is_empty() {
@@ -541,47 +657,38 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if listing {
                 println!("{}", k.disasm());
             }
+            let parse_model = |m: &str| -> Result<gpu::ExecModel, SimError> {
+                serde_json::from_value(serde_json::Value::String(m.into()))
+                    .map_err(|_| SimError::Config(format!("unknown execution model `{m}` (simt, its, mimd or all)")))
+            };
+            if model.as_deref() == Some("all") {
+                let mut rows = vec![];
+                for m in [gpu::ExecModel::Simt, gpu::ExecModel::Its, gpu::ExecModel::Mimd] {
+                    let mut c = gcfg.clone();
+                    c.exec_model = m;
+                    let mut dev = Gpu::new(c)?;
+                    let bufs = gpu_buffers(&mut dev, &buffers)?;
+                    let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
+                    params.extend(parse_scalars(&scalars)?);
+                    let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
+                    let mem: Vec<Vec<u32>> = bufs.iter().map(|b| dev.read_u32s(b.1, b.2)).collect();
+                    rows.push((st, mem));
+                }
+                print!("{}", gpu_model_table(&rows));
+                if let Some(p) = json {
+                    let all: Vec<&gpu::LaunchStats> = rows.iter().map(|r| &r.0).collect();
+                    std::fs::write(&p, serde_json::to_string_pretty(&all).unwrap())
+                        .map_err(|e| SimError::Other(e.to_string()))?;
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            if let Some(m) = &model {
+                gcfg.exec_model = parse_model(m)?;
+            }
             let mut dev = Gpu::new(gcfg)?;
-            let mut params = vec![];
-            let mut bufs = vec![];
-            let mut rng = 0x1234_5678u32;
-            for b in &buffers {
-                let parts: Vec<&str> = b.split(':').collect();
-                if parts.len() != 3 {
-                    return Err(SimError::Config(format!("--buffer expects TYPE:COUNT:INIT, got `{b}`")));
-                }
-                let n: usize = parts[1].parse().map_err(|_| SimError::Config("bad buffer count".into()))?;
-                let addr = dev.alloc(4 * n as u64);
-                let mut vals = vec![0u32; n];
-                for (i, v) in vals.iter_mut().enumerate() {
-                    rng ^= rng << 13;
-                    rng ^= rng >> 17;
-                    rng ^= rng << 5;
-                    *v = match (parts[0], parts[2]) {
-                        ("f32", "iota") => (i as f32).to_bits(),
-                        ("f32", "ones") => 1.0f32.to_bits(),
-                        ("f32", "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
-                        (_, "iota") => i as u32,
-                        (_, "ones") => 1,
-                        (_, "rand") => rng % 1000,
-                        (_, "zero") => 0,
-                        ("f32", x) => {
-                            x.parse::<f32>().map_err(|_| SimError::Config(format!("bad init `{x}`")))?.to_bits()
-                        }
-                        (_, x) => x.parse::<i64>().map_err(|_| SimError::Config(format!("bad init `{x}`")))? as u32,
-                    };
-                }
-                dev.write_u32s(addr, &vals);
-                params.push(addr as u32);
-                bufs.push((parts[0].to_string(), addr, n));
-            }
-            for s in &scalars {
-                params.push(if s.contains('.') {
-                    s.parse::<f32>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))?.to_bits()
-                } else {
-                    s.parse::<i64>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))? as u32
-                });
-            }
+            let bufs = gpu_buffers(&mut dev, &buffers)?;
+            let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
+            params.extend(parse_scalars(&scalars)?);
             let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
             println!("{}", st.summary());
             for (i, (ty, addr, n)) in bufs.iter().enumerate() {

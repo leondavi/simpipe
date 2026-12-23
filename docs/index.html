@@ -232,7 +232,7 @@
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
         <h3>Open SIMT GPU</h3>
         <p>An NVIDIA-like GPU for teaching and research that models no vendor product, so every parameter is visible.</p>
-        <ul class="feature__list"><li>SIMT stack with automatic reconvergence</li><li>LRR, GTO and two-level warp schedulers</li><li>Coalescing and shared-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
+        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>LRR, GTO and two-level warp schedulers</li><li>Coalescing and shared-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
@@ -769,7 +769,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <li><h3>Multi-core</h3><p>Cores run independent programs. Caches are not coherent, and shared memory between cores is not modelled.</p></li>
       <li><h3>RISC-V floating point</h3><p>Arithmetic uses round-to-nearest-even only; conversions honour every rounding mode. The inexact flag is set for conversions only.</p></li>
       <li><h3>x86-64</h3><p>No x87, AVX/VEX, SSE3+ or 0F38/0F3A opcodes. The decode front end (length, uop cache, macro-fusion) is reduced to width parameters.</p></li>
-      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack without independent thread scheduling, and a single-ported L2 without interconnect contention.</p></li>
+      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and a single-ported L2 without interconnect contention.</p></li>
     </ul>
   </div>
 </section>

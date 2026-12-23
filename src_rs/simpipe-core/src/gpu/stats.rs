@@ -73,6 +73,7 @@ pub struct UnitMix {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LaunchStats {
     pub kernel: String,
     pub grid: [u32; 3],
@@ -124,6 +125,37 @@ pub struct LaunchStats {
     pub l1_hit_rate: f64,
     pub l2_hit_rate: f64,
     pub timeline: Vec<TimelineSample>,
+    /// Execution model of the launch: `simt`, `its` or `mimd`. Under mimd
+    /// every "warp" above is one thread: `warp_insts` counts thread issue
+    /// slots and `warps_per_block` threads.
+    pub exec_model: String,
+    /// Thread instructions (active lanes with a true guard) per cycle.
+    pub thread_ipc: f64,
+    /// Fraction of all issue slots that issued an instruction (for mimd, the
+    /// thread-level utilization of the cores).
+    pub issue_utilization: f64,
+    /// Warp schedulers (simt, its) or cores (mimd) per SM.
+    pub issue_units_per_sm: u32,
+    /// Thread contexts per scheduler (simt, its) or core (mimd).
+    pub threads_per_issue_unit: u32,
+    /// Warp size of `%laneid`, `%warpsize` and warp collectives.
+    pub logical_warp_size: u32,
+    /// Issued warp instructions by number of active lanes (index 0 ..= warp
+    /// size). Under mimd every issue has exactly one lane.
+    pub lane_activity: Vec<u64>,
+    /// Issue-slot breakdown of every scheduler (simt, its) or core (mimd),
+    /// SM-major: `num_sms * issue_units_per_sm` entries.
+    pub scheduler_stalls: Vec<StallBreakdown>,
+    /// its: convergence barriers that released with all their threads
+    /// reconverged.
+    pub reconvergences: u64,
+    /// its: convergence barriers abandoned so that spinning threads cannot
+    /// starve the waiting ones (forward progress).
+    pub its_yields: u64,
+    /// mimd: warp collectives (`shfl`, `vote`) evaluated across threads.
+    pub collectives: u64,
+    /// mimd: global requests merged by `mimd.coalesce_window`.
+    pub coalesce_merges: u64,
 }
 
 impl LaunchStats {
@@ -142,6 +174,22 @@ impl LaunchStats {
             self.ipc,
             self.simd_efficiency * 100.0
         ));
+        match self.exec_model.as_str() {
+            "its" => s.push_str(&format!(
+                "model its  thread-IPC {:.2}  divergent branches {}  reconvergences {}  yields {}\n",
+                self.thread_ipc, self.divergent_branches, self.reconvergences, self.its_yields
+            )),
+            "mimd" => s.push_str(&format!(
+                "model mimd  {} cores x {} threads per SM  thread-IPC {:.2}  core utilization {:.1}%  collectives {}  merged requests {}\n",
+                self.issue_units_per_sm,
+                self.threads_per_issue_unit,
+                self.thread_ipc,
+                self.issue_utilization * 100.0,
+                self.collectives,
+                self.coalesce_merges
+            )),
+            _ => {}
+        }
         s.push_str(&format!(
             "occupancy achieved {:.1}% / theoretical {:.1}% (limited by {}, {} blocks/SM)\n",
             self.achieved_occupancy * 100.0,

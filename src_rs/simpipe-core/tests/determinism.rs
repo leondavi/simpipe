@@ -1,7 +1,7 @@
 //! Host parallelism must never change simulated results.
 
 use simpipe_core::config::preset;
-use simpipe_core::gpu::{self, Gpu, LaunchStats};
+use simpipe_core::gpu::{self, ExecModel, Gpu, LaunchStats};
 use simpipe_core::par::map_indexed;
 use simpipe_core::sim::{Program, Simulation};
 
@@ -18,6 +18,7 @@ fn lcg(seed: &mut u64) -> u32 {
 /// Launch `kernel` on a 16-SM GPU with `threads` host threads; returns the
 /// statistics (or error) and the contents of every buffer afterwards.
 fn launch(
+    model: ExecModel,
     kernel: &str,
     threads: u32,
     buffers: &[(usize, bool)],
@@ -27,6 +28,7 @@ fn launch(
 ) -> (Result<LaunchStats, String>, Vec<Vec<u32>>) {
     let mut cfg = gpu::preset("research-medium").unwrap();
     cfg.host_threads = threads;
+    cfg.exec_model = model;
     let mut g = Gpu::new(cfg).unwrap();
     let k = Gpu::assemble(&example(kernel)).unwrap();
     let mut seed = 7u64;
@@ -52,10 +54,70 @@ fn same_for_all_thread_counts(
     grid: [u32; 3],
     block: [u32; 3],
 ) {
-    let reference = launch(kernel, 1, buffers, scalars, grid, block);
+    same_for_all_thread_counts_in(ExecModel::Simt, kernel, buffers, scalars, grid, block);
+}
+
+fn same_for_all_thread_counts_in(
+    model: ExecModel,
+    kernel: &str,
+    buffers: &[(usize, bool)],
+    scalars: &[u32],
+    grid: [u32; 3],
+    block: [u32; 3],
+) {
+    let reference = launch(model, kernel, 1, buffers, scalars, grid, block);
     for threads in [2, 3, 8] {
-        let r = launch(kernel, threads, buffers, scalars, grid, block);
-        assert!(r == reference, "{kernel}: host_threads={threads} changed the results");
+        let r = launch(model, kernel, threads, buffers, scalars, grid, block);
+        assert!(r == reference, "{kernel} ({model:?}): host_threads={threads} changed the results");
+    }
+}
+
+#[test]
+fn gpu_its_and_mimd_are_independent_of_host_threads() {
+    for model in [ExecModel::Its, ExecModel::Mimd] {
+        let n = 64u32;
+        let nn = (n * n) as usize;
+        same_for_all_thread_counts_in(
+            model,
+            "gpu/matmul_tiled.simt",
+            &[(nn, true), (nn, true), (nn, false)],
+            &[n],
+            [n / 16, n / 16, 1],
+            [16, 16, 1],
+        );
+        same_for_all_thread_counts_in(
+            model,
+            "gpu/histogram_atomic.simt",
+            &[(8192, true), (16, false)],
+            &[8192, 16],
+            [32, 1, 1],
+            [256, 1, 1],
+        );
+        same_for_all_thread_counts_in(
+            model,
+            "gpu/reduce_shared.simt",
+            &[(8192, true), (32, false)],
+            &[8192],
+            [32, 1, 1],
+            [256, 1, 1],
+        );
+        same_for_all_thread_counts_in(
+            model,
+            "gpu/warp_shuffle_reduce.simt",
+            &[(8192, true), (1, false)],
+            &[8192],
+            [32, 1, 1],
+            [256, 1, 1],
+        );
+        // The divergence demo exercises convergence barriers (ITS).
+        same_for_all_thread_counts_in(
+            model,
+            "gpu/divergence_demo.simt",
+            &[(4096, false)],
+            &[],
+            [32, 1, 1],
+            [128, 1, 1],
+        );
     }
 }
 
@@ -99,6 +161,7 @@ fn gpu_reduction_is_independent_of_host_threads() {
 fn gpu_errors_are_independent_of_host_threads() {
     // The grid covers more elements than the buffers hold: some SM faults.
     let r = launch(
+        ExecModel::Simt,
         "gpu/vector_add.simt",
         1,
         &[(3000, true), (3000, true), (3000, false)],
