@@ -64,6 +64,7 @@ pub struct InOrderCore {
     op_mix: [u64; OpClass::COUNT],
     profile: Option<crate::mem::guest::FastMap<Addr, (u64, u64)>>,
     load_lat_acc: u64,
+    ready_scratch: Vec<bool>,
     pub last_commit: Cycle,
     pub done: bool,
 }
@@ -113,6 +114,7 @@ impl InOrderCore {
             op_mix: [0; OpClass::COUNT],
             profile: if profile { Some(Default::default()) } else { None },
             load_lat_acc: 0,
+            ready_scratch: Vec::new(),
             last_commit: 0,
             done: false,
             core_id,
@@ -156,7 +158,16 @@ impl InOrderCore {
 
     fn select_thread(&mut self, now: Cycle) -> Option<usize> {
         let n = self.threads.len();
-        let ready: Vec<bool> = (0..n).map(|t| self.head_ready(t, now)).collect();
+        let mut ready = std::mem::take(&mut self.ready_scratch);
+        ready.clear();
+        ready.extend((0..n).map(|t| self.head_ready(t, now)));
+        let pick = self.pick_thread(&ready);
+        self.ready_scratch = ready;
+        pick
+    }
+
+    fn pick_thread(&mut self, ready: &[bool]) -> Option<usize> {
+        let n = ready.len();
         if !ready.iter().any(|&r| r) {
             return None;
         }
