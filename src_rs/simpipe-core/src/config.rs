@@ -773,6 +773,21 @@ impl SimConfig {
         ] {
             need(v >= 1, format!("ooo.{k} must be >= 1"));
         }
+        // Structures allocated up front: beyond these sizes a typo would
+        // exhaust host memory (or take minutes to allocate) instead of
+        // failing with a message.
+        for (k, v) in [
+            ("ooo.rob_size", o.rob_size),
+            ("ooo.iq_size", o.iq_size),
+            ("ooo.lq_size", o.lq_size),
+            ("ooo.sq_size", o.sq_size),
+            ("ooo.store_buffer", o.store_buffer),
+            ("ooo.fetch_buffer", o.fetch_buffer),
+            ("inorder.fetch_queue", self.inorder.fetch_queue),
+            ("inorder.store_buffer", self.inorder.store_buffer),
+        ] {
+            need(v <= MAX_QUEUE, format!("{k} must be <= {MAX_QUEUE} (got {v})"));
+        }
         need(o.fetch_buffer >= o.fetch_width, "ooo.fetch_buffer must be >= ooo.fetch_width".into());
         need(o.rob_size >= o.rename_width.max(1), "ooo.rob_size must be >= ooo.rename_width".into());
         need(
@@ -822,6 +837,15 @@ impl SimConfig {
                 errs.push(format!("bpred.{k} must be in {lo}..={hi} (got {v})"));
             }
         }
+        for (k, v, hi) in [
+            ("btb_entries", b.btb_entries, 1 << 20),
+            ("btb_l0_entries", b.btb_l0_entries, 4096),
+            ("tage_max_history", b.tage_max_history, 1 << 16),
+        ] {
+            if v > hi {
+                errs.push(format!("bpred.{k} must be <= {hi} (got {v})"));
+            }
+        }
         if b.btb_entries < b.btb_assoc.max(1) {
             errs.push(format!("bpred.btb_entries must be >= bpred.btb_assoc (got {})", b.btb_entries));
         }
@@ -846,6 +870,9 @@ impl SimConfig {
         }
     }
 }
+
+/// Largest queue, buffer or window size accepted (entries).
+const MAX_QUEUE: u32 = 1 << 16;
 
 fn check_fus(path: &str, fus: &[FuPool], errs: &mut Vec<String>) {
     if fus.is_empty() {
@@ -1090,6 +1117,47 @@ mod tests {
             "cores must be <= 256",
         ] {
             assert!(e.contains(want), "missing `{want}` in: {e}");
+        }
+    }
+
+    #[test]
+    fn oversized_structures_are_rejected_before_allocation() {
+        // A BTB or ROB of 4e9 entries used to allocate (and initialise)
+        // hundreds of gigabytes instead of failing.
+        let mut c = SimConfig::default();
+        for k in [
+            "ooo.rob_size",
+            "ooo.iq_size",
+            "ooo.lq_size",
+            "ooo.sq_size",
+            "ooo.store_buffer",
+            "ooo.fetch_buffer",
+            "inorder.fetch_queue",
+            "inorder.store_buffer",
+            "bpred.btb_entries",
+            "bpred.btb_l0_entries",
+            "bpred.tage_max_history",
+        ] {
+            c.set(k, "4000000000").unwrap();
+        }
+        let e = c.validate().unwrap_err().to_string();
+        for want in [
+            "ooo.rob_size must be <= 65536",
+            "ooo.iq_size",
+            "ooo.lq_size",
+            "ooo.sq_size",
+            "ooo.store_buffer must be <= 65536",
+            "ooo.fetch_buffer must be <=",
+            "inorder.fetch_queue must be <=",
+            "inorder.store_buffer must be <=",
+            "bpred.btb_entries must be <= 1048576",
+            "bpred.btb_l0_entries must be <= 4096",
+            "bpred.tage_max_history must be <= 65536",
+        ] {
+            assert!(e.contains(want), "missing `{want}` in: {e}");
+        }
+        for p in PRESETS {
+            preset(p.0).unwrap().validate().unwrap();
         }
     }
 }
