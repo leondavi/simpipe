@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Vendor-neutral GPU terminology
+- Displayed text uses vendor-neutral, OpenCL-style names: Compute Unit (CU)
+  for the streaming multiprocessor, Sub-Group (SG) for the warp, Work-Group
+  (WG) for the thread block, and local memory for shared memory. Threads,
+  lanes, grids, registers and the L1/L2 keep their names.
+- The CLI launch summary, the `--model all` table, `simpipe presets`, error
+  messages, Python docstrings, the guides and the website use the new terms;
+  for example `SG-insts`, `limited by SGs, 4 WGs/CU` and `local bank conflicts`.
+- The `occupancy_limiter` statistic reports `SGs`, `WGs`, `registers` or
+  `local memory` (was `warps`, `blocks`, `registers`, `shared_memory`).
+- `simpipe gpu` accepts `--wg` as an alias of `--block` (the WG size), and
+  `simpipe-py gpu` does the same.
+- Unchanged for compatibility: configuration keys (`num_sms`, `warp_size`,
+  `max_warps_per_sm`, `max_blocks_per_sm`, `shared_mem_per_sm`, ...), JSON
+  statistic field names (`warp_insts`, `blocks_per_sm`, `shared_bank_conflicts`,
+  ...), Python attribute names, the `--grid`/`--block` flags and the `.simt`
+  syntax (`%warpid`, `%warpsize`, `%ctaid`, `%ntid`, `.shared`, `ld.shared`, ...).
+
 ## v0.1.1 (2026-12-24)
 
 ### Results and statistics

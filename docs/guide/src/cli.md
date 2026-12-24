@@ -260,7 +260,7 @@ indep:
 
 ## simpipe gpu
 
-Launch one kernel on the GPU model and print its statistics. The kernel can be SIMT assembly (`.simt`), OpenCL C (`.cl`) or SPIR-V (`.spv`).
+Launch one kernel on the GPU model and print its statistics. The kernel can be SIMT assembly (`.simt`), OpenCL C (`.cl`) or SPIR-V (`.spv`). A launch is a grid of **Work-Groups (WGs)**; each WG runs on one **Compute Unit (CU)**, in **Sub-Groups (SGs)** of `warp_size` threads.
 
 ```text
 simpipe gpu [OPTIONS] <KERNEL>
@@ -271,14 +271,14 @@ simpipe gpu [OPTIONS] <KERNEL>
 | `--kernel NAME` | the first kernel | Which kernel to run when the file defines several |
 | `-p, --preset NAME` | `edu-small` | GPU preset |
 | `-s, --set KEY=VALUE` | | Override a GPU parameter, for example `-s scheduler=lrr` or `-s l1.size_kb=64` |
-| `--grid X[,Y[,Z]]` | `1` | Grid size in blocks; `4,4` and `4x4` both work |
-| `--block X[,Y[,Z]]` | `32` | Block size in threads |
+| `--grid X[,Y[,Z]]` | `1` | Grid size in WGs; `4,4` and `4x4` both work |
+| `--block X[,Y[,Z]]`, `--wg` | `32` | WG size in threads |
 | `--buffer TYPE:COUNT:INIT` | | Allocate a buffer and pass its address. `TYPE` is `f32`, `u32` or `i32`; `INIT` is `zero`, `ones`, `iota`, `rand` or a number. Repeatable |
 | `--scalar VALUE` | | A scalar parameter: a `u32`, or an `f32` if it contains a decimal point. Repeatable |
 | `--show N` | 8 | Print the first N elements of each buffer after the launch |
 | `--listing` | | Print the kernel listing with reconvergence points first |
 | `--json FILE` | | Write the launch statistics as JSON (with `--model all`, a list with one entry per execution model) |
-| `-t, --threads N` | 0 | Host threads simulating the SMs: 0 chooses automatically, 1 is sequential. Results do not depend on it |
+| `-t, --threads N` | 0 | Host threads simulating the CUs: 0 chooses automatically, 1 is sequential. Results do not depend on it |
 | `-m, --model MODEL` | the preset's (`simt`) | Execution model: `simt`, `its` or `mimd`. `all` runs the kernel under each model and prints a side-by-side comparison table |
 
 :::warning Parameter order
@@ -291,10 +291,10 @@ simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
 ```
 
 ```output
-kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 998  warp-insts 608  IPC 0.609  SIMD eff 100.0%
-occupancy achieved 22.4% / theoretical 100.0% (limited by warps, 4 blocks/SM)
-global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
+cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
+occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
@@ -303,10 +303,10 @@ buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 ```
 
-Errors inside a kernel stop the launch with the kernel line, block and thread, for example an out-of-bounds store when the third buffer above has only 512 elements:
+Errors inside a kernel stop the launch with the kernel line, WG and thread, for example an out-of-bounds store when the third buffer above has only 512 elements:
 
 ```output
-simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002a00 [block (2,0,0) thread 0]
+simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002a00 [WG (2,0,0) thread 0]
 ```
 
 The [GPU programming guide](gpu-simt.html) explains every number in the summary.
@@ -344,10 +344,10 @@ CPU presets:
   ideal            Very wide OoO with perfect caches and predictor (limit studies)
 
 GPU presets:
-  edu-tiny         1 SMs, warp 8, 32 warps/SM, 1 schedulers/SM (Lrr)
-  edu-small        4 SMs, warp 32, 32 warps/SM, 2 schedulers/SM (Gto)
-  research-medium  16 SMs, warp 32, 64 warps/SM, 4 schedulers/SM (Gto)
-  research-large   80 SMs, warp 32, 64 warps/SM, 4 schedulers/SM (Gto)
+  edu-tiny         1 CUs, SG 8, 32 SGs/CU, 1 schedulers/CU (Lrr)
+  edu-small        4 CUs, SG 32, 32 SGs/CU, 2 schedulers/CU (Gto)
+  research-medium  16 CUs, SG 32, 64 SGs/CU, 4 schedulers/CU (Gto)
+  research-large   80 CUs, SG 32, 64 SGs/CU, 4 schedulers/CU (Gto)
 ```
 
 ## simpipe config

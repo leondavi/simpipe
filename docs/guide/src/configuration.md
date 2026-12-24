@@ -152,4 +152,4 @@ GPU presets are separate: `edu-tiny`, `edu-small` (the default), `research-mediu
 
 {{gpu-config-tables}}
 
-The [GPU programming guide](gpu-simt.html#occupancy-and-its-limiter) explains how the occupancy limits (`max_warps_per_sm`, `max_blocks_per_sm`, `regs_per_sm`, `shared_mem_per_sm`) interact.
+The [GPU programming guide](gpu-simt.html#occupancy-and-its-limiter) explains how the occupancy limits interact: `max_warps_per_sm` caps the Sub-Groups (SGs) per Compute Unit (CU), `max_blocks_per_sm` the Work-Groups (WGs) per CU, and `regs_per_sm` and `shared_mem_per_sm` the registers and local memory per CU.

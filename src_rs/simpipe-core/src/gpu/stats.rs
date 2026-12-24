@@ -105,7 +105,8 @@ pub struct LaunchStats {
     /// Average resident warps per active SM cycle / max warps per SM.
     pub achieved_occupancy: f64,
     pub theoretical_occupancy: f64,
-    /// Resource that limits blocks per SM: warps, blocks, registers, shared_memory.
+    /// Resource that limits WGs per CU: `SGs`, `WGs`, `registers` or
+    /// `local memory`.
     pub occupancy_limiter: String,
     pub blocks_per_sm: u32,
     pub warps_per_block: u32,
@@ -186,9 +187,9 @@ impl LaunchStats {
     /// Short human-readable report.
     pub fn summary(&self) -> String {
         let mut s = String::new();
-        s.push_str(&format!("kernel {}  grid {:?} block {:?}\n", self.kernel, self.grid, self.block));
+        s.push_str(&format!("kernel {}  grid {:?} WG {:?}\n", self.kernel, self.grid, self.block));
         s.push_str(&format!(
-            "cycles {}  warp-insts {}  IPC {:.3}  SIMD eff {:.1}%\n",
+            "cycles {}  SG-insts {}  IPC {:.3}  SIMD eff {:.1}%\n",
             self.cycles,
             self.warp_insts,
             self.ipc,
@@ -200,7 +201,7 @@ impl LaunchStats {
                 self.thread_ipc, self.divergent_branches, self.reconvergences, self.its_yields
             )),
             "mimd" => s.push_str(&format!(
-                "model mimd  {} cores x {} threads per SM  thread-IPC {:.2}  core utilization {:.1}%  collectives {}  merged requests {}\n",
+                "model mimd  {} cores x {} threads per CU  thread-IPC {:.2}  core utilization {:.1}%  collectives {}  merged requests {}\n",
                 self.issue_units_per_sm,
                 self.threads_per_issue_unit,
                 self.thread_ipc,
@@ -211,14 +212,14 @@ impl LaunchStats {
             _ => {}
         }
         s.push_str(&format!(
-            "occupancy achieved {:.1}% / theoretical {:.1}% (limited by {}, {} blocks/SM)\n",
+            "occupancy achieved {:.1}% / theoretical {:.1}% (limited by {}, {} WGs/CU)\n",
             self.achieved_occupancy * 100.0,
             self.theoretical_occupancy * 100.0,
             self.occupancy_limiter,
             self.blocks_per_sm
         ));
         s.push_str(&format!(
-            "global ld/st {}/{}  transactions {}/{}  coalescing {:.1}%  shared bank conflicts {}\n",
+            "global ld/st {}/{}  transactions {}/{}  coalescing {:.1}%  local bank conflicts {}\n",
             self.global_load_insts,
             self.global_store_insts,
             self.global_load_transactions,

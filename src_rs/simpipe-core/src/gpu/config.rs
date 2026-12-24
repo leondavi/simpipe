@@ -404,7 +404,7 @@ impl GpuConfig {
         // Upper bounds keep the per-SM state (allocated up front) and the
         // derived MIMD shape within reason and free of overflow.
         if self.num_sms > 4096 || self.schedulers_per_sm > 4096 || self.max_warps_per_sm > 1 << 16 {
-            return e("at most 4096 SMs, 4096 schedulers and 65536 warps per SM");
+            return e("at most 4096 CUs, 4096 schedulers and 65536 SGs per CU");
         }
         for (n, p) in [("alu", &self.alu), ("sfu", &self.sfu), ("ldst", &self.ldst)] {
             if p.units == 0 || p.lanes == 0 || p.units > 4096 || p.lanes > 4096 {
@@ -426,7 +426,7 @@ impl GpuConfig {
         if self.exec_model == ExecModel::Mimd {
             let (cores, tpc) = self.mimd_shape();
             if cores > 4096 || cores as u64 * tpc as u64 > 1 << 16 {
-                return e("mimd: at most 4096 cores and 65536 thread contexts per SM");
+                return e("mimd: at most 4096 cores and 65536 thread contexts per CU");
             }
         }
         Ok(())

@@ -54,9 +54,9 @@ to use. It also lets you see exactly what the machine is doing.
   - Cache, DRAM and branch-predictor statistics, plus time series.
 - **Three interfaces.** A CLI for batch work, a Python package for notebooks
   and design-space exploration, and a desktop GUI for teaching and debugging.
-- **CPU and GPU.** An open, NVIDIA-*like* SIMT GPU with its own ISA, automatic
-  reconvergence, warp schedulers, coalescing, bank conflicts and occupancy
-  limits, documented for students.
+- **CPU and GPU.** An open SIMT GPU in the style of contemporary GPUs, with
+  its own ISA, automatic reconvergence, Sub-Group (SG) schedulers, coalescing,
+  bank conflicts and occupancy limits, documented for students.
 
 ### Who it is for
 
@@ -106,7 +106,7 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 | **Memory** | Multi-level caches (LRU, tree-PLRU, SRRIP, random), MSHRs with hit-under-miss, next-line and stride prefetchers with late-prefetch accounting, write-allocate, write-validate or no-allocate policies, private L1/L2 and shared L3 |
 | **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh; open, closed or timeout page policy; linear, bank-hash or wide address mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
 | **ISAs** | RISC-V RV64GC + Zba, Zbb, Zicond (built-in assembler and disassembler); x86-64 integer + SSE/SSE2 + x87 with micro-op cracking, a stack engine and macro-fusion; the open SIMT GPU ISA; legacy gem5 traces |
-| **GPU** | SMs with LRR, GTO or two-level warp schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, shared-memory bank conflicts, L2 atomics, barriers, occupancy-driven block dispatch |
+| **GPU** | Compute Units (CUs) with LRR, GTO or two-level Sub-Group (SG) schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, local-memory bank conflicts, L2 atomics, barriers, occupancy-driven Work-Group (WG) dispatch; OpenCL terms throughout (work-group = WG, sub-group = SG, work-item = thread, `__local` = local memory) |
 | **Analysis** | Top-down breakdown, dispatch-stall reasons, ROB/IQ occupancy, per-PC cycle profiles, time series, Kanata logs for [Konata](https://github.com/shioyadan/Konata), JSON statistics |
 | **Methodology** | Deterministic Linux user-mode emulation with a read-only guest file system (`--file`, `--mount`), warm-up, fast-forward, region-of-interest markers, SMARTS statistical sampling with confidence intervals, multi-core multi-programmed runs |
 
@@ -119,7 +119,7 @@ These programs work straight away, with no compiler needed.
 | [`examples/bin/riscv`](examples/bin/riscv), [`examples/bin/x86`](examples/bin/x86) | Prebuilt CoreMark, Dhrystone 2.1 and 17 Embench-IoT benchmarks for both ISAs. Every program checks its own result; see [`examples/third_party`](examples/third_party/README.md) for sources and licenses. |
 | [`examples/riscv`](examples/riscv) | Assembly teaching demos: `dep_chain.s` (ILP), `branchy.s` (prediction), `pointer_chase.s` (memory latency), `mlp.s` (memory-level parallelism), `store_forward.s` (memory disambiguation), `hello.s`; plus C programs and a build script |
 | [`examples/x86`](examples/x86) | Freestanding and libc x86-64 C programs |
-| [`examples/gpu`](examples/gpu) | Eight commented SIMT kernels (vector add, SAXPY, reductions, tiled matmul, atomics, divergence, warp shuffles) and the ISA reference |
+| [`examples/gpu`](examples/gpu) | Eight commented SIMT kernels (vector add, SAXPY, reductions, tiled matmul, atomics, divergence, SG shuffles) and the ISA reference |
 | [`examples/configs`](examples/configs) | Configuration files: a big core, a teaching pipeline, a 4-thread barrel processor |
 | [`examples/python`](examples/python) | Quick start, parallel ROB-size sweep, GPU scheduler comparison, GPU execution models (SIMT / ITS / MIMD), legacy regression |
 
@@ -225,7 +225,7 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null -s bpred.kind=
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/how-it-works-dark.svg">
-    <img alt="How simpipe works: programs (RISC-V or x86-64 ELF, assembly, gem5 traces) enter functional frontends that execute them exactly and stream correct-path micro-ops to in-order multithreaded or out-of-order timing models with branch prediction, backed by an L1, L2, L3 and DRAM memory hierarchy. A separate GPU path runs SIMT assembly or OpenCL kernels on streaming multiprocessors (SIMT, ITS or MIMD) with their own memory. Both produce deterministic statistics, pipeline views and results for the CLI, Python API and GUI." src="docs/assets/figures/how-it-works-light.svg" width="100%">
+    <img alt="How simpipe works: programs (RISC-V or x86-64 ELF, assembly, gem5 traces) enter functional frontends that execute them exactly and stream correct-path micro-ops to in-order multithreaded or out-of-order timing models with branch prediction, backed by an L1, L2, L3 and DRAM memory hierarchy. A separate GPU path runs SIMT assembly or OpenCL kernels on compute units (SIMT, ITS or MIMD) with their own memory. Both produce deterministic statistics, pipeline views and results for the CLI, Python API and GUI." src="docs/assets/figures/how-it-works-light.svg" width="100%">
   </picture>
 </p>
 
@@ -257,14 +257,14 @@ bit-identical for any thread count, and the test suite checks it.
 |---|---|---|
 | Design-space sweeps and batches | `simpipe sweep a.elf b.elf --param k=v1,v2 -j N` | one simulation per thread; `-j` defaults to all cores |
 | Python sweeps | `sp.sweep(..., jobs=N)` | thread pool; `run`, `step`, `run_sampled` and GPU `launch` release the GIL |
-| One GPU launch | `simpipe gpu ... -t N`, `-s host_threads=N`, `GpuConfig.host_threads` | SMs simulated in parallel every cycle; `0` (default) uses 2-4 threads on GPUs with 16+ SMs, `1` is sequential |
+| One GPU launch | `simpipe gpu ... -t N`, `-s host_threads=N`, `GpuConfig.host_threads` | CUs simulated in parallel every cycle; `0` (default) uses 2-4 threads on GPUs with 16+ CUs, `1` is sequential |
 | One CPU simulation | | single host thread (see below) |
 
-How the GPU stays exact: during a cycle an SM only touches its own state.
+How the GPU stays exact: during a cycle a CU only touches its own state.
 Global loads, stores and atomics are recorded, and after the cycle they are
-applied SM by SM in issue order (functional effect, then L1/L2/DRAM timing),
+applied CU by CU in issue order (functional effect, then L1/L2/DRAM timing),
 which is the order a sequential simulation uses. Each host thread keeps the
-same SMs for cache locality and takes over unfinished SMs from slower
+same CUs for cache locality and takes over unfinished CUs from slower
 threads.
 
 What does not run in parallel, and why:
@@ -304,16 +304,16 @@ with refresh, the calibrated cores), so the gains are net of that extra work:
 | GPU `matmul_tiled` 256x256, `research-large` | 1.04 s | 0.50 s | 2.1x |
 
 Host threads for one GPU launch (same machine): `matmul_tiled` on
-`research-medium` (16 SMs) 1.43 s with 1 thread, 0.86 s with 2; on
-`research-large` (80 SMs) 1.18 s with 1 thread, 0.47 s with 4. Beyond about
-4 threads the sequential part (memory system, block dispatch) dominates, and
+`research-medium` (16 CUs) 1.43 s with 1 thread, 0.86 s with 2; on
+`research-large` (80 CUs) 1.18 s with 1 thread, 0.47 s with 4. Beyond about
+4 threads the sequential part (memory system, WG dispatch) dominates, and
 the extra threads land on efficiency cores: 8 threads take 0.74 s.
 A sweep of 16 runs (CoreMark, Dhrystone, `embench-wikisort` and
 `embench-crc32` for RISC-V, each at 4 ROB sizes) takes 4.5 s with `-j 1`,
 2.4 s with `-j 2`, 1.5 s with `-j 4` and 1.1 s with `-j 8`.
 
 `scripts/bench.sh [path/to/simpipe]` prints host time and simulation rate
-(KIPS, MIPS or warp instructions per second) for a fixed set of CPU and GPU
+(KIPS, MIPS or SG instructions per second) for a fixed set of CPU and GPU
 workloads, to track speed across versions.
 
 ## Accuracy and validation
@@ -348,7 +348,7 @@ The GPU suite checks:
 
 - SIMD efficiency in closed form under divergence;
 - bank conflicts of 0, 2 and 62 for strides 1, 2 and 32;
-- coalescing: 4 sectors for a coalesced warp vs 32 for a strided one;
+- coalescing: 4 sectors for a coalesced SG vs 32 for a strided one;
 - DRAM traffic equal to the analytic minimum;
 - atomic serialization;
 - bit-exact kernel results.
@@ -406,7 +406,8 @@ simpipe complements established simulators rather than replacing them:
   higher complexity and lower speed.
 - **ChampSim** and **Sniper** are trace-driven or interval-based and suited to
   large studies.
-- **GPGPU-Sim** and **Accel-Sim** model real NVIDIA GPUs and run CUDA.
+- **GPGPU-Sim** and **Accel-Sim** model existing commercial GPUs in detail
+  and run CUDA programs.
 
 simpipe sits between them. It is execution-driven and cycle-level, but small,
 fast and easy to modify. Its GPU is open and documented instead of

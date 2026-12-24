@@ -375,10 +375,10 @@ fn occupancy_limits() {
     assert_eq!((n, lim.as_str()), (2, "registers"));
     assert!((occ - 0.5).abs() < 1e-9);
     let k2 = Gpu::assemble(".shared 40000\nmov r0, 1\n").unwrap();
-    assert_eq!(g.occupancy(&k2, [64, 1, 1]).unwrap().1, "shared_memory");
+    assert_eq!(g.occupancy(&k2, [64, 1, 1]).unwrap().1, "local memory");
     let k3 = Gpu::assemble("mov r0, 1\n").unwrap();
     let s = g.launch(&k3, [64, 1, 1], [1024, 1, 1], &[]).unwrap();
-    assert_eq!(s.occupancy_limiter, "warps");
+    assert_eq!(s.occupancy_limiter, "SGs");
     assert!(g.launch(&k3, [1, 1, 1], [4096, 1, 1], &[]).is_err());
 }
 
@@ -749,13 +749,13 @@ fn occupancy_matches_analytic_minimum() {
     // Resident blocks = min(warp slots, block slots, registers, shared
     // memory); the highest warp slot any block uses confirms the limit.
     for (p, regs, shared, tpb, lim) in [
-        ("edu-small", 8u32, 0u32, 256u32, "warps"),
+        ("edu-small", 8u32, 0u32, 256u32, "SGs"),
         ("edu-small", 64, 0, 256, "registers"),
-        ("edu-small", 8, 40000, 64, "shared_memory"),
-        ("edu-small", 8, 10000, 96, "shared_memory"),
-        ("edu-small", 8, 0, 64, "blocks"),
+        ("edu-small", 8, 40000, 64, "local memory"),
+        ("edu-small", 8, 10000, 96, "local memory"),
+        ("edu-small", 8, 0, 64, "WGs"),
         ("research-medium", 100, 20000, 192, "registers"),
-        ("edu-tiny", 16, 0, 24, "blocks"),
+        ("edu-tiny", 16, 0, 24, "WGs"),
     ] {
         let mut g = gpu(p);
         let c = g.cfg.clone();
@@ -1699,7 +1699,7 @@ fn narrow_loads_and_stores_extend_and_preserve_neighbours() {
         let r = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]);
         assert_eq!(r.is_ok(), ok, "{ld}: {r:?}");
         if !ok {
-            assert!(r.unwrap_err().to_string().contains("out-of-bounds shared"));
+            assert!(r.unwrap_err().to_string().contains("out-of-bounds local-memory"));
         }
     }
 }

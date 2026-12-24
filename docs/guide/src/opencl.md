@@ -98,10 +98,10 @@ simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
 ```
 
 ```text
-kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 965  warp-insts 480  IPC 0.497  SIMD eff 100.0%
-occupancy achieved 22.5% / theoretical 100.0% (limited by warps, 4 blocks/SM)
-global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
+cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
+occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
 issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
 
@@ -112,7 +112,7 @@ buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 
 `buffer 2` holds `a + b`. The output has the same form as for `.simt` kernels: cycles, IPC, SIMD efficiency, occupancy and its limiter, coalescing, cache statistics, the issue-slot breakdown and the first elements of each buffer. The [GPU guide](gpu-simt.html) explains every number.
 
-In OpenCL terms, `--grid` is the number of **work-groups** and `--block` the **work-group size** (the local size); the global size is their product.
+simpipe uses OpenCL's names for the execution hierarchy. `--grid` is the number of **Work-Groups (WGs)** and `--block` (or `--wg`) the **WG size** (the local size); the global size is their product. Each **work-item** is a simpipe thread, the threads of a WG run in **Sub-Groups (SGs)** of `warp_size` lanes, each WG runs on one **Compute Unit (CU)**, and its `__local` arrays live in the CU's **local memory**.
 
 ## Seeing the generated SIMT
 
@@ -244,7 +244,7 @@ Both run on the same GPU model and produce the same statistics. Choose by what y
 
 | Use `.simt` when | Use OpenCL C when |
 |---|---|
-| You are learning how a GPU executes: warps, predicates, the SIMT stack | You want to write kernels quickly, in a familiar C-like language |
+| You are learning how a GPU executes: SGs, predicates, the SIMT stack | You want to write kernels quickly, in a familiar C-like language |
 | You want exact control over every instruction and register | You want to run existing OpenCL kernels, or compare against code written for other GPUs |
 | You are studying an instruction-level effect (bank conflicts, a shuffle pattern) | You are teaching parallel algorithms rather than assembly |
 | You want the smallest, most readable listing for a lecture slide | You want the compiler to handle address arithmetic and loops |

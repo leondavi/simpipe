@@ -127,9 +127,9 @@ Because simpipe is functional-first: the program executes exactly, independent o
 
 ## GPU
 
-### "out-of-bounds global access at 0x... [block (x,y,z) thread t]"
+### "out-of-bounds global access at 0x... [WG (x,y,z) thread t]"
 
-A thread accessed memory outside every allocated buffer. Buffers are separated by unmapped guard bytes, so running just past the end of one buffer is reported here too instead of silently writing into the next. Check the bounds test against `n` and the buffer sizes on the command line. The message names the kernel line, block and thread.
+A thread accessed memory outside every allocated buffer. Buffers are separated by unmapped guard bytes, so running just past the end of one buffer is reported here too instead of silently writing into the next. Check the bounds test against `n` and the buffer sizes on the command line. The message names the kernel line, the Work-Group (WG) and the thread. An access past the end of the WG's local memory (the kernel's `.shared` size) is reported the same way, as an `out-of-bounds local-memory access`.
 
 ### My kernel parameters arrive in the wrong order
 

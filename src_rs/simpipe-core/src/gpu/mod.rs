@@ -226,7 +226,9 @@ impl Gpu {
     pub fn occupancy(&self, k: &Kernel, block: [u32; 3]) -> SimResult<(u32, String, f64)> {
         let tpb = block.iter().map(|&d| d as u64).product::<u64>();
         if tpb == 0 || tpb > 4096 {
-            return Err(SimError::Config("block dimensions must be >= 1 and at most 4096 threads in all".into()));
+            return Err(SimError::Config(
+                "work-group (WG) dimensions must be >= 1 and at most 4096 threads in all".into(),
+            ));
         }
         let tpb = tpb as u32;
         let cfg = self.cfg.effective();

@@ -5,7 +5,7 @@
 #   scripts/bench.sh [path/to/simpipe] [repeats]
 #
 # CPU rows report simulated kilo-instructions per host second (KIPS; MIPS for
-# the functional `exec` row), GPU rows thousands of warp instructions per
+# the functional `exec` row), GPU rows thousands of Sub-Group (SG) instructions per
 # second. Each row is the best of `repeats` runs (default 3).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -52,7 +52,7 @@ for w in "${WORKLOADS[@]}"; do
   case $metric in
     cpu) insts=$(grep -o 'insts=[0-9]*' <<<"$out" | head -1 | cut -d= -f2); rate=$(perl -e "printf '%.0f KIPS', ${insts:-0} / $best / 1000") ;;
     exec) rate=$(grep -o '([0-9.]* MIPS)' <<<"$out" | tr -d '()') ;;
-    gpu) wi=$(grep -o 'warp-insts [0-9]*' <<<"$out" | head -1 | awk '{print $2}'); rate=$(perl -e "printf '%.0f kWI/s', ${wi:-0} / $best / 1000") ;;
+    gpu) wi=$(grep -oE '(SG|warp)-insts [0-9]*' <<<"$out" | head -1 | awk '{print $2}'); rate=$(perl -e "printf '%.0f kSGI/s', ${wi:-0} / $best / 1000") ;;
   esac
   printf "%-36s %10s %12s\n" "$name" "$best" "$rate"
 done

@@ -162,37 +162,39 @@ DRAM is organized in banks, each with one open **row** (page). An access to the 
 ## GPU statistics
 
 ```output
-kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 998  warp-insts 608  IPC 0.609  SIMD eff 100.0%
-occupancy achieved 22.4% / theoretical 100.0% (limited by warps, 4 blocks/SM)
-global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
+kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
+cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
+occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 ```
 
-### IPC and warp instructions
+The GPU runs threads in **Sub-Groups (SGs)** of `warp_size` lanes, groups them into **Work-Groups (WGs)** (the `--block` size), and places each WG on one **Compute Unit (CU)**. `grid` and `WG` in the first line are the launch dimensions.
 
-GPU **IPC** counts *warp* instructions per cycle for the whole GPU (all SMs). `warp-insts` counts each instruction once per warp; `thread_insts` in the JSON counts each active lane.
+### IPC and SG instructions
+
+GPU **IPC** counts *SG* instructions per cycle for the whole GPU (all CUs). `SG-insts` counts each instruction once per SG (`warp_insts` in the JSON); `thread_insts` counts each active lane.
 
 ### SIMD efficiency
 
-The average fraction of a warp's lanes that are active when it issues an instruction. 100% means no divergence and full warps. It drops when lanes of a warp take different branch paths (the warp runs both paths with some lanes masked), and when a block size is not a multiple of the warp size. `divergent_branches` counts branches where the lanes disagreed.
+The average fraction of an SG's lanes that are active when it issues an instruction. 100% means no divergence and full SGs. It drops when lanes of an SG take different branch paths (the SG runs both paths with some lanes masked), and when the WG size is not a multiple of the SG size. `divergent_branches` counts branches where the lanes disagreed.
 
 ### Occupancy
 
-**Theoretical occupancy** is the number of warps that can be resident on an SM, as a fraction of `max_warps_per_sm`, given the kernel's registers, shared memory and block size. The resource that runs out first is the **limiter**: `warps`, `blocks`, `registers` or `shared_memory`. **Achieved occupancy** is the average number of warps actually resident during the run; it is lower when the grid is too small to fill every SM (as in this 4-block launch on 4 SMs) or when blocks finish at different times. More resident warps give the scheduler more chances to hide latency. See [occupancy and its limiter](gpu-simt.html#occupancy-and-its-limiter).
+**Theoretical occupancy** is the number of SGs that can be resident on a CU, as a fraction of `max_warps_per_sm` (the SG slots per CU), given the kernel's registers, local memory and WG size. The resource that runs out first is the **limiter**: `SGs`, `WGs`, `registers` or `local memory`. **Achieved occupancy** is the average number of SGs actually resident during the run; it is lower when the grid is too small to fill every CU (as in this 4-WG launch on 4 CUs) or when WGs finish at different times. More resident SGs give the scheduler more chances to hide latency. See [occupancy and its limiter](gpu-simt.html#occupancy-and-its-limiter).
 
 ### Coalescing
 
-When a warp executes a global load or store, simpipe groups the active lanes' addresses into 32-byte sectors. **Transactions** counts sectors moved. **Coalescing efficiency** is the bytes the lanes requested divided by the bytes transferred:
+When an SG executes a global load or store, simpipe groups the active lanes' addresses into 32-byte sectors. **Transactions** counts sectors moved. **Coalescing efficiency** is the bytes the lanes requested divided by the bytes transferred:
 
-- 100%: consecutive lanes touch consecutive words, and a warp of 32 lanes reading `f32` values moves exactly 4 sectors (128 bytes).
+- 100%: consecutive lanes touch consecutive words, and an SG of 32 lanes reading `f32` values moves exactly 4 sectors (128 bytes).
 - 12.5%: a stride of 128 bytes or more between lanes, so every lane needs its own 32-byte sector to use 4 bytes of it.
 - Above 100%: several lanes read the *same* word (a broadcast). The data is transferred once but requested by every lane. `matmul_naive.simt`, where all lanes of a row read the same element of A, reports 198.5%.
 
-### Shared-memory bank conflicts
+### Local-memory bank conflicts
 
-Shared memory is split into `shared_banks` banks (32 by default) of 4 bytes. Lanes that access different words in the same bank are serialized. `shared bank conflicts` counts the extra cycles. A stride of one word is conflict-free; a stride of 32 words puts every lane in the same bank. Lanes reading the *same* word get a free broadcast.
+Local memory (the per-WG scratchpad that OpenCL calls `__local`) is split into `shared_banks` banks (32 by default) of 4 bytes. Lanes that access different words in the same bank are serialized. `local bank conflicts` (`shared_bank_conflicts` in the JSON) counts the extra cycles. A stride of one word is conflict-free; a stride of 32 words puts every lane in the same bank. Lanes reading the *same* word get a free broadcast.
 
 ### Issue slots
 
@@ -201,13 +203,13 @@ Each scheduler, each cycle, either issues an instruction or records why it could
 | Reason | Meaning |
 |---|---|
 | **issued** | An instruction was issued |
-| **scoreboard** | The warps' next instructions wait for results of earlier ones (data dependencies) |
-| **memory** | Warps wait for global memory (loads in flight, atomics) |
+| **scoreboard** | The SGs' next instructions wait for results of earlier ones (data dependencies) |
+| **memory** | SGs wait for global memory (loads in flight, atomics) |
 | **pipeline** | The functional unit (ALU, SFU or LDST) was busy |
-| **mem_throttle** | The next instruction is a memory access and the SM's load/store unit is held by an earlier request waiting for a free L1 MSHR or cache port (memory back-pressure) |
-| **barrier** | Warps wait at `bar.sync` for the rest of their block |
-| **idle** | No warp was resident on this scheduler |
-| **drained** | The scheduler's warps have finished while others are still running |
+| **mem_throttle** | The next instruction is a memory access and the CU's load/store unit is held by an earlier request waiting for a free L1 MSHR or cache port (memory back-pressure) |
+| **barrier** | SGs wait at `bar.sync` for the rest of their WG |
+| **idle** | No SG was resident on this scheduler |
+| **drained** | The scheduler's SGs have finished while others are still running |
 
 `vector_add` spends 60% of its slots waiting for memory and issues in fewer than 8%: it is a memory-bound kernel, as expected for one addition per 12 bytes moved. The [GPU guide](gpu-simt.html#profiling-with-the-gpu-dashboard) works through examples.
 

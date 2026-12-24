@@ -346,17 +346,17 @@ pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> 
         )));
     }
     let mut limits: Vec<(u32, &'static str)> = vec![
-        (cfg.max_warps_per_sm / wpb.max(1), "warps"),
-        (cfg.max_blocks_per_sm, "blocks"),
+        (cfg.max_warps_per_sm / wpb.max(1), "SGs"),
+        (cfg.max_blocks_per_sm, "WGs"),
         ((cfg.regs_per_sm as u64 / (regs * wpb as u64 * ws as u64).max(1)) as u32, "registers"),
     ];
     if let Some(n) = cfg.shared_mem_per_sm.checked_div(k.shared_bytes) {
-        limits.push((n, "shared_memory"));
+        limits.push((n, "local memory"));
     }
     let (n, lim) = limits.iter().copied().min_by_key(|(n, _)| *n).unwrap();
     if n == 0 {
         return Err(SimError::Config(format!(
-            "a block of {threads_per_block} threads does not fit on an SM (limited by {lim})"
+            "a work-group (WG) of {threads_per_block} threads does not fit on a CU (limited by {lim})"
         )));
     }
     Ok((n, lim, regs as u32))
@@ -728,7 +728,7 @@ impl<'a> Engine<'a> {
             "a MIMD launch simulates `GpuConfig::effective()`"
         );
         if grid.contains(&0) || block.contains(&0) {
-            return Err(SimError::Config("grid and block dimensions must be >= 1".into()));
+            return Err(SimError::Config("grid and work-group (WG) dimensions must be >= 1".into()));
         }
         if (params.len() as u32) < k.params_used {
             return Err(SimError::Config(format!(
@@ -741,7 +741,7 @@ impl<'a> Engine<'a> {
         let tpb64 = block[0] as u64 * block[1] as u64 * block[2] as u64;
         let total64 = grid[0] as u64 * grid[1] as u64 * grid[2] as u64;
         if tpb64 > 4096 || total64 > u32::MAX as u64 {
-            return Err(SimError::Config("block too large (max 4096 threads) or grid too large".into()));
+            return Err(SimError::Config("work-group (WG) too large (max 4096 threads) or grid too large".into()));
         }
         let tpb = tpb64 as u32;
         let (bps, limiter, regs_alloc) = occupancy(cfg, k, tpb)?;
@@ -1353,7 +1353,7 @@ impl<'a> Engine<'a> {
                 0
             } else if next_event == u64::MAX {
                 return Err(SimError::Other(format!(
-                    "kernel `{}` deadlocked at cycle {t} (warps waiting at a barrier that can never complete?)",
+                    "kernel `{}` deadlocked at cycle {t} (SGs waiting at a barrier that can never complete?)",
                     self.k.name
                 )));
             } else {
@@ -1770,7 +1770,7 @@ impl Sm {
         let thread_err = |lane: usize, msg: String| -> SimError {
             let lin = sp.wib * ws as u32 + lane as u32;
             SimError::Other(format!(
-                "kernel `{}` line {} (pc {pc}): {msg} [block ({},{},{}) thread {lin}]",
+                "kernel `{}` line {} (pc {pc}): {msg} [WG ({},{},{}) thread {lin}]",
                 k.name, ins.line, ctaid[0], ctaid[1], ctaid[2]
             ))
         };
@@ -1961,7 +1961,7 @@ impl Sm {
                         _ => a + size <= shared.len() as u64,
                     };
                     if !ok {
-                        let sp_name = if space == Space::Global { "global" } else { "shared" };
+                        let sp_name = if space == Space::Global { "global" } else { "local-memory" };
                         return Err(thread_err(lane, format!("out-of-bounds {sp_name} access at 0x{a:x}")));
                     }
                 }

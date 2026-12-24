@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 664" width="1200" height="664" role="img" aria-labelledby="title desc">
 <title id="title">How simpipe works</title>
-<desc id="desc">Programs enter functional frontends that execute them exactly and stream correct-path micro-ops to cycle-level timing models (in-order multithreaded or out-of-order cores with branch prediction) backed by a cache hierarchy and DRAM. A separate SIMT GPU path runs SIMT assembly or OpenCL kernels on streaming multiprocessors. Both produce deterministic statistics, pipeline views and results for the CLI, Python and GUI.</desc>
+<desc id="desc">Programs enter functional frontends that execute them exactly and stream correct-path micro-ops to cycle-level timing models (in-order multithreaded or out-of-order cores with branch prediction) backed by a cache hierarchy and DRAM. A separate SIMT GPU path runs SIMT assembly or OpenCL kernels on compute units (CUs). Both produce deterministic statistics, pipeline views and results for the CLI, Python and GUI.</desc>
 <rect width="1200" height="664" rx="16" fill="#ffffff"/>
 <text x="32" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#2563eb" text-anchor="start" letter-spacing="1.4">CPU SIMULATION</text>
 <text x="822" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#15803d" text-anchor="start" letter-spacing="1.4">GPU SIMULATION</text>
@@ -55,7 +55,7 @@
 <text x="425.0" y="266" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#6b7280" text-anchor="start">class · registers · address · branch outcome</text>
 <path d="M 995.0 222 L 995.0 290" fill="none" stroke="#8b949e" stroke-width="1.6" stroke-linejoin="round"/>
 <path d="M 990.0 282 L 1000.0 282 L 995.0 290 Z" fill="#8b949e"/>
-<text x="1009.0" y="257" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b7280" text-anchor="start">warps and blocks</text>
+<text x="1009.0" y="257" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#6b7280" text-anchor="start">work-groups, sub-groups</text>
 <path d="M 411.0 278 L 168 278 L 168 290" fill="none" stroke="#0f9488" stroke-width="2" stroke-linejoin="round"/>
 <path d="M 163 282 L 173 282 L 168 290 Z" fill="#0f9488"/>
 <path d="M 411.0 278 L 457 278 L 457 290" fill="none" stroke="#0f9488" stroke-width="2" stroke-linejoin="round"/>
@@ -81,8 +81,8 @@
 <path d="M 602 331.0 L 602 341.0 L 594 336.0 Z" fill="#b7791f"/>
 <rect x="822" y="290" width="346" height="92" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
 <rect x="822" y="300" width="3" height="72" rx="1.5" fill="#15803d"/>
-<text x="838" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#1f2328" text-anchor="start">Streaming multiprocessors</text>
-<text x="838" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#4b5563" text-anchor="start">warp schedulers · scoreboard · pipes</text>
+<text x="838" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#1f2328" text-anchor="start">Compute units (CUs)</text>
+<text x="838" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#4b5563" text-anchor="start">sub-group schedulers · scoreboard · pipes</text>
 <text x="838" y="361.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#4b5563" text-anchor="start">SIMT  ·  ITS  ·  MIMD execution</text>
 <path d="M 168 382 L 168 420" fill="none" stroke="#8b949e" stroke-width="1.6" stroke-linejoin="round"/>
 <path d="M 163 412 L 173 412 L 168 420 Z" fill="#8b949e"/>
@@ -118,7 +118,7 @@
 <text x="836" y="440" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#15803d" text-anchor="start" letter-spacing="1.2">GPU MEMORY</text>
 <rect x="836" y="454" width="318" height="62" rx="10" fill="#eef2f6" stroke="#d0d7de" stroke-width="1"/>
 <rect x="836" y="464" width="3" height="42" rx="1.5" fill="#15803d"/>
-<text x="852" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#1f2328" text-anchor="start">Sectored L1 · shared memory</text>
+<text x="852" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#1f2328" text-anchor="start">Sectored L1 · local memory</text>
 <text x="852" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#4b5563" text-anchor="start">coalescing · bank conflicts · L2 · DRAM</text>
 <path d="M 411.0 532 L 411.0 568" fill="none" stroke="#8b949e" stroke-width="1.6" stroke-linejoin="round"/>
 <path d="M 406.0 560 L 416.0 560 L 411.0 568 Z" fill="#8b949e"/>

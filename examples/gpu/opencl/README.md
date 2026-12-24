@@ -52,6 +52,11 @@ stats = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])
 Kernel arguments are passed in order. Buffers map to `__global T*`
 parameters, and Python ints and floats map to scalar parameters.
 
+OpenCL's execution terms carry over directly: `--grid` counts work-groups
+(WGs), `--block` (alias `--wg`) and `block=` give the work-group size, a
+work-item is a thread, and a sub-group is an SG, the threads that issue
+together (`warp_size` of them). `__local` memory is simpipe's local memory.
+
 ### Choosing the compiler
 
 simpipe looks for a clang that can target `spirv64`, in this order:
@@ -78,7 +83,7 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 |---|---|
 | `vector_add.cl` | the OpenCL "hello world"; compare with `../vector_add.simt` |
 | `saxpy.cl` | memory-bound kernel, scalar float arguments |
-| `reduce_local.cl` | `__local` memory (shared memory), `barrier()`, a tree reduction |
+| `reduce_local.cl` | `__local` memory (simpipe's local memory, banked per CU), `barrier()`, a tree reduction |
 | `matmul_tiled.cl` | 2-D work-groups and `__local` tiles; also contains `matmul_naive` |
 | `histogram.cl` | `uchar` input and global atomics |
 | `divergence.cl` | divergent if/else with loops; SIMD efficiency and reconvergence |
