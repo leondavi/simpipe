@@ -29,8 +29,8 @@ print(st.ipc, st.cycles, st.insts)
 ```
 
 ```output
-Stats(ooo-medium: 5433499 insts, 2109991 cycles, IPC 2.575, branch MPKI 0.04, L1D miss 0.0%)
-2.5751289934412043 2109991 5433499
+Stats(ooo-medium: 5433531 insts, 2110429 cycles, IPC 2.575, branch MPKI 0.04, L1D miss 0.0%)
+2.574609712053805 2110429 5433531
 ```
 
 `sp.run(program, config, args=(), stdin=None, env=None, **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). `args`, `stdin` and `env` are passed to the program as for `Simulator` (below). Keyword overrides use double underscores for dots:
@@ -129,7 +129,7 @@ sim.kanata("dep_chain.kanata")      # open in the Konata viewer
 ```
 
 ```output
-{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22109, 22110, 22114, 22116, 22117, 22117], 'squashed': False, 'mispredicted': False, 'resolve': 0, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
+{'id': 39941, 'tid': 0, 'seq': 39941, 'pc': 65620, 'uop_idx': 0, 'class': 'branch', 'stages': [22158, 22159, 22163, 22165, 22166, 22166], 'squashed': False, 'mispredicted': False, 'resolve': 0, 'mem_latency': 0, 'disasm': 'bnez t6, 0x10030'}
 ```
 
 ## Statistics
@@ -144,9 +144,9 @@ print(st.dram)
 ```
 
 ```output
-{'retiring': 0.644, 'bad_speculation': 0.001, 'frontend_bound': 0.354, 'backend_memory': 0.001, 'backend_core': 0.0}
-0.0001967378582090297 229 0.042145954200046784
-{'reads': 108, 'writes': 0, 'row_hits': 104, 'row_misses': 4, 'row_conflicts': 0, 'total_latency': 9398, 'bus_busy_cycles': 864, 'bytes': 6912, 'write_drains': 0}
+{'retiring': 0.644, 'bad_speculation': 0.002, 'frontend_bound': 0.354, 'backend_memory': 0.001, 'backend_core': 0.0}
+0.00018960697183409818 237 0.04361804506130544
+{'reads': 109, 'writes': 0, 'row_hits': 101, 'row_misses': 8, 'row_conflicts': 0, 'total_latency': 9788, 'bus_busy_cycles': 872, 'bytes': 6976, 'write_drains': 0, 'reordered_hits': 0, 'turnarounds': 0, 'refresh_delays': 0}
 ```
 
 | Field or method | Contents |
@@ -159,7 +159,7 @@ print(st.dram)
 | `meta` | What produced the result: version, command, program digests, the full configuration ([details](results.html#reproducing-a-result)) |
 | `cores[i]` | Per core: `ipc`, `cpi`, `uops`, `bpred`, `branch_mpki`, `topdown`, `stalls`, `op_mix`, `squashed_uops`, `loads`, `stores`, `store_forwards`, `avg_rob_occupancy`, `avg_iq_occupancy`, `avg_load_latency`, `fu_busy` |
 | `caches` | List of cache levels; `cache("l1d")` finds one by exact name (with several cores, private caches are `l1d.0`, `l1d.1`, ...) |
-| `dram` | Reads, writes, row hits/misses/conflicts, latency, bytes |
+| `dram` | Reads, writes, row hits/misses/conflicts, latency, bytes, and the controller's reordered row hits, read/write turnarounds and refresh delays |
 | `samples` | Time series (needs `sim.sample_interval`) |
 | `profile` | Hot PCs (needs `sim.profile`) |
 | `topdown(core=0)` | Top-down fractions of issue slots |
@@ -176,7 +176,7 @@ print(len(st.samples), st.samples[1])
 ```
 
 ```output
-39 {'cycle': 4000, 'insts': 3223, 'ipc': 0.851, 'l1d_miss_rate': 0.0, 'branch_mpki': 51.11633372502938, 'rob_occupancy': 26.0}
+40 {'cycle': 4000, 'insts': 3088, 'ipc': 0.8115, 'l1d_miss_rate': 0.0, 'branch_mpki': 51.13986444855206, 'rob_occupancy': 0.0}
 ```
 
 With pandas installed, `st.to_pandas_samples()` returns the same data as a DataFrame, ready for `df.plot(x="cycle", y="ipc")`.
@@ -194,9 +194,9 @@ print(sp.table(rows, ["bpred.kind", "ipc", "branch_mpki"]))
 ```output
 bpred.kind  ipc     branch_mpki
 ----------  ------  -----------
-bimodal     0.8328  60.32
-gshare      1.109   30.65
-tage        1.143   27.61
+bimodal     0.7929  60.32
+gshare      1.072   30.65
+tage        1.108   27.61
 perfect     1.843   0
 ```
 
@@ -226,10 +226,10 @@ print(sp.table(res, ["config", "ipc", "branch_mpki"]))
 ```
 
 ```output
-config  ipc   branch_mpki
-------  ----  -----------
-small   1.08  30.65
-big     1.31  28.83
+config  ipc    branch_mpki
+------  -----  -----------
+small   1.046  30.65
+big     1.068  28.81
 ```
 
 ### Into pandas and matplotlib
@@ -265,7 +265,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 ```
 
 ```output
-1.3068183237888322 0.7652173081723556 0.12146664189650201 0.1587348333594451 177
+1.2870537393242858 0.7769683343020382 0.12115183313000451 0.1559289198559642 177
 ```
 
 | Field | Meaning |
@@ -279,7 +279,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 | `unit_samples` | `(instructions, cycles)` of every unit |
 | `detailed` | Full statistics of the measured units |
 
-The confidence interval describes the *statistical* uncertainty: here CPI 0.765 plus or minus 15.9%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.3089, 0.2% away from the estimate of 1.3068. More units (a smaller `interval`) narrow the interval.
+The confidence interval describes the *statistical* uncertainty: here CPI 0.777 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2896, 0.2% away from the estimate of 1.2871. More units (a smaller `interval`) narrow the interval.
 
 ## GPU: Device, Kernel and Buffer
 
@@ -301,8 +301,8 @@ print(st.simd_efficiency, st.achieved_occupancy, st.occupancy_limiter, st.coales
 
 ```output
 Kernel(name="vector_add", instructions=19, regs=15) (4, 'warps', 1.0)
-GpuStats(cycles=1002, ipc=0.6067864271457086) [1. 2. 3. 4. 5.]
-1.0 0.23754980079681276 warps 1.0
+GpuStats(cycles=998, ipc=0.6092184368737475) [1. 2. 3. 4. 5.]
+1.0 0.2238818424566088 warps 1.0
 ```
 
 Arguments are passed in the order the kernel reads them with `ld.param`: buffers become their device address, Python `int` a 32-bit integer, Python `float` the bits of an `f32`. Unlike the CLI, you can mix them in any order.
@@ -405,7 +405,7 @@ loop:
     ecall
 """
 st = sp.run(src, "inorder-scalar")                # source text is assembled on the fly
-print(st.insts, st.cycles)                        # 2004 2154
+print(st.insts, st.cycles)                        # 2004 2152
 
 n, code, out = sp.execute("examples/riscv/build/hello")   # functional only: (instructions, exit code, output)
 print(sp.disassemble(0x00100513))                 # li a0, 1

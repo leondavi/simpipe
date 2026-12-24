@@ -12,21 +12,20 @@ This is the report for CoreMark on `ooo-medium` from the [quick start](quick-sta
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1395147
-instructions  : 3553404
-IPC           : 2.5470
-host time     : 0.821s (4325.9 KIPS)
+cycles        : 1423491
+instructions  : 3553784
+IPC           : 2.4965
+host time     : 0.366s (9698.7 KIPS)
 --- core 0 [ooo]
-  IPC 2.5470  CPI 0.3926  uops 3553404  squashed 2955
-  branches 750483  mispredicts 5676  MPKI 1.60  accuracy 99.24%
-  top-down: retiring 63.7%  bad-spec 6.9%  frontend 15.1%  backend-mem 8.7%  backend-core 5.7%
-  avg ROB occ 59.3  IQ occ 32.0  avg load latency 4.0  store->load forwards 37793
-l1i   accesses     421763  miss rate   0.03%  MPKI    0.04  mshr-merge 94  prefetch 210/192 useful
-l1d   accesses     794454  miss rate   0.07%  MPKI    0.16  mshr-merge 484  prefetch 46/33 useful
-l2    accesses        148  miss rate  86.49%  MPKI    0.04  mshr-merge 20  prefetch 106/40 useful
-l3    accesses        108  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
-dram  reads 417  writes 0  row-hit 93.5%  avg latency 90.4
-warning: unimplemented syscalls returned -ENOSYS: 123 (x1) (stop instead with -s sim.strict_syscalls=true)
+  IPC 2.4965  CPI 0.4006  uops 3553784  squashed 2967
+  branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
+  top-down: retiring 62.4%  bad-spec 7.0%  frontend 16.6%  backend-mem 8.4%  backend-core 5.5%
+  avg ROB occ 57.7  IQ occ 31.3  avg load latency 4.0  store->load forwards 36295
+l1i   accesses     421514  miss rate   0.04%  MPKI    0.05  mshr-merge 111  prefetch 226/209 useful
+l1d   accesses     796043  miss rate   0.07%  MPKI    0.16  mshr-merge 475  prefetch 50/36 useful
+l2    accesses        142  miss rate  85.92%  MPKI    0.03  mshr-merge 17  prefetch 103/37 useful
+l3    accesses        105  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
+dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8
 ```
 
 | Line | Meaning |
@@ -43,7 +42,7 @@ warning: unimplemented syscalls returned -ENOSYS: 123 (x1) (stop instead with -s
 | `avg load latency` | Average memory latency of loads in cycles: close to the L1D hit latency when loads hit, higher with misses |
 | `store->load forwards` | Loads that received their data directly from an older in-flight store |
 | `l1i` ... `dram` | One line per cache level and DRAM (below) |
-| `warning: unimplemented syscalls` | System calls simpipe does not implement (here number 123, once) returned `-ENOSYS` to the program and are counted in `unknown_syscalls`; `-s sim.strict_syscalls=true` stops the run at the first one instead |
+| `warning: unimplemented syscalls` | Printed only when the program made system calls simpipe does not implement: they returned `-ENOSYS` to the program and are counted in `unknown_syscalls`; `-s sim.strict_syscalls=true` stops the run at the first one instead |
 
 `--json stats.json` (or `Stats` in Python) contains everything above plus dispatch-stall counts, the operation mix, functional-unit busy cycles and per-cache details.
 
@@ -100,7 +99,7 @@ Top-down analysis answers *"what limited this program?"* Every cycle, the core h
 
 Two examples from this documentation show the method at work:
 
-- **CoreMark** on `ooo-medium`: retiring 64%, frontend 15%, backend memory 9%, bad speculation 7%. It is a well-behaved program; the biggest loss is the front end, which a wider fetch or a second taken branch per cycle would address.
+- **CoreMark** on `ooo-medium`: retiring 62%, frontend 17%, backend memory 8%, bad speculation 7%. It is a well-behaved program; the biggest loss is the front end, which a wider fetch or a second taken branch per cycle would address.
 - **store_forward.s**: retiring 10%, backend core 73%. The [dispatch stalls](#dispatch-stalls) show *issue queue full* in almost every cycle: a slow divide feeds every store address, and everything behind it waits.
 
 :::note Slots, not cycles
@@ -114,17 +113,17 @@ The dashboard's **Dispatch stalls** panel and `cores[i].stalls` in the JSON coun
 ## Branch prediction
 
 ```output
-branches 750483  mispredicts 5676  MPKI 1.60  accuracy 99.24%
+branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
 ```
 
 - **accuracy** is the fraction of branches predicted correctly (direction and target).
-- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.60 MPKI means a misprediction every 625 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
+- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.52 MPKI means a misprediction every 660 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
 - The JSON adds conditional, indirect and return mispredictions separately, BTB misses, and *decode redirects*: direct branches that missed in the BTB and were redirected cheaply at decode instead of at execute.
 
 ## Caches
 
 ```output
-l1d   accesses     794454  miss rate   0.07%  MPKI    0.16  mshr-merge 484  prefetch 46/33 useful
+l1d   accesses     796043  miss rate   0.07%  MPKI    0.16  mshr-merge 475  prefetch 50/36 useful
 ```
 
 ### Miss rate and MPKI
@@ -142,20 +141,20 @@ Lower levels only see the misses of the levels above, so their miss rates are of
 
 An MSHR (miss-status holding register) tracks one outstanding miss. When another access misses on a line that is already being fetched, it **merges** into the existing MSHR instead of sending a second request. Merges are counted as misses (they still wait for the data) but cost no extra bandwidth. Many merges mean the program touches consecutive data while the first miss is in flight, which is typical for streaming code.
 
-The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 9.2 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
+The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 7.8 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
 
 ### Prefetch accuracy and timeliness
 
 ```output
-prefetch 46/33 useful
+prefetch 50/36 useful
 ```
 
-The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (33/46 = 72% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free).
+The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (36/50 = 72% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free).
 
 ## DRAM
 
 ```output
-dram  reads 417  writes 0  row-hit 93.5%  avg latency 90.4
+dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8
 ```
 
 DRAM is organized in banks, each with one open **row** (page). An access to the open row is a **row hit** and costs only the column access time (`t_cas`). An access to a different row must close the current one (`t_rp`) and open the new one (`t_rcd`) first. Sequential access patterns give high row-hit rates; random patterns and bank conflicts give low ones. **avg latency** is the mean read latency in core cycles, including queuing and the controller overhead. The JSON separates `row_misses` (bank idle or row closed by the page policy or a refresh) from `row_conflicts` (another row open) and reports bus-busy cycles, which show how close the channel is to saturation, `reordered_hits` (row hits the FR-FCFS scheduler served ahead of an older request to another row), `turnarounds` (accesses delayed by a read/write bus turnaround) and `refresh_delays` (activates delayed by a refresh). With the default `timeout` page policy a row is closed after `page_timeout` idle cycles, so programs with little DRAM traffic show more row misses and fewer row hits than with an open-page policy.
@@ -164,11 +163,11 @@ DRAM is organized in banks, each with one open **row** (page). An access to the 
 
 ```output
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 1002  warp-insts 608  IPC 0.607  SIMD eff 100.0%
-occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+cycles 998  warp-insts 608  IPC 0.609  SIMD eff 100.0%
+occupancy achieved 22.4% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 7.6% scoreboard 2.6% memory 60.3% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
+issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 ```
 
 ### IPC and warp instructions

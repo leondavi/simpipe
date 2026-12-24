@@ -99,11 +99,11 @@ simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
 
 ```text
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 967  warp-insts 480  IPC 0.496  SIMD eff 100.0%
-occupancy achieved 24.1% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+cycles 965  warp-insts 480  IPC 0.497  SIMD eff 100.0%
+occupancy achieved 22.5% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 6.2% scoreboard 1.4% memory 62.9% pipeline 2.9% mem_throttle 0.0% barrier 0.0% idle 21.6% drained 5.0%
+issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -208,7 +208,8 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 | Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size` |
 | Types | `int`, `uint`, `float`, and narrower integers in memory (`char`, `uchar`, `short`, `ushort`) |
 | Arithmetic | Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions |
-| Math builtins | `fabs`, `fmin`, `fmax`, `sqrt`, `rsqrt`, `sin`, `cos`, `exp`, `log`, `mad`, `fma` |
+| Math builtins | `fabs`, `fmin`, `fmax`, `clamp`, `mix`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod`, `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
+| Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `popcount` |
 | Control flow | `if`/`else`, loops, `break`, `continue` |
 | Memory | `__global` buffers and `__local` arrays declared inside the kernel; private scalar variables live in registers |
 | Synchronization | `barrier(CLK_LOCAL_MEM_FENCE)` and `barrier(CLK_GLOBAL_MEM_FENCE)` |

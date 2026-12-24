@@ -9,7 +9,7 @@ lede: simpipe runs unmodified, statically linked Linux programs. This page cover
 | Input | Example | Notes |
 |---|---|---|
 | Static Linux ELF, RISC-V | `examples/bin/riscv/coremark` | RV64GC plus Zba, Zbb and Zicond. Static and static-PIE executables |
-| Static Linux ELF, x86-64 | `examples/bin/x86/coremark` | Integer, SSE and SSE2. No x87 or AVX |
+| Static Linux ELF, x86-64 | `examples/bin/x86/coremark` | Integer, SSE and SSE2, and the x87 FPU. No AVX |
 | RISC-V assembly | `examples/riscv/dep_chain.s` | Assembled by the built-in assembler; no toolchain needed |
 | x86-64 object file | `crc.o` | Self-contained relocatable objects; entry at `_start` or `main` |
 | gem5 CSV trace | `data/histtab_tid_0_ctr_0.csv` | Legacy simpipe v1 traces, replayed on the in-order core |
@@ -36,8 +36,8 @@ Each is built for both ISAs, in `examples/bin/riscv/` and `examples/bin/x86/`:
 ```
 
 ```output
-ooo-medium: cycles=77362 insts=214122 ipc=2.7678 kips=7686
-inorder-dual: cycles=4037192 insts=2806673 ipc=0.6952 kips=3879
+ooo-medium: cycles=90511 insts=214154 ipc=2.3661 kips=10079
+inorder-dual: cycles=4038691 insts=2806705 ipc=0.6950 kips=10796
 ```
 
 For Dhrystone and Embench, **exit code 0 means the program computed the right answer**. CoreMark prints CRCs instead; the [quick start](quick-start.html#3-run-your-first-benchmark) shows the expected values. Sources, licenses and the build script are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
@@ -147,6 +147,10 @@ The repository's build scripts compile the bundled C examples the same way: `CC=
 Apple's `clang` has no RISC-V backend and cannot link Linux executables. Use zig as shown above. On Linux, a distribution `riscv64-linux-gnu-gcc` works too, as long as you pass `-static`.
 :::
 
+:::note x86-64 floating point
+x86-64 programs may use SSE and SSE2, with every MXCSR mode (rounding control, flush-to-zero, denormals-are-zero, exception flags and masks), so `fenv.h` works. The x87 FPU is modelled exactly, with 80-bit `long double` arithmetic, rounding and precision control and every exception flag, so musl's `printf("%f")`, `strtod` and `strtold`, C++ stream formatting and `long double` code run unchanged. The x87 transcendental instructions (`fsin`, `fyl2x`, `f2xm1` and others), MMX and AVX are not supported: a program that reaches one stops with an unsupported-instruction error. musl's `long double` math functions such as `expl`, `logl` and `powl` use those transcendentals.
+:::
+
 :::note Compiler choices change the instruction stream
 `-O0`, `-O2` and `-O3`, `-march` extensions and the C library all change which instructions run. When you compare machines, compile once and reuse the same binary.
 :::
@@ -219,6 +223,27 @@ The bundled kernel suite takes the kernel name and a scale as arguments, which i
 
 In Python, pass the complete argument vector, including `argv[0]`: `sp.run(prog, "ooo-medium", args=["kernels", "crc"])`.
 
+## Guest files
+
+A program can read files from the host, read-only, when you list them on the command line. `--file GUEST=HOST` makes one host file appear at a guest path; `--mount GUEST=HOST` makes every file under a host directory, recursively, appear under a guest directory. Both can be repeated, and both work with `simpipe run` and `simpipe exec`. simpipe reads the files once, before the run starts, so a run does not depend on later changes on the host and stays deterministic.
+
+For example, a program that counts the lines of the files named on its command line (`wc.c`, compiled with zig as above to `wc-rv`):
+
+```shell
+./target/release/simpipe run wc-rv -q --echo --file /input.txt=data/input.txt -- /input.txt
+./target/release/simpipe run wc-rv -q --echo --mount /data=data -- /data/input.txt /data/more.txt
+```
+
+```output
+/input.txt: 3 lines, 12 bytes
+ooo-medium: cycles=20089 insts=5809 ipc=0.2892 kips=5330
+/data/input.txt: 3 lines, 12 bytes
+/data/more.txt: 1 lines, 2 bytes
+ooo-medium: cycles=22414 insts=9597 ipc=0.4282 kips=6234
+```
+
+Without `--file` or `--mount`, opening `/input.txt` fails with `No such file or directory`, as it would on Linux. Every program can also open `/dev/null`, `/dev/zero` and `/dev/urandom`, whose bytes are deterministic so that runs are reproducible. Standard input comes from `--stdin FILE` and is empty by default. In Python, pass `files={"/input.txt": "data/input.txt"}` to `sp.run` or `Simulator`; a value can be a host path or the file's contents as `bytes`.
+
 ## Output and exit codes
 
 - The program's **output** goes to stdout. It is printed after the run; add `--echo` to stream it while simulating.
@@ -231,7 +256,7 @@ In Python, pass the complete argument vector, including `argv[0]`: `sp.run(prog,
 ```
 
 ```output
-ooo-medium: cycles=2109991 insts=5433499 ipc=2.5751 kips=3688
+ooo-medium: cycles=2110429 insts=5433531 ipc=2.5746 kips=10638
 exit code: 0
 ```
 
@@ -244,7 +269,7 @@ exit code: 0
 ```
 
 ```output
-ooo-medium: cycles=22164 insts=80010 ipc=3.6099 kips=11660
+ooo-medium: cycles=22214 insts=80010 ipc=3.6018 kips=10921
 ```
 
 The in-order core can also run several hardware threads on one core (`inorder.threads`, or the `simpipe-mt` preset); each thread runs its own copy of the program. See the [multithreading lab](teaching.html#lab-7-multithreading).

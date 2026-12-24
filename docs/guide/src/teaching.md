@@ -71,11 +71,11 @@ Forwarding removes 36,000 cycles, 41% of the run. Ask students to account for th
 
 | Preset | Cycles | IPC |
 |---|---|---|
-| `inorder-scalar` | 40,161 | 1.00 |
-| `inorder-dual` | 30,248 | 1.32 |
-| `ooo-small` | 26,367 | 1.52 |
-| `ooo-medium` | 22,148 | 1.81 |
-| `ooo-large` | 20,150 | 1.99 |
+| `inorder-scalar` | 40,157 | 1.00 |
+| `inorder-dual` | 30,347 | 1.32 |
+| `ooo-small` | 26,399 | 1.52 |
+| `ooo-medium` | 22,198 | 1.80 |
+| `ooo-large` | 20,217 | 1.98 |
 | `ideal` | 17,803 | 2.25 |
 
 Even the `ideal` machine, with 16-wide everything and perfect memory, stays far below its width. The dependent loop runs at one add per cycle on every machine; only the independent loop speeds up.
@@ -104,11 +104,11 @@ Even the `ideal` machine, with 16-wide everything and perfect memory, stays far 
 
 | Predictor | Mispredictions | MPKI | Accuracy | IPC |
 |---|---|---|---|---|
-| `static_not_taken` | 19,502 | 215.5 | 22.0% | 0.38 |
-| `bimodal` | 5,460 | 60.3 | 78.2% | 0.83 |
-| `gshare` | 2,774 | 30.7 | 88.9% | 1.11 |
-| `tournament` | 2,676 | 29.6 | 89.3% | 1.12 |
-| `tage` | 2,499 | 27.6 | 90.0% | 1.14 |
+| `static_not_taken` | 19,502 | 215.5 | 22.0% | 0.35 |
+| `bimodal` | 5,460 | 60.3 | 78.2% | 0.79 |
+| `gshare` | 2,774 | 30.7 | 88.9% | 1.07 |
+| `tournament` | 2,704 | 29.9 | 89.2% | 1.08 |
+| `tage` | 2,499 | 27.6 | 90.0% | 1.11 |
 | `perfect` | 0 | 0 | 100% | 1.84 |
 
 History-based predictors learn the periodic branch; nothing can learn the random one, so even TAGE leaves a large gap to `perfect`. The gap between `tage` and `perfect` is the cost of the random branch alone.
@@ -117,7 +117,7 @@ History-based predictors learn the periodic branch; nothing can learn the random
 
 1. Static not-taken is right only 22% of the time. Which branches does it get wrong, and why does that make it worse than a coin flip?
 2. About how many cycles does each misprediction cost on `ooo-medium`? Compute it from the `tage` and `perfect` rows.
-3. Increase `ooo.mispredict_penalty` from 3 to 10 and repeat. Which predictor suffers most?
+3. Increase `ooo.mispredict_penalty` from 4 to 10 and repeat. Which predictor suffers most?
 4. Rewrite the random branch as branch-free code (`slt` and arithmetic). What happens to IPC and to bad speculation?
 
 ## Lab 4: Caches, memory latency and prefetching
@@ -142,10 +142,10 @@ History-based predictors learn the periodic branch; nothing can learn the random
 
 | L1D prefetcher | Cycles | IPC | Average load latency |
 |---|---|---|---|
-| stride (default) | 2,206,946 | 0.046 | 96.4 cycles |
-| none | 3,075,330 | 0.033 | 141.0 cycles |
+| stride (default) | 1,940,326 | 0.052 | 83.3 cycles |
+| none | 2,817,181 | 0.036 | 126.3 cycles |
 
-Top-down shows 98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 28% of the cycles and cut the average load latency from 141 to 96 cycles. But almost every useful prefetch is *late* (5,743 of 5,746 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
+Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 31% of the cycles and cut the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,651 of 5,693 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
 
 **Discussion questions.**
 
@@ -172,22 +172,22 @@ Top-down shows 98% *backend memory*, and the L1D misses almost every access. The
 
 | ROB | MSHRs | Cycles | IPC |
 |---|---|---|---|
-| 64 | 1 | 4,351,587 | 0.041 |
-| 64 | 4 | 1,130,600 | 0.159 |
-| 64 | 16 | 708,311 | 0.254 |
-| 256 | 1 | 4,351,587 | 0.041 |
-| 256 | 4 | 1,130,600 | 0.159 |
-| 256 | 16 | 473,630 | 0.380 |
+| 64 | 1 | 3,856,857 | 0.047 |
+| 64 | 4 | 1,084,079 | 0.166 |
+| 64 | 16 | 713,998 | 0.252 |
+| 256 | 1 | 3,856,857 | 0.047 |
+| 256 | 4 | 1,084,079 | 0.166 |
+| 256 | 16 | 492,745 | 0.365 |
 
 | ROB (16 MSHRs) | 32 | 64 | 128 | 256 | 512 |
 |---|---|---|---|---|---|
-| IPC | 0.151 | 0.254 | 0.353 | 0.380 | 0.380 |
+| IPC | 0.155 | 0.252 | 0.342 | 0.365 | 0.365 |
 
-With one or four MSHRs the window does not matter: the MSHRs limit how many misses are in flight. With 16 MSHRs the window becomes the limit: IPC grows 2.5 times from a 32-entry to a 256-entry ROB, then flattens at 512, where the MSHRs and DRAM are the bottleneck again.
+With one or four MSHRs the window does not matter: the MSHRs limit how many misses are in flight. With 16 MSHRs the window becomes the limit: IPC grows 2.4 times from a 32-entry to a 256-entry ROB, then flattens at 512, where the MSHRs and DRAM are the bottleneck again.
 
 **Discussion questions.**
 
-1. With a 256-entry ROB, 1, 4 and 16 MSHRs give 1x, 3.8x and 9.2x the performance. Why is the first step almost linear, and what limits the last one?
+1. With a 256-entry ROB, 1, 4 and 16 MSHRs give 1x, 3.6x and 7.8x the performance. Why is the first step almost linear, and what limits the last one?
 2. Which structure fills first in the 32-entry case? Check the dispatch stalls (`--json` or the Dashboard).
 3. Combine with Lab 4: what kind of programs benefit from a 512-entry ROB?
 
@@ -211,7 +211,7 @@ Memory-bound programs simulate more slowly because every miss is modelled. Add `
    ```
 2. **Inspect** `cores[0].stalls.memory_order_violations`, `squashed_uops` and `store_forwards` in each JSON file (or `st.core.stalls` in Python).
 
-**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 32 squashed micro-ops. The predictor then learns the pair, and from then on every load receives its data by store-to-load forwarding (3,000 forwards in 3,000 iterations, the replayed load included). The three policies end within 22 cycles of each other (54,215 against 54,193), because the divide dominates. Top-down shows 73% *backend core*.
+**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 11 squashed micro-ops. The predictor then learns the pair, and from then on every load receives its data by store-to-load forwarding (3,000 forwards in 3,000 iterations, the replayed load included). The three policies end within 24 cycles of each other (54,217 against 54,193), because the divide dominates. Top-down shows 73% *backend core*.
 
 **Discussion questions.**
 
@@ -316,13 +316,13 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 | Stride | Load transactions | Coalescing | Cycles |
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
-| 2 | 1,024 | 66.7% | 1,406 |
-| 32 | 4,096 | 22.2% | 3,356 |
+| 2 | 1,024 | 66.7% | 1,432 |
+| 32 | 4,096 | 22.2% | 3,328 |
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
-| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,614 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,521 |
+| `matmul_naive` | 16,384 | 32,768 | 47.2% | 24,024 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,608 |
 
 Every result element is 64 (a row of ones times a column of ones), in both versions.
 
@@ -330,7 +330,7 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 
 1. Why does stride 32 need exactly 8 times the load transactions of stride 1?
 2. `matmul_naive` reports a coalescing efficiency above 100%. What does that mean? (See [coalescing](results.html#coalescing).)
-3. Tiling cuts transactions by 8x but cycles only by 5%. Why? Repeat on `-p edu-tiny` (8 KiB L1) and with a larger matrix.
+3. Tiling cuts transactions by 8x but cycles only by 14%. Why? Repeat on `-p edu-tiny` (8 KiB L1) and with a larger matrix.
 4. Compute the theoretical occupancy of `matmul_tiled` by hand from its registers and shared memory, then check with `--listing` and the summary.
 
 ## Tips for instructors
