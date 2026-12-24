@@ -6,17 +6,18 @@ lede: `import simpipe` gives you the full engine from Python: presets and valida
 
 ## Installing
 
-The package is built from the repository with [maturin](https://www.maturin.rs), which compiles the Rust engine into a Python extension:
+Every release carries prebuilt wheels for Python 3.9 or newer on Linux (x86-64, ARM64) and macOS (Apple silicon and Intel):
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install maturin
-maturin develop                        # builds the optimized engine and installs `simpipe` into the venv
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
 
-Python 3.9 or newer is required. Re-run `maturin develop` after pulling new changes. Plain `maturin develop` already builds the engine optimized (the `release-py` profile set in `pyproject.toml`), so `--release` is not needed.
+`sp.run("coremark", ...)` finds the bundled benchmarks and assembly programs by name when simpipe is installed with the [one-line installer](quick-start.html) (or `SIMPIPE_HOME` points to a folder with the examples); any other program is given by its path.
+
+On other systems, or for the newest changes, build the package from a checkout with [maturin](https://www.maturin.rs): `pip install maturin && maturin develop` in the repository, inside an active virtual environment. Re-run it after pulling new changes. Plain `maturin develop` already builds the engine optimized (the `release-py` profile set in `pyproject.toml`), so `--release` is not needed.
 
 ## A one-liner
 

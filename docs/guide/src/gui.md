@@ -6,14 +6,17 @@ lede: The simpipe desktop app shows the machine at work. The simulation runs on 
 
 ## Starting the app
 
-Installed from a package, the app is **simpipe** in Applications on macOS, and **simpipe** in the application menu or `simpipe-ui` on the command line on Linux. From a source checkout:
+Install simpipe with one command (`curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh`, see the [quick start](quick-start.html)). The app is then **simpipe** in Applications on macOS and in the application menu on Linux, or from a terminal:
 
 ```shell
-cargo run --release -p simpipe-ui
-# or open a program or kernel straight away
-cargo run --release -p simpipe-ui -- examples/bin/riscv/coremark
-cargo run --release -p simpipe-ui -- examples/gpu/vector_add.simt
+simpipe-ui                  # Linux
+open -a simpipe             # macOS
+# or open a program or kernel straight away (Linux)
+simpipe-ui prog.elf
+simpipe-ui kernel.simt
 ```
+
+From a source checkout, `cargo run --release -p simpipe-ui` builds and starts it, and `cargo run --release -p simpipe-ui -- examples/gpu/vector_add.simt` opens a kernel.
 
 ## The window at a glance
 

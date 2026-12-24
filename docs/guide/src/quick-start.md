@@ -1,42 +1,39 @@
 ---
 title: Quick start
-description: Install Rust, build simpipe, run a first benchmark, open the GUI and write a first Python script.
-lede: From a fresh machine to your first top-down breakdown in about five minutes. You need Rust 1.87 or newer (1.96 for the desktop app) and, for the Python API, Python 3.9 or newer.
+description: Install simpipe with one command, run a first benchmark, open the GUI and write a first Python script.
+lede: From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS and on Debian, Ubuntu and other Debian-based Linux; no compiler or Rust needed.
 ---
 
-:::note Installers
-To use the command-line tool and the desktop app without building anything, download an installer from the [latest release](https://github.com/leondavi/simpipe/releases/latest). On macOS (11 or newer, Apple silicon or Intel), the `.dmg` holds `simpipe.app` to drag into Applications, and the `.pkg` also installs the `simpipe` command in `/usr/local/bin`. The app and the installer are not notarized, so macOS blocks them the first time: open the file once, then click **Open Anyway** in System Settings › Privacy & Security (on macOS 14 and older, Control-click it and choose **Open**). The examples are in `/Applications/simpipe.app/Contents/Resources/examples`. On Debian 12+ or Ubuntu 22.04+, install the `.deb` for your architecture with `sudo apt install ./simpipe_<version>-1_amd64.deb`; the examples are in `/usr/share/simpipe/examples`. Build from source, as below, for the Python API or the newest changes.
-:::
+## 1. Install simpipe
 
-## 1. Install Rust
-
-simpipe is written in Rust. If you do not have it yet, install it with [rustup](https://rustup.rs), the official installer:
+Open a terminal and run:
 
 ```shell
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustc --version        # 1.87 or newer; 1.96 or newer for the GUI
+curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh
 ```
 
-:::note Linux desktop dependencies
-The command-line tool and the Python package need nothing else. To build the GUI on Linux, install the windowing libraries first, for example on Debian or Ubuntu: `sudo apt-get install -y libxkbcommon-dev libgtk-3-dev`. macOS and Windows need no extra packages.
-:::
+The script downloads the latest release for your system and installs it. On macOS (11 or newer, Apple silicon or Intel) you get `simpipe.app` in Applications and the `simpipe` command; on Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64), the `.deb` package installed through apt, with `simpipe`, `simpipe-ui` and a menu entry. It may ask for your password once. You can [read the script](../install.sh) before running it.
 
-## 2. Build simpipe
+Check that it worked:
 
 ```shell
-git clone https://github.com/leondavi/simpipe
-cd simpipe
-cargo build --release -p simpipe-cli
+simpipe --version
 ```
 
-The first build downloads dependencies and takes a minute or two. The result is a single executable, `target/release/simpipe`. You can copy it anywhere on your `PATH`, or call it by its path as the examples below do.
+:::note Other ways to install
+Prefer to download yourself? Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS and a `.deb` for each Linux architecture. A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows or other Linux distributions, [build from source](#build-from-source).
+:::
+
+## 2. Meet the bundled benchmarks
+
+simpipe ships prebuilt static Linux binaries of CoreMark, Dhrystone and 17 Embench-IoT programs, for RISC-V and x86-64, and `simpipe` finds them by name. `simpipe run nosuch` lists them all.
 
 ## 3. Run your first benchmark
 
-The repository ships prebuilt static Linux binaries of CoreMark, Dhrystone and 17 Embench-IoT programs for RISC-V and x86-64. Run CoreMark on a 4-wide out-of-order core:
+Run CoreMark on a 4-wide out-of-order core:
 
 ```shell
-./target/release/simpipe run examples/bin/riscv/coremark -p ooo-medium
+simpipe run coremark -p ooo-medium
 ```
 
 The program's own output comes first (on stdout), then simpipe's report (on stderr). This is the complete output:
@@ -94,11 +91,12 @@ Here is how to read the most important lines. The [understanding results](result
 Now change one thing and run again. Try the scalar in-order core, or give the out-of-order core a smaller window:
 
 ```shell
-./target/release/simpipe run examples/bin/riscv/coremark -p inorder-scalar -q
-./target/release/simpipe run examples/bin/riscv/coremark -p ooo-medium -s ooo.rob_size=32 -q
+simpipe run coremark -p inorder-scalar -q
+simpipe run coremark -p ooo-medium -s ooo.rob_size=32 -q
+simpipe run x86/coremark -p ooo-medium -q      # the x86-64 build
 ```
 
-`-q` prints only the summary line. `-s` overrides any parameter by its dotted path.
+`-q` prints only the summary line. `-s` overrides any parameter by its dotted path. `x86/NAME` picks the x86-64 build of a benchmark.
 
 ## 4. Run your own assembly
 
@@ -122,7 +120,7 @@ msg:
 ```
 
 ```shell
-./target/release/simpipe run hello.s
+simpipe run hello.s
 ```
 
 The first line of the output is `Hello from simpipe!`, followed by the report. The [running programs](running-programs.html) page shows how to compile C for RISC-V and x86-64.
@@ -130,23 +128,22 @@ The first line of the output is `Hello from simpipe!`, followed by the report. T
 ## 5. Open the GUI
 
 ```shell
-cargo run --release -p simpipe-ui
+simpipe-ui            # Linux; on macOS: open -a simpipe, or simpipe in Applications
 ```
 
 The welcome screen lists built-in demos and the bundled benchmarks. Click a card: the program loads and runs at a speed you can follow, and every view fills in live. Open the **Pipeline** tab to see each instruction move through the stages. The [GUI tour](gui.html) explains every view.
 
 <figure class="shot"><a href="../assets/screenshots/00-home.png"><img src="../assets/screenshots/00-home.png" width="1600" height="900" loading="lazy" alt="The simpipe welcome screen with built-in demo cards and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks"></a><figcaption>The welcome screen. Click any card to load and run it.</figcaption></figure>
 
-You can also open a file directly: `cargo run --release -p simpipe-ui -- examples/gpu/saxpy.simt`.
+On Linux you can also open a file directly: `simpipe-ui hello.s`.
 
 ## 6. Your first Python script
 
-The Python package wraps the same engine. Build it into your active Python environment with [maturin](https://www.maturin.rs):
+The Python package wraps the same engine. Install it from the release (Python 3.9 or newer, on Linux x86-64 or ARM64 and macOS):
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install maturin
-maturin develop
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3
 ```
 
 Then compare how much instruction-level parallelism each core extracts from the bundled `dep_chain.s` demo:
@@ -155,7 +152,7 @@ Then compare how much instruction-level parallelism each core extracts from the 
 import simpipe as sp
 
 for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo-large"]:
-    st = sp.run("examples/riscv/dep_chain.s", preset)
+    st = sp.run("dep_chain.s", preset)    # a bundled program, or any path
     print(f"{preset:15} IPC {st.ipc:.2f}  cycles {st.cycles}")
 ```
 
@@ -168,6 +165,20 @@ ooo-large       IPC 1.98  cycles 20217
 ```
 
 Half of `dep_chain.s` is one long chain of dependent adds that no machine can speed up; the other half has eight independent chains that a wider out-of-order core can overlap. The [Python guide](python.html) covers configurations, sweeps and statistics in depth.
+
+## Build from source
+
+Use this for Windows, other Linux distributions, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with [rustup](https://rustup.rs), then:
+
+```shell
+git clone https://github.com/leondavi/simpipe
+cd simpipe
+cargo build --release                      # the CLI: target/release/simpipe
+cargo run --release -p simpipe-ui          # the desktop app
+pip install maturin && maturin develop     # the Python package, into the active environment
+```
+
+On Linux, building the desktop app also needs the keyboard library headers, for example `sudo apt-get install -y libxkbcommon-dev` on Debian or Ubuntu. From a checkout, the examples on these pages work with paths such as `examples/bin/riscv/coremark` as well as by name.
 
 ## Where to go next
 

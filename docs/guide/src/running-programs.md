@@ -28,11 +28,11 @@ These programs work immediately, with no compiler. Every one checks its own resu
 | `dhrystone` | Dhrystone 2.1, the classic integer benchmark |
 | `embench-*` | 17 Embench-IoT programs: `aha-mont64`, `crc32`, `edn`, `huffbench`, `matmult-int`, `md5sum`, `nettle-aes`, `nettle-sha256`, `nsichneu`, `picojpeg`, `qrduino`, `sglib-combined`, `slre`, `statemate`, `tarfind`, `ud`, `wikisort` |
 
-Each is built for both ISAs, in `examples/bin/riscv/` and `examples/bin/x86/`:
+Each is built for both ISAs, in `examples/bin/riscv/` and `examples/bin/x86/`, and `simpipe` finds them by name: `dhrystone` is the RISC-V build and `x86/dhrystone` the x86-64 one. (Installed, the examples are in `/usr/share/simpipe/examples` on Linux and `/Applications/simpipe.app/Contents/Resources/examples` on macOS.)
 
 ```shell
-./target/release/simpipe run examples/bin/riscv/dhrystone -p ooo-medium -q
-./target/release/simpipe run examples/bin/x86/embench-crc32 -p inorder-dual -q
+simpipe run dhrystone -p ooo-medium -q
+simpipe run x86/embench-crc32 -p inorder-dual -q
 ```
 
 ```output
@@ -46,7 +46,10 @@ For Dhrystone and Embench, **exit code 0 means the program computed the right an
 A shell loop runs every Embench program and prints one summary line each:
 
 ```shell
-for p in examples/bin/riscv/embench-*; do ./target/release/simpipe run "$p" -p ooo-medium -q; done
+for p in aha-mont64 crc32 edn huffbench matmult-int md5sum nettle-aes nettle-sha256 nsichneu \
+         picojpeg qrduino sglib-combined slre statemate tarfind ud wikisort; do
+    simpipe run "embench-$p" -p ooo-medium -q
+done
 ```
 :::
 
@@ -70,13 +73,13 @@ loop:
 ```
 
 ```shell
-./target/release/simpipe run sum.s -q; echo "exit code $?"
+simpipe run sum.s -q; echo "exit code $?"
 ```
 
 The exit code is 5050 mod 256 = 186. To see what the assembler produced, use `simpipe asm`:
 
 ```shell
-./target/release/simpipe asm examples/riscv/hello.s
+simpipe asm examples/riscv/hello.s
 ```
 
 ```output
@@ -115,7 +118,7 @@ Any toolchain that produces **static** RV64GC or x86-64 Linux executables works.
 3. **Run it.**
 
    ```shell
-   ./target/release/simpipe run prog-rv -p ooo-medium
+   simpipe run prog-rv -p ooo-medium
    ```
 
 Here is a complete program to try. It uses ordinary libc functions (`printf`, `malloc`, `qsort`):
@@ -173,7 +176,7 @@ int main(void) {
 ```
 
 ```shell
-./target/release/simpipe run roi-prog -s sim.roi_only=true
+simpipe run roi-prog -s sim.roi_only=true
 ```
 
 Only the region is timed: the statistics cover the instructions from `simpipe_roi(1)` to `simpipe_roi(0)`. Before and after it the program still executes, functionally and untimed, to its end, so its output (including what it prints after the region) and its exit code are those of a full run. Only the first region is timed. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region. The bundled Embench binaries mark their benchmark loop; CoreMark and Dhrystone do not.
@@ -198,7 +201,7 @@ Three options select which part of a long program is simulated in detail:
 For example, skip 1 million instructions, warm up for 2 million, then measure 5 million of the bundled C kernel suite (the programs in `examples/riscv/build/` are built with `examples/riscv/build.sh`, as shown in [compiling C with zig](#compiling-c-with-zig)):
 
 ```shell
-./target/release/simpipe run examples/riscv/build/kernels --fast-forward 1000000 --warmup 2000000 --max-insts 5000000 -q
+simpipe run examples/riscv/build/kernels --fast-forward 1000000 --warmup 2000000 --max-insts 5000000 -q
 ```
 
 For very long programs, statistical sampling (`--sample`) is usually better: see the [CLI reference](cli.html#statistical-sampling) and [Python guide](python.html#statistical-sampling).
@@ -208,7 +211,7 @@ For very long programs, statistical sampling (`--sample`) is usually better: see
 Everything after `--` is passed to the program. `argv[0]` is the program's file name without its directories, so a program's results do not depend on where it is stored.
 
 ```shell
-./target/release/simpipe run examples/riscv/build/hello -- one two
+simpipe run examples/riscv/build/hello -- one two
 ```
 
 ```output
@@ -218,7 +221,7 @@ Hello from simpipe! argc=3 argv[0]=hello
 The bundled kernel suite takes the kernel name and a scale as arguments, which is handy for quick experiments:
 
 ```shell
-./target/release/simpipe run examples/riscv/build/kernels -q --echo -- crc
+simpipe run examples/riscv/build/kernels -q --echo -- crc
 ```
 
 In Python, pass the complete argument vector, including `argv[0]`: `sp.run(prog, "ooo-medium", args=["kernels", "crc"])`.
@@ -230,8 +233,8 @@ A program can read files from the host, read-only, when you list them on the com
 For example, a program that counts the lines of the files named on its command line (`wc.c`, compiled with zig as above to `wc-rv`):
 
 ```shell
-./target/release/simpipe run wc-rv -q --echo --file /input.txt=data/input.txt -- /input.txt
-./target/release/simpipe run wc-rv -q --echo --mount /data=data -- /data/input.txt /data/more.txt
+simpipe run wc-rv -q --echo --file /input.txt=data/input.txt -- /input.txt
+simpipe run wc-rv -q --echo --mount /data=data -- /data/input.txt /data/more.txt
 ```
 
 ```output
@@ -253,7 +256,7 @@ Without `--file` or `--mount`, opening `/input.txt` fails with `No such file or 
 - The **exit code** of `simpipe run` is the program's exit code (clamped to 0..255). If simpipe itself fails (bad option, unknown preset, a file it cannot load, an unsupported instruction), it prints `simpipe: <error>` and exits with code 2.
 
 ```shell
-./target/release/simpipe run examples/bin/riscv/embench-crc32 -q; echo "exit code: $?"
+simpipe run examples/bin/riscv/embench-crc32 -q; echo "exit code: $?"
 ```
 
 ```output
@@ -283,7 +286,7 @@ A program's memory is created as it is used, so a load from an address the progr
 `-s cores=N` gives each of N cores its own copy of the program, with private L1 and L2 caches and a shared L3 and DRAM. This is a multi-programmed workload: the copies do not share memory. The report sums instructions over all cores:
 
 ```shell
-./target/release/simpipe run examples/riscv/dep_chain.s -s cores=2 -q
+simpipe run examples/riscv/dep_chain.s -s cores=2 -q
 ```
 
 ```output
@@ -297,8 +300,8 @@ The in-order core can also run several hardware threads on one core (`inorder.th
 The original simpipe (v1) replayed instruction traces recorded with gem5. They still work and replay on the in-order core with the `simpipe-mt` preset by default:
 
 ```shell
-./target/release/simpipe trace data/histtab_tid_0_ctr_0.csv
-./target/release/simpipe trace path/to/trace-directory/      # histtab_tid_*.csv, one file per thread
+simpipe trace data/histtab_tid_0_ctr_0.csv
+simpipe trace path/to/trace-directory/      # histtab_tid_*.csv, one file per thread
 ```
 
 From Python, `simpipe.legacy` maps the v1 parameter names onto the new engine; see the [Python guide](python.html#legacy-v1-api).

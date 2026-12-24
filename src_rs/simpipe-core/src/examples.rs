@@ -61,12 +61,16 @@ pub fn find_root(starts: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// A bundled program named `name` under `root`: a prebuilt benchmark
-/// (`coremark`, RISC-V first; `x86/coremark` for the x86-64 build) or a
-/// bundled assembly program (`dep_chain.s`).
+/// (`coremark`, RISC-V first; `x86/coremark` for the x86-64 build), a
+/// bundled assembly program (`dep_chain.s`), or a path as it is written from
+/// the root of a checkout (`examples/bin/riscv/coremark`), so commands from
+/// the documentation work from any directory.
 pub fn resolve_in(root: &Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.starts_with('/') || name.contains("..") {
         return None;
     }
+    let name = name.strip_prefix("./").unwrap_or(name);
+    let name = name.strip_prefix("examples/").unwrap_or(name);
     let ex = root.join("examples");
     [ex.join("bin").join("riscv").join(name), ex.join("bin").join(name), ex.join("riscv").join(name), ex.join(name)]
         .into_iter()
@@ -125,6 +129,8 @@ mod tests {
         assert_eq!(resolve_in(&root, "coremark"), Some(ex.join("bin/riscv/coremark")));
         assert_eq!(resolve_in(&root, "x86/coremark"), Some(ex.join("bin/x86/coremark")));
         assert_eq!(resolve_in(&root, "dep_chain.s"), Some(ex.join("riscv/dep_chain.s")));
+        assert_eq!(resolve_in(&root, "examples/bin/riscv/coremark"), Some(ex.join("bin/riscv/coremark")));
+        assert_eq!(resolve_in(&root, "examples/riscv/dep_chain.s"), Some(ex.join("riscv/dep_chain.s")));
         assert_eq!(resolve_in(&root, "nope"), None);
         assert_eq!(resolve_in(&root, "../../etc/passwd"), None);
         assert_eq!(benchmarks_in(&root), vec!["coremark".to_string()]);

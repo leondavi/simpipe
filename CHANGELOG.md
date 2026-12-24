@@ -12,7 +12,10 @@
   x86/coremark`, `simpipe run dep_chain.s`, `simpipe gpu vector_add.simt`
   and `sp.run("coremark", ...)` in Python find the bundled benchmarks,
   assembly programs and kernels when no such file exists in the current
-  directory; an unknown name lists the bundled benchmarks.
+  directory, and so do paths written from a checkout's root
+  (`examples/bin/riscv/coremark`), so commands from the documentation work
+  from any directory once simpipe is installed. An unknown name lists the
+  bundled benchmarks.
   `simpipe_core::examples` finds the examples in a checkout, an installed copy
   or `SIMPIPE_HOME`.
 - Python wheels for Linux (x86-64, ARM64) and macOS (universal2) are attached

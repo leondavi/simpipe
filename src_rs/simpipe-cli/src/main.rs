@@ -907,7 +907,8 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             // when no such file exists here.
             let kernel = match std::path::Path::new(&kernel).exists() {
                 true => kernel,
-                false => simpipe_core::examples::resolve(&format!("gpu/{kernel}"))
+                false => simpipe_core::examples::resolve(&kernel)
+                    .or_else(|| simpipe_core::examples::resolve(&format!("gpu/{kernel}")))
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or(kernel),
             };
