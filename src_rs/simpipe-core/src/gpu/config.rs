@@ -401,13 +401,21 @@ impl GpuConfig {
         if self.max_warps_per_sm == 0 || self.max_blocks_per_sm == 0 {
             return e("max_warps_per_sm and max_blocks_per_sm must be > 0");
         }
+        // Upper bounds keep the per-SM state (allocated up front) and the
+        // derived MIMD shape within reason and free of overflow.
+        if self.num_sms > 4096 || self.schedulers_per_sm > 4096 || self.max_warps_per_sm > 1 << 16 {
+            return e("at most 4096 SMs, 4096 schedulers and 65536 warps per SM");
+        }
         for (n, p) in [("alu", &self.alu), ("sfu", &self.sfu), ("ldst", &self.ldst)] {
-            if p.units == 0 || p.lanes == 0 {
-                return Err(SimError::Config(format!("gpu: {n} needs units > 0 and lanes > 0")));
+            if p.units == 0 || p.lanes == 0 || p.units > 4096 || p.lanes > 4096 {
+                return Err(SimError::Config(format!("gpu: {n} needs units and lanes in 1..=4096")));
             }
         }
         if self.shared_banks == 0 || self.shared_bank_bytes == 0 || self.sector_bytes == 0 {
             return e("shared_banks, shared_bank_bytes and sector_bytes must be > 0");
+        }
+        if self.shared_banks > 1024 {
+            return e("at most 1024 shared_banks");
         }
         if !self.l1.line_bytes.is_power_of_two() || self.l1.line_bytes < self.sector_bytes {
             return e("l1.line_bytes must be a power of two >= sector_bytes");
@@ -428,11 +436,11 @@ impl GpuConfig {
     /// defaults resolved.
     pub fn mimd_shape(&self) -> (u32, u32) {
         let cores = match self.mimd.cores_per_sm {
-            0 => (self.alu.units * self.alu.lanes).max(1),
+            0 => self.alu.units.saturating_mul(self.alu.lanes).max(1),
             n => n,
         };
         let tpc = match self.mimd.threads_per_core {
-            0 => (self.max_warps_per_sm * self.warp_size / cores).max(1),
+            0 => (self.max_warps_per_sm.saturating_mul(self.warp_size) / cores).max(1),
             n => n,
         };
         (cores, tpc)

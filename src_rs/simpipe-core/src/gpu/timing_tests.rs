@@ -23,7 +23,10 @@ fn launch_with(
 ) -> LaunchStats {
     let mut cfg = g.cfg.clone();
     cfg.host_threads = threads;
-    let mut e = sm::Engine::new(&cfg, k, params, grid, block, &mut g.mem, &g.allocations).unwrap();
+    // As `Gpu::launch`: MIMD simulates its derived configuration.
+    let eff = cfg.effective();
+    let mut e = sm::Engine::new(&eff, k, params, grid, block, &mut g.mem, &g.allocations).unwrap();
+    e.set_logical_warp(cfg.warp_size);
     e.no_skip = no_skip;
     e.run().unwrap_or_else(|err| panic!("{} {:?} no_skip={no_skip} threads={threads}: {err}", cfg.name, cfg.scheduler))
 }

@@ -584,7 +584,7 @@ fn gpu_launch(
     let mut addrs = Vec::new();
     for (i, b) in buffers.iter().enumerate() {
         let words = b.initial_words(i)?;
-        let addr = gpu.alloc(4 * b.count.max(1) as u64);
+        let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
         gpu.write_u32s(addr, &words);
         params.push(addr as u32);
         addrs.push(addr);

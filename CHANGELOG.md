@@ -112,7 +112,16 @@
   - OpenCL integer index products, unordered comparisons, `round`, `pow`, `fmod`, saturating and rounding conversions, narrow integer built-ins, `clz`/`ctz`/`popcount`;
   - portable SFU results and canonical NaNs;
   - stricter assembler;
-  - Python buffer and argument checks.
+  - Python buffer and argument checks;
+  - buffers are separated by 256 unmapped guard bytes, so an access just past
+    the end of a buffer is reported as out of bounds instead of landing in the
+    next buffer (buffer addresses after the first one change, and with them
+    the timing of multi-buffer launches);
+  - running out of device memory is an error (`Gpu::try_alloc`) instead of a
+    panic, which from Python also left the device unusable;
+  - configurations with huge fields are rejected instead of overflowing, and
+    `occupancy` rejects invalid block sizes;
+  - `atomic_insts` no longer counts atomics with no active lane.
 
 ### CPU and ISA
 - x86-64:

@@ -13,7 +13,7 @@ fn gpu(p: &str) -> Gpu {
     Gpu::from_preset(p).unwrap()
 }
 
-fn lcg(seed: &mut u64) -> u32 {
+pub(super) fn lcg(seed: &mut u64) -> u32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     (*seed >> 33) as u32
 }
@@ -1436,7 +1436,7 @@ fn gen_cf_kernel(seed: u64) -> String {
 }
 
 /// Execute one thread of `k` sequentially.
-fn scalar_run(
+pub(super) fn scalar_run(
     k: &Kernel,
     params: &[u32],
     tid: u32,
@@ -1538,7 +1538,7 @@ fn simt_random_control_flow_matches_scalar_interpreter() {
         let mut s = seed + 1;
         let input: Vec<u32> = (0..n).map(|_| lcg(&mut s)).collect();
         // Reference: every thread on its own.
-        let (out_base, in_base) = (GLOBAL_BASE as u32, GLOBAL_BASE as u32 + (32 * n).div_ceil(256) * 256);
+        let (out_base, in_base) = (GLOBAL_BASE as u32, GLOBAL_BASE as u32 + (32 * n).div_ceil(256) * 256 + 256);
         let mut mem = std::collections::HashMap::new();
         for (i, v) in input.iter().enumerate() {
             mem.insert(in_base + 4 * i as u32, *v);
@@ -1734,4 +1734,63 @@ fn global_atomics_under_contention_across_sms() {
         assert!(tickets.iter().enumerate().all(|(i, &v)| v == i as u32), "tickets are a permutation");
     }
     assert!(results.windows(2).all(|w| w[0] == w[1]), "independent of host threads");
+}
+
+#[test]
+fn overrunning_a_buffer_is_reported_even_when_the_next_one_follows() {
+    // 64 words = 256 bytes, exactly the allocation alignment: the word past
+    // the end of `a` would be the first word of `b` without the guard.
+    let mut g = gpu("edu-small");
+    let a = g.alloc(4 * 64);
+    let b = g.alloc(4 * 64);
+    assert!(b >= a + 4 * 64 + 4, "allocations are separated");
+    let k = Gpu::assemble("ld.param r0, [0]\nmov r1, %tid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
+        .unwrap();
+    g.launch(&k, [1, 1, 1], [64, 1, 1], &[a as u32]).unwrap();
+    let e = g.launch(&k, [1, 1, 1], [65, 1, 1], &[a as u32]).unwrap_err().to_string();
+    assert!(e.contains("out-of-bounds global access") && e.contains("thread 64"), "{e}");
+    assert_eq!(g.read_u32s(b, 64), vec![0; 64], "the neighbouring buffer is untouched");
+}
+
+#[test]
+fn exhausting_device_memory_is_an_error() {
+    let mut g = gpu("edu-tiny");
+    let a = g.alloc(1024);
+    for bytes in [GLOBAL_LIMIT, u64::MAX, u64::MAX - 100] {
+        let e = g.try_alloc(bytes).unwrap_err().to_string();
+        assert!(e.contains("out of memory"), "{e}");
+    }
+    // The device is still usable and the failed requests reserved nothing.
+    let b = g.try_alloc(1024).unwrap();
+    assert_eq!(b, a + 1024 + 256);
+    g.free_all();
+    assert_eq!(g.try_alloc(4).unwrap(), GLOBAL_BASE);
+}
+
+#[test]
+fn occupancy_rejects_invalid_blocks() {
+    let g = gpu("edu-small");
+    let k = Gpu::assemble("mov r1, %tid.x\n").unwrap();
+    for block in [[0, 1, 1], [65536, 65536, 1], [4097, 1, 1], [1 << 31, 2, 2]] {
+        assert!(g.occupancy(&k, block).is_err(), "{block:?}");
+    }
+    assert_eq!(g.occupancy(&k, [256, 1, 1]).unwrap().0, 4);
+}
+
+#[test]
+fn atomics_without_active_lanes_are_not_counted() {
+    // Lanes >= 40 are guarded off: the second warp of 64 has no active lane
+    // for both atomics, the first one executes them.
+    let src = ".shared 4\nld.param r0, [0]\nmov r1, %tid.x\nsetp.lt.u32 p0, r1, 32
+        @p0 atom.global.add.u32 r2, [r0], 1\n@p0 atom.shared.add.u32 r3, [0], 1
+        @p0 ld.global.u32 r4, [r0]\n@p0 ld.shared.u32 r4, [0]";
+    let k = Gpu::assemble(src).unwrap();
+    for model in [ExecModel::Simt, ExecModel::Its] {
+        let mut cfg = preset("edu-small").unwrap();
+        cfg.exec_model = model;
+        let mut g = Gpu::new(cfg).unwrap();
+        let c = g.alloc(4);
+        let s = g.launch(&k, [1, 1, 1], [64, 1, 1], &[c as u32]).unwrap();
+        assert_eq!((s.atomic_insts, s.global_load_insts, s.shared_insts), (2, 1, 2), "{model:?}");
+    }
 }
