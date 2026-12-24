@@ -26,8 +26,9 @@ fn reg_ok(isa: Isa, fe: &dyn Frontend, r: ArchReg) -> bool {
     match isa {
         // x1..x31 (x0 is never a dependency) and f0..f31 at 32.
         Isa::Riscv | Isa::Trace => (1..=int).contains(&r) || (32..32 + fp).contains(&r),
-        // 16 GPRs + RFLAGS, 16 XMM at 32, two internal temporaries at 64.
-        Isa::X86 => r < int || (32..32 + fp).contains(&r) || (64..66).contains(&r),
+        // 16 GPRs + RFLAGS, 16 XMM at 32, the 8 x87 registers at 48 and
+        // the x87 status/control word at 56, two internal temporaries at 64.
+        Isa::X86 => r < int || (32..32 + fp).contains(&r) || (48..57).contains(&r) || (64..66).contains(&r),
         Isa::Simt => false,
     }
 }
@@ -311,6 +312,16 @@ fn riscv_assembly_examples_honour_the_microop_contract() {
 #[test]
 fn x86_elf_programs_honour_the_microop_contract() {
     check("x86", programs("x86"), BUDGET, &X86_ADDR_RULES);
+}
+
+/// x87, SSE under MXCSR control, and libc's Linux calls (the test programs).
+#[test]
+fn x86_x87_and_libc_programs_honour_the_microop_contract() {
+    let progs = ["x87_libc.x86_64", "linux_env.x86_64", "vfs.x86_64"]
+        .iter()
+        .map(|n| (n.to_string(), Program::from_file(&format!("{ROOT}src_rs/simpipe-core/tests/data/{n}")).unwrap()))
+        .collect();
+    check("x86-x87", progs, u64::MAX, &[]);
 }
 
 /// `mov rdi, [rdi+0x20]` and other instructions whose destination is also an

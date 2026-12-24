@@ -1499,7 +1499,8 @@ impl X86Frontend {
                         return Err(SimError::Other(format!("x86 #GP: reserved MXCSR bits {v:#x} at pc 0x{pc:x}")));
                     }
                     self.set_mxcsr(v, pc)?;
-                    e.uop(Load, &addr_regs(&m), &[]).mem = Some(MemInfo { addr: a, size: s });
+                    // Like every load, it writes a (temporary) register.
+                    e.uop(Load, &addr_regs(&m), &[REG_TMP0]).mem = Some(MemInfo { addr: a, size: s });
                 }
             }
             Op::Movs | Op::Stos | Op::Lods | Op::Cmps | Op::Scas => {

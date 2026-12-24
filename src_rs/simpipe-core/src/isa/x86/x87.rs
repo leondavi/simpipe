@@ -399,6 +399,22 @@ fn cmp_codes(c: Cmp) -> (bool, bool, bool) {
     }
 }
 
+/// Split an access of `size` bytes into (offset, size) pieces of 16, 8, 4,
+/// 2 or 1 bytes.
+fn pieces(size: usize) -> impl Iterator<Item = (u64, u8)> {
+    let mut off = 0;
+    std::iter::from_fn(move || {
+        let left = size - off;
+        if left == 0 {
+            return None;
+        }
+        let n = [16, 8, 4, 2, 1].into_iter().find(|&n| n <= left).unwrap();
+        let piece = (off as u64, n as u8);
+        off += n;
+        Some(piece)
+    })
+}
+
 const FLAG_NAMES: [&str; 6] = ["invalid", "denormal", "zero-divide", "overflow", "underflow", "precision"];
 
 /// Instructions that do not check for pending exceptions.
@@ -416,28 +432,22 @@ impl X86Frontend {
         (*i.src.mem().expect("x87 memory operand"), self.cur_ea)
     }
 
-    /// Load uops for `size` bytes of the memory operand (16-byte pieces).
+    /// Load uops for `size` bytes of the memory operand, in naturally sized
+    /// pieces of at most 16 bytes (`fld m80` is an 8-byte and a 2-byte load).
     fn x87_load(&self, e: &mut Emit, i: &Inst, size: usize, dst: ArchReg) {
         let (m, a) = self.x87_mem(i);
         let ar = addr_regs(&m);
-        let mut off = 0;
-        while off < size {
-            let n = (size - off).min(16);
-            e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: a + off as u64, size: n as u8 });
-            off += n;
+        for (off, n) in pieces(size) {
+            e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: a + off, size: n });
         }
     }
 
-    /// Store uops for `size` bytes of the memory operand (16-byte pieces).
+    /// Store uops for `size` bytes of the memory operand (pieces as for loads).
     fn x87_store(&self, e: &mut Emit, i: &Inst, size: usize, src: ArchReg) {
         let (m, a) = self.x87_mem(i);
         let ar = addr_regs(&m);
-        let mut off = 0;
-        while off < size {
-            let n = (size - off).min(16);
-            e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem =
-                Some(MemInfo { addr: a + off as u64, size: n as u8 });
-            off += n;
+        for (off, n) in pieces(size) {
+            e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem = Some(MemInfo { addr: a + off, size: n });
         }
     }
 

@@ -3042,11 +3042,23 @@ fn x87_uops_rename_the_stack() {
 }
 
 #[test]
-fn x87_fld_m80_is_a_ten_byte_load() {
-    let (_, per) = x86_uops(&[0xdb, 0x2b, 0xdb, 0x7b, 0x10], |fe| fe.gpr[3] = DATA);
-    assert_eq!(per[0][0].mem.unwrap().size, 10);
-    assert_eq!(per[1][0].class, OpClass::Store);
-    assert_eq!(per[1][0].mem.unwrap(), MemInfo { addr: DATA + 16, size: 10 });
+fn x87_fld_m80_is_an_eight_and_a_two_byte_access() {
+    let (_, per) = x86_uops(&[0xdb, 0x2b, 0xdb, 0x7b, 0x10, 0xd9, 0x33], |fe| fe.gpr[3] = DATA);
+    let mems = |k: usize| per[k].iter().map(|u| (u.class, u.mem.unwrap())).collect::<Vec<_>>();
+    assert_eq!(
+        mems(0),
+        [(OpClass::Load, MemInfo { addr: DATA, size: 8 }), (OpClass::Load, MemInfo { addr: DATA + 8, size: 2 })]
+    );
+    assert_eq!(
+        mems(1),
+        [
+            (OpClass::Store, MemInfo { addr: DATA + 16, size: 8 }),
+            (OpClass::Store, MemInfo { addr: DATA + 24, size: 2 })
+        ]
+    );
+    // fnstenv: 28 bytes as 16 + 8 + 4.
+    let sizes: Vec<u8> = per[2].iter().filter_map(|u| u.mem.map(|m| m.size)).collect();
+    assert_eq!(sizes, [16, 8, 4]);
 }
 
 #[test]
