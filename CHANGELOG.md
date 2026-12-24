@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Architecture view (GUI)
+- New **Architecture** tab in CPU and GPU mode: a top view of the simulated
+  chip in which every block is coloured by how busy it is, live while the
+  simulation runs. Blocks are placed like a floorplan and follow the
+  configuration: decoder, rename and issue lanes, one column per functional
+  unit, ROB and queue sizes, cores, hardware threads, L3, DRAM channels,
+  compute units, SG schedulers or MIMD cores, pipelines and local-memory
+  banks.
+- CPU views: one core (out-of-order or in-order) with its caches and memory
+  controller, and a chip view of all cores around the shared L3. GPU views:
+  the device (compute-unit clusters around the L2, memory controllers on the
+  edges) and one compute unit.
+- Utilization is a fraction in [0, 1] for every block: occupancy over
+  capacity for queues and windows, busy cycles over cycles for units,
+  accesses over ports for caches, data-bus busy cycles for DRAM, issue-slot
+  use for schedulers. *Live* shows the last 0.3 s, *Whole run* the averages.
+  The heat palette goes from steel blue through teal, amber, orange and red
+  to a dark red-brown, with luminance falling monotonically. Wires carry
+  traffic-dependent flow; hover for exact numbers, click to pin a card.
+- `SIMPIPE_UI_VIDEO_ARCH=tour.mp4` records a deterministic one-minute tour
+  of the tab; screenshot mode captures it, and `SIMPIPE_UI_SHOTS_ONLY`,
+  `SIMPIPE_UI_ARCH_VIEW`, `SIMPIPE_UI_PRESET`, `SIMPIPE_UI_GPU_PRESET` and
+  `SIMPIPE_UI_SPEED` help with layout checks.
+
+### Stepped GPU launches
+- A GPU launch can be stepped: **Launch** is a split button (Launch, Pause,
+  Resume) whose menu sets the **cycles per step** (1 to 100K), the speed,
+  **Step one chunk** and **Restart with fresh buffers**; Space, S and R work
+  in GPU mode. The GPU dashboard, the Architecture tab and the buffers update
+  between steps.
+- Core API: `Gpu::begin_launch` returns a `LaunchRun` with `step(cycles)`,
+  `cycle()`, `stats()` (live statistics), `read_u32s` and `finish()`;
+  `Gpu::launch` is a thin wrapper. A launch run in steps of any size gives
+  exactly the statistics and buffers of one launch.
+
+### Statistics
+- New cumulative activity counters, exact under idle skipping: per core
+  (`activity`): fetch, rename, issue and commit lane histograms, micro-ops
+  fetched, renamed and issued, occupancy sums of the fetch buffer, ROB, IQ,
+  load and store queues, store buffer and renamed registers, and the busy
+  cycles of every functional unit; per cache `mshr_busy_cycles`; per GPU
+  compute unit (`sm_activity`): busy cycles of every pipeline unit,
+  local-memory bank busy cycles, memory requests and L1 activity; per
+  timeline window the pipeline, local-memory and request activity, and a
+  `mem_timeline` of L2 and DRAM counters. Existing statistics are unchanged
+  and older JSON still loads; `flat()` (sweep CSV) leaves `activity` out.
+- The GUI says CU, SG, WG and local memory throughout.
+
 ### Vendor-neutral GPU terminology
 - Displayed text uses vendor-neutral, OpenCL-style names: Compute Unit (CU)
   for the streaming multiprocessor, Sub-Group (SG) for the warp, Work-Group

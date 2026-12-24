@@ -21,7 +21,7 @@ cargo run --release -p simpipe-ui -- examples/gpu/vector_add.simt
 |---|---|
 | **Top bar** | The **CPU / GPU** mode switch, the **Program** picker, the **Machine** (preset) picker, the run controls (**Run**, **Step**, reset), the speed control, live cycle and IPC counters, and the **More** menu |
 | **Left panel** | The machine configuration: every parameter of the current preset, grouped and searchable |
-| **Tabs** | The views described below. In CPU mode: Home, Dashboard, Pipeline, Code, Registers, Memory, Console, Sweep. In GPU mode: Home, Kernel, Launch, GPU Dashboard, Buffers, Console |
+| **Tabs** | The views described below. In CPU mode: Home, Dashboard, Architecture, Pipeline, Code, Registers, Memory, Console, Sweep. In GPU mode: Home, Kernel, Launch, GPU Dashboard, Architecture, Buffers, Console |
 | **Metrics strip** | The key numbers of the current run, always visible: IPC, CPI, cycles, instructions, branch MPKI, prediction accuracy, miss rates, load latency |
 | **Status bar** | Run state, program, ISA and preset, and the host simulation speed |
 
@@ -144,6 +144,38 @@ The Dashboard summarizes the run. The tiles at the top show IPC, CPI, instructio
 
 The time series on the right plot **IPC over time** (per interval and cumulative), the L1D miss rate and branch MPKI. Program phases show up as plateaus and steps.
 
+## Architecture view
+
+The Architecture tab draws the simulated machine as a die seen from above: every block is placed like a floorplan (caches large, execution lanes small), and its colour shows how busy it is. The picture follows the configuration, so a wider core gets more decoder lanes and issue ports, a bigger ROB gets a taller block, and a machine without an L3 has none. It updates live while the simulation runs.
+
+<figure class="shot"><a href="../assets/screenshots/17-cpu-architecture.png"><img src="../assets/screenshots/17-cpu-architecture.png" width="1600" height="900" loading="lazy" alt="Architecture tab: a top view of an out-of-order core with its front end, out-of-order window, issue ports, load/store unit, L2, L3 and memory controller, each block coloured by utilization"></a><figcaption>An out-of-order core, its caches and memory controller, coloured by utilization.</figcaption></figure>
+
+**Colours.** Idle blocks are a cool steel blue. As a block gets busier it turns teal, amber, orange and red, and a saturated block is a dark red-brown that glows. The colours get darker as they get hotter, so the order also reads in grayscale. The legend under the die gives the scale.
+
+**What "busy" means.** Every block reports a utilization between 0 and 100%:
+
+| Block | Utilization |
+|---|---|
+| Fetch | cycles in which fetch delivered micro-ops / cycles |
+| Decoder, rename and issue lanes | cycles in which at least that many micro-ops passed / cycles (lane 1 is busiest) |
+| ROB, scheduler, load and store queues, store buffer, fetch buffer | mean occupancy / capacity |
+| Physical register files | mean renamed registers in use / rename pool |
+| Issue ports (one column per functional unit) | busy cycles / cycles |
+| Commit | committed micro-ops / (cycles x commit width) |
+| Direction predictor, BTB, return stack | predictions / (cycles x fetch blocks per cycle) |
+| Caches | accesses / (cycles x ports) |
+| Memory controller | DRAM data-bus busy cycles / (cycles x channels) |
+
+A thin bar along the bottom of a cache shows its MSHR occupancy (blue); on the branch predictor it shows the mispredict rate (red, full at 20%). Hover any block for its exact numbers, or click it to pin a card with a sparkline of its recent utilization. Wires carry moving light pulses whose speed and density follow the traffic on that link: fetched micro-ops, the issue bus, loads and stores, misses from one cache level to the next.
+
+**Live or whole run.** *Live* shows the last 0.3 seconds of simulation, so you see program phases come and go: a memory-bound phase lights up the caches and the memory controller while the core cools, a compute phase heats the issue ports. *Whole run* shows averages since the start. When the run is paused or finished, the picture holds still.
+
+**Several cores.** With more than one core, the **Chip** view shows every core as a tile with a miniature of its floorplan, around the shared L3 and the memory controllers; click a tile (or pick **Core**) to open that core. Double-click the background to return to the chip.
+
+**GPU.** In GPU mode the **Device** view shows the compute units (CUs) in clusters on both sides of the L2, with the memory controllers along the top and bottom edges. A CU tile's colour is its issue-slot use; the strip along its bottom shows its ALU, SFU and LD/ST pipelines. Click a tile (or pick **CU**) to open one compute unit: its Sub-Group (SG) schedulers, register file, ALU, SFU and LD/ST pipelines (one column per unit, with its SIMD lanes), local memory banks, L1 data cache and barrier unit. Under MIMD the schedulers become an array of scalar cores and every SIMD lane a scalar unit.
+
+<figure class="shot"><a href="../assets/screenshots/18-gpu-architecture.png"><img src="../assets/screenshots/18-gpu-architecture.png" width="1600" height="900" loading="lazy" alt="Architecture tab in GPU mode: compute-unit tiles around a central L2, memory controllers along the edges"></a><figcaption>A GPU device: compute units around the L2, memory controllers along the edges.</figcaption></figure>
+
 ## Code and hot spots
 
 <figure class="shot"><a href="../assets/screenshots/03-cpu-code.png"><img src="../assets/screenshots/03-cpu-code.png" width="1600" height="900" loading="lazy" alt="Code tab with disassembly, execution counts and stall cycles, and a hot-spot list on the right"></a><figcaption>Disassembly with per-instruction execution counts and stall cycles, and the hot-spot ranking.</figcaption></figure>
@@ -187,11 +219,13 @@ Switch to **GPU** in the top bar. The left panel now holds the GPU configuration
 <figure class="shot"><a href="../assets/screenshots/08-gpu-kernel.png"><img src="../assets/screenshots/08-gpu-kernel.png" width="1600" height="900" loading="lazy" alt="GPU Kernel tab: kernel source editor on the left and the assembled listing with reconvergence points on the right"></a><figcaption>Kernel: the source on the left, the assembled listing on the right.</figcaption></figure>
 
 - **Kernel**: a source editor with syntax highlighting and the assembled listing, which shows register and shared-memory usage and the reconvergence point of every divergent branch. **Assemble** checks the kernel; **Save** writes it to a file. Pick a built-in kernel from the **Program** picker or open your own `.simt` file.
-- **Launch**: the grid and block dimensions (up to 3-D), and the kernel arguments. Each buffer has a type (`f32`, `u32`, `i32`), an element count and an initial value (zeros, ones, iota, random). Scalars follow the buffers in parameter order. The **Execution model** selector runs the kernel as SIMT warps, with independent thread scheduling (ITS) or on MIMD cores, with the parameters of each model. Press **Launch kernel** (or <kbd>Ctrl/Cmd</kbd>+<kbd>Enter</kbd>).
+- **Launch**: the grid and Work-Group (WG) dimensions (up to 3-D), and the kernel arguments. Each buffer has a type (`f32`, `u32`, `i32`), an element count and an initial value (zeros, ones, iota, random). Scalars follow the buffers in parameter order. The **Execution model** selector runs the kernel as SIMT warps, with independent thread scheduling (ITS) or on MIMD cores, with the parameters of each model. Press **Launch kernel** (or <kbd>Ctrl/Cmd</kbd>+<kbd>Enter</kbd>).
 - **GPU Dashboard**: cycles, IPC, thread instructions, achieved occupancy, SIMD efficiency, coalescing, bank conflicts and divergent branches; the issue-slot breakdown (issued, scoreboard, memory, pipeline, mem_throttle, barrier, idle, drained); occupancy and cache hit rates with a plain-language explanation of the limiter; a per-SM timeline and IPC per SM. An execution-model panel shows the model's own counters (reconvergences and yields under ITS, cores, collectives and merged requests under MIMD), a histogram of active lanes per issued warp instruction (SIMT and ITS) and a heatmap of every scheduler's or core's issue utilization. Under MIMD, core utilization replaces SIMD efficiency.
 - **Buffers**: device memory contents after the launch, to check results.
 
 <figure class="shot"><a href="../assets/screenshots/10-gpu-gpudashboard.png"><img src="../assets/screenshots/10-gpu-gpudashboard.png" width="1600" height="900" loading="lazy" alt="GPU dashboard with KPI tiles, issue-slot breakdown, occupancy and efficiency bars, timeline and IPC per SM"></a><figcaption>The GPU dashboard after a vector-add launch.</figcaption></figure>
+
+**Stepping a launch.** A launch runs in steps of a chosen number of cycles, and every view (the GPU dashboard, the Architecture tab and the buffers) refreshes between steps. The **Launch** button in the top bar is a split button: the left part launches, then pauses and resumes (<kbd>Space</kbd>); the chevron opens the launch options: **Cycles per step** (1 to 100K; the current value is shown on the button), the speed (step by step, watch, max), **Step one chunk** (<kbd>S</kbd>) and **Restart with fresh buffers** (<kbd>R</kbd>). **Step** next to it advances a paused launch by one step, starting one if needed. Stepping never changes the results: a launch run in steps gives exactly the statistics and buffers of one run straight through.
 
 The [GPU programming guide](gpu-simt.html) explains how to read these numbers and how to improve them.
 
@@ -211,10 +245,10 @@ Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kb
 
 | Key | Action |
 |---|---|
-| <kbd>Space</kbd> | Run or pause; in GPU mode, launch the kernel |
-| <kbd>S</kbd> | Step one cycle (or one instruction, if the step unit is set to Instr) |
+| <kbd>Space</kbd> | Run or pause; in GPU mode, launch, pause or resume the kernel |
+| <kbd>S</kbd> | Step one cycle (or one instruction, if the step unit is set to Instr); in GPU mode, advance the launch by one step |
 | <kbd>Shift</kbd>+<kbd>S</kbd> | Step one instruction |
-| <kbd>R</kbd> | Reset, applying pending configuration changes |
+| <kbd>R</kbd> | Reset, applying pending configuration changes; in GPU mode, restart the launch with fresh buffers |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd> | Import a program |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> | Filter the pipeline diagram (Pipeline tab) |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>Enter</kbd> | Launch the kernel (GPU mode) |
@@ -229,3 +263,5 @@ Set `SIMPIPE_UI_SHOTS` to a directory and the app renders a screenshot of every 
 ```shell
 SIMPIPE_UI_SHOTS=shots cargo run --release -p simpipe-ui
 ```
+
+`SIMPIPE_UI_SHOTS_ONLY=architecture` limits the run to the tabs named (comma-separated), and `SIMPIPE_UI_ARCH_VIEW` picks the Architecture tab's view (`chip`, `core:2`, `device`, `cu:5`). `SIMPIPE_UI_VIDEO_ARCH=tour.mp4` records a one-minute tour of the Architecture tab (it needs `ffmpeg`); the simulations advance by scripted steps, so the recording looks the same on any machine.
