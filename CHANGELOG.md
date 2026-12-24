@@ -31,6 +31,9 @@
   back-pressure.
 - Clearer errors for text files that are not assembly and for bad buffer
   counts.
+- Window, queue and buffer sizes are limited to 65536 entries, the BTB to
+  2^20 entries, the level-0 BTB to 4096 and the TAGE history to 65536 bits: a
+  mistyped size fails validation instead of exhausting host memory.
 
 ### Python
 - Type stubs for `simpipe._core`.
@@ -138,10 +141,15 @@
   - SSE floating point honours every MXCSR mode (rounding control, FTZ, DAZ,
     exception flags and masks), so `fenv.h` works; unmasked exceptions stop
     with `#XM`/`#MF`;
-  - `comiss`/`comisd` signal invalid on quiet NaNs, `ucomis*` do not.
+  - `comiss`/`comisd` signal invalid on quiet NaNs, `ucomis*` do not;
+  - `sqrtsd`/`sqrtss` of a negative denormal raise only invalid;
+  - `fxsave` leaves bytes 464..511 of its area alone, and the register stores
+    of `fxsave` and `fnsave` depend on the registers they save.
 - RISC-V:
   - exact directed-rounding FP addition near the top of the range;
   - assembler fixes (expression precedence, numeric local labels, `.align` padding, operand range checks);
+  - `.equ`/`.set` of a label gives its address; `li` of a label is an error
+    (use `la`) instead of silently dropping the following instructions;
   - `getcwd`;
   - `ecall` writes `a0`.
 - Out-of-order core: x86 macro-fusion of a flag-setting ALU instruction with
@@ -168,6 +176,12 @@
   (`abort()` exits with 134); delivery to a handler stops the simulation.
 - Sleeping advances the wall clocks; `clock_getres`, `sched_getaffinity`,
   `MADV_DONTNEED` zero-fill; invalid clock ids are rejected.
+- Every path has its own inode number (`stat`, `statx`, `getdents64` agree),
+  so `nftw` walks mounted directories; `ENOTDIR` and `EEXIST` (`O_EXCL`) as on
+  Linux.
+- `rt_sigpending`; per-resource limits (`RLIMIT_NOFILE` 1024, `RLIMIT_STACK`
+  8 MiB, the others unlimited); `mmap` fails with `ENOMEM` before reaching the
+  stack; very long sleeps saturate the clocks.
 - The auxiliary vector adds `AT_HWCAP`, `AT_CLKTCK`, `AT_SECURE` and
   `AT_EXECFN`. Every program's startup runs 32 more instructions, which moves
   the bundled benchmarks' cycle counts by at most 0.25%.

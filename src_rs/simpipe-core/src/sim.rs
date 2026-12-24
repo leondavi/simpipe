@@ -297,6 +297,9 @@ pub struct Simulation {
     wake: Vec<Cycle>,
     /// Per core: first cycle not yet ticked or accounted as idle.
     acct: Vec<Cycle>,
+    /// Skip the idle cycles of each core (`next_event`); off ticks every
+    /// core every cycle, the reference the skipping must match exactly.
+    idle_skip: bool,
 }
 
 impl Simulation {
@@ -431,6 +434,7 @@ impl Simulation {
             meta,
             wake: vec![0; cfg_cores],
             acct: vec![0; cfg_cores],
+            idle_skip: true,
         };
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
@@ -512,6 +516,13 @@ impl Simulation {
         self.cores.iter().map(|c| c.insts()).sum()
     }
 
+    /// Tick every core every cycle instead of skipping idle cycles. Results
+    /// are identical either way; this exists to check that they are.
+    #[doc(hidden)]
+    pub fn set_idle_skip(&mut self, on: bool) {
+        self.idle_skip = on;
+    }
+
     /// Advance the simulation by at most `max_cycles` cycles.
     /// Returns `Ok(true)` while the simulation can continue.
     pub fn step(&mut self, max_cycles: u64) -> SimResult<bool> {
@@ -545,7 +556,8 @@ impl Simulation {
                     c.skip_idle(self.acct[i].saturating_sub(1), idle);
                 }
                 self.acct[i] = now + 1;
-                self.wake[i] = if c.tick(now, &mut self.mem) { now + 1 } else { c.next_event(now).max(now + 1) };
+                let busy = c.tick(now, &mut self.mem);
+                self.wake[i] = if busy || !self.idle_skip { now + 1 } else { c.next_event(now).max(now + 1) };
             }
             // Thread errors (illegal instruction, unsupported feature...).
             for c in self.cores.iter_mut() {
@@ -789,15 +801,7 @@ impl Simulation {
         for c in self.cores.iter_mut() {
             match c {
                 Core::Ooo(core) => {
-                    let mut cs = core.finalize(cycles);
-                    // Top-down counts a slot as retiring when its micro-op is
-                    // renamed; at a snapshot (a stop on --max-cycles, or a live
-                    // view) the micro-ops still in flight have not retired yet.
-                    // Count their slots as back-end bound until they commit.
-                    let in_flight = cs.topdown.retiring.saturating_sub(cs.uops);
-                    cs.topdown.retiring -= in_flight;
-                    cs.topdown.backend_core += in_flight;
-                    cores.push(cs);
+                    cores.push(core.finalize(cycles));
                     profile.extend(core.profile());
                 }
                 Core::InOrder(core) => {

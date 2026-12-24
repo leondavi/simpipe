@@ -495,6 +495,9 @@ impl Dram {
         let xfer = (bytes as f64 / self.cfg.bytes_per_cycle.max(0.01)).ceil() as Cycle;
         let len = tm.ccd.max(xfer).max(1);
         let floor = self.floor;
+        // A write drained into idle time that began in the past still
+        // issues no earlier than the floor (nothing is booked below it).
+        let t = t.max(floor);
         self.banks[b].cols.set_floor(floor);
         self.bus[ch].set_floor(floor);
         // Forget what no request can observe any more.
@@ -771,6 +774,11 @@ impl Dram {
             c.rd.clear();
             c.wr.clear();
             c.wr_span = 0;
+            // Posted writes stay queued, but their arrival times belong to
+            // the old timeline (a warm-up clock runs far ahead).
+            for w in c.write_q.iter_mut() {
+                w.2 = 0;
+            }
         }
         for c in self.bus.iter_mut() {
             *c = Calendar::new(bw);
@@ -804,6 +812,51 @@ fn faw_ok(near: &[Cycle], c: Cycle, faw: Cycle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_timing_forgets_when_queued_writes_arrived() {
+        // A write posted late in a functional warm-up (its clock runs far
+        // ahead) and still queued when the timing is reset used to keep its
+        // arrival time: the first read afterwards drained it there and
+        // queued behind it, millions of cycles later (SMARTS sampling
+        // reported a deadlock).
+        let cfg = DramConfig::default();
+        let mut d = Dram::new(cfg.clone());
+        let w = 0;
+        let mut rows = (1..).map(|k: u64| k * cfg.row_bytes as u64).filter(|&a| d.map(a).1 == d.map(w).1);
+        let (r, r2) = (rows.next().unwrap(), rows.next().unwrap());
+        d.access(r, 64, false, 2_000_000);
+        d.write(w, 64, 1_000_000);
+        assert_eq!(d.chans[0].write_q.len(), 1, "the write waits behind the later read");
+        d.reset_timing();
+        // A third row of the same bank: no row hit on what stayed open.
+        let t = d.access(r2, 64, false, 100);
+        assert!(t < 2_000, "read after the reset done at {t}");
+        assert_eq!(d.stats.writes, 1);
+    }
+
+    #[test]
+    fn idle_write_drains_never_book_below_the_floor() {
+        // A write queued behind a read is drained in the idle time after
+        // that read, which may already be in the past (below the floor the
+        // memory system advanced to): its column must still be booked at or
+        // after the floor (calendars are never queried below it; a debug
+        // build asserted).
+        let cfg = DramConfig::default();
+        let mut d = Dram::new(cfg.clone());
+        d.access(0, 64, false, 0);
+        let r = *d.chans[0].rd.last().unwrap();
+        // A row hit on the open row of the read.
+        let other = (1..).map(|k: u64| k * 64).find(|&a| d.map(a) == d.map(0)).unwrap();
+        d.write(other, 64, 0);
+        assert_eq!(d.chans[0].write_q.len(), 1, "the write waits behind the read");
+        let floor = r + d.tm.rtw - 1;
+        d.floor = floor;
+        let row2 = (1..).map(|k: u64| k * cfg.row_bytes as u64).find(|&a| d.map(a).0 == 0).unwrap();
+        d.access(row2, 64, false, floor);
+        assert!(d.chans[0].write_q.is_empty(), "the write was drained");
+        assert!(d.chans[0].wr.iter().all(|&(w, _, _)| w >= floor), "{:?} below {floor}", d.chans[0].wr);
+    }
 
     #[test]
     fn dram_row_hits_have_higher_bandwidth_than_conflicts() {

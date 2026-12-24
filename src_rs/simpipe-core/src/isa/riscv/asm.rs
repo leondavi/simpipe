@@ -286,6 +286,8 @@ enum StmtKind {
     Inst {
         mnem: String,
         ops: Vec<String>,
+        /// Bytes reserved in pass 1.
+        size: u64,
     },
     Data {
         size: u8,
@@ -603,6 +605,8 @@ pub fn assemble(src: &str) -> SimResult<Program> {
         pcrel: HashMap::new(),
     };
     let mut stmts: Vec<Stmt> = vec![];
+    // `.equ`/`.set` definitions in order: (name, expression, statement, line).
+    let mut equs: Vec<(String, String, usize, usize)> = vec![];
     let mut sec = Sec::Text;
     let mut offs: HashMap<Sec, u64> = HashMap::new();
 
@@ -667,6 +671,7 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                     }
                     let v = asm.eval(&ops[1], 0, stmts.len(), line, true)?;
                     asm.equ.insert(ops[0].clone(), v);
+                    equs.push((ops[0].clone(), ops[1].clone(), stmts.len(), line));
                 }
                 "align" | "p2align" | "balign" => {
                     let n =
@@ -724,7 +729,7 @@ pub fn assemble(src: &str) -> SimResult<Program> {
         let ops = split_ops(rest);
         let size = inst_size(&asm, &head_lc, &ops, line)?;
         // Keep text 4-byte aligned for instructions.
-        stmts.push(Stmt { line, sec, offset: *off, kind: StmtKind::Inst { mnem: head_lc, ops } });
+        stmts.push(Stmt { line, sec, offset: *off, kind: StmtKind::Inst { mnem: head_lc, ops, size } });
         *off += size;
     }
 
@@ -741,10 +746,16 @@ pub fn assemble(src: &str) -> SimResult<Program> {
     let end = cur;
 
     // ---------------------------------------------------------- pass 2
+    // Symbols defined from labels get their final addresses now that the
+    // sections are placed (pass 1 only knew offsets within a section).
+    for (name, expr, idx, line) in &equs {
+        let v = asm.eval(expr, 0, *idx, *line, true)?;
+        asm.equ.insert(name.clone(), v);
+    }
     let mut bufs: HashMap<Sec, Vec<u8>> = HashMap::new();
     // Pre-compute %pcrel_hi targets (auipc address -> symbol address).
     for (idx, st) in stmts.iter().enumerate() {
-        if let StmtKind::Inst { mnem, ops } = &st.kind {
+        if let StmtKind::Inst { mnem, ops, .. } = &st.kind {
             if mnem == "auipc" && ops.len() == 2 && ops[1].trim().starts_with("%pcrel_hi(") {
                 let pc = asm.bases[&st.sec] + st.offset;
                 let inner = ops[1].trim().trim_start_matches("%pcrel_hi(").trim_end_matches(')');
@@ -787,8 +798,14 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                     buf.extend_from_slice(&v.to_le_bytes()[..*size as usize]);
                 }
             }
-            StmtKind::Inst { mnem, ops } => {
+            StmtKind::Inst { mnem, ops, size } => {
                 let words = encode(&asm, mnem, ops, pc, idx, st.line)?;
+                // Pass 1 sized `li` before the section addresses were known:
+                // an operand that depends on them (a label) may need more
+                // instructions than were reserved.
+                if 4 * words.len() as u64 != *size {
+                    return Err(err(st.line, "li needs a constant (use `la` for addresses)"));
+                }
                 for w in words {
                     buf.extend_from_slice(&w.to_le_bytes());
                 }
@@ -1298,6 +1315,69 @@ mod tests {
         let p = assemble(".byte 1, 2\n.balign 4\nnop\n.data\n.byte 7\n.align 3\n.byte 8").unwrap();
         assert_eq!(&p.text()[..4], &[1, 2, 1, 0]);
         assert_eq!(&p.sections[1].1[..9], &[7, 0, 0, 0, 0, 0, 0, 0, 8]);
+    }
+
+    #[test]
+    fn label_operands_get_final_addresses() {
+        // `li` of a label: pass 1 reserved one instruction for the offset 4,
+        // the address 0x10004 needs two; this used to overwrite the next
+        // statements and drop the last one.
+        let e = assemble("_start: nop\nfoo: nop\nli a0, foo\nli a7, 93\necall").unwrap_err();
+        assert!(e.to_string().contains("li needs a constant"), "{e}");
+        // Label differences are constants.
+        let w = words("start: nop\nnop\nend: li a0, end - start\nebreak");
+        assert_eq!((w.len(), decode32(w[2]).imm), (4, 8));
+        // A symbol defined from a label is that label's address.
+        let src = "_start:\nfoo: nop\n.equ X, foo\n.set Y, X + 8\nla a1, X\nla a2, Y\n.data\n.dword X, Y";
+        let p = assemble(src).unwrap();
+        let w = words(src);
+        let la = |k: usize| {
+            (TEXT_BASE as i64 + 4 * (1 + 2 * k as i64) + decode32(w[1 + 2 * k]).imm + decode32(w[2 + 2 * k]).imm) as u64
+        };
+        assert_eq!((la(0), la(1)), (TEXT_BASE, TEXT_BASE + 8));
+        let d = &p.sections[1].1;
+        assert_eq!(u64::from_le_bytes(d[0..8].try_into().unwrap()), TEXT_BASE);
+        assert_eq!(u64::from_le_bytes(d[8..16].try_into().unwrap()), TEXT_BASE + 8);
+        assert_eq!(decode32(words(".equ N, 3\n.equ M, N * 2\nli a0, M")[0]).imm, 6);
+    }
+
+    #[test]
+    fn expressions_match_a_reference_evaluator() {
+        // Random trees of + - * (unary minus, parentheses, decimal and hex
+        // literals) printed with the parentheses precedence requires.
+        fn gen(x: &mut u64, depth: u32) -> (String, i64, u8) {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            let r = *x;
+            if depth == 0 || r.is_multiple_of(5) {
+                let v = ((r >> 8) % 1000) as i64;
+                let sp = if r & 0x10 != 0 { " " } else { "" };
+                let t = if r & 0x20 != 0 { format!("{sp}0x{v:x}{sp}") } else { format!("{sp}{v}{sp}") };
+                return (t, v, 3);
+            }
+            if r % 5 == 1 {
+                let (t, v, p) = gen(x, depth - 1);
+                let t = if p < 3 { format!("({t})") } else { t };
+                return (format!("-{t}"), v.wrapping_neg(), 3);
+            }
+            let (lt, lv, lp) = gen(x, depth - 1);
+            let (rt, rv, rp) = gen(x, depth - 1);
+            let (op, prec, v) = match (r >> 4) % 3 {
+                0 => ('+', 1, lv.wrapping_add(rv)),
+                1 => ('-', 1, lv.wrapping_sub(rv)),
+                _ => ('*', 2, lv.wrapping_mul(rv)),
+            };
+            let lt = if lp < prec { format!("({lt})") } else { lt };
+            let rt = if rp <= prec { format!("({rt})") } else { rt };
+            (format!("{lt}{op}{rt}"), v, prec)
+        }
+        let mut x = 0x1234_5678_9abc_def1u64;
+        for _ in 0..3000 {
+            let (t, v, _) = gen(&mut x, 4);
+            let p = assemble(&format!(".data\n.dword {t}")).unwrap_or_else(|e| panic!("{t}: {e}"));
+            assert_eq!(i64::from_le_bytes(p.sections[0].1[..8].try_into().unwrap()), v, "{t}");
+        }
     }
 
     #[test]

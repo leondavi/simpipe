@@ -415,6 +415,10 @@ fn pieces(size: usize) -> impl Iterator<Item = (u64, u8)> {
     })
 }
 
+/// Bytes of the 512-byte fxsave area the processor writes (464..511 are
+/// available to software).
+const FXSAVE_WRITTEN: usize = 464;
+
 const FLAG_NAMES: [&str; 6] = ["invalid", "denormal", "zero-divide", "overflow", "underflow", "precision"];
 
 /// Instructions that do not check for pending exceptions.
@@ -438,7 +442,7 @@ impl X86Frontend {
         let (m, a) = self.x87_mem(i);
         let ar = addr_regs(&m);
         for (off, n) in pieces(size) {
-            e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: a + off, size: n });
+            e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: a.wrapping_add(off), size: n });
         }
     }
 
@@ -447,7 +451,7 @@ impl X86Frontend {
         let (m, a) = self.x87_mem(i);
         let ar = addr_regs(&m);
         for (off, n) in pieces(size) {
-            e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem = Some(MemInfo { addr: a + off, size: n });
+            e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem = Some(MemInfo { addr: a.wrapping_add(off), size: n });
         }
     }
 
@@ -687,8 +691,18 @@ impl X86Frontend {
                         b[28 + 10 * k as usize..38 + 10 * k as usize].copy_from_slice(&v.to_bytes());
                     }
                     self.mem.write_bytes(ea, &b);
+                    // The environment, then each register as an 8- and a
+                    // 2-byte store of its renamed ST(k) (as `fstp m80`).
+                    self.x87_store(e, i, 28, REG_FPSW);
+                    let ar = addr_regs(&self.x87_mem(i).0);
+                    for k in 0..8u8 {
+                        let r = self.fpu.reg(k);
+                        for (off, n) in pieces(10) {
+                            let addr = ea.wrapping_add(28 + 10 * k as u64 + off);
+                            e.uop(Store, &[ar[0], ar[1], r], &[]).mem = Some(MemInfo { addr, size: n });
+                        }
+                    }
                     self.fpu.reset();
-                    self.x87_store(e, i, 108, REG_FPSW);
                     e.uop(FpMisc, &[], &[REG_FPSW]);
                 }
                 // frstor
@@ -1083,10 +1097,16 @@ impl X86Frontend {
             for (k, x) in self.xmm.iter().enumerate() {
                 b[160 + 16 * k..176 + 16 * k].copy_from_slice(&x.to_le_bytes());
             }
-            self.mem.write_bytes(ea, &b);
-            for off in (0..512u64).step_by(16) {
-                let src = if (160..416).contains(&off) { REG_XMM0 + ((off - 160) / 16) as ArchReg } else { REG_FPSW };
-                e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem = Some(MemInfo { addr: ea + off, size: 16 });
+            // Bytes 464..511 belong to software: fxsave does not write them.
+            self.mem.write_bytes(ea, &b[..FXSAVE_WRITTEN]);
+            for off in (0..FXSAVE_WRITTEN as u64).step_by(16) {
+                let src = match off {
+                    32..=159 => self.fpu.reg(((off - 32) / 16) as u8),
+                    160..=415 => REG_XMM0 + ((off - 160) / 16) as ArchReg,
+                    _ => REG_FPSW,
+                };
+                e.uop(OpClass::Store, &[ar[0], ar[1], src], &[]).mem =
+                    Some(MemInfo { addr: ea.wrapping_add(off), size: 16 });
             }
         } else {
             let mut b = [0u8; 512];
@@ -1120,7 +1140,7 @@ impl X86Frontend {
             }
             for off in (0..512u64).step_by(16) {
                 let dst = if (160..416).contains(&off) { REG_XMM0 + ((off - 160) / 16) as ArchReg } else { REG_TMP0 };
-                e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: ea + off, size: 16 });
+                e.uop(OpClass::Load, &ar, &[dst]).mem = Some(MemInfo { addr: ea.wrapping_add(off), size: 16 });
             }
             self.x87_write_all(e);
         }

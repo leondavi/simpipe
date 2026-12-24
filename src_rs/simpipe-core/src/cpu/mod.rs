@@ -208,6 +208,12 @@ impl FuTable {
         None
     }
 
+    /// Earliest cycle after `now` at which a busy unit of any pool frees
+    /// up (`now` if none is busy).
+    pub fn next_free_after(&self, now: Cycle) -> Cycle {
+        self.pools.iter().filter_map(|p| p.units.iter().copied().filter(|&u| u > now).min()).min().unwrap_or(now)
+    }
+
     /// Earliest cycle any unit serving `c` frees up.
     pub fn next_free(&self, c: OpClass) -> Cycle {
         match self.map[c.idx()] {

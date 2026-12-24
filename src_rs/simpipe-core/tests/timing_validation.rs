@@ -5,13 +5,14 @@
 //! These tests pin the models to those first-principles numbers.
 
 use simpipe_core::bpred::{DirKind, UpdateAt};
-use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig, ThreadPolicy};
+use simpipe_core::config::{preset, CoreModel, FuOp, MemDepPolicy, SimConfig, ThreadPolicy};
 use simpipe_core::isa::riscv::asm::assemble;
 use simpipe_core::isa::riscv::RiscvFrontend;
 use simpipe_core::isa::{run_functional, Frontend};
 use simpipe_core::mem::GuestMemory;
 use simpipe_core::sim::{Program, Simulation};
 use simpipe_core::stats::SimStats;
+use simpipe_core::types::OpClass;
 
 /// A loop running `body` `iters` times (t6 is the loop counter).
 fn looped(body: &str, iters: u32, setup: &str) -> String {
@@ -485,11 +486,56 @@ _start:
         ];
         for (p, cfg) in configs {
             let skip = run(cfg.clone(), src);
+            // Reference: every core ticked every cycle, in small steps.
             let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
+            sim.set_idle_skip(false);
             while sim.step(1).unwrap() {}
             let exact = sim.stats();
             assert_eq!(stats_fingerprint(&skip), stats_fingerprint(&exact), "{name} on {p}");
         }
+    }
+}
+
+/// A ready micro-op waiting for a functional unit with an issue interval
+/// wakes when the unit frees up, whatever its class: idle skipping jumped
+/// past that cycle to the next completion (here a cache miss), doubling the
+/// run time when a non-divider pool had an `interval`.
+#[test]
+fn idle_skipping_waits_for_functional_unit_intervals() {
+    let src = r#"
+.text
+_start:
+    li s0, 0x40000000
+    li t6, 50
+    li a1, 3
+1:  ld a0, 0(s0)
+    mul a2, a1, a1
+    mul a3, a1, a1
+    mul a4, a1, a1
+    mul a5, a1, a1
+    mul a6, a1, a1
+    mul a7, a1, a1
+    add a0, a0, a2
+    li t0, 4096
+    add s0, s0, t0
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let mut ooo = preset("ooo-medium").unwrap();
+    let mul = ooo.ooo.fus.iter_mut().find(|p| p.name == "mul").unwrap();
+    mul.ops = vec![FuOp { class: OpClass::IntMul, latency: 1, pipelined: true, interval: 6 }];
+    let mut inorder = preset("inorder-dual").unwrap();
+    let mul = inorder.inorder.fus.iter_mut().find(|p| p.name == "mul").unwrap();
+    mul.ops = vec![FuOp { class: OpClass::IntMul, latency: 1, pipelined: true, interval: 6 }];
+    for cfg in [ooo, inorder] {
+        let skip = run(cfg.clone(), src);
+        let mut sim = Simulation::new(cfg.clone(), &Program::RiscvAsm(src.into()), &[]).unwrap();
+        sim.set_idle_skip(false);
+        let exact = sim.run().unwrap();
+        assert_eq!(stats_fingerprint(&skip), stats_fingerprint(&exact), "{}", cfg.name);
     }
 }
 
@@ -1213,6 +1259,7 @@ fn inorder_idle_skipping_is_exact() {
         let mut sim = Simulation::new_multi(cfg.clone(), &progs, &[]).unwrap();
         let skip = sim.run().unwrap();
         let mut sim = Simulation::new_multi(cfg, &progs, &[]).unwrap();
+        sim.set_idle_skip(false);
         while sim.step(1).unwrap() {}
         let exact = sim.stats();
         let key = |st: &SimStats| serde_json::to_string(&(st.cycles, &st.cores, &st.caches, &st.dram)).unwrap();
@@ -1418,4 +1465,29 @@ fn x86_macro_fusion_saves_a_rename_slot() {
     assert_eq!(uops_on, uops_off, "fusion changes slots, not micro-ops");
     assert!((on / 2000.0 - 3.25).abs() < 0.05, "fused: {} cycles per iteration", on / 2000.0);
     assert!((off / 2000.0 - 3.5).abs() < 0.05, "unfused: {} cycles per iteration", off / 2000.0);
+}
+
+/// Top-down `retiring` counts rename slots, and a fused branch uses none:
+/// in a run stopped at `max_cycles` (micro-ops still in flight) it equals
+/// the committed micro-ops minus the committed fused branches. Fused
+/// branches were counted as slots when removing the in-flight micro-ops,
+/// so nothing was removed and the in-flight slots stayed `retiring`.
+#[test]
+fn x86_fused_branches_retire_no_topdown_slot() {
+    // Rename-bound, as in `x86_macro_fusion_saves_a_rename_slot`, so every
+    // `jnz` is in the fetch buffer when its `dec` renames and fuses with it.
+    let mut cfg = preset("ooo-large").unwrap();
+    cfg.mem.perfect = true;
+    cfg.ooo.rename_width = 4;
+    cfg.ooo.fus[0].count = 8;
+    cfg.sim.max_cycles = 3001;
+    let st = run_x86(cfg, X86_INC);
+    let c = &st.cores[0];
+    assert_eq!(st.stop_reason, "max_cycles reached");
+    assert!(c.avg_rob_occupancy > 4.0, "micro-ops in flight: {}", c.avg_rob_occupancy);
+    let fused = c.op_mix["branch"];
+    assert_eq!(c.topdown.retiring, c.uops - fused, "{:?}", c.topdown);
+    let td = &c.topdown;
+    let sum = td.retiring + td.bad_speculation + td.frontend_bound + td.backend_memory + td.backend_core;
+    assert_eq!(sum, td.slots);
 }
