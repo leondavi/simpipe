@@ -98,7 +98,7 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 | **In-order core** | The original simpipe design, extended: fine-grained multithreading (RR, EVENT, COARSE, ICOUNT), per-register scoreboard, optional bypassing, superscalar issue, configurable depth and branch resolution |
 | **Branch prediction** | TAGE, tournament, gshare, bimodal, static and perfect; set-associative BTB, return-address stack, path-history indirect predictor |
 | **Memory** | Multi-level caches (LRU, tree-PLRU, SRRIP, random), MSHRs with hit-under-miss, next-line and stride prefetchers with late-prefetch accounting, write-allocate, write-validate or no-allocate policies, private L1/L2 and shared L3 |
-| **DRAM** | Banked open-page model with tCAS, tRCD, tRP, tRAS, tRRD, tFAW and tCCD; channel interleaving and per-channel bus bandwidth; a write queue drained at watermarks |
+| **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh; open, closed or timeout page policy; hashed channel/bank mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
 | **ISAs** | RISC-V RV64GC + Zba, Zbb, Zicond (built-in assembler and disassembler); x86-64 integer + SSE/SSE2 with micro-op cracking and a stack engine; the open SIMT GPU ISA; legacy gem5 traces |
 | **GPU** | SMs with LRR, GTO or two-level warp schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, shared-memory bank conflicts, L2 atomics, barriers, occupancy-driven block dispatch |
 | **Analysis** | Top-down breakdown, dispatch-stall reasons, ROB/IQ occupancy, per-PC cycle profiles, time series, Kanata logs for [Konata](https://github.com/shioyadan/Konata), JSON statistics |

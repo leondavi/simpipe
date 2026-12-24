@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bpred::{BpredConfig, DirKind, UpdateAt};
-use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement};
+use crate::mem::{CacheConfig, DramConfig, PhysAlloc, Prefetcher, Replacement};
 use crate::types::{OpClass, SimError, SimResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +254,9 @@ pub struct MemConfig {
     pub l2: Option<CacheConfig>,
     pub l3: Option<CacheConfig>,
     pub dram: DramConfig,
+    /// Placement of the cores' addresses in physical memory: `identity` or
+    /// `random_4k` (pseudo-random 4 KiB frames, deterministic).
+    pub phys_alloc: PhysAlloc,
 }
 
 impl Default for MemConfig {
@@ -303,6 +306,7 @@ impl Default for MemConfig {
                 ..Default::default()
             }),
             dram: DramConfig::default(),
+            phys_alloc: PhysAlloc::Identity,
         }
     }
 }
@@ -916,6 +920,13 @@ pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
     }
     if d.row_bytes < d.interleave_bytes.max(64) || !d.row_bytes.is_power_of_two() {
         errs.push(format!("{path}.row_bytes must be a power of two >= interleave_bytes (got {})", d.row_bytes));
+    }
+    let row_cycle = d.t_rfc as u64 + d.t_ras as u64 + d.t_rp as u64 + d.t_rcd as u64;
+    if d.t_refi != 0 && (d.t_refi as u64) <= row_cycle {
+        errs.push(format!(
+            "{path}.t_refi must be 0 (no refresh) or > t_rfc + t_ras + t_rp + t_rcd = {row_cycle} (got {})",
+            d.t_refi
+        ));
     }
 }
 

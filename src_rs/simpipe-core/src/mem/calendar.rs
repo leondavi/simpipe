@@ -318,6 +318,7 @@ impl Calendar {
     }
 
     /// First cycle >= `now` with spare capacity (no reservation).
+    #[cfg(test)]
     #[inline]
     pub(crate) fn first_free(&self, now: Cycle) -> Cycle {
         debug_assert!(now >= self.floor, "calendar queried at {now} below its floor {}", self.floor);
@@ -351,15 +352,22 @@ impl Calendar {
         c
     }
 
-    /// Reserve `len` consecutive fully free cycles starting at or after `now`.
-    pub(crate) fn reserve_span(&mut self, now: Cycle, len: u32) -> Cycle {
+    /// First start >= `now` of `len` consecutive cycles with spare capacity
+    /// (no reservation).
+    pub(crate) fn first_span(&self, now: Cycle, len: u32) -> Cycle {
         debug_assert!(now >= self.floor, "calendar queried at {now} below its floor {}", self.floor);
         let len = len.max(1) as Cycle;
         let mut start = self.next_free(now);
         while let Some(f) = self.next_full(start, start + len) {
             start = self.next_free(f);
         }
-        self.fill(start, start + len);
+        start
+    }
+
+    /// Reserve `len` consecutive fully free cycles starting at or after `now`.
+    pub(crate) fn reserve_span(&mut self, now: Cycle, len: u32) -> Cycle {
+        let start = self.first_span(now, len);
+        self.fill(start, start + len.max(1) as Cycle);
         start
     }
 }

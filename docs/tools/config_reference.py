@@ -83,6 +83,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "mem.l1d": ("cache", "Level-1 data cache.", "see cache table"),
     "mem.l2": ("cache or null", "Private level-2 cache. Set to `null` to remove the level.", "see cache table"),
     "mem.l3": ("cache or null", "Shared last-level cache. Set to `null` to remove the level.", "see cache table"),
+    "mem.phys_alloc": ("enum", "Placement of the cores' addresses in physical memory: `identity`, or `random_4k` (each 4 KiB page on a pseudo-random, deterministic frame, as an OS allocator scatters pages; physically indexed L2/L3 sets and DRAM banks then see page-random placement, and prefetchers do not cross pages).", "`identity`, `random_4k`"),
     # sim
     "sim.max_insts": ("int", "Stop after this many committed instructions per thread (0 = run to completion).", "0 or more"),
     "sim.max_cycles": ("int", "Stop after this many cycles (0 = no limit).", "0 or more"),
@@ -111,6 +112,7 @@ CACHE: dict[str, tuple[str, str, str]] = {
     "replacement": ("enum", "Replacement policy.", "`lru`, `plru`, `srrip`, `random`"),
     "write_miss": ("enum", "Write-miss policy: `fetch` (write-allocate), `validate` (allocate without fetching), `no_allocate`.", "`fetch`, `validate`, `no_allocate`"),
     "prefetcher": ("object", "Prefetcher: `{kind = \"none\"}`, `{kind = \"next_line\", degree = N}` or `{kind = \"stride\", degree = N, table = M}` (PC-indexed).", "degree 1 to 8"),
+    "prefetch_throttle": ("bool", "Throttle the next-line prefetcher by its accuracy: every 256 prefetches, below 25% useful it issues on every 4th, then every 16th trigger; above 50% it steps back up.", "`true`, `false`"),
 }
 
 DRAM: dict[str, tuple[str, str, str]] = {
@@ -121,13 +123,22 @@ DRAM: dict[str, tuple[str, str, str]] = {
     "t_rrd": ("int", "Minimum spacing of activates to different banks of a channel.", "4 to 20"),
     "t_faw": ("int", "Window in which at most four activates may be issued per channel.", "30 to 120"),
     "t_ccd": ("int", "Minimum spacing of column commands to the same bank.", "4 to 12"),
+    "t_wtr": ("int", "Write-to-read turnaround: a read column waits this long after the end of write data on its channel.", "5 to 30"),
+    "t_rtw": ("int", "Read-to-write turnaround: a write column waits this long after a read column on its channel.", "5 to 30"),
+    "t_refi": ("int", "Refresh interval: every channel is refreshed (all banks) this often; 0 disables refresh. DDR4: 7.8 us.", "0, 2000 to 30000"),
+    "t_rfc": ("int", "Refresh cycle time: the banks of a channel are unavailable this long per refresh. DDR4 8 Gb: 350 ns.", "100 to 1500"),
     "banks": ("int", "Banks per channel.", "8 to 32"),
     "row_bytes": ("int", "Row (page) size in bytes.", "1024 to 8192"),
     "bytes_per_cycle": ("float", "Data bandwidth of each channel, in bytes per core cycle.", "4 to 32"),
     "channels": ("int", "Independent channels.", "1 to 8"),
     "interleave_bytes": ("int", "Address interleaving granularity across channels.", "64 to 4096"),
+    "mapping": ("enum", "Address mapping: `linear` (channel from the bits above `interleave_bytes`, row groups rotate through banks), `bank_hash` (bank offset by a hash of the row), `wide` (also the channel offset by a hash of all upper bits, so power-of-two strides use every channel).", "`linear`, `bank_hash`, `wide`"),
     "overhead": ("int", "Fixed controller and interconnect overhead in cycles.", "10 to 100"),
-    "write_queue": ("int", "Write-queue high watermark: writes are buffered and drained in bursts.", "16 to 64"),
+    "write_queue": ("int", "Write-queue high watermark per channel. Writes are served in write mode, entered at this watermark or when no read waits, and left below half of it once reads wait.", "16 to 64"),
+    "scheduler": ("enum", "Bank scheduling: `fr_fcfs` (row hits first, capped by `frfcfs_cap`) or `fcfs` (arrival order).", "`fr_fcfs`, `fcfs`"),
+    "frfcfs_cap": ("int", "FR-FCFS-Cap: after this many accesses to an open row, requests stop overtaking an older request to another row of the bank (0 = no cap).", "0, 4 to 32"),
+    "page_policy": ("enum", "Row-buffer policy: `open` (close on a conflict), `closed` (precharge after the last queued access), `timeout` (precharge after `page_timeout` idle cycles).", "`open`, `closed`, `timeout`"),
+    "page_timeout": ("int", "Idle cycles before a row is closed under the `timeout` policy.", "50 to 2000"),
 }
 
 GPU: dict[str, tuple[str, str, str]] = {

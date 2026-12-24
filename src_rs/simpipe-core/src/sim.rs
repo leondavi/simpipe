@@ -321,6 +321,7 @@ impl Simulation {
         }
         let isa = programs[0].isa()?;
         let mut mem = MemSystem::new(cfg.mem.dram.clone());
+        mem.set_phys_alloc(cfg.mem.phys_alloc);
         let mut shared_next = None;
         if let Some(l3) = &cfg.mem.l3 {
             shared_next = Some(mem.add_cache(l3.clone(), None));
