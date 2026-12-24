@@ -3206,3 +3206,108 @@ fn accesses_at_the_top_of_the_address_space_wrap() {
         assert!(per.iter().flatten().filter_map(|u| u.mem).any(|m| m.addr < 0x1000), "{code:02x?}");
     }
 }
+
+/// Random instruction sequences (biased toward x87, SSE and prefixes, over
+/// random x87 control words, MXCSR modes and register stacks) decode,
+/// disassemble and execute without panicking. `FUZZ_ITERS` and `FUZZ_SEED`
+/// run it longer.
+#[test]
+fn random_instruction_sequences_never_panic() {
+    let iters: u64 = std::env::var("FUZZ_ITERS").ok().and_then(|s| s.parse().ok()).unwrap_or(20000);
+    let seed: u64 = std::env::var("FUZZ_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let mut r = Lcg(seed);
+    let mut fails = Vec::new();
+    let mut steps = 0u64;
+    for n in 0..iters {
+        let mut code: Vec<u8> = Vec::new();
+        // fldcw [r15]; ldmxcsr [r15+4]; then up to eight fld tbyte [r15+16/32/48]
+        code.extend_from_slice(&[0x41, 0xd9, 0x2f, 0x41, 0x0f, 0xae, 0x57, 0x04]);
+        let pushes = r.next() % 9;
+        for k in 0..pushes {
+            code.extend_from_slice(&[0x41, 0xdb, 0x6f, (16 + 16 * (k % 3)) as u8]);
+        }
+        let ninst = 1 + r.next() % 6;
+        for _ in 0..ninst {
+            for _ in 0..(r.next() % 3) {
+                let p = [0x66, 0xf2, 0xf3, 0x67, 0x2e, 0x64, 0x9b, 0xf0][(r.next() % 8) as usize];
+                code.push(p);
+            }
+            if r.next().is_multiple_of(3) {
+                code.push(0x40 | (r.next() % 16) as u8);
+            }
+            match r.next() % 4 {
+                0 | 1 => code.push(0xd8 + (r.next() % 8) as u8),
+                2 => {
+                    code.push(0x0f);
+                    code.push((r.next() % 256) as u8);
+                }
+                _ => code.push((r.next() % 256) as u8),
+            }
+            // ModRM, then SIB, displacement and immediate bytes.
+            let modrm = (r.next() % 256) as u8;
+            code.push(modrm);
+            for _ in 0..(r.next() % 6) {
+                code.push((r.next() % 256) as u8);
+            }
+        }
+        code.push(0xc3);
+        let fcw = (r.next() as u16) & 0x1f7f;
+        let mx = (r.next() as u32) & 0xffff;
+        let vals: Vec<u64> = (0..6).map(|_| r.next()).collect();
+        let regs: Vec<u64> = (0..16)
+            .map(|k| match r.next() % 4 {
+                0 => DATA + 0x100 + (r.next() % 0x800),
+                1 => r.next() % 64,
+                2 => r.next(),
+                _ => DATA + 0x200 + 8 * k,
+            })
+            .collect();
+        let c2 = code.clone();
+        let res = std::panic::catch_unwind(move || {
+            for k in 0..c2.len() {
+                if let Ok(i) = decode::decode(&c2[k..], BASE) {
+                    let _ = disasm::format(&i, BASE);
+                }
+            }
+            let mut fe = X86Frontend::from_code(&c2, BASE);
+            let sp = fe.gpr[4];
+            for (k, v) in regs.iter().enumerate() {
+                if k != 4 {
+                    fe.gpr[k] = *v;
+                }
+            }
+            fe.gpr[15] = DATA;
+            fe.gpr[4] = sp;
+            for k in 0..16 {
+                fe.xmm[k] = (vals[k % 6] as u128) << 64 | vals[(k + 1) % 6] as u128;
+            }
+            fe.mem.write_u16(DATA, fcw);
+            fe.mem.write_u32(DATA + 4, mx);
+            for k in 0..3u64 {
+                fe.mem.write_u64(DATA + 16 + 16 * k, vals[k as usize]);
+                fe.mem.write_u16(DATA + 24 + 16 * k, vals[3 + k as usize] as u16);
+            }
+            let mut v = Vec::new();
+            let mut ok = 0u64;
+            for _ in 0..40 {
+                v.clear();
+                match fe.step(&mut v) {
+                    Ok(true) => ok += 1,
+                    _ => break,
+                }
+            }
+            ok
+        });
+        if let Ok(k) = res {
+            steps += k;
+        }
+        if res.is_err() {
+            fails.push(format!("iter {n}: {:02x?}", code));
+            if fails.len() > 20 {
+                break;
+            }
+        }
+    }
+    assert!(steps > iters, "too few instructions executed: {steps}");
+    assert!(fails.is_empty(), "{} panics:\n{}", fails.len(), fails.join("\n"));
+}
