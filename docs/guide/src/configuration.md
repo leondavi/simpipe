@@ -137,7 +137,7 @@ The engine checks every configuration before it runs and reports all problems at
 - **Functional units** (`ooo.fus`, `inorder.fus`): at least one pool, each with `count >= 1`, at least one op class, and latencies of at least 1.
 - **Branch predictor:** `table_bits` 1 to 24, `history_bits` 1 to 63, `indirect_bits` 2 to 20, `tage_tables` 1 to 16, `tage_table_bits` 1 to 24, `tage_tag_bits` 4 to 16, `btb_assoc` 1 to 64, `ras_entries` 1 to 65536, and `btb_entries >= btb_assoc`.
 - **Caches** (every level present): `size_kb`, `assoc`, `mshrs` and `ports` at least 1; `line_bytes` a power of two of at least 4; at least one set (`size_kb x 1024 >= assoc x line_bytes`); a next-line prefetcher `degree` of at least 1, a stride prefetcher `degree` of 1 to 8 and `table` of at least 1.
-- **DRAM:** `channels`, `banks`, `t_ccd` and `write_queue` at least 1; `bytes_per_cycle >= 1`; `interleave_bytes` a power of two of at least 64; `row_bytes` a power of two no smaller than `interleave_bytes`.
+- **DRAM:** `channels`, `banks`, `t_ccd` and `write_queue` at least 1; `bytes_per_cycle >= 1`; `interleave_bytes` a power of two of at least 64; `row_bytes` a power of two no smaller than `interleave_bytes`; `t_refi` either 0 (no refresh) or larger than `t_rfc + t_ras + t_rp + t_rcd`.
 - **Sampling:** `sim.sampling.unit_insts >= 1`.
 
 ## Parameter reference

@@ -36,6 +36,38 @@
 - Type stubs for `simpipe._core`.
 - `Stats.level_miss_rate()` and `Stats.branch_mpki()`.
 
+### Memory system
+- DRAM controller (`mem.dram`, also the GPU's):
+  - FR-FCFS-Cap scheduling (`scheduler`, `frfcfs_cap`): row hits are served
+    ahead of an older request to another row of the bank. GPU streaming
+    bandwidth no longer depends on the problem size (four streams 256 KiB
+    apart: 17.6 B/cycle at N = 2^19 before, 38.6 now; 37 to 42 at 2^21).
+  - Activates meet tRRD and tFAW exactly whatever the booking order. The
+    previous model could exceed the tFAW limit under heavy random load
+    (8 B/cycle against a 2.8 B/cycle bound for `mlp.s` on four cores).
+  - All-bank refresh (`t_refi`, `t_rfc`) and read/write turnarounds
+    (`t_wtr`, `t_rtw`), with DDR4-3200 defaults for the CPU and GDDR-class
+    defaults for the GPU.
+  - Page policies `open`, `closed` and `timeout` (`page_policy`,
+    `page_timeout`; default `timeout`, 160 ns on the CPU).
+  - Address mappings `linear`, `bank_hash` and `wide` (`mapping`, default
+    `wide`): power-of-two strides spread over every channel.
+  - Write mode as in Ramulator: entered at the high watermark or when no read
+    waits.
+  - New statistics: `reordered_hits`, `turnarounds`, `refresh_delays`.
+  - Validated against a cycle-by-cycle reference controller.
+- Caches:
+  - The next-line prefetcher is throttled by its accuracy
+    (`prefetch_throttle`, default on): useless prefetches such as the L2's
+    on `pointer_chase.s` drop by 90%.
+  - New statistics: `writeback_misses`, `upper_prefetch_hits` (a lower
+    level's prefetch first used by an upper level's prefetch).
+- `mem.phys_alloc = "random_4k"` places each 4 KiB page on a pseudo-random
+  frame (default `identity`).
+- Result changes: memory-bound programs change by up to about +/-30% on the
+  CPU (STREAM-like kernels faster on `ooo-large`, slower on in-order cores
+  because of refresh and turnarounds) and up to 2x on GPU streaming kernels.
+
 ### Calibration
 - `ooo-medium` and `ooo-large` now have a 4- and 5-cycle load-to-use latency
   (L1D hit 3 and 4 cycles, store-to-load forwarding no slower than an L1D hit),

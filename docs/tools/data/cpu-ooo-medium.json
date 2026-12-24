@@ -414,7 +414,8 @@
         "kind": "next_line",
         "degree": 1
       },
-      "write_miss": "fetch"
+      "write_miss": "fetch",
+      "prefetch_throttle": true
     },
     "l1d": {
       "name": "l1d",
@@ -430,7 +431,8 @@
         "degree": 2,
         "table": 64
       },
-      "write_miss": "fetch"
+      "write_miss": "fetch",
+      "prefetch_throttle": true
     },
     "l2": {
       "name": "l2",
@@ -445,7 +447,8 @@
         "kind": "next_line",
         "degree": 1
       },
-      "write_miss": "fetch"
+      "write_miss": "fetch",
+      "prefetch_throttle": true
     },
     "l3": {
       "name": "l3",
@@ -459,7 +462,8 @@
       "prefetcher": {
         "kind": "none"
       },
-      "write_miss": "fetch"
+      "write_miss": "fetch",
+      "prefetch_throttle": true
     },
     "dram": {
       "t_cas": 42,
@@ -469,14 +473,24 @@
       "t_rrd": 15,
       "t_faw": 90,
       "t_ccd": 8,
+      "t_wtr": 22,
+      "t_rtw": 22,
+      "t_refi": 23400,
+      "t_rfc": 1050,
       "banks": 16,
       "row_bytes": 8192,
       "bytes_per_cycle": 8.0,
       "channels": 1,
       "interleave_bytes": 256,
+      "mapping": "wide",
       "overhead": 30,
-      "write_queue": 32
-    }
+      "write_queue": 32,
+      "scheduler": "fr_fcfs",
+      "frfcfs_cap": 16,
+      "page_policy": "timeout",
+      "page_timeout": 480
+    },
+    "phys_alloc": "identity"
   },
   "sim": {
     "max_insts": 0,

@@ -80,7 +80,7 @@ You can run several independent cores (`cores = N`). Each runs its own copy of t
 
 ### Caches, DRAM and branch predictors
 
-The memory system has any number of set-associative cache levels with MSHRs (outstanding-miss slots), prefetchers and replacement policies, backed by a banked open-page DRAM model with standard DDR timing parameters. Branch prediction includes TAGE, tournament, gshare, bimodal, static and perfect predictors, a BTB, a return-address stack and an indirect-target predictor.
+The memory system has any number of set-associative cache levels with MSHRs (outstanding-miss slots), prefetchers and replacement policies, backed by a DRAM controller model with FR-FCFS scheduling, standard DDR timing parameters, refresh, read/write turnarounds, open, closed or timeout page policies and hashed address mappings. Branch prediction includes TAGE, tournament, gshare, bimodal, static and perfect predictors, a BTB, a return-address stack and an indirect-target predictor.
 
 ### Presets and parameters
 

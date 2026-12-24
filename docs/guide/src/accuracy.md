@@ -38,6 +38,9 @@ maturin develop --release && pytest
 | Store-set learning | Violations at least 1 and at most 4; conservative policy 0 | pass |
 | DRAM latency and memory-level parallelism | Misses above 80 cycles; 16 MSHRs much faster than 1 | pass |
 | Row-buffer locality | Sequential access much faster than conflicting rows | pass |
+| DRAM controller against a cycle-by-cycle FR-FCFS reference controller (`mem/dram_ref.rs`): random, 4 and 16 streams, CPU and GPU DRAM, up to 75% of capacity | Reference mean read latency | reads within 8%; with a third of the requests writes within 20%; saturation bandwidth within 7% |
+| DRAM idle latencies per page policy, refresh, tWTR, tRRD/tFAW under out-of-order booking | Closed-form values | exact |
+| Streaming bandwidth versus footprint (four streams 256 KiB apart) | Flat in the problem size | within 15% of the best, above 55% of the peak |
 | SMARTS sampling on a two-phase program | Full-detail IPC | within 6% (0.2% on the kernel suite) |
 | GPU streaming copy, 64K to 1M elements | DRAM bandwidth bound | at least the bound, at most 1.75 times it plus 2,000 cycles |
 

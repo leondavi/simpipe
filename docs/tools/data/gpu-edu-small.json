@@ -50,7 +50,8 @@
     "prefetcher": {
       "kind": "none"
     },
-    "write_miss": "no_allocate"
+    "write_miss": "no_allocate",
+    "prefetch_throttle": true
   },
   "l2": {
     "name": "l2",
@@ -64,7 +65,8 @@
     "prefetcher": {
       "kind": "none"
     },
-    "write_miss": "validate"
+    "write_miss": "validate",
+    "prefetch_throttle": true
   },
   "dram": {
     "t_cas": 40,
@@ -74,13 +76,22 @@
     "t_rrd": 8,
     "t_faw": 40,
     "t_ccd": 4,
+    "t_wtr": 8,
+    "t_rtw": 8,
+    "t_refi": 5460,
+    "t_rfc": 224,
     "banks": 16,
     "row_bytes": 2048,
     "bytes_per_cycle": 16.0,
     "channels": 4,
     "interleave_bytes": 256,
+    "mapping": "wide",
     "overhead": 80,
-    "write_queue": 64
+    "write_queue": 64,
+    "scheduler": "fr_fcfs",
+    "frfcfs_cap": 16,
+    "page_policy": "timeout",
+    "page_timeout": 224
   },
   "warm_caches": false,
   "timeline_interval": 0,
