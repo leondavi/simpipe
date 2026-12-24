@@ -75,6 +75,52 @@ pub struct TimelineSample {
     /// Warp instructions issued in the interval.
     pub issued: u64,
     pub stalls: StallBreakdown,
+    /// Busy unit-cycles of the SM's pipelines in the interval: alu, sfu,
+    /// ldst (see [`SmActivity`]).
+    #[serde(default)]
+    pub pipe_busy: [u64; 3],
+    /// Cycles the shared-memory banks were occupied in the interval.
+    #[serde(default)]
+    pub smem_busy: u64,
+    /// Global memory sector requests the SM sent in the interval.
+    #[serde(default)]
+    pub mem_requests: u64,
+}
+
+/// Cumulative activity of one SM, for utilization views (the GUI's
+/// architecture heat map). Busy times are unit-cycles: a unit holding an
+/// instruction for 4 cycles adds 4.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmActivity {
+    /// Busy cycles of every pipeline unit, by kind. The units are those of
+    /// the simulated configuration: under mimd every SIMD lane of a
+    /// pipeline is a scalar unit.
+    pub alu_busy: Vec<u64>,
+    pub sfu_busy: Vec<u64>,
+    pub ldst_busy: Vec<u64>,
+    /// Cycles the shared-memory banks were occupied (one per
+    /// conflict-serialized wavefront).
+    pub smem_busy: u64,
+    /// Global memory sector requests sent to the L1 (loads) or the L2
+    /// (stores and atomics).
+    pub mem_requests: u64,
+    /// The SM's L1 data cache: demand accesses, misses and MSHR occupancy.
+    pub l1_accesses: u64,
+    pub l1_misses: u64,
+    pub l1_mshr_busy: u64,
+}
+
+/// Cumulative memory-side counters at a timeline boundary (the shared L2
+/// and DRAM have no per-SM samples).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemSample {
+    pub cycle: u64,
+    pub l2_accesses: u64,
+    pub l2_misses: u64,
+    pub dram_bus_busy: u64,
+    pub dram_bytes: u64,
 }
 
 /// Instructions issued per execution unit class.
@@ -177,6 +223,11 @@ pub struct LaunchStats {
     pub collectives: u64,
     /// mimd: global requests merged by `mimd.coalesce_window`.
     pub coalesce_merges: u64,
+    /// Per-SM activity counters (pipelines, shared memory, L1).
+    pub sm_activity: Vec<SmActivity>,
+    /// Cumulative L2 and DRAM counters at every timeline boundary (with a
+    /// timeline only), the last at the end of the launch.
+    pub mem_timeline: Vec<MemSample>,
 }
 
 impl LaunchStats {

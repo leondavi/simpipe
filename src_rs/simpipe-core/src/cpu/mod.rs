@@ -163,6 +163,8 @@ pub struct PoolState {
     /// Next cycle each unit can accept an operation.
     units: Vec<Cycle>,
     pub busy: u64,
+    /// Busy cycles of each unit (`busy` is their sum).
+    pub unit_busy: Vec<u64>,
 }
 
 /// Functional-unit availability tracker.
@@ -177,7 +179,8 @@ impl FuTable {
         let mut map = [None; OpClass::COUNT];
         let mut states = Vec::new();
         for (pi, p) in pools.iter().enumerate() {
-            states.push(PoolState { name: p.name.clone(), units: vec![0; p.count.max(1) as usize], busy: 0 });
+            let n = p.count.max(1) as usize;
+            states.push(PoolState { name: p.name.clone(), units: vec![0; n], busy: 0, unit_busy: vec![0; n] });
             for op in &p.ops {
                 if map[op.class.idx()].is_none() {
                     let latency = op.latency.max(1);
@@ -191,7 +194,7 @@ impl FuTable {
             }
         }
         if states.is_empty() {
-            states.push(PoolState { name: "generic".into(), units: vec![0; 1], busy: 0 });
+            states.push(PoolState { name: "generic".into(), units: vec![0; 1], busy: 0, unit_busy: vec![0; 1] });
         }
         // Unmapped classes fall back to the first pool with latency 1.
         for m in map.iter_mut() {
@@ -212,15 +215,21 @@ impl FuTable {
     pub fn try_issue(&mut self, c: OpClass, now: Cycle) -> Option<u32> {
         let m = self.map[c.idx()]?;
         let pool = &mut self.pools[m.pool];
-        for u in pool.units.iter_mut() {
+        for (u, b) in pool.units.iter_mut().zip(pool.unit_busy.iter_mut()) {
             if *u <= now {
                 let occ = m.occupancy as u64;
                 *u = now + occ;
                 pool.busy += occ;
+                *b += occ;
                 return Some(m.latency);
             }
         }
         None
+    }
+
+    /// Busy cycles of every unit of every pool (pool order).
+    pub fn unit_busy(&self) -> Vec<Vec<u64>> {
+        self.pools.iter().map(|p| p.unit_busy.clone()).collect()
     }
 
     /// Earliest cycle after `now` at which a busy unit of any pool frees

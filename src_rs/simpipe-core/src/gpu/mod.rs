@@ -48,7 +48,7 @@ pub use asm::{assemble, assemble_all, Kernel};
 pub use config::{
     preset, AtomicUnit, ExecModel, GpuConfig, ItsConfig, MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
 };
-pub use stats::{LaunchStats, StallBreakdown, TimelineSample, UnitMix};
+pub use stats::{LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSample, UnitMix};
 
 use crate::mem::{GuestMemory, MemSystem};
 use crate::types::{SimError, SimResult};

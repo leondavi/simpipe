@@ -131,6 +131,7 @@ fn event_skipping_and_host_threads_do_not_change_results() {
                             let mut r = r.clone();
                             if tl == 0 {
                                 r.timeline.clear();
+                                r.mem_timeline.clear();
                             }
                             assert!(
                                 r == s,

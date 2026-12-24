@@ -77,6 +77,95 @@ pub struct PcProfile {
     pub stall_cycles: u64,
 }
 
+/// Cumulative activity of a core's structures, for utilization views such
+/// as the GUI's architecture heat map. Every field is a plain sum over the
+/// simulated cycles (skipped idle cycles included), so the difference of two
+/// snapshots gives the activity of the interval between them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CoreActivity {
+    /// Micro-ops delivered by fetch (all hardware threads).
+    pub fetched: u64,
+    /// Cycles by number of micro-ops fetched in the cycle (index = count,
+    /// the last entry also counts larger groups): entry `i` is how often the
+    /// fetch group filled lane `i`.
+    pub fetch_hist: Vec<u64>,
+    /// Micro-ops renamed and dispatched into the window (out-of-order).
+    pub renamed: u64,
+    /// Cycles by number of micro-ops renamed (out-of-order).
+    pub rename_hist: Vec<u64>,
+    /// Micro-ops issued to a functional unit.
+    pub issued: u64,
+    /// Cycles by number of micro-ops issued.
+    pub issue_hist: Vec<u64>,
+    /// Committed micro-ops per cycle histogram (out-of-order).
+    pub commit_hist: Vec<u64>,
+    /// Occupancy sums (entries x cycles) of the queues and windows.
+    pub fetch_queue_occ: u64,
+    pub rob_occ: u64,
+    pub iq_occ: u64,
+    pub lq_occ: u64,
+    pub sq_occ: u64,
+    /// Store-buffer entries x cycles (in-order: booked when the store
+    /// issues, for the cycles until its write completes).
+    pub store_buffer_occ: u64,
+    /// Renamed (non-architectural) physical registers in use x cycles.
+    pub int_regs_occ: u64,
+    pub fp_regs_occ: u64,
+    /// Busy cycles of every unit of every functional-unit pool, in the
+    /// order of the configuration's pools (`ooo.fus` / `inorder.fus`).
+    pub fu_unit_busy: Vec<Vec<u64>>,
+}
+
+impl CoreActivity {
+    /// Histogram with `width + 1` buckets (0 ..= width).
+    pub fn hist(width: u32) -> Vec<u64> {
+        vec![0; width.clamp(1, 4096) as usize + 1]
+    }
+
+    /// Count `k` cycles with `n` events in a histogram.
+    #[inline(always)]
+    pub fn bump(h: &mut [u64], n: usize, k: u64) {
+        let last = h.len().saturating_sub(1);
+        if let Some(b) = h.get_mut(n.min(last)) {
+            *b += k;
+        }
+    }
+
+    /// Element-wise sum (histograms and unit vectors are padded as needed).
+    pub fn merge(&mut self, o: &CoreActivity) {
+        fn addv(a: &mut Vec<u64>, b: &[u64]) {
+            if a.len() < b.len() {
+                a.resize(b.len(), 0);
+            }
+            for (x, y) in a.iter_mut().zip(b) {
+                *x += y;
+            }
+        }
+        self.fetched += o.fetched;
+        self.renamed += o.renamed;
+        self.issued += o.issued;
+        addv(&mut self.fetch_hist, &o.fetch_hist);
+        addv(&mut self.rename_hist, &o.rename_hist);
+        addv(&mut self.issue_hist, &o.issue_hist);
+        addv(&mut self.commit_hist, &o.commit_hist);
+        self.fetch_queue_occ += o.fetch_queue_occ;
+        self.rob_occ += o.rob_occ;
+        self.iq_occ += o.iq_occ;
+        self.lq_occ += o.lq_occ;
+        self.sq_occ += o.sq_occ;
+        self.store_buffer_occ += o.store_buffer_occ;
+        self.int_regs_occ += o.int_regs_occ;
+        self.fp_regs_occ += o.fp_regs_occ;
+        if self.fu_unit_busy.len() < o.fu_unit_busy.len() {
+            self.fu_unit_busy.resize(o.fu_unit_busy.len(), Vec::new());
+        }
+        for (a, b) in self.fu_unit_busy.iter_mut().zip(&o.fu_unit_busy) {
+            addv(a, b);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CoreStats {
     pub core: u32,
@@ -100,6 +189,9 @@ pub struct CoreStats {
     pub avg_iq_occupancy: f64,
     pub avg_load_latency: f64,
     pub fu_busy: BTreeMap<String, u64>,
+    /// Structure activity counters (utilization views).
+    #[serde(default)]
+    pub activity: CoreActivity,
 }
 
 impl CoreStats {
@@ -229,7 +321,7 @@ impl SimStats {
                 serde_json::Value::Bool(b) => out.push((prefix.to_string(), *b as u8 as f64)),
                 serde_json::Value::Object(m) => {
                     for (k, v) in m {
-                        if k == "samples" || k == "profile" || k == "threads" || k == "meta" {
+                        if k == "samples" || k == "profile" || k == "threads" || k == "meta" || k == "activity" {
                             continue;
                         }
                         let p = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
@@ -319,6 +411,10 @@ impl SimStats {
         all.avg_rob_occupancy = wsum(&|c| (c.avg_rob_occupancy, c.cycles as f64));
         all.avg_iq_occupancy = wsum(&|c| (c.avg_iq_occupancy, c.cycles as f64));
         all.avg_load_latency = wsum(&|c| (c.avg_load_latency, c.loads as f64));
+        all.activity = CoreActivity::default();
+        for c in &self.cores {
+            all.activity.merge(&c.activity);
+        }
         all.core = 0;
         all.ipc = self.ipc;
         all.cpi = if self.insts > 0 { self.cycles as f64 / self.insts as f64 } else { 0.0 };

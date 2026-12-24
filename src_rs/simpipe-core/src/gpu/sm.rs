@@ -91,6 +91,9 @@ struct TimelineAcc {
     issued: u64,
     stalls: StallBreakdown,
     next_boundary: u64,
+    /// Cumulative activity (pipelines alu/sfu/ldst, shared memory, memory
+    /// requests) at the start of the window.
+    mark: [u64; 5],
 }
 
 #[derive(Clone)]
@@ -134,6 +137,38 @@ struct Sm {
     outcome: Option<SimResult<(u32, u64, StallBreakdown)>>,
     /// Execution-model statistics and state.
     mx: models::ModelState,
+    /// Busy unit-cycles of each pipeline unit ([alu, sfu, ldst]) and their
+    /// per-kind totals.
+    pipe_busy: [Vec<u64>; 3],
+    pipe_total: [u64; 3],
+    /// Global memory sector requests sent.
+    mem_req: u64,
+}
+
+impl Sm {
+    /// Cumulative activity in the order of `TimelineAcc::mark`.
+    fn activity_mark(&self) -> [u64; 5] {
+        let p = self.pipe_total;
+        [p[0], p[1], p[2], self.cnt.smem_busy, self.mem_req]
+    }
+
+    /// Close the current timeline window at `cycle`.
+    fn close_window(&mut self, cycle: u64) -> TimelineSample {
+        let now = self.activity_mark();
+        let acc = std::mem::take(&mut self.tl);
+        let d = |i: usize| now[i] - acc.mark[i];
+        self.tl.mark = now;
+        TimelineSample {
+            cycle,
+            sm: self.id,
+            active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
+            issued: acc.issued,
+            stalls: acc.stalls,
+            pipe_busy: [d(0), d(1), d(2)],
+            smem_busy: d(3),
+            mem_requests: d(4),
+        }
+    }
 }
 
 /// Per-SM instruction counters; field names match [`LaunchStats`].
@@ -156,6 +191,8 @@ struct Counters {
     shared_bank_conflicts: u64,
     atomic_insts: u64,
     barriers: u64,
+    /// Cycles the shared-memory banks were occupied (per-SM activity only).
+    smem_busy: u64,
 }
 
 impl Counters {
@@ -331,6 +368,8 @@ pub(crate) struct Engine<'a> {
     /// Disable event skipping (every SM and warp is evaluated every cycle).
     /// Results must be identical either way; used to validate the fast path.
     pub(crate) no_skip: bool,
+    /// Next timeline boundary at which the L2 and DRAM counters are sampled.
+    mem_next: u64,
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
@@ -784,6 +823,13 @@ impl<'a> Engine<'a> {
                     op_lines: Vec::new(),
                     outcome: None,
                     mx: models::ModelState::new(nsched, ws),
+                    pipe_busy: [
+                        vec![0; cfg.alu.units as usize],
+                        vec![0; cfg.sfu.units as usize],
+                        vec![0; cfg.ldst.units as usize],
+                    ],
+                    pipe_total: [0; 3],
+                    mem_req: 0,
                 }
             })
             .collect();
@@ -822,6 +868,7 @@ impl<'a> Engine<'a> {
             stats,
             lws: cfg.warp_size,
             no_skip: false,
+            mem_next: cfg.timeline_interval,
         })
     }
 
@@ -1063,6 +1110,7 @@ impl<'a> Engine<'a> {
                     let kk = b.trailing_zeros() as u64;
                     b &= b - 1;
                     let a = line * line_bytes + kk * sector;
+                    sm.mem_req += 1;
                     let load = !is_atom && !is_store;
                     if load {
                         while sm.miss_q.peek().is_some_and(|&Reverse(r)| r <= send) {
@@ -1122,6 +1170,9 @@ impl<'a> Engine<'a> {
             // The unit is free the cycle after its last request was sent.
             let u = &mut sm.units[2][op.unit];
             if send + 1 > *u {
+                let ext = send + 1 - *u;
+                sm.pipe_busy[2][op.unit] += ext;
+                sm.pipe_total[2] += ext;
                 *u = send + 1;
                 sm.ldst_held[op.unit] = true;
                 held = true;
@@ -1175,18 +1226,25 @@ impl<'a> Engine<'a> {
                 first = false;
             }
             if until == sm.tl.next_boundary {
-                let acc = std::mem::take(&mut sm.tl);
-                self.stats.timeline.push(TimelineSample {
-                    cycle: until,
-                    sm: sm.id,
-                    active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
-                    issued: acc.issued,
-                    stalls: acc.stalls,
-                });
+                let sample = sm.close_window(until);
+                self.stats.timeline.push(sample);
                 sm.tl.next_boundary = until + interval;
             }
             t0 = until;
             left -= kk;
+        }
+    }
+
+    /// Cumulative L2 and DRAM counters, labelled with `cycle`.
+    fn mem_sample(&self, cycle: u64) -> MemSample {
+        let l2 = &self.ms.caches[self.l2].stats;
+        let d = &self.ms.dram.stats;
+        MemSample {
+            cycle,
+            l2_accesses: l2.accesses + l2.prefetch_requests,
+            l2_misses: l2.misses,
+            dram_bus_busy: d.bus_busy_cycles,
+            dram_bytes: d.bytes,
         }
     }
 
@@ -1287,6 +1345,13 @@ impl<'a> Engine<'a> {
             }
             // Every memory request of this cycle is made at `t` or later.
             self.ms.advance(t);
+            // L2 and DRAM counters at the timeline boundaries up to `t` (the
+            // requests of cycle `t` belong to the next window).
+            while self.cfg.timeline_interval > 0 && t >= self.mem_next {
+                let m = self.mem_sample(self.mem_next);
+                self.stats.mem_timeline.push(m);
+                self.mem_next += self.cfg.timeline_interval;
+            }
             let more_blocks = self.next_block < self.total_blocks;
             if let Some(rounds) = par {
                 let due = (0..nsm).filter(|&i| live[i] && (t >= wake[i] || self.no_skip)).count();
@@ -1409,15 +1474,13 @@ impl<'a> Engine<'a> {
         if self.cfg.timeline_interval > 0 {
             for sm in &mut self.sms {
                 if sm.tl.cycles > 0 {
-                    let acc = std::mem::take(&mut sm.tl);
-                    self.stats.timeline.push(TimelineSample {
-                        cycle: t,
-                        sm: sm.id,
-                        active_warps: acc.warp_cycles as f64 / acc.cycles.max(1) as f64,
-                        issued: acc.issued,
-                        stalls: acc.stalls,
-                    });
+                    let sample = sm.close_window(t);
+                    self.stats.timeline.push(sample);
                 }
+            }
+            if self.stats.mem_timeline.last().is_none_or(|m| m.cycle < t) {
+                let m = self.mem_sample(t);
+                self.stats.mem_timeline.push(m);
             }
         }
         // Samples are pushed as windows close, SM by SM; a skipped stretch
@@ -1456,7 +1519,25 @@ impl<'a> Engine<'a> {
             l1.writebacks += c.writebacks;
             l1.prefetches += c.prefetches;
             l1.useful_prefetches += c.useful_prefetches;
+            l1.mshr_busy_cycles += c.mshr_busy_cycles;
         }
+        st.sm_activity = self
+            .sms
+            .iter()
+            .map(|sm| {
+                let c = &self.ms.caches[sm.l1].stats;
+                SmActivity {
+                    alu_busy: sm.pipe_busy[0].clone(),
+                    sfu_busy: sm.pipe_busy[1].clone(),
+                    ldst_busy: sm.pipe_busy[2].clone(),
+                    smem_busy: sm.cnt.smem_busy,
+                    mem_requests: sm.mem_req,
+                    l1_accesses: c.accesses,
+                    l1_misses: c.misses,
+                    l1_mshr_busy: c.mshr_busy_cycles,
+                }
+            })
+            .collect();
         st.l1_hit_rate = if l1.accesses == 0 { 0.0 } else { l1.hits as f64 / l1.accesses as f64 };
         st.l1 = l1;
         st.l2 = self.ms.caches[self.l2].stats.clone();
@@ -1654,6 +1735,8 @@ impl Sm {
             } as u64;
             let occ = ws.div_ceil(lanes).max(ex.busy).max(1);
             sm.units[kind][u] = t + occ;
+            sm.pipe_busy[kind][u] += occ;
+            sm.pipe_total[kind] += occ;
             if kind == 2 {
                 sm.ldst_held[u] = false;
             }
@@ -2133,6 +2216,7 @@ impl Sm {
                         let occupy = degree + (maxsame - 1) * cfg.atomic_serialize_cycles as u64;
                         let start = t.max(*smem_free);
                         *smem_free = start + occupy;
+                        st.smem_busy += occupy;
                         done_at = start + cfg.shared_latency as u64 + occupy - 1;
                         // The LD/ST unit holds the access until the banks take it.
                         busy = start - t + occupy;

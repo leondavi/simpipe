@@ -414,8 +414,14 @@ fn inorder_mt_threads_do_not_block_each_other() {
 
 fn stats_fingerprint(st: &SimStats) -> String {
     let c = &st.cores[0];
-    serde_json::to_string(&(st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores, c.store_forwards))
-        .unwrap()
+    // The activity counters (utilization views) and the cache statistics
+    // (MSHR occupancy) must be exact under idle skipping too.
+    let caches: Vec<_> = st.caches.iter().map(|c| &c.stats).collect();
+    serde_json::to_string(&(
+        (st.cycles, st.insts, &c.topdown, &c.stalls, &c.bpred, c.loads, c.stores, c.store_forwards),
+        (&c.activity, &c.fu_busy, &caches, &st.dram),
+    ))
+    .unwrap()
 }
 
 #[test]

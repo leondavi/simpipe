@@ -39,7 +39,7 @@ use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
 use crate::mem::guest::FastMap;
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
-use crate::stats::{CoreStats, PcProfile, ThreadStats};
+use crate::stats::{CoreActivity, CoreStats, PcProfile, ThreadStats};
 use crate::types::*;
 
 const NONE: u64 = u64::MAX;
@@ -265,6 +265,8 @@ pub struct OooCore {
     op_mix: [u64; OpClass::COUNT],
     rob_occ_acc: u64,
     iq_occ_acc: u64,
+    /// Structure activity counters (occupancies, lane histograms).
+    act: CoreActivity,
     load_lat_acc: u64,
     profile: Option<FastMap<Addr, (u64, u64)>>,
     scratch: Vec<u64>,
@@ -335,6 +337,13 @@ impl OooCore {
             op_mix: [0; OpClass::COUNT],
             rob_occ_acc: 0,
             iq_occ_acc: 0,
+            act: CoreActivity {
+                fetch_hist: CoreActivity::hist(cfg.fetch_width),
+                rename_hist: CoreActivity::hist(cfg.rename_width),
+                issue_hist: CoreActivity::hist(cfg.issue_width),
+                commit_hist: CoreActivity::hist(cfg.commit_width),
+                ..Default::default()
+            },
             load_lat_acc: 0,
             profile: if profile { Some(Default::default()) } else { None },
             scratch: Vec::with_capacity(256),
@@ -1245,6 +1254,13 @@ impl OooCore {
         let (renamed, backend_block) = self.rename(now);
         let fetched = self.fetch(now, mem);
         self.account(now, renamed, backend_block, sb_full, 1);
+        let a = &mut self.act;
+        a.fetched += fetched as u64;
+        a.renamed += renamed as u64;
+        a.issued += issued as u64;
+        CoreActivity::bump(&mut a.fetch_hist, fetched, 1);
+        CoreActivity::bump(&mut a.issue_hist, issued, 1);
+        CoreActivity::bump(&mut a.commit_hist, committed, 1);
         self.last_backend_block = backend_block;
         self.last_sb_full = sb_full;
         if self.head_id == self.next_id
@@ -1287,6 +1303,14 @@ impl OooCore {
         }
         self.rob_occ_acc += rob_len * k;
         self.iq_occ_acc += self.iq_len as u64 * k;
+        let a = &mut self.act;
+        CoreActivity::bump(&mut a.rename_hist, renamed, k);
+        a.fetch_queue_occ += self.fetch_q.len() as u64 * k;
+        a.lq_occ += self.lq.len() as u64 * k;
+        a.sq_occ += self.sq.len() as u64 * k;
+        a.store_buffer_occ += self.store_buf.len() as u64 * k;
+        a.int_regs_occ += self.int_inflight as u64 * k;
+        a.fp_regs_occ += self.fp_inflight as u64 * k;
     }
 
     /// Earliest future cycle at which something can change (for idle skipping).
@@ -1353,6 +1377,10 @@ impl OooCore {
         // Nothing changes during skipped cycles, so each one repeats exactly
         // what the last simulated cycle recorded.
         self.account(now, 0, self.last_backend_block, self.last_sb_full, k);
+        let a = &mut self.act;
+        CoreActivity::bump(&mut a.fetch_hist, 0, k);
+        CoreActivity::bump(&mut a.issue_hist, 0, k);
+        CoreActivity::bump(&mut a.commit_hist, 0, k);
         if self.last_sb_full {
             self.stats.stalls.store_buffer_full += k;
         }
@@ -1398,6 +1426,12 @@ impl OooCore {
         s.avg_iq_occupancy = self.iq_occ_acc as f64 / s.cycles.max(1) as f64;
         s.avg_load_latency = self.load_lat_acc as f64 / s.loads.max(1) as f64;
         s.fu_busy = self.fus.pools.iter().map(|p| (p.name.clone(), p.busy)).collect();
+        s.activity = CoreActivity {
+            rob_occ: self.rob_occ_acc,
+            iq_occ: self.iq_occ_acc,
+            fu_unit_busy: self.fus.unit_busy(),
+            ..self.act.clone()
+        };
         s.threads = vec![ThreadStats {
             tid: self.thread.tid,
             insts: s.insts,

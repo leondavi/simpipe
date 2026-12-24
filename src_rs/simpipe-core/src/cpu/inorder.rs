@@ -16,7 +16,7 @@ use crate::config::{InOrderConfig, ThreadPolicy};
 use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
-use crate::stats::{CoreStats, PcProfile, ThreadStats};
+use crate::stats::{CoreActivity, CoreStats, PcProfile, ThreadStats};
 use crate::types::*;
 
 #[derive(Clone)]
@@ -69,6 +69,11 @@ pub struct InOrderCore {
     profile: Option<crate::mem::guest::FastMap<Addr, (u64, u64)>>,
     load_lat_acc: u64,
     ready_scratch: Vec<bool>,
+    /// Structure activity counters (lane histograms, occupancies).
+    act: CoreActivity,
+    /// Fetch-queue entries of all threads at the end of the last ticked
+    /// cycle (repeated for skipped idle cycles).
+    last_fq: u64,
     pub last_commit: Cycle,
     pub done: bool,
 }
@@ -137,6 +142,12 @@ impl InOrderCore {
             profile: if profile { Some(Default::default()) } else { None },
             load_lat_acc: 0,
             ready_scratch: Vec::new(),
+            act: CoreActivity {
+                fetch_hist: CoreActivity::hist(cfg.fetch_width),
+                issue_hist: CoreActivity::hist(cfg.issue_width),
+                ..Default::default()
+            },
+            last_fq: 0,
             last_commit: 0,
             done: false,
             core_id,
@@ -302,6 +313,7 @@ impl InOrderCore {
                     let done = self.ports.store(mem, m.addr, u.pc, now + lat as u64);
                     self.store_buf.retain(|&(t, _)| t > now);
                     self.store_buf.push_back((done, m));
+                    self.act.store_buffer_occ += done.saturating_sub(now);
                     self.stats.stores += 1;
                 }
             } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
@@ -502,6 +514,13 @@ impl InOrderCore {
         let issued = self.issue(now, mem);
         let fetched = self.fetch(now, mem);
         self.account(now, issued, 1);
+        self.last_fq = self.threads.iter().map(|t| t.fq.len() as u64).sum();
+        let a = &mut self.act;
+        a.fetched += fetched as u64;
+        a.issued += issued as u64;
+        a.fetch_queue_occ += self.last_fq;
+        CoreActivity::bump(&mut a.fetch_hist, fetched, 1);
+        CoreActivity::bump(&mut a.issue_hist, issued, 1);
         let mut all_done = true;
         for th in self.threads.iter_mut() {
             if !th.done && th.fq.is_empty() && !th.waiting_branch && th.ctx.finished() {
@@ -621,6 +640,10 @@ impl InOrderCore {
     pub fn skip_idle(&mut self, now: Cycle, k: u64) {
         if k > 0 && !self.done {
             self.account(now, 0, k);
+            let a = &mut self.act;
+            a.fetch_queue_occ += self.last_fq * k;
+            CoreActivity::bump(&mut a.fetch_hist, 0, k);
+            CoreActivity::bump(&mut a.issue_hist, 0, k);
         }
     }
 
@@ -644,6 +667,7 @@ impl InOrderCore {
             .collect();
         s.avg_load_latency = self.load_lat_acc as f64 / s.loads.max(1) as f64;
         s.fu_busy = self.fus.pools.iter().map(|p| (p.name.clone(), p.busy)).collect();
+        s.activity = CoreActivity { fu_unit_busy: self.fus.unit_busy(), ..self.act.clone() };
         s.finalize();
         s
     }
