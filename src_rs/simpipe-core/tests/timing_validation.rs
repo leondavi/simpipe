@@ -751,7 +751,7 @@ out:
   li a7, 93
   ecall
 ";
-    let io = simpipe_core::sim::RunIo { env: vec!["FOO=1".into()], stdin: b"hello|".to_vec() };
+    let io = simpipe_core::sim::RunIo { env: vec!["FOO=1".into()], stdin: b"hello|".to_vec(), ..Default::default() };
     let mut cfg = preset("inorder-scalar").unwrap();
     cfg.inorder.threads = 2;
     let mut sim = Simulation::new_io(cfg, &[Program::RiscvAsm(src.into())], &[], &io).unwrap();

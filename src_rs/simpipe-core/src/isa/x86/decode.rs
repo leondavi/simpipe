@@ -157,8 +157,10 @@ pub enum Op {
     CvtF2F {
         to_dbl: bool,
     },
+    /// ucomiss/ucomisd (signal=false) / comiss/comisd (signal=true)
     Ucomi {
         dbl: bool,
+        signal: bool,
     },
     /// lane bytes: 1,2,4,8
     Padd(u8),
@@ -211,6 +213,19 @@ pub enum Op {
     Pextrw,
     /// cmpxchg8b m64 (size 8) / cmpxchg16b m128 (size 16)
     CmpxchgWide,
+    /// x87 instruction: escape opcode 0xd8 + `esc` and its ModRM byte. A
+    /// memory operand (in `src`, size in `size`) is present when the ModRM
+    /// mod field is not 3.
+    X87 {
+        esc: u8,
+        modrm: u8,
+    },
+    /// fwait (0x9b).
+    Fwait,
+    /// fxsave (store=true) / fxrstor m512.
+    Fxsave {
+        store: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -755,11 +770,24 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
                 _ => return Err(unsupported(pc, format!("opcode {op:#04x} /{}", m.ext))),
             }
         }
-        0x9b | 0xd8..=0xdf => {
-            return Err(unsupported(
-                pc,
-                format!("x87 FPU instruction (opcode {op:#04x}); only SSE/SSE2 floating point is modelled"),
-            ))
+        0x9b => i = Inst::new(Op::Fwait),
+        0xd8..=0xdf => {
+            let raw = *c.b.get(c.p).ok_or(SimError::IllegalInstruction { pc, raw: 0 })?;
+            let esc = op - 0xd8;
+            i = Inst::new(Op::X87 { esc, modrm: raw });
+            let size = super::x87::operand_size(esc, raw, pf.opsize).map_err(|e| match e {
+                None => ud(pc, bytes),
+                Some(what) => unsupported(pc, format!("x87 {what}")),
+            })?;
+            if raw >> 6 == 3 {
+                c.p += 1;
+                i.size = 0;
+            } else {
+                let m = modrm(&mut c, &pf, false)?;
+                rip_rel = m.rip_rel;
+                i.src = m.rm_op;
+                i.size = size;
+            }
         }
         _ => return Err(unsupported(pc, format!("opcode {op:#04x}"))),
     }
@@ -891,7 +919,7 @@ fn decode_0f(
             i.size2 = if pf.rep == 2 { 8 } else { 4 };
         }
         0x2e | 0x2f => {
-            i = x_xm!(Op::Ucomi { dbl: pf.opsize }, if pf.opsize { 8 } else { 4 });
+            i = x_xm!(Op::Ucomi { dbl: pf.opsize, signal: op == 0x2f }, if pf.opsize { 8 } else { 4 });
         }
         0x31 => i = Inst::new(Op::Rdtsc),
         0xa2 => i = Inst::new(Op::Cpuid),
@@ -1273,6 +1301,17 @@ fn decode_0f(
                 }
                 // clflush / clflushopt: no architectural effect in this model.
                 (false, 0, _, 7) => i = Inst::new(Op::Nop),
+                (false, 0, false, 0 | 1) => {
+                    i = Inst::new(Op::Fxsave { store: m.ext == 0 });
+                    i.size = 0;
+                    // fxsave64/fxrstor64 (REX.W) use 64-bit instruction and data pointers.
+                    i.size2 = if pf.w() { 8 } else { 4 };
+                    if m.ext == 0 {
+                        i.dst = m.rm_op;
+                    } else {
+                        i.src = m.rm_op;
+                    }
+                }
                 (false, 0, false, ext) => {
                     let what = ["fxsave", "fxrstor", "", "", "xsave", "xrstor", "xsaveopt", ""][ext as usize];
                     return Err(unsupported(pc, what.into()));

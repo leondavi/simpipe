@@ -92,12 +92,13 @@ class Simulator:
         args: Sequence[str] = (),
         stdin: Union[bytes, str, None] = None,
         env: Union[Dict[str, str], Sequence[str], None] = None,
+        files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
         **overrides: Any,
     ):
         self.config = _cfg(config, overrides)
         self.program = Program.coerce(program)
         self._args = list(args)
-        self._io = _io_kwargs(stdin, env)
+        self._io = _io_kwargs(stdin, env, files)
         self._sim = self._build()
 
     def _build(self) -> Any:
@@ -190,10 +191,18 @@ class Simulator:
         return f"Simulator({self.program!r}, config={self.config.name!r}, cycle={self.cycle})"
 
 
-def _io_kwargs(stdin: Union[bytes, str, None], env: Union[Dict[str, str], Sequence[str], None]) -> Dict[str, Any]:
-    """Standard input and extra environment (``KEY=VALUE`` entries extending
-    the default ``PATH=/usr/bin:/bin HOME=/ LANG=C``) for the core API."""
+def _io_kwargs(
+    stdin: Union[bytes, str, None],
+    env: Union[Dict[str, str], Sequence[str], None],
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
+) -> Dict[str, Any]:
+    """Standard input, extra environment (``KEY=VALUE`` entries extending
+    the default ``PATH=/usr/bin:/bin HOME=/ LANG=C``) and read-only guest
+    files (guest path -> contents as bytes, or a host file path read now)
+    for the core API."""
     kw: Dict[str, Any] = {}
+    if files is not None:
+        kw["files"] = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else Path(v).read_bytes() for g, v in files.items()}
     if stdin is not None:
         kw["stdin"] = stdin.encode() if isinstance(stdin, str) else bytes(stdin)
     if env is not None:
@@ -207,10 +216,11 @@ def run(
     args: Sequence[str] = (),
     stdin: Union[bytes, str, None] = None,
     env: Union[Dict[str, str], Sequence[str], None] = None,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
     **overrides: Any,
 ) -> Stats:
     """Simulate ``program`` and return :class:`Stats` (one-liner)."""
-    return Simulator(program, config, args, stdin=stdin, env=env, **overrides).run()
+    return Simulator(program, config, args, stdin=stdin, env=env, files=files, **overrides).run()
 
 
 def execute(
@@ -219,6 +229,7 @@ def execute(
     args: Sequence[str] = (),
     stdin: Union[bytes, str, None] = None,
     env: Union[Dict[str, str], Sequence[str], None] = None,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
 ) -> Tuple[int, Optional[int], str]:
     """Run functionally (no timing): returns ``(instructions, exit_code, output)``."""
     p = Program.coerce(program)
@@ -227,7 +238,7 @@ def execute(
     kw = dict(p.kind)
     if max_insts is not None:
         kw["max_insts"] = int(max_insts)
-    kw.update(_io_kwargs(stdin, env))
+    kw.update(_io_kwargs(stdin, env, files))
     return _core.run_functional(args=list(args) or None, **kw)
 
 

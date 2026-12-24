@@ -349,8 +349,8 @@ fn disassembly() {
 
 #[test]
 fn unsupported_reports_error() {
-    // x87 fld1 (d9 e8) is outside the supported subset.
-    let mut fe = X86Frontend::from_code(&[0xd9, 0xe8, 0xc3], BASE);
+    // x87 fsin (d9 fe), a transcendental, is outside the supported subset.
+    let mut fe = X86Frontend::from_code(&[0xd9, 0xfe, 0xc3], BASE);
     let mut v = Vec::new();
     let err = fe.step(&mut v).unwrap_err();
     assert!(matches!(err, SimError::Unsupported { .. }), "{err}");
@@ -967,13 +967,13 @@ fn fences_and_0f_ae_group() {
     assert_eq!(per[4][0].class, OpClass::Load);
     assert_eq!(fe.mem.read_u64(DATA + 16) & 0xffff_ffff, 0x1fbf);
     assert_eq!(disasm::format(&decode::decode(&code, BASE).unwrap(), BASE), "mfence");
-    // Rounding modes other than round-to-nearest, FTZ and DAZ are not modelled.
-    for v in [0x7f80u64, 0x9f80, 0x1fc0] {
-        let e = x86_err(&[0x0f, 0xae, 0x13], |fe| {
+    // Every MXCSR mode (rounding control, FTZ, DAZ, unmasked exceptions) loads.
+    for v in [0x7f80u64, 0x9f80, 0x1fc0, 0x0000] {
+        let fe = x86(&[0x0f, 0xae, 0x13], |fe| {
             fe.gpr[3] = DATA;
             fe.mem.write_u64(DATA, v);
         });
-        assert!(matches!(e, SimError::Unsupported { .. }), "{v:#x}: {e}");
+        assert_eq!(fe.mxcsr as u64, v);
     }
     // Reserved MXCSR bits raise #GP.
     let e = x86_err(&[0x0f, 0xae, 0x13], |fe| {
@@ -981,8 +981,8 @@ fn fences_and_0f_ae_group() {
         fe.mem.write_u64(DATA, 0x1_1f80);
     });
     assert!(format!("{e}").contains("#GP"), "{e}");
-    // fxsave / xsave state saves are not supported: clear error, not silent nop.
-    for code in [[0x0f, 0xae, 0x03], [0x0f, 0xae, 0x0b], [0x0f, 0xae, 0x23]] {
+    // xsave state saves are not supported: clear error, not silent nop.
+    for code in [[0x0f, 0xae, 0x23], [0x0f, 0xae, 0x2b]] {
         let e = x86_err(&code, |fe| fe.gpr[3] = DATA);
         assert!(matches!(e, SimError::Unsupported { .. }), "{code:02x?}: {e}");
     }
@@ -2686,4 +2686,464 @@ fn fuzz_sse2_float_ops_against_sdm_model() {
         cases += 3;
     }
     eprintln!("{cases} randomized SSE float cases");
+}
+
+// ----- x87 FPU ------------------------------------------------------------------
+
+use super::f80::{self as f80m, F80};
+
+fn put_f64(fe: &mut X86Frontend, off: u64, x: f64) {
+    fe.mem.write_u64(DATA + off, x.to_bits());
+}
+fn get_f64(fe: &mut X86Frontend, off: u64) -> f64 {
+    f64::from_bits(fe.mem.read_u64(DATA + off))
+}
+fn ext(x: f64) -> F80 {
+    f80m::from_f64(x.to_bits(), &mut f80m::Env::new(0, 64))
+}
+
+#[test]
+fn x87_loads_arithmetic_and_stores() {
+    let mut fe = x86(
+        &[
+            0xdd, 0x03, // fld qword [rbx]           1.5
+            0xdc, 0x43, 0x08, // fadd qword [rbx+8]  +2.25
+            0xd8, 0x4b, 0x10, // fmul dword [rbx+16] *0.5
+            0xdd, 0x5b, 0x18, // fstp qword [rbx+24]
+            0xdb, 0x43, 0x20, // fild dword [rbx+32] -7
+            0xdf, 0x43, 0x24, // fild word [rbx+36]  3
+            0xde, 0xf9, // fdivp st(1), st           -7/3
+            0xdb, 0x7b, 0x28, // fstp tbyte [rbx+40]
+            0xdb, 0x6b, 0x28, // fld tbyte [rbx+40]
+            0xd9, 0x5b, 0x34, // fstp dword [rbx+52]
+        ],
+        |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, 1.5);
+            put_f64(fe, 8, 2.25);
+            fe.mem.write_u32(DATA + 16, 0.5f32.to_bits());
+            fe.mem.write_u32(DATA + 32, (-7i32) as u32);
+            fe.mem.write_u16(DATA + 36, 3);
+        },
+    );
+    assert_eq!(get_f64(&mut fe, 24), 1.875);
+    // -7/3 = -2.333...: 64-bit significand 0x9555...5 (round to nearest).
+    let mut b = [0u8; 10];
+    fe.mem.read_bytes(DATA + 40, &mut b);
+    assert_eq!(F80::from_bytes(&b), F80::new(true, 0x4000, 0x9555_5555_5555_5555));
+    assert_eq!(f32::from_bits(fe.mem.read_u32(DATA + 52)), -7.0f32 / 3.0);
+    assert_eq!(fe.fpu.tag_word(), 0xffff, "stack empty again");
+    assert_eq!(fe.fpu.status() & 0x3f, 0x20, "only precision raised");
+}
+
+#[test]
+fn x87_reversed_subtract_and_divide_encodings() {
+    // DE E8+i is fsubp st(i),st (st(i) - st); DE E0+i is fsubrp (st - st(i)).
+    // Likewise DE F8+i fdivp and DE F0+i fdivrp; D8 forms write st(0).
+    for (op, want) in [
+        ([0xde, 0xe9], -2.0),      // fsubp:  1 - 3
+        ([0xde, 0xe1], 2.0),       // fsubrp: 3 - 1
+        ([0xde, 0xf9], 1.0 / 3.0), // fdivp: 1 / 3
+        ([0xde, 0xf1], 3.0),       // fdivrp: 3 / 1
+        ([0xd8, 0xe1], 2.0),       // fsub st,st(1): 3 - 1 (then fstp st(1) keeps it)
+        ([0xd8, 0xe9], -2.0),      // fsubr st,st(1): 1 - 3
+        ([0xdc, 0xe9], -2.0),      // fsub st(1),st: 1 - 3 (into st(1))
+        ([0xdc, 0xe1], 2.0),       // fsubr st(1),st: 3 - 1
+    ] {
+        let mut code = vec![0xd9, 0xe8, 0xdd, 0x03]; // fld1; fld qword [rbx] (3.0)
+        code.extend_from_slice(&op);
+        if op[0] == 0xd8 {
+            code.extend_from_slice(&[0xdd, 0xd9]); // fstp st(1): keep st(0)
+        } else if op[0] == 0xdc {
+            code.extend_from_slice(&[0xdd, 0xd8]); // fstp st(0): drop the 3.0
+        }
+        code.extend_from_slice(&[0xdd, 0x5b, 0x08]); // fstp qword [rbx+8]
+        let mut fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, 3.0);
+        });
+        let got = get_f64(&mut fe, 8);
+        assert!((got - want).abs() < 1e-15, "{op:02x?}: {got} != {want}");
+        assert_eq!(fe.fpu.tag_word(), 0xffff, "{op:02x?}");
+    }
+}
+
+#[test]
+fn x87_compare_status_and_eflags() {
+    // fld1; fld qword [rbx] (2.0); fcompp; fnstsw ax
+    let fe = x86(&[0xd9, 0xe8, 0xdd, 0x03, 0xde, 0xd9, 0xdf, 0xe0], |fe| {
+        fe.gpr[3] = DATA;
+        put_f64(fe, 0, 2.0);
+    });
+    let sw = fe.gpr[0] as u16;
+    assert_eq!(sw & 0x4500, 0, "2 > 1: C3 = C2 = C0 = 0");
+    assert_eq!((sw >> 11) & 7, 0, "both popped");
+    // Equal and less, via fcom st(1) with the status word stored to memory.
+    for (x, cc) in [(1.0, 0x4000u16), (0.5, 0x0100)] {
+        let mut fe = x86(&[0xd9, 0xe8, 0xdd, 0x03, 0xd8, 0xd1, 0xdd, 0x7b, 0x10], |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, x);
+        });
+        assert_eq!(fe.mem.read_u16(DATA + 16) & 0x4500, cc, "{x}");
+        assert_eq!((fe.mem.read_u16(DATA + 16) >> 11) & 7, 6, "TOP after two pushes");
+    }
+    // fucomip with a quiet NaN: unordered (ZF PF CF), no invalid; fcomip signals.
+    for (op, ie) in [([0xdf, 0xe9], 0u16), ([0xdf, 0xf1], 1)] {
+        let mut code = vec![0xd9, 0xe8, 0xdd, 0x03];
+        code.extend_from_slice(&op);
+        let fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, f64::NAN);
+            fe.rflags = 0x202 | OF | SF | AF;
+        });
+        assert_eq!(fe.rflags & ALL_FLAGS, ZF | PF | CF, "{op:02x?}");
+        assert_eq!(fe.fpu.status() & 1, ie, "{op:02x?}");
+    }
+    // fcomi: 1 < 2 sets CF only.
+    let fe = x86(&[0xdd, 0x03, 0xd9, 0xe8, 0xdb, 0xf1], |fe| {
+        fe.gpr[3] = DATA;
+        put_f64(fe, 0, 2.0);
+    });
+    assert_eq!(fe.rflags & ALL_FLAGS, CF);
+}
+
+#[test]
+fn x87_integer_stores_follow_rounding_control() {
+    // fldcw [rbx+16]; fld qword [rbx]; fistp dword [rbx+8]; fld qword [rbx]; fisttp dword [rbx+12]
+    let code = [0xd9, 0x6b, 0x10, 0xdd, 0x03, 0xdb, 0x5b, 0x08, 0xdd, 0x03, 0xdb, 0x4b, 0x0c];
+    for (x, rc, want) in [
+        (2.5, 0, 2),
+        (3.5, 0, 4),
+        (2.5, 1, 2),
+        (2.5, 2, 3),
+        (2.5, 3, 2),
+        (-2.5, 0, -2),
+        (-2.5, 1, -3),
+        (-2.5, 2, -2),
+        (-2.5, 3, -2),
+    ] {
+        let mut fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, x);
+            fe.mem.write_u16(DATA + 16, 0x037f | (rc << 10));
+        });
+        assert_eq!(fe.mem.read_u32(DATA + 8) as i32, want, "fistp {x} rc {rc}");
+        assert_eq!(fe.mem.read_u32(DATA + 12) as i32, x as i32, "fisttp {x}");
+    }
+    // Out of range: invalid, integer indefinite.
+    let mut fe = x86(&[0xdd, 0x03, 0xdf, 0x5b, 0x08, 0xdd, 0x03, 0xdf, 0x7b, 0x10], |fe| {
+        fe.gpr[3] = DATA;
+        put_f64(fe, 0, 40000.0);
+    });
+    assert_eq!(fe.mem.read_u16(DATA + 8), 0x8000, "fistp m16 overflow");
+    assert_eq!(fe.mem.read_u64(DATA + 16), 40000, "fistp m64");
+    assert_eq!(fe.fpu.status() & 1, 1, "IE");
+}
+
+#[test]
+fn x87_c1_reports_round_up() {
+    // fld1; fld qword [rbx] (3.0); fdivp -> 1/3 rounds up at 64 bits (C1 = 1)
+    let fe = x86(&[0xd9, 0xe8, 0xdd, 0x03, 0xde, 0xf9], |fe| {
+        fe.gpr[3] = DATA;
+        put_f64(fe, 0, 3.0);
+    });
+    assert_eq!(fe.fpu.status() & 0x220, 0x220, "PE and C1");
+    // 1/7 = 1.001001...b * 2^-3: the 65th bit is 0, truncation, C1 = 0
+    let fe = x86(&[0xd9, 0xe8, 0xdd, 0x03, 0xde, 0xf9], |fe| {
+        fe.gpr[3] = DATA;
+        put_f64(fe, 0, 7.0);
+    });
+    assert_eq!(fe.fpu.status() & 0x220, 0x20, "PE without C1");
+}
+
+#[test]
+fn x87_precision_control() {
+    // fldcw; fld1; fld qword [rbx] (3.0); fdivp; fstp tbyte [rbx+16]
+    let code = [0xd9, 0x6b, 0x08, 0xd9, 0xe8, 0xdd, 0x03, 0xde, 0xf9, 0xdb, 0x7b, 0x10];
+    for (pc, sig) in [(3u16, 0xaaaa_aaaa_aaaa_aaabu64), (2, 0xaaaa_aaaa_aaaa_a800), (0, 0xaaaa_ab00_0000_0000)] {
+        let mut fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, 3.0);
+            fe.mem.write_u16(DATA + 8, 0x007f | (pc << 8));
+        });
+        let mut b = [0u8; 10];
+        fe.mem.read_bytes(DATA + 16, &mut b);
+        assert_eq!(F80::from_bytes(&b), F80::new(false, 0x3ffd, sig), "pc {pc}");
+    }
+}
+
+#[test]
+fn x87_exceptions_stack_faults_and_unmasked_trap() {
+    // 1/0: zero divide, +inf.
+    let mut fe = x86(&[0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xdd, 0x5b, 0x08], |fe| fe.gpr[3] = DATA);
+    assert_eq!(get_f64(&mut fe, 8), f64::INFINITY);
+    assert_eq!(fe.fpu.status() & 0x3f, 0x04);
+    // Store from an empty stack: invalid + stack fault, C1 = 0, indefinite stored.
+    let mut fe = x86(&[0xdd, 0x5b, 0x08], |fe| fe.gpr[3] = DATA);
+    assert_eq!(fe.mem.read_u64(DATA + 8), 0xfff8_0000_0000_0000);
+    assert_eq!(fe.fpu.status() & 0x0241, 0x41);
+    // Nine pushes: overflow (C1 = 1) and the indefinite in st(0).
+    let fe = x86(&[0xd9, 0xe8].repeat(9), |_| {});
+    assert_eq!(fe.fpu.status() & 0x0241, 0x241);
+    assert_eq!(fe.fpu.get(0), Some(F80::INDEFINITE));
+    // Unmasked zero divide: the next waiting x87 instruction faults (#MF).
+    let mut fe = X86Frontend::from_code(
+        &[0xd9, 0x6b, 0x00, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xdf, 0xe0, 0xd9, 0xe8, 0xc3],
+        BASE,
+    );
+    fe.gpr[3] = DATA;
+    fe.mem.write_u16(DATA, 0x037b);
+    let mut v = Vec::new();
+    for _ in 0..5 {
+        fe.step(&mut v).unwrap(); // fldcw, fld1, fldz, fdivp, fnstsw (no-wait)
+    }
+    assert_eq!(fe.gpr[0] as u16 & 0x8084, 0x8084, "B, ES and ZE pending");
+    let err = fe.step(&mut v).unwrap_err();
+    assert!(format!("{err}").contains("#MF"), "{err}");
+    assert!(format!("{err}").contains("zero-divide"), "{err}");
+    // fnclex clears the pending exception.
+    let fe = x86(&[0xd9, 0x6b, 0x00, 0xd9, 0xe8, 0xd9, 0xee, 0xde, 0xf9, 0xdb, 0xe2, 0xd9, 0xe8], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u16(DATA, 0x037b);
+    });
+    assert_eq!(fe.fpu.status() & 0x80ff, 0);
+}
+
+#[test]
+fn x87_environment_and_control_words() {
+    // fnstcw [rbx]; fld1; fldz; fnstenv [rbx+8]; fninit; fldenv [rbx+8]; fnstsw [rbx+40]; fnstcw [rbx+42]
+    let mut fe = x86(
+        &[
+            0xd9, 0x3b, 0xd9, 0xe8, 0xd9, 0xee, 0xd9, 0x73, 0x08, 0xdb, 0xe3, 0xd9, 0x63, 0x08, 0xdd, 0x7b, 0x28, 0xd9,
+            0x7b, 0x2a,
+        ],
+        |fe| fe.gpr[3] = DATA,
+    );
+    assert_eq!(fe.mem.read_u16(DATA), 0x037f, "Linux initial FCW");
+    // Tags: R7 = 1.0 (valid 00), R6 = 0.0 (zero 01), others empty.
+    assert_eq!(fe.mem.read_u16(DATA + 16), 0x1fff);
+    assert_eq!((fe.mem.read_u16(DATA + 12) >> 11) & 7, 6, "TOP in the stored status word");
+    assert_eq!((fe.mem.read_u16(DATA + 40) >> 11) & 7, 6, "fldenv restored TOP");
+    assert_eq!(fe.mem.read_u16(DATA + 42), 0x037f);
+    assert_eq!(fe.fpu.get(0), Some(F80::ZERO));
+    assert_eq!(fe.fpu.get(1), Some(F80::ONE));
+    // fnsave / frstor round trip, with fninit in between done by fnsave.
+    let mut fe = x86(&[0xd9, 0xeb, 0xd9, 0xe8, 0xdd, 0x33, 0xd9, 0xee, 0xdd, 0x23, 0xdd, 0x5b, 0x70], |fe| {
+        fe.gpr[3] = DATA;
+    });
+    assert_eq!(get_f64(&mut fe, 0x70), 1.0);
+    assert_eq!(fe.fpu.get(0).map(|x| x.sig), Some(0xc90f_daa2_2168_c235), "fldpi survives the round trip");
+}
+
+#[test]
+fn x87_misc_operations() {
+    let run1 = |code: &[u8], x: f64, y: f64| -> X86Frontend {
+        // fld qword [rbx+8] (y); fld qword [rbx] (x); <op>
+        let mut c = vec![0xdd, 0x43, 0x08, 0xdd, 0x03];
+        c.extend_from_slice(code);
+        x86(&c, |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, x);
+            put_f64(fe, 8, y);
+        })
+    };
+    let st0 = |fe: &X86Frontend| fe.fpu.get(0).unwrap();
+    assert_eq!(st0(&run1(&[0xd9, 0xe0], 2.0, 0.0)), ext(-2.0), "fchs");
+    assert_eq!(st0(&run1(&[0xd9, 0xe1], -2.0, 0.0)), ext(2.0), "fabs");
+    assert_eq!(st0(&run1(&[0xd9, 0xfa], 6.25, 0.0)), ext(2.5), "fsqrt");
+    assert_eq!(st0(&run1(&[0xd9, 0xfc], 2.5, 0.0)), ext(2.0), "frndint");
+    assert_eq!(st0(&run1(&[0xd9, 0xfd], 3.0, 4.7)), ext(48.0), "fscale by trunc(4.7)");
+    let fe = run1(&[0xd9, 0xf4], 12.0, 0.0);
+    assert_eq!((fe.fpu.get(0).unwrap(), fe.fpu.get(1).unwrap()), (ext(1.5), ext(3.0)), "fxtract");
+    // fprem: 7 mod 2 = 1, quotient 3 -> C1 = 1 (Q0), C3 = 1 (Q1), C0 = 0 (Q2).
+    let fe = run1(&[0xd9, 0xf8], 7.0, 2.0);
+    assert_eq!(st0(&fe), ext(1.0));
+    assert_eq!(fe.fpu.status() & 0x4700, 0x4200);
+    // fprem on a huge exponent difference is partial (C2 = 1); a loop finishes it.
+    for (x, y, want) in [(1e300, 7.0, 1.0), (1e200, 3.0, 2.0), (1e300, 3.0, 0.0)] {
+        let fe = run1(&[0xd9, 0xf8, 0xdf, 0xe0, 0xf6, 0xc4, 0x04, 0x75, 0xf7], x, y);
+        let r = f64::from_bits(f80m::to_f64(st0(&fe), &mut f80m::Env::new(0, 64)));
+        assert_eq!(r, want, "{x} mod {y}");
+    }
+    // ftst / fxam.
+    let fe = run1(&[0xd9, 0xe4], -1.0, 0.0);
+    assert_eq!(fe.fpu.status() & 0x4500, 0x0100, "ftst: negative");
+    for (x, cc) in
+        [(1.0, 0x0400u16), (0.0, 0x4000), (f64::INFINITY, 0x0500), (f64::NAN, 0x0100), (5e-324, 0x0400), (-1.0, 0x0600)]
+    {
+        let fe = run1(&[0xd9, 0xe5], x, 0.0);
+        assert_eq!(fe.fpu.status() & 0x4700, cc, "fxam {x}");
+    }
+    // fxam of an empty register: C3 C0.
+    let fe = x86(&[0xd9, 0xe5], |_| {});
+    assert_eq!(fe.fpu.status() & 0x4500, 0x4100);
+    // fcmovb takes st(1) when CF is set; fcmovnb does not.
+    let fe = run1(&[0xf9, 0xda, 0xc1], 1.0, 2.0);
+    assert_eq!(st0(&fe), ext(2.0));
+    let fe = run1(&[0xf9, 0xdb, 0xc1], 1.0, 2.0);
+    assert_eq!(st0(&fe), ext(1.0));
+    // Constants under rounding control: fldl2e rounds up to ...F0BC when
+    // rounding to nearest, down to ...F0BB toward zero.
+    let fe = x86(&[0xd9, 0xea], |_| {});
+    assert_eq!(st0(&fe).sig, 0xb8aa_3b29_5c17_f0bc);
+    let fe = x86(&[0xd9, 0x6b, 0x00, 0xd9, 0xea], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u16(DATA, 0x0f7f);
+    });
+    assert_eq!(st0(&fe).sig, 0xb8aa_3b29_5c17_f0bb);
+    // fincstp / ffree / fdecstp.
+    let fe = x86(&[0xd9, 0xe8, 0xdd, 0xc0, 0xd9, 0xf7], |_| {});
+    assert_eq!(((fe.fpu.status() >> 11) & 7, fe.fpu.tag_word()), (0, 0xffff));
+    // fld m32 of a signaling NaN raises invalid and loads it quieted; fld m80 does not.
+    let fe = x86(&[0xd9, 0x03], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u32(DATA, 0x7f80_0001);
+    });
+    assert_eq!(fe.fpu.status() & 1, 1);
+    assert_eq!(st0(&fe), F80::new(false, 0x7fff, 0xc000_0100_0000_0000));
+}
+
+#[test]
+fn x87_uops_rename_the_stack() {
+    let (fe, per) = x86_uops(
+        &[
+            0xdd, 0x03, // fld qword [rbx]
+            0xd9, 0xe8, // fld1
+            0xd9, 0xc9, // fxch st(1)
+            0xde, 0xc1, // faddp st(1), st
+            0xd9, 0xfa, // fsqrt
+            0xdc, 0x73, 0x08, // fdiv qword [rbx+8]
+            0xdd, 0x5b, 0x10, // fstp qword [rbx+16]
+        ],
+        |fe| {
+            fe.gpr[3] = DATA;
+            put_f64(fe, 0, 3.0);
+            put_f64(fe, 8, 2.0);
+        },
+    );
+    let (r_a, r_b) = (per[0][0].dsts[0], per[1][0].dsts[0]);
+    assert_eq!(per[0][0].class, OpClass::Load);
+    assert_eq!(per[0][0].mem.unwrap().size, 8);
+    assert!((48..56).contains(&r_a) && (48..56).contains(&r_b) && r_a != r_b);
+    // fxch is eliminated: a nop, and faddp then reads both renamed registers
+    // and writes st(1), which after the exchange is the fld1 register.
+    assert_eq!(per[2].len(), 1);
+    assert_eq!(per[2][0].class, OpClass::Nop);
+    assert_eq!(per[3][0].class, OpClass::FpAdd);
+    assert_eq!(per[3][0].dsts[0], r_b);
+    assert!(per[3][0].src_iter().any(|r| r == r_a) && per[3][0].src_iter().any(|r| r == r_b));
+    assert_eq!(per[4][0].class, OpClass::FpSqrt);
+    assert_eq!(per[4][0].dsts[0], r_b);
+    assert_eq!(per[5].iter().map(|u| u.class).collect::<Vec<_>>(), [OpClass::Load, OpClass::FpDiv]);
+    assert_eq!(per[6].iter().map(|u| u.class).collect::<Vec<_>>(), [OpClass::FpCvt, OpClass::Store]);
+    assert_eq!(per[6][0].srcs[0], r_b);
+    let mut fe = fe;
+    assert_eq!(get_f64(&mut fe, 16), 1.0, "sqrt(3 + 1) / 2");
+}
+
+#[test]
+fn x87_fld_m80_is_an_eight_and_a_two_byte_access() {
+    let (_, per) = x86_uops(&[0xdb, 0x2b, 0xdb, 0x7b, 0x10, 0xd9, 0x33], |fe| fe.gpr[3] = DATA);
+    let mems = |k: usize| per[k].iter().map(|u| (u.class, u.mem.unwrap())).collect::<Vec<_>>();
+    assert_eq!(
+        mems(0),
+        [(OpClass::Load, MemInfo { addr: DATA, size: 8 }), (OpClass::Load, MemInfo { addr: DATA + 8, size: 2 })]
+    );
+    assert_eq!(
+        mems(1),
+        [
+            (OpClass::Store, MemInfo { addr: DATA + 16, size: 8 }),
+            (OpClass::Store, MemInfo { addr: DATA + 24, size: 2 })
+        ]
+    );
+    // fnstenv: 28 bytes as 16 + 8 + 4.
+    let sizes: Vec<u8> = per[2].iter().filter_map(|u| u.mem.map(|m| m.size)).collect();
+    assert_eq!(sizes, [16, 8, 4]);
+}
+
+#[test]
+fn x87_disassembly() {
+    for (code, text) in [
+        (&[0xdd, 0x03][..], "fld qword ptr [rbx]"),
+        (&[0xdb, 0x6b, 0x10], "fld tbyte ptr [rbx+0x10]"),
+        (&[0xde, 0xe9], "fsubp st(1), st"),
+        (&[0xde, 0xe1], "fsubrp st(1), st"),
+        (&[0xd8, 0xc1], "fadd st, st(1)"),
+        (&[0xd9, 0xe8], "fld1"),
+        (&[0xdf, 0xe0], "fnstsw ax"),
+        (&[0xdb, 0xf1], "fcomi st, st(1)"),
+        (&[0xd9, 0x7c, 0x24, 0xfe], "fnstcw word ptr [rsp-0x2]"),
+        (&[0x9b], "fwait"),
+    ] {
+        let i = decode::decode(code, BASE).unwrap();
+        assert_eq!(disasm::format(&i, BASE), text, "{code:02x?}");
+        assert_eq!(i.len as usize, code.len());
+    }
+    // Invalid x87 encodings are #UD; transcendentals are unsupported.
+    assert!(matches!(decode::decode(&[0xd9, 0xd1], BASE), Err(SimError::IllegalInstruction { .. })));
+    assert!(matches!(decode::decode(&[0xd9, 0x08], BASE), Err(SimError::IllegalInstruction { .. })));
+    assert!(matches!(decode::decode(&[0xd9, 0xf3], BASE), Err(SimError::Unsupported { .. })));
+}
+
+#[test]
+fn fxsave_fxrstor_round_trip() {
+    // fldpi; fld1; fxsave [rbx]; fninit; pxor xmm3,xmm3; fxrstor [rbx]
+    let fe =
+        x86(&[0xd9, 0xeb, 0xd9, 0xe8, 0x0f, 0xae, 0x03, 0xdb, 0xe3, 0x66, 0x0f, 0xef, 0xdb, 0x0f, 0xae, 0x0b], |fe| {
+            fe.gpr[3] = DATA;
+            fe.xmm[3] = 0x1234_5678_9abc_def0_1122_3344_5566_7788;
+        });
+    assert_eq!(fe.fpu.get(0), Some(F80::ONE));
+    assert_eq!(fe.fpu.get(1).map(|x| x.sig), Some(0xc90f_daa2_2168_c235));
+    assert_eq!(fe.xmm[3], 0x1234_5678_9abc_def0_1122_3344_5566_7788);
+    let mut fe = fe;
+    assert_eq!(fe.mem.read_u32(DATA + 24), 0x1f80, "MXCSR");
+    assert_eq!(fe.mem.read_u8(DATA + 4), 0xc0, "abridged tags: R6 and R7 valid");
+    // Misaligned operand: #GP.
+    let e = x86_err(&[0x0f, 0xae, 0x03], |fe| fe.gpr[3] = DATA + 8);
+    assert!(format!("{e}").contains("#GP"), "{e}");
+}
+
+#[test]
+fn sse_follows_mxcsr_rounding_and_flags() {
+    // ldmxcsr [rbx]; divsd xmm0, xmm1; stmxcsr [rbx+4]
+    let code = [0x0f, 0xae, 0x13, 0xf2, 0x0f, 0x5e, 0xc1, 0x0f, 0xae, 0x5b, 0x04];
+    let mut res = Vec::new();
+    for rc in 0..4u32 {
+        let mut fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            fe.mem.write_u32(DATA, 0x1f80 | (rc << 13));
+            fe.xmm[0] = 1.0f64.to_bits() as u128;
+            fe.xmm[1] = 3.0f64.to_bits() as u128;
+        });
+        assert_eq!(fe.mem.read_u32(DATA + 4) & 0x3f, 0x20, "precision flag, rc {rc}");
+        res.push(fe.xmm[0] as u64);
+    }
+    let third = (1.0f64 / 3.0).to_bits();
+    assert_eq!(res, [third, third, third + 1, third], "nearest, down, up, toward zero");
+    // cvtsd2si rounds with RC; cvttsd2si truncates.
+    let fe = x86(&[0x0f, 0xae, 0x13, 0xf2, 0x0f, 0x2d, 0xc1, 0xf2, 0x0f, 0x2c, 0xd1], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u32(DATA, 0x1f80 | (2 << 13));
+        fe.xmm[1] = 2.25f64.to_bits() as u128;
+    });
+    assert_eq!((fe.gpr[0], fe.gpr[2]), (3, 2));
+    // comisd signals invalid on a quiet NaN, ucomisd does not.
+    for (op, ie) in [(0x2f, 1), (0x2e, 0)] {
+        let mut fe = x86(&[0x66, 0x0f, op, 0xc1, 0x0f, 0xae, 0x1b], |fe| {
+            fe.gpr[3] = DATA;
+            fe.xmm[1] = f64::NAN.to_bits() as u128;
+        });
+        assert_eq!(fe.mem.read_u32(DATA) & 1, ie, "{op:#x}");
+    }
+    // An unmasked exception is a SIMD floating-point fault (#XM).
+    let mut fe = X86Frontend::from_code(&[0x0f, 0xae, 0x13, 0xf2, 0x0f, 0x5e, 0xc1, 0xc3], BASE);
+    fe.gpr[3] = DATA;
+    fe.mem.write_u32(DATA, 0x1f80 & !(1 << 9)); // unmask zero divide
+    fe.xmm[0] = 1.0f64.to_bits() as u128;
+    let mut v = Vec::new();
+    fe.step(&mut v).unwrap();
+    let err = fe.step(&mut v).unwrap_err();
+    assert!(format!("{err}").contains("#XM"), "{err}");
+    assert_eq!(fe.xmm[0], 1.0f64.to_bits() as u128, "destination not written");
 }

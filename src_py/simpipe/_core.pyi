@@ -25,11 +25,13 @@ class Simulation:
         trace_max: int = 0,
         stdin: Optional[bytes] = None,
         env: Optional[Sequence[str]] = None,
+        files: Optional[Dict[str, bytes]] = None,
     ) -> None:
         """Give exactly one of ``path``, ``asm``, ``elf``, ``x86_code``,
         ``csv`` or ``trace_path``. ``args`` is the full guest argv; it
         defaults to the program's file name. ``env`` holds ``KEY=VALUE``
-        entries extending the default environment."""
+        entries extending the default environment. ``files`` maps guest paths
+        to file contents for the read-only guest file system."""
     def step(self, cycles: int) -> bool:
         """Advance at most ``cycles`` cycles; ``True`` while not finished."""
     def run(self) -> str:
@@ -110,6 +112,7 @@ def run_functional(
     args: Optional[Sequence[str]] = None,
     stdin: Optional[bytes] = None,
     env: Optional[Sequence[str]] = None,
+    files: Optional[Dict[str, bytes]] = None,
 ) -> Tuple[int, Optional[int], str]:
     """``(instructions, exit_code, output)`` of a functional (untimed) run."""
 

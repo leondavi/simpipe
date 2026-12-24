@@ -64,7 +64,17 @@
   - load/store micro-ops now carry the address read before the destination register is written;
   - complete micro-op dependencies (partial registers, cmpxchg, syscall, cpuid);
   - decoder edge cases;
-  - GOT relocations in relocatable objects.
+  - GOT relocations in relocatable objects;
+  - the x87 FPU, exact (80-bit soft-float with rounding and precision
+    control, every exception flag, C1, x87 NaN rules), with `fxsave`/`fxrstor`:
+    musl's `printf("%f")`, `strtod`/`strtold`, C++ stream formatting and
+    `long double` code now run; ST(i) operands are renamed at decode and
+    `fxch` is eliminated. The transcendentals (`fsin`, `fyl2x`, `f2xm1`...)
+    are not modelled;
+  - SSE floating point honours every MXCSR mode (rounding control, FTZ, DAZ,
+    exception flags and masks), so `fenv.h` works; unmasked exceptions stop
+    with `#XM`/`#MF`;
+  - `comiss`/`comisd` signal invalid on quiet NaNs, `ucomis*` do not.
 - RISC-V:
   - exact directed-rounding FP addition near the top of the range;
   - assembler fixes (expression precedence, numeric local labels, `.align` padding, operand range checks);
@@ -75,6 +85,21 @@
   - `--max-insts` is exact per thread;
   - hardware threads have private address spaces in the shared caches.
 - At most 256 cores and 256 hardware threads.
+
+### Linux emulation
+- A read-only guest file system: `--file GUEST=HOST` and `--mount GUEST=HOST`
+  (Python `files=`), snapshotted before the run, plus `/dev/null`,
+  `/dev/zero` and a deterministic `/dev/urandom`.
+- A descriptor table: `dup`, `dup2`/`dup3`, `fcntl(F_DUPFD)`, and `EBADF` for
+  descriptors that are not open.
+- Signal actions and the signal mask are kept and reported. A signal whose
+  default action terminates ends the program with exit code 128 + signal
+  (`abort()` exits with 134); delivery to a handler stops the simulation.
+- Sleeping advances the wall clocks; `clock_getres`, `sched_getaffinity`,
+  `MADV_DONTNEED` zero-fill; invalid clock ids are rejected.
+- The auxiliary vector adds `AT_HWCAP`, `AT_CLKTCK`, `AT_SECURE` and
+  `AT_EXECFN`. Every program's startup runs 32 more instructions, which moves
+  the bundled benchmarks' cycle counts by at most 0.25%.
 
 ### Pipeline view
 - Truthful records for squashed micro-ops, cycle-0 fetches and branch resolve cycles.

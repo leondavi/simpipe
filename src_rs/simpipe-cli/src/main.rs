@@ -54,6 +54,14 @@ struct IoArgs {
     /// PATH=/usr/bin:/bin HOME=/ LANG=C.
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
+    /// Host file the program can open read-only at GUEST path (repeatable);
+    /// its contents are read once, before the run.
+    #[arg(long = "file", value_name = "GUEST=HOST")]
+    files: Vec<String>,
+    /// Host directory whose files the program can open read-only under the
+    /// GUEST directory (repeatable, recursive; read before the run).
+    #[arg(long = "mount", value_name = "GUEST=HOST")]
+    mounts: Vec<String>,
 }
 
 impl IoArgs {
@@ -67,7 +75,34 @@ impl IoArgs {
             Some(p) => std::fs::read(p).map_err(|e| SimError::Load(format!("{p}: {e}")))?,
             None => Vec::new(),
         };
-        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin })
+        let split = |kv: &str, flag: &str| -> Result<(String, String), SimError> {
+            kv.split_once('=')
+                .map(|(g, h)| (g.to_string(), h.to_string()))
+                .ok_or_else(|| SimError::Config(format!("--{flag} expects GUEST=HOST, got `{kv}`")))
+        };
+        let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| SimError::Load(format!("{}: {e}", p.display())));
+        let mut files = Vec::new();
+        for kv in &self.files {
+            let (guest, host) = split(kv, "file")?;
+            files.push((guest, read(std::path::Path::new(&host))?));
+        }
+        for kv in &self.mounts {
+            let (guest, host) = split(kv, "mount")?;
+            let mut stack = vec![std::path::PathBuf::from(&host)];
+            while let Some(dir) = stack.pop() {
+                let rd = std::fs::read_dir(&dir).map_err(|e| SimError::Load(format!("{}: {e}", dir.display())))?;
+                for entry in rd {
+                    let path = entry.map_err(|e| SimError::Load(e.to_string()))?.path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let rel = path.strip_prefix(&host).unwrap().to_string_lossy().replace('\\', "/");
+                        files.push((format!("{}/{rel}", guest.trim_end_matches('/')), read(&path)?));
+                    }
+                }
+            }
+        }
+        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin, files })
     }
 }
 

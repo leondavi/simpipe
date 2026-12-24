@@ -322,3 +322,42 @@ def test_python_cli_options_after_the_program(tmp_path, capsys):
     # Errors: a message and status 2, no traceback.
     assert cli.main(["run", str(tmp_path / "missing.s")]) == 2
     assert "simpipe-py:" in capsys.readouterr().err
+
+
+CAT = """
+_start:
+    li a0, -100
+    la a1, path
+    li a2, 0
+    li a7, 56
+    ecall
+    bltz a0, out
+    la a1, buf
+    li a2, 64
+    li a7, 63
+    ecall
+    mv a2, a0
+    li a0, 1
+    la a1, buf
+    li a7, 64
+    ecall
+out:
+    li a0, 0
+    li a7, 93
+    ecall
+.data
+path: .asciz "/in/data.txt"
+buf: .space 64
+"""
+
+
+def test_read_only_files_reach_the_program(tmp_path):
+    prog = sp.Program.asm(CAT)
+    assert sp.execute(prog, files={"/in/data.txt": b"from bytes"})[2] == "from bytes"
+    host = tmp_path / "data.txt"
+    host.write_bytes(b"from a host file")
+    sim = sp.Simulator(prog, "ooo-small", files={"/in/data.txt": host})
+    sim.run()
+    assert sim.output == "from a host file"
+    # Without the file the open fails and nothing is printed.
+    assert sp.execute(prog)[2] == ""

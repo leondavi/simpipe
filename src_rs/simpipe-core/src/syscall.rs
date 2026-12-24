@@ -1,9 +1,19 @@
 //! Deterministic Linux user-mode environment shared by CPU frontends.
 //!
 //! Syscalls use the asm-generic numbering (as on RISC-V); other ISAs map
-//! their numbers onto it. Everything is deterministic: time is derived from
-//! the retired instruction count, `getrandom` uses a fixed-seed generator and
-//! no host files are opened, so simulations are bit-for-bit reproducible.
+//! their numbers onto it and select their structure layouts with
+//! [`LinuxEnv::set_abi`]. Everything is deterministic: time is derived from
+//! the retired instruction count (1 instruction = 1 ns) plus the time slept,
+//! `getrandom` and `/dev/urandom` use a fixed-seed generator and host files
+//! are never opened by the guest: the files it may read are snapshots taken
+//! before the run ([`LinuxEnv::add_file`], a read-only file system), so
+//! simulations are bit-for-bit reproducible.
+//!
+//! Signals are tracked (actions, mask, pending set) but not delivered to
+//! handlers: a signal whose default action terminates ends the program with
+//! exit code 128 + signal (as a shell reports it), an ignored one is
+//! discarded, and one caught by a handler stops the simulation with an
+//! `Unsupported` error.
 
 use std::collections::BTreeMap;
 
@@ -17,16 +27,20 @@ pub const MMAP_BASE: u64 = 0x2000_0000_0000;
 pub mod nr {
     pub const GETCWD: u64 = 17;
     pub const DUP: u64 = 23;
+    pub const DUP3: u64 = 24;
     pub const FCNTL: u64 = 25;
     pub const IOCTL: u64 = 29;
     pub const FACCESSAT: u64 = 48;
+    pub const CHDIR: u64 = 49;
     pub const OPENAT: u64 = 56;
     pub const CLOSE: u64 = 57;
+    pub const GETDENTS64: u64 = 61;
     pub const LSEEK: u64 = 62;
     pub const READ: u64 = 63;
     pub const WRITE: u64 = 64;
     pub const READV: u64 = 65;
     pub const WRITEV: u64 = 66;
+    pub const PREAD64: u64 = 67;
     pub const READLINKAT: u64 = 78;
     pub const NEWFSTATAT: u64 = 79;
     pub const FSTAT: u64 = 80;
@@ -35,9 +49,14 @@ pub mod nr {
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const FUTEX: u64 = 98;
     pub const SET_ROBUST_LIST: u64 = 99;
+    pub const NANOSLEEP: u64 = 101;
     pub const CLOCK_GETTIME: u64 = 113;
+    pub const CLOCK_GETRES: u64 = 114;
     pub const CLOCK_NANOSLEEP: u64 = 115;
+    pub const SCHED_GETAFFINITY: u64 = 123;
     pub const SCHED_YIELD: u64 = 124;
+    pub const KILL: u64 = 129;
+    pub const TKILL: u64 = 130;
     pub const TGKILL: u64 = 131;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
@@ -68,13 +87,174 @@ pub mod nr {
 }
 
 const ENOENT: i64 = 2;
+const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const ENOMEM: i64 = 12;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
+const EACCES: i64 = 13;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const ESPIPE: i64 = 29;
+const EROFS: i64 = 30;
 const ERANGE: i64 = 34;
 const ENOSYS: i64 = 38;
+
+/// The process and thread id the guest sees.
+pub const PID: u64 = 1000;
+/// File descriptors above this are out of range (RLIMIT_NOFILE).
+const MAX_FD: u64 = 1024;
+const SIGKILL: u64 = 9;
+const SIGSTOP: u64 = 19;
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_FDCWD: i64 = -100;
+const TIMER_ABSTIME: u64 = 1;
+const NS: u64 = 1_000_000_000;
+
+/// Structure layouts of the calling ISA's Linux ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Abi {
+    /// asm-generic (RISC-V, AArch64): 128-byte `struct stat`, no `sa_restorer`.
+    #[default]
+    Generic,
+    /// x86-64: 144-byte `struct stat`, `sa_restorer` in `struct sigaction`.
+    X86_64,
+}
+
+/// What an open file descriptor refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fd {
+    Stdin,
+    Stdout,
+    Stderr,
+    /// A read-only file (index into `files`) and the file offset.
+    File {
+        file: usize,
+        pos: u64,
+    },
+    /// A directory (index into `dirs`) and the next entry to list.
+    Dir {
+        dir: usize,
+        pos: u64,
+    },
+    Null,
+    Zero,
+    Urandom,
+}
+
+/// A read-only file the guest can open: a snapshot of host data taken
+/// before the run, with its SHA-256 digest for the record.
+#[derive(Clone, Debug)]
+pub struct GuestFile {
+    pub path: String,
+    pub data: std::sync::Arc<[u8]>,
+    pub sha256: [u8; 32],
+}
+
+/// A path in the guest file system.
+enum Node {
+    File(usize),
+    Dir,
+    Dev(Fd),
+}
+
+/// File metadata for `fstat`/`newfstatat`/`statx`.
+struct StatInfo {
+    mode: u32,
+    size: u64,
+    ino: u64,
+}
+
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+
+/// Devices under `/dev`.
+const DEVICES: [(&str, Fd); 4] =
+    [("null", Fd::Null), ("zero", Fd::Zero), ("urandom", Fd::Urandom), ("random", Fd::Urandom)];
+
+/// Normalize `path` against the absolute directory `base`: resolves `.`,
+/// `..` and repeated slashes; the result is absolute without a trailing slash.
+fn normalize(base: &str, path: &str) -> String {
+    let mut parts: Vec<&str> =
+        if path.starts_with('/') { Vec::new() } else { base.split('/').filter(|p| !p.is_empty()).collect() };
+    for c in path.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// A NUL-terminated guest string (at most 4096 bytes, as PATH_MAX).
+fn read_cstr(mem: &mut GuestMemory, addr: u64) -> String {
+    let mut v = Vec::new();
+    for i in 0..4096 {
+        match mem.read_u8(addr + i) {
+            0 => break,
+            c => v.push(c),
+        }
+    }
+    String::from_utf8_lossy(&v).into_owned()
+}
+
+/// SHA-256 digest (FIPS 180-4).
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for (i, c) in block.chunks(4).enumerate() {
+            w[i] = u32::from_be_bytes(c.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let mut v = h;
+        for i in 0..64 {
+            let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let t1 = v[7].wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let t2 = s0.wrapping_add(maj);
+            v = [t1.wrapping_add(t2), v[0], v[1], v[2], v[3].wrapping_add(t1), v[4], v[5], v[6]];
+        }
+        for (x, y) in h.iter_mut().zip(v) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, x) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
+}
 
 /// Result of a syscall that the frontend must act upon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +283,22 @@ pub struct LinuxEnv {
     unknown: BTreeMap<u64, u64>,
     /// Treat an unimplemented syscall as an error (see `take_strict_error`).
     strict: bool,
-    strict_error: Option<u64>,
+    strict_error: Option<String>,
+    abi: Abi,
+    /// Open file descriptors.
+    fds: BTreeMap<u64, Fd>,
+    /// Signal actions (handler, flags, restorer, mask) by signal number.
+    sigact: Vec<[u64; 4]>,
+    sigmask: u64,
+    sigpending: u64,
+    /// Time slept (nanoseconds), added to the instruction-derived clocks.
+    slept_ns: u64,
+    /// Read-only files visible to the guest.
+    files: Vec<GuestFile>,
+    /// Paths of the directories opened so far (see `Fd::Dir`).
+    dirs: Vec<String>,
+    /// Current working directory.
+    cwd: String,
 }
 
 const PAGE: u64 = 4096;
@@ -134,7 +329,157 @@ impl LinuxEnv {
             unknown: BTreeMap::new(),
             strict: false,
             strict_error: None,
+            abi: Abi::Generic,
+            fds: BTreeMap::from([(0, Fd::Stdin), (1, Fd::Stdout), (2, Fd::Stderr)]),
+            sigact: vec![[0; 4]; 65],
+            sigmask: 0,
+            sigpending: 0,
+            slept_ns: 0,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            cwd: "/".into(),
         }
+    }
+
+    /// Make `data` readable by the guest at `path` (absolute, or relative to
+    /// `/`), replacing an earlier file at the same path.
+    pub fn add_file(&mut self, path: &str, data: Vec<u8>) -> Result<(), String> {
+        let path = normalize("/", path);
+        if path == "/" || path == "/dev" || path.starts_with("/dev/") {
+            return Err(format!("guest path {path} is reserved"));
+        }
+        if self.node(&path).is_some_and(|n| matches!(n, Node::Dir))
+            || self.files.iter().any(|f| path.starts_with(&(f.path.clone() + "/")))
+        {
+            return Err(format!("guest path {path} conflicts with a directory or file"));
+        }
+        let file = GuestFile { sha256: sha256(&data), data: data.into(), path };
+        match self.files.iter_mut().find(|f| f.path == file.path) {
+            Some(f) => *f = file,
+            None => self.files.push(file),
+        }
+        Ok(())
+    }
+
+    /// The read-only files given to the guest.
+    pub fn files(&self) -> &[GuestFile] {
+        &self.files
+    }
+
+    /// Look up an absolute normalized path.
+    fn node(&self, path: &str) -> Option<Node> {
+        if let Some(name) = path.strip_prefix("/dev/") {
+            return DEVICES.iter().find(|(n, _)| *n == name).map(|&(_, fd)| Node::Dev(fd));
+        }
+        if path == "/" || path == "/dev" {
+            return Some(Node::Dir);
+        }
+        if let Some(i) = self.files.iter().position(|f| f.path == path) {
+            return Some(Node::File(i));
+        }
+        let prefix = format!("{path}/");
+        self.files.iter().any(|f| f.path.starts_with(&prefix)).then_some(Node::Dir)
+    }
+
+    /// Resolve a path argument relative to `dirfd`; `Err` is a negative errno.
+    fn resolve(&self, mem: &mut GuestMemory, dirfd: u64, path_addr: u64) -> Result<String, i64> {
+        if path_addr == 0 {
+            return Err(-EFAULT);
+        }
+        let path = read_cstr(mem, path_addr);
+        if path.is_empty() {
+            return Err(-ENOENT);
+        }
+        let base = if path.starts_with('/') || dirfd as i64 == AT_FDCWD {
+            self.cwd.clone()
+        } else {
+            match self.fds.get(&dirfd) {
+                Some(Fd::Dir { dir, .. }) => self.dirs[*dir].clone(),
+                Some(_) => return Err(-ENOTDIR),
+                None => return Err(-EBADF),
+            }
+        };
+        Ok(normalize(&base, &path))
+    }
+
+    /// Entries of a directory: `.`, `..`, then the children in name order
+    /// (name, is_dir).
+    fn dir_entries(&self, path: &str) -> Vec<(String, bool)> {
+        let mut names: BTreeMap<String, bool> = BTreeMap::new();
+        if path == "/" {
+            names.insert("dev".into(), true);
+        }
+        if path == "/dev" {
+            for (n, _) in DEVICES {
+                names.insert(n.into(), false);
+            }
+        }
+        let prefix = if path == "/" { "/".to_string() } else { format!("{path}/") };
+        for f in &self.files {
+            if let Some(rest) = f.path.strip_prefix(&prefix) {
+                match rest.split_once('/') {
+                    Some((d, _)) => names.insert(d.into(), true),
+                    None => names.insert(rest.into(), false),
+                };
+            }
+        }
+        let mut v = vec![(".".to_string(), true), ("..".to_string(), true)];
+        v.extend(names);
+        v
+    }
+
+    fn node_stat(&self, n: &Node) -> StatInfo {
+        match n {
+            Node::File(i) => {
+                StatInfo { mode: S_IFREG | 0o444, size: self.files[*i].data.len() as u64, ino: 100 + *i as u64 }
+            }
+            Node::Dir => StatInfo { mode: S_IFDIR | 0o555, size: 4096, ino: 2 },
+            Node::Dev(_) => StatInfo { mode: S_IFCHR | 0o666, size: 0, ino: 3 },
+        }
+    }
+
+    /// Read up to `len` bytes from descriptor `fd` (at `at`, or at and
+    /// advancing the file offset when `None`) into guest memory.
+    fn read_fd(&mut self, mem: &mut GuestMemory, fd: u64, addr: u64, len: u64, at: Option<u64>) -> i64 {
+        let len = len.min(MAX_IO);
+        match self.fds.get(&fd).copied() {
+            Some(Fd::Stdin) if at.is_none() => self.read_stdin(mem, addr, len) as i64,
+            Some(Fd::Stdin) => -ESPIPE,
+            Some(Fd::File { file, pos }) => {
+                let data = &self.files[file].data;
+                let off = at.unwrap_or(pos).min(data.len() as u64) as usize;
+                let n = (len as usize).min(data.len() - off);
+                mem.write_bytes(addr, &data[off..off + n]);
+                if at.is_none() {
+                    self.fds.insert(fd, Fd::File { file, pos: pos + n as u64 });
+                }
+                n as i64
+            }
+            Some(Fd::Dir { .. }) => -EISDIR,
+            Some(Fd::Null) => 0,
+            Some(Fd::Zero) => {
+                mem.write_bytes(addr, &vec![0u8; len as usize]);
+                len as i64
+            }
+            Some(Fd::Urandom) => {
+                for i in 0..len {
+                    let r = self.next_rand() as u8;
+                    mem.write_u8(addr + i, r);
+                }
+                len as i64
+            }
+            Some(Fd::Stdout | Fd::Stderr) | None => -EBADF,
+        }
+    }
+
+    /// Select the structure layouts of the calling ISA.
+    pub fn set_abi(&mut self, abi: Abi) {
+        self.abi = abi;
+    }
+
+    /// Wall-clock time in nanoseconds: retired instructions plus time slept.
+    pub fn now_ns(&self, instret: u64) -> u64 {
+        instret + self.slept_ns
     }
 
     /// Unimplemented syscalls seen so far: syscall number -> count.
@@ -152,13 +497,112 @@ impl LinuxEnv {
     pub fn note_unknown(&mut self, num: u64) {
         *self.unknown.entry(num).or_insert(0) += 1;
         if self.strict {
-            self.strict_error = Some(num);
+            self.strict_error = Some(format!("syscall {num}"));
         }
     }
 
-    /// The number of an unimplemented syscall hit in strict mode (cleared on read).
-    pub fn take_strict_error(&mut self) -> Option<u64> {
+    /// What the last syscall could not do, for the frontend to stop with an
+    /// `Unsupported` error (cleared on read): an unimplemented syscall in
+    /// strict mode, or a signal caught by a handler.
+    pub fn take_strict_error(&mut self) -> Option<String> {
         self.strict_error.take()
+    }
+
+    /// Lowest free descriptor at or above `min`.
+    fn free_fd(&self, min: u64) -> Option<u64> {
+        (min..MAX_FD).find(|f| !self.fds.contains_key(f))
+    }
+
+    /// Metadata of an open descriptor.
+    fn stat_of(&self, fd: u64) -> Option<StatInfo> {
+        Some(match *self.fds.get(&fd)? {
+            Fd::Stdin | Fd::Stdout | Fd::Stderr => StatInfo { mode: S_IFCHR | 0o620, size: 0, ino: 4 },
+            Fd::File { file, .. } => self.node_stat(&Node::File(file)),
+            Fd::Dir { .. } => self.node_stat(&Node::Dir),
+            Fd::Null | Fd::Zero | Fd::Urandom => self.node_stat(&Node::Dev(Fd::Null)),
+        })
+    }
+
+    /// Write `struct statx` (basic statistics).
+    fn write_statx(&self, mem: &mut GuestMemory, addr: u64, st: &StatInfo) {
+        let mut b = [0u8; 256];
+        b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // stx_mask: STATX_BASIC_STATS
+        b[4..8].copy_from_slice(&4096u32.to_le_bytes());
+        b[16..20].copy_from_slice(&1u32.to_le_bytes());
+        b[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        b[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        b[28..30].copy_from_slice(&(st.mode as u16).to_le_bytes());
+        b[32..40].copy_from_slice(&st.ino.to_le_bytes());
+        b[40..48].copy_from_slice(&st.size.to_le_bytes());
+        b[48..56].copy_from_slice(&st.size.div_ceil(512).to_le_bytes());
+        mem.write_bytes(addr, &b);
+    }
+
+    /// Write `struct stat` in the ABI's layout.
+    fn write_stat(&self, mem: &mut GuestMemory, addr: u64, st: &StatInfo) {
+        let mut b = [0u8; 144];
+        let w32 = |b: &mut [u8; 144], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8; 144], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        let len = match self.abi {
+            Abi::Generic => {
+                w64(&mut b, 8, st.ino);
+                w32(&mut b, 16, st.mode);
+                w32(&mut b, 20, 1); // st_nlink
+                w32(&mut b, 24, 1000); // st_uid
+                w32(&mut b, 28, 1000); // st_gid
+                w64(&mut b, 48, st.size);
+                w32(&mut b, 56, 4096); // st_blksize
+                w64(&mut b, 64, st.size.div_ceil(512)); // st_blocks
+                128
+            }
+            Abi::X86_64 => {
+                w64(&mut b, 8, st.ino);
+                w64(&mut b, 16, 1); // st_nlink
+                w32(&mut b, 24, st.mode);
+                w32(&mut b, 28, 1000);
+                w32(&mut b, 32, 1000);
+                w64(&mut b, 48, st.size);
+                w64(&mut b, 56, 4096);
+                w64(&mut b, 64, st.size.div_ceil(512));
+                144
+            }
+        };
+        mem.write_bytes(addr, &b[..len]);
+    }
+
+    /// Words in the kernel's `struct sigaction` for this ABI.
+    fn sigaction_words(&self) -> usize {
+        match self.abi {
+            Abi::Generic => 3,
+            Abi::X86_64 => 4,
+        }
+    }
+
+    /// Send signal `sig` to the process. Returns the exit if the signal
+    /// terminates it.
+    fn send_signal(&mut self, sig: u64) -> Option<SysOutcome> {
+        self.sigpending |= 1 << (sig - 1);
+        self.deliver_pending()
+    }
+
+    /// Act on pending signals that are not blocked.
+    fn deliver_pending(&mut self) -> Option<SysOutcome> {
+        while let Some(bit) = (0..64).find(|b| (self.sigpending & !self.sigmask) >> b & 1 != 0) {
+            self.sigpending &= !(1 << bit);
+            let sig = bit + 1;
+            let handler = self.sigact[sig as usize][0];
+            let default_ignored = matches!(sig, 17 | 18 | 23 | 28) || (20..=22).contains(&sig) || sig == SIGSTOP;
+            if sig != SIGKILL && sig != SIGSTOP && handler != SIG_DFL {
+                if handler != SIG_IGN {
+                    self.strict_error = Some(format!("delivery of signal {sig} to a handler"));
+                }
+                continue;
+            }
+            if !default_ignored {
+                return Some(SysOutcome::Exit(128 + sig as i64));
+            }
+        }
+        None
     }
 
     /// Reserve `len` bytes (page multiple) of the mmap region: first fit in
@@ -257,7 +701,14 @@ impl LinuxEnv {
             random,
             &[0x5a, 0x17, 0x3c, 0x9e, 0x42, 0x11, 0x87, 0x6d, 0xa3, 0x05, 0xf1, 0x2b, 0x77, 0xc8, 0x90, 0x01],
         );
-        let auxv: [(u64, u64); 11] = [
+        // AT_HWCAP: the implemented features (x86: CPUID.1:EDX; RISC-V: one
+        // bit per base extension letter, IMAFDC).
+        let hwcap = match img.isa {
+            crate::types::Isa::X86 => crate::isa::x86::CPUID1_EDX as u64,
+            _ => [b'i', b'm', b'a', b'f', b'd', b'c'].iter().fold(0, |m, c| m | 1 << (c - b'a')),
+        };
+        let execfn = argv.first().copied().unwrap_or(0);
+        let auxv: [(u64, u64); 15] = [
             (3, img.phdr_addr),        // AT_PHDR
             (4, img.phentsize as u64), // AT_PHENT
             (5, img.phnum as u64),     // AT_PHNUM
@@ -267,7 +718,11 @@ impl LinuxEnv {
             (12, 1000),                // AT_EUID
             (13, 1000),                // AT_GID
             (14, 1000),                // AT_EGID
+            (16, hwcap),               // AT_HWCAP
+            (17, 100),                 // AT_CLKTCK
+            (23, 0),                   // AT_SECURE
             (25, random),              // AT_RANDOM
+            (31, execfn),              // AT_EXECFN
             (15, platform),            // AT_PLATFORM
         ];
         let words = 1 + argv.len() + 1 + envp.len() + 1 + (auxv.len() + 1) * 2;
@@ -309,21 +764,20 @@ impl LinuxEnv {
         use nr::*;
         let ret = match num {
             EXIT | EXIT_GROUP => return SysOutcome::Exit(a[0] as i32 as i64),
-            WRITE => {
-                let fd = a[0];
-                if fd == 1 || fd == 2 {
+            WRITE => match self.fds.get(&a[0]) {
+                Some(Fd::Stdout | Fd::Stderr) => {
                     // A transfer larger than MAX_IO is a partial write.
                     let mut buf = vec![0u8; a[2].min(MAX_IO) as usize];
                     mem.read_bytes(a[1], &mut buf);
                     self.emit(&buf);
                     buf.len() as i64
-                } else {
-                    -EBADF
                 }
-            }
+                Some(Fd::Null | Fd::Zero | Fd::Urandom) => a[2].min(MAX_IO) as i64,
+                _ => -EBADF,
+            },
             WRITEV => {
-                let fd = a[0];
-                if fd != 1 && fd != 2 {
+                let dev = matches!(self.fds.get(&a[0]), Some(Fd::Null | Fd::Zero | Fd::Urandom));
+                if !dev && !matches!(self.fds.get(&a[0]), Some(Fd::Stdout | Fd::Stderr)) {
                     -EBADF
                 } else if a[2] > IOV_MAX {
                     -EINVAL
@@ -332,9 +786,11 @@ impl LinuxEnv {
                     for i in 0..a[2] {
                         let base = mem.read_u64(a[1] + i * 16);
                         let len = mem.read_u64(a[1] + i * 16 + 8).min(MAX_IO - total);
-                        let mut buf = vec![0u8; len as usize];
-                        mem.read_bytes(base, &mut buf);
-                        self.emit(&buf);
+                        if !dev {
+                            let mut buf = vec![0u8; len as usize];
+                            mem.read_bytes(base, &mut buf);
+                            self.emit(&buf);
+                        }
                         total += len;
                         if total == MAX_IO {
                             break;
@@ -343,81 +799,396 @@ impl LinuxEnv {
                     total as i64
                 }
             }
-            READ => {
-                if a[0] == 0 {
-                    self.read_stdin(mem, a[1], a[2]) as i64
+            READ => self.read_fd(mem, a[0], a[1], a[2], None),
+            PREAD64 => {
+                if (a[3] as i64) < 0 {
+                    -EINVAL
                 } else {
-                    -EBADF
+                    self.read_fd(mem, a[0], a[1], a[2], Some(a[3]))
                 }
             }
             READV => {
-                if a[0] != 0 {
-                    -EBADF
-                } else if a[2] > IOV_MAX {
+                if a[2] > IOV_MAX {
                     -EINVAL
                 } else {
-                    let mut total = 0u64;
+                    let mut total = 0i64;
                     for i in 0..a[2] {
                         let base = mem.read_u64(a[1] + i * 16);
                         let len = mem.read_u64(a[1] + i * 16 + 8);
-                        let n = self.read_stdin(mem, base, len);
+                        let n = self.read_fd(mem, a[0], base, len, None);
+                        if n < 0 {
+                            if total == 0 {
+                                total = n;
+                            }
+                            break;
+                        }
                         total += n;
-                        if n < len {
+                        if (n as u64) < len {
                             break;
                         }
                     }
-                    total as i64
+                    total
                 }
             }
-            CLOSE => 0,
-            OPENAT | FACCESSAT | READLINKAT | NEWFSTATAT | STATX => -ENOENT,
-            FSTAT => {
-                if a[0] <= 2 {
-                    // struct stat (riscv64/aarch64 generic layout, 128 bytes): char device.
-                    let mut st = [0u8; 128];
-                    st[16..20].copy_from_slice(&(0o020620u32).to_le_bytes()); // st_mode
-                    st[56..60].copy_from_slice(&(4096u32).to_le_bytes()); // st_blksize
-                    mem.write_bytes(a[1], &st);
+            OPENAT => {
+                const O_ACCMODE: u64 = 3;
+                const O_CREAT: u64 = 0o100;
+                const O_DIRECTORY: u64 = 0o200000;
+                match self.resolve(mem, a[0], a[1]) {
+                    Err(e) => e,
+                    Ok(path) => {
+                        let (flags, write) = (a[2], a[2] & O_ACCMODE != 0);
+                        let fd = match self.node(&path) {
+                            None if flags & O_CREAT != 0 => Err(-EROFS),
+                            None => Err(-ENOENT),
+                            Some(Node::Dir) if write => Err(-EISDIR),
+                            Some(Node::Dir) => {
+                                self.dirs.push(path);
+                                Ok(Fd::Dir { dir: self.dirs.len() - 1, pos: 0 })
+                            }
+                            Some(_) if flags & O_DIRECTORY != 0 => Err(-ENOTDIR),
+                            Some(Node::File(_)) if write => Err(-EROFS),
+                            Some(Node::File(file)) => Ok(Fd::File { file, pos: 0 }),
+                            Some(Node::Dev(d)) => Ok(d),
+                        };
+                        match fd.map(|f| (f, self.free_fd(0))) {
+                            Err(e) => e,
+                            Ok((_, None)) => -24, // EMFILE
+                            Ok((f, Some(n))) => {
+                                self.fds.insert(n, f);
+                                n as i64
+                            }
+                        }
+                    }
+                }
+            }
+            FACCESSAT => match self.resolve(mem, a[0], a[1]) {
+                Err(e) => e,
+                Ok(path) => match self.node(&path) {
+                    None => -ENOENT,
+                    // W_OK on the read-only file system; devices are writable.
+                    Some(Node::File(_) | Node::Dir) if a[2] & 2 != 0 => -EROFS,
+                    Some(Node::File(_)) if a[2] & 1 != 0 => -EACCES, // X_OK
+                    Some(_) => 0,
+                },
+            },
+            CHDIR => match self.resolve(mem, AT_FDCWD as u64, a[0]) {
+                Err(e) => e,
+                Ok(path) => match self.node(&path) {
+                    Some(Node::Dir) => {
+                        self.cwd = path;
+                        0
+                    }
+                    Some(_) => -ENOTDIR,
+                    None => -ENOENT,
+                },
+            },
+            GETDENTS64 => match self.fds.get(&a[0]).copied() {
+                Some(Fd::Dir { dir, pos }) => {
+                    let entries = self.dir_entries(&self.dirs[dir].clone());
+                    let (mut off, mut k) = (0u64, pos as usize);
+                    while k < entries.len() {
+                        let (name, is_dir) = &entries[k];
+                        let reclen = (19 + name.len() as u64 + 1).next_multiple_of(8);
+                        if off + reclen > a[2] {
+                            break;
+                        }
+                        let rec = a[1] + off;
+                        mem.write_u64(rec, 10 + k as u64); // d_ino
+                        mem.write_u64(rec + 8, k as u64 + 1); // d_off: next entry
+                        mem.write_u16(rec + 16, reclen as u16);
+                        mem.write_u8(rec + 18, if *is_dir { 4 } else { 8 }); // DT_DIR / DT_REG
+                        mem.write_bytes(rec + 19, name.as_bytes());
+                        mem.write_bytes(rec + 19 + name.len() as u64, &vec![0u8; (reclen - 19) as usize - name.len()]);
+                        off += reclen;
+                        k += 1;
+                    }
+                    if off == 0 && k < entries.len() {
+                        -EINVAL // buffer too small for one entry
+                    } else {
+                        self.fds.insert(a[0], Fd::Dir { dir, pos: k as u64 });
+                        off as i64
+                    }
+                }
+                Some(_) => -ENOTDIR,
+                None => -EBADF,
+            },
+            CLOSE => {
+                if self.fds.remove(&a[0]).is_some() {
                     0
                 } else {
                     -EBADF
                 }
             }
-            IOCTL => -ENOTTY,
-            LSEEK => -29, // ESPIPE
-            DUP => a[0] as i64,
-            FCNTL => 0,
-            GETCWD => {
-                // The raw syscall returns the length written, including the NUL.
-                if a[1] < 2 {
-                    -ERANGE
+            NEWFSTATAT | STATX => {
+                // newfstatat(dirfd, path, statbuf, flags) /
+                // statx(dirfd, path, flags, mask, statxbuf). An empty path
+                // with AT_EMPTY_PATH is fstat on dirfd.
+                let (flags, out) = if num == STATX { (a[2], a[4]) } else { (a[3], a[2]) };
+                let empty_path = a[1] != 0 && mem.read_u8(a[1]) == 0;
+                let st = if flags & AT_EMPTY_PATH != 0 && empty_path {
+                    if a[0] as i64 == AT_FDCWD {
+                        Ok(self.node_stat(&Node::Dir))
+                    } else {
+                        self.stat_of(a[0]).ok_or(-EBADF)
+                    }
                 } else {
-                    mem.write_bytes(a[0], b"/\0");
-                    2
+                    self.resolve(mem, a[0], a[1]).and_then(|p| self.node(&p).map(|n| self.node_stat(&n)).ok_or(-ENOENT))
+                };
+                match st {
+                    Ok(st) if num == STATX => {
+                        self.write_statx(mem, out, &st);
+                        0
+                    }
+                    Ok(st) => {
+                        self.write_stat(mem, out, &st);
+                        0
+                    }
+                    Err(e) => e,
                 }
             }
-            SET_TID_ADDRESS | GETPID | GETTID => 1000,
+            READLINKAT => -ENOENT,
+            FSTAT => match self.stat_of(a[0]) {
+                Some(st) => {
+                    self.write_stat(mem, a[1], &st);
+                    0
+                }
+                None => -EBADF,
+            },
+            IOCTL => {
+                if self.fds.contains_key(&a[0]) {
+                    -ENOTTY
+                } else {
+                    -EBADF
+                }
+            }
+            LSEEK => match self.fds.get(&a[0]).copied() {
+                None => -EBADF,
+                Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => -ESPIPE,
+                Some(Fd::Null | Fd::Zero | Fd::Urandom) => 0,
+                Some(f @ (Fd::File { .. } | Fd::Dir { .. })) => {
+                    // Directory offsets are entry indices (from getdents64's d_off).
+                    let (cur, end) = match f {
+                        Fd::File { file, pos } => (pos, self.files[file].data.len() as u64),
+                        Fd::Dir { dir, pos } => (pos, self.dir_entries(&self.dirs[dir].clone()).len() as u64),
+                        _ => unreachable!(),
+                    };
+                    let base = match a[2] {
+                        0 => Some(0),
+                        1 => Some(cur as i64),
+                        2 => Some(end as i64),
+                        _ => None,
+                    };
+                    match base.and_then(|b| b.checked_add(a[1] as i64)) {
+                        Some(p) if p >= 0 => {
+                            let p = p as u64;
+                            self.fds.insert(
+                                a[0],
+                                match f {
+                                    Fd::File { file, .. } => Fd::File { file, pos: p },
+                                    Fd::Dir { dir, .. } => Fd::Dir { dir, pos: p },
+                                    _ => unreachable!(),
+                                },
+                            );
+                            p as i64
+                        }
+                        _ => -EINVAL,
+                    }
+                }
+            },
+            DUP => match (self.fds.get(&a[0]).copied(), self.free_fd(0)) {
+                (None, _) => -EBADF,
+                (Some(_), None) => -24, // EMFILE
+                (Some(f), Some(n)) => {
+                    self.fds.insert(n, f);
+                    n as i64
+                }
+            },
+            DUP3 => {
+                // dup3(old, new, flags); x86 dup2 (old == new allowed) maps here
+                // with flags = u64::MAX.
+                match self.fds.get(&a[0]).copied() {
+                    None => -EBADF,
+                    Some(_) if a[1] >= MAX_FD => -EBADF,
+                    Some(_) if a[0] == a[1] => {
+                        if a[2] == u64::MAX {
+                            a[1] as i64
+                        } else {
+                            -EINVAL
+                        }
+                    }
+                    Some(_) if a[2] != u64::MAX && a[2] & !0o2000000 != 0 => -EINVAL,
+                    Some(f) => {
+                        self.fds.insert(a[1], f);
+                        a[1] as i64
+                    }
+                }
+            }
+            FCNTL => match self.fds.get(&a[0]).copied() {
+                None => -EBADF,
+                Some(f) => match a[1] {
+                    // F_DUPFD, F_DUPFD_CLOEXEC
+                    0 | 1030 => match self.free_fd(a[2]) {
+                        _ if a[2] >= MAX_FD => -EINVAL,
+                        None => -24,
+                        Some(n) => {
+                            self.fds.insert(n, f);
+                            n as i64
+                        }
+                    },
+                    1 | 2 | 4 => 0, // F_GETFD, F_SETFD, F_SETFL
+                    // F_GETFL: O_WRONLY for the outputs, O_RDWR for devices,
+                    // O_RDONLY (with O_DIRECTORY for directories) otherwise.
+                    3 => match f {
+                        Fd::Stdout | Fd::Stderr => 1,
+                        Fd::Null | Fd::Zero | Fd::Urandom => 2,
+                        Fd::Dir { .. } => 0o200000,
+                        _ => 0,
+                    },
+                    _ => -EINVAL,
+                },
+            },
+            GETCWD => {
+                // The raw syscall returns the length written, including the NUL.
+                let len = self.cwd.len() as u64 + 1;
+                if a[1] < len {
+                    -ERANGE
+                } else {
+                    mem.write_bytes(a[0], self.cwd.as_bytes());
+                    mem.write_u8(a[0] + len - 1, 0);
+                    len as i64
+                }
+            }
+            SET_TID_ADDRESS | GETPID | GETTID => PID as i64,
             GETPPID => 1,
             GETUID | GETEUID | GETGID | GETEGID => 1000,
-            SET_ROBUST_LIST | RT_SIGACTION | RT_SIGPROCMASK | SCHED_YIELD | MPROTECT | MADVISE | FUTEX | TGKILL => 0,
-            CLOCK_GETTIME => {
-                // 1 instruction == 1 ns of notional time, for every clock.
-                if a[1] == 0 {
+            RT_SIGACTION => {
+                let (sig, words) = (a[0], self.sigaction_words());
+                if a[3] != 8 || sig == 0 || sig > 64 || (a[1] != 0 && (sig == SIGKILL || sig == SIGSTOP)) {
+                    -EINVAL
+                } else {
+                    if a[2] != 0 {
+                        let old = self.sigact[sig as usize];
+                        for (k, w) in old.iter().take(words).enumerate() {
+                            mem.write_u64(a[2] + 8 * k as u64, *w);
+                        }
+                    }
+                    if a[1] != 0 {
+                        let mut act = [0u64; 4];
+                        for (k, w) in act.iter_mut().take(words).enumerate() {
+                            *w = mem.read_u64(a[1] + 8 * k as u64);
+                        }
+                        self.sigact[sig as usize] = act;
+                        if act[0] == SIG_IGN {
+                            self.sigpending &= !(1 << (sig - 1));
+                        }
+                    }
+                    0
+                }
+            }
+            RT_SIGPROCMASK => {
+                if a[3] != 8 || (a[1] != 0 && a[0] > 2) {
+                    -EINVAL
+                } else {
+                    if a[2] != 0 {
+                        mem.write_u64(a[2], self.sigmask);
+                    }
+                    if a[1] != 0 {
+                        let set = mem.read_u64(a[1]);
+                        self.sigmask = match a[0] {
+                            0 => self.sigmask | set,
+                            1 => self.sigmask & !set,
+                            _ => set,
+                        } & !(1 << (SIGKILL - 1) | 1 << (SIGSTOP - 1));
+                        if let Some(exit) = self.deliver_pending() {
+                            return exit;
+                        }
+                    }
+                    0
+                }
+            }
+            KILL | TKILL | TGKILL => {
+                let (target, sig) = match num {
+                    TGKILL => (if a[0] as i64 == PID as i64 { a[1] } else { u64::MAX }, a[2]),
+                    TKILL => (a[0], a[1]),
+                    // kill: this process, its group (0) or every process (-1).
+                    _ => (if matches!(a[0] as i64, 0 | -1) { PID } else { a[0] }, a[1]),
+                };
+                if sig > 64 {
+                    -EINVAL
+                } else if target != PID {
+                    -ESRCH
+                } else if sig == 0 {
+                    0
+                } else {
+                    match self.send_signal(sig) {
+                        Some(exit) => return exit,
+                        None => 0,
+                    }
+                }
+            }
+            SET_ROBUST_LIST | SCHED_YIELD | MPROTECT | FUTEX => 0,
+            MADVISE => {
+                const MADV_DONTNEED: u64 = 4;
+                if a[0] & (PAGE - 1) != 0 {
+                    -EINVAL
+                } else {
+                    // Private anonymous pages read as zero after MADV_DONTNEED.
+                    if a[2] == MADV_DONTNEED {
+                        if let Some(len) = page_up(a[1]) {
+                            mem.unmap_range(a[0], len);
+                        }
+                    }
+                    0
+                }
+            }
+            CLOCK_GETTIME | CLOCK_GETRES => {
+                // 1 instruction == 1 ns. CPU-time clocks (2, 3 and the
+                // negative per-process/thread ids) exclude time slept.
+                let id = a[0] as i32;
+                if id == 10 || id > 11 {
+                    -EINVAL
+                } else if num == CLOCK_GETRES {
+                    if a[1] != 0 {
+                        mem.write_u64(a[1], 0);
+                        mem.write_u64(a[1] + 8, 1);
+                    }
+                    0
+                } else if a[1] == 0 {
                     -EFAULT
                 } else {
-                    mem.write_u64(a[1], instret / 1_000_000_000);
-                    mem.write_u64(a[1] + 8, instret % 1_000_000_000);
+                    let t = if id < 0 || id == 2 || id == 3 { instret } else { self.now_ns(instret) };
+                    mem.write_u64(a[1], t / NS);
+                    mem.write_u64(a[1] + 8, t % NS);
                     0
                 }
             }
             GETTIMEOFDAY => {
+                let t = self.now_ns(instret);
                 if a[0] != 0 {
-                    mem.write_u64(a[0], instret / 1_000_000_000);
-                    mem.write_u64(a[0] + 8, (instret / 1000) % 1_000_000);
+                    mem.write_u64(a[0], t / NS);
+                    mem.write_u64(a[0] + 8, (t / 1000) % 1_000_000);
+                }
+                if a[1] != 0 {
+                    mem.write_u64(a[1], 0); // struct timezone: UTC, no DST
                 }
                 0
             }
-            CLOCK_NANOSLEEP => 0,
+            CLOCK_NANOSLEEP | NANOSLEEP => {
+                // Sleeping advances the wall clocks by the time requested.
+                let (id, flags, req) = if num == NANOSLEEP { (1, 0, a[0]) } else { (a[0] as i32, a[1], a[2]) };
+                let (sec, nsec) = (mem.read_u64(req) as i64, mem.read_u64(req + 8));
+                if id == 10 || id > 11 || id == 3 || sec < 0 || nsec >= NS {
+                    -EINVAL
+                } else if id < 0 || id == 2 {
+                    0 // a CPU-time sleep: the wall clocks do not move
+                } else {
+                    let t = (sec as u64).saturating_mul(NS).saturating_add(nsec);
+                    let now = self.now_ns(instret);
+                    self.slept_ns += if flags & TIMER_ABSTIME != 0 { t.saturating_sub(now) } else { t };
+                    0
+                }
+            }
             TIMES => {
                 // Clock ticks at 100 Hz; all time is user time of this process.
                 let ticks = instret / 10_000_000;
@@ -426,7 +1197,18 @@ impl LinuxEnv {
                     b[..8].copy_from_slice(&ticks.to_le_bytes());
                     mem.write_bytes(a[0], &b);
                 }
-                ticks as i64
+                (self.now_ns(instret) / 10_000_000) as i64
+            }
+            SCHED_GETAFFINITY => {
+                // One CPU: the mask is one long with bit 0 set.
+                if a[0] != 0 && a[0] != PID {
+                    -ESRCH
+                } else if a[1] < 8 || a[1] & 7 != 0 {
+                    -EINVAL
+                } else {
+                    mem.write_u64(a[2], 1);
+                    8
+                }
             }
             UNAME => {
                 let fields = ["Linux", "simpipe", "6.1.0-simpipe", "#1 SMP", "riscv64", ""];
@@ -449,7 +1231,7 @@ impl LinuxEnv {
                 // struct sysinfo (64-bit): uptime@0, loads[3]@8, totalram@32,
                 // freeram@40, ..., procs(u16)@80, ..., mem_unit(u32)@104.
                 let mut b = [0u8; 112];
-                b[0..8].copy_from_slice(&(instret / 1_000_000_000).to_le_bytes());
+                b[0..8].copy_from_slice(&(self.now_ns(instret) / NS).to_le_bytes());
                 b[32..40].copy_from_slice(&(1u64 << 32).to_le_bytes());
                 b[40..48].copy_from_slice(&(1u64 << 31).to_le_bytes());
                 b[80..82].copy_from_slice(&1u16.to_le_bytes());
@@ -479,20 +1261,33 @@ impl LinuxEnv {
                     _ if a[1] == 0 => -EINVAL,
                     None => -ENOMEM,
                     Some(len) if len > 1 << 46 => -ENOMEM,
-                    Some(_) if flags & MAP_ANON == 0 => -EBADF, // no files can be opened
-                    Some(len) if flags & MAP_FIXED != 0 => {
-                        if a[0] & (PAGE - 1) != 0 || a[0].checked_add(len).is_none() {
-                            -EINVAL
-                        } else {
+                    Some(_)
+                        if flags & MAP_ANON == 0
+                            && !matches!(self.fds.get(&a[4]), Some(Fd::File { .. } | Fd::Zero)) =>
+                    {
+                        -EBADF
+                    }
+                    Some(_) if flags & MAP_ANON == 0 && a[5] & (PAGE - 1) != 0 => -EINVAL,
+                    Some(len) => {
+                        let addr = if flags & MAP_FIXED != 0 {
+                            if a[0] & (PAGE - 1) != 0 || a[0].checked_add(len).is_none() {
+                                return SysOutcome::Ret(-EINVAL);
+                            }
                             // Replaces whatever was mapped there with zero pages.
                             mem.unmap_range(a[0], len);
                             self.mmap_claim(a[0], len);
-                            a[0] as i64
+                            a[0]
+                        } else {
+                            // Ranges handed out again were unmapped (zeroed) by munmap.
+                            self.mmap_alloc(len)
+                        };
+                        // A file mapping is a private copy of the file's pages.
+                        if let (0, Some(Fd::File { file, .. })) = (flags & MAP_ANON, self.fds.get(&a[4])) {
+                            let data = &self.files[*file].data;
+                            let off = (a[5] as usize).min(data.len());
+                            let n = (a[1] as usize).min(data.len() - off);
+                            mem.write_bytes(addr, &data[off..off + n]);
                         }
-                    }
-                    Some(len) => {
-                        let addr = self.mmap_alloc(len);
-                        // Ranges handed out again were unmapped (zeroed) by munmap.
                         addr as i64
                     }
                 }
@@ -669,7 +1464,7 @@ mod tests {
         assert_eq!(env.take_strict_error(), None);
         env.set_strict(true);
         assert_eq!(call(&mut env, &mut mem, 77, &[]), -ENOSYS);
-        assert_eq!(env.take_strict_error(), Some(77));
+        assert_eq!(env.take_strict_error().as_deref(), Some("syscall 77"));
         assert_eq!(env.take_strict_error(), None);
         assert_eq!(env.unknown_syscalls().iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), vec![(77, 1), (4242, 2)]);
         assert_eq!(call(&mut env, &mut mem, RISCV_FLUSH_ICACHE, &[0, 0, 0]), 0);
@@ -692,5 +1487,277 @@ mod tests {
         let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
         assert_eq!(env.syscall(EXIT, [0x1_0000_0003, 0, 0, 0, 0, 0], &mut mem, 0), SysOutcome::Exit(3));
         assert_eq!(env.syscall(EXIT_GROUP, [u64::MAX, 0, 0, 0, 0, 0], &mut mem, 0), SysOutcome::Exit(-1));
+    }
+
+    fn exit_of(env: &mut LinuxEnv, mem: &mut GuestMemory, num: u64, a: &[u64]) -> SysOutcome {
+        let mut args = [0u64; 6];
+        args[..a.len()].copy_from_slice(a);
+        env.syscall(num, args, mem, 0)
+    }
+
+    #[test]
+    fn descriptor_table() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        // dup returns the lowest free descriptor, which then writes to stdout.
+        assert_eq!(call(&mut env, &mut mem, DUP, &[1]), 3);
+        mem.write_bytes(0x1000, b"hi");
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), 2);
+        assert_eq!(env.stdout, b"hi");
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), 0);
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, DUP, &[9]), -EBADF);
+        // dup3 onto a chosen descriptor; equal descriptors are invalid.
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 7, 0]), 7);
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 2, 0]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[2, 2, u64::MAX]), 2, "dup2");
+        // fcntl: F_DUPFD at or above the argument, F_GETFL access modes.
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[1, 0, 10]), 10);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[1, 3, 0]), 1);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[0, 3, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[42, 1, 0]), -EBADF);
+        // After closing stdout, writes and fstat fail; reads need stdin.
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[1]), 0);
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[1, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[1, 0x2000]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, READ, &[2, 0x1000, 2]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[0, 0, 1]), -ESPIPE);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[1, 0, 1]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, IOCTL, &[1, 0x5401, 0]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, IOCTL, &[2, 0x5401, 0]), -ENOTTY);
+    }
+
+    #[test]
+    fn stat_layouts_follow_the_abi() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[1, 0x2000]), 0);
+        assert_eq!(mem.read_u32(0x2000 + 16), 0o020620, "generic st_mode");
+        // newfstatat(fd, "", AT_EMPTY_PATH) is fstat.
+        mem.write_u8(0x3000, 0);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[2, 0x3000, 0x4000, AT_EMPTY_PATH]), 0);
+        assert_eq!(mem.read_u32(0x4000 + 16), 0o020620);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[5, 0x3000, 0x4000, AT_EMPTY_PATH]), -EBADF);
+        env.set_abi(Abi::X86_64);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[0, 0x5000]), 0);
+        assert_eq!(mem.read_u32(0x5000 + 24), 0o020620, "x86-64 st_mode");
+        assert_eq!(mem.read_u64(0x5000 + 16), 1, "x86-64 st_nlink");
+    }
+
+    #[test]
+    fn signal_actions_mask_and_default_termination() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        // Install a handler for SIGUSR1 (10) and read it back with the old action.
+        mem.write_u64(0x1000, 0x40_1234);
+        mem.write_u64(0x1008, 0x4000_0000);
+        mem.write_u64(0x1010, 0x55);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0, 0x2000, 8]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008), mem.read_u64(0x2010)), (0x40_1234, 0x4000_0000, 0x55));
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[9, 0x1000, 0, 8]), -EINVAL, "SIGKILL");
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 4]), -EINVAL, "sigsetsize");
+        // The mask is kept and reported; SIGKILL cannot be blocked.
+        mem.write_u64(0x3000, 1 << 11 | 1 << 8);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[0, 0x3000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[2, 0, 0x3008, 8]), 0);
+        assert_eq!(mem.read_u64(0x3008), 1 << 11);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[7, 0x3000, 0, 8]), -EINVAL);
+        // Signal 0 probes; other processes do not exist.
+        assert_eq!(call(&mut env, &mut mem, KILL, &[PID, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, KILL, &[1234, 6]), -ESRCH);
+        // Ignored by default (SIGCHLD) or by SIG_IGN: nothing happens.
+        assert_eq!(call(&mut env, &mut mem, TKILL, &[PID, 17]), 0);
+        mem.write_u64(0x1000, SIG_IGN);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGACTION, &[15, 0x1000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, TGKILL, &[PID, PID, 15]), 0);
+        // A blocked SIGABRT stays pending and terminates the program when
+        // unblocked, with exit code 128 + 6 (musl's abort/raise sequence).
+        mem.write_u64(0x3000, 1 << 5);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[0, 0x3000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, TKILL, &[PID, 6]), 0);
+        assert_eq!(exit_of(&mut env, &mut mem, RT_SIGPROCMASK, &[1, 0x3000, 0, 8]), SysOutcome::Exit(134));
+        // A signal caught by a handler cannot be delivered: reported, not ignored.
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, 0x40_1234);
+        call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1000, 0, 8]);
+        assert_eq!(call(&mut env, &mut mem, KILL, &[0, 10]), 0);
+        assert_eq!(env.take_strict_error().as_deref(), Some("delivery of signal 10 to a handler"));
+        // x86-64 struct sigaction has four words (sa_restorer).
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.set_abi(Abi::X86_64);
+        for k in 0..4 {
+            mem.write_u64(0x1000 + 8 * k, k + 1);
+        }
+        call(&mut env, &mut mem, RT_SIGACTION, &[2, 0x1000, 0, 8]);
+        call(&mut env, &mut mem, RT_SIGACTION, &[2, 0, 0x2000, 8]);
+        assert_eq!(mem.read_u64(0x2018), 4);
+    }
+
+    #[test]
+    fn sleeping_advances_the_clocks() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, 2);
+        mem.write_u64(0x1008, 500);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_NANOSLEEP, &[1, 0, 0x1000, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, NANOSLEEP, &[0x1000, 0]), 0);
+        // instret 123456789012 + 2 * 2.0000005 s
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[1, 0x2000]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008)), (127, 456_790_012));
+        // CPU time does not include sleeping.
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[2, 0x2000]), 0);
+        assert_eq!(mem.read_u64(0x2000), 123);
+        // An absolute deadline in the past does not move the clock.
+        mem.write_u64(0x1000, 5);
+        mem.write_u64(0x1008, 0);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_NANOSLEEP, &[1, TIMER_ABSTIME, 0x1000, 0]), 0);
+        assert_eq!(env.now_ns(123_456_789_012), 123_456_789_012 + 4_000_001_000);
+        // Invalid requests and clocks.
+        mem.write_u64(0x1008, NS);
+        assert_eq!(call(&mut env, &mut mem, NANOSLEEP, &[0x1000, 0]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[99, 0x2000]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, CLOCK_GETRES, &[1, 0x2000]), 0);
+        assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008)), (0, 1));
+    }
+
+    #[test]
+    fn affinity_and_madvise() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        assert_eq!(call(&mut env, &mut mem, SCHED_GETAFFINITY, &[0, 128, 0x1000]), 8);
+        assert_eq!(mem.read_u64(0x1000), 1);
+        assert_eq!(call(&mut env, &mut mem, SCHED_GETAFFINITY, &[0, 4, 0x1000]), -EINVAL);
+        mem.write_u64(0x5000, 7);
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5000, 4096, 4]), 0);
+        assert_eq!(mem.read_u64(0x5000), 0, "MADV_DONTNEED zero-fills");
+        mem.write_u64(0x5000, 7);
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5000, 4096, 8]), 0);
+        assert_eq!(mem.read_u64(0x5000), 7, "MADV_FREE may keep the data");
+        assert_eq!(call(&mut env, &mut mem, MADVISE, &[0x5001, 4096, 4]), -EINVAL);
+    }
+
+    #[test]
+    fn auxv_reports_hwcap_clktck_and_execfn() {
+        let mut mem = GuestMemory::new();
+        let img = LoadedImage {
+            isa: crate::types::Isa::Riscv,
+            entry: 0x1_0000,
+            phdr_addr: 0,
+            phnum: 0,
+            phentsize: 56,
+            brk: 0x2_0000,
+            symbols: Vec::new(),
+            text_ranges: Vec::new(),
+            tohost: None,
+        };
+        let sp = LinuxEnv::setup_stack(&mut mem, &img, &["prog".into()], &[]);
+        let mut p = sp + 8 * 4; // argc, argv[0], NULL, (no env) NULL
+        let mut aux = BTreeMap::new();
+        loop {
+            let (k, v) = (mem.read_u64(p), mem.read_u64(p + 8));
+            if k == 0 {
+                break;
+            }
+            aux.insert(k, v);
+            p += 16;
+        }
+        assert_eq!(aux[&16], 0x112d, "AT_HWCAP: IMAFDC");
+        assert_eq!(aux[&17], 100, "AT_CLKTCK");
+        assert_eq!(aux[&23], 0, "AT_SECURE");
+        assert_eq!(aux[&31], mem.read_u64(sp + 8), "AT_EXECFN is argv[0]");
+    }
+
+    #[test]
+    fn sha256_known_answers() {
+        let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    fn put_str(mem: &mut GuestMemory, addr: u64, s: &str) -> u64 {
+        mem.write_bytes(addr, s.as_bytes());
+        mem.write_u8(addr + s.len() as u64, 0);
+        addr
+    }
+
+    #[test]
+    fn read_only_file_system() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.add_file("/data/in.txt", b"hello world\n".to_vec()).unwrap();
+        env.add_file("data/sub/x.bin", vec![1, 2, 3]).unwrap();
+        assert!(env.add_file("/dev/foo", vec![]).is_err());
+        assert!(env.add_file("/data", vec![]).is_err(), "a directory");
+        assert_eq!(env.files()[0].sha256, sha256(b"hello world\n"));
+        let cwd = AT_FDCWD as u64;
+        let p = put_str(&mut mem, 0x1000, "/data/./sub/../in.txt");
+        let fd = call(&mut env, &mut mem, OPENAT, &[cwd, p, 0, 0]);
+        assert_eq!(fd, 3);
+        assert_eq!(call(&mut env, &mut mem, READ, &[3, 0x2000, 5]), 5);
+        assert_eq!(call(&mut env, &mut mem, READ, &[3, 0x2005, 100]), 7);
+        assert_eq!(call(&mut env, &mut mem, READ, &[3, 0x2005, 100]), 0, "end of file");
+        let mut b = [0u8; 12];
+        mem.read_bytes(0x2000, &mut b);
+        assert_eq!(&b, b"hello world\n");
+        assert_eq!(call(&mut env, &mut mem, PREAD64, &[3, 0x3000, 5, 6]), 5);
+        assert_eq!(mem.read_u32(0x3000), u32::from_le_bytes(*b"worl"));
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[3, (-2i64) as u64, 2]), 10);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[3, (-20i64) as u64, 1]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[3, 0x4000]), 0);
+        assert_eq!((mem.read_u32(0x4000 + 16), mem.read_u64(0x4000 + 48)), (S_IFREG | 0o444, 12));
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x2000, 1]), -EBADF);
+        // Opening for writing or creating fails on the read-only file system.
+        assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, p, 1, 0]), -EROFS);
+        let q = put_str(&mut mem, 0x1100, "/data/new");
+        assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, q, 0o101, 0o644]), -EROFS);
+        assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, q, 0, 0]), -ENOENT);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd, q, 0x4000, 0]), -ENOENT);
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 4]), 0);
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 2]), -EROFS);
+        // Directories: stat, listing, relative lookups and chdir.
+        let d = put_str(&mut mem, 0x1200, "/data");
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd, d, 0x4000, 0]), 0);
+        assert_eq!(mem.read_u32(0x4000 + 16), S_IFDIR | 0o555);
+        let dfd = call(&mut env, &mut mem, OPENAT, &[cwd, d, 0o200000, 0]) as u64;
+        let n = call(&mut env, &mut mem, GETDENTS64, &[dfd, 0x5000, 4096]) as u64;
+        let mut names = Vec::new();
+        let mut off = 0;
+        while off < n {
+            let reclen = mem.read_u16(0x5000 + off + 16) as u64;
+            let mut name = Vec::new();
+            let mut k = 19;
+            while mem.read_u8(0x5000 + off + k) != 0 {
+                name.push(mem.read_u8(0x5000 + off + k));
+                k += 1;
+            }
+            names.push((String::from_utf8(name).unwrap(), mem.read_u8(0x5000 + off + 18)));
+            off += reclen;
+        }
+        assert_eq!(names, [(".".into(), 4), ("..".into(), 4), ("in.txt".into(), 8), ("sub".into(), 4)]);
+        assert_eq!(call(&mut env, &mut mem, GETDENTS64, &[dfd, 0x5000, 4096]), 0);
+        let r = put_str(&mut mem, 0x1300, "sub/x.bin");
+        let xfd = call(&mut env, &mut mem, OPENAT, &[dfd, r, 0, 0]) as u64;
+        assert_eq!(call(&mut env, &mut mem, READ, &[xfd, 0x6000, 8]), 3);
+        let s = put_str(&mut mem, 0x1400, "/data/sub");
+        assert_eq!(call(&mut env, &mut mem, CHDIR, &[s]), 0);
+        assert_eq!(call(&mut env, &mut mem, GETCWD, &[0x7000, 64]), 10);
+        let x = put_str(&mut mem, 0x1500, "x.bin");
+        assert!(call(&mut env, &mut mem, OPENAT, &[cwd, x, 0, 0]) > 0);
+        // A private file mapping copies the file.
+        let m = call(&mut env, &mut mem, MMAP, &[0, 4096, 1, 2, 3, 0]) as u64;
+        assert_eq!(mem.read_u64(m), u64::from_le_bytes(*b"hello wo"));
+        // Devices.
+        let path = put_str(&mut mem, 0x1600, "/dev/null");
+        let null = call(&mut env, &mut mem, OPENAT, &[cwd, path, 2, 0]) as u64;
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[null, 0x2000, 7]), 7);
+        assert_eq!(call(&mut env, &mut mem, READ, &[null, 0x2000, 7]), 0);
+        let path = put_str(&mut mem, 0x1700, "/dev/zero");
+        let zero = call(&mut env, &mut mem, OPENAT, &[cwd, path, 0, 0]) as u64;
+        assert_eq!(call(&mut env, &mut mem, READ, &[zero, 0x2000, 8]), 8);
+        assert_eq!(mem.read_u64(0x2000), 0);
+        let path = put_str(&mut mem, 0x1800, "/dev/urandom");
+        let ur = call(&mut env, &mut mem, OPENAT, &[cwd, path, 0, 0]) as u64;
+        assert_eq!(call(&mut env, &mut mem, READ, &[ur, 0x2000, 8]), 8);
+        assert_ne!(mem.read_u64(0x2000), 0);
     }
 }
