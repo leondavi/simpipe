@@ -469,8 +469,6 @@ These are listed so results are interpreted correctly:
   - A load may issue in the same cycle as the older store that it waits for.
 - **Multi-core:** cores run independent programs. There is no cache coherence
   and no shared memory between cores.
-- **RISC-V floating point:** arithmetic uses round-to-nearest-even;
-  conversions honour every rounding mode. The inexact flag is approximate.
 - **x86-64:** no MMX, AVX or SSE3+ opcodes. The x87 FPU is modelled exactly
   except its transcendental instructions (`fsin`, `fcos`, `fsincos`, `fptan`,
   `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`) and BCD loads/stores, so `long double`
@@ -478,6 +476,10 @@ These are listed so results are interpreted correctly:
   with an `Unsupported` error. Unmasked x87/SSE exceptions stop the simulation
   (signal delivery is not modelled). The decoder front end (uop cache,
   macro-fusion) is simplified to fetch/decode width parameters.
+- **Linux emulation:** one single-threaded process per hardware thread (no
+  `clone`/`fork`), signals are not delivered to handlers, and the file system
+  is read-only (`--file`/`--mount`); time advances one nanosecond per retired
+  instruction plus the time slept.
 - **GPU:** instruction fetch is ideal, there is no constant cache, it uses a
   classic SIMT stack, and it has a single L2 without an interconnect model.
 
