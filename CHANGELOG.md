@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.2 (2026-12-24)
 
 ### Architecture view (GUI)
 - New **Architecture** tab in CPU and GPU mode: a top view of the simulated

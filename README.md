@@ -502,7 +502,7 @@ research or teaching, please cite it. GitHub's "Cite this repository" button
 uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.1) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.2) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -510,7 +510,7 @@ uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.1},
+  version   = {0.1.2},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

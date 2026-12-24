@@ -76,6 +76,7 @@
     </a>
     <nav class="nav__links" id="nav-links" aria-label="Primary">
       <a href="#demo">Demo</a>
+      <a href="#heatmap">Heat map</a>
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
@@ -105,7 +106,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.1 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.2 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
@@ -196,6 +197,33 @@
       </div>
       <figcaption id="video-cap" class="video__cap">
         A walkthrough of the simpipe desktop app: CPU mode with the dashboard, Konata-style pipeline view and memory hierarchy, a parameter sweep, and GPU mode with the kernel editor and occupancy statistics.
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ============================== ARCHITECTURE HEAT MAP ============================== -->
+<section class="section" id="heatmap" aria-labelledby="heatmap-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">New in 0.1.2</p>
+      <h2 id="heatmap-title">Watch the chip heat up</h2>
+      <p class="section__lede">The Architecture view draws the simulated machine as a top view of the die, built from your configuration, and colours every block by how hard it is working: cool when idle, through amber and red, to brown at saturation. Data moves along the interconnect as pulses of light.</p>
+    </header>
+    <figure class="video" data-video data-video-label="Play the architecture heat-map video">
+      <div class="video__frame">
+        <video controls preload="metadata" playsinline poster="assets/video/architecture-poster.png" width="1600" height="900" aria-describedby="heatmap-cap">
+          <source src="assets/video/architecture.webm" type="video/webm">
+          <source src="assets/video/architecture.mp4" type="video/mp4">
+          <p>Your browser cannot play this video. <a href="assets/video/architecture.mp4">Download the architecture video (MP4)</a>.</p>
+        </video>
+        <div class="video__pending" hidden>
+          <p class="video__pending-title">The architecture video is on its way</p>
+          <p>In the meantime, read about the <a href="guide/gui.html#architecture-view">Architecture view</a>.</p>
+        </div>
+      </div>
+      <figcaption id="heatmap-cap" class="video__cap">
+        One minute through every architecture view: an out-of-order core moving from a memory-bound phase to an ALU-bound one, a multithreaded in-order core, a four-core chip, a GPU device with its compute units (CUs) and a drill-down into one CU under different execution models, ending on a wall of every machine at once.
       </figcaption>
     </figure>
   </div>
@@ -738,7 +766,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.1) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.2) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
     </div>
@@ -748,7 +776,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.1</span>},
+  version = {<span class="s">0.1.2</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -806,6 +834,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
     <nav class="footer__col" aria-label="On this page">
       <h2>On this page</h2>
       <a href="#demo">Demo</a>
+      <a href="#heatmap">Heat map</a>
       <a href="#start">Get started</a>
       <a href="#accuracy">Accuracy</a>
       <a href="#cite">Cite</a>

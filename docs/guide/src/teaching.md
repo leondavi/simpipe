@@ -1,7 +1,7 @@
 ---
 title: Teaching with simpipe
 description: Nine ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence and GPU memory - with commands, expected observations and discussion questions.
-lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. All numbers were produced with simpipe 0.1.1, so students can check their own runs against them.
+lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. All numbers were produced with simpipe 0.1.2, so students can check their own runs against them.
 ---
 
 ## Before the first lab

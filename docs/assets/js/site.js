@@ -283,9 +283,17 @@
   // The video files are produced separately. If neither source can be loaded, the
   // poster stays visible, native controls are removed and a short notice is shown.
   function initVideo() {
-    var fig = document.querySelector("[data-video]");
-    if (!fig) return;
+    var figs = document.querySelectorAll("[data-video]");
+    var videos = [];
+    for (var i = 0; i < figs.length; i++) initVideoFigure(figs[i], videos);
+  }
+  function initVideoFigure(fig, videos) {
     var video = fig.querySelector("video");
+    videos.push(video);
+    // Only one video plays at a time.
+    video.addEventListener("play", function () {
+      videos.forEach(function (v) { if (v !== video && !v.paused) v.pause(); });
+    });
     var frame = fig.querySelector(".video__frame");
     var pending = fig.querySelector(".video__pending");
     var sources = video.querySelectorAll("source");
@@ -294,7 +302,7 @@
     var play = document.createElement("button");
     play.type = "button";
     play.className = "video__play";
-    play.setAttribute("aria-label", "Play the demo video");
+    play.setAttribute("aria-label", fig.getAttribute("data-video-label") || "Play the demo video");
     play.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>';
     frame.appendChild(play);
     play.addEventListener("click", function () {
