@@ -169,6 +169,55 @@ impl Sm {
             mem_requests: d(4),
         }
     }
+
+    /// A copy of the state that the launch statistics are computed from,
+    /// without the warps, blocks and in-flight work (cheap to take between
+    /// steps of a running launch).
+    fn snapshot(&self) -> Sm {
+        Sm {
+            id: self.id,
+            warps: Vec::new(),
+            blocks: Vec::new(),
+            nblocks: self.nblocks,
+            nwarps: self.nwarps,
+            l1: self.l1,
+            units: Default::default(),
+            ldst_held: Vec::new(),
+            miss_q: BinaryHeap::new(),
+            smem_free: self.smem_free,
+            sched: Vec::new(),
+            active_cycles: self.active_cycles,
+            warp_cycles: self.warp_cycles,
+            warp_insts: self.warp_insts,
+            tl: self.tl.clone(),
+            wake: self.wake,
+            cached: self.cached,
+            cnt: self.cnt.clone(),
+            ops: Vec::new(),
+            op_lanes: Vec::new(),
+            op_lines: Vec::new(),
+            outcome: None,
+            mx: self.mx.clone(),
+            pipe_busy: self.pipe_busy.clone(),
+            pipe_total: self.pipe_total,
+            mem_req: self.mem_req,
+        }
+    }
+
+    /// Bring the per-scheduler statistics up to date with the `(idle,
+    /// drained)` cycles this SM spent empty without being visited (see
+    /// `Engine::run_cycles`).
+    fn settle_empty(&mut self, (idle_n, drained_n): (u64, u64), slots: u64, nsched: u64) {
+        for (n, r) in [
+            (idle_n, StallBreakdown { idle: slots, ..Default::default() }),
+            (drained_n, StallBreakdown { drained: slots, ..Default::default() }),
+        ] {
+            if n > 0 {
+                self.mx.set_idle(&r, nsched);
+                self.mx.account(n);
+            }
+        }
+    }
 }
 
 /// Per-SM instruction counters; field names match [`LaunchStats`].
@@ -1278,226 +1327,247 @@ impl<'a> Engine<'a> {
     }
 
     /// Run the launch; also return its memory system (see `with_memory`).
-    pub(crate) fn run_keep(mut self) -> SimResult<(LaunchStats, MemSystem)> {
-        let cells: Vec<Mutex<Sm>> = std::mem::take(&mut self.sms).into_iter().map(Mutex::new).collect();
-        let deps = std::mem::take(&mut self.deps);
-        let threads = self.host_threads(cells.len());
-        let res = if threads <= 1 {
-            self.run_cycles(&cells, &deps, None)
-        } else {
-            // SMs only touch their own state during a cycle (global memory
-            // is deferred, see `MemOp`), so the SMs that have work in a cycle
-            // are simulated in parallel; their memory instructions are then
-            // applied sequentially in SM order.
-            let (cfg, k, params, allocs, grid, block, ws, lws, no_skip) =
-                (self.cfg, self.k, self.params, self.allocs, self.grid, self.block, self.ws, self.lws, self.no_skip);
-            // A round per cycle; its tag carries the cycle and `more_blocks`.
-            let task = |smi: usize, tag: u64| {
-                let t = tag >> 1;
-                let more_blocks = tag & 1 == 1;
-                let c = Ctx { cfg, k, deps: &deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip };
-                let mut sm = cells[smi].lock().unwrap();
-                if sm.nwarps > 0 && (t >= sm.wake || no_skip) {
-                    let r = sm.cycle(&c, t);
-                    sm.outcome = Some(r);
-                }
-            };
-            par::with_rounds(threads - 1, cells.len(), &task, |rounds| self.run_cycles(&cells, &deps, Some(rounds)))
-        };
-        self.sms = cells.into_iter().map(|m| m.into_inner().unwrap()).collect();
-        let t = res?;
-        self.finish(t)
+    pub(crate) fn run_keep(self) -> SimResult<(LaunchStats, MemSystem)> {
+        self.start().finish()
     }
 
-    /// The cycle loop; returns the final cycle.
-    fn run_cycles(&mut self, cells: &[Mutex<Sm>], deps: &[Deps], par: Option<&par::Rounds>) -> SimResult<u64> {
+    /// Start the launch without simulating any cycle; advance it with
+    /// [`Stepper::advance`].
+    pub(crate) fn start(mut self) -> Stepper<'a> {
+        let cells: Vec<Mutex<Sm>> = std::mem::take(&mut self.sms).into_iter().map(Mutex::new).collect();
+        let deps = std::mem::take(&mut self.deps);
+        let nsm = cells.len();
+        Stepper {
+            eng: self,
+            cells,
+            deps,
+            prog: Progress {
+                t: 0,
+                live: vec![false; nsm],
+                wake: vec![0; nsm],
+                empty_cycles: vec![(0, 0); nsm],
+                done: false,
+            },
+        }
+    }
+
+    /// The cycle loop: simulate from cycle `p.t` until the launch ends
+    /// (returns true) or cycle `limit` is reached (returns false; the next
+    /// call resumes there).
+    ///
+    /// Stopping at `limit` inside a stretch of cycles that would be skipped
+    /// in one step is exact. Nothing changes during a skipped stretch, so the
+    /// resumed cycle finds every SM in the state it was left in: it returns
+    /// the same cached slot reasons and next event, block dispatch fails as
+    /// it did, and accounting `a` and then `b` cycles adds up to accounting
+    /// `a + b` (timeline windows are split at their boundaries either way;
+    /// memory samples are taken at the boundaries from counters that only
+    /// change when a request is made).
+    fn run_cycles(
+        &mut self,
+        cells: &[Mutex<Sm>],
+        deps: &[Deps],
+        par: Option<&par::Rounds>,
+        p: &mut Progress,
+        limit: u64,
+    ) -> SimResult<bool> {
         let nsm = cells.len();
         // Blocks are dispatched round-robin over the SMs, at most
         // `cta_dispatch_per_cycle` per SM per cycle, starting after the
         // kernel launch overhead.
         let launch = self.cfg.kernel_launch_latency as u64;
-        let mut t: u64 = 0;
+        // The loop state lives in locals while the loop runs.
+        let mut t = p.t;
+        let mut live = std::mem::take(&mut p.live);
+        let mut wake = std::mem::take(&mut p.wake);
+        let mut empty_cycles = std::mem::take(&mut p.empty_cycles);
         let mut per_sm: Vec<(StallBreakdown, u32)> = vec![(StallBreakdown::default(), 0); nsm];
-        // Mirrors of each SM's `nwarps > 0` and `wake`, so that SMs without
-        // warps are neither locked nor visited (their slots are all idle or
-        // drained), and the parallel round only runs when enough SMs have
-        // work this cycle. With a timeline every SM is visited (each one
-        // records samples).
-        let mut live = vec![false; nsm];
-        let mut wake = vec![0u64; nsm];
+        // `live` and `wake` mirror each SM's `nwarps > 0` and `wake`, so
+        // that SMs without warps are neither locked nor visited (their slots
+        // are all idle or drained), and the parallel round only runs when
+        // enough SMs have work this cycle. With a timeline every SM is
+        // visited (each one records samples).
         let visit_all = self.cfg.timeline_interval > 0;
         let slots = self.cfg.schedulers_per_sm as u64 * self.cfg.issue_width as u64;
         let par_min = par.map_or(usize::MAX, |_| self.host_threads(nsm) * PAR_MIN_SMS_PER_THREAD);
         let nsched = self.cfg.schedulers_per_sm as u64;
-        // Cycles each unvisited empty SM spent idle / drained (its per
-        // scheduler statistics are brought up to date at the end).
-        let mut empty_cycles = vec![(0u64, 0u64); nsm];
+        // `empty_cycles` counts the cycles each unvisited empty SM spent
+        // idle / drained (its per scheduler statistics are brought up to
+        // date at the end).
         let mut visited = vec![false; nsm];
-        loop {
-            if self.next_block >= self.total_blocks && !live.contains(&true) {
-                break;
-            }
-            if self.cfg.max_cycles > 0 && t >= self.cfg.max_cycles {
-                return Err(SimError::Other(format!(
-                    "kernel `{}` exceeded max_cycles = {}",
-                    self.k.name, self.cfg.max_cycles
-                )));
-            }
-            // Every memory request of this cycle is made at `t` or later.
-            self.ms.advance(t);
-            // L2 and DRAM counters at the timeline boundaries up to `t` (the
-            // requests of cycle `t` belong to the next window).
-            while self.cfg.timeline_interval > 0 && t >= self.mem_next {
-                let m = self.mem_sample(self.mem_next);
-                self.stats.mem_timeline.push(m);
-                self.mem_next += self.cfg.timeline_interval;
-            }
-            let more_blocks = self.next_block < self.total_blocks;
-            if let Some(rounds) = par {
-                let due = (0..nsm).filter(|&i| live[i] && (t >= wake[i] || self.no_skip)).count();
-                if due >= par_min {
-                    rounds.run((t << 1) | more_blocks as u64);
+        let res = 'run: {
+            loop {
+                if self.next_block >= self.total_blocks && !live.contains(&true) {
+                    break;
                 }
-            }
-            let mut idle = StallBreakdown::default();
-            if more_blocks {
-                idle.idle = slots;
-            } else {
-                idle.drained = slots;
-            }
-            let mut progress = false;
-            let mut next_event = u64::MAX;
-            for (i, (cell, slot)) in cells.iter().zip(per_sm.iter_mut()).enumerate() {
-                visited[i] = live[i] || visit_all;
-                if !visited[i] {
-                    // No warps: the same as `Sm::cycle` for an empty SM.
-                    *slot = (idle, 0);
-                    continue;
+                if self.cfg.max_cycles > 0 && t >= self.cfg.max_cycles {
+                    break 'run Err(SimError::Other(format!(
+                        "kernel `{}` exceeded max_cycles = {}",
+                        self.k.name, self.cfg.max_cycles
+                    )));
                 }
-                let mut sm = cell.lock().unwrap();
-                let r = match sm.outcome.take() {
-                    Some(r) => r,
-                    None => {
-                        let c = Ctx {
-                            cfg: self.cfg,
-                            k: self.k,
-                            deps,
-                            params: self.params,
-                            allocs: self.allocs,
-                            grid: self.grid,
-                            block: self.block,
-                            ws: self.ws,
-                            lws: self.lws,
-                            more_blocks,
-                            no_skip: self.no_skip,
-                        };
-                        sm.cycle(&c, t)
+                if t >= limit {
+                    break 'run Ok(false);
+                }
+                // Every memory request of this cycle is made at `t` or later.
+                self.ms.advance(t);
+                // L2 and DRAM counters at the timeline boundaries up to `t` (the
+                // requests of cycle `t` belong to the next window).
+                while self.cfg.timeline_interval > 0 && t >= self.mem_next {
+                    let m = self.mem_sample(self.mem_next);
+                    self.stats.mem_timeline.push(m);
+                    self.mem_next += self.cfg.timeline_interval;
+                }
+                let more_blocks = self.next_block < self.total_blocks;
+                if let Some(rounds) = par {
+                    let due = (0..nsm).filter(|&i| live[i] && (t >= wake[i] || self.no_skip)).count();
+                    if due >= par_min {
+                        rounds.run((t << 1) | more_blocks as u64);
                     }
+                }
+                let mut idle = StallBreakdown::default();
+                if more_blocks {
+                    idle.idle = slots;
+                } else {
+                    idle.drained = slots;
+                }
+                let mut progress = false;
+                let mut next_event = u64::MAX;
+                for (i, (cell, slot)) in cells.iter().zip(per_sm.iter_mut()).enumerate() {
+                    visited[i] = live[i] || visit_all;
+                    if !visited[i] {
+                        // No warps: the same as `Sm::cycle` for an empty SM.
+                        *slot = (idle, 0);
+                        continue;
+                    }
+                    let mut sm = cell.lock().unwrap();
+                    let r = match sm.outcome.take() {
+                        Some(r) => r,
+                        None => {
+                            let c = Ctx {
+                                cfg: self.cfg,
+                                k: self.k,
+                                deps,
+                                params: self.params,
+                                allocs: self.allocs,
+                                grid: self.grid,
+                                block: self.block,
+                                ws: self.ws,
+                                lws: self.lws,
+                                more_blocks,
+                                no_skip: self.no_skip,
+                            };
+                            sm.cycle(&c, t)
+                        }
+                    };
+                    self.apply_mem_ops(&mut sm);
+                    live[i] = sm.nwarps > 0;
+                    wake[i] = sm.wake;
+                    let (issued, ne, reasons) = match r {
+                        Ok(r) => r,
+                        Err(e) => {
+                            break 'run Err(e);
+                        }
+                    };
+                    progress |= issued > 0;
+                    next_event = next_event.min(ne);
+                    *slot = (reasons, issued);
+                }
+                if self.next_block < self.total_blocks {
+                    if t < launch {
+                        next_event = next_event.min(launch);
+                    } else if self.dispatch(cells, t) {
+                        progress = true;
+                        for (i, cell) in cells.iter().enumerate() {
+                            let sm = cell.lock().unwrap();
+                            live[i] = sm.nwarps > 0;
+                            wake[i] = sm.wake;
+                        }
+                    }
+                }
+                let skip = if progress || (self.no_skip && next_event != u64::MAX) {
+                    0
+                } else if next_event == u64::MAX {
+                    break 'run Err(SimError::Other(format!(
+                        "kernel `{}` deadlocked at cycle {t} (SGs waiting at a barrier that can never complete?)",
+                        self.k.name
+                    )));
+                } else {
+                    // A skip ends at `limit` at the latest (see above).
+                    next_event.saturating_sub(t + 1).min(limit - t - 1)
                 };
-                self.apply_mem_ops(&mut sm);
-                live[i] = sm.nwarps > 0;
-                wake[i] = sm.wake;
-                let (issued, ne, reasons) = r?;
-                progress |= issued > 0;
-                next_event = next_event.min(ne);
-                *slot = (reasons, issued);
-            }
-            if self.next_block < self.total_blocks {
-                if t < launch {
-                    next_event = next_event.min(launch);
-                } else if self.dispatch(cells, t) {
-                    progress = true;
-                    for (i, cell) in cells.iter().enumerate() {
-                        let sm = cell.lock().unwrap();
-                        live[i] = sm.nwarps > 0;
-                        wake[i] = sm.wake;
+                let mut empty = 0u64;
+                for (i, (cell, (r, issued))) in cells.iter().zip(per_sm.iter()).enumerate() {
+                    if !visited[i] && !live[i] {
+                        // Still empty: only its issue slots count (in bulk).
+                        empty += 1;
+                        let e = &mut empty_cycles[i];
+                        if more_blocks {
+                            e.0 += 1 + skip;
+                        } else {
+                            e.1 += 1 + skip;
+                        }
+                        continue;
+                    }
+                    let mut sm = cell.lock().unwrap();
+                    if !visited[i] {
+                        // Received a block this cycle: what `Sm::cycle` would
+                        // have recorded for it while it was empty.
+                        sm.mx.set_idle(r, nsched);
+                    }
+                    self.account(&mut sm, t, 1, r, *issued as u64);
+                    if skip > 0 {
+                        let mut rr = *r;
+                        rr.issued = 0;
+                        self.account(&mut sm, t + 1, skip, &rr, 0);
                     }
                 }
+                self.stats.stalls.add_scaled(&idle, empty * (1 + skip));
+                t += 1 + skip;
             }
-            let skip = if progress || (self.no_skip && next_event != u64::MAX) {
-                0
-            } else if next_event == u64::MAX {
-                return Err(SimError::Other(format!(
-                    "kernel `{}` deadlocked at cycle {t} (SGs waiting at a barrier that can never complete?)",
-                    self.k.name
-                )));
-            } else {
-                next_event.saturating_sub(t + 1)
-            };
-            let mut empty = 0u64;
-            for (i, (cell, (r, issued))) in cells.iter().zip(per_sm.iter()).enumerate() {
-                if !visited[i] && !live[i] {
-                    // Still empty: only its issue slots count (in bulk).
-                    empty += 1;
-                    let e = &mut empty_cycles[i];
-                    if more_blocks {
-                        e.0 += 1 + skip;
-                    } else {
-                        e.1 += 1 + skip;
-                    }
-                    continue;
-                }
-                let mut sm = cell.lock().unwrap();
-                if !visited[i] {
-                    // Received a block this cycle: what `Sm::cycle` would
-                    // have recorded for it while it was empty.
-                    sm.mx.set_idle(r, nsched);
-                }
-                self.account(&mut sm, t, 1, r, *issued as u64);
-                if skip > 0 {
-                    let mut rr = *r;
-                    rr.issued = 0;
-                    self.account(&mut sm, t + 1, skip, &rr, 0);
-                }
+            for (cell, &e) in cells.iter().zip(empty_cycles.iter()) {
+                cell.lock().unwrap().settle_empty(e, slots, nsched);
             }
-            self.stats.stalls.add_scaled(&idle, empty * (1 + skip));
-            t += 1 + skip;
-        }
-        for (cell, &(idle_n, drained_n)) in cells.iter().zip(&empty_cycles) {
-            let mut sm = cell.lock().unwrap();
-            for (n, r) in [
-                (idle_n, StallBreakdown { idle: slots, ..Default::default() }),
-                (drained_n, StallBreakdown { drained: slots, ..Default::default() }),
-            ] {
-                if n > 0 {
-                    sm.mx.set_idle(&r, nsched);
-                    sm.mx.account(n);
-                }
-            }
-        }
-        Ok(t)
+            p.done = true;
+            Ok(true)
+        };
+        p.t = t;
+        p.live = live;
+        p.wake = wake;
+        p.empty_cycles = empty_cycles;
+        res
     }
 
-    /// Final statistics of a launch that ended at cycle `t`.
-    fn finish(mut self, t: u64) -> SimResult<(LaunchStats, MemSystem)> {
-        // Flush partial timeline windows.
-        if self.cfg.timeline_interval > 0 {
-            for sm in &mut self.sms {
+    /// Statistics of the launch up to cycle `t` from `st` (the statistics
+    /// accumulated by the cycle loop) and the SMs. With `flush`, the
+    /// partial timeline windows and a last memory sample at `t` are added
+    /// (the end of the launch).
+    fn summarize(&self, mut st: LaunchStats, sms: &mut [Sm], t: u64, flush: bool) -> LaunchStats {
+        if flush && self.cfg.timeline_interval > 0 {
+            for sm in sms.iter_mut() {
                 if sm.tl.cycles > 0 {
                     let sample = sm.close_window(t);
-                    self.stats.timeline.push(sample);
+                    st.timeline.push(sample);
                 }
             }
-            if self.stats.mem_timeline.last().is_none_or(|m| m.cycle < t) {
-                let m = self.mem_sample(t);
-                self.stats.mem_timeline.push(m);
+            if st.mem_timeline.last().is_none_or(|m| m.cycle < t) {
+                st.mem_timeline.push(self.mem_sample(t));
             }
         }
         // Samples are pushed as windows close, SM by SM; a skipped stretch
         // closes several windows of one SM at once. Order them canonically.
-        self.stats.timeline.sort_by_key(|s| (s.cycle, s.sm));
-        for sm in &self.sms {
-            sm.cnt.add_to(&mut self.stats);
+        st.timeline.sort_by_key(|s| (s.cycle, s.sm));
+        for sm in sms.iter() {
+            sm.cnt.add_to(&mut st);
         }
-        let lane_sum: u64 = self.sms.iter().map(|s| s.cnt.lane_sum).sum();
-        let st = &mut self.stats;
+        let lane_sum: u64 = sms.iter().map(|s| s.cnt.lane_sum).sum();
         st.cycles = t;
         st.ipc = st.warp_insts as f64 / t.max(1) as f64;
-        st.ipc_per_sm = self.sms.iter().map(|s| s.warp_insts as f64 / t.max(1) as f64).collect();
-        st.sm_active_cycles = self.sms.iter().map(|s| s.active_cycles).collect();
-        st.sm_warp_insts = self.sms.iter().map(|s| s.warp_insts).collect();
-        let wc: u64 = self.sms.iter().map(|s| s.warp_cycles).sum();
-        let ac: u64 = self.sms.iter().map(|s| s.active_cycles).sum();
+        st.ipc_per_sm = sms.iter().map(|s| s.warp_insts as f64 / t.max(1) as f64).collect();
+        st.sm_active_cycles = sms.iter().map(|s| s.active_cycles).collect();
+        st.sm_warp_insts = sms.iter().map(|s| s.warp_insts).collect();
+        let wc: u64 = sms.iter().map(|s| s.warp_cycles).sum();
+        let ac: u64 = sms.iter().map(|s| s.active_cycles).sum();
         st.achieved_occupancy = wc as f64 / (ac.max(1) as f64 * self.cfg.max_warps_per_sm as f64);
         st.simd_efficiency = lane_sum as f64 / (st.warp_insts.max(1) as f64 * self.ws as f64);
         st.coalescing_efficiency = if st.global_transferred_bytes == 0 {
@@ -1506,7 +1576,7 @@ impl<'a> Engine<'a> {
             st.global_requested_bytes as f64 / st.global_transferred_bytes as f64
         };
         let mut l1 = crate::mem::CacheStats::default();
-        for sm in &self.sms {
+        for sm in sms.iter() {
             let c = &self.ms.caches[sm.l1].stats;
             l1.accesses += c.accesses;
             l1.reads += c.reads;
@@ -1521,8 +1591,7 @@ impl<'a> Engine<'a> {
             l1.useful_prefetches += c.useful_prefetches;
             l1.mshr_busy_cycles += c.mshr_busy_cycles;
         }
-        st.sm_activity = self
-            .sms
+        st.sm_activity = sms
             .iter()
             .map(|sm| {
                 let c = &self.ms.caches[sm.l1].stats;
@@ -1543,8 +1612,117 @@ impl<'a> Engine<'a> {
         st.l2 = self.ms.caches[self.l2].stats.clone();
         st.l2_hit_rate = if st.l2.accesses == 0 { 0.0 } else { st.l2.hits as f64 / st.l2.accesses as f64 };
         st.dram = self.ms.dram.stats.clone();
-        models::finish(self.cfg, self.lws, &self.sms, st);
-        Ok((self.stats, self.ms))
+        models::finish(self.cfg, self.lws, sms, &mut st);
+        st
+    }
+}
+
+/// State of the cycle loop between calls of `Engine::run_cycles`.
+struct Progress {
+    /// Next cycle to simulate (the cycles simulated so far).
+    t: u64,
+    /// Per SM: it has warps, and its next event (see `run_cycles`).
+    live: Vec<bool>,
+    wake: Vec<u64>,
+    /// Per SM: (idle, drained) cycles it spent empty without being visited.
+    empty_cycles: Vec<(u64, u64)>,
+    /// The launch ended.
+    done: bool,
+}
+
+/// A started launch that is simulated in steps (see `Engine::start`). The
+/// SMs are kept in mutexes so that host threads can simulate them in
+/// parallel.
+pub(crate) struct Stepper<'a> {
+    eng: Engine<'a>,
+    cells: Vec<Mutex<Sm>>,
+    deps: Vec<Deps>,
+    prog: Progress,
+}
+
+impl Stepper<'_> {
+    /// Cycles simulated so far.
+    pub(crate) fn cycle(&self) -> u64 {
+        self.prog.t
+    }
+
+    /// The launch ended (all blocks ran to completion).
+    pub(crate) fn is_done(&self) -> bool {
+        self.prog.done
+    }
+
+    /// Global memory as the launch has written it so far.
+    pub(crate) fn memory(&self) -> &GuestMemory {
+        &*self.eng.gmem
+    }
+
+    /// Simulate up to cycle `limit` (or to the end of the launch); returns
+    /// whether the launch ended. `parallel` allows the host threads of
+    /// `host_threads` (they are started and stopped within this call).
+    pub(crate) fn advance(&mut self, limit: u64, parallel: bool) -> SimResult<bool> {
+        if self.prog.done {
+            return Ok(true);
+        }
+        let Stepper { eng, cells, deps, prog } = self;
+        let threads = if parallel { eng.host_threads(cells.len()) } else { 1 };
+        if threads <= 1 {
+            return eng.run_cycles(cells, deps, None, prog, limit);
+        }
+        // SMs only touch their own state during a cycle (global memory is
+        // deferred, see `MemOp`), so the SMs that have work in a cycle are
+        // simulated in parallel; their memory instructions are then applied
+        // sequentially in SM order.
+        let (cfg, k, params, allocs, grid, block, ws, lws, no_skip) =
+            (eng.cfg, eng.k, eng.params, eng.allocs, eng.grid, eng.block, eng.ws, eng.lws, eng.no_skip);
+        let (cells, deps) = (&*cells, &*deps);
+        // A round per cycle; its tag carries the cycle and `more_blocks`.
+        let task = |smi: usize, tag: u64| {
+            let t = tag >> 1;
+            let more_blocks = tag & 1 == 1;
+            let c = Ctx { cfg, k, deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip };
+            let mut sm = cells[smi].lock().unwrap();
+            if sm.nwarps > 0 && (t >= sm.wake || no_skip) {
+                let r = sm.cycle(&c, t);
+                sm.outcome = Some(r);
+            }
+        };
+        par::with_rounds(threads - 1, cells.len(), &task, |rounds| {
+            eng.run_cycles(cells, deps, Some(rounds), prog, limit)
+        })
+    }
+
+    /// Statistics of the cycles simulated so far, without changing the
+    /// launch. Once the launch ended they equal the final statistics.
+    pub(crate) fn stats(&self) -> LaunchStats {
+        let mut sms: Vec<Sm> =
+            self.cells.iter().map(|c| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).snapshot()).collect();
+        let (p, eng) = (&self.prog, &self.eng);
+        let mut st = eng.stats.clone();
+        if !p.done {
+            let cfg = eng.cfg;
+            let slots = cfg.schedulers_per_sm as u64 * cfg.issue_width as u64;
+            for (sm, &e) in sms.iter_mut().zip(&p.empty_cycles) {
+                sm.settle_empty(e, slots, cfg.schedulers_per_sm as u64);
+            }
+            // The memory samples at the boundaries up to `t` are taken when
+            // cycle `t` starts, from the counters as they are now.
+            let mut b = eng.mem_next;
+            while cfg.timeline_interval > 0 && p.t >= b {
+                st.mem_timeline.push(eng.mem_sample(b));
+                b += cfg.timeline_interval;
+            }
+        }
+        eng.summarize(st, &mut sms, p.t, p.done)
+    }
+
+    /// Run the launch to its end; return its statistics and memory system.
+    pub(crate) fn finish(mut self) -> SimResult<(LaunchStats, MemSystem)> {
+        while !self.advance(u64::MAX, true)? {}
+        let Stepper { mut eng, cells, prog, .. } = self;
+        let mut sms: Vec<Sm> = cells.into_iter().map(|m| m.into_inner().unwrap()).collect();
+        let st = std::mem::take(&mut eng.stats);
+        let stats = eng.summarize(st, &mut sms, prog.t, true);
+        Ok((stats, eng.ms))
     }
 }
 

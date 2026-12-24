@@ -8,6 +8,10 @@
 //! * [`sm`]: the cycle-level streaming-multiprocessor timing model.
 //! * [`stats`]: [`LaunchStats`] and the sampled timeline.
 //!
+//! [`Gpu::launch`] runs a kernel to completion; [`Gpu::begin_launch`] runs
+//! it in steps of a chosen number of cycles, with live statistics between
+//! steps and the same final results.
+//!
 //! ```
 //! use simpipe_core::gpu::{Gpu, preset};
 //! let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
@@ -52,6 +56,7 @@ pub use stats::{LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSamp
 
 use crate::mem::{GuestMemory, MemSystem};
 use crate::types::{SimError, SimResult};
+use std::borrow::Cow;
 
 /// Base of the device global address space (addresses are 32-bit).
 pub const GLOBAL_BASE: u64 = 0x1000_0000;
@@ -118,6 +123,8 @@ pub struct Gpu {
     /// Memory system of the last launch and the configuration that built
     /// it, kept with `warm_caches`.
     warm: Option<(GpuConfig, MemSystem)>,
+    /// The configuration a MIMD launch simulates (see `begin_launch`).
+    derived: Option<GpuConfig>,
 }
 
 impl Gpu {
@@ -130,6 +137,7 @@ impl Gpu {
             allocations: Vec::new(),
             last_stats: None,
             warm: None,
+            derived: None,
         })
     }
 
@@ -242,22 +250,147 @@ impl Gpu {
     /// pass device addresses as `addr as u32`. Caches start cold unless
     /// `cfg.warm_caches` is set.
     pub fn launch(&mut self, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> SimResult<LaunchStats> {
+        self.begin_launch(k, grid, block, params)?.finish()
+    }
+
+    /// Start a launch that can be advanced step by step (see [`LaunchRun`]),
+    /// for example to watch its statistics while it runs. Running it to the
+    /// end, in steps of any size, gives exactly the results of
+    /// [`Gpu::launch`].
+    ///
+    /// ```
+    /// use simpipe_core::gpu::{Gpu, preset};
+    /// let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
+    /// let k = Gpu::assemble("
+    ///     .kernel fill
+    ///     ld.param r0, [0]
+    ///     mov r1, %tid.x
+    ///     shl r2, r1, 2
+    ///     add r2, r2, r0
+    ///     st.global.u32 [r2], r1
+    /// ").unwrap();
+    /// let out = gpu.alloc(4 * 64);
+    /// let params = [out as u32];
+    /// let mut run = gpu.begin_launch(&k, [2, 1, 1], [32, 1, 1], &params).unwrap();
+    /// while run.step(100).unwrap() {
+    ///     let live = run.stats();
+    ///     assert_eq!(live.cycles, run.cycle());
+    /// }
+    /// let stats = run.finish().unwrap();
+    /// assert_eq!(gpu.read_u32s(out, 4), [0, 1, 2, 3]);
+    /// assert!(stats.cycles > 0);
+    /// ```
+    pub fn begin_launch<'a>(
+        &'a mut self,
+        k: &'a Kernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        params: &'a [u32],
+    ) -> SimResult<LaunchRun<'a>> {
+        let Gpu { cfg, mem, allocations, last_stats, warm, derived, .. } = self;
+        let cfg: &'a GpuConfig = cfg;
         // MIMD simulates a derived configuration (see `GpuConfig::effective`);
         // collectives still act on warps of the configured `warp_size`.
-        let cfg = self.cfg.effective();
-        let mut eng = sm::Engine::new(&cfg, k, params, grid, block, &mut self.mem, &self.allocations)?;
-        eng.set_logical_warp(self.cfg.warp_size);
-        if let Some((c, ms)) = self.warm.take() {
-            let same_memory = (c.num_sms, &c.l1, &c.l2, &c.dram) == (cfg.num_sms, &cfg.l1, &cfg.l2, &cfg.dram);
-            if self.cfg.warm_caches && same_memory {
+        let eff: &'a GpuConfig = match cfg.effective() {
+            Cow::Borrowed(c) => c,
+            Cow::Owned(c) => derived.insert(c),
+        };
+        let mut eng = sm::Engine::new(eff, k, params, grid, block, mem, allocations)?;
+        eng.set_logical_warp(cfg.warp_size);
+        if let Some((c, ms)) = warm.take() {
+            let same_memory = (c.num_sms, &c.l1, &c.l2, &c.dram) == (eff.num_sms, &eff.l1, &eff.l2, &eff.dram);
+            if cfg.warm_caches && same_memory {
                 eng = eng.with_memory(ms);
             }
         }
-        let (stats, ms) = eng.run_keep()?;
-        if self.cfg.warm_caches {
-            self.warm = Some((cfg.into_owned(), ms));
+        Ok(LaunchRun { run: eng.start(), eff, warm_caches: cfg.warm_caches, warm, last_stats, error: None })
+    }
+}
+
+/// A launch in progress, started by [`Gpu::begin_launch`]. It borrows the
+/// device until it is finished or dropped (dropping it abandons the launch;
+/// global memory keeps what the launch wrote so far).
+///
+/// The launch can be advanced in steps of any number of cycles and its
+/// statistics inspected between steps; the final statistics and memory
+/// contents do not depend on the steps taken.
+pub struct LaunchRun<'a> {
+    run: sm::Stepper<'a>,
+    /// The simulated configuration.
+    eff: &'a GpuConfig,
+    warm_caches: bool,
+    warm: &'a mut Option<(GpuConfig, MemSystem)>,
+    last_stats: &'a mut Option<LaunchStats>,
+    /// The error that ended the launch.
+    error: Option<SimError>,
+}
+
+/// Steps shorter than this many cycles are simulated without host threads
+/// (starting them costs more than they save; results are the same).
+const PARALLEL_MIN_STEP: u64 = 256;
+
+impl LaunchRun<'_> {
+    /// Advance by at most `cycles` simulated cycles, stopping exactly at the
+    /// limit (also inside a stretch of idle cycles). Returns `Ok(true)`
+    /// while the launch is unfinished. Errors (deadlock, `max_cycles`, a
+    /// faulting kernel) are those [`Gpu::launch`] reports; after an error
+    /// the launch is over, later steps return `Ok(false)` and
+    /// [`LaunchRun::finish`] returns the error again.
+    pub fn step(&mut self, cycles: u64) -> SimResult<bool> {
+        if self.is_done() {
+            return Ok(false);
         }
-        self.last_stats = Some(stats.clone());
+        let limit = self.run.cycle().saturating_add(cycles);
+        match self.run.advance(limit, cycles >= PARALLEL_MIN_STEP) {
+            Ok(done) => Ok(!done),
+            Err(e) => {
+                self.error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// Cycles simulated so far.
+    pub fn cycle(&self) -> u64 {
+        self.run.cycle()
+    }
+
+    /// The launch ended, successfully or with an error.
+    pub fn is_done(&self) -> bool {
+        self.error.is_some() || self.run.is_done()
+    }
+
+    /// The error that ended the launch, if any.
+    pub fn error(&self) -> Option<&SimError> {
+        self.error.as_ref()
+    }
+
+    /// Statistics of the cycles simulated so far, with the fields of the
+    /// final statistics (`cycles` is the cycles so far; timeline windows
+    /// that are still open are left out). Taking them does not change the
+    /// launch. Once the launch ended they equal [`LaunchRun::finish`]'s.
+    pub fn stats(&self) -> LaunchStats {
+        self.run.stats()
+    }
+
+    /// Global memory as the launch has written it so far.
+    pub fn read_u32s(&self, addr: u64, n: usize) -> Vec<u32> {
+        let mut b = vec![0u8; n * 4];
+        self.run.memory().peek_bytes(addr, &mut b);
+        b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    /// Run the launch to its end and return its statistics, exactly those
+    /// of [`Gpu::launch`] (which also become the device's `last_stats`).
+    pub fn finish(self) -> SimResult<LaunchStats> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let (stats, ms) = self.run.finish()?;
+        if self.warm_caches {
+            *self.warm = Some((self.eff.clone(), ms));
+        }
+        *self.last_stats = Some(stats.clone());
         Ok(stats)
     }
 }
