@@ -226,6 +226,17 @@ pub fn arith(op: u8, x: u64, y: u64, dbl: bool, mx: &mut Mx) -> u64 {
         }
         return nan_result(x, y, xn, yn, dbl);
     }
+    if op == 4 {
+        // The square root of a negative non-zero value (a denormal included)
+        // is invalid; the invalid operation takes precedence over the
+        // denormal-operand exception, as in the x87 `fsqrt`.
+        let sign = if dbl { 1 << 63 } else { 1 << 31 };
+        let yd = daz(y, dbl, mx);
+        if yd & sign != 0 && yd & (sign - 1) != 0 {
+            mx.flags |= f80::IE;
+            return default_nan(dbl);
+        }
+    }
     if mx.fast() {
         let (xd, yd) = (daz(x, dbl, mx), daz(y, dbl, mx));
         if (op != 4 && is_denormal(xd, dbl)) || is_denormal(yd, dbl) {
@@ -431,6 +442,29 @@ mod tests {
         let mut m = mx(0);
         assert_eq!(arith(5, qnan, 2.0f64.to_bits(), true, &mut m), 2.0f64.to_bits());
         assert_eq!(m.flags, f80::IE);
+    }
+
+    #[test]
+    fn square_root_of_a_negative_denormal_is_only_invalid() {
+        // Invalid takes precedence over the denormal operand (as in fsqrt).
+        for (y, dbl) in [(0x8000_0000_0000_0001u64, true), (0x8000_0001, false), (0x800f_ffff_ffff_ffff, true)] {
+            for exact_path in [false, true] {
+                let mut m = mx(0);
+                m.exact_path = exact_path;
+                assert_eq!(arith(4, 0, y, dbl, &mut m), default_nan(dbl), "{y:#x}");
+                assert_eq!(m.flags, f80::IE, "{y:#x} exact path {exact_path}");
+            }
+        }
+        let mut e = Env::new(0, 64);
+        let x87 = f80::sqrt(f80::from_f64(0x8000_0000_0000_0001, &mut Env::new(0, 64)), &mut e);
+        assert_eq!((x87, e.flags), (F80::INDEFINITE, f80::IE));
+        // A positive denormal still signals denormal; -0 is its own root.
+        let mut m = mx(0);
+        arith(4, 0, 2, true, &mut m);
+        assert_eq!(m.flags, f80::DE | f80::PE);
+        let mut m = mx(0);
+        assert_eq!(arith(4, 0, 1 << 63, true, &mut m), 1 << 63);
+        assert_eq!(m.flags, 0);
     }
 
     #[test]
