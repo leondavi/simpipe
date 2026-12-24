@@ -9,7 +9,7 @@ members = [
 default-members = ["src_rs/simpipe-core", "src_rs/simpipe-cli"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 authors = ["David Leon"]
 license = "GPL-3.0-or-later"

@@ -10,17 +10,25 @@
 #
 # Usage: packaging/macos/build.sh            (from anywhere in the checkout)
 # Needs: Xcode command line tools, rustup targets aarch64-apple-darwin and
-# x86_64-apple-darwin (`rustup target add ...`). Set SIMPIPE_SIGN_ID to a
-# Developer ID to sign with it; by default the app is signed ad hoc.
+# x86_64-apple-darwin (`rustup target add ...`).
+#
+# Signing: by default the app is signed ad hoc and the .pkg is unsigned, so
+# Gatekeeper asks users to approve them once. SIMPIPE_SIGN_ID (a "Developer ID
+# Application" identity) signs the app with a secure timestamp, and
+# SIMPIPE_INSTALLER_ID (a "Developer ID Installer" identity) signs the .pkg;
+# notarize the results with `xcrun notarytool` before distributing them.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 OUT="$ROOT/dist"
-WORK="$ROOT/target/package-macos"
-APP="$WORK/root/Applications/simpipe.app"
+TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
+WORK="$TARGET_DIR/package-macos"
+APP="$WORK/root/simpipe.app"
 SIGN_ID=${SIMPIPE_SIGN_ID:--}
+INSTALLER_ID=${SIMPIPE_INSTALLER_ID:-}
+if [ "$SIGN_ID" = "-" ]; then TIMESTAMP=--timestamp=none; else TIMESTAMP=--timestamp; fi
 BUNDLE_ID=io.github.leondavi.simpipe
 
 echo "simpipe $VERSION: building universal binaries"
@@ -32,7 +40,7 @@ rm -rf "$WORK"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$OUT"
 for b in simpipe simpipe-ui; do
     lipo -create -output "$APP/Contents/MacOS/$b" \
-        "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+        "$TARGET_DIR/aarch64-apple-darwin/release/$b" "$TARGET_DIR/x86_64-apple-darwin/release/$b"
 done
 cp packaging/assets/simpipe.icns "$APP/Contents/Resources/simpipe.icns"
 # The examples (bundled benchmarks, assembly, kernels, configs) as committed.
@@ -64,8 +72,8 @@ EOF
 plutil -lint "$APP/Contents/Info.plist" >/dev/null
 
 echo "signing ($SIGN_ID)"
-codesign --force --sign "$SIGN_ID" --options runtime --timestamp=none "$APP/Contents/MacOS/simpipe"
-codesign --force --sign "$SIGN_ID" --options runtime --timestamp=none "$APP"
+codesign --force --sign "$SIGN_ID" --options runtime $TIMESTAMP --identifier "$BUNDLE_ID.cli" "$APP/Contents/MacOS/simpipe"
+codesign --force --sign "$SIGN_ID" --options runtime $TIMESTAMP "$APP"
 codesign --verify --strict "$APP"
 
 # --- Disk image: the app, a link to /Applications and a short read-me.
@@ -78,9 +86,11 @@ simpipe $VERSION, a cycle-level CPU/GPU micro-architecture simulator.
 
 Install: drag simpipe.app onto Applications.
 
-First start: the app is not notarized, so macOS may refuse to open it.
-Control-click simpipe.app in Applications, choose Open, and confirm once.
-Or run:  xattr -dr com.apple.quarantine /Applications/simpipe.app
+First start: the app is not notarized, so macOS blocks it the first time.
+Open simpipe.app once, dismiss the warning, then go to System Settings >
+Privacy & Security and click "Open Anyway" next to the simpipe message.
+(On macOS 14 and older, Control-click the app and choose Open instead.)
+Or, in Terminal:  xattr -dr com.apple.quarantine /Applications/simpipe.app
 
 Command line: the simpipe CLI is inside the app. To put it on your PATH:
   sudo mkdir -p /usr/local/bin
@@ -97,31 +107,42 @@ DMG="$OUT/simpipe-$VERSION-macos-universal.dmg"
 rm -f "$DMG"
 hdiutil create -quiet -volname "simpipe $VERSION" -srcfolder "$DMG_DIR" -fs HFS+ -format UDZO -imagekey zlib-level=9 "$DMG"
 
-# --- Installer package: the app into /Applications, the CLI linked into
-# /usr/local/bin.
-mkdir -p "$WORK/root/usr/local/bin"
-ln -s /Applications/simpipe.app/Contents/MacOS/simpipe "$WORK/root/usr/local/bin/simpipe"
+# --- Installer package: the app into /Applications; a postinstall script
+# links the CLI into /usr/local/bin. The payload holds only simpipe.app, so
+# the installer never touches the permissions of /Applications or
+# /usr/local/bin (which Homebrew owns on Intel Macs).
+mkdir -p "$WORK/scripts"
+cat > "$WORK/scripts/postinstall" <<'EOF'
+#!/bin/sh
+mkdir -p /usr/local/bin
+ln -sfn /Applications/simpipe.app/Contents/MacOS/simpipe /usr/local/bin/simpipe
+exit 0
+EOF
+chmod 0755 "$WORK/scripts/postinstall"
 pkgbuild --analyze --root "$WORK/root" "$WORK/components.plist" >/dev/null
 # Always install to /Applications, never into a copy found elsewhere.
 plutil -replace 0.BundleIsRelocatable -bool NO "$WORK/components.plist"
-pkgbuild --quiet --root "$WORK/root" --component-plist "$WORK/components.plist" \
-    --identifier "$BUNDLE_ID" --version "$VERSION" --install-location / "$WORK/simpipe-component.pkg"
-# pkgbuild stores extended attributes as "._" AppleDouble entries. Some
-# attributes (com.apple.provenance) cannot be removed from the staged files,
-# so rebuild the payload and its bill of materials without them, owned by root.
-if pkgutil --payload-files "$WORK/simpipe-component.pkg" | grep -q '/\._'; then
-    rm -rf "$WORK/component"
-    pkgutil --expand "$WORK/simpipe-component.pkg" "$WORK/component"
-    (cd "$WORK/root" && find . | cpio -o --quiet --format odc -R 0:0 | gzip -9n > "$WORK/component/Payload")
-    lsbom "$WORK/component/Bom" | grep -v '/\._' > "$WORK/bom.txt"
-    rm "$WORK/component/Bom"
-    mkbom -i "$WORK/bom.txt" "$WORK/component/Bom"
-    NFILES=$(wc -l < "$WORK/bom.txt" | tr -d ' ')
-    sed -i '' "s/numberOfFiles=\"[0-9]*\"/numberOfFiles=\"$NFILES\"/" "$WORK/component/PackageInfo"
-    rm "$WORK/simpipe-component.pkg"
-    pkgutil --flatten "$WORK/component" "$WORK/simpipe-component.pkg"
-    rm -rf "$WORK/component"
-fi
+pkgbuild --quiet --root "$WORK/root" --component-plist "$WORK/components.plist" --scripts "$WORK/scripts" \
+    --identifier "$BUNDLE_ID" --version "$VERSION" --install-location /Applications "$WORK/simpipe-component.pkg"
+# Rewrite the component: keep existing folder permissions
+# (overwrite-permissions="false"), describe the install location like
+# /Applications itself (root:admin, 0775), and drop the "._" AppleDouble
+# entries pkgbuild makes from extended attributes that cannot be removed from
+# the staged files in some environments (com.apple.provenance).
+rm -rf "$WORK/component"
+pkgutil --expand "$WORK/simpipe-component.pkg" "$WORK/component"
+lsbom "$WORK/component/Bom" | grep -v '/\._' \
+    | awk -F '\t' 'BEGIN { OFS = "\t" } $1 == "." { $2 = "40775"; $3 = "0/80" } { print }' > "$WORK/bom.txt"
+rm "$WORK/component/Bom"
+mkbom -i "$WORK/bom.txt" "$WORK/component/Bom"
+chmod 0775 "$WORK/root"
+(cd "$WORK/root" && find . | cpio -o --quiet --format odc -R 0:0 | gzip -9n > "$WORK/component/Payload")
+NFILES=$(wc -l < "$WORK/bom.txt" | tr -d ' ')
+sed -i '' -e "s/numberOfFiles=\"[0-9]*\"/numberOfFiles=\"$NFILES\"/" \
+    -e 's/overwrite-permissions="true"/overwrite-permissions="false"/' "$WORK/component/PackageInfo"
+rm "$WORK/simpipe-component.pkg"
+pkgutil --flatten "$WORK/component" "$WORK/simpipe-component.pkg"
+rm -rf "$WORK/component"
 
 mkdir -p "$WORK/resources"
 cp LICENSE "$WORK/resources/LICENSE.txt"
@@ -130,6 +151,7 @@ simpipe $VERSION
 
 This installs:
   - simpipe.app in /Applications: the desktop app, with the bundled benchmarks and examples
+    (in /Applications/simpipe.app/Contents/Resources/examples)
   - the simpipe command line tool, linked as /usr/local/bin/simpipe
 
 Documentation: https://leondavi.github.io/simpipe/
@@ -151,8 +173,13 @@ cat > "$WORK/distribution.xml" <<EOF
 EOF
 PKG="$OUT/simpipe-$VERSION-macos-universal.pkg"
 rm -f "$PKG"
-productbuild --quiet --distribution "$WORK/distribution.xml" --resources "$WORK/resources" \
-    --package-path "$WORK" "$PKG"
+if [ -n "$INSTALLER_ID" ]; then
+    productbuild --quiet --distribution "$WORK/distribution.xml" --resources "$WORK/resources" \
+        --package-path "$WORK" --sign "$INSTALLER_ID" "$PKG"
+else
+    productbuild --quiet --distribution "$WORK/distribution.xml" --resources "$WORK/resources" \
+        --package-path "$WORK" "$PKG"
+fi
 
 echo "built:"
 ls -lh "$DMG" "$PKG" | awk '{print "  " $5 "  " $NF}'

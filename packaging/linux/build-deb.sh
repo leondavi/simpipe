@@ -8,7 +8,7 @@
 # entry with icons, so the app appears in the application menu.
 #
 # Usage: packaging/linux/build-deb.sh   (from anywhere in the checkout)
-# Needs: cargo, dpkg-dev, libgtk-3-dev, libxkbcommon-dev (build only).
+# Needs: cargo, dpkg-dev, pkg-config, libxkbcommon-dev (build only).
 # To build for other systems from any machine with Docker, use
 # packaging/linux/docker-build.sh, which runs this in an Ubuntu 22.04
 # container so the package also installs on older releases.
@@ -71,22 +71,27 @@ License: various
  /usr/share/simpipe/examples/third_party/.
 EOF
 
-# Shared-library dependencies of the binaries, plus the libraries the GUI
-# loads at run time (OpenGL/EGL and the X11 or Wayland client libraries).
+# Shared-library dependencies of the binaries, plus what the GUI loads at
+# run time: Vulkan or OpenGL/EGL for drawing, the X11 or Wayland client
+# libraries, and a desktop portal (or zenity) for the file dialogs.
 mkdir -p "$WORK/shlibs/debian"
 printf 'Source: simpipe\n\nPackage: simpipe\nArchitecture: any\n' > "$WORK/shlibs/debian/control"
-SHLIBS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$PKG/usr/bin/simpipe" "$PKG/usr/bin/simpipe-ui" 2>/dev/null \
+SHLIBS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$PKG/usr/bin/simpipe" "$PKG/usr/bin/simpipe-ui" \
     | sed -n 's/^shlibs:Depends=//p')
+if [ -z "$SHLIBS" ]; then
+    echo "dpkg-shlibdeps found no dependencies; is dpkg-dev installed?" >&2
+    exit 1
+fi
 SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
 
 cat > "$PKG/DEBIAN/control" <<EOF
 Package: simpipe
 Version: ${VERSION}-1
 Architecture: $ARCH
-Maintainer: David Leon <https://github.com/leondavi>
+Maintainer: David Leon <leondavi@users.noreply.github.com>
 Installed-Size: $SIZE
 Depends: $SHLIBS, libgl1, libegl1, libxkbcommon0
-Recommends: libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1
+Recommends: libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1, libvulkan1, xdg-desktop-portal-gtk | xdg-desktop-portal-backend | zenity
 Suggests: python3
 Section: science
 Priority: optional

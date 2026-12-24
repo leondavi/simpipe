@@ -185,6 +185,13 @@
         });
       });
     });
+    // Links such as the hero's Download button open a given tab.
+    document.querySelectorAll("[data-open-tab]").forEach(function (a) {
+      a.addEventListener("click", function () {
+        var tab = document.getElementById(a.getAttribute("data-open-tab"));
+        if (tab) tab.click();
+      });
+    });
   }
 
   /* ---------------------------------------------------------------- screenshot tour + lightbox */

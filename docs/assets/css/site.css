@@ -534,6 +534,11 @@ strong { color: var(--text); font-weight: 650; }
 .tabs__panel { padding: 0 14px; }
 .tabs__panel > * + * { margin-top: 16px; }
 .tabs__note { color: var(--text-2); font-size: 0.92rem; }
+.dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+.dl-card { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 20px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.dl-card__title { flex-basis: 100%; margin: 0; font-size: 1.1rem; }
+.dl-card__meta { flex-basis: 100%; margin: 0 0 4px; color: var(--text-3); font-size: 0.875rem; }
+.dl-card__note { flex-basis: 100%; margin: 6px 0 0; color: var(--text-2); font-size: 0.9rem; }
 
 .code { background: var(--code-bg); border: 1px solid var(--code-line); border-radius: var(--radius); overflow: hidden; }
 .code__bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px 8px 16px; background: var(--code-bar); border-bottom: 1px solid var(--code-line); min-height: 42px; }

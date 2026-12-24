@@ -82,9 +82,12 @@ sudo apt install ./simpipe_*_amd64.deb      # Debian / Ubuntu
 simpipe run /usr/share/simpipe/examples/bin/riscv/coremark
 ```
 
-The macOS app is not notarized: on first start, Control-click it in
-Applications and choose **Open**. To build from source, or for the Python
-API, follow the quick start below.
+On macOS the examples are in `/Applications/simpipe.app/Contents/Resources/examples`.
+The app and the installer are not notarized, so macOS blocks them the first
+time: open the file once, then click **Open Anyway** in System Settings ›
+Privacy & Security (on macOS 14 and older, Control-click it and choose
+**Open**), or run `xattr -dr com.apple.quarantine /Applications/simpipe.app`.
+To build from source, or for the Python API, follow the quick start below.
 
 ## Quick start
 
@@ -522,7 +525,7 @@ research or teaching, please cite it. GitHub's "Cite this repository" button
 uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.2) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.3) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -530,7 +533,7 @@ uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.2},
+  version   = {0.1.3},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

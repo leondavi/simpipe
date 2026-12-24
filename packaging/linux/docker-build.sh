@@ -16,13 +16,14 @@ for arch in $ARCHES; do
     docker run --rm --platform "linux/$arch" \
         -v "$ROOT":/src -w /src \
         -v "simpipe-cargo-$arch":/root/.cargo \
+        -v "simpipe-rustup-$arch":/root/.rustup \
         -e CARGO_TARGET_DIR="/src/target/linux-$arch" \
         -e DEBIAN_FRONTEND=noninteractive \
         "$IMAGE" sh -euc '
             apt-get update -qq
             apt-get install -y -qq --no-install-recommends \
                 ca-certificates curl git build-essential pkg-config dpkg-dev \
-                libgtk-3-dev libxkbcommon-dev >/dev/null
+                libxkbcommon-dev >/dev/null
             if [ ! -x /root/.cargo/bin/cargo ]; then
                 curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal
             fi
@@ -32,4 +33,5 @@ for arch in $ARCHES; do
             packaging/linux/build-deb.sh
         '
 done
-ls -lh "$ROOT"/dist/*.deb
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
+ls -lh "$ROOT"/dist/simpipe_"$VERSION"-1_*.deb

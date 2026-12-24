@@ -11,7 +11,7 @@ lede: If simpipe helps your research or teaching, please cite it. A citation hel
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.2},
+  version   = {0.1.3},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }
@@ -19,7 +19,7 @@ lede: If simpipe helps your research or teaching, please cite it. A citation hel
 
 ## APA
 
-<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.2) [Computer software]. https://github.com/leondavi/simpipe</p>
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.3) [Computer software]. https://github.com/leondavi/simpipe</p>
 
 ## CITATION.cff
 
@@ -37,7 +37,7 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.2
+version: 0.1.3
 date-released: 2026-12-24
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"

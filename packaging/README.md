@@ -14,9 +14,9 @@ packaging/linux/docker-build.sh          # .deb for amd64 and arm64 (Ubuntu 22.0
 packaging/linux/docker-build.sh arm64    # one architecture
 ```
 
-The `.deb` packages are built on Ubuntu 22.04 and install on Ubuntu 22.04 or newer and on Debian 12 or newer. The macOS app needs macOS 11 or newer. It is signed ad hoc, not notarized. Set `SIMPIPE_SIGN_ID` to a Developer ID identity to sign it properly.
+The `.deb` packages are built on Ubuntu 22.04 and install on Ubuntu 22.04 or newer and on Debian 12 or newer. The macOS app needs macOS 11 or newer. By default it is signed ad hoc and the `.pkg` is unsigned, so macOS asks users to approve them once (System Settings › Privacy & Security › Open Anyway). For signed releases, set `SIMPIPE_SIGN_ID` to a "Developer ID Application" identity and `SIMPIPE_INSTALLER_ID` to a "Developer ID Installer" identity, then notarize the files with `xcrun notarytool`.
 
-The desktop app looks for the examples next to its executable. That covers a checkout, `simpipe.app/Contents/Resources` and `<prefix>/share/simpipe`. `SIMPIPE_HOME` overrides the location.
+The desktop app looks for the examples (a folder with `examples/bin`) upward from its executable, then from the current directory. That covers a checkout, `simpipe.app/Contents/Resources` and `<prefix>/share/simpipe`. `SIMPIPE_HOME` overrides the location.
 
 The [Packages workflow](../.github/workflows/packages.yml) runs the same scripts on every version tag and attaches the files to the release.
 

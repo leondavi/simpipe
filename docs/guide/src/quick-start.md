@@ -5,7 +5,7 @@ lede: From a fresh machine to your first top-down breakdown in about five minute
 ---
 
 :::note Installers
-To use the command-line tool and the desktop app without building anything, download an installer from the [latest release](https://github.com/leondavi/simpipe/releases/latest). On macOS (11 or newer, Apple silicon or Intel), the `.dmg` holds `simpipe.app` to drag into Applications, and the `.pkg` also installs the `simpipe` command in `/usr/local/bin`. The app is not notarized, so on first start Control-click it and choose **Open**. On Debian 12+ or Ubuntu 22.04+, install the `.deb` for your architecture with `sudo apt install ./simpipe_<version>-1_amd64.deb`; the examples are in `/usr/share/simpipe/examples`. Build from source, as below, for the Python API or the newest changes.
+To use the command-line tool and the desktop app without building anything, download an installer from the [latest release](https://github.com/leondavi/simpipe/releases/latest). On macOS (11 or newer, Apple silicon or Intel), the `.dmg` holds `simpipe.app` to drag into Applications, and the `.pkg` also installs the `simpipe` command in `/usr/local/bin`. The app and the installer are not notarized, so macOS blocks them the first time: open the file once, then click **Open Anyway** in System Settings › Privacy & Security (on macOS 14 and older, Control-click it and choose **Open**). The examples are in `/Applications/simpipe.app/Contents/Resources/examples`. On Debian 12+ or Ubuntu 22.04+, install the `.deb` for your architecture with `sudo apt install ./simpipe_<version>-1_amd64.deb`; the examples are in `/usr/share/simpipe/examples`. Build from source, as below, for the Python API or the newest changes.
 :::
 
 ## 1. Install Rust

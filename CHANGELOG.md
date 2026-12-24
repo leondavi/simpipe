@@ -1,13 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.1.3 (2026-12-24)
 
 ### Installers
 - macOS: `simpipe-<version>-macos-universal.dmg` (drag `simpipe.app` into
   Applications) and `simpipe-<version>-macos-universal.pkg` (installs the app
   and links the CLI as `/usr/local/bin/simpipe`). One universal build for
   Apple silicon and Intel, macOS 11 or newer, with the CLI and the examples
-  inside the app bundle. Signed ad hoc, not notarized.
+  inside the app bundle. Signed ad hoc, not notarized: macOS asks to approve
+  the app and the installer once (System Settings › Privacy & Security ›
+  Open Anyway).
 - Debian and Ubuntu: `simpipe_<version>-1_amd64.deb` and `_arm64.deb` install
   `simpipe` and `simpipe-ui` into `/usr/bin`, the examples into
   `/usr/share/simpipe/examples`, and a desktop entry with icons. Built on
@@ -16,8 +18,10 @@
   `linux/docker-build.sh`), and a Packages workflow builds and attaches the
   installers to every version tag's release.
 - The GUI finds the examples in installed locations too (the app bundle's
-  `Contents/Resources` and `<prefix>/share/simpipe`), and `SIMPIPE_HOME`
-  points it at any folder that contains `examples/`.
+  `Contents/Resources` and `<prefix>/share/simpipe`). It now searches from its
+  own executable before the current directory and only accepts a folder with
+  `examples/bin`, so an unrelated `examples` folder where it was started is
+  ignored. `SIMPIPE_HOME` points it at any folder that contains the examples.
 
 ## v0.1.2 (2026-12-24)
 

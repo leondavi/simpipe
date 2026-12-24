@@ -6,7 +6,7 @@ lede: The simpipe desktop app shows the machine at work. The simulation runs on 
 
 ## Starting the app
 
-Installed from a package, the app is **simpipe** in Applications on macOS and in the application menu on Linux, or `simpipe-ui` on the command line. From a source checkout:
+Installed from a package, the app is **simpipe** in Applications on macOS, and **simpipe** in the application menu or `simpipe-ui` on the command line on Linux. From a source checkout:
 
 ```shell
 cargo run --release -p simpipe-ui
