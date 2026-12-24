@@ -723,6 +723,10 @@ impl<'a> Engine<'a> {
         allocs: &'a [(u64, u64)],
     ) -> SimResult<Self> {
         cfg.validate()?;
+        debug_assert!(
+            cfg.exec_model != ExecModel::Mimd || cfg.warp_size == 1,
+            "a MIMD launch simulates `GpuConfig::effective()`"
+        );
         if grid.contains(&0) || block.contains(&0) {
             return Err(SimError::Config("grid and block dimensions must be >= 1".into()));
         }
