@@ -1,6 +1,7 @@
 //! simpipe desktop GUI.
 
 mod app;
+mod arch;
 mod catalog;
 mod config_editor;
 mod demos;
@@ -16,7 +17,9 @@ mod worker;
 
 fn main() -> eframe::Result {
     // Screenshot / video modes render at a fixed 1600x900 window.
-    let capture = std::env::var_os("SIMPIPE_UI_SHOTS").is_some() || std::env::var_os("SIMPIPE_UI_VIDEO").is_some();
+    let capture = std::env::var_os("SIMPIPE_UI_SHOTS").is_some()
+        || std::env::var_os("SIMPIPE_UI_VIDEO").is_some()
+        || std::env::var_os("SIMPIPE_UI_VIDEO_ARCH").is_some();
     let mut size = if capture { [1600.0, 900.0] } else { [1560.0, 960.0] };
     // SIMPIPE_UI_SIZE=WxH overrides the window size (layout checks).
     if let Some((w, h)) = std::env::var("SIMPIPE_UI_SIZE").ok().as_deref().and_then(|v| v.split_once('x')) {

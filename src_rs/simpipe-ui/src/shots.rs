@@ -5,10 +5,22 @@
 //!   at each step and a single-step pipeline view, and exits.
 //! * `SIMPIPE_UI_VIDEO=<file.mp4>`: plays a scripted product tour with an
 //!   animated cursor, pipes every frame into ffmpeg (30 fps, H.264) and exits.
+//! * `SIMPIPE_UI_PRESET=<name>`, `SIMPIPE_UI_GPU_PRESET=<name>`: the CPU and
+//!   GPU machines of the showcase; `SIMPIPE_UI_SPEED=<cycles/s>` slows its run.
 //! * `SIMPIPE_UI_SET=key=value[,key=value]`: overrides CPU parameters before
 //!   the showcase program loads (for example `cores=4`), for layout checks.
 //! * `SIMPIPE_UI_PIPE_FILTER=<query>`: pre-fills the pipeline filter (prefix
 //!   `dim:` to dim instead of hide).
+//! * `SIMPIPE_UI_VIDEO_ARCH=<file.mp4>`: a 60 s tour of the Architecture tab
+//!   (CPU core, in-order threads, multi-core chip, GPU device and compute
+//!   unit, the execution models, then a pull-back to a wall of live heat
+//!   maps), at 30 fps. The simulations advance by scripted steps and the
+//!   animation follows the video clock, so the result does not depend on the
+//!   host's speed.
+//! * `SIMPIPE_UI_SHOTS_ONLY=<tab>[,<tab>]`: captures only these tabs (and
+//!   `wizard` / `step`), for quick layout checks.
+//! * `SIMPIPE_UI_ARCH_VIEW=chip|core:N|device|cu:N[,whole][,noflow]`: the
+//!   Architecture tab's initial view.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -19,6 +31,8 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, Shape, Stroke};
 
 use crate::app::{App, Mode, Tab};
+use crate::arch::layout_cpu::CpuView;
+use crate::arch::layout_gpu::GpuView;
 
 type Slot = Arc<Mutex<Option<Arc<egui::ColorImage>>>>;
 
@@ -56,10 +70,15 @@ pub struct Shots {
     slot: Slot,
     dir: PathBuf,
     plan: Vec<Shot>,
+    /// File number of each shot of the plan.
+    numbers: Vec<usize>,
     idx: usize,
     phase: Phase,
     step_ready: bool,
     step_sent: bool,
+    /// When the current shot's view was entered (animations settle in
+    /// real time too, such as the tab underline).
+    entered: std::time::Instant,
 }
 
 impl Shots {
@@ -73,7 +92,37 @@ impl Shots {
         );
         plan.extend((0..4).map(Shot::Wizard));
         plan.push(Shot::Step);
+        // File numbers follow the full plan, with the Architecture tab
+        // numbered after everything else so that adding it kept the names
+        // of the other screenshots.
+        let regular = plan.iter().filter(|s| !matches!(s, Shot::Tab(_, Tab::Architecture))).count();
+        let mut k = 0;
+        let mut numbers = Vec::new();
+        for s in &plan {
+            numbers.push(match s {
+                Shot::Tab(Mode::Cpu, Tab::Architecture) => regular,
+                Shot::Tab(Mode::Gpu, Tab::Architecture) => regular + 1,
+                _ => {
+                    k += 1;
+                    k - 1
+                }
+            });
+        }
+        let mut numbered: Vec<(Shot, usize)> = plan.into_iter().zip(numbers).collect();
+        // SIMPIPE_UI_SHOTS_ONLY=architecture,dashboard keeps only those tabs
+        // (the home shot always runs first: it starts the showcase).
+        if let Ok(only) = std::env::var("SIMPIPE_UI_SHOTS_ONLY") {
+            let keep: Vec<String> = only.split(',').map(|t| t.trim().to_lowercase()).collect();
+            numbered.retain(|(s, _)| match s {
+                Shot::Tab(_, Tab::Home) => true,
+                Shot::Tab(_, t) => keep.contains(&format!("{t:?}").to_lowercase()),
+                Shot::Wizard(_) => keep.iter().any(|k| k == "wizard"),
+                Shot::Step => keep.iter().any(|k| k == "step"),
+            });
+        }
+        let (plan, numbers) = numbered.into_iter().unzip();
         Some(Shots {
+            numbers,
             wait_budget: 20_000,
             slot: Default::default(),
             dir,
@@ -82,6 +131,7 @@ impl Shots {
             phase: Phase::Start,
             step_ready: false,
             step_sent: false,
+            entered: std::time::Instant::now(),
         })
     }
 }
@@ -119,6 +169,13 @@ impl App {
     }
 
     fn load_showcase(&mut self) {
+        // SIMPIPE_UI_PRESET / SIMPIPE_UI_GPU_PRESET pick the machines first.
+        if let Ok(p) = std::env::var("SIMPIPE_UI_PRESET") {
+            self.set_preset(&p);
+        }
+        if let Ok(p) = std::env::var("SIMPIPE_UI_GPU_PRESET") {
+            self.set_gpu_preset(&p);
+        }
         // SIMPIPE_UI_SET="cores=4,mem.l3=null" overrides CPU parameters (layout checks).
         if let Ok(sets) = std::env::var("SIMPIPE_UI_SET") {
             for kv in sets.split(',') {
@@ -162,7 +219,10 @@ impl App {
                 self.load_demo(0);
             }
         }
-        self.set_speed(0);
+        // SIMPIPE_UI_SPEED=<cycles per second> slows the showcase run, so the
+        // shots catch it mid-run.
+        let speed = std::env::var("SIMPIPE_UI_SPEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        self.set_speed(speed);
         self.start_running();
     }
 
@@ -170,6 +230,9 @@ impl App {
     pub(crate) fn drive_shots(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.shots.take() else { return };
         ctx.request_repaint();
+        // Screenshot frames render much faster than real time: animations
+        // follow a 30 fps frame clock instead, so they settle as on screen.
+        self.arch.video_time = Some(self.arch.video_time.unwrap_or(0.0) + 1.0 / 30.0);
         let mut done = false;
         match s.phase {
             Phase::Start => {
@@ -197,7 +260,8 @@ impl App {
             Phase::Settle(n) => {
                 let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);
                 let wizard_moving = self.wizard.open && !self.wizard.settled(ctx.input(|i| i.time));
-                if n == 0 && !self.gpu_busy && !dry_busy && !wizard_moving {
+                let settled = s.entered.elapsed() >= std::time::Duration::from_millis(350);
+                if n == 0 && settled && !self.gpu_busy && !dry_busy && !wizard_moving {
                     let slot = s.slot.clone();
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
@@ -212,7 +276,7 @@ impl App {
             Phase::Waiting => {
                 let img = s.slot.lock().unwrap().take();
                 if let Some(img) = img {
-                    save_png(&s.dir.join(shot_name(s.idx, s.plan[s.idx])), &img);
+                    save_png(&s.dir.join(shot_name(s.numbers[s.idx], s.plan[s.idx])), &img);
                     s.idx += 1;
                     if s.idx >= s.plan.len() {
                         done = true;
@@ -240,6 +304,7 @@ impl App {
     }
 
     fn enter(&mut self, s: &mut Shots) -> Phase {
+        s.entered = std::time::Instant::now();
         let (mode, tab) = match s.plan[s.idx] {
             Shot::Tab(m, t) => (m, t),
             Shot::Wizard(k) => {
@@ -316,7 +381,90 @@ enum Act {
     Launch,
     EnsureRunning,
     End,
+    // ---- architecture tour
+    /// CPU machine, cores and the phase program, on the Architecture tab.
+    ArchCpu(&'static str, u32),
+    /// Cycles simulated per video frame (0 stops).
+    CpuStep(u64),
+    /// GPU machine and execution model: a matrix multiply, launched paused.
+    ArchGpu(&'static str, &'static str),
+    /// GPU cycles per video frame (0 stops).
+    GpuStep(u64),
+    GpuView(GpuView),
+    /// Ease the camera to (scale, focus x, focus y) over the seconds given.
+    Cam(f32, f32, f32, f32),
+    /// Point at a block (by name): the cursor moves there and its
+    /// telemetry panel opens.
+    Point(&'static str),
+    Unpoint,
+    /// Pull back to the wall of live heat maps.
+    Finale,
 }
+
+/// The Architecture tour (`SIMPIPE_UI_VIDEO_ARCH`), 60 s.
+const ARCH_SCRIPT: &[(f32, Act)] = &[
+    // CPU core: a memory-bound phase heats the memory side, then a
+    // core-bound phase heats the ports.
+    (0.0, Act::ArchCpu("ooo-medium", 1)),
+    (0.0, Act::CpuStep(1000)),
+    (0.6, Act::Cam(1.12, 0.40, 0.52, 6.5)),
+    (2.2, Act::Point("L3 cache")),
+    (4.4, Act::Unpoint),
+    (5.4, Act::Point("alu unit 1 of 4")),
+    (7.6, Act::Unpoint),
+    (8.0, Act::Cam(1.0, 0.5, 0.5, 1.6)),
+    (10.2, Act::Point("Reorder buffer")),
+    (12.2, Act::Unpoint),
+    // In-order, four hardware threads.
+    (14.0, Act::ArchCpu("simpipe-mt", 1)),
+    (14.0, Act::CpuStep(1500)),
+    (14.2, Act::Cam(1.06, 0.45, 0.45, 5.0)),
+    (19.6, Act::Cam(1.0, 0.5, 0.5, 0.4)),
+    // Four cores around the shared L3.
+    (20.0, Act::ArchCpu("ooo-medium", 4)),
+    (20.0, Act::CpuStep(1000)),
+    (20.6, Act::Cam(1.1, 0.55, 0.5, 5.5)),
+    (24.0, Act::Point("Shared L3 cache")),
+    (26.2, Act::Unpoint),
+    (26.8, Act::Cam(1.0, 0.5, 0.5, 1.0)),
+    // GPU device: compute units heat up as the launch advances.
+    (28.0, Act::CpuStep(0)),
+    (28.0, Act::ArchGpu("research-medium", "simt")),
+    (28.0, Act::GpuStep(250)),
+    (28.4, Act::Cam(1.08, 0.5, 0.5, 4.5)),
+    (33.4, Act::Cam(1.0, 0.5, 0.5, 1.0)),
+    (34.6, Act::Point("Compute Unit (CU) 5")),
+    (36.8, Act::Click),
+    (37.0, Act::Unpoint),
+    (37.0, Act::GpuView(GpuView::Cu(5))),
+    // One compute unit.
+    (37.4, Act::Cam(1.06, 0.45, 0.5, 6.0)),
+    (39.6, Act::Point("Local Memory (banked scratchpad)")),
+    (42.2, Act::Unpoint),
+    (43.4, Act::Cam(1.0, 0.5, 0.5, 0.6)),
+    // The same kernel under independent thread scheduling and MIMD.
+    (44.0, Act::GpuView(GpuView::Cu(0))),
+    (44.0, Act::ArchGpu("research-medium", "its")),
+    (45.7, Act::ArchGpu("research-medium", "mimd")),
+    (45.7, Act::GpuStep(60)),
+    (47.6, Act::GpuView(GpuView::Device)),
+    (47.6, Act::ArchGpu("research-medium", "simt")),
+    (47.6, Act::GpuStep(250)),
+    // The wall of live heat maps.
+    (50.0, Act::Finale),
+    (60.0, Act::End),
+];
+
+/// The phase program of the Architecture tour: independent cache misses
+/// (memory bound), then register arithmetic (core bound), twice.
+const PHASES_ASM: &str = "    .text\n_start:\n    li   s0, 0x40000000\n    li   s1, 0x3ffffc0\n    \
+li   s2, 6364136223846793005\n    li   s3, 1442695040888963407\n    li   a0, 12345\n    li   s4, 2\n\
+round:\n    li   t6, 6000\n1:  mul  a0, a0, s2\n    add  a0, a0, s3\n    srli t0, a0, 20\n    \
+and  t0, t0, s1\n    add  t0, t0, s0\n    ld   t1, 0(t0)\n    add  a1, a1, t1\n    addi t6, t6, -1\n    \
+bnez t6, 1b\n    li   t6, 30000\n2:  addi a2, a2, 1\n    addi a3, a3, 3\n    xor  a4, a4, a2\n    \
+addi a5, a5, 5\n    mul  a6, a2, a3\n    add  a7, a7, a4\n    slli t2, a5, 1\n    addi t3, t3, 7\n    \
+sub  t4, t4, a2\n    or   t5, t5, a3\n    addi t6, t6, -1\n    bnez t6, 2b\n    addi s4, s4, -1\n    \
+bnez s4, round\n    li   a0, 0\n    li   a7, 93\n    ecall\n";
 
 const SCRIPT: &[(f32, Act)] = &[
     (0.8, Act::MoveTo("card:CoreMark:RISC-V")),
@@ -336,9 +484,9 @@ const SCRIPT: &[(f32, Act)] = &[
     (27.2, Act::Click),
     (27.3, Act::Tab(Tab::Code)),
     (27.3, Act::Speed(150_000)),
-    (31.0, Act::MoveTo("tab:Memory")),
-    (32.2, Act::Click),
-    (32.3, Act::Tab(Tab::Memory)),
+    (30.5, Act::MoveTo("tab:Architecture")),
+    (31.7, Act::Click),
+    (31.8, Act::Tab(Tab::Architecture)),
     (35.0, Act::MoveTo("preset")),
     (36.2, Act::Click),
     (36.3, Act::Preset("inorder-scalar")),
@@ -351,10 +499,24 @@ const SCRIPT: &[(f32, Act)] = &[
     (47.7, Act::Click),
     (47.8, Act::Launch),
     (49.0, Act::Tab(Tab::GpuDashboard)),
-    (57.0, Act::End),
+    (50.3, Act::MoveTo("tab:Architecture")),
+    (51.5, Act::Click),
+    (51.6, Act::Tab(Tab::Architecture)),
+    (59.0, Act::End),
 ];
 
 pub struct Video {
+    script: &'static [(f32, Act)],
+    /// Architecture tour state: per-frame stepping and the camera.
+    cpu_step: u64,
+    gpu_step: u64,
+    /// Waiting for the snapshot of the last step: (gpu, value seen at send).
+    awaiting: Option<(bool, u64)>,
+    cam_from: crate::arch::Camera,
+    cam_to: crate::arch::Camera,
+    cam_t0: f32,
+    cam_dur: f32,
+    point: Option<&'static str>,
     out: PathBuf,
     slot: Slot,
     ffmpeg: Option<Child>,
@@ -371,11 +533,27 @@ pub struct Video {
 
 impl Video {
     pub fn from_env() -> Option<Video> {
-        let out = PathBuf::from(std::env::var_os("SIMPIPE_UI_VIDEO")?);
+        if let Some(out) = std::env::var_os("SIMPIPE_UI_VIDEO") {
+            return Some(Video::new(PathBuf::from(out), SCRIPT));
+        }
+        let out = std::env::var_os("SIMPIPE_UI_VIDEO_ARCH")?;
+        Some(Video::new(PathBuf::from(out), ARCH_SCRIPT))
+    }
+
+    fn new(out: PathBuf, script: &'static [(f32, Act)]) -> Video {
         if let Some(d) = out.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        Some(Video {
+        Video {
+            script,
+            cpu_step: 0,
+            gpu_step: 0,
+            awaiting: None,
+            cam_from: Default::default(),
+            cam_to: Default::default(),
+            cam_t0: 0.0,
+            cam_dur: 0.0,
+            point: None,
             out,
             slot: Default::default(),
             ffmpeg: None,
@@ -388,7 +566,7 @@ impl Video {
             click_t: -10.0,
             pending: false,
             size: [0, 0],
-        })
+        }
     }
 
     fn t(&self) -> f32 {
@@ -458,10 +636,35 @@ impl App {
             v.pending = false;
         }
         let t = v.t();
+        // The architecture tour advances the simulation by scripted steps:
+        // a frame is captured only once the previous step's snapshot is in,
+        // so the recording does not depend on host speed.
+        let arch = std::ptr::eq(v.script, ARCH_SCRIPT);
+        if arch && v.pending {
+            // The last frame is not captured yet: hold everything still.
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
+            draw_cursor(&p, v.cursor);
+            self.video = Some(v);
+            return;
+        }
+        if let Some((gpu, seen)) = v.awaiting {
+            let now = if gpu { self.gpu_seen() } else { self.cpu_seen() };
+            let stopped = if gpu { !self.gpu_busy } else { self.snap.as_ref().is_some_and(|s| s.done) };
+            if now == seen && !stopped {
+                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
+                draw_cursor(&p, v.cursor);
+                self.video = Some(v);
+                return;
+            }
+            v.awaiting = None;
+        }
+        if arch {
+            self.arch.video_time = Some(t as f64);
+        }
         // Run due script actions.
         let mut end = false;
-        while v.step < SCRIPT.len() && SCRIPT[v.step].0 <= t {
-            let act = SCRIPT[v.step].1;
+        while v.step < v.script.len() && v.script[v.step].0 <= t {
+            let act = v.script[v.step].1;
             v.step += 1;
             match act {
                 Act::MoveTo(name) => {
@@ -499,9 +702,73 @@ impl App {
                     self.mode = Mode::Gpu;
                     self.tab = Tab::Kernel;
                 }
-                Act::Launch => self.launch_gpu(),
+                Act::Launch => {
+                    // Small steps at watching speed: the tour shows the launch live.
+                    self.gpu_chunk = 10;
+                    self.gpu_speed = crate::worker::GpuSpeed::Watch;
+                    self.launch_gpu();
+                }
                 Act::EnsureRunning => self.start_running(),
                 Act::End => end = true,
+                Act::ArchCpu(preset, cores) => self.tour_cpu(preset, cores),
+                Act::CpuStep(n) => v.cpu_step = n,
+                Act::ArchGpu(preset, model) => self.tour_gpu(preset, model),
+                Act::GpuStep(n) => {
+                    v.gpu_step = n;
+                    if n > 0 {
+                        self.set_gpu_chunk(n);
+                    }
+                }
+                Act::GpuView(gv) => self.arch.gpu_view = gv,
+                Act::Cam(scale, fx, fy, dur) => {
+                    v.cam_from = self.arch.camera;
+                    v.cam_to = crate::arch::Camera { scale, focus: (fx, fy) };
+                    v.cam_t0 = t;
+                    v.cam_dur = dur.max(1e-3);
+                }
+                Act::Point(name) => {
+                    v.point = Some(name);
+                    v.from = v.cursor;
+                    v.move_t0 = t;
+                    self.arch.demo_hover = None;
+                }
+                Act::Unpoint => {
+                    v.point = None;
+                    self.arch.demo_hover = None;
+                }
+                Act::Finale => {
+                    self.arch.camera = Default::default();
+                    v.cam_from = Default::default();
+                    v.cam_to = Default::default();
+                    self.arch.finale = Some(finale_tiles());
+                }
+            }
+        }
+        if arch {
+            // Camera.
+            let k = ease_io((t - v.cam_t0) / v.cam_dur.max(1e-3));
+            let (a, b) = (v.cam_from, v.cam_to);
+            self.arch.camera = crate::arch::Camera {
+                scale: a.scale + (b.scale - a.scale) * k,
+                focus: (a.focus.0 + (b.focus.0 - a.focus.0) * k, a.focus.1 + (b.focus.1 - a.focus.1) * k),
+            };
+            // Pointing: follow the block (it moves with the camera); the
+            // telemetry opens once the cursor has arrived.
+            if let Some(name) = v.point {
+                if let Some(c) = self.arch_block_center(name) {
+                    v.target = c;
+                }
+                if t - v.move_t0 > 0.9 {
+                    self.arch.demo_hover = Some(name.to_string());
+                }
+            }
+            // One scripted step per frame.
+            if v.cpu_step > 0 && self.mode == Mode::Cpu && self.snap.as_ref().is_some_and(|s| !s.done) {
+                v.awaiting = Some((false, self.cpu_seen()));
+                self.send(crate::worker::Cmd::Step(v.cpu_step));
+            } else if v.gpu_step > 0 && self.mode == Mode::Gpu && self.gpu_busy {
+                v.awaiting = Some((true, self.gpu_seen()));
+                self.gpu_step();
             }
         }
         // Animate the cursor.
@@ -515,7 +782,9 @@ impl App {
             let a = ((1.0 - since / 0.45) * 160.0) as u8;
             p.circle_stroke(v.cursor, r, Stroke::new(2.0, Color32::from_rgba_unmultiplied(0x6A, 0xA6, 0xFF, a)));
         }
-        draw_cursor(&p, v.cursor);
+        if self.arch.finale.is_none() {
+            draw_cursor(&p, v.cursor);
+        }
         if end {
             v.finish();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -531,6 +800,165 @@ impl App {
         }
         self.video = Some(v);
     }
+}
+
+fn ease_io(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.5 {
+        4.0 * x * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(3) / 2.0
+    }
+}
+
+impl App {
+    /// Identity of the newest CPU snapshot (its cycle).
+    fn cpu_seen(&self) -> u64 {
+        self.snap.as_ref().map(|s| s.cycle).unwrap_or(u64::MAX)
+    }
+
+    /// Identity of the newest GPU snapshot (its cycle).
+    fn gpu_seen(&self) -> u64 {
+        self.gpu_result.as_ref().map(|r| r.stats.cycles).unwrap_or(u64::MAX)
+    }
+
+    /// Screen position of an Architecture block (through the camera).
+    fn arch_block_center(&self, name: &str) -> Option<Pos2> {
+        let b = self.arch.panel.scene.blocks.iter().find(|b| !b.mini && b.name == name)?;
+        let canvas = self.arch.canvas;
+        let c = self.arch.camera;
+        let focus = pos2(canvas.left() + canvas.width() * c.focus.0, canvas.top() + canvas.height() * c.focus.1);
+        Some(canvas.center() + (b.rect.center() - focus) * c.scale)
+    }
+
+    /// Tour: a CPU machine running the phase program on the Architecture tab.
+    fn tour_cpu(&mut self, preset: &str, cores: u32) {
+        if self.running {
+            self.toggle_run();
+        }
+        self.mode = Mode::Cpu;
+        self.set_preset(preset);
+        self.cfg_value["cores"] = serde_json::json!(cores);
+        let src = crate::worker::Source::Program {
+            prog: simpipe_core::sim::Program::RiscvAsm(PHASES_ASM.into()),
+            name: "phases.s".into(),
+            args: vec![],
+        };
+        self.load_source_pub(src);
+        self.tab = Tab::Architecture;
+        self.arch.cpu_view = if cores > 1 { CpuView::Chip } else { CpuView::Core(0) };
+    }
+
+    /// Tour: a GPU machine and model with a 256 x 256 matrix multiply,
+    /// launched paused and warmed up by one large step.
+    fn tour_gpu(&mut self, preset: &str, model: &str) {
+        self.mode = Mode::Gpu;
+        self.tab = Tab::Architecture;
+        self.set_gpu_preset(preset);
+        self.gpu_cfg_value["exec_model"] = serde_json::json!(model);
+        self.kernel_src = MATMUL.into();
+        self.kernel_name = "matmul_tiled".into();
+        self.assemble();
+        use crate::worker::{BufSpec, BufType};
+        self.buffers = vec![
+            BufSpec { ty: BufType::F32, count: 65536, init: "rand".into() },
+            BufSpec { ty: BufType::F32, count: 65536, init: "rand".into() },
+            BufSpec { ty: BufType::F32, count: 65536, init: "zero".into() },
+        ];
+        self.grid = [16, 16, 1];
+        self.block = [16, 16, 1];
+        self.scalars = "256".into();
+        if self.gpu_busy {
+            self.send(crate::worker::Cmd::Gpu(crate::worker::GpuCmd::Stop));
+            self.gpu_busy = false;
+        }
+        self.gpu_result = None;
+        let chunk = self.gpu_chunk;
+        self.launch_gpu_with(false);
+        // Warm up past the launch latency so the first frame already works.
+        let warm = if model == "mimd" { 1_500 } else { 6_000 };
+        self.set_gpu_chunk(warm);
+        self.gpu_step();
+        self.set_gpu_chunk(chunk);
+    }
+}
+
+const MATMUL: &str = include_str!("../../../examples/gpu/matmul_tiled.simt");
+
+/// The finale's wall: every machine and view, each with its own short run
+/// recorded frame by frame (deterministic).
+pub(crate) fn finale_tiles() -> crate::arch::finale::Finale {
+    use crate::arch::finale::{Finale, Tile, TileCfg, TileFrame};
+    use crate::arch::View;
+    let frames = 330;
+    let mut tiles = Vec::new();
+    for (label, preset, cores, view, warm, step) in [
+        ("ooo-small · core", "ooo-small", 1, CpuView::Core(0), 120_000u64, 900u64),
+        ("ooo-medium · core", "ooo-medium", 1, CpuView::Core(0), 150_000, 900),
+        ("ooo-large · core", "ooo-large", 1, CpuView::Core(0), 140_000, 900),
+        ("ideal · core", "ideal", 1, CpuView::Core(0), 30_000, 400),
+        // The in-order cores wait out the memory-bound phase (blocking loads).
+        ("inorder-scalar · core", "inorder-scalar", 1, CpuView::Core(0), 1_050_000, 900),
+        ("inorder-dual · core", "inorder-dual", 1, CpuView::Core(0), 1_050_000, 900),
+        ("simpipe-mt · 4 threads", "simpipe-mt", 1, CpuView::Core(0), 40_000, 900),
+        ("ooo-medium · 4-core chip", "ooo-medium", 4, CpuView::Chip, 100_000, 900),
+        ("ooo-small · 8-core chip", "ooo-small", 8, CpuView::Chip, 160_000, 900),
+    ] {
+        let mut cfg = simpipe_core::config::preset(preset).expect("preset");
+        cfg.cores = cores;
+        let prog = simpipe_core::sim::Program::RiscvAsm(PHASES_ASM.into());
+        let mut out = Vec::new();
+        if let Ok(mut sim) = simpipe_core::sim::Simulation::new(cfg.clone(), &prog, &["phases.s".to_string()]) {
+            let _ = sim.step(warm);
+            for _ in 0..frames {
+                let _ = sim.step(step);
+                out.push(TileFrame::Cpu(Box::new(sim.stats())));
+            }
+        }
+        tiles.push(Tile::new(label, View::Cpu(view), TileCfg::Cpu(Box::new(cfg)), out));
+    }
+    for (label, preset, model, view, n, warm, step) in [
+        ("edu-tiny · device", "edu-tiny", "simt", GpuView::Device, 64u32, 2_000u64, 40u64),
+        ("edu-small · device", "edu-small", "simt", GpuView::Device, 128, 3_000, 60),
+        ("research-large · device", "research-large", "simt", GpuView::Device, 256, 6_000, 120),
+        ("research-medium · CU 5 · SIMT", "research-medium", "simt", GpuView::Cu(5), 256, 6_000, 120),
+        ("research-medium · CU 5 · ITS", "research-medium", "its", GpuView::Cu(5), 256, 6_000, 120),
+        ("edu-small · CU 1 · MIMD", "edu-small", "mimd", GpuView::Cu(1), 128, 1_500, 20),
+    ] {
+        let mut cfg = crate::app::ui_gpu_defaults(simpipe_core::gpu::preset(preset).expect("preset"));
+        cfg.exec_model = match model {
+            "its" => simpipe_core::gpu::ExecModel::Its,
+            "mimd" => simpipe_core::gpu::ExecModel::Mimd,
+            _ => simpipe_core::gpu::ExecModel::Simt,
+        };
+        let mut out = Vec::new();
+        let mut run = || -> Result<(), String> {
+            let k = simpipe_core::gpu::Gpu::assemble(MATMUL).map_err(|e| e.to_string())?;
+            let mut g = simpipe_core::gpu::Gpu::new(cfg.clone()).map_err(|e| e.to_string())?;
+            let words = (n * n) as usize;
+            let mut params = Vec::new();
+            for (i, init) in ["rand", "rand", "zero"].iter().enumerate() {
+                let spec =
+                    crate::worker::BufSpec { ty: crate::worker::BufType::F32, count: words, init: init.to_string() };
+                let a = g.try_alloc(4 * words as u64).map_err(|e| e.to_string())?;
+                g.write_u32s(a, &spec.initial_words(i)?);
+                params.push(a as u32);
+            }
+            params.push(n);
+            let mut r = g.begin_launch(&k, [n / 16, n / 16, 1], [16, 16, 1], &params).map_err(|e| e.to_string())?;
+            r.step(warm).map_err(|e| e.to_string())?;
+            for _ in 0..frames {
+                let _ = r.step(step);
+                out.push(TileFrame::Gpu(Box::new(r.stats())));
+            }
+            Ok(())
+        };
+        if let Err(e) = run() {
+            eprintln!("finale tile {label}: {e}");
+        }
+        tiles.push(Tile::new(label, View::Gpu(view), TileCfg::Gpu(Box::new(cfg)), out));
+    }
+    Finale::new(tiles, "research-medium · device · SIMT")
 }
 
 fn draw_cursor(p: &egui::Painter, at: Pos2) {

@@ -43,12 +43,23 @@ pub enum Tab {
     Launch,
     GpuDashboard,
     Buffers,
+    Architecture,
 }
 
 impl Tab {
-    pub const CPU: [Tab; 8] =
-        [Tab::Home, Tab::Dashboard, Tab::Pipeline, Tab::Code, Tab::Registers, Tab::Memory, Tab::Console, Tab::Sweep];
-    pub const GPU: [Tab; 6] = [Tab::Home, Tab::Kernel, Tab::Launch, Tab::GpuDashboard, Tab::Buffers, Tab::Console];
+    pub const CPU: [Tab; 9] = [
+        Tab::Home,
+        Tab::Dashboard,
+        Tab::Architecture,
+        Tab::Pipeline,
+        Tab::Code,
+        Tab::Registers,
+        Tab::Memory,
+        Tab::Console,
+        Tab::Sweep,
+    ];
+    pub const GPU: [Tab; 7] =
+        [Tab::Home, Tab::Kernel, Tab::Launch, Tab::GpuDashboard, Tab::Architecture, Tab::Buffers, Tab::Console];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
@@ -63,6 +74,7 @@ impl Tab {
             Tab::Launch => "Launch",
             Tab::GpuDashboard => "GPU Dashboard",
             Tab::Buffers => "Buffers",
+            Tab::Architecture => "Architecture",
         }
     }
 }
@@ -166,9 +178,14 @@ pub struct App {
     /// Cycles simulated per step of a GPU launch.
     pub(crate) gpu_chunk: u64,
     pub(crate) gpu_speed: worker::GpuSpeed,
+    /// Configuration of the current (or last) launch.
+    pub(crate) gpu_launch_cfg: Option<Value>,
     pub(crate) gpu_launch_started: Option<Instant>,
     pub(crate) gpu_launch_from_kernel: bool,
     pub(crate) buffer_show: usize,
+    /// Bumped at every GPU launch (the Architecture tab resets its history).
+    pub(crate) gpu_epoch: u64,
+    pub(crate) arch: crate::arch::ArchView,
     pub(crate) buffer_hex: bool,
     title: String,
     start: Instant,
@@ -262,9 +279,12 @@ impl App {
             gpu_running: false,
             gpu_chunk: 1_000,
             gpu_speed: worker::GpuSpeed::Max,
+            gpu_launch_cfg: None,
             gpu_launch_started: None,
             gpu_launch_from_kernel: false,
             buffer_show: 64,
+            gpu_epoch: 0,
+            arch: crate::arch::ArchView::from_env(),
             buffer_hex: false,
             title: String::new(),
             start: Instant::now(),
@@ -333,6 +353,11 @@ impl App {
         let s = SPEEDS[i.min(SPEEDS.len() - 1)];
         self.speed_idx = i;
         self.send(if s.insts { Cmd::SetInstSpeed(s.rate) } else { Cmd::SetSpeed(s.rate) });
+    }
+
+    /// Load a CPU program (scripted demos).
+    pub(crate) fn load_source_pub(&mut self, source: Source) {
+        self.load_source(source);
     }
 
     fn load_source(&mut self, source: Source) {
@@ -538,8 +563,10 @@ impl App {
         }
         self.gpu_busy = true;
         self.gpu_running = run;
+        self.gpu_epoch += 1;
         self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
         self.gpu_launch_started = Some(Instant::now());
+        self.gpu_launch_cfg = serde_json::to_value(&cfg).ok();
         self.send(Cmd::GpuLaunch {
             cfg: Box::new(cfg),
             source: self.kernel_src.clone(),
@@ -1703,7 +1730,7 @@ impl App {
         let done = s.done;
         let has_err = self.last_error.is_some();
         let mut action = 0;
-        egui::Frame::new()
+        let frame = egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0, theme::mix(theme::BG, c, 0.35)))
             .corner_radius(8)
@@ -1744,9 +1771,9 @@ impl App {
                     });
                 });
             });
-        // Progress sweep while running.
+        // Progress sweep while running, along the banner's bottom edge.
         if running {
-            let r = ui.min_rect();
+            let r = frame.response.rect.shrink2(vec2(8.0, 0.0));
             let t = ui.input(|i| i.time) as f32;
             let w = r.width() * 0.25;
             let x = r.left() + ((t * 0.6).fract()) * (r.width() + w) - w;
@@ -2266,6 +2293,7 @@ impl eframe::App for App {
                     Tab::Launch => self.launch_tab(ui),
                     Tab::GpuDashboard => self.gpu_dashboard(ui),
                     Tab::Buffers => self.buffers_tab(ui),
+                    Tab::Architecture => self.arch_tab(ui),
                 }
             });
         self.about_window(&ctx);
