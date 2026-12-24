@@ -34,6 +34,10 @@ The program uses an instruction simpipe does not implement.
 
 `simpipe disasm prog --addr 0x...` shows the instructions around the reported PC.
 
+### My program reads garbage or runs out of memory, but no error is reported
+
+By default a load from memory the program never mapped, such as through a null pointer, reads zero instead of crashing. Run with `-s sim.strict_memory=true` to stop at the first such access, with its pc and address (`memory fault: access to unmapped address 0x8 at pc 0x10004`), and look up the pc with `simpipe disasm prog --addr 0x10004`. A program that allocates without bound is stopped once it has written 8 GiB (`guest memory limit of 8192 MiB exceeded`); raise the limit with `-s sim.max_guest_mem_mb=N`. See [memory protection](running-programs.html#memory-protection).
+
 ### "deadlock: no instruction committed for 1000000 cycles"
 
 The timing model stopped making progress, which should not happen with a valid configuration. Check for extreme parameter values first (for example a functional-unit pool with `count = 0`). If it happens with a preset, please report it with the command line. `sim.deadlock_cycles` sets the threshold.
@@ -85,13 +89,14 @@ Fedora uses `libxkbcommon-devel gtk3-devel`. The CLI and the Python package do n
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
 pip install maturin
-maturin develop --release
+maturin develop
 ```
 
 - `maturin develop` installs into the **active virtual environment**; it refuses to run without one (or a conda environment). Activate one first.
 - Rust must be installed (`rustup`), because maturin compiles the engine.
-- The engine is always built optimized: plain `maturin develop` uses the `release-py` profile set in `pyproject.toml`, and `--release` uses Cargo's `release` profile. Only an explicit debug build (`--profile dev`) simulates many times slower.
-- After pulling new changes, run `maturin develop --release` again.
+- Plain `maturin develop` (and `maturin build`) already builds the engine optimized, with the `release-py` profile set in `pyproject.toml`; `--release` is not needed. Only an explicit debug build (`--profile dev`) simulates many times slower.
+- `ImportError: ... mis-aligned LINKEDIT string pool` on macOS means the extension was stripped, which corrupts it with some toolchains. simpipe 0.1.1 and older did this with `maturin develop --release`; build with plain `maturin develop`, or update simpipe.
+- After pulling new changes, run `maturin develop` again.
 - `ModuleNotFoundError: No module named 'simpipe._core'` means the extension was not built into the Python you are running: check `which python` inside the venv.
 
 ### "error: rustc 1.xx is not supported"
@@ -144,6 +149,10 @@ On the command line, all `--buffer` parameters come first, then all `--scalar` p
 ### Which platforms are supported?
 
 Linux, macOS and Windows: anywhere Rust 1.82 runs. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+
+### Which version am I running?
+
+`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.1` is the release, `simpipe 0.1.1 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
 
 ### How do I cite simpipe?
 

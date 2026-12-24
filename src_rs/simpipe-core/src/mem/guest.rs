@@ -3,8 +3,21 @@
 //! Pages are allocated lazily on first write (reads of untouched memory
 //! return zero). A small direct-mapped software TLB keeps the hot path to a
 //! couple of compares and an indexed load.
+//!
+//! The memory also keeps the guest's address-space layout (ELF segments,
+//! stack, heap, mmaps; see [`GuestMemory::map_region`]) and two optional
+//! protections, both checked only off the hot path, when a page is not
+//! allocated yet:
+//! - strict mode ([`GuestMemory::set_strict`]) records a fault for an access
+//!   to a page outside every region (a null or wild pointer);
+//! - a page limit ([`GuestMemory::set_max_pages`]) records a fault instead
+//!   of allocating host memory without bound.
+//!
+//! A fault does not interrupt the access (reads return zero, writes are
+//! dropped): the frontend collects it with [`GuestMemory::take_fault`] after
+//! the instruction and stops with an error.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub const PAGE_BITS: u32 = 12;
@@ -35,6 +48,31 @@ pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<PageHasher>>;
 
 type Page = Box<[u8; PAGE_SIZE]>;
 
+/// Default guest memory limit: 8 GiB of allocated pages.
+pub const DEFAULT_MAX_PAGES: usize = (8 << 30) >> PAGE_BITS;
+
+/// An invalid guest memory access (see [`GuestMemory::take_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemFault {
+    /// Strict mode: an access to a page outside every mapped region.
+    Unmapped { addr: u64, write: bool },
+    /// Allocating the page at `addr` would exceed the memory limit.
+    Limit { addr: u64, max_pages: usize },
+}
+
+impl MemFault {
+    /// The simulation error for this fault in the instruction at `pc`.
+    pub fn error(self, pc: u64) -> crate::types::SimError {
+        use crate::types::SimError;
+        match self {
+            MemFault::Unmapped { addr, .. } => SimError::MemoryFault { pc, addr },
+            MemFault::Limit { max_pages, .. } => {
+                SimError::MemoryLimit { pc, mb: (max_pages as u64) << PAGE_BITS >> 20 }
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct GuestMemory {
     pages: FastMap<u64, usize>,
@@ -46,6 +84,16 @@ pub struct GuestMemory {
     /// Lowest/highest address written by the loader (informational).
     pub image_lo: u64,
     pub image_hi: u64,
+    /// The guest's mapped regions, page-aligned: start -> end.
+    regions: BTreeMap<u64, u64>,
+    /// Fault on accesses outside `regions`.
+    strict: bool,
+    /// Most pages that may be allocated.
+    max_pages: usize,
+    /// First invalid access not yet collected by `take_fault`.
+    fault: Option<MemFault>,
+    /// Page that absorbs writes refused by the limit or strict mode.
+    sink: Option<usize>,
 }
 
 impl Default for GuestMemory {
@@ -64,12 +112,119 @@ impl GuestMemory {
             tlb_idx: [0; TLB_ENTRIES],
             image_lo: u64::MAX,
             image_hi: 0,
+            regions: BTreeMap::new(),
+            strict: false,
+            max_pages: DEFAULT_MAX_PAGES,
+            fault: None,
+            sink: None,
+        }
+    }
+
+    /// Fault on loads and stores to pages outside every mapped region
+    /// (ELF segments, stack, heap, mmaps) instead of reading zero or
+    /// allocating the page.
+    pub fn set_strict(&mut self, on: bool) {
+        self.strict = on;
+    }
+
+    /// Limit the allocated pages to `n`: allocating more records a
+    /// [`MemFault::Limit`] instead (0 = no limit).
+    pub fn set_max_pages(&mut self, n: usize) {
+        self.max_pages = if n == 0 { usize::MAX } else { n };
+    }
+
+    /// The first invalid access since the last call, if any.
+    pub fn take_fault(&mut self) -> Option<MemFault> {
+        self.fault.take()
+    }
+
+    /// An invalid access is waiting to be collected.
+    #[inline(always)]
+    pub fn has_fault(&self) -> bool {
+        self.fault.is_some()
+    }
+
+    /// Collect the waiting fault as the error of the instruction at `pc`.
+    #[cold]
+    #[inline(never)]
+    pub fn fault_error(&mut self, pc: u64) -> crate::types::SimError {
+        match self.fault.take() {
+            Some(f) => f.error(pc),
+            None => crate::types::SimError::Other(format!("no memory fault at pc 0x{pc:x}")),
+        }
+    }
+
+    /// Mark `[addr, addr + len)` (rounded out to pages) as mapped.
+    pub fn map_region(&mut self, addr: u64, len: u64) {
+        let lo = addr & !PAGE_MASK;
+        let hi = addr.saturating_add(len).saturating_add(PAGE_MASK) & !PAGE_MASK;
+        if lo >= hi {
+            return;
+        }
+        let (mut lo, mut hi) = (lo, hi);
+        // Absorb every region that overlaps or touches [lo, hi).
+        let touching: Vec<(u64, u64)> =
+            self.regions.range(..=hi).filter(|(_, &e)| e >= lo).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in touching {
+            self.regions.remove(&s);
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+        self.regions.insert(lo, hi);
+    }
+
+    /// Mark the whole pages inside `[addr, addr + len)` as no longer mapped.
+    pub fn unmap_region(&mut self, addr: u64, len: u64) {
+        let lo = addr.saturating_add(PAGE_MASK) & !PAGE_MASK;
+        let hi = addr.saturating_add(len) & !PAGE_MASK;
+        if lo >= hi {
+            return;
+        }
+        let hit: Vec<(u64, u64)> = self.regions.range(..hi).filter(|(_, &e)| e > lo).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in hit {
+            self.regions.remove(&s);
+            if s < lo {
+                self.regions.insert(s, lo);
+            }
+            if e > hi {
+                self.regions.insert(hi, e);
+            }
+        }
+    }
+
+    /// `addr` lies in a mapped region.
+    pub fn in_region(&self, addr: u64) -> bool {
+        self.regions.range(..=addr).next_back().is_some_and(|(_, &e)| addr < e)
+    }
+
+    /// Strict mode: record a fault for an access to an unallocated page
+    /// outside every region. Returns true when the access is refused.
+    #[cold]
+    fn refuse(&mut self, addr: u64, write: bool) -> bool {
+        if self.strict && !self.in_region(addr) {
+            self.fault.get_or_insert(MemFault::Unmapped { addr, write });
+            return true;
+        }
+        false
+    }
+
+    /// The page absorbing refused writes.
+    #[cold]
+    fn sink(&mut self) -> usize {
+        match self.sink {
+            Some(i) => i,
+            None => {
+                self.store.push(Box::new([0u8; PAGE_SIZE]));
+                let i = self.store.len() - 1;
+                self.sink = Some(i);
+                i
+            }
         }
     }
 
     /// Number of allocated (mapped) pages.
     pub fn num_pages(&self) -> usize {
-        self.store.len() - self.free.len()
+        self.store.len() - self.free.len() - self.sink.is_some() as usize
     }
 
     /// Unmap `[addr, addr + len)`: pages entirely inside the range are
@@ -128,10 +283,27 @@ impl GuestMemory {
         Some(idx)
     }
 
+    /// The page holding `addr`, allocated for a write if needed.
     #[inline(always)]
-    fn lookup_or_alloc(&mut self, vpn: u64) -> usize {
-        if let Some(i) = self.lookup(vpn) {
-            return i;
+    fn lookup_or_alloc(&mut self, addr: u64) -> usize {
+        match self.lookup(addr >> PAGE_BITS) {
+            Some(i) => i,
+            None => self.alloc(addr),
+        }
+    }
+
+    /// Allocate the page holding `addr` (not mapped yet) for a write to
+    /// `addr`, unless strict mode or the page limit refuse it: the write then
+    /// goes to the sink page.
+    #[inline(never)]
+    fn alloc(&mut self, addr: u64) -> usize {
+        let vpn = addr >> PAGE_BITS;
+        if self.refuse(addr, true) {
+            return self.sink();
+        }
+        if self.num_pages() >= self.max_pages {
+            self.fault.get_or_insert(MemFault::Limit { addr, max_pages: self.max_pages });
+            return self.sink();
         }
         let idx = match self.free.pop() {
             Some(i) => i,
@@ -174,7 +346,10 @@ impl GuestMemory {
             let n = (PAGE_SIZE - off).min(out.len() - done);
             match self.lookup(a >> PAGE_BITS) {
                 Some(i) => out[done..done + n].copy_from_slice(&self.store[i][off..off + n]),
-                None => out[done..done + n].fill(0),
+                None => {
+                    self.refuse(a, false);
+                    out[done..done + n].fill(0)
+                }
             }
             done += n;
             a = a.wrapping_add(n as u64);
@@ -188,15 +363,16 @@ impl GuestMemory {
         while done < data.len() {
             let off = (a & PAGE_MASK) as usize;
             let n = (PAGE_SIZE - off).min(data.len() - done);
-            let i = self.lookup_or_alloc(a >> PAGE_BITS);
+            let i = self.lookup_or_alloc(a);
             self.store[i][off..off + n].copy_from_slice(&data[done..done + n]);
             done += n;
             a = a.wrapping_add(n as u64);
         }
     }
 
-    /// Load an image segment (tracks image bounds).
+    /// Load an image segment (tracks image bounds and maps its pages).
     pub fn load_segment(&mut self, addr: u64, data: &[u8], mem_size: u64) {
+        self.map_region(addr, mem_size.max(data.len() as u64));
         self.write_bytes(addr, data);
         if mem_size as usize > data.len() {
             let zeros = vec![0u8; mem_size as usize - data.len()];
@@ -211,8 +387,11 @@ impl GuestMemory {
         let off = (addr & PAGE_MASK) as usize;
         let mut buf = [0u8; N];
         if off + N <= PAGE_SIZE {
-            if let Some(i) = self.lookup(addr >> PAGE_BITS) {
-                buf.copy_from_slice(&self.store[i][off..off + N]);
+            match self.lookup(addr >> PAGE_BITS) {
+                Some(i) => buf.copy_from_slice(&self.store[i][off..off + N]),
+                None => {
+                    self.refuse(addr, false);
+                }
             }
         } else {
             self.read_bytes(addr, &mut buf);
@@ -224,7 +403,7 @@ impl GuestMemory {
     fn write_n<const N: usize>(&mut self, addr: u64, v: [u8; N]) {
         let off = (addr & PAGE_MASK) as usize;
         if off + N <= PAGE_SIZE {
-            let i = self.lookup_or_alloc(addr >> PAGE_BITS);
+            let i = self.lookup_or_alloc(addr);
             self.store[i][off..off + N].copy_from_slice(&v);
         } else {
             self.write_bytes(addr, &v);
@@ -310,6 +489,73 @@ mod tests {
         assert_eq!(m.read_u32(0x9999_0000), 0);
         m.write_u16(0xdead_beef, 0xabcd);
         assert_eq!(m.read_sized(0xdead_beef, 2), 0xabcd);
+    }
+
+    #[test]
+    fn regions_merge_and_split_by_page() {
+        let mut m = GuestMemory::new();
+        m.map_region(0x1234, 0x10); // page 0x1000
+        m.map_region(0x3000, 0x2000); // pages 0x3000, 0x4000
+        m.map_region(0x2000, 0x1000); // joins both
+        assert_eq!(m.regions.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(), vec![(0x1000, 0x5000)]);
+        assert!(m.in_region(0x1000) && m.in_region(0x4fff) && !m.in_region(0x5000) && !m.in_region(0xfff));
+        // Only whole pages are unmapped.
+        m.unmap_region(0x2800, 0x1000);
+        assert!(m.in_region(0x2fff), "partial pages stay mapped");
+        m.unmap_region(0x2000, 0x2000);
+        assert_eq!(
+            m.regions.iter().map(|(&a, &b)| (a, b)).collect::<Vec<_>>(),
+            vec![(0x1000, 0x2000), (0x4000, 0x5000)]
+        );
+    }
+
+    #[test]
+    fn strict_mode_faults_outside_regions_only() {
+        let mut m = GuestMemory::new();
+        m.load_segment(0x10_000, &[1, 2, 3], 0x2000);
+        // Off by default: wild accesses read zero and create pages.
+        assert_eq!(m.read_u64(0), 0);
+        m.write_u8(0x9000_0000, 7);
+        assert_eq!(m.take_fault(), None);
+        m.set_strict(true);
+        assert_eq!(m.read_u8(0x10_001), 2);
+        assert_eq!(m.read_u64(0x11_ff8), 0, "unwritten pages of a region read zero");
+        m.write_u8(0x9000_0000, 8); // already allocated
+        assert_eq!(m.take_fault(), None);
+        assert_eq!(m.read_u32(0x10), 0);
+        assert_eq!(m.take_fault(), Some(MemFault::Unmapped { addr: 0x10, write: false }));
+        let pages = m.num_pages();
+        m.write_u64(0x20_0000, 5);
+        assert_eq!(m.take_fault(), Some(MemFault::Unmapped { addr: 0x20_0000, write: true }));
+        assert_eq!((m.num_pages(), m.read_u64(0x20_0000)), (pages, 0), "a refused write creates nothing");
+        m.take_fault();
+        // Only the first fault is kept.
+        m.read_u8(1);
+        m.read_u8(2);
+        assert_eq!(m.take_fault(), Some(MemFault::Unmapped { addr: 1, write: false }));
+        // Inspection never faults.
+        assert_eq!(m.peek_u8(3), 0);
+        assert_eq!(m.take_fault(), None);
+    }
+
+    #[test]
+    fn page_limit_stops_allocation() {
+        let mut m = GuestMemory::new();
+        m.set_max_pages(4);
+        for p in 0..4u64 {
+            m.write_u8(p << PAGE_BITS, 1);
+        }
+        assert_eq!(m.take_fault(), None);
+        // Writing a whole range at once stops at the limit too.
+        m.write_bytes(0x100_0000, &vec![0xffu8; 64 * PAGE_SIZE]);
+        assert_eq!(m.take_fault(), Some(MemFault::Limit { addr: 0x100_0000, max_pages: 4 }));
+        assert_eq!(m.num_pages(), 4);
+        // Released pages can be allocated again.
+        m.unmap_range(0, PAGE_SIZE as u64);
+        m.write_u8(0x200_0000, 1);
+        assert_eq!((m.take_fault(), m.num_pages()), (None, 4));
+        let e = MemFault::Limit { addr: 0, max_pages: 2048 }.error(0x40).to_string();
+        assert!(e.contains("limit of 8 MiB") && e.contains("sim.max_guest_mem_mb"), "{e}");
     }
 
     #[test]

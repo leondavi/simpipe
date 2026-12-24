@@ -356,6 +356,14 @@ pub struct SimControl {
     /// Stop with an error at the first unimplemented syscall (otherwise it
     /// returns -ENOSYS and is counted in `unknown_syscalls`).
     pub strict_syscalls: bool,
+    /// Stop with an error at a load or store to a page the program never
+    /// mapped (outside its ELF segments, stack, heap and mmaps), such as a
+    /// null or wild pointer, instead of reading zero or creating the page.
+    pub strict_memory: bool,
+    /// Stop with an error when a program's memory exceeds this many MiB
+    /// (pages it has written, per hardware thread; 0 = no limit), instead of
+    /// exhausting the host's memory.
+    pub max_guest_mem_mb: u64,
     pub sampling: SamplingConfig,
 }
 
@@ -373,6 +381,8 @@ impl Default for SimControl {
             echo_stdout: false,
             deadlock_cycles: 1_000_000,
             strict_syscalls: false,
+            strict_memory: false,
+            max_guest_mem_mb: 8192,
             sampling: SamplingConfig::default(),
         }
     }
@@ -632,16 +642,27 @@ impl SimConfig {
         serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
     pub fn from_toml(s: &str) -> SimResult<Self> {
-        let t: toml::Value = toml::from_str(s).map_err(|e| SimError::Config(e.to_string()))?;
-        let v = serde_json::to_value(t).map_err(|e| SimError::Config(e.to_string()))?;
+        let v = toml_tree(s)?;
         reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
         serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap()
     }
+    /// The configuration as TOML. TOML has no null, so a removed cache
+    /// level is written `l2 = false` / `l3 = false`, which the TOML readers
+    /// take as removed.
     pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_else(|e| format!("# toml error: {e}"))
+        let mut out = toml::to_string_pretty(self).unwrap_or_else(|e| format!("# toml error: {e}"));
+        let removed: String = [("l2", &self.mem.l2), ("l3", &self.mem.l3)]
+            .iter()
+            .filter(|(_, l)| l.is_none())
+            .map(|(n, _)| format!("{n} = false\n"))
+            .collect();
+        if !removed.is_empty() {
+            out = out.replacen("\n[mem]\n", &format!("\n[mem]\n{removed}"), 1);
+        }
+        out
     }
 
     /// Load from a file (.json or .toml). A file may also contain
@@ -655,8 +676,9 @@ impl SimConfig {
     pub fn from_file_over(path: &str, base: &str) -> SimResult<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
         let v: Value = if path.ends_with(".toml") {
-            let t: toml::Value = toml::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
-            serde_json::to_value(t).map_err(|e| SimError::Config(e.to_string()))?
+            toml_tree(&text).map_err(|e| {
+                SimError::Config(format!("{path}: {}", e.to_string().trim_start_matches("config error: ")))
+            })?
         } else {
             serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
         };
@@ -1027,6 +1049,23 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
+/// A TOML configuration (complete or partial) as a JSON tree, with the
+/// cache levels written `false` (see [`SimConfig::to_toml`]) as null.
+fn toml_tree(text: &str) -> SimResult<Value> {
+    let t: toml::Value = toml::from_str(text).map_err(|e| SimError::Config(e.to_string()))?;
+    let mut v = serde_json::to_value(t).map_err(|e| SimError::Config(e.to_string()))?;
+    if let Some(mem) = v.get_mut("mem").and_then(Value::as_object_mut) {
+        for level in ["l2", "l3"] {
+            if let Some(l) = mem.get_mut(level) {
+                if *l == Value::Bool(false) {
+                    *l = Value::Null;
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
 fn merge(dst: &mut Value, src: &Value) {
     match (dst, src) {
         (Value::Object(d), Value::Object(s)) => {
@@ -1053,7 +1092,7 @@ mod tests {
             c.validate().unwrap();
             let j = c.to_json();
             assert_eq!(SimConfig::from_json(&j).unwrap(), c);
-            let _ = c.to_toml();
+            assert_eq!(SimConfig::from_toml(&c.to_toml()).unwrap(), c, "{p}");
         }
         let mut c = SimConfig::default();
         c.set("ooo.rob_size", "256").unwrap();
@@ -1066,6 +1105,27 @@ mod tests {
         let p = SimConfig::from_partial(serde_json::json!({"preset": "ooo-small", "ooo": {"rob_size": 80}})).unwrap();
         assert_eq!(p.ooo.rob_size, 80);
         assert_eq!(p.ooo.fetch_width, 2);
+    }
+
+    #[test]
+    fn removed_cache_levels_survive_toml() {
+        // TOML has no null: a removed level used to vanish from the file and
+        // come back from the preset the file was merged over.
+        let mut c = preset("ooo-medium").unwrap();
+        c.mem.l2 = None;
+        c.mem.l3 = None;
+        let t = c.to_toml();
+        assert!(t.contains("[mem]\nl2 = false\nl3 = false\n"), "{t}");
+        assert_eq!(SimConfig::from_toml(&t).unwrap(), c);
+        let dir = std::env::temp_dir().join(format!("simpipe-toml-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.toml");
+        std::fs::write(&path, &t).unwrap();
+        assert_eq!(SimConfig::from_file(path.to_str().unwrap()).unwrap(), c);
+        std::fs::write(&path, "preset = \"ooo-large\"\n[mem]\nl3 = false\n").unwrap();
+        let p = SimConfig::from_file(path.to_str().unwrap()).unwrap();
+        assert!(p.mem.l3.is_none() && p.mem.l2.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

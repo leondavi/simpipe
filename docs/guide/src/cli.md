@@ -29,7 +29,9 @@ Options:
   -V, --version  Print version
 ```
 
-When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0.
+`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.1` for the release, `simpipe 0.1.1 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
+
+When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0. Output piped into a command that stops reading early (`| head`) is simply cut short, for every command.
 
 ## Configuration options
 
@@ -155,15 +157,17 @@ On the bundled kernel suite (35 million instructions), sampling estimates an IPC
 Run one or more programs at every combination of parameter values (the cartesian product of the `--param` axes) in parallel and write one CSV row per run. Without `--param`, each program runs once with the base configuration: a batch run.
 
 ```text
-simpipe sweep [OPTIONS] <PROGRAMS>...
+simpipe sweep [OPTIONS] <PROGRAMS>... [-- <ARGS>...]
 ```
 
 | Option | Meaning |
 |---|---|
 | *configuration options* | The base configuration for every point |
-| `--param KEY=V1,V2,...` | Optional. A parameter and its values. Repeat for more dimensions |
+| `--param KEY=V1,V2,...` | Optional. A parameter and its values. Repeat for more dimensions. Commas inside a JSON value (`{...}`, `[...]`, `"..."`) do not separate values |
 | `--csv FILE` | Write the CSV to a file (stdout if omitted) |
 | `-j, --jobs N` | Parallel jobs (default: number of CPUs). Results do not depend on it |
+| `--stdin`, `--env`, `--file`, `--mount` | Program inputs, as for `run`, given to every run |
+| `-- ARGS...` | Program arguments, given to every program at every point |
 
 ```shell
 simpipe sweep examples/riscv/mlp.s --param ooo.rob_size=64,256 --param mem.l1d.mshrs=1,4,16 --csv mlp.csv
@@ -195,6 +199,12 @@ examples/riscv/branchy.s,gshare,84394,90510,1.07247,30.649,0.00000,1.00000,11802
 examples/riscv/branchy.s,tage,81656,90510,1.10843,27.610,0.00000,1.00000,10685,
 ```
 
+A value can be a whole JSON object, such as a prefetcher, so whole sub-configurations can be swept. Quote the argument for the shell:
+
+```shell
+simpipe sweep prog --param 'mem.l1d.prefetcher={"kind":"none"},{"kind":"stride","degree":4,"table":64}' -- 1000
+```
+
 ## simpipe exec
 
 Run a program functionally, with no timing model, and report the host speed. Useful to check that a binary runs at all, and to measure its instruction count.
@@ -208,7 +218,7 @@ simpipe exec examples/bin/riscv/coremark > /dev/null
 ```
 
 ```output
-[simpipe exec] 3553784 instructions in 0.025s (144.9 MIPS), exit code Some(0)
+[simpipe exec] 3553784 instructions in 0.025s (144.9 MIPS), exit code 0
 ```
 
 ## simpipe trace

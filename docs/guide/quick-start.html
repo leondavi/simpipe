@@ -173,7 +173,7 @@ dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8</code></pre></div>
 <p>The Python package wraps the same engine. Build it into your active Python environment with <a href="https://www.maturin.rs" rel="noopener">maturin</a>:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>python3 -m venv .venv &amp;&amp; source .venv/bin/activate
 pip install maturin
-maturin develop --release</code></pre></div>
+maturin develop</code></pre></div>
 <p>Then compare how much instruction-level parallelism each core extracts from the bundled <code>dep_chain.s</code> demo:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">first.py</span><button class="copy-btn" type="button" aria-label="Copy first.py snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">import</span> simpipe <span class="k">as</span> sp
 

@@ -294,9 +294,23 @@ impl Isa {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SimError {
-    IllegalInstruction { pc: Addr, raw: u64 },
-    Unsupported { pc: Addr, what: String },
-    MemoryFault { pc: Addr, addr: Addr },
+    IllegalInstruction {
+        pc: Addr,
+        raw: u64,
+    },
+    Unsupported {
+        pc: Addr,
+        what: String,
+    },
+    MemoryFault {
+        pc: Addr,
+        addr: Addr,
+    },
+    /// The guest's memory would exceed `sim.max_guest_mem_mb` (`mb`).
+    MemoryLimit {
+        pc: Addr,
+        mb: u64,
+    },
     Load(String),
     Config(String),
     Asm(String),
@@ -311,12 +325,29 @@ impl fmt::Display for SimError {
             }
             SimError::Unsupported { pc, what } => write!(f, "unsupported {what} at pc 0x{pc:x}"),
             SimError::MemoryFault { pc, addr } => {
-                write!(f, "memory fault accessing 0x{addr:x} at pc 0x{pc:x}")
+                write!(f, "memory fault: access to unmapped address 0x{addr:x} at pc 0x{pc:x}")
             }
+            SimError::MemoryLimit { pc, mb } => write!(
+                f,
+                "guest memory limit of {mb} MiB exceeded at pc 0x{pc:x}; raise it with -s sim.max_guest_mem_mb=N (0 = no limit)"
+            ),
             SimError::Load(s) => write!(f, "load error: {s}"),
             SimError::Config(s) => write!(f, "config error: {s}"),
             SimError::Asm(s) => write!(f, "assembler error: {s}"),
             SimError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+impl SimError {
+    /// The pc of the instruction the error is about, when it names one.
+    pub fn pc(&self) -> Option<Addr> {
+        match self {
+            SimError::IllegalInstruction { pc, .. }
+            | SimError::Unsupported { pc, .. }
+            | SimError::MemoryFault { pc, .. }
+            | SimError::MemoryLimit { pc, .. } => Some(*pc),
+            _ => None,
         }
     }
 }

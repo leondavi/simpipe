@@ -62,7 +62,7 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s bpred.kind=gshare -s mem.l
 simpipe run prog -s mem.l1d.prefetcher='{"kind":"none"}'
 ```
 
-Set a cache level to `null` to remove it; for example `-s mem.l3=null` gives a two-level hierarchy. A removed level cannot be indexed (`mem.l3.size_kb` then fails), so set the whole object to bring it back.
+Set a cache level to `null` to remove it; for example `-s mem.l3=null` gives a two-level hierarchy. A removed level cannot be indexed (`mem.l3.size_kb` then fails), so set the whole object to bring it back. TOML has no null: in a TOML file write `l3 = false` under `[mem]` (`simpipe config --toml` and Python's `cfg.save("x.toml")` write removed levels that way).
 
 ### In a file
 

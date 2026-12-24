@@ -8,4 +8,4 @@ pub mod guest;
 
 pub use cache::{AccessKind, Cache, CacheConfig, CacheStats, MemSystem, PhysAlloc, Prefetcher, Replacement, WriteMiss};
 pub use dram::{Dram, DramConfig, DramMapping, DramScheduler, DramStats, PagePolicy};
-pub use guest::GuestMemory;
+pub use guest::{GuestMemory, MemFault};

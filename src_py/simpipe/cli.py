@@ -113,6 +113,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         sim = Simulator(a.program, _config(a), args=[Path(a.program).name, *prog_args])
         st = sim.run()
         sys.stdout.write(sim.output)
+        sys.stdout.flush()  # program output comes before the report, also through a pipe
         sys.stderr.write(sim.report())
         if a.json:
             with open(a.json, "w") as f:
@@ -121,7 +122,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     if a.cmd == "exec":
         n, code, out = execute(a.program)
         sys.stdout.write(out)
-        print(f"[{n} instructions, exit code {code}]", file=sys.stderr)
+        sys.stdout.flush()
+        print(f"[{n} instructions, exit code {'none' if code is None else code}]", file=sys.stderr)
         return int(code or 0) & 0xFF
     if a.cmd == "trace":
         st = run_trace(a.path, _config(a))

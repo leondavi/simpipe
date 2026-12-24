@@ -368,6 +368,7 @@ impl Simulation {
                 let (mut fe, syms) = prog.frontend_io(args, io, cfg.sim.echo_stdout && tid == 0)?;
                 fe.set_hart_id(tid as u64);
                 fe.set_strict_syscalls(cfg.sim.strict_syscalls);
+                fe.set_memory_protection(cfg.sim.strict_memory, cfg.sim.max_guest_mem_mb);
                 if symbols.is_empty() {
                     symbols = syms;
                 }
@@ -563,9 +564,7 @@ impl Simulation {
             for c in self.cores.iter_mut() {
                 for th in c.threads() {
                     if let Some(e) = th.error.take() {
-                        let pc = th.fe.pc();
-                        let n = th.fe.instret();
-                        let msg = format!("{e} (thread {}, after {n} instructions, pc 0x{pc:x})", th.tid);
+                        let msg = thread_error(&e, th);
                         self.error = Some(e);
                         self.stop_reason = Some(format!("error: {msg}"));
                         self.host_elapsed += t0.elapsed().as_secs_f64();
@@ -604,11 +603,32 @@ impl Simulation {
             self.now = next.max(now + 1);
         }
         self.flush_idle();
+        self.host_elapsed += t0.elapsed().as_secs_f64();
         if self.cores.iter().all(|c| c.done()) && self.stop_reason.is_none() {
+            self.finish_untimed()?;
             self.stop_reason = Some("program exited".into());
         }
-        self.host_elapsed += t0.elapsed().as_secs_f64();
         Ok(!self.is_done())
+    }
+
+    /// With `sim.roi_only`, run each program to completion functionally once
+    /// its region of interest has been timed, so that the output and exit
+    /// code are those of the whole program. Host time excludes this part.
+    fn finish_untimed(&mut self) -> SimResult<()> {
+        if !self.cfg.sim.roi_only {
+            return Ok(());
+        }
+        for c in self.cores.iter_mut() {
+            for th in c.threads() {
+                if let Err(e) = th.finish_untimed() {
+                    let msg = thread_error(&e, th);
+                    self.error = Some(e);
+                    self.stop_reason = Some(format!("error: {msg}"));
+                    return Err(SimError::Other(msg));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Account the idle cycles of cores that skipped up to `self.now`.
@@ -936,6 +956,16 @@ impl Simulation {
     /// Current PC of a hardware thread.
     pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
         self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
+    }
+}
+
+/// A thread's error with where it happened. Errors that name their own pc
+/// (illegal or unsupported instructions, memory faults) are not given it twice.
+fn thread_error(e: &SimError, th: &ThreadCtx) -> String {
+    let n = th.fe.instret();
+    match e.pc() {
+        Some(_) => format!("{e} (thread {}, after {n} instructions)", th.tid),
+        None => format!("{e} (thread {}, after {n} instructions, pc 0x{:x})", th.tid, th.fe.pc()),
     }
 }
 

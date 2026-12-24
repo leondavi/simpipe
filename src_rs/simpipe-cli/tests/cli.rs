@@ -136,3 +136,113 @@ fn sweep_reports_multicore_miss_rates_and_quotes_errors() {
     }
     assert_eq!(rows, 4);
 }
+
+#[test]
+fn roi_only_keeps_the_output_and_exit_code_after_the_region() {
+    let dir = scratch("roi");
+    let prog = write(
+        &dir,
+        "roi.s",
+        ".data\npre: .ascii \"before\\n\"\npost: .ascii \"after\\n\"\n.text\n_start:\n  li a0, 1\n  la a1, pre\n  \
+         li a2, 7\n  li a7, 64\n  ecall\n  li a0, 1\n  li a7, 0x5150\n  ecall\n  li t0, 100\nloop:\n  addi t0, t0, -1\n  \
+         bnez t0, loop\n  li a0, 0\n  li a7, 0x5150\n  ecall\n  li a0, 1\n  la a1, post\n  li a2, 6\n  li a7, 64\n  \
+         ecall\n  li a0, 3\n  li a7, 93\n  ecall\n",
+    );
+    let out = simpipe(&["run", &prog, "-s", "sim.roi_only=true"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "before\nafter\n");
+    let report = String::from_utf8_lossy(&out.stderr);
+    assert!(report.contains("stop reason   : program exited") && report.contains("exit code     : 3"), "{report}");
+    // `exec` prints the exit code as a number.
+    let out = simpipe(&["exec", &prog]);
+    let msg = String::from_utf8_lossy(&out.stderr);
+    assert!(msg.trim_end().ends_with("exit code 3"), "{msg}");
+}
+
+/// Writes `n` lines of 50 bytes and exits with 0.
+fn many_lines(n: u32) -> String {
+    format!(
+        ".data\nmsg: .ascii \"line line line line line line line line line line\\n\"\n.text\n_start:\n  li s0, {n}\n\
+         1:\n  li a0, 1\n  la a1, msg\n  li a2, 50\n  li a7, 64\n  ecall\n  addi s0, s0, -1\n  bnez s0, 1b\n  li a0, 0\n  \
+         li a7, 93\n  ecall\n"
+    )
+}
+
+#[test]
+fn a_closed_output_pipe_is_not_an_error() {
+    use std::io::Read;
+    use std::process::Stdio;
+    let dir = scratch("pipe");
+    let prog = write(&dir, "many.s", &many_lines(40_000));
+    let json = dir.join("st.json");
+    let coremark = repo("examples/bin/x86/coremark");
+    let runs: [Vec<&str>; 3] = [
+        vec!["exec", &prog],
+        vec!["run", &prog, "-p", "ooo-small", "--json", json.to_str().unwrap()],
+        vec!["disasm", &coremark, "-n", "200000"],
+    ];
+    for args in runs {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_simpipe"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Read a little, then close the pipe like `| head -1`.
+        let mut first = [0u8; 16];
+        child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("panicked") && !err.contains("Broken pipe"), "{args:?}: {err}");
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {err}");
+    }
+    // The run still finished and wrote its statistics.
+    assert!(std::fs::read_to_string(&json).unwrap().contains("\"stop_reason\": \"program exited\""));
+}
+
+#[test]
+fn program_output_comes_before_the_report_through_a_pipe() {
+    let dir = scratch("order");
+    let prog = write(&dir, "many.s", &many_lines(3000));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(format!("'{}' run '{prog}' -p ooo-small 2>&1 | cat", env!("CARGO_BIN_EXE_simpipe")))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let report = text.find("simpipe report").expect("report");
+    assert_eq!(text[..report].lines().filter(|l| l.starts_with("line")).count(), 3000, "all output before the report");
+}
+
+#[test]
+fn sweep_values_may_be_json_and_programs_get_arguments() {
+    let dir = scratch("sweep-json");
+    // Exits with 0 when given exactly one argument, else hits an illegal
+    // instruction (an error in the CSV).
+    let prog = write(&dir, "argc.s", ".text\n_start:\n  ld t0, 0(sp)\n  li t1, 2\n  bne t0, t1, bad\n  li a0, 0\n  li a7, 93\n  ecall\nbad:\n  .word 0\n");
+    let pf = r#"mem.l1d.prefetcher={"kind":"none"},{"kind":"stride","degree":2,"table":16}"#;
+    let run = |extra: &[&str]| {
+        let mut args = vec!["sweep", prog.as_str(), "-p", "ooo-small", "--param", pf, "-j", "2"];
+        args.extend_from_slice(extra);
+        let out = simpipe(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let csv = run(&["--", "one"]);
+    let rows: Vec<&str> = csv.lines().skip(1).collect();
+    assert_eq!(rows.len(), 2, "{csv}");
+    assert!(rows[0].starts_with(r#""{""kind"":""none""}","#), "{csv}");
+    assert!(rows.iter().all(|r| r.ends_with(',')), "no errors: {csv}");
+    let csv = run(&[]);
+    assert!(csv.lines().skip(1).all(|r| r.contains("illegal instruction")), "{csv}");
+}
+
+#[test]
+fn version_names_the_revision_unless_it_is_a_release() {
+    let out = simpipe(&["--version"]);
+    let v = String::from_utf8(out.stdout).unwrap();
+    let v = v.trim_end();
+    assert_eq!(v, format!("simpipe {}", simpipe_core::meta::LONG_VERSION));
+    let rest = v.strip_prefix(&format!("simpipe {}", env!("CARGO_PKG_VERSION"))).unwrap();
+    assert!(rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')') && rest.len() >= 10), "{v}");
+}

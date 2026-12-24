@@ -65,6 +65,12 @@ class Config:
             except ModuleNotFoundError:  # pragma: no cover
                 import tomli as tomllib  # type: ignore[no-redef]
             data = tomllib.loads(text)
+            # TOML has no null: a removed cache level is written `false`.
+            mem = data.get("mem")
+            if isinstance(mem, dict):
+                for level in ("l2", "l3"):
+                    if mem.get(level) is False:
+                        mem[level] = None
         else:
             data = json.loads(text)
         return cls.from_dict(data)
@@ -131,8 +137,17 @@ class Config:
     def to_json(self, indent: int | None = 2) -> str:
         return json.dumps(self._tree, indent=indent)
 
+    def to_toml(self) -> str:
+        """The configuration as TOML (a removed cache level is written
+        ``l3 = false``, since TOML has no null; :meth:`from_file` and
+        ``simpipe -c`` read it back as removed)."""
+        return _core.config_to_toml(self.to_json(indent=None))
+
     def save(self, path: PathLike) -> None:
-        Path(path).write_text(self.to_json())
+        """Write the configuration to ``path``: TOML for a ``.toml`` file,
+        JSON otherwise. :meth:`from_file` and ``simpipe -c`` read both."""
+        p = Path(path)
+        p.write_text(self.to_toml() if p.suffix == ".toml" else self.to_json() + "\n")
 
     def keys(self, prefix: str = "") -> Iterator[str]:
         """Iterate all leaf paths (optionally under ``prefix``)."""
@@ -170,6 +185,28 @@ class GpuConfig(Config):
         for k, v in overrides.items():
             cfg.set(k.replace("__", "."), v)
         return cfg
+
+    @classmethod
+    def from_dict(cls, partial: Dict[str, Any]) -> "GpuConfig":  # type: ignore[override]
+        """Merge a partial tree (optionally containing ``"preset"``, default
+        ``edu-small``) over a GPU preset."""
+        partial = dict(partial)
+        tree = json.loads(_core.gpu_preset_config(partial.pop("preset", "edu-small")))
+
+        def merge(dst: Dict[str, Any], src: Dict[str, Any], at: str) -> None:
+            for k, v in src.items():
+                if k not in dst:
+                    raise KeyError(f"unknown GPU config key `{at}{k}`; valid: {sorted(dst)}")
+                if isinstance(v, dict) and isinstance(dst[k], dict):
+                    merge(dst[k], v, f"{at}{k}.")
+                else:
+                    dst[k] = v
+
+        merge(tree, partial, "")
+        return cls(tree).validate()
+
+    def to_toml(self) -> str:
+        return _core.gpu_config_to_toml(self.to_json(indent=None))
 
     def validate(self) -> "GpuConfig":
         _core.Gpu(self.to_json())  # constructing validates

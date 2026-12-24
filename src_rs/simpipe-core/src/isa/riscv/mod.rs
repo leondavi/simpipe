@@ -979,12 +979,16 @@ impl Frontend for RiscvFrontend {
         let pc = self.pc;
         let e = self.fetch_entry(pc);
         if e.inst.op == Op::Illegal {
+            self.mem.take_fault();
             if let Some(addr) = self.fetch_fault.take() {
                 return Err(SimError::MemoryFault { pc, addr });
             }
             return Err(SimError::IllegalInstruction { pc, raw: e.inst.raw as u64 });
         }
         let (npc, addr, taken) = self.exec(&e.inst, pc)?;
+        if self.mem.has_fault() {
+            return Err(self.mem.fault_error(pc));
+        }
         let i = &e.inst;
         let mut u = MicroOp {
             pc,
@@ -1027,7 +1031,9 @@ impl Frontend for RiscvFrontend {
         self.instret
     }
     fn disasm(&mut self, pc: Addr) -> (String, u8) {
-        let word = self.mem.read_u32(pc);
+        let mut w = [0u8; 4];
+        self.mem.peek_bytes(pc, &mut w);
+        let word = u32::from_le_bytes(w);
         let inst = decode(word);
         (disasm::disasm(&inst, pc), inst.len)
     }

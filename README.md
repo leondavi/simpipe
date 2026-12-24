@@ -85,7 +85,7 @@ cargo run --release -p simpipe-ui
 Python:
 
 ```bash
-pip install maturin && maturin develop --release   # builds the engine into the `simpipe` package
+pip install maturin && maturin develop   # builds the optimized engine into the `simpipe` package
 ```
 
 ```python
@@ -356,7 +356,7 @@ The GPU suite checks:
 To run everything:
 
 ```bash
-cargo test --workspace --release && maturin develop --release && pytest
+cargo test --workspace --release && maturin develop && pytest
 ```
 
 ## Teaching with simpipe

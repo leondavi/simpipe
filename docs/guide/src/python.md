@@ -11,12 +11,12 @@ The package is built from the repository with [maturin](https://www.maturin.rs),
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
 pip install maturin
-maturin develop --release              # builds and installs `simpipe` into the venv
+maturin develop                        # builds the optimized engine and installs `simpipe` into the venv
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
 
-Python 3.9 or newer is required. Re-run `maturin develop --release` after pulling new changes.
+Python 3.9 or newer is required. Re-run `maturin develop` after pulling new changes. Plain `maturin develop` already builds the engine optimized (the `release-py` profile set in `pyproject.toml`), so `--release` is not needed.
 
 ## A one-liner
 
@@ -73,7 +73,8 @@ KeyError: "unknown config key `rob_sz` in `ooo.rob_sz`; valid: ['commit_width', 
 | `cfg.copy()` | Independent copy |
 | `cfg.validate()` | Validate with the engine now (raises `ValueError`) |
 | `cfg.keys(prefix="")` | Iterate leaf paths |
-| `cfg.to_dict()`, `cfg.to_json()`, `cfg.save(path)` | Export |
+| `cfg.to_dict()`, `cfg.to_json()`, `cfg.to_toml()` | Export |
+| `cfg.save(path)` | Write a TOML file for a `.toml` path, JSON otherwise; `Config.from_file` and `simpipe -c` read both back |
 | `sp.presets()`, `sp.gpu_presets()` | List presets |
 
 Type and range errors are caught by the engine when the simulation is built, or earlier if you call `cfg.validate()`.
@@ -216,6 +217,7 @@ rows = sp.sweep("examples/riscv/dep_chain.s", "ooo-medium",
 | `jobs` | Threads (default: one per CPU, at most one per point) |
 | `keep_stats` | Also store the full `Stats` in each row under `"stats"` |
 | `args` | Program arguments (full argv) |
+| `stdin`, `env`, `files` | Program inputs given to every run, as for `sp.run` (host files are read once) |
 | `on_result` | Callback called with each finished row, for progress bars |
 
 `sp.compare(program, {"name": config, ...})` runs one program on several named configurations, and `sp.grid(params)` returns the list of points without running anything.

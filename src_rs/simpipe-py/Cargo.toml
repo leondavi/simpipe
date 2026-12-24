@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 simpipe-core = { path = "../simpipe-core" }
 serde_json.workspace = true
+toml.workspace = true
 pyo3 = { version = "0.30", features = ["abi3-py39"] }
 
 [features]

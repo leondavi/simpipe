@@ -13,6 +13,7 @@ from __future__ import annotations
 import itertools
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 from .config import Config
@@ -57,6 +58,9 @@ def sweep(
     keep_stats: bool = False,
     args: Sequence[str] = (),
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
+    stdin: Union[bytes, str, None] = None,
+    env: Union[Dict[str, str], Sequence[str], None] = None,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
 ) -> List[Dict[str, Any]]:
     """Run ``program`` for every parameter point and collect metrics.
 
@@ -64,18 +68,22 @@ def sweep(
     explicit list of ``{"path": value}`` points. Each row contains the
     parameters, the requested metrics (default: cycles, insts, IPC, branch
     MPKI, L1D/L2 miss rates), ``error`` (if the run failed) and optionally the
-    full ``stats``.
+    full ``stats``. ``args``, ``stdin``, ``env`` and ``files`` are given to
+    every run, as in :func:`simpipe.run`.
     """
     points = grid(params) if isinstance(params, Mapping) else [dict(p) for p in params]
     base = config if isinstance(config, Config) else Config.preset(config) if isinstance(config, str) else Config.from_dict(config or {})
     metrics = dict(metrics or DEFAULT_METRICS)
     jobs = jobs or min(len(points), os.cpu_count() or 4) or 1
+    # Host files are read once, not once per point.
+    if files is not None:
+        files = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else Path(v).read_bytes() for g, v in files.items()}
 
     def one(point: Dict[str, Any]) -> Dict[str, Any]:
         row: Dict[str, Any] = dict(point)
         try:
             cfg = base.copy().update(point)
-            st = Simulator(program, cfg, args).run()
+            st = Simulator(program, cfg, args, stdin=stdin, env=env, files=files).run()
             for name, m in metrics.items():
                 row[name] = _metric(st, m)
             row["error"] = None

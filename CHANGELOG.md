@@ -20,6 +20,57 @@
   ...), Python attribute names, the `--grid`/`--block` flags and the `.simt`
   syntax (`%warpid`, `%warpsize`, `%ctaid`, `%ntid`, `.shared`, `ld.shared`, ...).
 
+### Fixes
+- `sim.roi_only`: after the region of interest the program now runs to its
+  end, untimed, so the output printed after `simpipe_roi(0)` appears and the
+  exit code is the program's (the run used to stop at the marker, report exit
+  code 0 and drop the rest of the output). The statistics still cover only the
+  region, and the host speed only its simulation.
+- Python `Config.save()` writes TOML for a `.toml` path (JSON otherwise), so
+  `save("x.toml")` and `Config.from_file("x.toml")` round-trip. New
+  `Config.to_toml()`.
+- TOML configurations keep removed cache levels: `simpipe config --toml` writes
+  `l2 = false` / `l3 = false` (TOML has no null) and every TOML reader takes
+  them as removed. A removed level used to vanish from the file and come back
+  from the preset it was merged over.
+- `simpipe sweep --param` no longer splits values at commas inside JSON, so
+  objects such as prefetchers can be swept:
+  `--param 'mem.l1d.prefetcher={"kind":"none"},{"kind":"stride","degree":4,"table":64}'`.
+- `simpipe sweep` accepts program arguments after `--` and `--stdin`, `--env`,
+  `--file` and `--mount`, as `run` does; Python `sp.sweep` takes `stdin=`,
+  `env=` and `files=`.
+- `maturin develop --release` produces an extension that imports on macOS:
+  the Python extension is never stripped, which corrupted it ("mis-aligned
+  LINKEDIT string pool"). The docs now use plain `maturin develop`, which was
+  already optimized.
+- Piping output into a command that stops reading early (`| head`) no longer
+  panics with "failed printing to stdout: Broken pipe", for every subcommand;
+  the run finishes and still writes its files.
+- Program output is flushed before simpipe's messages, so it comes first also
+  through a pipe; `simpipe-py run` printed the report first when stdout was
+  piped.
+- `simpipe exec` prints `exit code 0` instead of `exit code Some(0)` (and
+  `none` when the program did not exit).
+- Errors that name their instruction (unsupported or illegal instructions,
+  memory faults) no longer repeat its pc.
+
+### Guest memory protection
+- New `sim.strict_memory` (default off): stop with an error naming the pc and
+  address at a load or store to a page the program never mapped (outside its
+  ELF segments, stack, heap and mmaps), such as a null pointer. Off, such
+  loads read zero as before. Every bundled benchmark runs with it on; bundled
+  assembly examples that use fixed addresses (`pointer_chase.s`, `mlp.s`) need
+  it off, hence the default.
+- New `sim.max_guest_mem_mb` (default 8192, 0 = no limit): a program whose
+  written memory exceeds the limit stops with an error instead of exhausting
+  the host's memory. `simpipe exec` and Python's `execute` apply the default.
+
+### Version
+- `simpipe --version` adds the short source revision, and `-dirty` for
+  uncommitted changes, when built from a git checkout that is not exactly the
+  release tag: `simpipe 0.1.1 (414d517)`. A release build prints
+  `simpipe 0.1.1`. `simpipe.__version__` stays the package version.
+
 ## v0.1.1 (2026-12-24)
 
 ### Results and statistics

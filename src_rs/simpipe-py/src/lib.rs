@@ -262,6 +262,21 @@ fn normalize_config(json: &str) -> PyResult<String> {
     Ok(c.to_json())
 }
 
+/// A complete CPU configuration (JSON) as TOML, in the form the TOML
+/// readers accept (removed cache levels as `false`).
+#[pyfunction]
+fn config_to_toml(json: &str) -> PyResult<String> {
+    Ok(parse_cfg(json)?.to_toml())
+}
+
+/// A GPU configuration (JSON) as TOML.
+#[pyfunction]
+fn gpu_config_to_toml(json: &str) -> PyResult<String> {
+    let c: gpu::GpuConfig =
+        serde_json::from_str(json).map_err(|e| PyValueError::new_err(format!("GPU configuration: {e}")))?;
+    toml::to_string_pretty(&c).map_err(|e| PyValueError::new_err(format!("GPU configuration: {e}")))
+}
+
 #[pyfunction]
 fn gpu_presets() -> Vec<String> {
     gpu::PRESETS.iter().map(|s| s.to_string()).collect()
@@ -435,6 +450,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(presets, m)?)?;
     m.add_function(wrap_pyfunction!(preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_config, m)?)?;
+    m.add_function(wrap_pyfunction!(config_to_toml, m)?)?;
+    m.add_function(wrap_pyfunction!(gpu_config_to_toml, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_presets, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;

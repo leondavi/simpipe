@@ -81,6 +81,14 @@ pub trait Frontend: Send {
     /// returning -ENOSYS to the program.
     fn set_strict_syscalls(&mut self, _on: bool) {}
 
+    /// Guest memory protection: fault on accesses to never-mapped pages
+    /// (`strict`) and limit the allocated memory to `max_mb` MiB (0 = none).
+    fn set_memory_protection(&mut self, strict: bool, max_mb: u64) {
+        let m = self.memory();
+        m.set_strict(strict);
+        m.set_max_pages(usize::try_from(max_mb.saturating_mul(256)).unwrap_or(usize::MAX));
+    }
+
     /// Region-of-interest markers seen so far: (instret, begin?).
     fn roi_events(&self) -> &[(u64, bool)] {
         &[]
