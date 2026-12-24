@@ -59,7 +59,7 @@ When simpipe itself fails (a bad option, a missing file, an invalid configuratio
 A misspelled key is rejected with the list of valid keys at that level:
 
 ```output
-simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, sq_size, store_buffer, store_drain_width, store_forward_latency)
+simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, macro_fusion, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, sq_size, store_buffer, store_drain_width, store_forward_latency)
 ```
 
 Options are applied in order: preset or file first, then each `-s`, then the stop and warm-up options. The [configuration reference](configuration.html) lists every key.
@@ -84,6 +84,8 @@ simpipe run [OPTIONS] <PROGRAM> [-- <ARGS>...]
 | `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` (not with `--kanata` or `--profile`) |
 | `--stdin FILE` | Bytes the program reads from standard input (default: none, reads return end of file) |
 | `--env KEY=VALUE` | Add or replace a guest environment entry. Repeatable. The default environment is `PATH=/usr/bin:/bin HOME=/ LANG=C` on every host |
+| `--file GUEST=HOST` | Let the program open the host file `HOST` read-only at the path `GUEST`. Repeatable. The contents are read once, before the run (see [guest files](running-programs.html#guest-files)) |
+| `--mount GUEST=HOST` | Let the program open every file under the host directory `HOST`, recursively and read-only, under the guest directory `GUEST`. Repeatable |
 | `-- ARGS...` | Arguments passed to the program |
 
 The program sees its file name, without directories, as `argv[0]`, so results do not depend on where the program lives or which directory simpipe runs from.
@@ -105,7 +107,7 @@ simpipe run examples/riscv/dep_chain.s --profile 4 -q
 ```
 
 ```output
-ooo-medium: cycles=22148 insts=40005 ipc=1.8063 kips=1851
+ooo-medium: cycles=22198 insts=40005 ipc=1.8022 kips=12377
 --- hottest PCs (commit count, head-stall cycles)
      0x10004       2000          1  chain+0x0                    addi a0, a0, 1
      0x10020       2000          0  chain+0x1c                   addi a0, a0, 1
@@ -122,7 +124,7 @@ simpipe run examples/riscv/dep_chain.s --kanata dep.kanata --pipeview 2000 -q
 ```
 
 ```output
-ooo-medium: cycles=22148 insts=40005 ipc=1.8063 kips=4056
+ooo-medium: cycles=22198 insts=40005 ipc=1.8022 kips=10705
 pipeline log written to dep.kanata (open with Konata)
 ```
 
@@ -142,12 +144,11 @@ simpipe run examples/riscv/build/kernels --sample 10000:200000
 
 ```output title="report (stderr)"
 sampled simulation: 177 units of 10000 insts (after 5000 detailed warm-up insts) every 200000 insts
-  estimated IPC 1.3068 (CPI 0.7652 ± 0.1215 at 95%, ±15.87%)
-  estimated cycles 26991286 for 35272707 instructions (1759132 measured), host 2.14s
-warning: unimplemented syscalls returned -ENOSYS: 123 (x1) (stop instead with -s sim.strict_syscalls=true)
+  estimated IPC 1.2871 (CPI 0.7770 ± 0.1212 at 95%, ±15.59%)
+  estimated cycles 27406072 for 35273087 instructions (1758633 measured), host 1.29s
 ```
 
-On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.3068 against 1.3089 for the full detailed run, in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
+On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.2871 against 1.2896 for the full detailed run, in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
 
 ## simpipe sweep
 
@@ -170,15 +171,15 @@ simpipe sweep examples/riscv/mlp.s --param ooo.rob_size=64,256 --param mem.l1d.m
 
 ```output title="mlp.csv"
 ooo.rob_size,mem.l1d.mshrs,cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error
-64,1,4351587,180026,0.04137,0.011,0.99940,0.99350,4544,
-64,4,1130600,180026,0.15923,0.011,0.99940,0.99350,6609,
-64,16,708311,180026,0.25416,0.011,0.99940,0.99350,4850,
-256,1,4351587,180026,0.04137,0.011,0.99940,0.99350,3871,
-256,4,1130600,180026,0.15923,0.011,0.99940,0.99350,3887,
-256,16,473630,180026,0.38010,0.011,0.99940,0.99350,2970,
+64,1,3856857,180026,0.04668,0.050,0.99940,0.99465,5372,
+64,4,1084079,180026,0.16606,0.050,0.99940,0.99465,5447,
+64,16,713998,180026,0.25214,0.050,0.99940,0.99465,5431,
+256,1,3856857,180026,0.04668,0.083,0.99940,0.99465,4192,
+256,4,1084079,180026,0.16606,0.083,0.99940,0.99465,3827,
+256,16,492745,180026,0.36535,0.083,0.99940,0.99465,4932,
 ```
 
-The columns are the swept parameters followed by cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates, host speed in KIPS and an error message (empty when the run succeeded). Instructions and miss rates are computed over all cores. With a single L1D MSHR every miss is serialized; 16 MSHRs let the core overlap misses and run 6.1 times faster with a 64-entry ROB and 9.2 times faster with a 256-entry ROB.
+The columns are the swept parameters followed by cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates, host speed in KIPS and an error message (empty when the run succeeded). Instructions and miss rates are computed over all cores. With a single L1D MSHR every miss is serialized; 16 MSHRs let the core overlap misses and run 5.4 times faster with a 64-entry ROB and 7.8 times faster with a 256-entry ROB.
 
 With more than one program, every program runs at every point and the CSV starts with a `program` column (the path as given):
 
@@ -188,10 +189,10 @@ simpipe sweep examples/riscv/dep_chain.s examples/riscv/branchy.s --param bpred.
 
 ```output
 program,bpred.kind,cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,error
-examples/riscv/dep_chain.s,gshare,22338,40005,1.79089,0.825,0.00000,1.00000,4650,
-examples/riscv/dep_chain.s,tage,22148,40005,1.80626,0.100,0.00000,1.00000,4290,
-examples/riscv/branchy.s,gshare,81621,90510,1.10891,30.649,0.00000,1.00000,11119,
-examples/riscv/branchy.s,tage,79157,90510,1.14342,27.610,0.00000,1.00000,6533,
+examples/riscv/dep_chain.s,gshare,22371,40005,1.78825,0.825,0.00000,1.00000,11145,
+examples/riscv/dep_chain.s,tage,22198,40005,1.80219,0.250,0.00000,1.00000,10735,
+examples/riscv/branchy.s,gshare,84394,90510,1.07247,30.649,0.00000,1.00000,11802,
+examples/riscv/branchy.s,tage,81656,90510,1.10843,27.610,0.00000,1.00000,10685,
 ```
 
 ## simpipe exec
@@ -199,7 +200,7 @@ examples/riscv/branchy.s,tage,79157,90510,1.14342,27.610,0.00000,1.00000,6533,
 Run a program functionally, with no timing model, and report the host speed. Useful to check that a binary runs at all, and to measure its instruction count.
 
 ```text
-simpipe exec [--max-insts N] [--stdin FILE] [--env KEY=VALUE] <PROGRAM> [-- <ARGS>...]
+simpipe exec [--max-insts N] [--stdin FILE] [--env KEY=VALUE] [--file GUEST=HOST] [--mount GUEST=HOST] <PROGRAM> [-- <ARGS>...]
 ```
 
 ```shell
@@ -207,7 +208,7 @@ simpipe exec examples/bin/riscv/coremark > /dev/null
 ```
 
 ```output
-[simpipe exec] 3553404 instructions in 0.027s (132.9 MIPS), exit code Some(0)
+[simpipe exec] 3553784 instructions in 0.025s (144.9 MIPS), exit code Some(0)
 ```
 
 ## simpipe trace
@@ -291,11 +292,11 @@ simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
 
 ```output
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 1002  warp-insts 608  IPC 0.607  SIMD eff 100.0%
-occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+cycles 998  warp-insts 608  IPC 0.609  SIMD eff 100.0%
+occupancy achieved 22.4% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 7.6% scoreboard 2.6% memory 60.3% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
+issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]

@@ -29,7 +29,7 @@ Link the object into a static executable first. x86-64 relocatable objects (`.o`
 
 The program uses an instruction simpipe does not implement.
 
-- **x86-64:** x87, AVX/VEX, SSE3 and later are not supported. Compile for the baseline x86-64 ISA, for example `-march=x86-64 -mno-avx`, and avoid `long double`.
+- **x86-64:** AVX/VEX, SSE3 and later, MMX and the x87 transcendental instructions (`fsin`, `fyl2x`, `f2xm1` and others) are not supported; the rest of the x87 FPU, including `long double` arithmetic, works. Compile for the baseline x86-64 ISA, for example `-march=x86-64 -mno-avx`, and avoid `long double` math functions such as `expl`, `logl` and `powl`.
 - **RISC-V:** simpipe implements RV64GC plus Zba, Zbb and Zicond. Vector (V) and other extensions are not supported; zig's default `riscv64-linux-musl` target produces compatible code.
 
 `simpipe disasm prog --addr 0x...` shows the instructions around the reported PC.
@@ -44,7 +44,7 @@ The timing model stopped making progress, which should not happen with a valid c
 
 ### Can my program read files?
 
-No. To keep every run bit-for-bit reproducible, the emulated Linux environment opens no host files, and time is derived from the instruction count. Embed input data in the program (or generate it), take parameters from the command line (`-- args`), and write results to stdout.
+Yes, read-only, the files you list. `--file GUEST=HOST` makes one host file visible at a guest path and `--mount GUEST=HOST` a whole directory (Python: `files=`). simpipe reads them once, before the run, so every run stays bit-for-bit reproducible; time is derived from the instruction count. `/dev/null`, `/dev/zero` and a deterministic `/dev/urandom` are always available, and `--stdin FILE` supplies standard input. Programs cannot create or write files: write results to stdout. See [guest files](running-programs.html#guest-files).
 
 ### Does simpipe run multithreaded (pthreads) programs?
 

@@ -9,7 +9,7 @@ lede: A simulator is only useful if you know how far to trust it. simpipe's accu
 simpipe is validated at three levels.
 
 {.steps}
-1. **Functional correctness.** The frontends execute programs exactly. Compiled C programs (musl libc, `printf`, `qsort`, libm, SSE2 doubles, CRC, sorting, matrix multiplication) must produce byte-identical output and exit codes to native execution. CoreMark, Dhrystone and the 17 Embench-IoT programs pass their own self-checks on both ISAs. Every timing configuration must commit exactly the functional instruction count.
+1. **Functional correctness.** The frontends execute programs exactly. Compiled C programs (musl libc, `printf`, `qsort`, libm, SSE2 doubles, x87 `long double`, CRC, sorting, matrix multiplication) must produce byte-identical output and exit codes to native execution. CoreMark, Dhrystone and the 17 Embench-IoT programs pass their own self-checks on both ISAs. Every timing configuration must commit exactly the functional instruction count.
 2. **Timing against first principles.** Microbenchmarks in `src_rs/simpipe-core/tests/timing_validation.rs` have throughput derived by hand from each configuration (widths, latencies, unit counts, cache and DRAM timings). The models must match within a stated tolerance.
 3. **Behaviour.** Directional effects that every architect expects are tested: random branches mispredict about half the time, more MSHRs give more memory-level parallelism, multithreading hides dependency stalls, sampling agrees with full detail.
 
@@ -60,15 +60,15 @@ The GPU suite checks closed-form results:
 
 ## Sampling accuracy
 
-SMARTS-style sampling measures short units in detail with functionally warmed caches and predictors in between; each unit is preceded by 5,000 instructions of detailed, unmeasured warm-up that refills the pipeline. On the bundled kernel suite (35 million instructions), sampling 10,000-instruction units every 200,000 instructions estimates an IPC of 1.3068, against 1.3089 for the full detailed run (0.2% low). The reported 95% confidence interval (plus or minus 15.9% of CPI here) is a conservative statistical bound driven by strong program phases; take more units to tighten it.
+SMARTS-style sampling measures short units in detail with functionally warmed caches and predictors in between; each unit is preceded by 5,000 instructions of detailed, unmeasured warm-up that refills the pipeline. On the bundled kernel suite (35 million instructions), sampling 10,000-instruction units every 200,000 instructions estimates an IPC of 1.2871, against 1.2896 for the full detailed run (0.2% low). The reported 95% confidence interval (plus or minus 15.6% of CPI here) is a conservative statistical bound driven by strong program phases; take more units to tighten it.
 
 ## Determinism
 
-The same binary and configuration always produce the same cycle count, on any host. System calls are emulated deterministically: time is derived from the retired instruction count, `getrandom` uses a fixed seed, and no host files are opened. Caches start cold, and nothing depends on host timing. This makes results reproducible and comparable across machines, and lets course staff publish expected answers.
+The same binary and configuration always produce the same cycle count, on any host. System calls are emulated deterministically: time is derived from the retired instruction count, `getrandom` and `/dev/urandom` use a fixed seed, and the only host files a program can see are those listed with `--file` or `--mount`, read once before the run. Caches start cold, and nothing depends on host timing. This makes results reproducible and comparable across machines, and lets course staff publish expected answers.
 
 ## Speed
 
-On one laptop core, with a release build: about 55 to 80 million instructions per second for functional execution, 4 to 12 million for a detailed 4-wide out-of-order core on compute-bound code, and about 150 million thread-instructions per second on the GPU. Programs that miss in the caches most of the time simulate much more slowly, because every miss, MSHR and DRAM bank is modelled cycle by cycle; use `--max-insts`, `--warmup` with `--fast-forward`, or `--sample` for long memory-bound runs.
+On one core of an Apple M4 laptop, with a release build: about 120 to 150 million instructions per second for functional execution of RISC-V programs and 50 to 60 million for x86-64, 6 to 12 million for a detailed 4-wide out-of-order core (`ooo-medium`) on the bundled benchmarks, and about 130 to 160 million thread-instructions per second for compute-bound GPU kernels on one host thread (`simpipe gpu -t N` simulates the SMs of a large GPU on several threads). Programs that miss in the caches most of the time simulate much more slowly, because every miss, MSHR and DRAM bank is modelled cycle by cycle; use `--max-insts`, `--warmup` with `--fast-forward`, or `--sample` for long memory-bound runs.
 
 ## Limitations
 
@@ -80,8 +80,8 @@ These are deliberate modelling choices. Keep them in mind when you interpret res
 | **Multi-core** | Cores run independent programs. Caches are not coherent, and memory is not shared between cores. Multithreaded programs (pthreads) are not supported |
 | **System** | User-mode Linux emulation only: no operating system, devices, interrupts or virtual memory effects (no TLBs) |
 | **RISC-V floating point** | Arithmetic uses round-to-nearest-even; conversions honour every rounding mode. The inexact flag is set for conversions only |
-| **x86-64** | No x87, AVX/VEX, SSE3 and later, or 0F38/0F3A opcodes. The decode front end (instruction length, micro-op cache) is reduced to width parameters; macro-fusion of a flag-setting instruction with a conditional branch is modelled at rename and commit |
-| **GPU** | Ideal instruction fetch, no constant cache, a classic SIMT stack by default (independent thread scheduling and MIMD execution are optional models, with simplified convergence barriers and collectives), and a single L2 with port contention but no interconnect model. Caches start cold at every launch |
+| **x86-64** | No AVX/VEX, SSE3 and later, or 0F38/0F3A opcodes, and no x87 transcendentals (`fsin`, `fyl2x`, `f2xm1` and others); the rest of the x87 FPU is modelled exactly in 80-bit precision. The decode front end (instruction length, micro-op cache) is reduced to width parameters; macro-fusion of a flag-setting instruction with a conditional branch is modelled at rename and commit |
+| **GPU** | Ideal instruction fetch, no constant cache, a classic SIMT stack by default (independent thread scheduling and MIMD execution are optional models, with simplified convergence barriers and collectives), and a single L2 with port contention but no interconnect model. Caches start cold at every launch unless `warm_caches` is set |
 | **OpenCL** | A subset of OpenCL C 1.2: no `double`, 64-bit integer arithmetic, images or `printf`. See [OpenCL kernels](opencl.html#supported-opencl-c) |
 
 ## How simpipe compares

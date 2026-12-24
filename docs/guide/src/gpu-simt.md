@@ -82,11 +82,11 @@ simpipe gpu examples/gpu/vector_add.simt --grid 4 --block 256 \
 
 ```output
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 1002  warp-insts 608  IPC 0.607  SIMD eff 100.0%
-occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+cycles 998  warp-insts 608  IPC 0.609  SIMD eff 100.0%
+occupancy achieved 22.4% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 7.6% scoreboard 2.6% memory 60.3% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
+issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -174,10 +174,10 @@ simpipe gpu examples/gpu/matmul_tiled.simt --grid 4,4 --block 16,16 \
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
-| `matmul_naive` | 16,384 | 32,768 | 51.2% | 21,614 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,521 |
+| `matmul_naive` | 16,384 | 32,768 | 47.2% | 24,024 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,608 |
 
-Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size the L1 cache rescues the naive version, so the cycle counts are close; the traffic difference is what grows with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
+Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size the L1 cache rescues the naive version, so it takes only 17% more cycles; the traffic difference is what grows with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
 
 ## Barriers
 
@@ -215,11 +215,11 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 
 ```output
 kernel reduce_shared  grid [16, 1, 1] block [256, 1, 1]
-cycles 2471  warp-insts 10928  IPC 4.423  SIMD eff 96.0%
-occupancy achieved 69.9% / theoretical 100.0% (limited by warps, 4 blocks/SM)
+cycles 2470  warp-insts 10928  IPC 4.424  SIMD eff 96.0%
+occupancy achieved 69.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 128/0  transactions 512/0  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 0
-issue slots: issued 55.3% scoreboard 14.2% memory 4.9% pipeline 4.5% mem_throttle 0.0% barrier 8.4% idle 10.9% drained 1.8%
+issue slots: issued 55.3% scoreboard 14.2% memory 4.9% pipeline 4.5% mem_throttle 0.0% barrier 8.4% idle 11.0% drained 1.8%
 
 buffer 0 (u32[4096]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 1 (u32[1]): [4096]
@@ -363,11 +363,11 @@ REDUCED:
     exit
 ```
 
-On the same 4096 values it needs 6,528 warp instructions and 1,891 cycles, against 10,928 instructions and 2,471 cycles for the shared-memory tree, and it uses no barriers at all.
+On the same 4096 values it needs 6,528 warp instructions and 1,909 cycles, against 10,928 instructions and 2,470 cycles for the shared-memory tree, and it uses no barriers at all.
 
 ## Atomics
 
-`atom.global.OP.T d, [addr], b` performs a read-modify-write at the L2 and returns the old value; `OP` is `add`, `min`, `max`, `exch`, `cas`, `and`, `or` or `xor` (`cas` takes a third operand). `atom.shared` does the same on shared memory. Atomics to the same 32-byte sector, from any warp or SM, are serialized, so contention matters. `examples/gpu/histogram_atomic.simt` counts values into bins:
+`atom.global.OP.T d, [addr], b` performs a read-modify-write at the L2 and returns the old value; `OP` is `add`, `min`, `max`, `exch`, `cas`, `and`, `or` or `xor` (`cas` takes a third operand). `atom.shared` does the same on shared memory. Atomics to the same 32-byte sector, from any warp or SM, are serialized, so contention matters (set `atomic_unit = "address"` to serialize only atomics to the same address). `examples/gpu/histogram_atomic.simt` counts values into bins:
 
 ```shell
 simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
@@ -376,8 +376,8 @@ simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
 
 | Bins | Cycles | What happens |
 |---|---|---|
-| 1 | 17,292 | All 32 lanes of every warp hit the same word: 32 serialized passes per atomic |
-| 16 | 1,936 | Two lanes per bin in each warp (two passes), and every warp shares the same two sectors |
+| 1 | 17,294 | All 32 lanes of every warp hit the same word: 32 serialized passes per atomic |
+| 16 | 1,938 | Two lanes per bin in each warp (two passes), and every warp shares the same two sectors |
 | 256 | 1,229 | Neighbouring lanes hit different bins: one pass, little contention |
 
 A common optimization is a per-block histogram in shared memory (`atom.shared.add`), merged into global memory once per block.
@@ -423,8 +423,8 @@ simpipe gpu docs/guide/kernels/strided_copy.simt --grid 16 --block 256 \
 | Stride (words) | Load transactions | Coalescing (loads and stores) | Cycles |
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
-| 2 | 1,024 | 66.7% | 1,406 |
-| 32 | 4,096 | 22.2% | 3,356 |
+| 2 | 1,024 | 66.7% | 1,432 |
+| 32 | 4,096 | 22.2% | 3,328 |
 
 The loads alone go from 4 to 32 sectors per warp at stride 32 (12.5% efficiency); the stores stay coalesced. The fix is almost always in the data layout: store arrays of structures as structures of arrays, or stage a tile through shared memory and read it transposed there.
 

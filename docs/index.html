@@ -135,20 +135,20 @@
 <span class="t-out">stream  1245184</span>
 <span class="t-dim">...</span>
 <span class="t-k">config        :</span> ooo-medium (riscv)
-<span class="t-k">cycles        :</span> <span class="t-n">27882310</span>
-<span class="t-k">instructions  :</span> <span class="t-n">35273044</span>
-<span class="t-k">IPC           :</span> <span class="t-hi">1.2651</span>
+<span class="t-k">cycles        :</span> <span class="t-n">27352580</span>
+<span class="t-k">instructions  :</span> <span class="t-n">35273087</span>
+<span class="t-k">IPC           :</span> <span class="t-hi">1.2896</span>
 <span class="t-dim">--- core 0 [ooo]</span>
-  <span class="t-k">branches</span> 4401394  <span class="t-k">mispredicts</span> 454760  <span class="t-k">MPKI</span> 12.89  <span class="t-k">accuracy</span> 89.67%
-  <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.6%</span>  <span class="td-bad">bad-spec 31.1%</span>  <span class="td-fe">frontend 3.0%</span>  <span class="td-mem">backend-mem 31.1%</span>  <span class="td-core">backend-core 3.2%</span>
-  <span class="t-k">avg ROB occ</span> 77.4  <span class="t-k">IQ occ</span> 35.3  <span class="t-k">avg load latency</span> 10.0  <span class="t-k">store-&gt;load forwards</span> 4506
-<span class="t-k">l1d</span>   accesses    8051725  miss rate  15.77%  MPKI   35.99  mshr-merge 848301  prefetch 99918/85864 useful
-<span class="t-k">l2</span>    accesses     864789  miss rate  26.30%  MPKI    6.45  mshr-merge 92170  prefetch 152705/106470 useful
-<span class="t-k">dram</span>  reads 40447  writes 0  row-hit 98.5%  avg latency 85.4</code></pre>
+  <span class="t-k">branches</span> 4401198  <span class="t-k">mispredicts</span> 455207  <span class="t-k">MPKI</span> 12.91  <span class="t-k">accuracy</span> 89.66%
+  <span class="t-k">top-down:</span> <span class="td-ret">retiring 32.2%</span>  <span class="td-bad">bad-spec 30.6%</span>  <span class="td-fe">frontend 3.1%</span>  <span class="td-mem">backend-mem 30.2%</span>  <span class="td-core">backend-core 3.8%</span>
+  <span class="t-k">avg ROB occ</span> 77.8  <span class="t-k">IQ occ</span> 35.3  <span class="t-k">avg load latency</span> 9.6  <span class="t-k">store-&gt;load forwards</span> 12157
+<span class="t-k">l1d</span>   accesses    8044180  miss rate  15.51%  MPKI   35.37  mshr-merge 818915  prefetch 99492/84527 useful
+<span class="t-k">l2</span>    accesses     772157  miss rate  24.72%  MPKI    5.41  mshr-merge 47962  prefetch 60907/48588 useful
+<span class="t-k">dram</span>  reads 17803  writes 0  row-hit 92.4%  avg latency 100.5</code></pre>
       <div class="term__foot">
         <span class="term__foot-label">Top-down slots</span>
-        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 31.6 percent, bad speculation 31.1 percent, frontend bound 3.0 percent, backend memory 31.1 percent, backend core 3.2 percent">
-          <span class="td-ret" style="--w:31.6"></span><span class="td-bad" style="--w:31.1"></span><span class="td-fe" style="--w:3.0"></span><span class="td-mem" style="--w:31.1"></span><span class="td-core" style="--w:3.2"></span>
+        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 32.2 percent, bad speculation 30.6 percent, frontend bound 3.1 percent, backend memory 30.2 percent, backend core 3.8 percent">
+          <span class="td-ret" style="--w:32.2"></span><span class="td-bad" style="--w:30.6"></span><span class="td-fe" style="--w:3.1"></span><span class="td-mem" style="--w:30.2"></span><span class="td-core" style="--w:3.8"></span>
         </div>
         <ul class="tdlegend" aria-hidden="true">
           <li class="td-ret">retiring</li><li class="td-bad">bad speculation</li><li class="td-fe">frontend</li><li class="td-mem">backend memory</li><li class="td-core">backend core</li>
@@ -163,14 +163,14 @@
 <section class="stats" aria-label="Key numbers">
   <div class="container">
     <dl class="stats__grid">
-      <div class="stat"><dt>RISC-V functional</dt><dd><span class="stat__num">~78</span><span class="stat__unit">MIPS</span></dd></div>
-      <div class="stat"><dt>Detailed 4-wide out&#8209;of&#8209;order</dt><dd><span class="stat__num">4&ndash;12</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>RISC-V functional</dt><dd><span class="stat__num">120&ndash;150</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>Detailed 4-wide out&#8209;of&#8209;order</dt><dd><span class="stat__num">6&ndash;12</span><span class="stat__unit">MIPS</span></dd></div>
       <div class="stat"><dt>GPU thread-instructions</dt><dd><span class="stat__num">~150</span><span class="stat__unit">M/s</span></dd></div>
-      <div class="stat"><dt>SMARTS sampling error, in 1/9 of the time</dt><dd><span class="stat__num">0.2</span><span class="stat__unit">%</span></dd></div>
+      <div class="stat"><dt>SMARTS sampling error, in 1/3 of the time</dt><dd><span class="stat__num">0.2</span><span class="stat__unit">%</span></dd></div>
       <div class="stat"><dt>ISAs: RV64GC, x86-64, SIMT, plus gem5 traces</dt><dd><span class="stat__num">3</span><span class="stat__unit">ISAs</span></dd></div>
       <div class="stat"><dt>CPU and GPU presets, every parameter editable</dt><dd><span class="stat__num">7 + 4</span><span class="stat__unit">presets</span></dd></div>
     </dl>
-    <p class="stats__note">Measured on one laptop core, release build. Architectural results are bit-exact under every timing configuration.</p>
+    <p class="stats__note">Measured on one core of an Apple M4 laptop, release build. Architectural results are bit-exact under every timing configuration.</p>
   </div>
 </section>
 
@@ -244,7 +244,7 @@
         <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
         <h3>Statistical sampling</h3>
         <p>SMARTS-style sampling with functional warming of caches and predictors, reporting CPI with a 95% confidence interval.</p>
-        <ul class="feature__list"><li>About 10&times; faster than full detail</li><li>Under 1% error on the bundled suite</li><li><code>--sample UNIT:INTERVAL</code> or <code>run_sampled()</code></li></ul>
+        <ul class="feature__list"><li>About 3&times; faster than full detail on a 35M-instruction run, more on longer ones</li><li>Under 1% error on the bundled suite</li><li><code>--sample UNIT:INTERVAL</code> or <code>run_sampled()</code></li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
@@ -768,8 +768,8 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <li><h3>Wrong path</h3><p>Wrong-path instructions are not executed. Their cost is fetch blocking until resolution plus the redirect penalty; they do not pollute caches or predictors.</p></li>
       <li><h3>Multi-core</h3><p>Cores run independent programs. Caches are not coherent, and shared memory between cores is not modelled.</p></li>
       <li><h3>RISC-V floating point</h3><p>Arithmetic uses round-to-nearest-even only; conversions honour every rounding mode. The inexact flag is set for conversions only.</p></li>
-      <li><h3>x86-64</h3><p>No x87, AVX/VEX, SSE3+ or 0F38/0F3A opcodes. The decode front end (length, uop cache, macro-fusion) is reduced to width parameters.</p></li>
-      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and a single-ported L2 without interconnect contention.</p></li>
+      <li><h3>x86-64</h3><p>No AVX/VEX, SSE3+ or 0F38/0F3A opcodes, and no x87 transcendentals; the rest of the x87 FPU is exact. The decode front end (length, uop cache) is reduced to width parameters; macro-fusion is modelled at rename and commit.</p></li>
+      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and a single L2 with port contention but no interconnect model.</p></li>
     </ul>
   </div>
 </section>

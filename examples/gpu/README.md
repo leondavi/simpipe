@@ -107,6 +107,8 @@ patterns (`x.to_bits()`).
 * **global**: 32-bit device addresses returned by `Gpu::alloc`. Every access is
   checked: an access outside a live allocation, or a misaligned one, stops the
   launch with an error that names the kernel line, block and thread.
+  Allocations are separated by 256 unmapped guard bytes, so an access just
+  past the end of one buffer is reported instead of landing in the next.
 * **shared**: per-block scratchpad, addresses `0 .. .shared`. Organised in
   `shared_banks` banks of `shared_bank_bytes` bytes.
 * **param**: read-only launch parameters.
@@ -371,8 +373,14 @@ moment it issues. Its effects on time are then modelled:
   whole lines. Loads go through the per-SM L1. Stores go to the shared L2 (the
   L1 is write-through, no-write-allocate); the L2 is write-back and
   *write-validate*, so a store allocates its sector without reading DRAM.
-  Below the L2 sits a banked open-page DRAM model (tRCD/tRP/tCAS/tRAS/tRRD/
-  tFAW, per-channel bandwidth, a write queue). The caches model MSHRs,
+  Below the L2 sits the same DRAM controller as the CPU models: banked
+  channels with tRCD/tRP/tCAS/tRAS/tRRD/tFAW timing and per-channel
+  bandwidth, FR-FCFS-Cap scheduling (row hits are served ahead of an older
+  request to another row, at most `frfcfs_cap` times), all-bank refresh
+  (`t_refi`, `t_rfc`), read/write turnarounds (`t_wtr`, `t_rtw`), a write
+  queue drained in batches, a page policy (`page_policy`: `open`, `closed`
+  or `timeout`, the default) and an address mapping (`mapping`: `linear`,
+  `bank_hash` or `wide`, the default). The caches model MSHRs,
   hit-on-miss merging, port contention and replacement policies (the same
   `MemSystem` the CPU models use).
 * **Memory back-pressure**: each SM has `l1.mshrs` miss registers (one per
@@ -420,7 +428,8 @@ moment it issues. Its effects on time are then modelled:
   in which nothing can change, and SMs without warps are not visited. Their
   statistics are replicated exactly (a test compares every statistic with a
   run that evaluates every warp every cycle), so memory-bound kernels
-  simulate quickly. With several host threads, a cycle is simulated in
+  simulate quickly. With several host threads (`host_threads`, or
+  `simpipe gpu -t N`; 0 chooses automatically), a cycle is simulated in
   parallel only when enough SMs have work in it; results never depend on
   the number of threads.
 * **Caches between launches**: every launch starts with cold caches by
@@ -445,7 +454,7 @@ The statistics include:
 * per execution model: thread IPC, issue-slot utilization, a histogram of
   active lanes per issued instruction, the issue-slot breakdown of every
   scheduler (or MIMD core), ITS reconvergences and yields, MIMD collectives
-  and coalescing-window merges (see *Execution models* below)
+  and coalescing-window merges (see *Execution models* above)
 
 ### Presets
 
@@ -469,7 +478,7 @@ field can be changed from Rust, Python, JSON or TOML.
   not modelled.
 * The default execution model is the classic SIMT stack. Independent thread
   scheduling and MIMD execution are available as alternative models (see
-  *Execution models* below).
+  *Execution models* above).
 * The interconnect between the SMs and the L2 is not modelled beyond L2 port
   contention. The L2 is a single cache with `ports` accesses per cycle, not
   sliced into memory partitions, so partition camping and crossbar
@@ -481,9 +490,10 @@ field can be changed from Rust, Python, JSON or TOML.
 * Stores and atomics do not take L1 miss registers; they are limited by the
   L2 ports. A warp's `exit` and `membar` wait for its stores to be
   acknowledged by the L2.
-* The DRAM serves requests in arrival order per bank (no FR-FCFS reordering
-  of reads), so several strided streams that share banks see more row
-  conflicts than on a real controller.
+* The DRAM controller returns each request's completion time when the
+  request arrives: it books row openings per bank instead of keeping a queue
+  (it is checked against a cycle-by-cycle reference controller in the
+  tests). Refresh is all-bank, and there are no bank groups (one `t_ccd`).
 * There are no register-file bank conflicts or operand collectors, and a
   barrier costs only the issue slots of the `bar.sync` instructions.
 * The L1 is write-through and does not invalidate lines on stores. That only

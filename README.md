@@ -39,9 +39,10 @@ to use. It also lets you see exactly what the machine is doing.
   output and instruction counts are bit-identical under every configuration.
   The timing models are validated against throughput derived by hand from
   each configuration, and were checked by independent accuracy reviews.
-- **Fast.** The Rust engine does 55–80 MIPS functional and 4–12 MIPS for a
-  detailed out-of-order core. SMARTS sampling estimates long runs to within
-  about 1% in a fraction of the time.
+- **Fast.** On one Apple M4 core the Rust engine does about 120–150 MIPS
+  functional on RISC-V (50–60 on x86-64) and 6–12 MIPS for a detailed 4-wide
+  out-of-order core. SMARTS sampling estimates long runs to within about 1%
+  in a fraction of the time.
 - **Built for insight.**
   - Top-down slot accounting and per-instruction cycle profiles.
   - A Konata-compatible pipeline view.
@@ -98,11 +99,11 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 | **In-order core** | The original simpipe design, extended: fine-grained multithreading (RR, EVENT, COARSE, ICOUNT), per-register scoreboard, optional bypassing, superscalar issue, configurable depth and branch resolution |
 | **Branch prediction** | TAGE, tournament, gshare, bimodal, static and perfect; set-associative BTB, return-address stack, path-history indirect predictor |
 | **Memory** | Multi-level caches (LRU, tree-PLRU, SRRIP, random), MSHRs with hit-under-miss, next-line and stride prefetchers with late-prefetch accounting, write-allocate, write-validate or no-allocate policies, private L1/L2 and shared L3 |
-| **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh; open, closed or timeout page policy; hashed channel/bank mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
-| **ISAs** | RISC-V RV64GC + Zba, Zbb, Zicond (built-in assembler and disassembler); x86-64 integer + SSE/SSE2 with micro-op cracking and a stack engine; the open SIMT GPU ISA; legacy gem5 traces |
+| **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh; open, closed or timeout page policy; linear, bank-hash or wide address mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
+| **ISAs** | RISC-V RV64GC + Zba, Zbb, Zicond (built-in assembler and disassembler); x86-64 integer + SSE/SSE2 + x87 with micro-op cracking, a stack engine and macro-fusion; the open SIMT GPU ISA; legacy gem5 traces |
 | **GPU** | SMs with LRR, GTO or two-level warp schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, shared-memory bank conflicts, L2 atomics, barriers, occupancy-driven block dispatch |
 | **Analysis** | Top-down breakdown, dispatch-stall reasons, ROB/IQ occupancy, per-PC cycle profiles, time series, Kanata logs for [Konata](https://github.com/shioyadan/Konata), JSON statistics |
-| **Methodology** | Deterministic Linux user-mode emulation, warm-up, fast-forward, region-of-interest markers, SMARTS statistical sampling with confidence intervals, multi-core multi-programmed runs |
+| **Methodology** | Deterministic Linux user-mode emulation with a read-only guest file system (`--file`, `--mount`), warm-up, fast-forward, region-of-interest markers, SMARTS statistical sampling with confidence intervals, multi-core multi-programmed runs |
 
 ## Example programs
 
@@ -278,28 +279,33 @@ What does not run in parallel, and why:
   parallel with `sweep` instead.
 
 Measured speedups (Apple M4, 4 performance + 6 efficiency cores, on a shared
-machine; wall time, best of 3; "before" is the engine before this work):
+machine; wall time, best of 5). "Before" is the engine before the speed work,
+measured at the time; "now" is the current engine, re-measured with the same
+commands. The current engine also models more (the FR-FCFS DRAM controller
+with refresh, the calibrated cores), so the gains are net of that extra work:
 
-| Workload | Before | After | Speedup |
+| Workload | Before | Now | Speedup |
 |---|---:|---:|---:|
-| CoreMark RV64, `ooo-medium` | 0.59 s | 0.34 s | 1.7x |
-| CoreMark RV64, `inorder-dual` | 0.76 s | 0.23 s | 3.3x |
-| CoreMark x86-64, `ooo-medium` | 0.63 s | 0.39 s | 1.6x |
-| `mlp.s` (memory-level parallelism), `ooo-medium` | 0.62 s | 0.044 s | 14x |
-| `pointer_chase.s`, `ooo-medium` | 0.56 s | 0.037 s | 15x |
-| CoreMark RV64, 4 cores `ooo-medium` | 2.75 s | 1.43 s | 1.9x |
-| CoreMark RV64, 4 cores `inorder-dual` | 3.60 s | 1.06 s | 3.4x |
+| CoreMark RV64, `ooo-medium` | 0.59 s | 0.37 s | 1.6x |
+| CoreMark RV64, `inorder-dual` | 0.76 s | 0.26 s | 2.9x |
+| CoreMark x86-64, `ooo-medium` | 0.63 s | 0.41 s | 1.5x |
+| `mlp.s` (memory-level parallelism), `ooo-medium` | 0.62 s | 0.041 s | 15x |
+| `pointer_chase.s`, `ooo-medium` | 0.56 s | 0.039 s | 14x |
+| CoreMark RV64, 4 cores `ooo-medium` | 2.75 s | 1.56 s | 1.8x |
+| CoreMark RV64, 4 cores `inorder-dual` | 3.60 s | 1.17 s | 3.1x |
 | CoreMark RV64, 3.5M-instruction warm-up | 0.23 s | 0.12 s | 1.9x |
-| GPU reduction, 512K elements, `research-large` | 4.76 s | 0.49 s | 9.7x |
-| GPU `vector_add`, 1M elements, `edu-small` | 3.41 s | 0.58 s | 5.9x |
-| GPU `matmul_tiled` 256x256, `research-large` | 1.04 s | 0.72 s | 1.4x |
+| GPU reduction, 512K elements, `research-large` | 4.76 s | 0.16 s | 30x |
+| GPU `vector_add`, 1M elements, `edu-small` | 3.41 s | 0.34 s | 10x |
+| GPU `matmul_tiled` 256x256, `research-large` | 1.04 s | 0.50 s | 2.1x |
 
 Host threads for one GPU launch (same machine): `matmul_tiled` on
-`research-medium` (16 SMs) 1.38 s with 1 thread, 0.79 s with 2; on
-`research-large` (80 SMs) 1.16 s with 1 thread, 0.80 s with 4. Beyond about
-4 threads the sequential part (memory system, block dispatch) dominates.
-A sweep of 16 runs (4 programs x 4 ROB sizes) takes 5.7 s with `-j 1`,
-3.0 s with `-j 2`, 2.3 s with `-j 4` and 1.3 s with `-j 8`.
+`research-medium` (16 SMs) 1.43 s with 1 thread, 0.86 s with 2; on
+`research-large` (80 SMs) 1.18 s with 1 thread, 0.47 s with 4. Beyond about
+4 threads the sequential part (memory system, block dispatch) dominates, and
+the extra threads land on efficiency cores: 8 threads take 0.74 s.
+A sweep of 16 runs (CoreMark, Dhrystone, `embench-wikisort` and
+`embench-crc32` for RISC-V, each at 4 ROB sizes) takes 4.5 s with `-j 1`,
+2.4 s with `-j 2`, 1.5 s with `-j 4` and 1.1 s with `-j 8`.
 
 `scripts/bench.sh [path/to/simpipe]` prints host time and simulation rate
 (KIPS, MIPS or warp instructions per second) for a fixed set of CPU and GPU
