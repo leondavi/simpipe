@@ -353,8 +353,8 @@ impl Gpu_ {
             serde_json::from_str(config_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Gpu_ { g: Mutex::new(gpu::Gpu::new(cfg).map_err(err)?) })
     }
-    fn alloc(&self, bytes: u64) -> u64 {
-        self.g.lock().unwrap().alloc(bytes)
+    fn alloc(&self, bytes: u64) -> PyResult<u64> {
+        self.g.lock().unwrap().try_alloc(bytes).map_err(err)
     }
     fn free_all(&self) {
         self.g.lock().unwrap().free_all()

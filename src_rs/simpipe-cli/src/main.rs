@@ -434,7 +434,8 @@ fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usiz
         }
         let n: usize =
             parts[1].parse().map_err(|_| SimError::Config(format!("bad buffer count `{}` in `{b}`", parts[1])))?;
-        let addr = dev.alloc(4 * n as u64);
+        let bytes = (n as u64).checked_mul(4).ok_or_else(|| SimError::Config(format!("buffer `{b}` is too large")))?;
+        let addr = dev.try_alloc(bytes)?;
         let mut vals = vec![0u32; n];
         for (i, v) in vals.iter_mut().enumerate() {
             rng ^= rng << 13;

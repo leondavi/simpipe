@@ -56,6 +56,10 @@ pub const GLOBAL_BASE: u64 = 0x1000_0000;
 /// Top of the device global address space.
 pub const GLOBAL_LIMIT: u64 = 0xF000_0000;
 const ALLOC_ALIGN: u64 = 256;
+/// Unmapped bytes left after every allocation, so that an access just past
+/// the end of a buffer is reported as out of bounds instead of landing in
+/// the next buffer.
+const ALLOC_GUARD: u64 = ALLOC_ALIGN;
 
 impl Kernel {
     /// Compile an OpenCL C kernel (via SPIR-V) into a SIMT kernel. `name`
@@ -141,16 +145,30 @@ impl Gpu {
     }
 
     /// Allocate `bytes` of zeroed global memory; returns the device address.
+    /// Panics when the device is out of memory (see [`Gpu::try_alloc`]).
     pub fn alloc(&mut self, bytes: u64) -> u64 {
+        self.try_alloc(bytes).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Allocate `bytes` of zeroed global memory; returns the device address,
+    /// or an error when the device address space is exhausted. Allocations
+    /// are 256-byte aligned and separated by an unmapped guard of 256 bytes.
+    pub fn try_alloc(&mut self, bytes: u64) -> SimResult<u64> {
         let addr = self.alloc_top;
-        let size = bytes.max(1).div_ceil(ALLOC_ALIGN) * ALLOC_ALIGN;
-        assert!(addr + size <= GLOBAL_LIMIT, "device out of memory");
-        self.alloc_top += size;
+        let size = bytes.max(1).checked_next_multiple_of(ALLOC_ALIGN);
+        let top = size.and_then(|s| addr.checked_add(s)).and_then(|t| t.checked_add(ALLOC_GUARD));
+        let (Some(size), Some(top)) = (size, top.filter(|&t| t <= GLOBAL_LIMIT)) else {
+            return Err(SimError::Config(format!(
+                "device out of memory: cannot allocate {bytes} bytes ({} bytes free)",
+                GLOBAL_LIMIT.saturating_sub(addr + ALLOC_GUARD)
+            )));
+        };
+        self.alloc_top = top;
         self.allocations.push((addr, bytes));
         // Explicitly zero (memory may be reused after `free_all`).
         let zeros = vec![0u8; size as usize];
         self.mem.write_bytes(addr, &zeros);
-        addr
+        Ok(addr)
     }
 
     /// Release every allocation.
