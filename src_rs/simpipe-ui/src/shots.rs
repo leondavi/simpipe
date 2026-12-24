@@ -642,8 +642,10 @@ impl App {
         let arch = std::ptr::eq(v.script, ARCH_SCRIPT);
         if arch && v.pending {
             // The last frame is not captured yet: hold everything still.
-            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
-            draw_cursor(&p, v.cursor);
+            if self.arch.finale.is_none() {
+                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
+                draw_cursor(&p, v.cursor);
+            }
             self.video = Some(v);
             return;
         }
@@ -651,8 +653,11 @@ impl App {
             let now = if gpu { self.gpu_seen() } else { self.cpu_seen() };
             let stopped = if gpu { !self.gpu_busy } else { self.snap.as_ref().is_some_and(|s| s.done) };
             if now == seen && !stopped {
-                let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
-                draw_cursor(&p, v.cursor);
+                if self.arch.finale.is_none() {
+                    let p =
+                        ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("demo_cursor")));
+                    draw_cursor(&p, v.cursor);
+                }
                 self.video = Some(v);
                 return;
             }
