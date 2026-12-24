@@ -502,7 +502,8 @@ impl LinuxEnv {
 
     /// Wall-clock time in nanoseconds: retired instructions plus time slept.
     pub fn now_ns(&self, instret: u64) -> u64 {
-        instret + self.slept_ns
+        // Clocks stop at the kernel's KTIME_MAX (2^63 - 1 ns, year 2262).
+        instret.saturating_add(self.slept_ns).min(i64::MAX as u64)
     }
 
     /// Unimplemented syscalls seen so far: syscall number -> count.
@@ -1230,7 +1231,8 @@ impl LinuxEnv {
                 } else {
                     let t = (sec as u64).saturating_mul(NS).saturating_add(nsec);
                     let now = self.now_ns(instret);
-                    self.slept_ns += if flags & TIMER_ABSTIME != 0 { t.saturating_sub(now) } else { t };
+                    let d = if flags & TIMER_ABSTIME != 0 { t.saturating_sub(now) } else { t };
+                    self.slept_ns = self.slept_ns.saturating_add(d).min(i64::MAX as u64);
                     0
                 }
             }
@@ -1677,6 +1679,15 @@ mod tests {
         assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[99, 0x2000]), -EINVAL);
         assert_eq!(call(&mut env, &mut mem, CLOCK_GETRES, &[1, 0x2000]), 0);
         assert_eq!((mem.read_u64(0x2000), mem.read_u64(0x2008)), (0, 1));
+        // Sleeping "forever" saturates the clocks instead of overflowing
+        // them (a panic in debug builds, time running backwards otherwise).
+        mem.write_u64(0x1000, i64::MAX as u64);
+        mem.write_u64(0x1008, 0);
+        for _ in 0..2 {
+            assert_eq!(call(&mut env, &mut mem, NANOSLEEP, &[0x1000, 0]), 0);
+            assert_eq!(call(&mut env, &mut mem, CLOCK_GETTIME, &[0, 0x2000]), 0);
+            assert_eq!(mem.read_u64(0x2000), i64::MAX as u64 / NS);
+        }
     }
 
     #[test]
