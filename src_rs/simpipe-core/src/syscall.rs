@@ -62,6 +62,7 @@ pub mod nr {
     pub const TGKILL: u64 = 131;
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
+    pub const RT_SIGPENDING: u64 = 136;
     pub const TIMES: u64 = 153;
     pub const UNAME: u64 = 160;
     pub const GETRLIMIT: u64 = 163;
@@ -1141,6 +1142,16 @@ impl LinuxEnv {
                     0
                 }
             }
+            RT_SIGPENDING => {
+                // Pending signals are the blocked ones (others were acted on).
+                if a[1] > 8 {
+                    -EINVAL
+                } else {
+                    let set = (self.sigpending & self.sigmask).to_le_bytes();
+                    mem.write_bytes(a[0], &set[..a[1] as usize]);
+                    0
+                }
+            }
             KILL | TKILL | TGKILL => {
                 let (target, sig) = match num {
                     TGKILL => (if a[0] as i64 == PID as i64 { a[1] } else { u64::MAX }, a[2]),
@@ -1876,6 +1887,21 @@ mod tests {
         assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), -ENOMEM);
         assert_eq!(call(&mut env, &mut mem, MUNMAP, &[a as u64, big]), 0);
         assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), a);
+    }
+
+    #[test]
+    fn pending_signals_are_reported() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.write_u64(0x1000, 1 << 9); // SIGUSR1
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPROCMASK, &[0, 0x1000, 0, 8]), 0);
+        assert_eq!(call(&mut env, &mut mem, KILL, &[PID, 10]), 0);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPENDING, &[0x2000, 8]), 0);
+        assert_eq!(mem.read_u64(0x2000), 1 << 9);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPENDING, &[0x2000, 16]), -EINVAL);
+        mem.write_u64(0x1100, SIG_IGN);
+        call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1100, 0, 8]);
+        assert_eq!(call(&mut env, &mut mem, RT_SIGPENDING, &[0x2000, 8]), 0);
+        assert_eq!(mem.read_u64(0x2000), 0, "ignoring discards it");
     }
 
     /// xorshift64 for the randomized tests.
