@@ -428,8 +428,8 @@ def sprite() -> str:
 
 
 BRAND = ('<svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/>'
-         '<rect x="6" y="8" width="12" height="4" rx="2" fill="#60a5fa"/><rect x="10" y="14" width="12" height="4" rx="2" fill="#a78bfa"/>'
-         '<rect x="14" y="20" width="12" height="4" rx="2" fill="#2dd4bf"/></svg>')
+         '<rect x="5" y="8" width="13.5" height="4.5" rx="2.25" fill="#4C8DFF"/><rect x="9.5" y="14.75" width="13.5" height="4.5" rx="2.25" fill="#A07CFF"/>'
+         '<rect x="14" y="21.5" width="13.5" height="4.5" rx="2.25" fill="#FFB23E"/></svg>')
 
 
 def sidebar(pages: dict[str, Page], current: str) -> str:

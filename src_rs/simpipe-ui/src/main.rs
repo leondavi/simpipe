@@ -30,7 +30,10 @@ fn main() -> eframe::Result {
             .with_app_id("simpipe")
             .with_inner_size(size)
             .with_min_inner_size([1100.0, 680.0])
-            .with_resizable(!capture),
+            .with_resizable(!capture)
+            .with_icon(std::sync::Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
     // A file passed on the command line is opened at start-up.

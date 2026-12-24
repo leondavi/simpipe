@@ -1,11 +1,16 @@
 <div align="center">
 
-# simpipe
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/img/logo-dark.svg">
+    <img alt="simpipe" src="docs/assets/img/logo-light.svg" width="330">
+  </picture>
+</h1>
 
 **Cycle-level simulation for CPU and GPU research.**
 
 A fast, flexible and accurate micro-architecture simulator with a Rust engine,
-a Python API and a native GUI. It runs real RISC-V and x86-64 binaries and
+a Python API and a native GUI. It runs unmodified RISC-V and x86-64 binaries and
 includes an open SIMT GPU for research and teaching.
 
 [![CI](https://github.com/leondavi/simpipe/actions/workflows/ci.yml/badge.svg)](https://github.com/leondavi/simpipe/actions/workflows/ci.yml)

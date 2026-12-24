@@ -21,6 +21,7 @@ docs/
   assets/video/demo.webm     demo video (VP9/Opus), optional
   tools/poster.html          source of demo-poster.png
   tools/how_it_works.py      generates assets/figures/how-it-works-{light,dark}.svg (README figure)
+  tools/logo.py              generates the logo, wordmarks, favicon and app icon (assets/img)
   tools/optimize_screenshots.py  copies and recompresses GUI screenshots
 
   guide/src/*.md             sources of the guides (edit these)
