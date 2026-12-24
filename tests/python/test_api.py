@@ -159,6 +159,21 @@ def test_gpu_errors():
         gpu.Kernel(".kernel broken\n  addd r0, r1, r2\n")
 
 
+def test_gpu_out_of_memory_and_buffer_overrun():
+    dev = gpu.Device("edu-tiny")
+    # Out of device memory is an error and leaves the device usable.
+    with pytest.raises(ValueError, match="out of memory"):
+        dev.alloc(2**31)
+    a = dev.array([1.0] * 64)  # 256 bytes, the allocation alignment
+    b = dev.array([2.0] * 64)
+    k = gpu.Kernel("ld.param r0, [0]\nmov r1, %tid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
+    dev.launch(k, grid=1, block=64, args=[a])
+    # One element past the end of `a` is reported, not written into `b`.
+    with pytest.raises(RuntimeError, match="out-of-bounds global access"):
+        dev.launch(k, grid=1, block=65, args=[a])
+    assert b.read(numpy=False) == [2.0] * 64
+
+
 def test_gpu_buffers_and_launch_arguments():
     dev = gpu.Device("edu-tiny")
     # An int first must not turn the whole buffer into integers.
