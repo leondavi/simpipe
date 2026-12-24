@@ -56,6 +56,8 @@ pub struct RunIo {
     pub env: Vec<String>,
     /// Bytes the program reads from standard input.
     pub stdin: Vec<u8>,
+    /// Read-only files the program can open: (guest path, contents).
+    pub files: Vec<(String, Vec<u8>)>,
 }
 
 impl Program {
@@ -100,7 +102,7 @@ impl Program {
         envs: &[String],
         echo: bool,
     ) -> SimResult<(Box<dyn Frontend>, BTreeMap<Addr, String>)> {
-        self.frontend_io(args, &RunIo { env: envs.to_vec(), stdin: Vec::new() }, echo)
+        self.frontend_io(args, &RunIo { env: envs.to_vec(), ..Default::default() }, echo)
     }
 
     /// Build a functional frontend with an environment and standard input.
@@ -116,7 +118,7 @@ impl Program {
                 let mut mem = GuestMemory::new();
                 let img = load_elf(data, &mut mem)?;
                 let syms = img.symbol_map();
-                Ok((build_cpu_frontend(mem, &img, args, &envs, &io.stdin, echo)?, syms))
+                Ok((build_cpu_frontend(mem, &img, args, &envs, io, echo)?, syms))
             }
             Program::RiscvAsm(src) => {
                 let prog = crate::isa::riscv::asm::assemble(src)?;
@@ -126,12 +128,14 @@ impl Program {
                 let mut fe = RiscvFrontend::new(mem, &img, args, &envs)?;
                 fe.set_echo(echo);
                 fe.set_stdin(io.stdin.clone());
+                add_files(&mut fe.env, io)?;
                 Ok((Box::new(fe), syms))
             }
             Program::X86Code(code) => {
                 let mut fe = X86Frontend::from_code(code, 0x40_0000);
                 fe.set_echo(echo);
                 fe.set_stdin(&io.stdin);
+                add_files(&mut fe.env, io)?;
                 Ok((Box::new(fe), BTreeMap::new()))
             }
             Program::Gem5Csv(text) => Ok((Box::new(Gem5CsvTrace::from_csv(text)?), BTreeMap::new())),
@@ -139,25 +143,35 @@ impl Program {
     }
 }
 
+/// Give the guest the run's read-only files.
+fn add_files(env: &mut crate::syscall::LinuxEnv, io: &RunIo) -> SimResult<()> {
+    for (path, data) in &io.files {
+        env.add_file(path, data.clone()).map_err(SimError::Config)?;
+    }
+    Ok(())
+}
+
 fn build_cpu_frontend(
     mem: GuestMemory,
     img: &LoadedImage,
     args: &[String],
     envs: &[String],
-    stdin: &[u8],
+    io: &RunIo,
     echo: bool,
 ) -> SimResult<Box<dyn Frontend>> {
     match img.isa {
         Isa::Riscv => {
             let mut fe = RiscvFrontend::new(mem, img, args, envs)?;
             fe.set_echo(echo);
-            fe.set_stdin(stdin.to_vec());
+            fe.set_stdin(io.stdin.clone());
+            add_files(&mut fe.env, io)?;
             Ok(Box::new(fe))
         }
         Isa::X86 => {
             let mut fe = X86Frontend::new(mem, img, args, envs)?;
             fe.set_echo(echo);
-            fe.set_stdin(stdin);
+            fe.set_stdin(&io.stdin);
+            add_files(&mut fe.env, io)?;
             Ok(Box::new(fe))
         }
         other => Err(SimError::Load(format!("ISA {} cannot run on a CPU core", other.name()))),

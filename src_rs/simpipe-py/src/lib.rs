@@ -5,6 +5,7 @@
 //! offer an idiomatic API on top. Long-running calls release the GIL, so
 //! sweeps parallelize across threads.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -65,7 +66,7 @@ struct Simulation_ {
 #[pymethods]
 impl Simulation_ {
     #[new]
-    #[pyo3(signature = (config_json, path=None, asm=None, elf=None, x86_code=None, csv=None, args=None, trace_path=None, trace_max=0, stdin=None, env=None))]
+    #[pyo3(signature = (config_json, path=None, asm=None, elf=None, x86_code=None, csv=None, args=None, trace_path=None, trace_max=0, stdin=None, env=None, files=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -80,6 +81,7 @@ impl Simulation_ {
         trace_max: usize,
         stdin: Option<Vec<u8>>,
         env: Option<Vec<String>>,
+        files: Option<BTreeMap<String, Vec<u8>>>,
     ) -> PyResult<Self> {
         let cfg = parse_cfg(config_json)?;
         let sim = if let Some(tp) = trace_path {
@@ -91,7 +93,8 @@ impl Simulation_ {
             if argv.is_empty() {
                 argv.push(path.unwrap_or("prog").to_string());
             }
-            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default() };
+            let files = files.unwrap_or_default().into_iter().collect();
+            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
             py.detach(move || Simulation::new_io(cfg, std::slice::from_ref(&prog), &argv, &io)).map_err(err)?
         };
         Ok(Simulation_ { inner: Mutex::new(sim) })
@@ -182,7 +185,7 @@ impl Simulation_ {
 
 /// Run a program functionally (no timing). Returns (instructions, exit_code, output).
 #[pyfunction(name = "run_functional")]
-#[pyo3(signature = (path=None, asm=None, elf=None, x86_code=None, max_insts=u64::MAX, args=None, stdin=None, env=None))]
+#[pyo3(signature = (path=None, asm=None, elf=None, x86_code=None, max_insts=u64::MAX, args=None, stdin=None, env=None, files=None))]
 #[allow(clippy::too_many_arguments)]
 fn run_functional_(
     py: Python<'_>,
@@ -194,6 +197,7 @@ fn run_functional_(
     args: Option<Vec<String>>,
     stdin: Option<Vec<u8>>,
     env: Option<Vec<String>>,
+    files: Option<BTreeMap<String, Vec<u8>>>,
 ) -> PyResult<(u64, Option<i64>, String)> {
     let prog = make_program(path, asm, elf, x86_code, None)?;
     let mut argv = args.unwrap_or_default();
@@ -201,7 +205,8 @@ fn run_functional_(
         argv.push(path.unwrap_or("prog").to_string());
     }
     py.detach(move || {
-        let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default() };
+        let files = files.unwrap_or_default().into_iter().collect();
+        let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
         let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;
         let n = run_functional(fe.as_mut(), max_insts)?;
         Ok((n, fe.exit_code(), String::from_utf8_lossy(fe.output()).into_owned()))

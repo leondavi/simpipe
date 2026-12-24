@@ -138,3 +138,32 @@ fn linux_process_environment() {
         assert_eq!(code, 134, "{isa}: abort() ends with SIGABRT");
     }
 }
+
+/// Read-only files given with `RunIo::files` (`--file`/`--mount`): stdio,
+/// stat, directory listing, relative paths, pread, file mmap and /dev nodes.
+#[test]
+fn read_only_guest_files() {
+    use simpipe_core::sim::{Program, RunIo};
+    for isa in ["x86_64", "riscv64"] {
+        let path = format!("{}/tests/data/vfs.{isa}", env!("CARGO_MANIFEST_DIR"));
+        let prog = Program::from_file(&path).unwrap();
+        let io = RunIo {
+            files: vec![
+                ("/data/in.txt".into(), b"hello world\nsecond line\n".to_vec()),
+                ("/data/sub/deep.bin".into(), vec![0xde, 0xad, 0xbe, 0xef]),
+            ],
+            ..Default::default()
+        };
+        let (mut fe, _) = prog.frontend_io(&["vfs".into()], &io, false).unwrap();
+        run_functional(fe.as_mut(), 10_000_000).unwrap();
+        assert_eq!(fe.exit_code(), Some(0), "{isa}");
+        let out = String::from_utf8_lossy(fe.output()).into_owned();
+        let want = "line: hello world\nline: second line\nsize via ftell: 24\nfirst char: h\n\
+                    stat: 0 size=24 reg=1\nstat dir: 0 dir=1\nstat missing: -1 errno=2\n\
+                    open write: -1 errno=30\ncreat: -1 errno=30\naccess R: 0 W: -1 errno=30\n\
+                    entry: . type=4\nentry: .. type=4\nentry: in.txt type=8\nentry: sub type=4\n\
+                    chdir: 0\nrelative open: 1 pread: 5 'world'\nmmap: hello\nbinary: 4 deadbeef\n\
+                    devnull write: 3\ndevzero read: 8 0\nurandom: 743676ad\ncwd: /data/sub\n";
+        assert_eq!(out, want, "{isa}");
+    }
+}

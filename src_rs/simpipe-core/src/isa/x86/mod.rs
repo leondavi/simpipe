@@ -670,16 +670,29 @@ impl X86Frontend {
             318 => nr::GETRANDOM,
             332 => nr::STATX,
             nr::SIMPIPE_ROI => nr::SIMPIPE_ROI,
-            // Handled locally below.
-            2 | 4 | 6 | 21 | 89 | 158 | 63 | 201 => u64::MAX,
+            17 => nr::PREAD64,
+            80 => nr::CHDIR,
+            217 => nr::GETDENTS64,
+            269 | 439 => nr::FACCESSAT,
+            // Path-based legacy calls: the *at forms relative to the cwd.
+            2 => nr::OPENAT,
+            4 | 6 => nr::NEWFSTATAT,
+            21 => nr::FACCESSAT,
             // dup2: dup3 that allows equal descriptors.
             33 => nr::DUP3,
+            // Handled locally below.
+            89 | 158 | 63 | 201 => u64::MAX,
             _ => u64::MAX - 1,
         };
-        let a = if n == 33 { [a[0], a[1], u64::MAX, 0, 0, 0] } else { a };
+        const AT_FDCWD: u64 = -100i64 as u64;
+        let a = match n {
+            2 | 4 | 6 | 21 => [AT_FDCWD, a[0], a[1], a[2], 0, 0],
+            33 => [a[0], a[1], u64::MAX, 0, 0, 0],
+            _ => a,
+        };
         let ret: i64 = if generic == u64::MAX {
             match n {
-                2 | 4 | 6 | 21 | 89 => -2, // open, stat, lstat, access, readlink: ENOENT
+                89 => -2, // readlink: ENOENT
                 158 => match a[0] {
                     0x1001 => {
                         self.gs_base = a[1];
