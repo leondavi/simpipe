@@ -1265,12 +1265,25 @@ impl LinuxEnv {
                 0
             }
             GETRLIMIT | PRLIMIT64 => {
-                let out = if num == PRLIMIT64 { a[3] } else { a[1] };
-                if out != 0 {
-                    mem.write_u64(out, STACK_SIZE);
-                    mem.write_u64(out + 8, u64::MAX);
+                // getrlimit(resource, old) / prlimit64(pid, resource, new, old).
+                let (res, out) = if num == PRLIMIT64 { (a[1], a[3]) } else { (a[0], a[1]) };
+                if num == PRLIMIT64 && a[0] != 0 && a[0] != PID {
+                    -ESRCH
+                } else if res >= 16 {
+                    -EINVAL
+                } else {
+                    // The stack and descriptor limits are real; nothing else is limited.
+                    let lim = match res {
+                        3 => (STACK_SIZE, u64::MAX), // RLIMIT_STACK
+                        7 => (MAX_FD, MAX_FD),       // RLIMIT_NOFILE
+                        _ => (u64::MAX, u64::MAX),
+                    };
+                    if out != 0 {
+                        mem.write_u64(out, lim.0);
+                        mem.write_u64(out + 8, lim.1);
+                    }
+                    0
                 }
-                0
             }
             SYSINFO => {
                 // struct sysinfo (64-bit): uptime@0, loads[3]@8, totalram@32,
@@ -1887,6 +1900,25 @@ mod tests {
         assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), -ENOMEM);
         assert_eq!(call(&mut env, &mut mem, MUNMAP, &[a as u64, big]), 0);
         assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), a);
+    }
+
+    #[test]
+    fn resource_limits_per_resource() {
+        // Every resource used to report the 8 MiB stack limit: sysconf
+        // (_SC_OPEN_MAX) gave 8388608 descriptors, RLIMIT_AS 8 MiB of memory.
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        let lim = |env: &mut LinuxEnv, mem: &mut GuestMemory, r: u64| {
+            assert_eq!(call(env, mem, GETRLIMIT, &[r, 0x1000]), 0);
+            let g = (mem.read_u64(0x1000), mem.read_u64(0x1008));
+            assert_eq!(call(env, mem, PRLIMIT64, &[0, r, 0, 0x2000]), 0);
+            assert_eq!(g, (mem.read_u64(0x2000), mem.read_u64(0x2008)));
+            g
+        };
+        assert_eq!(lim(&mut env, &mut mem, 3), (STACK_SIZE, u64::MAX));
+        assert_eq!(lim(&mut env, &mut mem, 7), (1024, 1024));
+        assert_eq!(lim(&mut env, &mut mem, 9), (u64::MAX, u64::MAX)); // RLIMIT_AS
+        assert_eq!(call(&mut env, &mut mem, GETRLIMIT, &[16, 0x1000]), -EINVAL);
+        assert_eq!(call(&mut env, &mut mem, PRLIMIT64, &[77, 3, 0, 0x1000]), -ESRCH);
     }
 
     #[test]
