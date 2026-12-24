@@ -172,7 +172,7 @@ same analysis when they insert their reconvergence markers.
 `Kernel::disasm()` prints each branch's reconvergence point:
 
 ```
-     8  @p0 bra EVEN                               // reconverge at JOIN (pc 18)
+     8  @p0 bra EVEN                                // reconverge at JOIN (pc 26)
 ```
 
 Barriers count warps. All live warps of the block must arrive; warps that

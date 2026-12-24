@@ -260,3 +260,65 @@ def test_stdin_reaches_the_program():
     sim = sp.Simulator(prog, "ooo-small", stdin=b"bytes in", env={"FOO": "1"})
     sim.run()
     assert sim.output == "bytes in"
+
+
+ARGV0_LEN = """
+.text
+_start:
+    ld t0, 8(sp)
+    li a0, 0
+1:  lbu t1, 0(t0)
+    beqz t1, 2f
+    addi a0, a0, 1
+    addi t0, t0, 1
+    j 1b
+2:  li a7, 93
+    ecall
+"""
+
+
+def test_results_are_self_describing_and_location_independent(tmp_path):
+    prog = tmp_path / "argv0.s"
+    prog.write_text(ARGV0_LEN)
+    st = sp.run(prog, "ooo-small")
+    # argv[0] is the file name, not the host directory it lives in.
+    assert st.exit_code == len("argv0.s")
+    assert sp.execute(prog)[1] == len("argv0.s")
+    m = st.meta
+    assert m.programs[0].name == "argv0.s" and m.programs[0].kind == "riscv-asm"
+    assert len(m.programs[0].sha256) == 64 and len(m.config_sha256) == 64
+    assert m.config["name"] == "ooo-small"
+    assert m.simpipe_version == sp.__version__
+    assert not any(k.startswith("meta") for k in st.flat())
+
+
+def test_multicore_metrics_cover_every_core():
+    cfg = sp.Config.preset("ooo-small", cores=2, sim__max_insts=20000)
+    prog = ROOT / "examples/riscv/mlp.s"
+    st = sp.run(prog, cfg)
+    assert st.cache("l1d") is None and st.cache("l1d.0") is not None
+    acc = sum(c.accesses for c in st.caches if c.name.startswith("l1d."))
+    miss = sum(c.misses for c in st.caches if c.name.startswith("l1d."))
+    assert st.level_miss_rate("l1d") == pytest.approx(miss / acc)
+    assert st.level_miss_rate("l9") is None
+    mp = sum(c.bpred.mispredicts for c in st.cores)
+    assert st.branch_mpki() == pytest.approx(mp * 1000 / st.insts)
+    rows = sp.sweep(prog, cfg, {"ooo.rob_size": [cfg["ooo.rob_size"]]})
+    assert rows[0]["error"] is None
+    assert rows[0]["l1d_miss_rate"] == pytest.approx(st.level_miss_rate("l1d"))
+    assert rows[0]["branch_mpki"] == pytest.approx(st.branch_mpki())
+
+
+def test_python_cli_options_after_the_program(tmp_path, capsys):
+    from simpipe import cli
+
+    prog = tmp_path / "argv0.s"
+    prog.write_text(ARGV0_LEN)
+    conf = tmp_path / "c.json"
+    conf.write_text('{"ooo": {"rob_size": 99}}')
+    # Options after the program, a -c file over -p, program arguments after `--`.
+    assert cli.main(["run", str(prog), "-c", str(conf), "-p", "ooo-small", "--", "x"]) == len("argv0.s")
+    assert "ooo-small" in capsys.readouterr().err
+    # Errors: a message and status 2, no traceback.
+    assert cli.main(["run", str(tmp_path / "missing.s")]) == 2
+    assert "simpipe-py:" in capsys.readouterr().err

@@ -322,7 +322,7 @@ pub struct SamplingConfig {
 
 impl Default for SamplingConfig {
     fn default() -> Self {
-        SamplingConfig { unit_insts: 10_000, detail_warmup_insts: 2_000, interval_insts: 1_000_000 }
+        SamplingConfig { unit_insts: 10_000, detail_warmup_insts: 5_000, interval_insts: 1_000_000 }
     }
 }
 
@@ -643,19 +643,31 @@ impl SimConfig {
     /// Load from a file (.json or .toml). A file may also contain
     /// `preset = "<name>"` plus partial overrides.
     pub fn from_file(path: &str) -> SimResult<Self> {
+        Self::from_file_over(path, "ooo-medium")
+    }
+
+    /// Like [`SimConfig::from_file`], merging over preset `base` when the
+    /// file names no `preset` of its own.
+    pub fn from_file_over(path: &str, base: &str) -> SimResult<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
         let v: Value = if path.ends_with(".toml") {
-            let t: toml::Value = toml::from_str(&text).map_err(|e| SimError::Config(e.to_string()))?;
+            let t: toml::Value = toml::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
             serde_json::to_value(t).map_err(|e| SimError::Config(e.to_string()))?
         } else {
-            serde_json::from_str(&text).map_err(|e| SimError::Config(e.to_string()))?
+            serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
         };
-        Self::from_partial(v)
+        Self::from_partial_over(v, base)
     }
 
     /// Merge a partial JSON tree (optionally naming a `preset`) over a preset.
     pub fn from_partial(v: Value) -> SimResult<Self> {
-        let base_name = v.get("preset").and_then(|p| p.as_str()).unwrap_or("ooo-medium").to_string();
+        Self::from_partial_over(v, "ooo-medium")
+    }
+
+    /// Like [`SimConfig::from_partial`], with preset `base` used when the
+    /// tree names no `preset`.
+    pub fn from_partial_over(v: Value, base: &str) -> SimResult<Self> {
+        let base_name = v.get("preset").and_then(|p| p.as_str()).unwrap_or(base).to_string();
         let base = preset(&base_name).ok_or_else(|| SimError::Config(format!("unknown preset `{base_name}`")))?;
         let mut tree = serde_json::to_value(&base).unwrap();
         reject_unknown_keys(&v, &tree)?;

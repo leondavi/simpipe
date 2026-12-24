@@ -13,6 +13,7 @@ use crate::isa::x86::X86Frontend;
 use crate::isa::{run_functional, Frontend, RegValue};
 use crate::loader::{elf_isa, is_elf, load_elf, LoadedImage};
 use crate::mem::{GuestMemory, MemSystem};
+use crate::meta::{sha256_hex, ProgramMeta, RunMeta};
 use crate::pipeview::PipeRecord;
 use crate::stats::{NamedCacheStats, PcProfile, Sample, SimStats};
 use crate::trace::Gem5CsvTrace;
@@ -81,6 +82,18 @@ impl Program {
         } else {
             Ok(Program::RiscvAsm(text))
         }
+    }
+
+    /// Kind and SHA-256 of this program for [`RunMeta`] (no file name: the
+    /// caller that loaded it from a file fills that in).
+    pub fn meta(&self) -> ProgramMeta {
+        let (kind, sha256) = match self {
+            Program::Elf(d) => ("elf", sha256_hex(d)),
+            Program::RiscvAsm(s) => ("riscv-asm", sha256_hex(s.as_bytes())),
+            Program::X86Code(d) => ("x86-code", sha256_hex(d)),
+            Program::Gem5Csv(s) => ("gem5-trace", sha256_hex(s.as_bytes())),
+        };
+        ProgramMeta { name: String::new(), kind: kind.into(), sha256 }
     }
 
     pub fn isa(&self) -> SimResult<Isa> {
@@ -261,6 +274,11 @@ pub struct Simulation {
     samples: Vec<Sample>,
     sample_last: (Cycle, u64, u64, u64, u64),
     l1d_nodes: Vec<usize>,
+    /// Per cache node: the core owning it (private caches), `None` if shared.
+    cache_core: Vec<Option<usize>>,
+    /// Provenance reported with the statistics (callers may fill in
+    /// `command` and the program file names).
+    pub meta: RunMeta,
     /// Per core: next cycle at which it must be ticked (it is idle before).
     wake: Vec<Cycle>,
     /// Per core: first cycle not yet ticked or accounted as idle.
@@ -298,6 +316,7 @@ impl Simulation {
         let mut cores = Vec::new();
         let mut symbols = BTreeMap::new();
         let mut l1d_nodes = Vec::new();
+        let mut cache_core = vec![None; mem.caches.len()];
         let mut prog_idx = 0;
         for core_id in 0..cfg.cores {
             let l2 = cfg.mem.l2.as_ref().map(|l2| {
@@ -314,6 +333,7 @@ impl Simulation {
             let l1i_n = mem.add_cache(l1i, next);
             let l1d_n = mem.add_cache(l1d, next);
             l1d_nodes.push(l1d_n);
+            cache_core.resize(mem.caches.len(), Some(core_id as usize));
             let ports = CoreMemPorts {
                 l1i: l1i_n,
                 l1d: l1d_n,
@@ -345,6 +365,13 @@ impl Simulation {
                             break;
                         }
                     }
+                    if fe.roi_events().iter().all(|e| !e.1) {
+                        return Err(SimError::Other(format!(
+                            "sim.roi_only is set but thread {tid} ended after {} instructions without reaching a \
+                             region-of-interest marker (simpipe_roi(1), RISC-V only)",
+                            fe.instret()
+                        )));
+                    }
                 }
                 let mut ctx = ThreadCtx::new(tid, fe);
                 ctx.stop_at_roi_end = cfg.sim.roi_only;
@@ -370,6 +397,7 @@ impl Simulation {
             cores.push(core);
         }
         let cfg_cores = cores.len();
+        let meta = RunMeta::new(&cfg, programs.iter().map(Program::meta).collect());
         let mut sim = Simulation {
             cfg,
             mem,
@@ -384,6 +412,8 @@ impl Simulation {
             samples: Vec::new(),
             sample_last: (0, 0, 0, 0, 0),
             l1d_nodes,
+            cache_core,
+            meta,
             wake: vec![0; cfg_cores],
             acct: vec![0; cfg_cores],
         };
@@ -403,6 +433,11 @@ impl Simulation {
             t.truncate(max_insts);
         }
         let mut sim = Self::new(cfg, &Program::Gem5Csv("pc,m_inst\n".into()), &[])?;
+        sim.meta.programs = vec![ProgramMeta {
+            name: crate::meta::file_name(path),
+            kind: "gem5-trace".into(),
+            sha256: trace_sha256(path, prefix),
+        }];
         for core in sim.cores.iter_mut() {
             for th in core.threads() {
                 let space = th.addr_space;
@@ -584,10 +619,16 @@ impl Simulation {
         let (lc, li, la, lm, lmp) = self.sample_last;
         let dc = (now - lc).max(1);
         let di = insts - li;
-        let rob = match &self.cores[0] {
-            Core::Ooo(c) => c.rob_len() as f64,
-            _ => 0.0,
-        };
+        // Mean over the out-of-order cores (0 for in-order cores).
+        let robs: Vec<f64> = self
+            .cores
+            .iter()
+            .filter_map(|c| match c {
+                Core::Ooo(c) => Some(c.rob_len() as f64),
+                _ => None,
+            })
+            .collect();
+        let rob = if robs.is_empty() { 0.0 } else { robs.iter().sum::<f64>() / robs.len() as f64 };
         self.samples.push(Sample {
             cycle: now,
             insts,
@@ -702,6 +743,7 @@ impl Simulation {
         Ok(crate::stats::SampledStats {
             units: windows.len() as u64,
             unit_insts: unit,
+            detail_warmup_insts: wu,
             interval_insts: interval,
             total_insts,
             measured_insts: windows.iter().map(|w| w.0).sum(),
@@ -732,7 +774,15 @@ impl Simulation {
         for c in self.cores.iter_mut() {
             match c {
                 Core::Ooo(core) => {
-                    cores.push(core.finalize(cycles));
+                    let mut cs = core.finalize(cycles);
+                    // Top-down counts a slot as retiring when its micro-op is
+                    // renamed; at a snapshot (a stop on --max-cycles, or a live
+                    // view) the micro-ops still in flight have not retired yet.
+                    // Count their slots as back-end bound until they commit.
+                    let in_flight = cs.topdown.retiring.saturating_sub(cs.uops);
+                    cs.topdown.retiring -= in_flight;
+                    cs.topdown.backend_core += in_flight;
+                    cores.push(cs);
                     profile.extend(core.profile());
                 }
                 Core::InOrder(core) => {
@@ -744,15 +794,24 @@ impl Simulation {
         profile.sort_by_key(|p| std::cmp::Reverse(p.stall_cycles + p.count));
         let insts: u64 = cores.iter().map(|c| c.insts).sum();
         let cycles = cores.iter().map(|c| c.cycles).max().unwrap_or(cycles);
+        // MPKI of a private cache is per instruction of its own core; of a
+        // shared cache, per instruction of all cores.
         let caches = self
             .mem
             .caches
             .iter()
-            .map(|c| NamedCacheStats {
-                name: c.cfg.name.clone(),
-                stats: c.stats.clone(),
-                miss_rate: c.stats.miss_rate(),
-                mpki: if insts > 0 { c.stats.misses as f64 * 1000.0 / insts as f64 } else { 0.0 },
+            .enumerate()
+            .map(|(n, c)| {
+                let own = match self.cache_core.get(n).copied().flatten() {
+                    Some(k) => cores.get(k).map(|cs| cs.insts).unwrap_or(0),
+                    None => insts,
+                };
+                NamedCacheStats {
+                    name: c.cfg.name.clone(),
+                    stats: c.stats.clone(),
+                    miss_rate: c.stats.miss_rate(),
+                    mpki: if own > 0 { c.stats.misses as f64 * 1000.0 / own as f64 } else { 0.0 },
+                }
             })
             .collect::<Vec<_>>();
         let mut caches = caches;
@@ -787,6 +846,7 @@ impl Simulation {
             exit_code,
             stop_reason: self.stop_reason.clone().unwrap_or_else(|| "running".into()),
             unknown_syscalls,
+            meta: self.meta.clone(),
         }
     }
 
@@ -858,6 +918,28 @@ impl Simulation {
     pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
         self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
     }
+}
+
+/// SHA-256 of a trace file, or of the `prefix*` files of a trace directory
+/// in name order (empty if they cannot be read).
+fn trace_sha256(path: &str, prefix: &str) -> String {
+    let p = std::path::Path::new(path);
+    if !p.is_dir() {
+        return std::fs::read(p).map(|d| sha256_hex(&d)).unwrap_or_default();
+    }
+    let mut files: Vec<_> = std::fs::read_dir(p)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(prefix)))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut all = Vec::new();
+    for f in files {
+        all.extend(std::fs::read(f).unwrap_or_default());
+    }
+    sha256_hex(&all)
 }
 
 /// Functional warming of one hardware thread (`hw` = its index in the core).

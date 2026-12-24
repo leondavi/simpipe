@@ -79,7 +79,7 @@ cargo run --release -p simpipe-ui
 Python:
 
 ```bash
-pip install maturin && maturin develop        # builds the engine into the `simpipe` package
+pip install maturin && maturin develop --release   # builds the engine into the `simpipe` package
 ```
 
 ```python
@@ -125,9 +125,11 @@ These programs work straight away, with no compiler needed.
 simpipe run <program> [-p preset] [-c config.toml] [-s key=value]... [--json stats.json]
                       [--kanata pipeline.log] [--profile N] [--warmup N] [--max-insts N]
                       [--sample UNIT:INTERVAL] [-- program args...]
-simpipe sweep <program>... --param ooo.rob_size=64,128,256 --param bpred.kind=gshare,tage [-j N]
+simpipe sweep <program>... [--param ooo.rob_size=64,128,256] [--param bpred.kind=gshare,tage] [-j N]
+                                             no --param: one run per program (a batch)
 simpipe exec <program>                       functional only, reports MIPS
 simpipe gpu kernel.simt --grid 64 --block 256 --buffer f32:16384:iota --scalar 2.0 [-t N]
+                      [-m simt|its|mimd|all]
 simpipe trace <csv|dir>                      legacy simpipe v1 / gem5 traces
 simpipe asm prog.s | simpipe disasm prog.elf --addr main
 simpipe presets | simpipe config ooo-medium --toml
@@ -214,18 +216,12 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null -s bpred.kind=
 
 ## How it works
 
-```text
-  program: ELF (RISC-V / x86-64) · assembly · x86 object · gem5 trace
-                                 │
-        functional frontends: exact execution, Linux syscalls, decode caches
-                                 │  correct-path micro-op stream
-                                 ▼  (class, registers, address, branch outcome)
-     timing models: in-order MT pipeline | out-of-order core  <──>  branch units
-                                 │
-       memory system: L1I / L1D -> L2 -> shared L3 -> DRAM (banks, rows, bus)
-
-       SIMT GPU device: assembler + CFG reconvergence -> SMs -> L1 -> L2 -> DRAM
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/how-it-works-dark.svg">
+    <img alt="How simpipe works: programs (RISC-V or x86-64 ELF, assembly, gem5 traces) enter functional frontends that execute them exactly and stream correct-path micro-ops to in-order multithreaded or out-of-order timing models with branch prediction, backed by an L1, L2, L3 and DRAM memory hierarchy. A separate GPU path runs SIMT assembly or OpenCL kernels on streaming multiprocessors (SIMT, ITS or MIMD) with their own memory. Both produce deterministic statistics, pipeline views and results for the CLI, Python API and GUI." src="docs/assets/figures/how-it-works-light.svg" width="100%">
+  </picture>
+</p>
 
 simpipe is **functional-first**. An ISA frontend executes the program exactly
 and streams correct-path micro-ops; the timing models decide when everything
@@ -349,7 +345,7 @@ The GPU suite checks:
 To run everything:
 
 ```bash
-cargo test --workspace --release && maturin develop && pytest
+cargo test --workspace --release && maturin develop --release && pytest
 ```
 
 ## Teaching with simpipe
@@ -477,7 +473,8 @@ These are listed so results are interpreted correctly:
   macro-fusion of a flag-setting instruction with a conditional branch is
   modelled at rename and commit.
 - **GPU:** instruction fetch is ideal, there is no constant cache, it uses a
-  classic SIMT stack, and it has a single L2 without an interconnect model.
+  classic SIMT stack by default (independent thread scheduling and MIMD are
+  optional models), and it has a single L2 without an interconnect model.
 
 ## Citing simpipe
 

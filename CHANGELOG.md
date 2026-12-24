@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Results and statistics
+- JSON statistics end with a `meta` block: simulator version, source revision,
+  command line, program file names and SHA-256 digests, and the complete
+  configuration with its SHA-256. It holds nothing host-dependent.
+- A guest program sees its file name, without directories, as `argv[0]` in the
+  CLI and Python API (as in the GUI), so results no longer depend on the
+  directory a program is run from.
+- Multi-core runs:
+  - the MPKI of a private cache is per instruction of its own core;
+  - `sweep` miss-rate and branch-MPKI columns cover every core (CLI, Python, GUI);
+  - the GUI dashboard and status bar combine all cores consistently.
+- Top-down `retiring` no longer counts micro-ops still in flight when a run
+  stops at `--max-cycles` or is inspected live.
+- SMARTS sampling: the default detailed warm-up per unit rises from 2000 to 5000
+  instructions; a warm-up below 2000 prints a bias warning. The sampled JSON
+  records `detail_warmup_insts`.
+- `sim.roi_only` stops with an error when the program never reaches a
+  region-of-interest marker.
+
+### Command line
+- `simpipe config` resolves a `-c` file and `-s` overrides; `-p` is accepted.
+- A `-c` file without a `preset` applies over `--preset`.
+- `trace` honours every configuration option.
+- Guest exit statuses are truncated like Linux (`exit(-1)` gives 255, not 0).
+- Sweep CSV fields with commas or quotes are quoted.
+- The `gpu --model all` table reads barrier stalls correctly and adds memory
+  back-pressure.
+- Clearer errors for text files that are not assembly and for bad buffer
+  counts.
+
+### Python
+- Type stubs for `simpipe._core`.
+- `Stats.level_miss_rate()` and `Stats.branch_mpki()`.
+
 ### Calibration
 - `ooo-medium` and `ooo-large` now have a 4- and 5-cycle load-to-use latency
   (L1D hit 3 and 4 cycles, store-to-load forwarding no slower than an L1D hit),

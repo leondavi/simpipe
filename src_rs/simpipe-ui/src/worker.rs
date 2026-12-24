@@ -32,7 +32,16 @@ impl Source {
 
     pub fn build(&self, cfg: SimConfig) -> Result<Simulation, String> {
         match self {
-            Source::Program { prog, args, .. } => Simulation::new(cfg, prog, args).map_err(|e| e.to_string()),
+            Source::Program { prog, name, args } => {
+                // With no arguments the program still gets its name as
+                // argv[0], as in the CLI, so both give the same results.
+                let argv = if args.is_empty() { std::slice::from_ref(name) } else { args.as_slice() };
+                let mut sim = Simulation::new(cfg, prog, argv).map_err(|e| e.to_string())?;
+                if let Some(m) = sim.meta.programs.first_mut() {
+                    m.name = name.clone();
+                }
+                Ok(sim)
+            }
             Source::Trace { path } => Simulation::from_trace_path(cfg, path, 0).map_err(|e| e.to_string()),
         }
     }
@@ -589,6 +598,20 @@ fn gpu_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_without_arguments_get_their_name_as_argv0() {
+        // Exits with strlen(argv[0]).
+        let src =
+            ".text\n_start:\n  ld t0, 8(sp)\n  li a0, 0\n1:\n  lbu t1, 0(t0)\n  beqz t1, 2f\n  addi a0, a0, 1\n  \
+                   addi t0, t0, 1\n  j 1b\n2:\n  li a7, 93\n  ecall\n";
+        let name = "argv0.s".to_string();
+        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: name.clone(), args: vec![] };
+        let mut sim = source.build(simpipe_core::config::preset("ooo-small").unwrap()).unwrap();
+        let st = sim.run().unwrap();
+        assert_eq!(st.exit_code, Some(name.len() as i64));
+        assert_eq!(st.meta.programs[0].name, name);
+    }
 
     #[test]
     fn buffer_initializers() {

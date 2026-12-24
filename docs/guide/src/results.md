@@ -12,20 +12,21 @@ This is the report for CoreMark on `ooo-medium` from the [quick start](quick-sta
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1476789
-instructions  : 3553506
-IPC           : 2.4062
-host time     : 0.762s (4661.8 KIPS)
+cycles        : 1395147
+instructions  : 3553404
+IPC           : 2.5470
+host time     : 0.821s (4325.9 KIPS)
 --- core 0 [ooo]
-  IPC 2.4062  CPI 0.4156  uops 3553506  squashed 711
-  branches 750550  mispredicts 5541  MPKI 1.56  accuracy 99.26%
-  top-down: retiring 60.2%  bad-spec 7.1%  frontend 13.8%  backend-mem 13.4%  backend-core 5.5%
-  avg ROB occ 66.9  IQ occ 36.2  avg load latency 5.0  store->load forwards 24841
-l1i   accesses     421323  miss rate   0.03%  MPKI    0.04  mshr-merge 77  prefetch 210/192 useful
-l1d   accesses     807315  miss rate   0.06%  MPKI    0.14  mshr-merge 385  prefetch 49/35 useful
-l2    accesses        406  miss rate  67.24%  MPKI    0.08  mshr-merge 172  prefetch 335/305 useful
-l3    accesses        436  miss rate 100.00%  MPKI    0.12  mshr-merge 0  prefetch 0/0 useful
-dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
+  IPC 2.5470  CPI 0.3926  uops 3553404  squashed 2955
+  branches 750483  mispredicts 5676  MPKI 1.60  accuracy 99.24%
+  top-down: retiring 63.7%  bad-spec 6.9%  frontend 15.1%  backend-mem 8.7%  backend-core 5.7%
+  avg ROB occ 59.3  IQ occ 32.0  avg load latency 4.0  store->load forwards 37793
+l1i   accesses     421763  miss rate   0.03%  MPKI    0.04  mshr-merge 94  prefetch 210/192 useful
+l1d   accesses     794454  miss rate   0.07%  MPKI    0.16  mshr-merge 484  prefetch 46/33 useful
+l2    accesses        148  miss rate  86.49%  MPKI    0.04  mshr-merge 20  prefetch 106/40 useful
+l3    accesses        108  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
+dram  reads 417  writes 0  row-hit 93.5%  avg latency 90.4
+warning: unimplemented syscalls returned -ENOSYS: 123 (x1) (stop instead with -s sim.strict_syscalls=true)
 ```
 
 | Line | Meaning |
@@ -42,6 +43,7 @@ dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
 | `avg load latency` | Average memory latency of loads in cycles: close to the L1D hit latency when loads hit, higher with misses |
 | `store->load forwards` | Loads that received their data directly from an older in-flight store |
 | `l1i` ... `dram` | One line per cache level and DRAM (below) |
+| `warning: unimplemented syscalls` | System calls simpipe does not implement (here number 123, once) returned `-ENOSYS` to the program and are counted in `unknown_syscalls`; `-s sim.strict_syscalls=true` stops the run at the first one instead |
 
 `--json stats.json` (or `Stats` in Python) contains everything above plus dispatch-stall counts, the operation mix, functional-unit busy cycles and per-cache details.
 
@@ -50,7 +52,7 @@ dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
 **IPC** (instructions per cycle) is committed instructions divided by cycles; **CPI** (cycles per instruction) is its inverse. Higher IPC is better. The ceiling is the narrowest width of the machine: a 4-wide core cannot sustain more than 4.
 
 - Compare IPC only between runs of **the same binary**. A different compiler flag or ISA changes the instruction count, and then cycles (or time) is the fair comparison.
-- With several cores or hardware threads, `instructions` sums all of them, so IPC is the aggregate throughput.
+- With several cores or hardware threads, `instructions` sums all of them and `cycles` is the cycle the last core finished, so IPC is the aggregate throughput. Each `--- core` line, and `cores[i]` in the JSON, gives that core's own IPC over its own cycles; `cores[i].threads` splits a multithreaded core's instructions per hardware thread. The GUI dashboard shows all cores combined (CPI as the inverse of the aggregate IPC) and the per-core split in its *Cores and hardware threads* table.
 - simpipe also counts **micro-ops**. On RISC-V they usually equal instructions; on x86-64 an instruction with a memory operand becomes several micro-ops, so the uop rate can exceed the instruction rate.
 
 ## Top-down analysis
@@ -98,11 +100,11 @@ Top-down analysis answers *"what limited this program?"* Every cycle, the core h
 
 Two examples from this documentation show the method at work:
 
-- **CoreMark** on `ooo-medium`: retiring 60%, frontend 14%, backend memory 13%, bad speculation 7%. It is a well-behaved program; the biggest loss is the front end, which a wider fetch or a second taken branch per cycle would address.
-- **store_forward.s**: retiring 10%, backend core 68%. The [dispatch stalls](#dispatch-stalls) show *issue queue full* in almost every cycle: a slow divide feeds every store address, and everything behind it waits.
+- **CoreMark** on `ooo-medium`: retiring 64%, frontend 15%, backend memory 9%, bad speculation 7%. It is a well-behaved program; the biggest loss is the front end, which a wider fetch or a second taken branch per cycle would address.
+- **store_forward.s**: retiring 10%, backend core 73%. The [dispatch stalls](#dispatch-stalls) show *issue queue full* in almost every cycle: a slow divide feeds every store address, and everything behind it waits.
 
 :::note Slots, not cycles
-Categories are fractions of slots. With a 4-wide core, one cycle in which 3 micro-ops dispatch counts 3 retiring slots and 1 lost slot. The JSON statistics contain the raw slot counts under `cores[i].topdown` (for example `slots = 4 x cycles` on `ooo-medium`).
+Categories are fractions of slots. With a 4-wide core, one cycle in which 3 micro-ops dispatch counts 3 retiring slots and 1 lost slot. The JSON statistics contain the raw slot counts under `cores[i].topdown` (for example `slots = 4 x cycles` on `ooo-medium`). When a run stops at `--max-cycles` (or the GUI shows a live snapshot), the micro-ops still in flight have not retired yet: their slots count as backend core until they commit, so `retiring` never exceeds the committed micro-ops.
 :::
 
 ### Dispatch stalls
@@ -112,17 +114,17 @@ The dashboard's **Dispatch stalls** panel and `cores[i].stalls` in the JSON coun
 ## Branch prediction
 
 ```output
-branches 750550  mispredicts 5541  MPKI 1.56  accuracy 99.26%
+branches 750483  mispredicts 5676  MPKI 1.60  accuracy 99.24%
 ```
 
 - **accuracy** is the fraction of branches predicted correctly (direction and target).
-- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.56 MPKI means a misprediction every 640 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
+- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.60 MPKI means a misprediction every 625 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
 - The JSON adds conditional, indirect and return mispredictions separately, BTB misses, and *decode redirects*: direct branches that missed in the BTB and were redirected cheaply at decode instead of at execute.
 
 ## Caches
 
 ```output
-l1d   accesses     807315  miss rate   0.06%  MPKI    0.14  mshr-merge 385  prefetch 49/35 useful
+l1d   accesses     794454  miss rate   0.07%  MPKI    0.16  mshr-merge 484  prefetch 46/33 useful
 ```
 
 ### Miss rate and MPKI
@@ -132,26 +134,28 @@ l1d   accesses     807315  miss rate   0.06%  MPKI    0.14  mshr-merge 385  pref
 - Miss rate describes the cache: how well it holds the accesses it sees.
 - MPKI describes the cost to the program: how often an instruction has to wait for the next level.
 
-Lower levels only see the misses of the levels above, so their miss rates are often high and harmless. In the report above, the L2 misses 67% and the L3 misses 100% of their accesses, but there are only a few hundred accesses each: the MPKI is about 0.1, and CoreMark's data lives in the L1. Look at MPKI first, then at miss rates.
+With several cores each core has private `l1i.N`, `l1d.N` and `l2.N` caches and shares the `l3`. A private cache's MPKI is per instruction of its own core; the shared L3's is per instruction of all cores. The `l1d_miss_rate` and `l2_miss_rate` columns of `simpipe sweep` (and of the Python and GUI sweeps) cover every core's caches of that level.
+
+Lower levels only see the misses of the levels above, so their miss rates are often high and harmless. In the report above, the L2 misses 86% and the L3 misses 100% of their accesses, but there are only about a hundred accesses each: the MPKI is below 0.05, and CoreMark's data lives in the L1. Look at MPKI first, then at miss rates.
 
 ### MSHR merges
 
 An MSHR (miss-status holding register) tracks one outstanding miss. When another access misses on a line that is already being fetched, it **merges** into the existing MSHR instead of sending a second request. Merges are counted as misses (they still wait for the data) but cost no extra bandwidth. Many merges mean the program touches consecutive data while the first miss is in flight, which is typical for streaming code.
 
-The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 5.6 times speedup from 1 to 16 MSHRs.
+The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 9.2 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
 
 ### Prefetch accuracy and timeliness
 
 ```output
-prefetch 49/35 useful
+prefetch 46/33 useful
 ```
 
-The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (35/49 = 71% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free).
+The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (33/46 = 72% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free).
 
 ## DRAM
 
 ```output
-dram  reads 436  writes 0  row-hit 96.1%  avg latency 89.2
+dram  reads 417  writes 0  row-hit 93.5%  avg latency 90.4
 ```
 
 DRAM is organized in banks, each with one open **row** (page). An access to the open row is a **row hit** and costs only the column access time (`t_cas`). An access to a different row must close the current one (`t_rp`) and open the new one (`t_rcd`) first. Sequential access patterns give high row-hit rates; random patterns and bank conflicts give low ones. **avg latency** is the mean read latency in core cycles, including queuing and the controller overhead. The JSON separates `row_misses` (bank idle) from `row_conflicts` (another row open) and reports bus-busy cycles, which show how close the channel is to saturation.
@@ -160,11 +164,11 @@ DRAM is organized in banks, each with one open **row** (page). An access to the 
 
 ```output
 kernel vector_add  grid [4, 1, 1] block [256, 1, 1]
-cycles 802  warp-insts 608  IPC 0.758  SIMD eff 100.0%
+cycles 1002  warp-insts 608  IPC 0.607  SIMD eff 100.0%
 occupancy achieved 23.8% / theoretical 100.0% (limited by warps, 4 blocks/SM)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  shared bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
-issue slots: issued 9.5% scoreboard 3.2% memory 75.3% pipeline 5.0% barrier 0.0% idle 1.0% drained 6.0%
+issue slots: issued 7.6% scoreboard 2.6% memory 60.3% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 ```
 
 ### IPC and warp instructions
@@ -201,11 +205,27 @@ Each scheduler, each cycle, either issues an instruction or records why it could
 | **scoreboard** | The warps' next instructions wait for results of earlier ones (data dependencies) |
 | **memory** | Warps wait for global memory (loads in flight, atomics) |
 | **pipeline** | The functional unit (ALU, SFU or LDST) was busy |
+| **mem_throttle** | The next instruction is a memory access and the SM's load/store unit is held by an earlier request waiting for a free L1 MSHR or cache port (memory back-pressure) |
 | **barrier** | Warps wait at `bar.sync` for the rest of their block |
 | **idle** | No warp was resident on this scheduler |
 | **drained** | The scheduler's warps have finished while others are still running |
 
-`vector_add` spends 75% of its slots waiting for memory: it is a memory-bound kernel, as expected for one addition per 12 bytes moved. The [GPU guide](gpu-simt.html#profiling-with-the-gpu-dashboard) works through examples.
+`vector_add` spends 60% of its slots waiting for memory and issues in fewer than 8%: it is a memory-bound kernel, as expected for one addition per 12 bytes moved. The [GPU guide](gpu-simt.html#profiling-with-the-gpu-dashboard) works through examples.
+
+## Reproducing a result
+
+The JSON statistics (`--json`, `Stats` in Python) end with a `meta` block that records what produced them:
+
+| Field | Meaning |
+|---|---|
+| `simpipe_version` | Version of the simulator |
+| `git_hash` | Source revision it was built from (empty when built outside a git checkout) |
+| `command` | The command line, when run from the CLI (`simpipe` followed by the arguments as typed) |
+| `programs` | Each program's file name (without directories), kind (`elf`, `riscv-asm`, `x86-code`, `gem5-trace`) and SHA-256 |
+| `config_sha256` | SHA-256 of the configuration as compact JSON |
+| `config` | The complete configuration, every parameter included: save it as a file and pass it to `-c` to rerun |
+
+A simulation is deterministic: the same binary, configuration, arguments, standard input and environment give bit-identical statistics on every host and with any number of host threads, so there is no random seed to record. Nothing in `meta` depends on the host, the date or the working directory, and the program sees its file name as `argv[0]`, so moving a program to another directory does not change its results either. `host_seconds` and `kips` are the only fields that vary between runs.
 
 ## A short checklist
 

@@ -1,0 +1,143 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 664" width="1200" height="664" role="img" aria-labelledby="title desc">
+<title id="title">How simpipe works</title>
+<desc id="desc">Programs enter functional frontends that execute them exactly and stream correct-path micro-ops to cycle-level timing models (in-order multithreaded or out-of-order cores with branch prediction) backed by a cache hierarchy and DRAM. A separate SIMT GPU path runs SIMT assembly or OpenCL kernels on streaming multiprocessors. Both produce deterministic statistics, pipeline views and results for the CLI, Python and GUI.</desc>
+<rect width="1200" height="664" rx="16" fill="#0d1117"/>
+<text x="32" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#6aa6ff" text-anchor="start" letter-spacing="1.4">CPU SIMULATION</text>
+<text x="822" y="34" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="700" fill="#4ade9a" text-anchor="start" letter-spacing="1.4">GPU SIMULATION</text>
+<line x1="32" y1="44" x2="790" y2="44" stroke="#30363d"/>
+<line x1="822" y1="44" x2="1168" y2="44" stroke="#30363d"/>
+<rect x="32.0" y="58" width="180.5" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="32.0" y="68" width="3" height="38" rx="1.5" fill="#6aa6ff"/>
+<text x="48.0" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">RISC-V ELF</text>
+<text x="48.0" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">RV64GC + Zba/Zbb/Zicond</text>
+<rect x="224.5" y="58" width="180.5" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="224.5" y="68" width="3" height="38" rx="1.5" fill="#6aa6ff"/>
+<text x="240.5" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">x86-64 ELF</text>
+<text x="240.5" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">static binaries and objects</text>
+<rect x="417.0" y="58" width="180.5" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="417.0" y="68" width="3" height="38" rx="1.5" fill="#6aa6ff"/>
+<text x="433.0" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Assembly</text>
+<text x="433.0" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">built-in RISC-V assembler</text>
+<rect x="609.5" y="58" width="180.5" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="609.5" y="68" width="3" height="38" rx="1.5" fill="#6aa6ff"/>
+<text x="625.5" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">gem5 trace</text>
+<text x="625.5" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">original simpipe format</text>
+<rect x="822.0" y="58" width="167.0" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="822.0" y="68" width="3" height="38" rx="1.5" fill="#4ade9a"/>
+<text x="838.0" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">SIMT assembly</text>
+<text x="838.0" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">.simt kernels</text>
+<rect x="1001.0" y="58" width="167.0" height="58" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="1001.0" y="68" width="3" height="38" rx="1.5" fill="#4ade9a"/>
+<text x="1017.0" y="82.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">OpenCL C</text>
+<text x="1017.0" y="103.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">via SPIR-V</text>
+<path d="M 122.25 116 L 122.25 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 314.75 116 L 314.75 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 507.25 116 L 507.25 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 699.75 116 L 699.75 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 122.25 134 L 699.75 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 411.0 134 L 411.0 152" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 406.0 144 L 416.0 144 L 411.0 152 Z" fill="#5b6675"/>
+<path d="M 905.5 116 L 905.5 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 1084.5 116 L 1084.5 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 905.5 134 L 1084.5 134" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 995.0 134 L 995.0 152" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 990.0 144 L 1000.0 144 L 995.0 152 Z" fill="#5b6675"/>
+<rect x="32" y="152" width="758" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="32" y="162" width="3" height="50" rx="1.5" fill="#3dd6c6"/>
+<text x="48" y="183.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">Functional frontends</text>
+<text x="48" y="204.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">exact execution  ·  Linux system-call emulation  ·  ELF loader  ·  decode caches</text>
+<rect x="822" y="152" width="346" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="822" y="162" width="3" height="50" rx="1.5" fill="#4ade9a"/>
+<text x="838" y="183.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">Assembler and reconvergence</text>
+<text x="838" y="204.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">reconvergence points from the CFG  ·  occupancy</text>
+<path d="M 411.0 222 L 411.0 278" fill="none" stroke="#3dd6c6" stroke-width="2" stroke-linejoin="round"/>
+<text x="425.0" y="248" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#e6edf3" text-anchor="start">correct-path micro-ops</text>
+<text x="425.0" y="266" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="400" fill="#7d8896" text-anchor="start">class · registers · address · branch outcome</text>
+<path d="M 995.0 222 L 995.0 290" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 990.0 282 L 1000.0 282 L 995.0 290 Z" fill="#5b6675"/>
+<text x="1009.0" y="257" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#7d8896" text-anchor="start">warps and blocks</text>
+<path d="M 411.0 278 L 168 278 L 168 290" fill="none" stroke="#3dd6c6" stroke-width="2" stroke-linejoin="round"/>
+<path d="M 163 282 L 173 282 L 168 290 Z" fill="#3dd6c6"/>
+<path d="M 411.0 278 L 457 278 L 457 290" fill="none" stroke="#3dd6c6" stroke-width="2" stroke-linejoin="round"/>
+<path d="M 452 282 L 462 282 L 457 290 Z" fill="#3dd6c6"/>
+<rect x="32" y="290" width="272" height="92" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="32" y="300" width="3" height="72" rx="1.5" fill="#a78bfa"/>
+<text x="48" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">In-order pipeline</text>
+<text x="48" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">fine-grained multithreading</text>
+<text x="48" y="361.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">RR · EVENT · COARSE · ICOUNT</text>
+<rect x="320" y="290" width="274" height="92" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="320" y="300" width="3" height="72" rx="1.5" fill="#a78bfa"/>
+<text x="336" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">Out-of-order core</text>
+<text x="336" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">ROB · issue queue · LSQ</text>
+<text x="336" y="361.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">store sets · top-down accounting</text>
+<rect x="622" y="290" width="168" height="92" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="622" y="300" width="3" height="72" rx="1.5" fill="#f7c04a"/>
+<text x="638" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">Branch prediction</text>
+<text x="638" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">TAGE · gshare · bimodal</text>
+<text x="638" y="361.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">BTB · RAS · indirect</text>
+<path d="M 596 336.0 L 622 336.0" fill="none" stroke="#f7c04a" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 614 331.0 L 614 341.0 L 622 336.0 Z" fill="#f7c04a"/>
+<path d="M 620 336.0 L 594 336.0" fill="none" stroke="#f7c04a" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 602 331.0 L 602 341.0 L 594 336.0 Z" fill="#f7c04a"/>
+<rect x="822" y="290" width="346" height="92" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="822" y="300" width="3" height="72" rx="1.5" fill="#4ade9a"/>
+<text x="838" y="323.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="650" fill="#e6edf3" text-anchor="start">Streaming multiprocessors</text>
+<text x="838" y="344.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">warp schedulers · scoreboard · pipes</text>
+<text x="838" y="361.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">SIMT  ·  ITS  ·  MIMD execution</text>
+<path d="M 168 382 L 168 420" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 163 412 L 173 412 L 168 420 Z" fill="#5b6675"/>
+<path d="M 457 382 L 457 420" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 452 412 L 462 412 L 457 420 Z" fill="#5b6675"/>
+<rect x="32" y="420" width="758" height="112" rx="12" fill="#11161d" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="46" y="440" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#ff7eb6" text-anchor="start" letter-spacing="1.2">MEMORY HIERARCHY</text>
+<rect x="46" y="454" width="172" height="62" rx="10" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+<rect x="46" y="464" width="3" height="42" rx="1.5" fill="#ff7eb6"/>
+<text x="62" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">L1I / L1D</text>
+<text x="62" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">MSHRs · prefetchers</text>
+<path d="M 221 485.0 L 243 485.0" fill="none" stroke="#ff7eb6" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 235 480.0 L 235 490.0 L 243 485.0 Z" fill="#ff7eb6"/>
+<rect x="246" y="454" width="150" height="62" rx="10" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+<rect x="246" y="464" width="3" height="42" rx="1.5" fill="#ff7eb6"/>
+<text x="262" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">L2</text>
+<text x="262" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">private per core</text>
+<path d="M 399 485.0 L 421 485.0" fill="none" stroke="#ff7eb6" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 413 480.0 L 413 490.0 L 421 485.0 Z" fill="#ff7eb6"/>
+<rect x="424" y="454" width="162" height="62" rx="10" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+<rect x="424" y="464" width="3" height="42" rx="1.5" fill="#ff7eb6"/>
+<text x="440" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">L3</text>
+<text x="440" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">shared by all cores</text>
+<path d="M 589 485.0 L 611 485.0" fill="none" stroke="#ff7eb6" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 603 480.0 L 603 490.0 L 611 485.0 Z" fill="#ff7eb6"/>
+<rect x="614" y="454" width="162" height="62" rx="10" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+<rect x="614" y="464" width="3" height="42" rx="1.5" fill="#ff7eb6"/>
+<text x="630" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">DRAM</text>
+<text x="630" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">banks · rows · bus</text>
+<path d="M 995.0 382 L 995.0 420" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 990.0 412 L 1000.0 412 L 995.0 420 Z" fill="#5b6675"/>
+<rect x="822" y="420" width="346" height="112" rx="12" fill="#11161d" stroke="#30363d" stroke-width="1" stroke-dasharray="4 4"/>
+<text x="836" y="440" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="700" fill="#4ade9a" text-anchor="start" letter-spacing="1.2">GPU MEMORY</text>
+<rect x="836" y="454" width="318" height="62" rx="10" fill="#1c2330" stroke="#30363d" stroke-width="1"/>
+<rect x="836" y="464" width="3" height="42" rx="1.5" fill="#4ade9a"/>
+<text x="852" y="480.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Sectored L1 · shared memory</text>
+<text x="852" y="501.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">coalescing · bank conflicts · L2 · DRAM</text>
+<path d="M 411.0 532 L 411.0 568" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 406.0 560 L 416.0 560 L 411.0 568 Z" fill="#5b6675"/>
+<path d="M 995.0 532 L 995.0 568" fill="none" stroke="#5b6675" stroke-width="1.6" stroke-linejoin="round"/>
+<path d="M 990.0 560 L 1000.0 560 L 995.0 568 Z" fill="#5b6675"/>
+<rect x="32.0" y="568" width="275.0" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="32.0" y="578" width="3" height="50" rx="1.5" fill="#6aa6ff"/>
+<text x="48.0" y="598.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Statistics</text>
+<text x="48.0" y="619.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">IPC · top-down · caches · DRAM</text>
+<rect x="319.0" y="568" width="275.0" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="319.0" y="578" width="3" height="50" rx="1.5" fill="#6aa6ff"/>
+<text x="335.0" y="598.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Pipeline view</text>
+<text x="335.0" y="619.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">Kanata log · live diagram</text>
+<rect x="606.0" y="568" width="275.0" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="606.0" y="578" width="3" height="50" rx="1.5" fill="#6aa6ff"/>
+<text x="622.0" y="598.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Interfaces</text>
+<text x="622.0" y="619.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">CLI · Python API · native GUI</text>
+<rect x="893.0" y="568" width="275.0" height="70" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<rect x="893.0" y="578" width="3" height="50" rx="1.5" fill="#6aa6ff"/>
+<text x="909.0" y="598.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="650" fill="#e6edf3" text-anchor="start">Deterministic</text>
+<text x="909.0" y="619.5" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#aeb8c4" text-anchor="start">bit-identical at any thread count</text>
+</svg>

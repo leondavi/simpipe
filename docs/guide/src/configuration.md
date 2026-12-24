@@ -129,13 +129,16 @@ Without a `preset` key, a file is merged over `ooo-medium`. The GUI's **Save con
 
 ### Validation
 
-The engine checks every configuration before it runs. Unknown keys are rejected with the list of valid keys, values must have the right type, and a few rules apply:
+The engine checks every configuration before it runs and reports all problems at once, each with its dotted path. Unknown keys are rejected with the list of valid keys, values must have the right type, and these rules apply:
 
-- `cores` is at least 1;
-- out-of-order widths are at least 1 and the ROB is at least as large as the rename width;
-- the issue, load and store queues are not empty;
-- `int_phys_regs` and `fp_phys_regs` exceed 32 (the architectural registers must fit);
-- in-order threads, widths and fetch queue are at least 1.
+- **Machine:** `cores` is 1 to 256 and `freq_ghz` is greater than 0.
+- **Out-of-order core:** every width (`fetch_width`, `rename_width`, `issue_width`, `commit_width`), queue (`iq_size`, `lq_size`, `sq_size`, `store_buffer`), `store_drain_width` and `max_taken_per_cycle` is at least 1; `fetch_buffer >= fetch_width`; `rob_size >= rename_width`; `fetch_block_bytes` is a power of two of at least 4; `int_phys_regs` and `fp_phys_regs` exceed 32 (the architectural registers must fit).
+- **In-order core:** `threads` is 1 to 256; `fetch_width`, `issue_width`, `execute_stages` and `store_buffer` are at least 1; `fetch_queue >= fetch_width`.
+- **Functional units** (`ooo.fus`, `inorder.fus`): at least one pool, each with `count >= 1`, at least one op class, and latencies of at least 1.
+- **Branch predictor:** `table_bits` 1 to 24, `history_bits` 1 to 63, `indirect_bits` 2 to 20, `tage_tables` 1 to 16, `tage_table_bits` 1 to 24, `tage_tag_bits` 4 to 16, `btb_assoc` 1 to 64, `ras_entries` 1 to 65536, and `btb_entries >= btb_assoc`.
+- **Caches** (every level present): `size_kb`, `assoc`, `mshrs` and `ports` at least 1; `line_bytes` a power of two of at least 4; at least one set (`size_kb x 1024 >= assoc x line_bytes`); a next-line prefetcher `degree` of at least 1, a stride prefetcher `degree` of 1 to 8 and `table` of at least 1.
+- **DRAM:** `channels`, `banks`, `t_ccd` and `write_queue` at least 1; `bytes_per_cycle >= 1`; `interleave_bytes` a power of two of at least 64; `row_bytes` a power of two no smaller than `interleave_bytes`.
+- **Sampling:** `sim.sampling.unit_insts >= 1`.
 
 ## Parameter reference
 
