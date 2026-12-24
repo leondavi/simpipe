@@ -23,7 +23,6 @@ use crate::mem::GuestMemory;
 pub const STACK_TOP: u64 = 0x7fff_f000_0000;
 pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_BASE: u64 = 0x2000_0000_0000;
-
 pub mod nr {
     pub const GETCWD: u64 = 17;
     pub const DUP: u64 = 23;
@@ -87,6 +86,7 @@ pub mod nr {
 }
 
 const ENOENT: i64 = 2;
+const EEXIST: i64 = 17;
 const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
@@ -191,6 +191,18 @@ fn normalize(base: &str, path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
+}
+
+/// Inode number of an absolute normalized guest path. It depends on the
+/// path alone (not on the order files were added, so a `--mount` gives the
+/// same numbers on every host) and differs between files and directories:
+/// tree walkers such as `nftw` take a repeated inode for a cycle.
+fn inode(path: &str) -> u64 {
+    if path == "/" {
+        return 2;
+    }
+    let h = sha256(path.as_bytes());
+    (u64::from_le_bytes(h[..8].try_into().unwrap()) >> 16) | 1 << 48
 }
 
 /// A NUL-terminated guest string (at most 4096 bytes, as PATH_MAX).
@@ -399,7 +411,14 @@ impl LinuxEnv {
                 None => return Err(-EBADF),
             }
         };
-        Ok(normalize(&base, &path))
+        let p = normalize(&base, &path);
+        // A path through a file or device, or a file named with a trailing
+        // slash, is not a directory.
+        let not_dir = |n: &str| self.node(n).is_some_and(|n| !matches!(n, Node::Dir));
+        if (path.ends_with('/') && not_dir(&p)) || p.match_indices('/').skip(1).any(|(i, _)| not_dir(&p[..i])) {
+            return Err(-ENOTDIR);
+        }
+        Ok(p)
     }
 
     /// Entries of a directory: `.`, `..`, then the children in name order
@@ -428,13 +447,13 @@ impl LinuxEnv {
         v
     }
 
-    fn node_stat(&self, n: &Node) -> StatInfo {
+    /// Metadata of node `n` at the absolute normalized `path`.
+    fn node_stat(&self, path: &str, n: &Node) -> StatInfo {
+        let ino = inode(path);
         match n {
-            Node::File(i) => {
-                StatInfo { mode: S_IFREG | 0o444, size: self.files[*i].data.len() as u64, ino: 100 + *i as u64 }
-            }
-            Node::Dir => StatInfo { mode: S_IFDIR | 0o555, size: 4096, ino: 2 },
-            Node::Dev(_) => StatInfo { mode: S_IFCHR | 0o666, size: 0, ino: 3 },
+            Node::File(i) => StatInfo { mode: S_IFREG | 0o444, size: self.files[*i].data.len() as u64, ino },
+            Node::Dir => StatInfo { mode: S_IFDIR | 0o555, size: 4096, ino },
+            Node::Dev(_) => StatInfo { mode: S_IFCHR | 0o666, size: 0, ino },
         }
     }
 
@@ -517,9 +536,12 @@ impl LinuxEnv {
     fn stat_of(&self, fd: u64) -> Option<StatInfo> {
         Some(match *self.fds.get(&fd)? {
             Fd::Stdin | Fd::Stdout | Fd::Stderr => StatInfo { mode: S_IFCHR | 0o620, size: 0, ino: 4 },
-            Fd::File { file, .. } => self.node_stat(&Node::File(file)),
-            Fd::Dir { .. } => self.node_stat(&Node::Dir),
-            Fd::Null | Fd::Zero | Fd::Urandom => self.node_stat(&Node::Dev(Fd::Null)),
+            Fd::File { file, .. } => self.node_stat(&self.files[file].path, &Node::File(file)),
+            Fd::Dir { dir, .. } => self.node_stat(&self.dirs[dir], &Node::Dir),
+            d @ (Fd::Null | Fd::Zero | Fd::Urandom) => {
+                let name = DEVICES.iter().find(|e| e.1 == d).map_or("null", |e| e.0);
+                self.node_stat(&format!("/dev/{name}"), &Node::Dev(d))
+            }
         })
     }
 
@@ -833,6 +855,7 @@ impl LinuxEnv {
             OPENAT => {
                 const O_ACCMODE: u64 = 3;
                 const O_CREAT: u64 = 0o100;
+                const O_EXCL: u64 = 0o200;
                 const O_DIRECTORY: u64 = 0o200000;
                 match self.resolve(mem, a[0], a[1]) {
                     Err(e) => e,
@@ -841,6 +864,7 @@ impl LinuxEnv {
                         let fd = match self.node(&path) {
                             None if flags & O_CREAT != 0 => Err(-EROFS),
                             None => Err(-ENOENT),
+                            Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(-EEXIST),
                             Some(Node::Dir) if write => Err(-EISDIR),
                             Some(Node::Dir) => {
                                 self.dirs.push(path);
@@ -885,7 +909,8 @@ impl LinuxEnv {
             },
             GETDENTS64 => match self.fds.get(&a[0]).copied() {
                 Some(Fd::Dir { dir, pos }) => {
-                    let entries = self.dir_entries(&self.dirs[dir].clone());
+                    let path = self.dirs[dir].clone();
+                    let entries = self.dir_entries(&path);
                     let (mut off, mut k) = (0u64, pos as usize);
                     while k < entries.len() {
                         let (name, is_dir) = &entries[k];
@@ -894,7 +919,8 @@ impl LinuxEnv {
                             break;
                         }
                         let rec = a[1] + off;
-                        mem.write_u64(rec, 10 + k as u64); // d_ino
+                        let ino = inode(&if name == "." { path.clone() } else { normalize(&path, name) });
+                        mem.write_u64(rec, ino); // d_ino
                         mem.write_u64(rec + 8, k as u64 + 1); // d_off: next entry
                         mem.write_u16(rec + 16, reclen as u16);
                         mem.write_u8(rec + 18, if *is_dir { 4 } else { 8 }); // DT_DIR / DT_REG
@@ -928,12 +954,13 @@ impl LinuxEnv {
                 let empty_path = a[1] != 0 && mem.read_u8(a[1]) == 0;
                 let st = if flags & AT_EMPTY_PATH != 0 && empty_path {
                     if a[0] as i64 == AT_FDCWD {
-                        Ok(self.node_stat(&Node::Dir))
+                        Ok(self.node_stat(&self.cwd, &Node::Dir))
                     } else {
                         self.stat_of(a[0]).ok_or(-EBADF)
                     }
                 } else {
-                    self.resolve(mem, a[0], a[1]).and_then(|p| self.node(&p).map(|n| self.node_stat(&n)).ok_or(-ENOENT))
+                    self.resolve(mem, a[0], a[1])
+                        .and_then(|p| self.node(&p).map(|n| self.node_stat(&p, &n)).ok_or(-ENOENT))
                 };
                 match st {
                     Ok(st) if num == STATX => {
@@ -1759,5 +1786,276 @@ mod tests {
         let ur = call(&mut env, &mut mem, OPENAT, &[cwd, path, 0, 0]) as u64;
         assert_eq!(call(&mut env, &mut mem, READ, &[ur, 0x2000, 8]), 8);
         assert_ne!(mem.read_u64(0x2000), 0);
+    }
+
+    /// `st_ino` of `path` (generic `struct stat`).
+    fn ino_of(env: &mut LinuxEnv, mem: &mut GuestMemory, path: &str) -> u64 {
+        let p = put_str(mem, 0xe000, path);
+        assert_eq!(call(env, mem, NEWFSTATAT, &[AT_FDCWD as u64, p, 0xf000, 0]), 0, "{path}");
+        mem.read_u64(0xf000 + 8)
+    }
+
+    #[test]
+    fn inodes_identify_paths() {
+        // Every directory used to have inode 2, so musl's nftw took each
+        // subdirectory for a cycle back to its parent and skipped it; file
+        // inodes followed the order files were added (host `read_dir` order
+        // for `--mount`).
+        let mut inos = Vec::new();
+        for order in [["/t/a", "/t/s/b", "/t/s/u/c"], ["/t/s/u/c", "/t/s/b", "/t/a"]] {
+            let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+            for f in order {
+                env.add_file(f, f.as_bytes().to_vec()).unwrap();
+            }
+            let paths = ["/", "/t", "/t/a", "/t/s", "/t/s/b", "/t/s/u", "/t/s/u/c", "/dev", "/dev/null"];
+            let v: Vec<u64> = paths.iter().map(|p| ino_of(&mut env, &mut mem, p)).collect();
+            let distinct: std::collections::BTreeSet<_> = v.iter().collect();
+            assert_eq!(distinct.len(), v.len(), "{v:?}");
+            // fstat of an open descriptor and getdents64's d_ino agree with stat.
+            let p = put_str(&mut mem, 0x1000, "/t/s");
+            let fd = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, p, 0o200000, 0]) as u64;
+            assert_eq!(call(&mut env, &mut mem, FSTAT, &[fd, 0x2000]), 0);
+            assert_eq!(mem.read_u64(0x2008), v[3]);
+            let n = call(&mut env, &mut mem, GETDENTS64, &[fd, 0x3000, 4096]) as u64;
+            let (mut off, mut d_inos) = (0, Vec::new());
+            while off < n {
+                d_inos.push(mem.read_u64(0x3000 + off));
+                off += mem.read_u16(0x3000 + off + 16) as u64;
+            }
+            assert_eq!(d_inos, [v[3], v[1], v[4], v[5]], ". .. b u");
+            let p = put_str(&mut mem, 0x1000, "/dev/zero");
+            let fd = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, p, 0, 0]) as u64;
+            call(&mut env, &mut mem, FSTAT, &[fd, 0x2000]);
+            assert_eq!(mem.read_u64(0x2008), ino_of(&mut env, &mut mem, "/dev/zero"));
+            inos.push(v);
+        }
+        assert_eq!(inos[0], inos[1], "independent of the order files were added");
+    }
+
+    #[test]
+    fn path_lookup_errors_follow_linux() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.add_file("/d/f", b"x".to_vec()).unwrap();
+        let cwd = AT_FDCWD as u64;
+        let open = |env: &mut LinuxEnv, mem: &mut GuestMemory, path: &str, flags: u64| {
+            let p = put_str(mem, 0x1000, path);
+            call(env, mem, OPENAT, &[cwd, p, flags, 0])
+        };
+        // A file used as a directory.
+        assert_eq!(open(&mut env, &mut mem, "/d/f/", 0), -ENOTDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/f/x", 0), -ENOTDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/f/x", 0o101), -ENOTDIR);
+        assert_eq!(open(&mut env, &mut mem, "/dev/null/x", 0), -ENOTDIR);
+        let p = put_str(&mut mem, 0x1000, "/d/f/x");
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd, p, 0x2000, 0]), -ENOTDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/g/x", 0), -ENOENT);
+        // O_CREAT | O_EXCL on an existing file or directory.
+        assert_eq!(open(&mut env, &mut mem, "/d/f", 0o300), -EEXIST);
+        assert_eq!(open(&mut env, &mut mem, "/d", 0o300), -EEXIST);
+        assert_eq!(open(&mut env, &mut mem, "/d/f", 0o100), 3, "O_CREAT alone opens it");
+        assert_eq!(open(&mut env, &mut mem, "/d/", 0o200000), 4);
+    }
+
+    /// xorshift64 for the randomized tests.
+    fn rng(x: &mut u64) -> u64 {
+        *x ^= *x << 13;
+        *x ^= *x >> 7;
+        *x ^= *x << 17;
+        *x
+    }
+
+    #[test]
+    fn mmap_allocator_never_hands_out_live_pages() {
+        const ANON: u64 = 0x22;
+        const FIXED: u64 = 0x10;
+        let p0 = MMAP_BASE / PAGE;
+        for seed in 1..40u64 {
+            let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+            let mut live = std::collections::BTreeSet::new();
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for step in 0..400 {
+                let r = rng(&mut x);
+                let len = 1 + (r >> 8) % 24;
+                let at = p0 + (r >> 20) % 160;
+                match r % 4 {
+                    0 | 1 => {
+                        let a = call(&mut env, &mut mem, MMAP, &[0, len * PAGE, 3, ANON, u64::MAX, 0]) as u64;
+                        assert_eq!(a % PAGE, 0);
+                        for pg in a / PAGE..a / PAGE + len {
+                            assert!(pg >= p0 && live.insert(pg), "seed {seed} step {step}: page {pg:#x} reused");
+                        }
+                    }
+                    2 => {
+                        let a = call(&mut env, &mut mem, MMAP, &[at * PAGE, len * PAGE, 3, ANON | FIXED, u64::MAX, 0]);
+                        assert_eq!(a as u64, at * PAGE);
+                        live.extend(at..at + len);
+                    }
+                    _ => {
+                        assert_eq!(call(&mut env, &mut mem, MUNMAP, &[at * PAGE, len * PAGE]), 0);
+                        for pg in at..at + len {
+                            live.remove(&pg);
+                        }
+                    }
+                }
+                // Free ranges: disjoint, below the top, never over a live page.
+                let mut prev_end = 0;
+                for (&a, &l) in &env.mmap_free {
+                    assert!(l > 0 && a >= prev_end && a + l <= env.mmap_top, "seed {seed} step {step}");
+                    assert!(live.range(a / PAGE..(a + l) / PAGE).next().is_none(), "seed {seed} step {step}");
+                    prev_end = a + l;
+                }
+                assert!(live.range(env.mmap_top / PAGE..).next().is_none(), "seed {seed} step {step}: above top");
+            }
+        }
+    }
+
+    #[test]
+    fn descriptor_table_matches_a_reference_model() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum R {
+            Out,
+            In,
+            File(usize, u64),
+            Dir(u64),
+            Dev,
+        }
+        let files: [&[u8]; 2] = [b"0123456789abcdef", b"xyz"];
+        let paths = ["/f/a", "/f/b", "/f", "/missing", "/dev/null", "/f/a/x"];
+        for seed in 1..60u64 {
+            let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+            env.add_file("/f/a", files[0].to_vec()).unwrap();
+            env.add_file("/f/b", files[1].to_vec()).unwrap();
+            for (i, p) in paths.iter().enumerate() {
+                put_str(&mut mem, 0x1000 + 0x100 * i as u64, p);
+            }
+            let mut model: BTreeMap<u64, R> = BTreeMap::from([(0, R::In), (1, R::Out), (2, R::Out)]);
+            let lowest = |m: &BTreeMap<u64, R>, min: u64| (min..).find(|f| !m.contains_key(f)).unwrap();
+            let mut x = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            for step in 0..300 {
+                let r = rng(&mut x);
+                let fd = (r >> 8) % 8;
+                let ctx = format!("seed {seed} step {step} op {} fd {fd}", r % 9);
+                match r % 9 {
+                    0 => {
+                        let k = ((r >> 16) % paths.len() as u64) as usize;
+                        let got = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, 0x1000 + 0x100 * k as u64, 0, 0]);
+                        let want = match k {
+                            0 | 1 => Ok(R::File(k, 0)),
+                            2 => Ok(R::Dir(0)),
+                            3 => Err(-ENOENT),
+                            4 => Ok(R::Dev),
+                            _ => Err(-ENOTDIR),
+                        };
+                        match want {
+                            Ok(f) => {
+                                let n = lowest(&model, 0);
+                                assert_eq!(got, n as i64, "{ctx}");
+                                model.insert(n, f);
+                            }
+                            Err(e) => assert_eq!(got, e, "{ctx}"),
+                        }
+                    }
+                    1 => {
+                        let got = call(&mut env, &mut mem, CLOSE, &[fd]);
+                        assert_eq!(got, if model.remove(&fd).is_some() { 0 } else { -EBADF }, "{ctx}");
+                    }
+                    2 => {
+                        let got = call(&mut env, &mut mem, DUP, &[fd]);
+                        match model.get(&fd).copied() {
+                            Some(f) => {
+                                let n = lowest(&model, 0);
+                                assert_eq!(got, n as i64, "{ctx}");
+                                model.insert(n, f);
+                            }
+                            None => assert_eq!(got, -EBADF, "{ctx}"),
+                        }
+                    }
+                    3 => {
+                        let new = (r >> 16) % 8;
+                        let got = call(&mut env, &mut mem, DUP3, &[fd, new, 0]);
+                        match model.get(&fd).copied() {
+                            None => assert_eq!(got, -EBADF, "{ctx}"),
+                            Some(_) if new == fd => assert_eq!(got, -EINVAL, "{ctx}"),
+                            Some(f) => {
+                                assert_eq!(got, new as i64, "{ctx}");
+                                model.insert(new, f);
+                            }
+                        }
+                    }
+                    4 | 5 => {
+                        let len = (r >> 16) % 7;
+                        let got = call(&mut env, &mut mem, READ, &[fd, 0x8000, len]);
+                        match model.get(&fd).copied() {
+                            None | Some(R::Out) => assert_eq!(got, -EBADF, "{ctx}"),
+                            Some(R::In) | Some(R::Dev) => assert_eq!(got, 0, "{ctx}"),
+                            Some(R::Dir(_)) => assert_eq!(got, -EISDIR, "{ctx}"),
+                            Some(R::File(i, pos)) => {
+                                let d = files[i];
+                                let n = (len as usize).min(d.len().saturating_sub(pos as usize));
+                                assert_eq!(got, n as i64, "{ctx}");
+                                let mut b = vec![0u8; n];
+                                mem.read_bytes(0x8000, &mut b);
+                                let at = (pos as usize).min(d.len());
+                                assert_eq!(b, &d[at..at + n], "{ctx}");
+                                // Duplicates share nothing here: each fd has its own offset.
+                                model.insert(fd, R::File(i, pos + n as u64));
+                            }
+                        }
+                    }
+                    6 => {
+                        let whence = (r >> 16) % 4;
+                        let off = ((r >> 24) % 24) as i64 - 6;
+                        let got = call(&mut env, &mut mem, LSEEK, &[fd, off as u64, whence]);
+                        match model.get(&fd).copied() {
+                            None => assert_eq!(got, -EBADF, "{ctx}"),
+                            Some(R::In | R::Out) => assert_eq!(got, -ESPIPE, "{ctx}"),
+                            Some(R::Dev) => assert_eq!(got, 0, "{ctx}"),
+                            Some(R::File(_, pos) | R::Dir(pos)) => {
+                                let end = match model[&fd] {
+                                    R::File(i, _) => files[i].len() as i64,
+                                    _ => 4, // ., .., a, b
+                                };
+                                let base = [Some(0), Some(pos as i64), Some(end), None][whence as usize];
+                                match base.map(|b| b + off) {
+                                    Some(p) if p >= 0 => {
+                                        assert_eq!(got, p, "{ctx}");
+                                        model.insert(
+                                            fd,
+                                            match model[&fd] {
+                                                R::File(i, _) => R::File(i, p as u64),
+                                                _ => R::Dir(p as u64),
+                                            },
+                                        );
+                                    }
+                                    _ => assert_eq!(got, -EINVAL, "{ctx}"),
+                                }
+                            }
+                        }
+                    }
+                    7 => {
+                        let got = call(&mut env, &mut mem, FSTAT, &[fd, 0x9000]);
+                        assert_eq!(got, if model.contains_key(&fd) { 0 } else { -EBADF }, "{ctx}");
+                        if let Some(R::File(i, _)) = model.get(&fd) {
+                            assert_eq!(mem.read_u64(0x9000 + 48), files[*i].len() as u64, "{ctx}");
+                        }
+                    }
+                    _ => {
+                        let got = call(&mut env, &mut mem, GETDENTS64, &[fd, 0xa000, 64]);
+                        match model.get(&fd).copied() {
+                            None => assert_eq!(got, -EBADF, "{ctx}"),
+                            Some(R::Dir(pos)) => {
+                                // 24-byte records: 2 fit in 64 bytes.
+                                let n = 4u64.saturating_sub(pos).min(2);
+                                assert_eq!(got, 24 * n as i64, "{ctx}");
+                                model.insert(fd, R::Dir(pos + n));
+                            }
+                            Some(_) => assert_eq!(got, -ENOTDIR, "{ctx}"),
+                        }
+                    }
+                }
+                let open: Vec<u64> = env.fds.keys().copied().collect();
+                assert_eq!(open, model.keys().copied().collect::<Vec<_>>(), "{ctx}");
+            }
+        }
     }
 }
