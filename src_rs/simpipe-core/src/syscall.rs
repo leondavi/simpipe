@@ -738,7 +738,7 @@ impl LinuxEnv {
         // bit per base extension letter, IMAFDC).
         let hwcap = match img.isa {
             crate::types::Isa::X86 => crate::isa::x86::CPUID1_EDX as u64,
-            _ => [b'i', b'm', b'a', b'f', b'd', b'c'].iter().fold(0, |m, c| m | 1 << (c - b'a')),
+            _ => b"imafdc".iter().fold(0, |m, c| m | 1 << (c - b'a')),
         };
         let execfn = argv.first().copied().unwrap_or(0);
         let auxv: [(u64, u64); 15] = [

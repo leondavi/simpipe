@@ -101,7 +101,7 @@ maturin develop
 
 ### "error: rustc 1.xx is not supported"
 
-simpipe needs Rust 1.82 or newer: `rustup update`.
+simpipe needs Rust 1.87 or newer, and the desktop app 1.96 or newer: `rustup update`.
 
 ## Results
 
@@ -148,7 +148,7 @@ On the command line, all `--buffer` parameters come first, then all `--scalar` p
 
 ### Which platforms are supported?
 
-Linux, macOS and Windows: anywhere Rust 1.82 runs. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+Linux, macOS and Windows: anywhere a current Rust runs (1.87 or newer; 1.96 for the desktop app). Installers exist for macOS, Debian and Ubuntu. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
 
 ### Which version am I running?
 

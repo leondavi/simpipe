@@ -1,7 +1,7 @@
 ---
 title: Quick start
 description: Install Rust, build simpipe, run a first benchmark, open the GUI and write a first Python script.
-lede: From a fresh machine to your first top-down breakdown in about five minutes. You need Rust 1.82 or newer and, for the Python API, Python 3.9 or newer.
+lede: From a fresh machine to your first top-down breakdown in about five minutes. You need Rust 1.87 or newer (1.96 for the desktop app) and, for the Python API, Python 3.9 or newer.
 ---
 
 :::note Installers
@@ -14,7 +14,7 @@ simpipe is written in Rust. If you do not have it yet, install it with [rustup](
 
 ```shell
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-rustc --version        # 1.82 or newer
+rustc --version        # 1.87 or newer; 1.96 or newer for the GUI
 ```
 
 :::note Linux desktop dependencies

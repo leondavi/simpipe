@@ -830,7 +830,7 @@ impl PipelineView {
             let letters = px >= 12.0 && bar_h >= 11.0;
             let glow = self.change.as_ref().and_then(|c| {
                 let age = c.at.elapsed().as_secs_f32();
-                (age < GLOW_SECS && !c.ids.is_empty()).then(|| (c, 1.0 - age / GLOW_SECS))
+                (age < GLOW_SECS && !c.ids.is_empty()).then_some((c, 1.0 - age / GLOW_SECS))
             });
             if glow.is_some() {
                 ui.ctx().request_repaint();

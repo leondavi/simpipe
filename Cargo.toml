@@ -14,6 +14,7 @@ edition = "2021"
 authors = ["David Leon"]
 license = "GPL-3.0-or-later"
 repository = "https://github.com/leondavi/simpipe"
+rust-version = "1.87"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

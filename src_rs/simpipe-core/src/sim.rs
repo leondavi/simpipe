@@ -858,7 +858,7 @@ impl Simulation {
             let order = ["l1i", "l1d", "l2", "l3"];
             (order.iter().position(|o| c.name.starts_with(o)).unwrap_or(9), c.name.clone())
         });
-        let exit_code = self.cores.iter_mut().next().and_then(|c| c.threads().next().and_then(|t| t.fe.exit_code()));
+        let exit_code = self.cores.first_mut().and_then(|c| c.threads().next().and_then(|t| t.fe.exit_code()));
         let host = self.host_elapsed;
         let mut unknown_syscalls = BTreeMap::new();
         for c in self.cores.iter_mut() {

@@ -871,7 +871,7 @@ impl OooCore {
         // Replayed uops keep their original prediction outcome: the predictor
         // already saw them and must not be trained (or the RAS updated) twice.
         let mut rf: std::collections::VecDeque<bool> = flags.into();
-        rf.extend(self.replay_flags.drain(..));
+        rf.append(&mut self.replay_flags);
         self.replay_flags = rf;
         self.stats.squashed_uops += n;
         self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(slots);

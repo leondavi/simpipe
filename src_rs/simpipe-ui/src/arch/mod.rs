@@ -334,9 +334,7 @@ impl App {
         self.arch.canvas = canvas;
         let resp = ui.allocate_rect(avail, Sense::click());
         let now = self.arch.now();
-        let running;
-        let empty_hint;
-        match mode {
+        let (running, empty_hint) = match mode {
             Mode::Cpu => {
                 let Some((cfg, h)) = cfg_cpu else {
                     ui.label(theme::hint("The CPU configuration is not valid."));
@@ -359,8 +357,7 @@ impl App {
                 if dirty || self.arch.panel.window_cycles > 0 {
                     self.arch.update_pin_history();
                 }
-                running = self.running;
-                empty_hint = snap.is_none().then_some("Load and run a program: the blocks heat up as they work.");
+                (self.running, snap.is_none().then_some("Load and run a program: the blocks heat up as they work."))
             }
             Mode::Gpu => {
                 let Some((cfg, h)) = cfg_gpu else {
@@ -380,11 +377,11 @@ impl App {
                 }
                 let stats = self.gpu_result.as_ref().map(|r| &r.stats);
                 self.arch.panel.ingest_gpu(now, &cfg, stats, self.gpu_epoch);
-                running = self.gpu_busy && self.gpu_running;
-                empty_hint = (stats.is_none() && !self.gpu_busy)
+                let hint = (stats.is_none() && !self.gpu_busy)
                     .then_some("Launch a kernel: the compute units heat up as they work.");
+                (self.gpu_busy && self.gpu_running, hint)
             }
-        }
+        };
         // ---------------------------------------------------- animation
         let dt = self.arch.last_now.map(|t| (now - t) as f32).unwrap_or(0.0).clamp(0.0, 0.1);
         self.arch.last_now = Some(now);

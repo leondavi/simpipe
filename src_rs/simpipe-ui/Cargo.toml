@@ -5,6 +5,9 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+# egui 0.38 needs Rust 1.96; the engine, CLI and Python package need 1.87.
+rust-version = "1.96"
 
 [[bin]]
 name = "simpipe-ui"

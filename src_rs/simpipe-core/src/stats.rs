@@ -358,7 +358,7 @@ impl SimStats {
                 miss += c.stats.misses;
             }
         }
-        found.then(|| if acc > 0 { miss as f64 / acc as f64 } else { 0.0 })
+        found.then_some(if acc > 0 { miss as f64 / acc as f64 } else { 0.0 })
     }
 
     /// All cores combined into one record, for chip-wide views of a

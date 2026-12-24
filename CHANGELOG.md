@@ -23,6 +23,13 @@
   `examples/bin`, so an unrelated `examples` folder where it was started is
   ignored. `SIMPIPE_HOME` points it at any folder that contains the examples.
 
+### Build
+- The crates now declare the Rust versions they need (`rust-version`):
+  1.87 for the engine, the CLI and the Python package, 1.96 for the desktop
+  app (egui 0.38). The documentation said 1.82, which recent dependencies
+  and standard-library calls had already raised.
+- Clean under clippy 1.101 (the CI toolchain), which flags a few new lints.
+
 ## v0.1.2 (2026-12-24)
 
 ### Architecture view (GUI)

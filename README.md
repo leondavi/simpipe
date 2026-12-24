@@ -91,7 +91,7 @@ To build from source, or for the Python API, follow the quick start below.
 
 ## Quick start
 
-You need Rust ≥ 1.82 (via [rustup](https://rustup.rs)), and Python ≥ 3.9 for
+You need Rust ≥ 1.87 (≥ 1.96 for the GUI; via [rustup](https://rustup.rs)), and Python ≥ 3.9 for
 the Python API.
 
 ```bash
