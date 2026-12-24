@@ -51,6 +51,8 @@ enum Shot {
 }
 
 pub struct Shots {
+    /// Frames the first CPU shot may still wait for the run to make progress.
+    wait_budget: u32,
     slot: Slot,
     dir: PathBuf,
     plan: Vec<Shot>,
@@ -72,6 +74,7 @@ impl Shots {
         plan.extend((0..4).map(Shot::Wizard));
         plan.push(Shot::Step);
         Some(Shots {
+            wait_budget: 20_000,
             slot: Default::default(),
             dir,
             plan,
@@ -175,7 +178,21 @@ impl App {
                 s.phase = Phase::Settle(30);
             }
             Phase::Warm(n) => {
-                s.phase = if n == 0 { self.enter(&mut s) } else { Phase::Warm(n - 1) };
+                // The first CPU shots need a run that has made visible progress; rendering
+                // can be much faster than the simulation's first snapshots, so a fixed frame
+                // count is not enough. Wait (bounded) for real progress.
+                let progressed = self.snap.as_ref().is_some_and(|sn| sn.done || sn.stats.insts >= 500_000);
+                let wait = n == 0 && s.idx == 1 && !progressed && s.wait_budget > 0;
+                if wait {
+                    s.wait_budget -= 1;
+                }
+                s.phase = if wait {
+                    Phase::Warm(0)
+                } else if n == 0 {
+                    self.enter(&mut s)
+                } else {
+                    Phase::Warm(n - 1)
+                };
             }
             Phase::Settle(n) => {
                 let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);

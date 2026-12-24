@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.1 (2026-12-24)
 
 ### Results and statistics
 - JSON statistics end with a `meta` block: simulator version, source revision,

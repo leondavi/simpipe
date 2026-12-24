@@ -1,7 +1,7 @@
 ---
 title: Python guide
 description: The simpipe Python API - Config, Simulator, run and step, statistics and top-down, pipeline views, parallel sweeps with pandas and matplotlib, sampling, the GPU Device, Kernel and Buffer, and the legacy v1 API.
-lede: `import simpipe` gives you the full engine from Python: presets and validated overrides, step-by-step control and inspection, statistics as plain dictionaries, parallel sweeps that release the GIL, and the GPU. The outputs shown on this page come from simpipe 0.1.0.
+lede: `import simpipe` gives you the full engine from Python: presets and validated overrides, step-by-step control and inspection, statistics as plain dictionaries, parallel sweeps that release the GIL, and the GPU. The outputs shown on this page come from simpipe 0.1.1.
 ---
 
 ## Installing

@@ -25,6 +25,48 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "ooo.issue_width" => ("Issue width", " uops", "Micro-ops issued to functional units per cycle."),
         "ooo.commit_width" => ("Commit width", " uops", "Micro-ops retired per cycle."),
         "ooo.rob_size" => ("ROB entries", "", "Reorder-buffer capacity: maximum micro-ops in flight."),
+        "ooo.macro_fusion" => ("Macro-fusion", "", "x86: fuse a flag-setting ALU op with the next conditional branch."),
+        "ooo.store_drain_width" => {
+            ("Store drain width", "/cyc", "Stores written from the store buffer to the L1D per cycle.")
+        }
+        "inorder.store_buffer" => {
+            ("Store buffer", " entries", "Stores waiting to write the L1D; covered loads forward.")
+        }
+        "inorder.fetch_blocking" => ("Blocking fetch", "", "Fetch waits for the previous fetch group to deliver."),
+        "inorder.switch_quantum" => {
+            ("Switch quantum", " cyc", "COARSE: switch threads after this many cycles (0 = only on stalls).")
+        }
+        "inorder.switch_penalty" => ("Switch penalty", " cyc", "COARSE: cycles lost when switching threads."),
+        "bpred.btb_l0_entries" => {
+            ("L0 BTB entries", "", "Small BTB that redirects taken branches with no bubble (0 = off).")
+        }
+        "bpred.btb_bubble" => {
+            ("Taken-branch bubble", " cyc", "Fetch bubble for a taken branch that misses the L0 BTB.")
+        }
+        "bpred.update_at" => ("Train at", "", "fetch = instantly with the outcome; commit = when the branch retires."),
+        "mem.phys_alloc" => {
+            ("Physical frames", "", "identity, or random_4k: a deterministic scattering of 4 KiB pages per core.")
+        }
+        "sim.max_insts" => ("Instruction limit", "", "Stop after this many instructions per thread (0 = none)."),
+        "sim.max_cycles" => ("Cycle limit", " cyc", "Stop after this many cycles (0 = none)."),
+        "sim.warmup_insts" => {
+            ("Warm-up", " inst", "Instructions run functionally first, warming caches and predictors.")
+        }
+        "sim.fast_forward_insts" => ("Fast-forward", " inst", "Instructions skipped functionally without warming."),
+        "sim.roi_only" => ("Region of interest only", "", "Time only the code between the ROI markers."),
+        "sim.pipeview_capacity" => {
+            ("Pipeline capture", " uops", "Micro-ops kept for the pipeline view and Kanata export.")
+        }
+        "sim.profile" => ("Per-PC profile", "", "Collect per-instruction execution and stall counts."),
+        "sim.deadlock_cycles" => ("Deadlock timeout", " cyc", "Stop with an error if nothing commits for this long."),
+        "sim.echo_stdout" => ("Echo output", "", "Print the program's output while it runs."),
+        "sim.sample_interval" => ("Sample interval", " cyc", "Cycles between time-series samples."),
+        "sim.strict_syscalls" => ("Strict system calls", "", "Stop at the first unimplemented system call."),
+        "sim.sampling.unit_insts" => ("Sampling unit", " inst", "Instructions measured in detail per sample."),
+        "sim.sampling.interval_insts" => ("Sampling interval", " inst", "Instructions between samples."),
+        "sim.sampling.detail_warmup_insts" => {
+            ("Detailed warm-up", " inst", "Detailed instructions before each measured unit.")
+        }
         "ooo.iq_size" => ("Issue queue", " entries", "Unified scheduler capacity."),
         "ooo.lq_size" => ("Load queue", " entries", "In-flight loads."),
         "ooo.sq_size" => ("Store queue", " entries", "In-flight stores."),
@@ -160,6 +202,17 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
                 "interleave_bytes" => Some(("Interleave", " B", "Channel interleaving granularity.")),
                 "overhead" => Some(("Controller overhead", " cyc", "Fixed controller and interconnect latency.")),
                 "write_queue" => Some(("Write queue", " entries", "Writes buffered before a drain burst.")),
+                "t_refi" => Some(("tREFI", " cyc", "Refresh interval (0 = no refresh).")),
+                "t_rfc" => Some(("tRFC", " cyc", "Refresh duration: the channel is blocked.")),
+                "t_wtr" => Some(("tWTR", " cyc", "Write-to-read turnaround.")),
+                "t_rtw" => Some(("tRTW", " cyc", "Read-to-write turnaround.")),
+                "page_policy" => Some(("Page policy", "", "open, closed, or timeout (close idle rows).")),
+                "page_timeout" => Some(("Page timeout", " cyc", "Idle cycles before a row closes (timeout policy).")),
+                "frfcfs_cap" => Some(("FR-FCFS cap", "", "Row hits that may overtake an older request (0 = FCFS).")),
+                "mapping" => Some(("Address mapping", "", "linear, bank_hash, or wide (also hashes the channel).")),
+                "prefetch_throttle" => {
+                    Some(("Prefetch throttle", "", "Slow down a prefetcher whose prefetches are rarely used."))
+                }
                 "units" => Some(("Units", "", "Pipelines of this kind per SM.")),
                 "lanes" => Some(("Lanes", "", "SIMD lanes per pipeline.")),
                 "latency" => Some(("Latency", " cyc", "Result latency.")),
@@ -194,6 +247,10 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
         (_, "write_miss") => &["fetch", "validate", "no_allocate"],
         (_, "scheduler") => &["lrr", "gto", "two_level"],
         (_, "atomic_unit") => &["sector", "address"],
+        (_, "update_at") => &["fetch", "commit"],
+        (_, "page_policy") => &["open", "closed", "timeout"],
+        (_, "mapping") => &["linear", "bank_hash", "wide"],
+        (_, "phys_alloc") => &["identity", "random_4k"],
         (_, "class") => &[
             "nop", "int_alu", "int_mul", "int_div", "fp_add", "fp_mul", "fp_fma", "fp_div", "fp_sqrt", "fp_cvt",
             "fp_misc", "simd_alu", "simd_mul", "load", "store", "atomic", "branch", "jump", "system", "fence",
