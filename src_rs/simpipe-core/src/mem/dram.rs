@@ -774,6 +774,11 @@ impl Dram {
             c.rd.clear();
             c.wr.clear();
             c.wr_span = 0;
+            // Posted writes stay queued, but their arrival times belong to
+            // the old timeline (a warm-up clock runs far ahead).
+            for w in c.write_q.iter_mut() {
+                w.2 = 0;
+            }
         }
         for c in self.bus.iter_mut() {
             *c = Calendar::new(bw);
@@ -807,6 +812,28 @@ fn faw_ok(near: &[Cycle], c: Cycle, faw: Cycle) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_timing_forgets_when_queued_writes_arrived() {
+        // A write posted late in a functional warm-up (its clock runs far
+        // ahead) and still queued when the timing is reset used to keep its
+        // arrival time: the first read afterwards drained it there and
+        // queued behind it, millions of cycles later (SMARTS sampling
+        // reported a deadlock).
+        let cfg = DramConfig::default();
+        let mut d = Dram::new(cfg.clone());
+        let w = 0;
+        let mut rows = (1..).map(|k: u64| k * cfg.row_bytes as u64).filter(|&a| d.map(a).1 == d.map(w).1);
+        let (r, r2) = (rows.next().unwrap(), rows.next().unwrap());
+        d.access(r, 64, false, 2_000_000);
+        d.write(w, 64, 1_000_000);
+        assert_eq!(d.chans[0].write_q.len(), 1, "the write waits behind the later read");
+        d.reset_timing();
+        // A third row of the same bank: no row hit on what stayed open.
+        let t = d.access(r2, 64, false, 100);
+        assert!(t < 2_000, "read after the reset done at {t}");
+        assert_eq!(d.stats.writes, 1);
+    }
 
     #[test]
     fn idle_write_drains_never_book_below_the_floor() {
