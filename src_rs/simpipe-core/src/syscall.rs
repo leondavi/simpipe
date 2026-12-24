@@ -213,7 +213,7 @@ fn inode(path: &str) -> u64 {
 fn read_cstr(mem: &mut GuestMemory, addr: u64) -> String {
     let mut v = Vec::new();
     for i in 0..4096 {
-        match mem.read_u8(addr + i) {
+        match mem.read_u8(addr.wrapping_add(i)) {
             0 => break,
             c => v.push(c),
         }
@@ -487,7 +487,7 @@ impl LinuxEnv {
             Some(Fd::Urandom) => {
                 for i in 0..len {
                     let r = self.next_rand() as u8;
-                    mem.write_u8(addr + i, r);
+                    mem.write_u8(addr.wrapping_add(i), r);
                 }
                 len as i64
             }
@@ -815,8 +815,8 @@ impl LinuxEnv {
                 } else {
                     let mut total = 0u64;
                     for i in 0..a[2] {
-                        let base = mem.read_u64(a[1] + i * 16);
-                        let len = mem.read_u64(a[1] + i * 16 + 8).min(MAX_IO - total);
+                        let base = mem.read_u64(a[1].wrapping_add(i * 16));
+                        let len = mem.read_u64(a[1].wrapping_add(i * 16 + 8)).min(MAX_IO - total);
                         if !dev {
                             let mut buf = vec![0u8; len as usize];
                             mem.read_bytes(base, &mut buf);
@@ -844,8 +844,8 @@ impl LinuxEnv {
                 } else {
                     let mut total = 0i64;
                     for i in 0..a[2] {
-                        let base = mem.read_u64(a[1] + i * 16);
-                        let len = mem.read_u64(a[1] + i * 16 + 8);
+                        let base = mem.read_u64(a[1].wrapping_add(i * 16));
+                        let len = mem.read_u64(a[1].wrapping_add(i * 16 + 8));
                         let n = self.read_fd(mem, a[0], base, len, None);
                         if n < 0 {
                             if total == 0 {
@@ -927,14 +927,17 @@ impl LinuxEnv {
                         if off + reclen > a[2] {
                             break;
                         }
-                        let rec = a[1] + off;
+                        let rec = a[1].wrapping_add(off);
                         let ino = inode(&if name == "." { path.clone() } else { normalize(&path, name) });
                         mem.write_u64(rec, ino); // d_ino
-                        mem.write_u64(rec + 8, k as u64 + 1); // d_off: next entry
-                        mem.write_u16(rec + 16, reclen as u16);
-                        mem.write_u8(rec + 18, if *is_dir { 4 } else { 8 }); // DT_DIR / DT_REG
-                        mem.write_bytes(rec + 19, name.as_bytes());
-                        mem.write_bytes(rec + 19 + name.len() as u64, &vec![0u8; (reclen - 19) as usize - name.len()]);
+                        mem.write_u64(rec.wrapping_add(8), k as u64 + 1); // d_off: next entry
+                        mem.write_u16(rec.wrapping_add(16), reclen as u16);
+                        mem.write_u8(rec.wrapping_add(18), if *is_dir { 4 } else { 8 }); // DT_DIR / DT_REG
+                        mem.write_bytes(rec.wrapping_add(19), name.as_bytes());
+                        mem.write_bytes(
+                            rec.wrapping_add(19 + name.len() as u64),
+                            &vec![0u8; (reclen - 19) as usize - name.len()],
+                        );
                         off += reclen;
                         k += 1;
                     }
@@ -1091,7 +1094,7 @@ impl LinuxEnv {
                     -ERANGE
                 } else {
                     mem.write_bytes(a[0], self.cwd.as_bytes());
-                    mem.write_u8(a[0] + len - 1, 0);
+                    mem.write_u8(a[0].wrapping_add(len - 1), 0);
                     len as i64
                 }
             }
@@ -1106,13 +1109,13 @@ impl LinuxEnv {
                     if a[2] != 0 {
                         let old = self.sigact[sig as usize];
                         for (k, w) in old.iter().take(words).enumerate() {
-                            mem.write_u64(a[2] + 8 * k as u64, *w);
+                            mem.write_u64(a[2].wrapping_add(8 * k as u64), *w);
                         }
                     }
                     if a[1] != 0 {
                         let mut act = [0u64; 4];
                         for (k, w) in act.iter_mut().take(words).enumerate() {
-                            *w = mem.read_u64(a[1] + 8 * k as u64);
+                            *w = mem.read_u64(a[1].wrapping_add(8 * k as u64));
                         }
                         self.sigact[sig as usize] = act;
                         if act[0] == SIG_IGN {
@@ -1197,7 +1200,7 @@ impl LinuxEnv {
                 } else if num == CLOCK_GETRES {
                     if a[1] != 0 {
                         mem.write_u64(a[1], 0);
-                        mem.write_u64(a[1] + 8, 1);
+                        mem.write_u64(a[1].wrapping_add(8), 1);
                     }
                     0
                 } else if a[1] == 0 {
@@ -1205,7 +1208,7 @@ impl LinuxEnv {
                 } else {
                     let t = if id < 0 || id == 2 || id == 3 { instret } else { self.now_ns(instret) };
                     mem.write_u64(a[1], t / NS);
-                    mem.write_u64(a[1] + 8, t % NS);
+                    mem.write_u64(a[1].wrapping_add(8), t % NS);
                     0
                 }
             }
@@ -1213,7 +1216,7 @@ impl LinuxEnv {
                 let t = self.now_ns(instret);
                 if a[0] != 0 {
                     mem.write_u64(a[0], t / NS);
-                    mem.write_u64(a[0] + 8, (t / 1000) % 1_000_000);
+                    mem.write_u64(a[0].wrapping_add(8), (t / 1000) % 1_000_000);
                 }
                 if a[1] != 0 {
                     mem.write_u64(a[1], 0); // struct timezone: UTC, no DST
@@ -1223,7 +1226,7 @@ impl LinuxEnv {
             CLOCK_NANOSLEEP | NANOSLEEP => {
                 // Sleeping advances the wall clocks by the time requested.
                 let (id, flags, req) = if num == NANOSLEEP { (1, 0, a[0]) } else { (a[0] as i32, a[1], a[2]) };
-                let (sec, nsec) = (mem.read_u64(req) as i64, mem.read_u64(req + 8));
+                let (sec, nsec) = (mem.read_u64(req) as i64, mem.read_u64(req.wrapping_add(8)));
                 if id == 10 || id > 11 || id == 3 || sec < 0 || nsec >= NS {
                     -EINVAL
                 } else if id < 0 || id == 2 {
@@ -1262,7 +1265,7 @@ impl LinuxEnv {
                 for (i, f) in fields.iter().enumerate() {
                     let mut b = [0u8; 65];
                     b[..f.len()].copy_from_slice(f.as_bytes());
-                    mem.write_bytes(a[0] + (i as u64) * 65, &b);
+                    mem.write_bytes(a[0].wrapping_add(i as u64 * 65), &b);
                 }
                 0
             }
@@ -1282,7 +1285,7 @@ impl LinuxEnv {
                     };
                     if out != 0 {
                         mem.write_u64(out, lim.0);
-                        mem.write_u64(out + 8, lim.1);
+                        mem.write_u64(out.wrapping_add(8), lim.1);
                     }
                     0
                 }
@@ -1374,7 +1377,7 @@ impl LinuxEnv {
                 let n = a[1].min(1 << 16);
                 for i in 0..n {
                     let r = self.next_rand() as u8;
-                    mem.write_u8(a[0] + i, r);
+                    mem.write_u8(a[0].wrapping_add(i), r);
                 }
                 n as i64
             }
@@ -1945,6 +1948,39 @@ mod tests {
         call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1100, 0, 8]);
         assert_eq!(call(&mut env, &mut mem, RT_SIGPENDING, &[0x2000, 8]), 0);
         assert_eq!(mem.read_u64(0x2000), 0, "ignoring discards it");
+    }
+
+    #[test]
+    fn wild_guest_pointers_wrap() {
+        // Guest addresses next to the top of the address space used to
+        // overflow in the address arithmetic (a panic in debug builds).
+        let top = u64::MAX - 3;
+        let cwd = AT_FDCWD as u64;
+        for (n, a) in [
+            (WRITEV, [1, top, 2, 0]),
+            (READV, [0, top, 2, 0]),
+            (OPENAT, [cwd, top, 0, 0]),
+            (RT_SIGACTION, [10, top, top, 8]),
+            (RT_SIGPROCMASK, [0, top, top, 8]),
+            (GETRANDOM, [top, 64, 0, 0]),
+            (CLOCK_GETTIME, [0, top, 0, 0]),
+            (CLOCK_GETRES, [0, top, 0, 0]),
+            (NANOSLEEP, [top, 0, 0, 0]),
+            (GETCWD, [top, 64, 0, 0]),
+            (UNAME, [top, 0, 0, 0]),
+            (GETTIMEOFDAY, [top, top, 0, 0]),
+            (GETRLIMIT, [3, top, 0, 0]),
+            (GETDENTS64, [3, top, 4096, 0]),
+            (READ, [4, top, 64, 0]),
+        ] {
+            let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+            env.add_file("/f", vec![1; 100]).unwrap();
+            let p = put_str(&mut mem, 0x1000, "/");
+            call(&mut env, &mut mem, OPENAT, &[cwd, p, 0, 0]);
+            let p = put_str(&mut mem, 0x1000, "/dev/urandom");
+            call(&mut env, &mut mem, OPENAT, &[cwd, p, 0, 0]);
+            env.syscall(n, [a[0], a[1], a[2], a[3], 0, 0], &mut mem, 1);
+        }
     }
 
     /// xorshift64 for the randomized tests.
