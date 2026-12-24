@@ -52,6 +52,11 @@ mod op {
     pub const CONSTANT: u16 = 43;
     pub const CONSTANT_COMPOSITE: u16 = 44;
     pub const CONSTANT_NULL: u16 = 46;
+    pub const SPEC_CONSTANT_TRUE: u16 = 48;
+    pub const SPEC_CONSTANT_FALSE: u16 = 49;
+    pub const SPEC_CONSTANT: u16 = 50;
+    pub const SPEC_CONSTANT_COMPOSITE: u16 = 51;
+    pub const SPEC_CONSTANT_OP: u16 = 52;
     pub const FUNCTION: u16 = 54;
     pub const FUNCTION_PARAMETER: u16 = 55;
     pub const FUNCTION_END: u16 = 56;
@@ -297,6 +302,72 @@ fn read_string(words: &[u32]) -> (String, usize) {
     (String::from_utf8_lossy(&bytes).into_owned(), words.len())
 }
 
+/// Evaluate an OpSpecConstantOp at load time. `None` means the result is
+/// undefined (an operand is OpUndef, so any value is correct).
+fn fold_spec_op(m: &Module, rty: u32, opc: u16, args: &[u32]) -> SimResult<Option<Const>> {
+    const NOT: u16 = 200;
+    let unsupported = || err(format!("OpSpecConstantOp {} is not supported", op_name(opc)));
+    if args.is_empty() {
+        return Err(unsupported());
+    }
+    if args.iter().any(|a| m.undefs.contains(a)) {
+        return Ok(None);
+    }
+    if opc == op::BITCAST {
+        // Same size, same bits.
+        return m.consts.get(&args[0]).cloned().map(Some).ok_or_else(unsupported);
+    }
+    let width = |t: u32| match m.types.get(&t) {
+        Some(Type::Int(w)) => Some(*w),
+        _ => None,
+    };
+    let scalar = |id: u32| match m.consts.get(&id) {
+        Some(Const::Scalar(v)) => Some(*v),
+        Some(Const::Null) => Some(0),
+        _ => None,
+    };
+    let sext = |v: u64, w: u32| if w >= 64 { v as i64 } else { ((v << (64 - w)) as i64) >> (64 - w) };
+    let Some(rw) = width(rty) else { return Err(unsupported()) };
+    let mask = if rw >= 64 { u64::MAX } else { (1u64 << rw) - 1 };
+    let a = scalar(args[0]).ok_or_else(unsupported)?;
+    let v = match opc {
+        op::U_CONVERT => a,
+        op::S_CONVERT => {
+            let aw = m.rtypes.get(&args[0]).and_then(|t| width(*t)).ok_or_else(unsupported)?;
+            sext(a, aw) as u64
+        }
+        op::S_NEGATE => a.wrapping_neg(),
+        NOT => !a,
+        _ => {
+            let b = args.get(1).and_then(|&b| scalar(b)).ok_or_else(unsupported)?;
+            let (sa, sb) = (sext(a & mask, rw), sext(b & mask, rw));
+            let sh = (b & mask) as u32;
+            match opc {
+                op::I_ADD => a.wrapping_add(b),
+                op::I_SUB => a.wrapping_sub(b),
+                op::I_MUL => a.wrapping_mul(b),
+                op::U_DIV | op::U_MOD | op::S_DIV | op::S_REM if b & mask == 0 => {
+                    return Err(err("OpSpecConstantOp divides by zero"));
+                }
+                op::U_DIV => (a & mask) / (b & mask),
+                op::U_MOD => (a & mask) % (b & mask),
+                op::S_DIV => sa.wrapping_div(sb) as u64,
+                op::S_REM => sa.wrapping_rem(sb) as u64,
+                op::SHIFT_LEFT_LOGICAL if sh < rw => a << sh,
+                op::SHIFT_RIGHT_LOGICAL if sh < rw => (a & mask) >> sh,
+                op::SHIFT_RIGHT_ARITHMETIC if sh < rw => (sa >> sh) as u64,
+                // Shifting by the width or more is undefined.
+                op::SHIFT_LEFT_LOGICAL | op::SHIFT_RIGHT_LOGICAL | op::SHIFT_RIGHT_ARITHMETIC => return Ok(None),
+                op::BITWISE_OR => a | b,
+                op::BITWISE_XOR => a ^ b,
+                op::BITWISE_AND => a & b,
+                _ => return Err(unsupported()),
+            }
+        }
+    };
+    Ok(Some(Const::Scalar(v & mask)))
+}
+
 fn parse(bytes: &[u8]) -> SimResult<Module> {
     if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return Err(err("not a SPIR-V module (bad size)"));
@@ -378,17 +449,31 @@ fn parse(bytes: &[u8]) -> SimResult<Module> {
             24..=27 | 29 | 31 | 34..=39 => {
                 m.types.insert(w[0], Type::Other);
             }
-            op::CONSTANT_TRUE | op::CONSTANT_FALSE => {
+            op::CONSTANT_TRUE | op::CONSTANT_FALSE | op::SPEC_CONSTANT_TRUE | op::SPEC_CONSTANT_FALSE => {
                 m.rtypes.insert(w[1], w[0]);
-                m.consts.insert(w[1], Const::Bool(o == op::CONSTANT_TRUE));
+                m.consts.insert(w[1], Const::Bool(o == op::CONSTANT_TRUE || o == op::SPEC_CONSTANT_TRUE));
             }
-            op::CONSTANT => {
+            // OpenCL has no specialization, so spec constants take their
+            // default values. Newer clangs emit OpSpecConstantOp for constant
+            // expressions they leave unfolded (such as a bitcast of undef).
+            op::SPEC_CONSTANT_OP => {
+                m.rtypes.insert(w[1], w[0]);
+                match fold_spec_op(&m, w[0], w[2] as u16, &w[3..])? {
+                    Some(c) => {
+                        m.consts.insert(w[1], c);
+                    }
+                    None => {
+                        m.undefs.insert(w[1]);
+                    }
+                }
+            }
+            op::CONSTANT | op::SPEC_CONSTANT => {
                 m.rtypes.insert(w[1], w[0]);
                 let lo = w[2] as u64;
                 let hi = w.get(3).copied().unwrap_or(0) as u64;
                 m.consts.insert(w[1], Const::Scalar(lo | (hi << 32)));
             }
-            op::CONSTANT_COMPOSITE => {
+            op::CONSTANT_COMPOSITE | op::SPEC_CONSTANT_COMPOSITE => {
                 m.rtypes.insert(w[1], w[0]);
                 m.consts.insert(w[1], Const::Composite(w[2..].to_vec()));
             }
@@ -2826,6 +2911,50 @@ mod tests {
         assert_eq!(demangle("_Z10atomic_minPU3AS1Vii"), "atomic_min");
         assert_eq!(demangle("_Z11atomic_xchgPU3AS1Vii"), "atomic_xchg");
         assert_eq!(demangle("plain"), "plain");
+    }
+
+    #[test]
+    fn spec_constant_ops_fold_at_load_time() {
+        let mut m = Module::default();
+        m.types.insert(1, Type::Int(32));
+        m.types.insert(2, Type::Int(16));
+        m.consts.insert(10, Const::Scalar(7));
+        m.consts.insert(11, Const::Scalar(0xffff_fffe)); // -2 as a 32-bit int
+        m.consts.insert(12, Const::Scalar(0x8000)); // -32768 as a 16-bit int
+        m.rtypes.insert(12, 2);
+        m.consts.insert(13, Const::Scalar(0));
+        m.undefs.insert(20);
+        let fold = |opc: u16, args: &[u32]| fold_spec_op(&m, 1, opc, args);
+        let val = |r: SimResult<Option<Const>>| match r {
+            Ok(Some(Const::Scalar(v))) => Some(v),
+            _ => None,
+        };
+        // An operation on undef is undef; a bitcast keeps the bits.
+        assert!(matches!(fold(op::BITCAST, &[20]), Ok(None)));
+        assert!(matches!(fold(op::I_ADD, &[10, 20]), Ok(None)));
+        assert_eq!(val(fold(op::BITCAST, &[10])), Some(7));
+        assert_eq!(val(fold(op::I_ADD, &[10, 11])), Some(5));
+        assert_eq!(val(fold(op::I_SUB, &[10, 11])), Some(9));
+        assert_eq!(val(fold(op::S_DIV, &[11, 10])), Some(0)); // -2 / 7 truncates to 0
+        assert_eq!(val(fold(op::U_DIV, &[11, 10])), Some(0xffff_fffe / 7));
+        assert_eq!(val(fold(op::SHIFT_RIGHT_ARITHMETIC, &[11, 10])), Some(0xffff_ffff));
+        assert_eq!(val(fold(op::S_CONVERT, &[12])), Some(0xffff_8000));
+        assert_eq!(val(fold(op::U_CONVERT, &[12])), Some(0x8000));
+        assert!(fold(op::SHIFT_LEFT_LOGICAL, &[10, 10 + 100]).is_err()); // unknown operand
+        assert!(fold(op::U_DIV, &[10, 13]).is_err());
+        assert!(fold(op::F_ADD, &[10, 10]).is_err());
+    }
+
+    #[test]
+    fn translates_spec_constant_ops_from_clang_21() {
+        // clang 21 (Ubuntu 26.04) compiled testdata/spec_constant_op.cl, a
+        // kernel from the OpenCL fuzz test, with OpSpecConstantOp Bitcast of
+        // OpUndef in two vector constants.
+        let spv = include_bytes!("testdata/spec_constant_op.spv");
+        let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        assert!(words.iter().any(|w| w & 0xffff == op::SPEC_CONSTANT_OP as u32));
+        let simt = to_simt(spv, Some("k0")).expect("translates");
+        assert!(simt.contains("k0"));
     }
 
     #[test]

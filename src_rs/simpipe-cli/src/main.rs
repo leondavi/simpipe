@@ -369,6 +369,27 @@ fn main() -> ExitCode {
 }
 
 fn load_program(path: &str) -> Result<Program, SimError> {
+    // A bundled program by name (`coremark`, `x86/coremark`, `dep_chain.s`)
+    // when no such file exists here, so `simpipe run coremark` works right
+    // after installing.
+    if !std::path::Path::new(path).exists() {
+        if let Some(p) = simpipe_core::examples::resolve(path) {
+            return load_program(&p.to_string_lossy());
+        }
+        if !path.contains('/') {
+            if let Some(root) = simpipe_core::examples::root() {
+                let names = simpipe_core::examples::benchmarks_in(&root);
+                if !names.is_empty() {
+                    return Err(SimError::Load(format!(
+                        "{path}: no such file, and no bundled program of that name (bundled benchmarks: {}; \
+                         x86-64 builds as x86/NAME; examples in {})",
+                        names.join(", "),
+                        root.join("examples").display()
+                    )));
+                }
+            }
+        }
+    }
     let prog = Program::from_file(path)?;
     // Text files other than traces are assembled as RISC-V: say so when a
     // file that does not look like assembly fails to assemble.
@@ -882,6 +903,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if let Some(n) = threads {
                 gcfg.host_threads = n;
             }
+            // A bundled kernel by name (`vector_add.simt`, `opencl/saxpy.cl`)
+            // when no such file exists here.
+            let kernel = match std::path::Path::new(&kernel).exists() {
+                true => kernel,
+                false => simpipe_core::examples::resolve(&format!("gpu/{kernel}"))
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(kernel),
+            };
             let (k, _) = gpu::Kernel::from_file(&kernel, kernel_name.as_deref())?;
             if listing {
                 outln!("{}", k.disasm());

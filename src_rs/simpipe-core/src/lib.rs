@@ -16,6 +16,7 @@
 pub mod bpred;
 pub mod config;
 pub mod cpu;
+pub mod examples;
 pub mod gpu;
 pub mod isa;
 pub mod loader;

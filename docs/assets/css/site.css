@@ -534,6 +534,14 @@ strong { color: var(--text); font-weight: 650; }
 .tabs__panel { padding: 0 14px; }
 .tabs__panel > * + * { margin-top: 16px; }
 .tabs__note { color: var(--text-2); font-size: 0.92rem; }
+.install-chip { display: inline-flex; align-items: center; gap: 10px; max-width: 100%; margin: 0 auto 10px; padding: 8px 8px 8px 16px; background: var(--code-bg); color: var(--code-text); border: 1px solid var(--code-line); border-radius: 12px; font-family: var(--font-mono); font-size: 0.95rem; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18); }
+.install-chip__prompt { color: var(--code-dim); user-select: none; }
+.install-chip__cmd { overflow-x: auto; white-space: nowrap; background: none; color: inherit; padding: 0; border: 0; border-radius: 0; font-size: inherit; }
+.install-chip .copy-btn { flex: none; }
+.install-chip__note { margin: 0 auto 26px; color: var(--text-2); font-size: 0.92rem; }
+.dl-heading { margin: 28px 0 0; font-size: 1.05rem; }
+.dl-card--match { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.dl-card__badge { margin-left: 6px; padding: 2px 8px; border-radius: 999px; background: var(--accent); color: var(--accent-ink); font-size: 0.72rem; font-weight: 600; vertical-align: middle; }
 .dl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
 .dl-card { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 20px; background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius); }
 .dl-card__title { flex-basis: 100%; margin: 0; font-size: 1.1rem; }

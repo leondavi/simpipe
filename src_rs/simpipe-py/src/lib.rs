@@ -46,7 +46,12 @@ fn make_program(
         return Err(PyValueError::new_err("give exactly one of path=, asm=, elf=, x86_code=, csv="));
     }
     Ok(if let Some(p) = path {
-        Program::from_file(p).map_err(err)?
+        // A bundled program by name (`coremark`, `dep_chain.s`) when no such
+        // file exists here.
+        match simpipe_core::examples::resolve(p).filter(|_| !std::path::Path::new(p).exists()) {
+            Some(b) => Program::from_file(&b.to_string_lossy()).map_err(err)?,
+            None => Program::from_file(p).map_err(err)?,
+        }
     } else if let Some(a) = asm {
         Program::RiscvAsm(a.to_string())
     } else if let Some(e) = elf {

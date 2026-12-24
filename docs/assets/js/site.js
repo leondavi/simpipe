@@ -185,6 +185,16 @@
         });
       });
     });
+    // Highlight the installer for the visitor's system.
+    var ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
+    var os = /mac/i.test(ua) ? "mac" : /linux|x11/i.test(ua) && !/android/i.test(navigator.userAgent) ? "linux" : "";
+    if (os) {
+      document.querySelectorAll('.dl-card[data-os="' + os + '"]').forEach(function (card) {
+        card.classList.add("dl-card--match");
+        var badge = card.querySelector(".dl-card__badge");
+        if (badge) badge.hidden = false;
+      });
+    }
     // Links such as the hero's Download button open a given tab.
     document.querySelectorAll("[data-open-tab]").forEach(function (a) {
       a.addEventListener("click", function () {

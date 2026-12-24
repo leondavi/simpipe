@@ -2,6 +2,25 @@
 
 ## v0.1.3 (2026-12-24)
 
+### One-command install
+- `curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh` installs
+  the latest release on macOS (the app into Applications, the `simpipe`
+  command into `/usr/local/bin`, with no Gatekeeper prompt) and on Debian,
+  Ubuntu and other Debian-based Linux (the `.deb` through apt).
+  `SIMPIPE_VERSION` pins a version.
+- Bundled programs by name: `simpipe run coremark`, `simpipe run
+  x86/coremark`, `simpipe run dep_chain.s`, `simpipe gpu vector_add.simt`
+  and `sp.run("coremark", ...)` in Python find the bundled benchmarks,
+  assembly programs and kernels when no such file exists in the current
+  directory; an unknown name lists the bundled benchmarks.
+  `simpipe_core::examples` finds the examples in a checkout, an installed copy
+  or `SIMPIPE_HOME`.
+- Python wheels for Linux (x86-64, ARM64) and macOS (universal2) are attached
+  to the release: `pip install simpipe -f
+  https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3`.
+- The README and the website lead with the one-line install; building from
+  source comes last.
+
 ### Installers
 - macOS: `simpipe-<version>-macos-universal.dmg` (drag `simpipe.app` into
   Applications) and `simpipe-<version>-macos-universal.pkg` (installs the app
@@ -22,6 +41,14 @@
   own executable before the current directory and only accepts a folder with
   `examples/bin`, so an unrelated `examples` folder where it was started is
   ignored. `SIMPIPE_HOME` points it at any folder that contains the examples.
+
+### OpenCL
+- Kernels compiled by clang 21 and newer (for example the system clang of
+  Ubuntu 26.04) failed to load with "value %N used before its definition":
+  these compilers emit `OpSpecConstantOp` for constant expressions they leave
+  unfolded. The SPIR-V translator now evaluates spec constants at load time
+  (bitcasts, integer arithmetic, shifts and conversions; an operation on
+  undef stays undef).
 
 ### Build
 - The crates now declare the Rust versions they need (`rust-version`):

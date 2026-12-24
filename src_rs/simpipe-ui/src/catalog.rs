@@ -144,45 +144,11 @@ fn gpu_info(stem: &str) -> &'static str {
     }
 }
 
-/// The directory containing the examples: `SIMPIPE_HOME` if set, else
-/// searched upward from the executable and then from the current directory.
-/// The executable comes first so that an installed app is not misled by an
-/// unrelated `examples` folder where it was started (such as `~/examples`);
-/// its ancestors also reach the root of a checkout (`target/release/..`), the
-/// macOS app bundle's `Contents/Resources` and `<prefix>/share/simpipe`.
+/// The directory that contains the examples (a checkout, the app bundle's
+/// `Contents/Resources` or `<prefix>/share/simpipe`); see
+/// [`simpipe_core::examples::root`].
 pub fn repo_root() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("SIMPIPE_HOME").map(PathBuf::from) {
-        if is_examples_root(&h) {
-            return Some(h);
-        }
-    }
-    let mut starts = vec![];
-    if let Ok(e) = std::env::current_exe() {
-        starts.push(e.canonicalize().unwrap_or(e));
-    }
-    if let Ok(c) = std::env::current_dir() {
-        starts.push(c);
-    }
-    find_root(&starts)
-}
-
-/// A directory holds simpipe's examples if it has `examples/bin`, the
-/// bundled benchmarks (a bare `examples` folder could be anything).
-fn is_examples_root(dir: &Path) -> bool {
-    dir.join("examples").join("bin").is_dir()
-}
-
-fn find_root(starts: &[PathBuf]) -> Option<PathBuf> {
-    for s in starts {
-        for a in s.ancestors().take(8) {
-            for root in [a.to_path_buf(), a.join("Resources"), a.join("share").join("simpipe")] {
-                if is_examples_root(&root) {
-                    return Some(root);
-                }
-            }
-        }
-    }
-    None
+    simpipe_core::examples::root()
 }
 
 fn sorted_files(dir: &Path) -> Vec<PathBuf> {
@@ -319,27 +285,5 @@ mod tests {
         assert!(benchmark_info("coremark").is_some());
         assert!(benchmark_info("embench-wikisort").is_some());
         assert!(benchmark_info("nope").is_none());
-    }
-
-    #[test]
-    fn examples_root_prefers_the_installed_copy_and_needs_the_benchmarks() {
-        let t = std::env::temp_dir().join(format!("simpipe-root-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&t);
-        let mk = |p: &str| std::fs::create_dir_all(t.join(p)).unwrap();
-        // An app bundle, a /usr-style prefix, and a home folder that has an
-        // unrelated `examples` folder.
-        mk("simpipe.app/Contents/MacOS");
-        mk("simpipe.app/Contents/Resources/examples/bin/riscv");
-        mk("usr/bin");
-        mk("usr/share/simpipe/examples/bin/riscv");
-        mk("home/examples");
-        let exe_mac = t.join("simpipe.app/Contents/MacOS/simpipe-ui");
-        let exe_deb = t.join("usr/bin/simpipe-ui");
-        let home = t.join("home");
-        assert_eq!(find_root(&[exe_mac, home.clone()]), Some(t.join("simpipe.app/Contents/Resources")));
-        assert_eq!(find_root(&[exe_deb, home.clone()]), Some(t.join("usr/share/simpipe")));
-        // A bare `examples` folder without the bundled benchmarks is not a root.
-        assert!(!is_examples_root(&home));
-        let _ = std::fs::remove_dir_all(&t);
     }
 }
