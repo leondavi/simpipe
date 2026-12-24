@@ -237,7 +237,8 @@ struct Channel {
     acts: Vec<Cycle>,
     /// Read column commands booked, in increasing order.
     rd: Vec<Cycle>,
-    /// Write column commands booked and the end of their data, by column.
+    /// Write column commands booked and the (nominal) end of their data, by
+    /// column.
     wr: Vec<(Cycle, Cycle)>,
     /// Longest write (column to end of data) booked, to bound searches.
     wr_span: Cycle,
@@ -456,12 +457,18 @@ impl Dram {
             // each earlier read, and each later read needs tWTR after its
             // data; a read likewise against the booked writes.
             let t = if write {
-                let end = c + self.tm.cas + xfer;
-                let i = s.rd.partition_point(|&r| r + rtw <= c);
-                match s.rd.get(i) {
-                    Some(&r) if r < end + wtr => r + rtw,
-                    _ => c,
+                // Skip to the first gap between booked reads that fits.
+                let span = self.tm.cas + xfer + wtr;
+                let mut t = c;
+                let mut i = s.rd.partition_point(|&r| r + rtw <= t);
+                while let Some(&r) = s.rd.get(i) {
+                    if r >= t + span {
+                        break;
+                    }
+                    t = t.max(r + rtw);
+                    i += 1;
                 }
+                t
             } else {
                 let j = s.wr.partition_point(|&(w, _)| w < c + rtw);
                 let mut t = c;
@@ -523,9 +530,12 @@ impl Dram {
         let done = self.bus[ch].reserve_amount(c + tm.cas, bytes.max(1));
         let s = &mut self.chans[ch];
         if write {
+            // The nominal end of the data (a burst the bus delays ends later;
+            // ignoring that keeps the searches short).
+            let end = c + tm.cas + xfer;
             let i = s.wr.partition_point(|&(w, _)| w <= c);
-            s.wr.insert(i, (c, done));
-            s.wr_span = s.wr_span.max(done - c);
+            s.wr.insert(i, (c, end));
+            s.wr_span = s.wr_span.max(end - c);
         } else {
             let i = s.rd.partition_point(|&r| r <= c);
             s.rd.insert(i, c);
