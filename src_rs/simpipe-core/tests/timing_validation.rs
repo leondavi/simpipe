@@ -1250,6 +1250,9 @@ fn inorder_threads_do_not_alias_in_shared_caches() {
         let mut cfg = preset("inorder-dual").unwrap();
         cfg.inorder.threads = threads;
         cfg.sim.warmup_insts = 100;
+        // The L2 prefetch throttle adapts to the mix of threads, which would
+        // break the exact 4x of prefetch traffic below.
+        cfg.mem.l2.as_mut().unwrap().prefetch_throttle = false;
         run(cfg, MISS_CHAIN)
     };
     let (one, four) = (stats(1), stats(4));

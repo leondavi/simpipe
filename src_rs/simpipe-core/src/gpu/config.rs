@@ -238,6 +238,7 @@ fn l1(kb: u32, lat: u32, mshrs: u32) -> CacheConfig {
         prefetcher: Prefetcher::None,
         // GPU L1s are write-through / no-write-allocate.
         write_miss: WriteMiss::NoAllocate,
+        prefetch_throttle: true,
     }
 }
 
@@ -254,6 +255,7 @@ fn l2(kb: u32, lat: u32, mshrs: u32, ports: u32) -> CacheConfig {
         prefetcher: Prefetcher::None,
         // Byte-masked write-back L2: stores allocate without fetching.
         write_miss: WriteMiss::Validate,
+        prefetch_throttle: true,
     }
 }
 
@@ -268,6 +270,11 @@ fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramC
         t_rrd: 8,
         t_faw: 40,
         t_ccd: 4,
+        t_wtr: 8,
+        t_rtw: 8,
+        // GDDR5/6-class refresh: tREFI 3.9 us, tRFC 160 ns.
+        t_refi: 5460,
+        t_rfc: 224,
         banks,
         row_bytes: 2048,
         bytes_per_cycle,
@@ -275,6 +282,8 @@ fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramC
         interleave_bytes: 256,
         overhead,
         write_queue: 64,
+        page_timeout: 224,
+        ..DramConfig::default()
     }
 }
 

@@ -1,11 +1,12 @@
 //! Timing model of a memory hierarchy: set-associative caches with MSHRs,
-//! replacement policies, prefetchers and a banked open-page DRAM model.
+//! replacement policies and prefetchers, in front of the DRAM model of
+//! [`super::dram`].
 //!
 //! The model is *latency-returning*: an access made at cycle `t` returns
 //! the cycle at which its data is available. Contention is modelled through
 //! MSHR occupancy (miss-under-miss limits, hit-on-miss merging), per-cache
-//! port bandwidth, DRAM bank state and timing constraints (tRCD, tRP, tCAS,
-//! tRAS, tRRD, tFAW, tCCD), a DRAM write queue and channel bus occupancy.
+//! port bandwidth and the DRAM controller (bank state, timing constraints,
+//! scheduling, write queue and channel bus occupancy).
 //!
 //! Resources are tracked with per-cycle reservation calendars so requests
 //! that arrive out of time order (common in a latency-returning model, e.g.
@@ -14,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::calendar::Calendar;
+pub use super::dram::{Dram, DramConfig, DramMapping, DramScheduler, DramStats, PagePolicy};
 use super::guest::FastMap;
 use crate::types::{Addr, Cycle};
 
@@ -74,6 +76,11 @@ pub struct CacheConfig {
     pub replacement: Replacement,
     pub prefetcher: Prefetcher,
     pub write_miss: WriteMiss,
+    /// Throttle the next-line prefetcher by its measured accuracy (a light
+    /// form of feedback-directed prefetching): every 256 prefetches, below
+    /// 25% useful it issues on every 4th, then every 16th trigger, and above
+    /// 50% it steps back up.
+    pub prefetch_throttle: bool,
 }
 
 impl Default for CacheConfig {
@@ -89,61 +96,7 @@ impl Default for CacheConfig {
             replacement: Replacement::Lru,
             prefetcher: Prefetcher::None,
             write_miss: WriteMiss::Fetch,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DramConfig {
-    /// Column access (row hit) latency in core cycles.
-    pub t_cas: u32,
-    /// Row activate latency in core cycles.
-    pub t_rcd: u32,
-    /// Precharge latency in core cycles.
-    pub t_rp: u32,
-    /// Minimum time a row stays open after activation (activate -> precharge).
-    pub t_ras: u32,
-    /// Minimum spacing of activates to different banks of a channel.
-    pub t_rrd: u32,
-    /// Window in which at most four activates may be issued per channel.
-    pub t_faw: u32,
-    /// Minimum spacing of column commands to the same bank.
-    pub t_ccd: u32,
-    pub banks: u32,
-    pub row_bytes: u32,
-    /// Data bandwidth of *each channel* in bytes per core cycle.
-    pub bytes_per_cycle: f64,
-    pub channels: u32,
-    /// Address interleaving granularity across channels (bytes).
-    pub interleave_bytes: u32,
-    /// Fixed controller + interconnect overhead in cycles (split request/response).
-    pub overhead: u32,
-    /// Write-queue high watermark *per channel*: posted writes are buffered
-    /// and, once a channel holds this many, drained in a row-sorted burst down
-    /// to half of it. Writes that hit an open row of an idle bank are issued
-    /// right away (opportunistic drain).
-    pub write_queue: u32,
-}
-
-impl Default for DramConfig {
-    fn default() -> Self {
-        // Roughly DDR4-3200 (single channel) behind a 3 GHz core.
-        DramConfig {
-            t_cas: 42,
-            t_rcd: 42,
-            t_rp: 42,
-            t_ras: 96,
-            t_rrd: 15,
-            t_faw: 90,
-            t_ccd: 8,
-            banks: 16,
-            row_bytes: 8192,
-            bytes_per_cycle: 8.0,
-            channels: 1,
-            interleave_bytes: 256,
-            overhead: 30,
-            write_queue: 32,
+            prefetch_throttle: true,
         }
     }
 }
@@ -177,6 +130,14 @@ pub struct CacheStats {
     /// Upper-level prefetch requests that missed here.
     #[serde(default)]
     pub prefetch_request_misses: u64,
+    /// Write-backs from an upper level that missed here (counted in
+    /// `misses`; they allocate without fetching).
+    #[serde(default)]
+    pub writeback_misses: u64,
+    /// Prefetched lines first used by an upper level's prefetch request
+    /// (useful, but not to a demand access of this level).
+    #[serde(default)]
+    pub upper_prefetch_hits: u64,
 }
 
 impl CacheStats {
@@ -187,20 +148,6 @@ impl CacheStats {
             self.misses as f64 / self.accesses as f64
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-pub struct DramStats {
-    pub reads: u64,
-    pub writes: u64,
-    pub row_hits: u64,
-    pub row_misses: u64,
-    pub row_conflicts: u64,
-    /// Total read latency (request to data) in cycles.
-    pub total_latency: u64,
-    pub bus_busy_cycles: u64,
-    pub bytes: u64,
-    pub write_drains: u64,
 }
 
 const INVALID: u64 = u64::MAX;
@@ -226,6 +173,9 @@ struct MshrEntry {
     /// Allocated by this cache's prefetcher.
     prefetch: bool,
 }
+
+/// Prefetches per throttle window.
+const PF_WINDOW: u32 = 256;
 
 /// Prefetches that may wait for a free MSHR at once (the prefetch queue);
 /// further prefetches are dropped while it is full.
@@ -253,6 +203,13 @@ pub struct Cache {
     /// Port reservations per cycle.
     ports: Calendar,
     stride_table: Vec<(u64, u64, i64, u8)>, // (pc tag, last addr, stride, confidence)
+    /// Prefetch throttle: prefetches issued and used in the current window,
+    /// the aggressiveness level (2 = every trigger, 1 = every 4th, 0 = every
+    /// 16th) and a trigger counter.
+    pf_issued: u32,
+    pf_used: u32,
+    pf_level: u8,
+    pf_tick: u32,
     pub stats: CacheStats,
     /// Index of the next level in the hierarchy (None => DRAM).
     pub next: Option<usize>,
@@ -283,6 +240,10 @@ impl Cache {
             mshr_allocs: Vec::new(),
             ports: Calendar::new(cfg.ports),
             stride_table: vec![(INVALID, 0, 0, 0); stride_entries],
+            pf_issued: 0,
+            pf_used: 0,
+            pf_level: 2,
+            pf_tick: 0,
             stats: CacheStats::default(),
             next,
             cfg,
@@ -498,6 +459,41 @@ impl Cache {
         self.mshr_allocs.clear();
     }
 
+    /// An upper level's prefetch found a line this level prefetched.
+    fn upper_prefetch_hit(&mut self, line: u64) {
+        if let Some(i) = self.find(line) {
+            if self.lines[i].prefetched {
+                self.lines[i].prefetched = false;
+                self.stats.upper_prefetch_hits += 1;
+                self.pf_used += 1;
+            }
+        }
+    }
+
+    /// End of a throttle window: adjust the aggressiveness by the accuracy.
+    fn throttle_update(&mut self) {
+        let acc = self.pf_used as f64 / self.pf_issued.max(1) as f64;
+        if acc < 0.25 {
+            self.pf_level = self.pf_level.saturating_sub(1);
+        } else if acc > 0.5 {
+            self.pf_level = (self.pf_level + 1).min(2);
+        }
+        (self.pf_issued, self.pf_used) = (0, 0);
+    }
+
+    /// Whether a prefetch trigger issues under the throttle.
+    fn throttle_allows(&mut self) -> bool {
+        if !self.cfg.prefetch_throttle {
+            return true;
+        }
+        self.pf_tick = self.pf_tick.wrapping_add(1);
+        match self.pf_level {
+            2 => true,
+            1 => self.pf_tick.is_multiple_of(4),
+            _ => self.pf_tick.is_multiple_of(16),
+        }
+    }
+
     /// Prefetches allocated for a future cycle (waiting in the prefetch queue).
     #[inline]
     fn queued_prefetches(&self, now: Cycle) -> usize {
@@ -519,257 +515,36 @@ impl Cache {
     }
 }
 
-/// Activates remembered per channel for tRRD / tFAW checks.
-const ACT_HISTORY: usize = 16;
-const NO_ACT: Cycle = Cycle::MAX;
-
-#[derive(Clone, Copy, Default)]
-struct BankState {
-    open_row: Option<u64>,
-    /// Cycle of the last activate (for tRAS).
-    act: Cycle,
-    /// Time of the latest state change applied (requests older than this
-    /// are timed without modifying the row state).
-    state_time: Cycle,
+/// How the addresses the cores issue (each core's private address space at
+/// `core << 48`) are placed in physical memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysAlloc {
+    /// Physical address = address: every core's copy of a program uses the
+    /// same cache sets as the others (the core bits are above every index).
+    #[default]
+    Identity,
+    /// Each 4 KiB page lands on a pseudo-random frame (a fixed keyed
+    /// permutation of the page number, so runs are deterministic), as an OS
+    /// allocator scatters pages: physically indexed caches (L2, L3) and DRAM
+    /// banks see page-random placement, and copies of a program on
+    /// different cores no longer collide set for set. L1 caches whose way
+    /// size is at most 4 KiB index within the page and are unaffected.
+    #[serde(rename = "random_4k")]
+    Random4k,
 }
 
-#[derive(Clone)]
-pub struct Dram {
-    pub cfg: DramConfig,
-    banks: Vec<BankState>,
-    /// Command/data occupancy per bank.
-    bank_cal: Vec<Calendar>,
-    /// Data-bus occupancy per channel, in bytes per cycle.
-    bus: Vec<Calendar>,
-    /// Recently booked activate times per channel (tRRD / tFAW), a ring of
-    /// the last `ACT_HISTORY` bookings. Requests are not booked in time order,
-    /// so constraints are checked against the activates near the candidate
-    /// time, not against the most recently booked ones.
-    acts: Vec<[Cycle; ACT_HISTORY]>,
-    act_pos: Vec<usize>,
-    /// Posted writes per channel.
-    write_q: Vec<Vec<(Addr, u32)>>,
-    /// No request arrives before this cycle (see [`MemSystem::advance`]).
-    floor: Cycle,
-    pub stats: DramStats,
-}
-
-impl Dram {
-    pub fn new(cfg: DramConfig) -> Self {
-        let ch = cfg.channels.max(1) as usize;
-        let nb = cfg.banks.max(1) as usize * ch;
-        let bw = cfg.bytes_per_cycle.max(1.0).round() as u32;
-        Dram {
-            banks: vec![BankState::default(); nb],
-            bank_cal: (0..nb).map(|_| Calendar::new(1)).collect(),
-            bus: (0..ch).map(|_| Calendar::new(bw)).collect(),
-            acts: vec![[NO_ACT; ACT_HISTORY]; ch],
-            act_pos: vec![0; ch],
-            write_q: vec![Vec::new(); ch],
-            floor: 0,
-            stats: DramStats::default(),
-            cfg,
-        }
+/// A bijection on page numbers (four Feistel rounds over 2 x 26 bits).
+fn scatter_page(vpn: u64) -> u64 {
+    const HALF: u32 = 26;
+    const MASK: u64 = (1 << HALF) - 1;
+    let (mut l, mut r) = ((vpn >> HALF) & MASK, vpn & MASK);
+    for k in [0x9E37_79B9_7F4A_7C15u64, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB, 0xD6E8_FEB8_6659_FD93] {
+        let mut f = (r ^ k).wrapping_mul(0x2545_F491_4F6C_DD1D);
+        f ^= f >> 29;
+        (l, r) = (r, l ^ (f & MASK));
     }
-
-    /// Decode an address into (channel, global bank index, row).
-    #[inline]
-    fn map(&self, addr: Addr) -> (usize, usize, u64) {
-        let il = self.cfg.interleave_bytes.max(64) as u64;
-        let channels = self.cfg.channels.max(1) as u64;
-        let banks = self.cfg.banks.max(1) as u64;
-        let chunk = addr / il;
-        let ch = chunk % channels;
-        let local = chunk / channels;
-        let chunks_per_row = (self.cfg.row_bytes as u64 / il).max(1);
-        let row_group = local / chunks_per_row;
-        // Hashed bank rotation: consecutive row groups go to consecutive banks,
-        // offset by a hash of the row, so strided streams spread across banks
-        // and two streams a fixed distance apart do not persistently land in
-        // the same bank (digit-XOR folding cancels for some distances).
-        let row = row_group / banks;
-        let mut h = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 29;
-        let bank = row_group.wrapping_add(h) % banks;
-        (ch as usize, (ch * banks + bank) as usize, row)
-    }
-
-    /// Earliest activate time >= `t` on channel `ch` that keeps tRRD (no
-    /// other activate closer than `t_rrd`) and tFAW (at most four activates in
-    /// any `t_faw` window) against the activates booked around it.
-    fn act_slot(&self, ch: usize, t: Cycle, t_rrd: Cycle, t_faw: Cycle) -> Cycle {
-        let acts = &self.acts[ch];
-        let valid = |c: Cycle| {
-            let mut near = [0u64; ACT_HISTORY + 1];
-            let mut n = 0;
-            for &a in acts.iter() {
-                if a == NO_ACT {
-                    continue;
-                }
-                if a.abs_diff(c) < t_rrd {
-                    return false;
-                }
-                if a.abs_diff(c) < t_faw {
-                    near[n] = a;
-                    n += 1;
-                }
-            }
-            if n < 4 {
-                return true;
-            }
-            near[n] = c;
-            n += 1;
-            let near = &mut near[..n];
-            near.sort_unstable();
-            // Any five consecutive activates spanning less than tFAW violate it.
-            near.windows(5).all(|w| w[4] - w[0] >= t_faw)
-        };
-        if valid(t) {
-            return t;
-        }
-        // The earliest valid time is `t` or just clears some booked activate.
-        let mut cands: Vec<Cycle> =
-            acts.iter().filter(|&&a| a != NO_ACT).flat_map(|&a| [a + t_rrd, a + t_faw]).filter(|&c| c > t).collect();
-        cands.sort_unstable();
-        cands
-            .into_iter()
-            .find(|&c| valid(c))
-            .unwrap_or_else(|| acts.iter().filter(|&&a| a != NO_ACT).max().map_or(t, |&m| m.max(t) + t_rrd.max(t_faw)))
-    }
-
-    /// Issue one column access; returns (data-ready cycle at the pins).
-    fn column(&mut self, addr: Addr, bytes: u32, write: bool, now: Cycle) -> Cycle {
-        let (ch, b, row) = self.map(addr);
-        let cfg = &self.cfg;
-        let (t_cas, t_rcd, t_rp, t_ras, t_rrd, t_faw, t_ccd) = (
-            cfg.t_cas as u64,
-            cfg.t_rcd as u64,
-            cfg.t_rp as u64,
-            cfg.t_ras as u64,
-            cfg.t_rrd as u64,
-            cfg.t_faw as u64,
-            cfg.t_ccd.max(1) as u64,
-        );
-        let xfer = (bytes as f64 / cfg.bytes_per_cycle.max(0.01)).ceil() as u32;
-        let st = self.banks[b];
-        let in_order = now >= st.state_time;
-        let hit = st.open_row == Some(row);
-        self.bank_cal[b].set_floor(self.floor);
-        self.bus[ch].set_floor(self.floor);
-        // Commands start once the bank is free.
-        let s0 = self.bank_cal[b].first_free(now);
-        let col = t_ccd.max(xfer as u64).max(1);
-        let (start, act_time, lat_extra) = if hit {
-            self.stats.row_hits += 1;
-            (self.bank_cal[b].reserve_span(s0, col as u32), 0, 0)
-        } else {
-            // Precharge (on a conflict) cannot start before tRAS has elapsed;
-            // the activate then respects tRRD / tFAW on this channel.
-            let mut pre = s0;
-            if st.open_row.is_some() {
-                self.stats.row_conflicts += 1;
-                pre = pre.max(st.act + t_ras);
-            } else {
-                self.stats.row_misses += 1;
-            }
-            let ready = pre + if st.open_row.is_some() { t_rp } else { 0 };
-            let act = self.act_slot(ch, ready, t_rrd, t_faw);
-            // The bank is busy from the precharge through the column slot.
-            let occ = (act - pre) + t_rcd + col;
-            let start = self.bank_cal[b].reserve_span(pre, occ as u32);
-            let act_time = act + (start - pre);
-            let a = &mut self.acts[ch];
-            a[self.act_pos[ch]] = act_time;
-            self.act_pos[ch] = (self.act_pos[ch] + 1) % ACT_HISTORY;
-            (act_time, act_time, t_rcd)
-        };
-        let activated = !hit;
-        if in_order {
-            let s = &mut self.banks[b];
-            if activated {
-                s.act = act_time;
-            }
-            s.open_row = Some(row);
-            s.state_time = now;
-        }
-        let data_ready = start + lat_extra + t_cas;
-        let bus_done = self.bus[ch].reserve_amount(data_ready, bytes.max(1));
-        self.stats.bus_busy_cycles += xfer as u64;
-        self.stats.bytes += bytes as u64;
-        let _ = write;
-        bus_done
-    }
-
-    /// Read `bytes` at `addr` requested at `now`; returns completion cycle.
-    pub fn access(&mut self, addr: Addr, bytes: u32, write: bool, now: Cycle) -> Cycle {
-        if write {
-            self.write(addr, bytes, now);
-            return now + self.cfg.overhead as u64;
-        }
-        let half = self.cfg.overhead as u64 / 2;
-        let done = self.column(addr, bytes, false, now + half) + half;
-        self.stats.reads += 1;
-        self.stats.total_latency += done - now;
-        done
-    }
-
-    /// Post a write. Writes are buffered per channel and drained in
-    /// row-sorted bursts between a high and a low watermark, so reads keep
-    /// priority and the row switches between read and write streams are
-    /// amortized over a batch (write batching, as in FR-FCFS controllers).
-    /// A write to the open row of a bank that is idle at that moment costs
-    /// one column slot and disturbs no read stream, so it is issued at once.
-    pub fn write(&mut self, addr: Addr, bytes: u32, now: Cycle) {
-        self.stats.writes += 1;
-        let (ch, b, row) = self.map(addr);
-        let at = now + self.cfg.overhead as u64 / 2;
-        let st = self.banks[b];
-        if st.open_row == Some(row) && at >= st.state_time && self.bank_cal[b].first_free(at) == at {
-            self.column(addr, bytes, true, at);
-            return;
-        }
-        self.write_q[ch].push((addr, bytes));
-        let high = self.cfg.write_queue.max(1) as usize;
-        if self.write_q[ch].len() >= high {
-            self.drain_writes(ch, now, high / 2);
-        }
-    }
-
-    fn drain_writes(&mut self, ch: usize, now: Cycle, keep: usize) {
-        if self.write_q[ch].len() <= keep {
-            return;
-        }
-        self.stats.write_drains += 1;
-        let n = self.write_q[ch].len() - keep;
-        let mut batch: Vec<(Addr, u32)> = self.write_q[ch].drain(..n).collect();
-        // Schedule row-hit-friendly: group by bank/row.
-        batch.sort_by_key(|&(a, _)| {
-            let (_, b, r) = self.map(a);
-            (b, r)
-        });
-        let half = self.cfg.overhead as u64 / 2;
-        for (a, bytes) in batch {
-            self.column(a, bytes, true, now + half);
-        }
-    }
-
-    pub fn reset_timing(&mut self) {
-        let bw = self.cfg.bytes_per_cycle.max(1.0).round() as u32;
-        for c in self.bank_cal.iter_mut() {
-            *c = Calendar::new(1);
-        }
-        for c in self.bus.iter_mut() {
-            *c = Calendar::new(bw);
-        }
-        for b in self.banks.iter_mut() {
-            b.act = 0;
-            b.state_time = 0;
-        }
-        for a in self.acts.iter_mut() {
-            *a = [NO_ACT; ACT_HISTORY];
-        }
-    }
+    (vpn & !((1 << (2 * HALF)) - 1)) | (l << HALF) | r
 }
 
 /// A tree of caches terminating in DRAM.
@@ -779,6 +554,7 @@ pub struct MemSystem {
     pub dram: Dram,
     /// No request will arrive before this cycle (see [`MemSystem::advance`]).
     floor: Cycle,
+    phys: PhysAlloc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,7 +566,21 @@ pub enum AccessKind {
 
 impl MemSystem {
     pub fn new(dram: DramConfig) -> Self {
-        MemSystem { caches: Vec::new(), dram: Dram::new(dram), floor: 0 }
+        MemSystem { caches: Vec::new(), dram: Dram::new(dram), floor: 0, phys: PhysAlloc::Identity }
+    }
+
+    /// Choose how [`MemSystem::access`] places addresses in physical memory.
+    pub fn set_phys_alloc(&mut self, phys: PhysAlloc) {
+        self.phys = phys;
+    }
+
+    /// The physical address of `addr`.
+    #[inline]
+    pub fn phys_addr(&self, addr: Addr) -> Addr {
+        match self.phys {
+            PhysAlloc::Identity => addr,
+            PhysAlloc::Random4k => (scatter_page(addr >> 12) << 12) | (addr & 0xfff),
+        }
     }
 
     /// Promise that no future access is made at a cycle earlier than `now`.
@@ -813,6 +603,7 @@ impl MemSystem {
     /// Perform a timed access starting at cache `node`. Returns the cycle at
     /// which the requested data is available to the requester.
     pub fn access(&mut self, node: usize, addr: Addr, kind: AccessKind, pc: Addr, now: Cycle) -> Cycle {
+        let addr = self.phys_addr(addr);
         self.access_inner(node, addr, kind, pc, now, false, false)
     }
 
@@ -861,12 +652,15 @@ impl MemSystem {
                         c.stats.useful_prefetches += 1;
                         c.stats.late_prefetches += 1;
                         c.lines[i].prefetched = false;
+                        c.pf_used += 1;
                         trigger = true;
                     }
                     if write {
                         c.lines[i].dirty = true;
                     }
                 }
+            } else if upper_prefetch {
+                c.upper_prefetch_hit(line);
             }
             let done = ready.max(start + hit_lat);
             if trigger {
@@ -876,11 +670,15 @@ impl MemSystem {
         }
         if let Some(i) = c.find(line) {
             let mut trigger = false;
+            if upper_prefetch {
+                c.upper_prefetch_hit(line);
+            }
             if demand {
                 c.stats.hits += 1;
                 if c.lines[i].prefetched {
                     c.stats.useful_prefetches += 1;
                     c.lines[i].prefetched = false;
+                    c.pf_used += 1;
                     trigger = true;
                 }
                 c.touch(i);
@@ -905,6 +703,10 @@ impl MemSystem {
                 return start;
             }
             c.stats.prefetches += 1;
+            c.pf_issued += 1;
+            if c.pf_issued >= PF_WINDOW {
+                c.throttle_update();
+            }
         } else if demand {
             c.stats.misses += 1;
         } else {
@@ -973,6 +775,7 @@ impl MemSystem {
             return;
         }
         c.stats.misses += 1;
+        c.stats.writeback_misses += 1;
         // Write-backs of whole lines never need a fetch.
         let next = c.next;
         let lb = c.line_bytes();
@@ -990,7 +793,7 @@ impl MemSystem {
         match pf {
             Prefetcher::None => {}
             Prefetcher::NextLine { degree } => {
-                if !miss_or_tag {
+                if !miss_or_tag || !self.caches[node].throttle_allows() {
                     return;
                 }
                 let c = &self.caches[node];
@@ -1127,30 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn dram_row_hits_have_higher_bandwidth_than_conflicts() {
-        let cfg = DramConfig::default();
-        let row = cfg.row_bytes as u64;
-        // Same row: sequential lines.
-        let mut d = Dram::new(cfg.clone());
-        let mut last = 0;
-        for i in 0..100u64 {
-            last = last.max(d.access(i * 64 % row, 64, false, i));
-        }
-        let seq_bw = 100.0 * 64.0 / last as f64;
-        // Same bank, different rows every access.
-        let mut d = Dram::new(cfg.clone());
-        let target = d.map(0).1;
-        let conflicting: Vec<u64> = (0..).map(|k: u64| k * row).filter(|&a| d.map(a).1 == target).take(100).collect();
-        let mut last2 = 0;
-        for (i, &a) in conflicting.iter().enumerate() {
-            last2 = last2.max(d.access(a, 64, false, i as u64));
-        }
-        let conf_bw = 100.0 * 64.0 / last2 as f64;
-        assert!(seq_bw > 4.0 * conf_bw, "row hits {seq_bw:.2} B/cyc vs conflicts {conf_bw:.2} B/cyc");
-        assert!(seq_bw <= cfg.bytes_per_cycle + 1e-9);
-    }
-
-    #[test]
     fn late_prefetches_are_credited() {
         let mut m = MemSystem::new(DramConfig::default());
         let l1 = m.add_cache(
@@ -1164,68 +943,6 @@ mod tests {
         }
         let s = &m.caches[l1].stats;
         assert!(s.useful_prefetches > 150, "useful {} of {} prefetches", s.useful_prefetches, s.prefetches);
-    }
-
-    #[test]
-    fn dram_activate_limits_follow_time_not_booking_order() {
-        // A request booked first but far in the future must not delay an
-        // earlier request to another bank through tRRD / tFAW.
-        let cfg = DramConfig::default();
-        let mut d = Dram::new(cfg.clone());
-        let far = d.access(0, 64, false, 100_000);
-        assert!(far > 100_000);
-        let other = (1..).map(|k: u64| k * cfg.row_bytes as u64).find(|&a| d.map(a).1 != d.map(0).1).unwrap();
-        let t = d.access(other, 64, false, 0);
-        // overhead + tRCD + tCAS + burst on a closed bank.
-        let burst = (64.0 / cfg.bytes_per_cycle).ceil() as u64;
-        let expect = cfg.overhead as u64 + cfg.t_rcd as u64 + cfg.t_cas as u64 + burst;
-        assert_eq!(t, expect, "an idle bank must not wait for a later booking");
-    }
-
-    #[test]
-    fn dram_tfaw_limits_activates_per_window() {
-        let cfg = DramConfig { t_rrd: 1, t_faw: 100, ..DramConfig::default() };
-        let mut d = Dram::new(cfg.clone());
-        // Five row misses to five different banks at the same time: the
-        // fifth activate waits for the tFAW window.
-        let mut banks = std::collections::BTreeSet::new();
-        let addrs: Vec<u64> =
-            (0..).map(|k: u64| k * cfg.row_bytes as u64).filter(|&a| banks.insert(d.map(a).1)).take(5).collect();
-        let t: Vec<u64> = addrs.iter().map(|&a| d.access(a, 64, false, 0)).collect();
-        assert!(t[..4].iter().all(|&x| x < t[0] + 4 * 8 + 4), "first four overlap: {t:?}");
-        assert!(t[4] >= t[0] + 100, "fifth activate must respect tFAW: {t:?}");
-    }
-
-    #[test]
-    fn dram_reads_keep_pace_with_an_aliased_write_stream() {
-        // Reads and writes to rows that share banks (buffers 4 GiB apart), at a
-        // third of the peak bandwidth: the stream must keep up. Before the
-        // fix, booking-order activates and bank spans reserved across tFAW
-        // waits made it take twice the arrival time and grow without bound.
-        let cfg = DramConfig {
-            t_cas: 40,
-            t_rcd: 40,
-            t_rp: 40,
-            t_ras: 60,
-            t_rrd: 8,
-            t_faw: 40,
-            t_ccd: 4,
-            banks: 16,
-            row_bytes: 2048,
-            bytes_per_cycle: 16.0,
-            channels: 4,
-            interleave_bytes: 256,
-            overhead: 80,
-            write_queue: 64,
-        };
-        let mut d = Dram::new(cfg);
-        let n = 4000u64;
-        let mut last = 0;
-        for i in 0..n {
-            last = last.max(d.access(i * 32, 32, false, 3 * i));
-            d.access((1 << 32) + i * 32, 32, true, 3 * i);
-        }
-        assert!(last < 3 * n + 1500, "stream finished at {last}, arrivals end at {}", 3 * n);
     }
 
     #[test]
@@ -1300,5 +1017,236 @@ mod tests {
             m.access(l2, i * 64, AccessKind::Write, 0, i);
         }
         assert_eq!(m.dram.stats.reads, 0);
+    }
+
+    /// A three-level hierarchy with prefetchers at L1 (stride) and L2/L3
+    /// (next-line), as in the CPU presets.
+    fn three_levels() -> (MemSystem, [usize; 3]) {
+        let mut m = MemSystem::new(DramConfig::default());
+        let pf = Prefetcher::NextLine { degree: 1 };
+        let l3 = m.add_cache(
+            CacheConfig { name: "l3".into(), size_kb: 512, assoc: 16, mshrs: 64, prefetcher: pf, ..Default::default() },
+            None,
+        );
+        let l2 = m.add_cache(
+            CacheConfig { name: "l2".into(), size_kb: 64, mshrs: 32, prefetcher: pf, ..Default::default() },
+            Some(l3),
+        );
+        let l1 = m.add_cache(
+            CacheConfig {
+                name: "l1".into(),
+                size_kb: 8,
+                mshrs: 16,
+                prefetcher: Prefetcher::Stride { degree: 2, table: 64 },
+                ..Default::default()
+            },
+            Some(l2),
+        );
+        (m, [l1, l2, l3])
+    }
+
+    /// Demand misses, prefetches and write-backs all reach the next level
+    /// and are counted there: what a level sends down equals what the level
+    /// below receives, down to DRAM.
+    #[test]
+    fn every_request_is_counted_at_every_level() {
+        let (mut m, [l1, l2, l3]) = three_levels();
+        let mut x = 7u64;
+        for i in 0..20_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Streams (prefetchable) mixed with random reads and writes.
+            let (addr, kind) = match i % 4 {
+                0 => (0x100_0000 + i * 16, AccessKind::Read),
+                1 => ((x % (8 << 20)) & !7, AccessKind::Read),
+                2 => (0x900_0000 + i * 8, AccessKind::Write),
+                _ => ((x % (2 << 20)) & !7, AccessKind::Write),
+            };
+            m.access(l1, addr, kind, 0x400 + (i % 4) * 4, i * 20);
+        }
+        let s: Vec<CacheStats> = [l1, l2, l3].iter().map(|&c| m.caches[c].stats.clone()).collect();
+        for (k, c) in s.iter().enumerate() {
+            assert_eq!(c.hits + c.misses, c.accesses, "level {k}");
+            assert_eq!(c.reads + c.writes, c.accesses, "level {k}");
+        }
+        for k in 0..2 {
+            let (up, down) = (&s[k], &s[k + 1]);
+            // Fetching demand misses, plus write-backs, are demand accesses below.
+            let fetches = up.misses - up.mshr_merges - up.writeback_misses;
+            assert_eq!(down.accesses, fetches + up.writebacks, "level {k} -> {}", k + 1);
+            // Prefetches (own, or forwarded from above) arrive as prefetch requests.
+            assert_eq!(down.prefetch_requests, up.prefetches + up.prefetch_request_misses, "level {k} -> {}", k + 1);
+        }
+        let (d, last) = (&m.dram.stats, &s[2]);
+        assert_eq!(d.writes, last.writebacks);
+        assert!(s[0].prefetches > 1000 && s[1].prefetches > 100 && s[2].prefetch_requests > 100, "{s:?}");
+        // DRAM reads: L3 fetches for demand misses, prefetch requests and
+        // its own prefetches.
+        let fetches = last.misses - last.mshr_merges - last.writeback_misses;
+        assert_eq!(d.reads, fetches + last.prefetch_request_misses + last.prefetches);
+        assert_eq!(s[0].writeback_misses, 0);
+    }
+
+    #[test]
+    fn secondary_misses_merge_into_the_primary() {
+        let (mut m, l1) = sys();
+        let t1 = m.access(l1, 0x7000, AccessKind::Read, 0, 0);
+        // Later requests to the line while it is in flight get its data at
+        // the same cycle (not earlier, not a second fetch).
+        for (k, off) in [8u64, 16, 40].iter().enumerate() {
+            assert_eq!(m.access(l1, 0x7000 + off, AccessKind::Read, 0, 1 + k as u64), t1);
+        }
+        let s = &m.caches[l1].stats;
+        assert_eq!((s.misses, s.mshr_merges, s.hits), (4, 3, 0));
+        assert_eq!(m.caches[m.caches[l1].next.unwrap()].stats.accesses, 1);
+        // Once the data is there it is a hit.
+        assert_eq!(m.access(l1, 0x7008, AccessKind::Read, 0, t1), t1 + 4);
+        assert_eq!(m.caches[l1].stats.hits, 1);
+    }
+
+    #[test]
+    fn dirty_evictions_write_back_once() {
+        let (mut m, l1) = sys();
+        let l2 = m.caches[l1].next.unwrap();
+        // 4 KiB 2-way L1: three lines of one set, all written.
+        let stride = 32 * 64;
+        let mut t = 0;
+        for a in [0u64, stride, 2 * stride] {
+            t = m.access(l1, a, AccessKind::Write, 0, t);
+        }
+        assert_eq!(m.caches[l1].stats.writebacks, 1);
+        // The L2 received the write-back as a write hit (the line came from it).
+        let s2 = &m.caches[l2].stats;
+        assert_eq!((s2.writes, s2.hits), (1, 1));
+        // Clean evictions write nothing back.
+        for a in [3 * stride, 4 * stride, 5 * stride] {
+            t = m.access(l1, a + 8, AccessKind::Read, 0, t);
+        }
+        assert_eq!(m.caches[l1].stats.writebacks, 3);
+        for a in [6 * stride, 7 * stride] {
+            t = m.access(l1, a, AccessKind::Read, 0, t);
+        }
+        assert_eq!(m.caches[l1].stats.writebacks, 3, "clean lines were written back");
+    }
+
+    /// The hierarchy is non-inclusive non-exclusive: an L2 eviction leaves
+    /// the line in L1.
+    #[test]
+    fn levels_are_non_inclusive() {
+        let (mut m, l1) = sys();
+        let l2 = m.caches[l1].next.unwrap();
+        let t = m.access(l1, 0x40, AccessKind::Read, 0, 0);
+        // Evict it from the 8-way L2 set (256 KiB / 64 B / 8 = 512 sets).
+        let mut t2 = t;
+        for k in 1..=8u64 {
+            t2 = m.access(l2, 0x40 + k * 512 * 64, AccessKind::Read, 0, t2);
+        }
+        assert!(!m.caches[l2].contains(0x40));
+        assert!(m.caches[l1].contains(0x40));
+    }
+
+    #[test]
+    fn ports_serialize_accesses_of_one_cycle() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l1 = m.add_cache(CacheConfig { ports: 1, ..Default::default() }, None);
+        let t0 = m.access(l1, 0x100, AccessKind::Read, 0, 0);
+        let hits: Vec<u64> = (0..4).map(|_| m.access(l1, 0x100, AccessKind::Read, 0, t0)).collect();
+        assert_eq!(hits, (0..4).map(|k| t0 + k + 4).collect::<Vec<_>>());
+        assert_eq!(m.caches[l1].stats.port_stall_cycles, 1 + 2 + 3);
+    }
+
+    /// A constant-stride stream: after two training accesses every demand
+    /// line has been prefetched (accuracy and coverage near 100%); with
+    /// accesses too close for the DRAM latency, the prefetches are late.
+    #[test]
+    fn stride_prefetcher_accuracy_coverage_and_lateness() {
+        for (gap, late) in [(400u64, false), (20, true)] {
+            let mut m = MemSystem::new(DramConfig::default());
+            let l1 = m.add_cache(
+                CacheConfig {
+                    mshrs: 32,
+                    prefetcher: Prefetcher::Stride { degree: 4, table: 16 },
+                    ..Default::default()
+                },
+                None,
+            );
+            let n = 500u64;
+            for i in 0..n {
+                m.access(l1, 0x20_0000 + i * 192, AccessKind::Read, 0x80, i * gap);
+            }
+            let s = &m.caches[l1].stats;
+            let used = s.useful_prefetches as f64 / s.prefetches as f64;
+            let covered = s.useful_prefetches as f64 / n as f64;
+            assert!(used > 0.98 && covered > 0.98, "gap {gap}: accuracy {used:.3} coverage {covered:.3}");
+            let late_frac = s.late_prefetches as f64 / s.useful_prefetches as f64;
+            assert_eq!(late_frac > 0.5, late, "gap {gap}: late {late_frac:.2}");
+        }
+    }
+
+    /// The next-line prefetcher is accurate on a sequential stream and is
+    /// throttled on random accesses, where it would be useless.
+    #[test]
+    fn next_line_prefetcher_is_throttled_when_useless() {
+        let run = |sequential: bool, throttle: bool| {
+            let mut m = MemSystem::new(DramConfig::default());
+            let l2 = m.add_cache(
+                CacheConfig {
+                    size_kb: 256,
+                    mshrs: 32,
+                    prefetcher: Prefetcher::NextLine { degree: 1 },
+                    prefetch_throttle: throttle,
+                    ..Default::default()
+                },
+                None,
+            );
+            let mut x = 1u64;
+            for i in 0..20_000u64 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let a = if sequential { i * 64 } else { (x >> 20) & 0xfff_ffc0 };
+                m.access(l2, a, AccessKind::Read, 0, i * 50);
+            }
+            m.caches[l2].stats.clone()
+        };
+        let seq = run(true, true);
+        assert!(seq.prefetches > 9000 && seq.useful_prefetches * 100 > seq.prefetches * 99, "{seq:?}");
+        let (wild, tamed) = (run(false, false), run(false, true));
+        assert!(wild.prefetches > 15_000 && wild.useful_prefetches < 100);
+        assert!(tamed.prefetches * 8 < wild.prefetches, "throttled {} vs {}", tamed.prefetches, wild.prefetches);
+    }
+
+    /// An upper level's prefetch that finds a line this level prefetched
+    /// credits it as used (it is not a demand hit).
+    #[test]
+    fn upper_prefetch_hits_credit_lower_prefetches() {
+        let (mut m, [l1, l2, _]) = three_levels();
+        for i in 0..2000u64 {
+            m.access(l1, 0x300_0000 + i * 64, AccessKind::Read, 0x44, i * 30);
+        }
+        let s2 = &m.caches[l2].stats;
+        assert!(s2.upper_prefetch_hits > 0, "{s2:?}");
+        assert!(s2.useful_prefetches + s2.upper_prefetch_hits <= s2.prefetches);
+    }
+
+    #[test]
+    fn random_4k_frames_are_a_deterministic_bijection() {
+        let mut m = MemSystem::new(DramConfig::default());
+        m.set_phys_alloc(PhysAlloc::Random4k);
+        let mut seen = std::collections::HashSet::new();
+        for core in 0..4u64 {
+            for page in 0..4096u64 {
+                let a = (core << 48) + (page << 12) + 0x123;
+                let p = m.phys_addr(a);
+                assert_eq!(p & 0xfff, 0x123);
+                assert!(seen.insert(p >> 12), "two pages share a frame");
+                assert_eq!(p, m.phys_addr(a));
+            }
+        }
+        // Copies of a page on different cores get different page colours
+        // (the set-index bits above the page offset of a 4 MiB, 1024-colour
+        // cache), unlike with the identity placement.
+        let colour = |a: u64| (m.phys_addr(a) >> 12) & 1023;
+        let same = (0..1024u64).filter(|&p| colour(p << 12) == colour((1 << 48) | (p << 12))).count();
+        assert!(same < 16, "{same} of 1024 pages share a colour across cores");
     }
 }

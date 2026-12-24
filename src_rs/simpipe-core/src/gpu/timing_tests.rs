@@ -378,3 +378,25 @@ fn warm_caches_keep_contents_between_launches() {
     assert_eq!(w2.dram.reads, 0);
     assert!(w2.l2.hits > 0 && w2.cycles < c2.cycles);
 }
+
+/// Streaming DRAM bandwidth does not collapse with the problem size: four
+/// strided streams 256 KiB apart (`stream_read` with 64K threads) reached
+/// 17.6 B/cycle at N = 2^19 against 37 at 2^21 while DRAM banks served
+/// requests in arrival order (no row-hit-first scheduling).
+#[test]
+fn streaming_bandwidth_is_flat_in_the_problem_size() {
+    let k = stream_read();
+    let cfg = preset("edu-small").unwrap();
+    let peak = cfg.dram.bytes_per_cycle * cfg.dram.channels as f64;
+    let bw: Vec<f64> = (19..=21)
+        .map(|e| {
+            let n = 1u32 << e;
+            let mut g = Gpu::new(cfg.clone()).unwrap();
+            let a = g.alloc(4 * n as u64);
+            let s = g.launch(&k, [256, 1, 1], [256, 1, 1], &[a as u32, n]).unwrap();
+            s.dram.bytes as f64 / s.cycles as f64
+        })
+        .collect();
+    let max = bw.iter().cloned().fold(0.0, f64::max);
+    assert!(bw.iter().all(|&b| b > 0.85 * max && b > 0.55 * peak), "B/cycle vs N = 2^19..2^21: {bw:?} (peak {peak})");
+}
