@@ -200,7 +200,7 @@ pub struct DramStats {
 
 const NONE: Cycle = Cycle::MAX;
 /// Row epochs remembered per bank (older ones can no longer be joined).
-const MAX_EPOCHS: usize = 64;
+const MAX_EPOCHS: usize = 16;
 
 /// One activation of a row in a bank.
 #[derive(Clone, Copy, Debug)]
@@ -237,10 +237,10 @@ struct Channel {
     acts: Vec<Cycle>,
     /// Read column commands booked, in increasing order.
     rd: Vec<Cycle>,
-    /// Write column commands booked and the (nominal) end of their data, by
-    /// column.
-    wr: Vec<(Cycle, Cycle)>,
-    /// Longest write (column to end of data) booked, to bound searches.
+    /// Write column commands booked, by column: (column, end of data, latest
+    /// end of data of this and every earlier-column write).
+    wr: Vec<(Cycle, Cycle, Cycle)>,
+    /// Longest write (column to end of data) booked, to forget old writes.
     wr_span: Cycle,
     /// Posted writes: address, size and arrival at the controller.
     write_q: Vec<(Addr, u32, Cycle)>,
@@ -470,17 +470,13 @@ impl Dram {
                 }
                 t
             } else {
-                let j = s.wr.partition_point(|&(w, _)| w < c + rtw);
-                let mut t = c;
-                for &(w, e) in s.wr[..j].iter().rev() {
-                    if w + s.wr_span + wtr <= c {
-                        break;
-                    }
-                    if e + wtr > c {
-                        t = t.max(e + wtr);
-                    }
+                // The writes with a column before c + tRTW: the latest end of
+                // their data, plus tWTR, unless that is already past.
+                let j = s.wr.partition_point(|&(w, _, _)| w < c + rtw);
+                match j.checked_sub(1).map(|i| s.wr[i].2 + wtr) {
+                    Some(t) if t > c => t,
+                    _ => c,
                 }
-                t
             };
             if t == c {
                 break;
@@ -514,8 +510,10 @@ impl Dram {
                 s.rd.drain(..k);
             }
             let span = s.wr_span + tm.wtr;
-            if s.wr.first().is_some_and(|&(w, _)| w + span <= floor) {
-                let k = s.wr.partition_point(|&(w, _)| w + span <= floor);
+            // (The running maxima of the remaining writes may include the
+            // forgotten ones; those ended before any request to come.)
+            if s.wr.first().is_some_and(|&(w, _, _)| w + span <= floor) {
+                let k = s.wr.partition_point(|&(w, _, _)| w + span <= floor);
                 s.wr.drain(..k);
             }
             let ep = &mut self.banks[b].epochs;
@@ -530,12 +528,16 @@ impl Dram {
         let done = self.bus[ch].reserve_amount(c + tm.cas, bytes.max(1));
         let s = &mut self.chans[ch];
         if write {
-            // The nominal end of the data (a burst the bus delays ends later;
-            // ignoring that keeps the searches short).
-            let end = c + tm.cas + xfer;
-            let i = s.wr.partition_point(|&(w, _)| w <= c);
-            s.wr.insert(i, (c, end));
-            s.wr_span = s.wr_span.max(end - c);
+            let i = s.wr.partition_point(|&(w, _, _)| w <= c);
+            let before = if i > 0 { s.wr[i - 1].2 } else { 0 };
+            s.wr.insert(i, (c, done, before.max(done)));
+            for x in s.wr[i + 1..].iter_mut() {
+                if x.2 >= done {
+                    break;
+                }
+                x.2 = done;
+            }
+            s.wr_span = s.wr_span.max(done - c);
         } else {
             let i = s.rd.partition_point(|&r| r <= c);
             s.rd.insert(i, c);

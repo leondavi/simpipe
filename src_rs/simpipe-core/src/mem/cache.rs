@@ -12,6 +12,8 @@
 //! that arrive out of time order (common in a latency-returning model, e.g.
 //! a miss that waited for an MSHR) are handled correctly.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use super::calendar::Calendar;
@@ -196,10 +198,12 @@ pub struct Cache {
     mshr: FastMap<u64, Vec<MshrEntry>>,
     /// Number of entries in `mshr`.
     mshr_n: usize,
-    /// The entries as sorted (ready, alloc, line) triples, and their sorted
+    /// The entries ordered by (ready, alloc), and a multiset of their
     /// allocation times (kept in step with `mshr`, for `mshr_slot`).
-    mshr_by_ready: Vec<(Cycle, Cycle, u64)>,
-    mshr_allocs: Vec<Cycle>,
+    mshr_by_ready: BTreeSet<(Cycle, Cycle, u64, u64)>,
+    mshr_allocs: BTreeMap<Cycle, u32>,
+    /// Tie-breaker making `mshr_by_ready` keys unique.
+    mshr_seq: u64,
     /// Port reservations per cycle.
     ports: Calendar,
     stride_table: Vec<(u64, u64, i64, u8)>, // (pc tag, last addr, stride, confidence)
@@ -236,8 +240,9 @@ impl Cache {
             rng: 0x2545_F491_4F6C_DD1D,
             mshr: FastMap::default(),
             mshr_n: 0,
-            mshr_by_ready: Vec::new(),
-            mshr_allocs: Vec::new(),
+            mshr_by_ready: BTreeSet::new(),
+            mshr_allocs: BTreeMap::new(),
+            mshr_seq: 0,
             ports: Calendar::new(cfg.ports),
             stride_table: vec![(INVALID, 0, 0, 0); stride_entries],
             pf_issued: 0,
@@ -391,19 +396,20 @@ impl Cache {
         // Each step moves to the next completion; a long backlog of future
         // allocations is resolved approximately after a bounded number.
         for _ in 0..=self.mshr_n.min(32) {
-            let first = by_ready.partition_point(|&(r, _, _)| r <= t);
-            let live = allocs.partition_point(|&a| a <= t) - first;
+            let after = (t + 1, 0, 0, 0);
+            let first = by_ready.range(..after).count();
+            let live = allocs.range(..=t).map(|(_, &c)| c as usize).sum::<usize>() - first;
             if live < n {
                 break;
             }
             // Wait until (live - n + 1) of the live misses have completed:
             // the (live - n)-th smallest completion among the live misses.
             let k = live - n;
-            t = by_ready[first..]
-                .iter()
-                .filter(|&&(_, a, _)| a <= t)
+            t = by_ready
+                .range(after..)
+                .filter(|&&(_, a, _, _)| a <= t)
                 .nth(k)
-                .map(|&(r, _, _)| r)
+                .map(|&(r, _, _, _)| r)
                 .expect("live misses are among the pending ones");
         }
         t
@@ -412,42 +418,32 @@ impl Cache {
     /// Free the entries whose data arrived by `now`.
     #[inline]
     fn mshr_expire(&mut self, now: Cycle) {
-        if self.mshr_by_ready.first().is_some_and(|&(r, _, _)| r <= now) {
-            let k = self.mshr_by_ready.partition_point(|&(r, _, _)| r <= now);
-            let mut gone: Vec<Cycle> = Vec::with_capacity(k);
-            for &(_, a, line) in &self.mshr_by_ready[..k] {
-                gone.push(a);
-                if let Some(v) = self.mshr.get_mut(&line) {
-                    v.retain(|e| e.ready > now);
-                    if v.is_empty() {
-                        self.mshr.remove(&line);
-                    }
+        while let Some(&(r, a, _, line)) = self.mshr_by_ready.first() {
+            if r > now {
+                break;
+            }
+            self.mshr_by_ready.pop_first();
+            if let Some(c) = self.mshr_allocs.get_mut(&a) {
+                *c -= 1;
+                if *c == 0 {
+                    self.mshr_allocs.remove(&a);
                 }
             }
-            // Remove the expired allocation times in one merge pass (both
-            // sequences are sorted; equal values are interchangeable).
-            gone.sort_unstable();
-            let mut j = 0;
-            self.mshr_allocs.retain(|&a| {
-                if j < gone.len() && gone[j] == a {
-                    j += 1;
-                    false
-                } else {
-                    true
+            if let Some(v) = self.mshr.get_mut(&line) {
+                v.retain(|e| e.ready > now);
+                if v.is_empty() {
+                    self.mshr.remove(&line);
                 }
-            });
-            self.mshr_by_ready.drain(..k);
-            self.mshr_n -= k;
+            }
+            self.mshr_n -= 1;
         }
     }
 
     fn mshr_push(&mut self, e: MshrEntry) {
         debug_assert!(e.ready >= e.alloc);
-        let key = (e.ready, e.alloc);
-        let i = self.mshr_by_ready.partition_point(|&(r, a, _)| (r, a) <= key);
-        self.mshr_by_ready.insert(i, (e.ready, e.alloc, e.line));
-        let j = self.mshr_allocs.partition_point(|&x| x <= e.alloc);
-        self.mshr_allocs.insert(j, e.alloc);
+        self.mshr_seq += 1;
+        self.mshr_by_ready.insert((e.ready, e.alloc, self.mshr_seq, e.line));
+        *self.mshr_allocs.entry(e.alloc).or_insert(0) += 1;
         self.mshr.entry(e.line).or_default().push(e);
         self.mshr_n += 1;
     }
@@ -457,6 +453,7 @@ impl Cache {
         self.mshr_n = 0;
         self.mshr_by_ready.clear();
         self.mshr_allocs.clear();
+        self.mshr_seq = 0;
     }
 
     /// An upper level's prefetch found a line this level prefetched.
