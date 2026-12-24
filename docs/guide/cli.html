@@ -221,7 +221,7 @@ buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]</code></pre></div>
 <p>Errors inside a kernel stop the launch with the kernel line, block and thread, for example an out-of-bounds store when the third buffer above has only 512 elements:</p>
-<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002800 [block (2,0,0) thread 0]</code></pre></div>
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002a00 [block (2,0,0) thread 0]</code></pre></div>
 <p>The <a href="gpu-simt.html">GPU programming guide</a> explains every number in the summary.</p>
 <h2 id="simpipe-opencl">simpipe opencl<a class="anchor" href="#simpipe-opencl" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
 <p>Compile an OpenCL C kernel (or translate a SPIR-V binary) to SIMT assembly, so you can read or edit what the GPU will execute. See <a href="opencl.html">OpenCL kernels</a> for setup.</p>
