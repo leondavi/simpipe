@@ -13,7 +13,7 @@ fn gpu(p: &str) -> Gpu {
     Gpu::from_preset(p).unwrap()
 }
 
-fn lcg(seed: &mut u64) -> u32 {
+pub(super) fn lcg(seed: &mut u64) -> u32 {
     *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     (*seed >> 33) as u32
 }
@@ -1436,7 +1436,7 @@ fn gen_cf_kernel(seed: u64) -> String {
 }
 
 /// Execute one thread of `k` sequentially.
-fn scalar_run(
+pub(super) fn scalar_run(
     k: &Kernel,
     params: &[u32],
     tid: u32,

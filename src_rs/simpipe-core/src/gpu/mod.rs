@@ -36,6 +36,8 @@ pub mod stats;
 #[cfg(test)]
 mod exec_model_tests;
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod opencl_tests;
 #[cfg(test)]
 mod tests;
