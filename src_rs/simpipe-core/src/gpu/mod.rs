@@ -222,7 +222,11 @@ impl Gpu {
     /// Theoretical occupancy for a kernel and block size:
     /// (blocks per SM, limiting resource, fraction of max warps).
     pub fn occupancy(&self, k: &Kernel, block: [u32; 3]) -> SimResult<(u32, String, f64)> {
-        let tpb = block[0] * block[1] * block[2];
+        let tpb = block.iter().map(|&d| d as u64).product::<u64>();
+        if tpb == 0 || tpb > 4096 {
+            return Err(SimError::Config("block dimensions must be >= 1 and at most 4096 threads in all".into()));
+        }
+        let tpb = tpb as u32;
         let cfg = self.cfg.effective();
         let (n, lim, _) = sm::occupancy(&cfg, k, tpb)?;
         let wpb = tpb.div_ceil(cfg.warp_size);

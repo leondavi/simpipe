@@ -337,8 +337,8 @@ pub(crate) struct Engine<'a> {
 pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> SimResult<(u32, &'static str, u32)> {
     let ws = cfg.warp_size;
     let wpb = threads_per_block.div_ceil(ws);
-    let g = cfg.reg_alloc_granularity.max(1);
-    let regs = k.regs_used.div_ceil(g) * g;
+    let g = cfg.reg_alloc_granularity.max(1) as u64;
+    let regs = (k.regs_used as u64).div_ceil(g) * g;
     if k.regs_used > cfg.max_regs_per_thread {
         return Err(SimError::Config(format!(
             "kernel uses {} registers per thread, the GPU allows {}",
@@ -348,7 +348,7 @@ pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> 
     let mut limits: Vec<(u32, &'static str)> = vec![
         (cfg.max_warps_per_sm / wpb.max(1), "warps"),
         (cfg.max_blocks_per_sm, "blocks"),
-        (cfg.regs_per_sm / (regs * wpb * ws).max(1), "registers"),
+        ((cfg.regs_per_sm as u64 / (regs * wpb as u64 * ws as u64).max(1)) as u32, "registers"),
     ];
     if let Some(n) = cfg.shared_mem_per_sm.checked_div(k.shared_bytes) {
         limits.push((n, "shared_memory"));
@@ -359,7 +359,7 @@ pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> 
             "a block of {threads_per_block} threads does not fit on an SM (limited by {lim})"
         )));
     }
-    Ok((n, lim, regs))
+    Ok((n, lim, regs as u32))
 }
 
 #[inline]

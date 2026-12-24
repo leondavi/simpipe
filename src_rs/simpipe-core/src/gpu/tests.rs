@@ -1766,3 +1766,13 @@ fn exhausting_device_memory_is_an_error() {
     g.free_all();
     assert_eq!(g.try_alloc(4).unwrap(), GLOBAL_BASE);
 }
+
+#[test]
+fn occupancy_rejects_invalid_blocks() {
+    let g = gpu("edu-small");
+    let k = Gpu::assemble("mov r1, %tid.x\n").unwrap();
+    for block in [[0, 1, 1], [65536, 65536, 1], [4097, 1, 1], [1 << 31, 2, 2]] {
+        assert!(g.occupancy(&k, block).is_err(), "{block:?}");
+    }
+    assert_eq!(g.occupancy(&k, [256, 1, 1]).unwrap().0, 4);
+}
