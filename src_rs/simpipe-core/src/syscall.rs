@@ -714,7 +714,9 @@ impl LinuxEnv {
 
     /// Build the initial process stack (argc, argv, envp, auxv) and return sp.
     pub fn setup_stack(mem: &mut GuestMemory, img: &LoadedImage, args: &[String], envs: &[String]) -> u64 {
-        // Touch the stack pages lazily: GuestMemory allocates on write.
+        // Touch the stack pages lazily: GuestMemory allocates on write. The
+        // stack may grow down to the end of the mmap region.
+        mem.map_region(MMAP_LIMIT, STACK_TOP - MMAP_LIMIT);
         let mut sp = STACK_TOP - 64;
         let push_str = |mem: &mut GuestMemory, s: &str, sp: &mut u64| -> u64 {
             *sp -= s.len() as u64 + 1;
@@ -1311,6 +1313,9 @@ impl LinuxEnv {
                     let (new_end, old_end) = (page_up(a[0]).unwrap_or(0), page_up(self.brk).unwrap_or(0));
                     if new_end < old_end {
                         mem.unmap_range(new_end, old_end - new_end);
+                        mem.unmap_region(new_end, old_end - new_end);
+                    } else {
+                        mem.map_region(self.brk_base, new_end - self.brk_base);
                     }
                     self.brk = a[0];
                     self.brk as i64
@@ -1347,6 +1352,7 @@ impl LinuxEnv {
                                 None => return SysOutcome::Ret(-ENOMEM),
                             }
                         };
+                        mem.map_region(addr, len);
                         // A file mapping is a private copy of the file's pages.
                         if let (0, Some(Fd::File { file, .. })) = (flags & MAP_ANON, self.fds.get(&a[4])) {
                             let data = &self.files[*file].data;
@@ -1366,6 +1372,7 @@ impl LinuxEnv {
                         None => -EINVAL,
                         Some(len) => {
                             mem.unmap_range(a[0], len);
+                            mem.unmap_region(a[0], len);
                             self.mmap_free_range(a[0], len);
                             0
                         }

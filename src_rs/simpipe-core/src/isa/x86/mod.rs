@@ -2199,12 +2199,24 @@ impl Frontend for X86Frontend {
             return Ok(false);
         }
         let pc = self.rip;
-        let inst = self.fetch_decode()?;
+        let inst = match self.fetch_decode() {
+            Ok(i) => i,
+            Err(err) => {
+                self.mem.take_fault();
+                return Err(err);
+            }
+        };
         let mut e = Emit { start: out.len(), out, pc, seq: self.seq, len: inst.len };
         if let Err(err) = self.exec(&inst, pc, &mut e) {
             self.rip = pc;
             e.out.truncate(e.start);
+            self.mem.take_fault();
             return Err(err);
+        }
+        if self.mem.has_fault() {
+            self.rip = pc;
+            e.out.truncate(e.start);
+            return Err(self.mem.fault_error(pc));
         }
         e.finish();
         self.instret += 1;
@@ -2226,7 +2238,7 @@ impl Frontend for X86Frontend {
 
     fn disasm(&mut self, pc: Addr) -> (String, u8) {
         let mut buf = [0u8; 16];
-        self.mem.read_bytes(pc, &mut buf);
+        self.mem.peek_bytes(pc, &mut buf);
         match decode(&buf, pc) {
             Ok(i) => (disasm::format(&i, pc), i.len),
             Err(_) => (format!(".byte 0x{:02x}", buf[0]), 1),

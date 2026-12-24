@@ -37,9 +37,15 @@ opt-level = 2
 
 # Python extension builds. Stripping a cdylib with some macOS toolchains
 # corrupts its LINKEDIT segment ("mis-aligned LINKEDIT string pool"), so the
-# extension is built unstripped.
+# extension is built unstripped: by `maturin develop` / `maturin build`
+# (profile `release-py`, set in pyproject.toml) and also by
+# `maturin develop --release`, through this per-package override, which leaves
+# the CLI and the GUI as they are.
 [profile.release-py]
 inherits = "release"
+strip = "none"
+
+[profile.release.package.simpipe-py]
 strip = "none"
 
 # Release build with debug symbols, for profilers (`cargo build --profile profiling`).

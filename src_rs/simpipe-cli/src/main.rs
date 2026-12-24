@@ -2,6 +2,7 @@
 
 use std::io::Write;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -11,8 +12,46 @@ use simpipe_core::isa::run_functional;
 use simpipe_core::sim::{Program, Simulation};
 use simpipe_core::SimError;
 
+/// Standard output or error has been closed by its reader.
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Write to stdout or stderr. Once the reader has gone (a closed pipe, as in
+/// `simpipe ... | head`) further output to that stream is dropped quietly
+/// instead of aborting, so the run still finishes and writes its files.
+fn write_stream(err: bool, args: std::fmt::Arguments) {
+    let closed = if err { &STDERR_CLOSED } else { &STDOUT_CLOSED };
+    if closed.load(Ordering::Relaxed) {
+        return;
+    }
+    let res = if err {
+        // Program output printed so far comes before simpipe's messages.
+        let _ = std::io::stdout().flush();
+        std::io::stderr().lock().write_fmt(args)
+    } else {
+        std::io::stdout().lock().write_fmt(args)
+    };
+    if res.is_err() {
+        closed.store(true, Ordering::Relaxed);
+    }
+}
+
+macro_rules! out {
+    ($($t:tt)*) => { write_stream(false, format_args!($($t)*)) };
+}
+macro_rules! outln {
+    () => { out!("\n") };
+    ($($t:tt)*) => { write_stream(false, format_args!("{}\n", format_args!($($t)*))) };
+}
+macro_rules! err {
+    ($($t:tt)*) => { write_stream(true, format_args!($($t)*)) };
+}
+macro_rules! errln {
+    ($($t:tt)*) => { write_stream(true, format_args!("{}\n", format_args!($($t)*))) };
+}
+
 #[derive(Parser)]
-#[command(name = "simpipe", version, about = "simpipe — fast, flexible CPU/GPU micro-architecture simulator", long_about = None)]
+#[command(name = "simpipe", version = simpipe_core::meta::LONG_VERSION, about = "simpipe — fast, flexible CPU/GPU micro-architecture simulator", long_about = None)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -209,7 +248,8 @@ enum Cmd {
         programs: Vec<String>,
         #[command(flatten)]
         cfg: CfgArgs,
-        /// Parameter to sweep: KEY=V1,V2,... (repeatable).
+        /// Parameter to sweep: KEY=V1,V2,... (repeatable). Commas inside JSON
+        /// values ({...}, [...], "...") do not separate values.
         #[arg(long = "param", value_name = "KEY=V1,V2")]
         params: Vec<String>,
         /// Output CSV path (stdout if omitted).
@@ -218,6 +258,11 @@ enum Cmd {
         /// Parallel jobs (default: number of CPUs). Results do not depend on it.
         #[arg(short, long)]
         jobs: Option<usize>,
+        #[command(flatten)]
+        io: IoArgs,
+        /// Program arguments (the same for every program and point).
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Assemble RISC-V source and print a listing.
     Asm { file: String },
@@ -317,7 +362,7 @@ fn main() -> ExitCode {
     match real_main(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("simpipe: {e}");
+            errln!("simpipe: {e}");
             ExitCode::from(2)
         }
     }
@@ -366,9 +411,9 @@ fn exit_code(code: Option<i64>) -> ExitCode {
 
 fn print_output(out: &str) {
     if !out.is_empty() {
-        print!("{out}");
+        out!("{out}");
         if !out.ends_with('\n') {
-            println!();
+            outln!();
         }
     }
 }
@@ -376,11 +421,52 @@ fn print_output(out: &str) {
 fn warn_unknown_syscalls(stats: &simpipe_core::stats::SimStats) {
     if !stats.unknown_syscalls.is_empty() {
         let list: Vec<String> = stats.unknown_syscalls.iter().map(|(n, k)| format!("{n} (x{k})")).collect();
-        eprintln!(
+        errln!(
             "warning: unimplemented syscalls returned -ENOSYS: {} (stop instead with -s sim.strict_syscalls=true)",
             list.join(", ")
         );
     }
+}
+
+/// The values of a `--param KEY=V1,V2,...` list: split at the commas that
+/// are not inside a JSON object, array or string, so values like
+/// `{"kind":"stride","degree":4}` stay whole.
+fn split_values(list: &str) -> Result<Vec<String>, SimError> {
+    let bad = |why: &str| SimError::Config(format!("--param values `{list}`: {why}"));
+    let (mut vals, mut cur) = (Vec::new(), String::new());
+    let (mut depth, mut in_str, mut escaped) = (0i32, false, false);
+    for ch in list.chars() {
+        if in_str {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_str = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => in_str = true,
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(bad("unbalanced brackets"));
+                    }
+                }
+                ',' if depth == 0 => {
+                    vals.push(std::mem::take(&mut cur).trim().to_string());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        cur.push(ch);
+    }
+    if in_str || depth != 0 {
+        return Err(bad(if in_str { "unterminated string" } else { "unbalanced brackets" }));
+    }
+    vals.push(cur.trim().to_string());
+    Ok(vals)
 }
 
 /// A CSV field, quoted when it contains a separator, quote or line break.
@@ -558,12 +644,17 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     print_output(&sim.output());
                 }
                 if quiet {
-                    println!(
+                    outln!(
                         "{}: sampled ipc={:.4} cpi={:.4}+-{:.4} units={} insts={}",
-                        st.detailed.config_name, st.ipc_estimate, st.cpi_mean, st.cpi_ci95, st.units, st.total_insts
+                        st.detailed.config_name,
+                        st.ipc_estimate,
+                        st.cpi_mean,
+                        st.cpi_ci95,
+                        st.units,
+                        st.total_insts
                     );
                 } else {
-                    eprint!("{}", st.report());
+                    err!("{}", st.report());
                 }
                 warn_unknown_syscalls(&st.detailed);
                 if let Some(path) = json {
@@ -577,16 +668,20 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 print_output(&sim.output());
             }
             if quiet {
-                println!(
+                outln!(
                     "{}: cycles={} insts={} ipc={:.4} kips={:.0}",
-                    stats.config_name, stats.cycles, stats.insts, stats.ipc, stats.kips
+                    stats.config_name,
+                    stats.cycles,
+                    stats.insts,
+                    stats.ipc,
+                    stats.kips
                 );
             } else {
-                eprint!("{}", stats.report());
+                err!("{}", stats.report());
             }
             warn_unknown_syscalls(&stats);
             if let Some(n) = profile {
-                eprintln!("--- hottest PCs (commit count, head-stall cycles)");
+                errln!("--- hottest PCs (commit count, head-stall cycles)");
                 for p in stats.profile.iter().take(n) {
                     let name = sim
                         .symbols
@@ -595,7 +690,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                         .map(|(a, s)| format!("{s}+0x{:x}", p.pc - a))
                         .unwrap_or_default();
                     let dis = sim.disasm(p.pc, 1).first().map(|d| d.1.clone()).unwrap_or_default();
-                    eprintln!("  {:#10x} {:>10} {:>10}  {:<28} {}", p.pc, p.count, p.stall_cycles, name, dis);
+                    errln!("  {:#10x} {:>10} {:>10}  {:<28} {}", p.pc, p.count, p.stall_cycles, name, dis);
                 }
             }
             if let Some(path) = json {
@@ -603,7 +698,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             if let Some(path) = kanata {
                 std::fs::write(&path, sim.kanata(0)).map_err(|e| SimError::Other(format!("{path}: {e}")))?;
-                eprintln!("pipeline log written to {path} (open with Konata)");
+                errln!("pipeline log written to {path} (open with Konata)");
             }
             Ok(exit_code(stats.exit_code))
         }
@@ -613,7 +708,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let mut sim = Simulation::from_trace_path(c, &path, max)?;
             describe(&mut sim, &[]);
             let stats = sim.run()?;
-            eprint!("{}", stats.report());
+            err!("{}", stats.report());
             if let Some(p) = json {
                 std::fs::write(&p, stats.to_json()).map_err(|e| SimError::Other(e.to_string()))?;
             }
@@ -627,25 +722,25 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let t = Instant::now();
             let n = run_functional(fe.as_mut(), max_insts)?;
             let dt = t.elapsed().as_secs_f64();
-            std::io::stdout().flush().ok();
-            eprintln!(
-                "[simpipe exec] {} instructions in {:.3}s ({:.1} MIPS), exit code {:?}",
+            errln!(
+                "[simpipe exec] {} instructions in {:.3}s ({:.1} MIPS), exit code {}",
                 n,
                 dt,
                 n as f64 / dt.max(1e-9) / 1e6,
-                fe.exit_code()
+                fe.exit_code().map_or_else(|| "none".to_string(), |c| c.to_string())
             );
             Ok(exit_code(fe.exit_code()))
         }
-        Cmd::Sweep { programs, cfg, params, csv, jobs } => {
+        Cmd::Sweep { programs, cfg, params, csv, jobs, io, args } => {
             let base = cfg.build()?;
             let progs = programs.iter().map(|p| load_program(p)).collect::<Result<Vec<_>, _>>()?;
+            let io = io.build()?;
             let mut axes: Vec<(String, Vec<String>)> = vec![];
             for p in &params {
                 let (k, vs) = p
                     .split_once('=')
                     .ok_or_else(|| SimError::Config(format!("--param expects KEY=V1,V2, got `{p}`")))?;
-                axes.push((k.to_string(), vs.split(',').map(|s| s.trim().to_string()).collect()));
+                axes.push((k.trim().to_string(), split_values(vs)?));
             }
             let mut points: Vec<Vec<(String, String)>> = vec![vec![]];
             for (k, vs) in &axes {
@@ -664,14 +759,16 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let runs: Vec<(usize, usize)> =
                 (0..progs.len()).flat_map(|pi| (0..points.len()).map(move |i| (pi, i))).collect();
             let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads).max(1);
-            eprintln!("simulating {} runs on {} threads", runs.len(), jobs.min(runs.len()));
+            errln!("simulating {} runs on {} threads", runs.len(), jobs.min(runs.len()));
             let results = simpipe_core::par::map_indexed(runs.len(), jobs, |r| {
                 let (pi, i) = runs[r];
                 let mut c = base.clone();
                 for (k, v) in &points[i] {
                     c.set(k, v)?;
                 }
-                Simulation::new(c, &progs[pi], &[file_name(&programs[pi])])?.run()
+                let mut argv = vec![file_name(&programs[pi])];
+                argv.extend(args.iter().cloned());
+                Simulation::new_io(c, std::slice::from_ref(&progs[pi]), &argv, &io)?.run()
             });
             let multi = progs.len() > 1;
             let mut out = String::new();
@@ -715,9 +812,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             match csv {
                 Some(path) => {
                     std::fs::write(&path, out).map_err(|e| SimError::Other(e.to_string()))?;
-                    eprintln!("results written to {path}");
+                    errln!("results written to {path}");
                 }
-                None => print!("{out}"),
+                None => out!("{out}"),
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -725,7 +822,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let src = std::fs::read_to_string(&file).map_err(|e| SimError::Load(format!("{file}: {e}")))?;
             let p = simpipe_core::isa::riscv::asm::assemble(&src)?;
             for (addr, bytes, exec) in &p.sections {
-                println!("section @ {addr:#x} ({} bytes{})", bytes.len(), if *exec { ", code" } else { "" });
+                outln!("section @ {addr:#x} ({} bytes{})", bytes.len(), if *exec { ", code" } else { "" });
                 if *exec {
                     for (i, w) in bytes.chunks(4).enumerate() {
                         let word = u32::from_le_bytes([w[0], w[1], *w.get(2).unwrap_or(&0), *w.get(3).unwrap_or(&0)]);
@@ -733,14 +830,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                         let inst = simpipe_core::isa::riscv::decode::decode(word);
                         let label =
                             p.symbols.iter().find(|(_, &a)| a == pc).map(|(n, _)| format!("{n}:")).unwrap_or_default();
-                        println!(
+                        outln!(
                             "{label:<14}{pc:#010x}: {word:08x}  {}",
                             simpipe_core::isa::riscv::disasm::disasm(&inst, pc)
                         );
                     }
                 }
             }
-            println!("entry: {:#x}", p.entry);
+            outln!("entry: {:#x}", p.entry);
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Disasm { program, addr, n } => {
@@ -760,9 +857,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             };
             for (pc, s) in sim.disasm(start, n) {
                 if let Some(name) = sim.symbols.get(&pc) {
-                    println!("\n{name}:");
+                    outln!("\n{name}:");
                 }
-                println!("  {pc:#010x}:  {s}");
+                outln!("  {pc:#010x}:  {s}");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -787,7 +884,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             let (k, _) = gpu::Kernel::from_file(&kernel, kernel_name.as_deref())?;
             if listing {
-                println!("{}", k.disasm());
+                outln!("{}", k.disasm());
             }
             let parse_model = |m: &str| -> Result<gpu::ExecModel, SimError> {
                 serde_json::from_value(serde_json::Value::String(m.into()))
@@ -806,7 +903,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     let mem: Vec<Vec<u32>> = bufs.iter().map(|b| dev.read_u32s(b.1, b.2)).collect();
                     rows.push((st, mem));
                 }
-                print!("{}", gpu_model_table(&rows));
+                out!("{}", gpu_model_table(&rows));
                 if let Some(p) = json {
                     let all: Vec<&gpu::LaunchStats> = rows.iter().map(|r| &r.0).collect();
                     std::fs::write(&p, serde_json::to_string_pretty(&all).unwrap())
@@ -822,7 +919,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
             params.extend(parse_scalars(&scalars)?);
             let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
-            println!("{}", st.summary());
+            outln!("{}", st.summary());
             for (i, (ty, addr, n)) in bufs.iter().enumerate() {
                 let m = show.min(*n);
                 if m == 0 {
@@ -833,7 +930,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     "i32" => dev.read_i32s(*addr, m).iter().map(|v| v.to_string()).collect(),
                     _ => dev.read_u32s(*addr, m).iter().map(|v| v.to_string()).collect(),
                 };
-                println!("buffer {i} ({ty}[{n}]): [{}{}]", vals.join(", "), if m < *n { ", ..." } else { "" });
+                outln!("buffer {i} ({ty}[{n}]): [{}{}]", vals.join(", "), if m < *n { ", ..." } else { "" });
             }
             if let Some(p) = json {
                 std::fs::write(&p, st.to_json()).map_err(|e| SimError::Other(e.to_string()))?;
@@ -846,7 +943,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             match output {
                 Some(p) => {
                     std::fs::write(&p, out).map_err(|e| SimError::Other(format!("{p}: {e}")))?;
-                    eprintln!(
+                    errln!(
                         "wrote {p}: kernel `{}`, {} instructions, {} registers, {} B local memory",
                         k.name,
                         k.instrs.len(),
@@ -854,21 +951,25 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                         k.shared_bytes
                     );
                 }
-                None => print!("{out}"),
+                None => out!("{out}"),
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Presets => {
-            println!("CPU presets:");
+            outln!("CPU presets:");
             for (n, d) in config::PRESETS {
-                println!("  {n:<16} {d}");
+                outln!("  {n:<16} {d}");
             }
-            println!("\nGPU presets:");
+            outln!("\nGPU presets:");
             for n in gpu::PRESETS {
                 let c = gpu::preset(n).unwrap();
-                println!(
+                outln!(
                     "  {n:<16} {} CUs, SG {}, {} SGs/CU, {} schedulers/CU ({:?})",
-                    c.num_sms, c.warp_size, c.max_warps_per_sm, c.schedulers_per_sm, c.scheduler
+                    c.num_sms,
+                    c.warp_size,
+                    c.max_warps_per_sm,
+                    c.schedulers_per_sm,
+                    c.scheduler
                 );
             }
             Ok(ExitCode::SUCCESS)
@@ -881,7 +982,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 let name = preset.as_deref().unwrap_or("edu-small");
                 let c = gpu_config(name, &set)?;
-                println!("{}", serde_json::to_string_pretty(&c).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&c).unwrap());
             } else {
                 let c = CfgArgs {
                     preset,
@@ -893,7 +994,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     fast_forward: None,
                 }
                 .build()?;
-                println!("{}", if toml { c.to_toml() } else { c.to_json() });
+                outln!("{}", if toml { c.to_toml() } else { c.to_json() });
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -915,6 +1016,25 @@ mod tests {
         let table = gpu_model_table(&[(s, vec![])]);
         let row = table.lines().find(|l| l.starts_with("barrier/sync stall slots")).unwrap();
         assert!(row.trim_end().ends_with("75.0%"), "{row}");
+    }
+
+    #[test]
+    fn command_line_definition_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn sweep_values_split_outside_json_only() {
+        let v = split_values(r#"64, 128,{"kind":"stride","degree":4,"table":32},[1,2],"a,b","q\",x",none"#).unwrap();
+        assert_eq!(
+            v,
+            ["64", "128", r#"{"kind":"stride","degree":4,"table":32}"#, "[1,2]", r#""a,b""#, r#""q\",x""#, "none"]
+        );
+        assert_eq!(split_values("gshare").unwrap(), ["gshare"]);
+        assert!(split_values(r#"{"kind":"stride","#).is_err());
+        assert!(split_values("1],2").is_err());
+        assert!(split_values(r#""open"#).is_err());
     }
 
     #[test]

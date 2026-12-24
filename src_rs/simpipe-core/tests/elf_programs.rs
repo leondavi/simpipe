@@ -35,7 +35,8 @@ fn bench_mix() {
 /// Every bundled benchmark (both ISAs) must pass its own self-check: exit
 /// code 0, and for CoreMark the reference CRCs of a 2K performance run. Its
 /// "Errors detected" line refers only to CoreMark's 10-second minimum-runtime
-/// rule for official scores, so it is not treated as a failure here.
+/// rule for official scores, so it is not treated as a failure here. They run
+/// with strict memory and a 512 MiB limit, which none of them hits.
 #[test]
 fn bundled_benchmarks_pass_their_self_checks() {
     use simpipe_core::sim::Program;
@@ -52,6 +53,8 @@ fn bundled_benchmarks_pass_their_self_checks() {
             let p = path.to_str().unwrap();
             let prog = Program::from_file(p).unwrap();
             let (mut fe, _) = prog.frontend(&["bench".to_string()], &[], false).unwrap();
+            // Strict memory: no benchmark touches a page it never mapped.
+            fe.set_memory_protection(true, 512);
             run_functional(fe.as_mut(), 2_000_000_000).unwrap_or_else(|e| panic!("{p}: {e}"));
             assert_eq!(fe.exit_code(), Some(0), "{p} failed its self-check");
             if p.ends_with("coremark") {
@@ -67,12 +70,14 @@ fn bundled_benchmarks_pass_their_self_checks() {
     assert!(ran >= 38, "only {ran} bundled programs found");
 }
 
-/// Runs a program bundled under `tests/data` to completion: (exit code, output).
+/// Runs a program bundled under `tests/data` to completion, with strict
+/// memory: (exit code, output).
 fn run_data(name: &str) -> (i64, String) {
     use simpipe_core::sim::Program;
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/").to_string() + name;
     let prog = Program::from_file(&path).unwrap();
     let (mut fe, _) = prog.frontend(&[name.to_string()], &[], false).unwrap();
+    fe.set_memory_protection(true, 512);
     run_functional(fe.as_mut(), 200_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
     (fe.exit_code().expect("program did not exit"), String::from_utf8_lossy(fe.output()).into_owned())
 }

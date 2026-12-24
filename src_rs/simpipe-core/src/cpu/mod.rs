@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use crate::config::FuPool;
 use crate::isa::Frontend;
 use crate::mem::{AccessKind, MemSystem};
-use crate::types::{Addr, Cycle, MicroOp, OpClass, SimError};
+use crate::types::{Addr, Cycle, MicroOp, OpClass, SimError, SimResult};
 
 /// A hardware thread's correct-path micro-op stream, backed by a
 /// functional frontend. Squashed micro-ops can be pushed back to the front
@@ -32,6 +32,9 @@ pub struct ThreadCtx {
     /// When set, the stream ends at the first ROI-end marker.
     pub stop_at_roi_end: bool,
     roi_seen: usize,
+    /// The stream ended at an ROI-end marker: the program itself has not
+    /// finished (see [`ThreadCtx::finish_untimed`]).
+    roi_ended: bool,
 }
 
 impl ThreadCtx {
@@ -50,6 +53,7 @@ impl ThreadCtx {
             pulled: 0,
             stop_at_roi_end: false,
             roi_seen,
+            roi_ended: false,
         }
     }
 
@@ -72,6 +76,7 @@ impl ThreadCtx {
                             if ev.last().map(|e| !e.1).unwrap_or(false) {
                                 self.fe_done = true;
                                 self.fe_ended = true;
+                                self.roi_ended = true;
                             }
                         }
                     }
@@ -120,6 +125,16 @@ impl ThreadCtx {
         if !self.fe_ended {
             self.fe_done = false;
         }
+    }
+
+    /// After the stream stopped at the end of the region of interest, run
+    /// the rest of the program functionally (untimed), so that its output
+    /// and exit code are complete. Does nothing otherwise.
+    pub fn finish_untimed(&mut self) -> SimResult<()> {
+        if std::mem::take(&mut self.roi_ended) {
+            crate::isa::run_functional(self.fe.as_mut(), u64::MAX)?;
+        }
+        Ok(())
     }
 
     /// The program itself has ended (not just a limit).

@@ -15,6 +15,12 @@ use crate::config::SimConfig;
 /// HEAD` at build time), or empty when it was built outside a git checkout.
 pub const GIT_HASH: &str = env!("SIMPIPE_GIT_HASH");
 
+/// The version as `simpipe --version` prints it: the package version, plus
+/// the short source revision (and `-dirty` for uncommitted changes) when
+/// built from a git checkout that is not exactly the release tag, e.g.
+/// `0.1.1 (414d517)`. A release build gives just `0.1.1`.
+pub const LONG_VERSION: &str = env!("SIMPIPE_LONG_VERSION");
+
 /// A program of a run: its file name (never a directory) and digest.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProgramMeta {

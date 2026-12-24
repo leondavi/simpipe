@@ -1,5 +1,6 @@
 """Tests of the simpipe Python API (requires the extension: `maturin develop`)."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -376,3 +377,51 @@ def test_read_only_files_reach_the_program(tmp_path):
     assert sim.output == "from a host file"
     # Without the file the open fails and nothing is printed.
     assert sp.execute(prog)[2] == ""
+
+
+def test_config_save_follows_the_extension(tmp_path):
+    cfg = sp.Config.preset("inorder-scalar", ooo__rob_size=77)  # inorder-scalar has no L3
+    cfg["mem.l2"] = None
+    for name in ("c.toml", "c.json", "c.cfg"):
+        path = tmp_path / name
+        cfg.save(path)
+        text = path.read_text()
+        if name.endswith(".toml"):
+            assert text.lstrip().startswith("name = ") and "l3 = false" in text, text[:200]
+        else:
+            assert json.loads(text)["mem"]["l3"] is None
+        back = sp.Config.from_file(path)
+        assert back == cfg, name
+        assert back["mem.l2"] is None and back["mem.l3"] is None and back["ooo.rob_size"] == 77
+    # The engine reads the saved TOML as the same configuration.
+    sim = sp.Simulator(LOOP, sp.Config.from_file(tmp_path / "c.toml"))
+    assert json.loads(sim._sim.config_json()) == cfg.to_dict()
+    g = sp.GpuConfig.preset("edu-small", num_sms=3)
+    g.save(tmp_path / "g.toml")
+    assert sp.GpuConfig.from_file(tmp_path / "g.toml") == g
+
+
+def test_sweep_passes_program_inputs(tmp_path):
+    host = tmp_path / "data.txt"
+    host.write_bytes(b"swept")
+    rows = sp.sweep(CAT, "ooo-small", {"ooo.rob_size": [32, 64]}, files={"/in/data.txt": host}, keep_stats=True)
+    assert [r["error"] for r in rows] == [None, None]
+    assert all(r["stats"]["exit_code"] == 0 and r["insts"] > 20 for r in rows)
+    rows = sp.sweep(ECHO, "ooo-small", {"ooo.rob_size": [32]}, stdin="abc", env={"X": "1"}, keep_stats=True)
+    assert rows[0]["error"] is None and rows[0]["stats"]["insts"] > 0
+    # A prefetcher object is one value of the axis.
+    pf = [{"kind": "none"}, {"kind": "stride", "degree": 2, "table": 16}]
+    rows = sp.sweep(LOOP, "ooo-small", {"mem.l1d.prefetcher": pf})
+    assert [r["error"] for r in rows] == [None, None]
+
+
+def test_python_cli_prints_output_before_the_report(tmp_path):
+    import subprocess
+    import sys
+
+    prog = tmp_path / "loop.s"
+    prog.write_text(LOOP)
+    out = subprocess.run(
+        [sys.executable, "-m", "simpipe", "run", str(prog), "-p", "ooo-small"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    ).stdout
+    assert out.index("ok\n") < out.index("simpipe report"), out[:300]
