@@ -17,7 +17,7 @@ Run the whole suite yourself:
 
 ```shell
 cargo test --workspace --release
-maturin develop --release && pytest
+maturin develop && pytest
 ```
 
 ## Timing validation

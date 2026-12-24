@@ -142,7 +142,7 @@ The Python package wraps the same engine. Build it into your active Python envir
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
 pip install maturin
-maturin develop --release
+maturin develop
 ```
 
 Then compare how much instruction-level parallelism each core extracts from the bundled `dep_chain.s` demo:

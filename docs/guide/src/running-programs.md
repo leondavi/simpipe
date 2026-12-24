@@ -176,7 +176,7 @@ int main(void) {
 ./target/release/simpipe run roi-prog -s sim.roi_only=true
 ```
 
-Outside the region the program still executes, functionally, so its output and exit code are unchanged. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region. The bundled Embench binaries mark their benchmark loop; CoreMark and Dhrystone do not.
+Only the region is timed: the statistics cover the instructions from `simpipe_roi(1)` to `simpipe_roi(0)`. Before and after it the program still executes, functionally and untimed, to its end, so its output (including what it prints after the region) and its exit code are those of a full run. Only the first region is timed. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region. The bundled Embench binaries mark their benchmark loop; CoreMark and Dhrystone do not.
 
 With `--warmup N`, the warm-up starts at the region's first instruction: the first N instructions of the region warm the caches and predictors and are not timed. `--fast-forward N` is applied before the search for the region starts.
 
@@ -246,8 +246,9 @@ Without `--file` or `--mount`, opening `/input.txt` fails with `No such file or 
 
 ## Output and exit codes
 
-- The program's **output** goes to stdout. It is printed after the run; add `--echo` to stream it while simulating.
-- simpipe's **report** goes to stderr, so `> out.txt` captures only the program output and `2> report.txt` only the report.
+- The program's **output** goes to stdout. It is printed after the run, before the report; add `--echo` to stream it while simulating.
+- simpipe's **report** goes to stderr, so `> out.txt` captures only the program output and `2> report.txt` only the report. With both on one stream (`2>&1`) the program output still comes first.
+- Piping into a command that stops reading early, such as `| head`, is fine: the rest of the output is dropped and the run still finishes (and writes its `--json` file).
 - `-q` prints a one-line summary instead of the report and hides the program output unless you also pass `--echo`.
 - The **exit code** of `simpipe run` is the program's exit code (clamped to 0..255). If simpipe itself fails (bad option, unknown preset, a file it cannot load, an unsupported instruction), it prints `simpipe: <error>` and exits with code 2.
 
@@ -259,6 +260,23 @@ Without `--file` or `--mount`, opening `/input.txt` fails with `No such file or 
 ooo-medium: cycles=2110429 insts=5433531 ipc=2.5746 kips=10638
 exit code: 0
 ```
+
+## Memory protection
+
+A program's memory is created as it is used, so a load from an address the program never wrote, even a null pointer, reads zero, and a store anywhere creates the page. That keeps hand-written assembly simple (the bundled `pointer_chase.s` uses fixed addresses), but it also lets a bug go unnoticed. Two options catch such programs:
+
+- `-s sim.strict_memory=true` stops the run at the first load or store to a page the program never mapped: outside its ELF segments, its stack, its heap (`brk`) and its `mmap` regions. The error names the instruction and the address:
+
+  ```output
+  simpipe: memory fault: access to unmapped address 0x8 at pc 0x10004 (thread 0, after 1 instructions)
+  ```
+
+  It is off by default because programs with fixed addresses rely on the permissive behaviour. Every bundled benchmark also runs with it on, and the check costs nothing measurable.
+- `sim.max_guest_mem_mb` (default 8192) stops a runaway program with an error once the memory it has written exceeds that many MiB, instead of exhausting the host's memory. Each hardware thread's copy of the program has its own limit; `0` removes it. `simpipe exec` applies the default limit too. A program that grows its heap forever, run with a 64 MiB limit:
+
+  ```output
+  simpipe: guest memory limit of 64 MiB exceeded at pc 0x10028; raise it with -s sim.max_guest_mem_mb=N (0 = no limit) (thread 0, after 49597 instructions)
+  ```
 
 ## Several cores
 

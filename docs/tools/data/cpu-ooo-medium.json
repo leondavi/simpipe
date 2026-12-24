@@ -504,6 +504,8 @@
     "echo_stdout": false,
     "deadlock_cycles": 1000000,
     "strict_syscalls": false,
+    "strict_memory": false,
+    "max_guest_mem_mb": 8192,
     "sampling": {
       "unit_insts": 10000,
       "detail_warmup_insts": 5000,
