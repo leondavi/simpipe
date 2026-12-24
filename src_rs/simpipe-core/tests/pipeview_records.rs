@@ -54,6 +54,7 @@ fn audit(label: &str, cfg: &SimConfig, recs: &[PipeRecord], st: &SimStats, full:
     let show = |r: &PipeRecord| format!("{} {:?}", label, r);
     let mut last_rt: HashMap<u32, (u64, u64, u8)> = HashMap::new();
     let mut per_cycle: HashMap<u64, u32> = HashMap::new();
+    let mut last_alu: HashMap<u32, u64> = HashMap::new();
     let mut squashed: Vec<&PipeRecord> = Vec::new();
     let mut by_key: HashMap<(u32, u64, u8), Vec<&PipeRecord>> = HashMap::new();
     for r in recs {
@@ -135,8 +136,21 @@ fn audit(label: &str, cfg: &SimConfig, recs: &[PipeRecord], st: &SimStats, full:
                 rep.fail("retire cycles non-decreasing", || show(r));
             }
         }
+        // x86 macro-fusion: a conditional branch right after a single-uop
+        // ALU instruction may retire in that instruction's commit slot.
+        let fused = ooo
+            && cfg.ooo.macro_fusion
+            && class == OpClass::Branch
+            && r.uop_idx == 0
+            && last_rt.get(&r.tid) == Some(&(s[5], r.seq.wrapping_sub(1), 0))
+            && last_alu.get(&r.tid) == Some(&r.seq.wrapping_sub(1));
         last_rt.insert(r.tid, (s[5], r.seq, r.uop_idx));
-        *per_cycle.entry(s[5]).or_default() += 1;
+        if class == OpClass::IntAlu && r.uop_idx == 0 {
+            last_alu.insert(r.tid, r.seq);
+        }
+        if !fused {
+            *per_cycle.entry(s[5]).or_default() += 1;
+        }
     }
     // Fetch stays blocked after a mispredicted branch until it resolves and
     // the redirect penalty has passed: the thread's next micro-op in fetch

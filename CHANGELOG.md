@@ -25,10 +25,10 @@
 - Branch predictors train at commit by default (`bpred.update_at`), with the
   table indices of their prediction.
 - Combined effect on the bundled CoreMark, Dhrystone and Embench binaries
-  (geometric-mean IPC, RISC-V / x86): `ooo-small` -3.2% / -2.7%, `ooo-medium`
-  -4.1% / -4.1%, `ooo-large` -3.1% / -1.7%, `inorder-dual` -2.1% / -1.7%,
-  `inorder-scalar` +0.9% / +0.8%, `ideal` 0% / +2.2% (macro-fusion and
-  dividers), `simpipe-mt` +0.1% / 0%. Committed instructions and exit codes are
+  (geometric-mean IPC, RISC-V / x86): `ooo-small` -3.2% / -2.8%, `ooo-medium`
+  -4.1% / -4.2%, `ooo-large` -3.1% / -1.7%, `inorder-dual` -2.1% / -1.7%,
+  `inorder-scalar` +0.9% / +0.8%, `ideal` 0% / +0.5% (macro-fusion),
+  `simpipe-mt` +0.1% / 0%. Committed instructions and exit codes are
   unchanged.
 
 ### GPU

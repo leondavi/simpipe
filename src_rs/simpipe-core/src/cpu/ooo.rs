@@ -1022,6 +1022,7 @@ impl OooCore {
                 e.pending = pending;
                 e.ready_at = ready_at;
                 e.nwait = 0;
+                e.fused = fuse_next;
             }
             if is_nop {
                 self.completions.push(Reverse(now + 1));
@@ -1048,7 +1049,6 @@ impl OooCore {
                 self.fetch_block_on = id;
             }
             if fuse_next {
-                self.entry_mut(id).fused = true;
                 fuse_next = false;
             } else {
                 n += 1;
