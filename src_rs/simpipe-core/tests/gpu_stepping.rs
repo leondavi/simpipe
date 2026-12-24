@@ -274,7 +274,7 @@ fn stepping_reports_launch_errors() {
     let buf = g.alloc(4);
     let params = [buf as u32];
     let want = g.launch(&k, [4, 1, 1], [64, 1, 1], &params).unwrap_err();
-    assert!(want.to_string().contains("out-of-bounds shared"), "{want}");
+    assert!(want.to_string().contains("out-of-bounds local-memory"), "{want}");
     let mut run = g.begin_launch(&k, [4, 1, 1], [64, 1, 1], &params).unwrap();
     let mut got = None;
     for _ in 0..100_000 {
