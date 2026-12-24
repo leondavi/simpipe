@@ -23,6 +23,9 @@ use crate::mem::GuestMemory;
 pub const STACK_TOP: u64 = 0x7fff_f000_0000;
 pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_BASE: u64 = 0x2000_0000_0000;
+/// Mappings end below this, leaving the stack 4 GiB to grow into.
+const MMAP_LIMIT: u64 = STACK_TOP - (1 << 32);
+
 pub mod nr {
     pub const GETCWD: u64 = 17;
     pub const DUP: u64 = 23;
@@ -628,19 +631,23 @@ impl LinuxEnv {
     }
 
     /// Reserve `len` bytes (page multiple) of the mmap region: first fit in
-    /// the ranges released by munmap, else above the highest mapping.
-    fn mmap_alloc(&mut self, len: u64) -> u64 {
+    /// the ranges released by munmap, else above the highest mapping, below
+    /// the stack's reserve (`None`: out of address space).
+    fn mmap_alloc(&mut self, len: u64) -> Option<u64> {
         let hit = self.mmap_free.iter().find(|(_, &l)| l >= len).map(|(&a, &l)| (a, l));
         if let Some((a, l)) = hit {
             self.mmap_free.remove(&a);
             if l > len {
                 self.mmap_free.insert(a + len, l - len);
             }
-            return a;
+            return Some(a);
         }
         let a = self.mmap_top;
+        if a.checked_add(len)? > MMAP_LIMIT {
+            return None;
+        }
         self.mmap_top += len;
-        a
+        Some(a)
     }
 
     /// Mark `[addr, addr+len)` as in use (MAP_FIXED): remove it from the free
@@ -1306,7 +1313,10 @@ impl LinuxEnv {
                             a[0]
                         } else {
                             // Ranges handed out again were unmapped (zeroed) by munmap.
-                            self.mmap_alloc(len)
+                            match self.mmap_alloc(len) {
+                                Some(a) => a,
+                                None => return SysOutcome::Ret(-ENOMEM),
+                            }
                         };
                         // A file mapping is a private copy of the file's pages.
                         if let (0, Some(Fd::File { file, .. })) = (flags & MAP_ANON, self.fds.get(&a[4])) {
@@ -1854,6 +1864,18 @@ mod tests {
         assert_eq!(open(&mut env, &mut mem, "/d", 0o300), -EEXIST);
         assert_eq!(open(&mut env, &mut mem, "/d/f", 0o100), 3, "O_CREAT alone opens it");
         assert_eq!(open(&mut env, &mut mem, "/d/", 0o200000), 4);
+    }
+
+    #[test]
+    fn mmap_stops_below_the_stack() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        let big = 1u64 << 46;
+        let a = call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]);
+        assert_eq!(a as u64, MMAP_BASE);
+        // A second 64 TiB mapping used to overlap the stack.
+        assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), -ENOMEM);
+        assert_eq!(call(&mut env, &mut mem, MUNMAP, &[a as u64, big]), 0);
+        assert_eq!(call(&mut env, &mut mem, MMAP, &[0, big, 3, 0x22, u64::MAX, 0]), a);
     }
 
     /// xorshift64 for the randomized tests.
