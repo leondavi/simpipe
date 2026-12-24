@@ -512,7 +512,7 @@ pub fn inspect_simt(name: &str, text: &str) -> Inspection {
             ins.fact("Kernel", k.name.clone());
             ins.fact("Instructions", k.instrs.len().to_string());
             ins.fact("Registers / thread", k.regs_used.to_string());
-            ins.fact("Shared memory", fmt_bytes(k.shared_bytes as u64));
+            ins.fact("Local memory", fmt_bytes(k.shared_bytes as u64));
             ins.fact("Parameters", k.params_used.to_string());
             ins.checks.push(chk(
                 Lv::Ok,
@@ -522,7 +522,7 @@ pub fn inspect_simt(name: &str, text: &str) -> Inspection {
             ins.checks.push(chk(
                 Lv::Info,
                 "Launched from the GPU Launch tab",
-                "Grid, block size and buffer arguments are set in the Launch tab after import.",
+                "Grid, Work-Group (WG) size and buffer arguments are set in the Launch tab after import.",
             ));
             let (l, first) = excerpt(&k.disasm(), None, 14);
             ins.preview = Some(Preview { title: "Listing".into(), lines: l, first, highlight: None });
@@ -1778,7 +1778,7 @@ impl Wizard {
                     let d = gpu::preset(n)
                         .map(|c| {
                             format!(
-                                "{} SMs, {}-thread warps, {} schedulers per SM",
+                                "{} CUs, {}-thread SGs, {} schedulers per CU",
                                 c.num_sms, c.warp_size, c.schedulers_per_sm
                             )
                         })
@@ -1822,7 +1822,7 @@ impl Wizard {
                     ui.label(theme::h("Launch settings"));
                     ui.add(
                         egui::Label::new(theme::dim(
-                            "Grid, block size and buffer arguments come from the GPU Launch tab, which opens after \
+                            "Grid, Work-Group (WG) size and buffer arguments come from the GPU Launch tab, which opens after \
                              import. Run now assembles the kernel and launches it with those settings.",
                         ))
                         .wrap(),
@@ -1985,7 +1985,7 @@ impl Wizard {
             opts.push(format!("{} micro-ops captured", widgets::fmt_sep(self.pipeview as u64)));
             rows.push((Icon::Sliders, "Run", speed, opts.join(", ")));
         } else {
-            rows.push((Icon::Sliders, "Launch", "From the Launch tab".into(), "grid, block size and buffers".into()));
+            rows.push((Icon::Sliders, "Launch", "From the Launch tab".into(), "grid, WG size and buffers".into()));
         }
         egui::Frame::new()
             .fill(theme::CARD)

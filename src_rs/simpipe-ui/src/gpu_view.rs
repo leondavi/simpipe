@@ -116,7 +116,7 @@ impl App {
                 Ok(k) => {
                     widgets::icon(ui, Icon::Check, 14.0, theme::SUCCESS);
                     ui.label(theme::dim(format!(
-                        "{}  ·  {} instructions  ·  {} registers  ·  {} B shared  ·  {} params",
+                        "{}  ·  {} instructions  ·  {} registers  ·  {} B local memory  ·  {} params",
                         k.name,
                         k.instrs.len(),
                         k.regs_used,
@@ -227,8 +227,17 @@ impl App {
                 ui.set_width(ui.available_width());
                 section(ui, "Launch geometry");
                 egui::Grid::new("dims").num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
-                    for (name, dims) in [("Grid (blocks)", &mut self.grid), ("Block (threads)", &mut self.block)] {
-                        ui.label(theme::dim(name));
+                    let rows = [
+                        ("Grid (WGs)", "Work-Groups (WGs) in the launch, per dimension.", &mut self.grid),
+                        (
+                            "WG (threads)",
+                            "Threads per Work-Group (WG), per dimension. A WG runs on one Compute Unit (CU) \
+                             and is split into Sub-Groups (SGs).",
+                            &mut self.block,
+                        ),
+                    ];
+                    for (name, tip, dims) in rows {
+                        ui.label(theme::dim(name)).on_hover_text(tip);
                         for (i, d) in dims.iter_mut().enumerate() {
                             ui.add(egui::DragValue::new(d).range(1..=65535).prefix(["x  ", "y  ", "z  "][i]));
                         }
@@ -240,7 +249,7 @@ impl App {
                 let warp = self.gpu_cfg().map(|c| c.warp_size as u64).unwrap_or(32).max(1);
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!(
-                    "{} threads  ·  {} blocks  ·  {} warps",
+                    "{} threads  ·  {} WGs  ·  {} SGs",
                     widgets::fmt_sep(blocks * tpb),
                     widgets::fmt_sep(blocks),
                     widgets::fmt_sep(blocks * tpb.div_ceil(warp))
@@ -338,9 +347,9 @@ impl App {
              the timing and the statistics change. Every parameter is also in the GPU configuration editor.",
         );
         const MODELS: [(&str, &str); 3] = [
-            ("simt", "SIMT: warps issue in lockstep with one PC; divergent paths run one after the other on a reconvergence stack."),
+            ("simt", "SIMT: each Sub-Group (SG) issues in lockstep with one PC; divergent paths run one after the other on a reconvergence stack."),
             ("its", "Independent thread scheduling (Volta-style): every thread has its own PC; lanes that share a PC issue together and reconverge at convergence barriers."),
-            ("mimd", "MIMD: every thread is an independent scalar context on an array of in-order cores per SM; no warps issue together and nothing is coalesced across threads."),
+            ("mimd", "MIMD: every thread is an independent scalar context on an array of in-order cores per CU; no SGs issue together and nothing is coalesced across threads."),
         ];
         let v = &mut self.gpu_cfg_value;
         let cur = v.get("exec_model").and_then(|m| m.as_str()).unwrap_or("simt").to_string();
@@ -366,7 +375,7 @@ impl App {
                         ui,
                         &mut v["its"]["yield_backedges"],
                         "Yield after back-edges",
-                        "Waiting threads are released when the running threads of their warp take this many backward branches (forward progress for spin locks).",
+                        "Waiting threads are released when the running threads of their SG take this many backward branches (forward progress for spin locks).",
                         1 << 20,
                     );
                 });
@@ -376,7 +385,7 @@ impl App {
                     num(
                         ui,
                         &mut v["mimd"]["cores_per_sm"],
-                        "Cores per SM",
+                        "Cores per CU",
                         "0 = one per ALU lane (alu.units x alu.lanes).",
                         4096,
                     );
@@ -409,7 +418,7 @@ impl App {
                 if let Ok(c) = self.gpu_cfg() {
                     let (cores, tpc) = c.mimd_shape();
                     ui.label(theme::hint(format!(
-                        "{cores} cores x {tpc} threads = {} thread contexts per SM",
+                        "{cores} cores x {tpc} threads = {} thread contexts per CU",
                         widgets::fmt_sep(cores as u64 * tpc as u64)
                     )));
                 }
@@ -432,13 +441,13 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mimd = s.exec_model == "mimd";
             ui.label(theme::dim(format!(
-                "Kernel {}  ·  {} model  ·  grid {:?}  ·  block {:?}  ·  {} {} per block  ·  {} registers per thread",
+                "Kernel {}  ·  {} model  ·  grid {:?}  ·  WG {:?}  ·  {} {} per WG  ·  {} registers per thread",
                 s.kernel,
                 s.exec_model.to_uppercase(),
                 s.grid,
                 s.block,
                 s.warps_per_block,
-                if mimd { "threads" } else { "warps" },
+                if mimd { "threads" } else { "SGs" },
                 s.regs_per_thread
             )));
             ui.add_space(6.0);
@@ -447,28 +456,28 @@ impl App {
                 vec![
                     Kpi::new("Cycles", fmt_count(s.cycles)).hint(widgets::fmt_sep(s.cycles)),
                     Kpi::new("IPC", format!("{:.2}", s.ipc)).color(theme::ACCENT_2).hint(if mimd {
-                        "Thread instructions issued per cycle (every issue slot holds one thread), all SMs"
+                        "Thread instructions issued per cycle (every issue slot holds one thread), all CUs"
                     } else {
-                        "Warp instructions issued per cycle, all SMs"
+                        "SG instructions issued per cycle, all CUs"
                     }),
                     Kpi::new("Thread IPC", format!("{:.2}", s.thread_ipc))
-                        .hint("Thread instructions (active lanes, guard true) per cycle, all SMs"),
+                        .hint("Thread instructions (active lanes, guard true) per cycle, all CUs"),
                     Kpi::new("Thread instructions", fmt_count(s.thread_insts)),
                     Kpi::new("Achieved occupancy", format!("{:.0}%", s.achieved_occupancy * 100.0)).hint(format!(
                         "Theoretical {:.0}%, limited by {}",
                         s.theoretical_occupancy * 100.0,
-                        s.occupancy_limiter
+                        limiter_label(&s.occupancy_limiter)
                     )),
                     if mimd {
                         Kpi::new("Core utilization", format!("{:.0}%", s.issue_utilization * 100.0))
                             .hint("Issue slots of the MIMD cores that issued an instruction")
                     } else {
                         Kpi::new("SIMD efficiency", format!("{:.0}%", s.simd_efficiency * 100.0))
-                            .hint("Average active lanes / warp size")
+                            .hint("Average active lanes / SG size")
                     },
                     Kpi::new("Coalescing", format!("{:.0}%", s.coalescing_efficiency * 100.0))
                         .hint("Requested / transferred bytes"),
-                    Kpi::new("Bank conflicts", fmt_count(s.shared_bank_conflicts)).hint("Extra shared-memory cycles"),
+                    Kpi::new("Bank conflicts", fmt_count(s.shared_bank_conflicts)).hint("Extra local-memory cycles"),
                     Kpi::new(
                         "Divergent branches",
                         format!("{} of {}", fmt_count(s.divergent_branches), fmt_count(s.branches)),
@@ -513,8 +522,9 @@ impl App {
                         gauge(ui, "L1 hit rate", s.l1_hit_rate, theme::SERIES[4]);
                         gauge(ui, "L2 hit rate", s.l2_hit_rate, theme::SERIES[6]);
                         ui.label(theme::hint(format!(
-                            "Limited by {}  ·  {} blocks per SM",
-                            s.occupancy_limiter, s.blocks_per_sm
+                            "Limited by {}  ·  {} WGs per CU",
+                            limiter_label(&s.occupancy_limiter),
+                            s.blocks_per_sm
                         )));
                         if s.l1_hit_rate == 0.0 {
                             ui.label(theme::hint("L1 hit rate 0%: this kernel has no data reuse in L1."));
@@ -523,7 +533,7 @@ impl App {
                     ui.add_space(12.0);
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(colw - 30.0);
-                        section(ui, "Instruction mix (warp instructions)");
+                        section(ui, "Instruction mix (SG instructions)");
                         let u = &s.unit_mix;
                         let mut items = vec![
                             ("ALU".to_string(), u.alu as f64, theme::ACCENT),
@@ -539,7 +549,7 @@ impl App {
                     ui.set_width(colw);
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(colw - 30.0);
-                        section(ui, "Timeline (all SMs)");
+                        section(ui, "Timeline (all CUs)");
                         if s.timeline.is_empty() {
                             ui.label(theme::hint("Set timeline_interval > 0 in the GPU configuration."));
                         } else {
@@ -554,7 +564,7 @@ impl App {
                             let to_pts =
                                 |m: &BTreeMap<u64, f64>| m.iter().map(|(&c, &v)| [c as f64, v]).collect::<Vec<_>>();
                             for (name, m, c) in [
-                                ("Active warps", &warps, theme::SERIES[0]),
+                                ("Active SGs", &warps, theme::SERIES[0]),
                                 ("Issued per interval", &issued, theme::SERIES[2]),
                                 ("Memory stalls per interval", &mem, theme::SERIES[1]),
                             ] {
@@ -573,12 +583,12 @@ impl App {
                     ui.add_space(12.0);
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(colw - 30.0);
-                        section(ui, "IPC per SM");
+                        section(ui, "IPC per CU");
                         let items: Vec<(String, f64, Color32)> = s
                             .ipc_per_sm
                             .iter()
                             .enumerate()
-                            .map(|(i, v)| (format!("SM {i}"), *v, theme::ACCENT_2))
+                            .map(|(i, v)| (format!("CU {i}"), *v, theme::ACCENT_2))
                             .collect();
                         egui::ScrollArea::vertical().id_salt("sm_ipc").max_height(240.0).show(ui, |ui| {
                             bar_list(ui, &items, None, &|v| format!("{v:.2}"));
@@ -608,7 +618,7 @@ impl App {
                                     "Transferred bytes",
                                     s.global_transferred_bytes,
                                 ),
-                                ("Shared insts", s.shared_insts, "Bank conflicts", s.shared_bank_conflicts),
+                                ("Local-memory insts", s.shared_insts, "Bank conflicts", s.shared_bank_conflicts),
                                 ("Atomics", s.atomic_insts, "Barriers", s.barriers),
                                 ("DRAM reads", s.dram.reads, "DRAM writes", s.dram.writes),
                             ];
@@ -626,7 +636,7 @@ impl App {
                                 ui.label(theme::caption(h));
                             }
                             ui.end_row();
-                            for (n, c) in [("L1 (all SMs)", &s.l1), ("L2", &s.l2)] {
+                            for (n, c) in [("L1 (all CUs)", &s.l1), ("L2", &s.l2)] {
                                 ui.label(RichText::new(n).family(theme::semibold()).color(theme::TEXT));
                                 ui.label(RichText::new(fmt_count(c.accesses)).monospace());
                                 ui.label(RichText::new(fmt_count(c.hits)).monospace());
@@ -722,6 +732,16 @@ impl App {
 }
 
 /// Extract "line N" from an assembler error message.
+/// Display name of an occupancy limiter reported by the simulator.
+pub(crate) fn limiter_label(lim: &str) -> &str {
+    match lim {
+        "warps" => "SGs",
+        "blocks" => "WGs",
+        "shared_memory" => "local memory",
+        other => other,
+    }
+}
+
 /// Execution-model statistics: counters, the lane-activity histogram
 /// (SIMT/ITS) and a heatmap of every scheduler's or core's issue utilization.
 fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
@@ -734,7 +754,7 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
     );
     let pills: Vec<(&str, String)> = match s.exec_model.as_str() {
         "mimd" => vec![
-            ("cores / SM", s.issue_units_per_sm.to_string()),
+            ("cores / CU", s.issue_units_per_sm.to_string()),
             ("threads / core", s.threads_per_issue_unit.to_string()),
             ("collectives", fmt_count(s.collectives)),
             ("merged requests", fmt_count(s.coalesce_merges)),
@@ -746,7 +766,7 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
         ],
         _ => vec![
             ("divergent branches", fmt_count(s.divergent_branches)),
-            ("schedulers / SM", s.issue_units_per_sm.to_string()),
+            ("schedulers / CU", s.issue_units_per_sm.to_string()),
         ],
     };
     ui.horizontal_wrapped(|ui| {
@@ -756,13 +776,13 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
     });
     ui.add_space(8.0);
     if !mimd && s.lane_activity.len() > 1 {
-        ui.label(theme::caption("Active lanes per issued warp instruction"));
+        ui.label(theme::caption("Active lanes per issued SG instruction"));
         lane_histogram(ui, &s.lane_activity);
         ui.add_space(8.0);
     }
     let per_sm = s.issue_units_per_sm.max(1) as usize;
     if !s.scheduler_stalls.is_empty() {
-        ui.label(theme::caption(&format!("Issue utilization per {unit} (rows: SMs)")));
+        ui.label(theme::caption(&format!("Issue utilization per {unit} (rows: CUs)")));
         let rows: Vec<&[simpipe_core::gpu::StallBreakdown]> = s.scheduler_stalls.chunks(per_sm).collect();
         let shown = rows.len().min(32);
         let w = ui.available_width();
@@ -775,7 +795,7 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
             p.text(
                 egui::pos2(rect.left(), y + cell / 2.0),
                 egui::Align2::LEFT_CENTER,
-                format!("SM{r}"),
+                format!("CU{r}"),
                 FontId::monospace(9.5),
                 theme::TEXT_3,
             );
@@ -794,10 +814,10 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
         if let Some((r, c, b)) = hover {
             let f = b.fractions();
             let txt = f.iter().map(|(n, v)| format!("{n} {:.1}%", v * 100.0)).collect::<Vec<_>>().join("\n");
-            resp.on_hover_text(format!("SM {r} {unit} {c}\n{txt}"));
+            resp.on_hover_text(format!("CU {r} {unit} {c}\n{txt}"));
         }
         if rows.len() > shown {
-            ui.label(theme::hint(format!("First {shown} of {} SMs", rows.len())));
+            ui.label(theme::hint(format!("First {shown} of {} CUs", rows.len())));
         }
     }
 }

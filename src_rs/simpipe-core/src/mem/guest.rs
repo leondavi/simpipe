@@ -327,9 +327,20 @@ impl GuestMemory {
         }
     }
 
+    /// Read `out.len()` bytes at `addr` without touching the TLB (for
+    /// UI/inspection); untouched memory reads as zero.
     pub fn peek_bytes(&self, addr: u64, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = self.peek_u8(addr.wrapping_add(i as u64));
+        let mut a = addr;
+        let mut done = 0;
+        while done < out.len() {
+            let off = (a & PAGE_MASK) as usize;
+            let n = (PAGE_SIZE - off).min(out.len() - done);
+            match self.pages.get(&(a >> PAGE_BITS)) {
+                Some(&i) => out[done..done + n].copy_from_slice(&self.store[i][off..off + n]),
+                None => out[done..done + n].fill(0),
+            }
+            done += n;
+            a = a.wrapping_add(n as u64);
         }
     }
 

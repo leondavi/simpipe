@@ -140,6 +140,11 @@ pub struct CacheStats {
     /// (useful, but not to a demand access of this level).
     #[serde(default)]
     pub upper_prefetch_hits: u64,
+    /// MSHR occupancy: the sum over allocated MSHRs of the cycles each one
+    /// is held (allocation to fill), booked when the miss is sent. Divided
+    /// by `cycles x mshrs` it is the mean MSHR utilization.
+    #[serde(default)]
+    pub mshr_busy_cycles: u64,
 }
 
 impl CacheStats {
@@ -440,6 +445,7 @@ impl Cache {
     }
 
     fn mshr_push(&mut self, e: MshrEntry) {
+        self.stats.mshr_busy_cycles += e.ready.saturating_sub(e.alloc);
         debug_assert!(e.ready >= e.alloc);
         self.mshr_seq += 1;
         self.mshr_by_ready.insert((e.ready, e.alloc, self.mshr_seq, e.line));

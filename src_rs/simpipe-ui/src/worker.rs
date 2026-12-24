@@ -149,6 +149,8 @@ pub enum Cmd {
     /// Disassembly focus for the Code view (None = follow the PC).
     SetCodeFocus(Option<u64>),
     Kanata,
+    /// Start a GPU launch session: it runs (when `run`) chunk by chunk,
+    /// `chunk` cycles at a time, at `speed`, sending live snapshots.
     GpuLaunch {
         cfg: Box<GpuConfig>,
         source: String,
@@ -156,7 +158,69 @@ pub enum Cmd {
         block: [u32; 3],
         buffers: Vec<BufSpec>,
         scalars: Vec<u32>,
+        chunk: u64,
+        speed: GpuSpeed,
+        run: bool,
     },
+    /// Control the current GPU launch session.
+    Gpu(GpuCmd),
+}
+
+/// How fast a running GPU launch advances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuSpeed {
+    /// Two chunks per second.
+    StepByStep,
+    /// Ten chunks per second.
+    Watch,
+    /// Chunks back to back (views refresh about 15 times per second).
+    Max,
+}
+
+impl GpuSpeed {
+    pub const ALL: [GpuSpeed; 3] = [GpuSpeed::StepByStep, GpuSpeed::Watch, GpuSpeed::Max];
+    pub fn label(self) -> &'static str {
+        match self {
+            GpuSpeed::StepByStep => "Step by step",
+            GpuSpeed::Watch => "Watch",
+            GpuSpeed::Max => "Max",
+        }
+    }
+    pub fn about(self) -> &'static str {
+        match self {
+            GpuSpeed::StepByStep => "Two steps per second, views refresh after each",
+            GpuSpeed::Watch => "Ten steps per second, views refresh after each",
+            GpuSpeed::Max => "As fast as possible",
+        }
+    }
+    /// Pause between chunks (None = back to back).
+    fn interval(self) -> Option<Duration> {
+        match self {
+            GpuSpeed::StepByStep => Some(Duration::from_millis(500)),
+            GpuSpeed::Watch => Some(Duration::from_millis(100)),
+            GpuSpeed::Max => None,
+        }
+    }
+}
+
+/// Commands to a running GPU launch session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuCmd {
+    Run,
+    Pause,
+    /// Advance one chunk (while paused).
+    Step,
+    Chunk(u64),
+    Speed(GpuSpeed),
+    /// Abandon the launch.
+    Stop,
+}
+
+/// A live view of a GPU launch between chunks.
+pub struct GpuSnap {
+    pub stats: LaunchStats,
+    pub buffers: Vec<(BufSpec, Vec<u32>)>,
+    pub running: bool,
 }
 
 #[derive(Clone)]
@@ -199,6 +263,7 @@ pub enum Event {
     Kanata(String),
     GpuDone(Box<GpuResult>),
     GpuError(String),
+    GpuSnapshot(Box<GpuSnap>),
 }
 
 pub struct WorkerHandle {
@@ -235,6 +300,8 @@ struct Worker {
     last_snapshot: Instant,
     chunk: u64,
     fine: bool,
+    /// Command channel of the GPU launch session, if one is alive.
+    gpu: Option<Sender<GpuCmd>>,
 }
 
 impl Worker {
@@ -259,6 +326,7 @@ impl Worker {
             last_snapshot: Instant::now(),
             chunk: 20_000,
             fine: false,
+            gpu: None,
         }
     }
 
@@ -383,21 +451,37 @@ impl Worker {
                     self.send(Event::Kanata(k));
                 }
             }
-            Cmd::GpuLaunch { cfg, source, grid, block, buffers, scalars } => {
-                // GPU launches run on their own thread so CPU commands stay responsive.
+            Cmd::GpuLaunch { cfg, source, grid, block, buffers, scalars, chunk, speed, run } => {
+                // GPU launches run on their own thread so CPU commands stay
+                // responsive; a new launch abandons the previous one.
+                if let Some(old) = self.gpu.take() {
+                    let _ = old.send(GpuCmd::Stop);
+                }
+                let (gtx, grx) = mpsc::channel();
+                self.gpu = Some(gtx);
                 let tx = self.tx.clone();
                 let repaint = self.repaint_handle();
                 thread::Builder::new()
                     .name("simpipe-gpu".into())
                     .spawn(move || {
-                        let r = gpu_launch(*cfg, &source, grid, block, &buffers, &scalars);
-                        let _ = tx.send(match r {
-                            Ok(res) => Event::GpuDone(Box::new(res)),
-                            Err(e) => Event::GpuError(e),
-                        });
+                        let s =
+                            GpuSession { tx: tx.clone(), repaint: &repaint, chunk: chunk.max(1), speed, running: run };
+                        if let Some(r) = s.run(*cfg, &source, grid, block, &buffers, &scalars, grx) {
+                            let _ = tx.send(match r {
+                                Ok(res) => Event::GpuDone(Box::new(res)),
+                                Err(e) => Event::GpuError(e),
+                            });
+                        }
                         repaint();
                     })
                     .expect("spawn gpu thread");
+            }
+            Cmd::Gpu(c) => {
+                if let Some(g) = &self.gpu {
+                    if g.send(c).is_err() {
+                        self.gpu = None;
+                    }
+                }
             }
         }
     }
@@ -570,6 +654,150 @@ impl Worker {
     }
 }
 
+/// One GPU launch driven chunk by chunk on its own thread.
+struct GpuSession<'r> {
+    tx: Sender<Event>,
+    repaint: &'r (dyn Fn() + Send),
+    chunk: u64,
+    speed: GpuSpeed,
+    running: bool,
+}
+
+impl GpuSession<'_> {
+    /// Run the session until the launch ends (Some(result)) or is
+    /// abandoned (None).
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        mut self,
+        cfg: GpuConfig,
+        source: &str,
+        grid: [u32; 3],
+        block: [u32; 3],
+        buffers: &[BufSpec],
+        scalars: &[u32],
+        rx: Receiver<GpuCmd>,
+    ) -> Option<Result<GpuResult, String>> {
+        let setup = || -> Result<(Gpu, simpipe_core::gpu::Kernel, Vec<u32>, Vec<u64>), String> {
+            let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
+            let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
+            let mut params = Vec::new();
+            let mut addrs = Vec::new();
+            for (i, b) in buffers.iter().enumerate() {
+                let words = b.initial_words(i)?;
+                let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
+                gpu.write_u32s(addr, &words);
+                params.push(addr as u32);
+                addrs.push(addr);
+            }
+            params.extend_from_slice(scalars);
+            Ok((gpu, k, params, addrs))
+        };
+        let (mut gpu, k, params, addrs) = match setup() {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let read = |f: &dyn Fn(u64, usize) -> Vec<u32>| -> Vec<(BufSpec, Vec<u32>)> {
+            buffers.iter().zip(&addrs).map(|(b, &a)| (b.clone(), f(a, b.count.min(1 << 16)))).collect()
+        };
+        let mut run = match gpu.begin_launch(&k, grid, block, &params) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let mut last_snap: Option<Instant> = None;
+        let snap = |run: &simpipe_core::gpu::LaunchRun, running: bool, tx: &Sender<Event>| {
+            let s = GpuSnap { stats: run.stats(), buffers: read(&|a, n| run.read_u32s(a, n)), running };
+            let _ = tx.send(Event::GpuSnapshot(Box::new(s)));
+        };
+        snap(&run, self.running, &self.tx);
+        (self.repaint)();
+        loop {
+            // Commands: poll while running, wait while paused.
+            let mut step_once = false;
+            let cmd = if self.running {
+                match rx.try_recv() {
+                    Ok(c) => Some(c),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                }
+            } else {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(c) => Some(c),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return None,
+                }
+            };
+            match cmd {
+                Some(GpuCmd::Run) => self.running = true,
+                Some(GpuCmd::Pause) => {
+                    self.running = false;
+                    snap(&run, false, &self.tx);
+                    (self.repaint)();
+                }
+                Some(GpuCmd::Step) => step_once = !self.running,
+                Some(GpuCmd::Chunk(n)) => self.chunk = n.max(1),
+                Some(GpuCmd::Speed(s)) => self.speed = s,
+                Some(GpuCmd::Stop) => return None,
+                None => {}
+            }
+            if !(self.running || step_once) {
+                continue;
+            }
+            let t0 = Instant::now();
+            // An error ends the launch; `finish` reports it.
+            let more: bool = run.step(self.chunk).unwrap_or_default();
+            if !more {
+                // Finished (or failed): the final statistics and buffers.
+                let r = run.finish().map_err(|e| e.to_string());
+                return Some(r.map(|stats| {
+                    GpuResult {
+                        stats,
+                        buffers: buffers
+                            .iter()
+                            .zip(&addrs)
+                            .map(|(b, &a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16))))
+                            .collect(),
+                    }
+                }));
+            }
+            match self.speed.interval() {
+                Some(dt) if self.running => {
+                    snap(&run, true, &self.tx);
+                    (self.repaint)();
+                    // Sleep in short slices so that commands stay responsive.
+                    let until = t0 + dt;
+                    while Instant::now() < until {
+                        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                            Ok(GpuCmd::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
+                            Ok(GpuCmd::Pause) => {
+                                self.running = false;
+                                snap(&run, false, &self.tx);
+                                (self.repaint)();
+                                break;
+                            }
+                            Ok(GpuCmd::Chunk(n)) => self.chunk = n.max(1),
+                            Ok(GpuCmd::Speed(s)) => {
+                                self.speed = s;
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(RecvTimeoutError::Timeout) => break,
+                        }
+                    }
+                }
+                _ => {
+                    // Single steps refresh at once; a fast run every ~60 ms.
+                    if step_once || last_snap.is_none_or(|t| t.elapsed() >= Duration::from_millis(60)) {
+                        snap(&run, self.running, &self.tx);
+                        (self.repaint)();
+                        last_snap = Some(Instant::now());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 fn gpu_launch(
     cfg: GpuConfig,
     source: &str,
@@ -653,6 +881,62 @@ mod tests {
             assert_eq!(f32::from_bits(w), i as f32 + 2.0);
         }
         assert!(!r.stats.timeline.is_empty());
+    }
+
+    #[test]
+    fn gpu_launch_steps_pauses_and_matches_a_full_launch() {
+        let src = crate::demos::DEMOS.iter().find(|d| d.kind == crate::demos::DemoKind::Simt).unwrap().source;
+        let n = 2048;
+        let bufs = vec![
+            BufSpec { ty: BufType::F32, count: n, init: "iota".into() },
+            BufSpec { ty: BufType::F32, count: n, init: "2".into() },
+            BufSpec { ty: BufType::F32, count: n, init: "zero".into() },
+        ];
+        let mut cfg = simpipe_core::gpu::preset("edu-small").unwrap();
+        cfg.timeline_interval = 100;
+        let reference = gpu_launch(cfg.clone(), src, [8, 1, 1], [256, 1, 1], &bufs, &[n as u32]).unwrap();
+        let h = spawn(|| {});
+        h.tx.send(Cmd::GpuLaunch {
+            cfg: Box::new(cfg),
+            source: src.into(),
+            grid: [8, 1, 1],
+            block: [256, 1, 1],
+            buffers: bufs,
+            scalars: vec![n as u32],
+            chunk: 100,
+            speed: GpuSpeed::Max,
+            run: false,
+        })
+        .unwrap();
+        let next = |h: &WorkerHandle| loop {
+            match h.rx.recv_timeout(Duration::from_secs(20)).expect("an event") {
+                Event::GpuSnapshot(s) => return Ok(s),
+                Event::GpuDone(r) => return Err(r),
+                Event::GpuError(e) => panic!("{e}"),
+                _ => {}
+            }
+        };
+        // Paused at cycle 0, then one step of 100 cycles at a time.
+        let s0 = next(&h).ok().unwrap();
+        assert_eq!((s0.stats.cycles, s0.running), (0, false));
+        for k in 1..=3u64 {
+            h.tx.send(Cmd::Gpu(GpuCmd::Step)).unwrap();
+            let s = next(&h).ok().unwrap();
+            assert_eq!(s.stats.cycles, 100 * k);
+            assert!(!s.running);
+        }
+        // Larger steps, then run to the end: the result equals one launch.
+        h.tx.send(Cmd::Gpu(GpuCmd::Chunk(250))).unwrap();
+        h.tx.send(Cmd::Gpu(GpuCmd::Step)).unwrap();
+        assert_eq!(next(&h).ok().unwrap().stats.cycles, 550);
+        h.tx.send(Cmd::Gpu(GpuCmd::Run)).unwrap();
+        let done = loop {
+            if let Err(r) = next(&h) {
+                break r;
+            }
+        };
+        assert_eq!(done.stats, reference.stats);
+        assert_eq!(done.buffers, reference.buffers);
     }
 
     #[test]
