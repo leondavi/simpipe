@@ -1317,12 +1317,13 @@ impl OooCore {
                 }
             }
         }
+        // A ready micro-op may wait for a busy functional unit: any pool
+        // can have an issue interval (dividers, `interval`, non-pipelined
+        // operations), so every pool's next free unit is an event.
         if self.ready_count > 0 {
-            for c in [OpClass::IntDiv, OpClass::FpDiv, OpClass::FpSqrt] {
-                let f = self.fus.next_free(c);
-                if f > now {
-                    t = t.min(f);
-                }
+            let f = self.fus.next_free_after(now);
+            if f > now {
+                t = t.min(f);
             }
         }
         if t == Cycle::MAX {
