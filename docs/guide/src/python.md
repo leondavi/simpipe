@@ -283,6 +283,8 @@ The confidence interval describes the *statistical* uncertainty: here CPI 0.777 
 
 ## GPU: Device, Kernel and Buffer
 
+A kernel launches on a `grid` of **Work-Groups (WGs)** of `block` threads each. Each WG runs on one **Compute Unit (CU)**, in **Sub-Groups (SGs)** of `warp_size` lanes, and shares the CU's **local memory** (OpenCL's `__local`, declared with `.shared` in `.simt`).
+
 ```python
 from simpipe import gpu
 
@@ -300,9 +302,9 @@ print(st.simd_efficiency, st.achieved_occupancy, st.occupancy_limiter, st.coales
 ```
 
 ```output
-Kernel(name="vector_add", instructions=19, regs=15) (4, 'warps', 1.0)
+Kernel(name="vector_add", instructions=19, regs=15) (4, 'SGs', 1.0)
 GpuStats(cycles=998, ipc=0.6092184368737475) [1. 2. 3. 4. 5.]
-1.0 0.2238818424566088 warps 1.0
+1.0 0.2238818424566088 SGs 1.0
 ```
 
 Arguments are passed in the order the kernel reads them with `ld.param`: buffers become their device address, Python `int` a 32-bit integer, Python `float` the bits of an `f32`. Unlike the CLI, you can mix them in any order.
@@ -312,15 +314,15 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 | `gpu.Device(config="edu-small", **overrides)` | A simulated GPU with its own memory; overrides use `__` for dots, for example `exec_model="mimd", mimd__coalesce_window=4` |
 | `dev.array(values, dtype=None)` | Allocate and fill (lists or NumPy arrays; dtype `f32`, `u32`, `i32`) |
 | `dev.zeros(n, dtype)`, `dev.alloc(n, dtype)` | Allocate zero-filled memory |
-| `dev.occupancy(kernel, block)` | `(blocks_per_sm, limiting_resource, occupancy)` without launching |
-| `dev.launch(kernel, grid, block, args)` | Launch; returns `GpuStats`. `grid` and `block` are ints or tuples |
+| `dev.occupancy(kernel, block)` | `(WGs per CU, limiting_resource, occupancy)` without launching; the limiter is `SGs`, `WGs`, `registers` or `local memory` |
+| `dev.launch(kernel, grid, block, args)` | Launch `grid` WGs of `block` threads; returns `GpuStats`. `grid` and `block` are ints or tuples |
 | `dev.free_all()` | Release all buffers |
 | `buf.read(n=None, numpy=None)`, `buf.write(values)` | Copy data back and forth (NumPy arrays if NumPy is installed) |
 | `gpu.Kernel(source)`, `gpu.Kernel.from_file(path, name=None)` | Assemble a kernel (`name` selects one of several in a file) |
-| `kernel.name`, `regs_used`, `shared_bytes`, `disasm()` | Kernel information and the listing with reconvergence points |
+| `kernel.name`, `regs_used`, `shared_bytes`, `disasm()` | Kernel information (`shared_bytes` is the local memory per WG) and the listing with reconvergence points |
 | `gpu.Kernel.from_opencl(src)`, `from_spirv(data)` | OpenCL C and SPIR-V; see [OpenCL kernels](opencl.html) |
 
-`GpuStats` is a dictionary whose keys are also attributes. It holds every launch statistic:
+`GpuStats` is a dictionary whose keys are also attributes. It holds every launch statistic. Field names keep their historical spelling: `warp` means SG, `block` WG, `sm` CU and `shared` local memory (so `warp_insts` counts SG instructions and `blocks_per_sm` is WGs per CU):
 
 | Group | Fields |
 |---|---|
@@ -330,14 +332,14 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 | Control flow | `simd_efficiency`, `branches`, `divergent_branches`, `lane_activity` (issued instructions by number of active lanes) |
 | Issue slots | `stalls` (`issued`, `scoreboard`, `memory`, `pipeline`, `mem_throttle`, `barrier`, `idle`, `drained`), `scheduler_stalls` (the same per scheduler or MIMD core), `unit_mix` (`alu`, `sfu`, `ldst`, `ctrl`) |
 | Global memory | `global_load_insts`, `global_store_insts`, `global_load_transactions`, `global_store_transactions`, `global_atomic_transactions`, `global_requested_bytes`, `global_transferred_bytes`, `coalescing_efficiency` |
-| Shared memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `atomic_insts`, `barriers` |
+| Local memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `atomic_insts`, `barriers` |
 | Caches and DRAM | `l1`, `l2` (the same fields as CPU caches), `l1_hit_rate`, `l2_hit_rate`, `dram` |
 | Execution model | `exec_model`, `thread_ipc`, `issue_utilization`, `issue_units_per_sm`, `threads_per_issue_unit`, `logical_warp_size`, `reconvergences` and `its_yields` (ITS), `collectives` and `coalesce_merges` (MIMD) |
 | Time series | `timeline` (needs `timeline_interval`) |
 
 The [GPU guide](gpu-simt.html) explains them.
 
-### Comparing warp schedulers
+### Comparing SG schedulers
 
 ```python
 k = gpu.Kernel.from_file("examples/gpu/divergence_demo.simt")
@@ -356,7 +358,7 @@ two_level 1171 0.717 128 [40, 24, 40, 24]
 
 ### Choosing an execution model
 
-`exec_model` selects how threads issue: `simt` (the default, lockstep warps), `its` (independent thread scheduling) or `mimd` (every thread on its own scalar core context). Pass it like any other override:
+`exec_model` selects how threads issue: `simt` (the default, lockstep SGs), `its` (independent thread scheduling) or `mimd` (every thread on its own scalar core context). Pass it like any other override:
 
 ```python
 k = gpu.Kernel.from_file("examples/gpu/divergence_demo.simt")
@@ -373,20 +375,20 @@ its 439 240 12.25 0.068 [40, 24, 40, 24]
 mimd 422 5504 12.74 0.102 [40, 24, 40, 24]
 ```
 
-The results are identical. SIMT and ITS issue 240 warp instructions; under MIMD every issue slot holds one thread, so the same work takes 5,504 slots, spread over 32 cores per SM instead of 2 warp schedulers. Each thread runs only its own path, so MIMD finishes slightly sooner here. `examples/python/gpu_exec_models.py` makes the same comparison for a k-way divergent kernel and a strided copy, with and without `mimd__coalesce_window`.
+The results are identical. SIMT and ITS issue 240 SG instructions; under MIMD every issue slot holds one thread, so the same work takes 5,504 slots, spread over 32 cores per CU instead of 2 SG schedulers. Each thread runs only its own path, so MIMD finishes slightly sooner here. `examples/python/gpu_exec_models.py` makes the same comparison for a k-way divergent kernel and a strided copy, with and without `mimd__coalesce_window`.
 
 ### Exploring occupancy
 
-`occupancy()` answers "how many blocks fit on an SM, and what limits it?" without running anything. Shrinking the register file shows the limiter moving:
+`occupancy()` answers "how many WGs fit on a CU, and what limits it?" without running anything. Shrinking the register file shows the limiter moving:
 
 ```python
-k = gpu.Kernel.from_file("examples/gpu/reduce_shared.simt")      # 16 registers, 1 KiB shared memory
+k = gpu.Kernel.from_file("examples/gpu/reduce_shared.simt")      # 16 registers, 1 KiB local memory
 print(gpu.Device("edu-small").occupancy(k, 256))
 print(gpu.Device("edu-small", regs_per_sm=8192).occupancy(k, 256))
 ```
 
 ```output
-(4, 'warps', 1.0)
+(4, 'SGs', 1.0)
 (2, 'registers', 0.5)
 ```
 
@@ -442,7 +444,7 @@ cfg = legacy.to_config(NUM_THREADS=2, FORWARD_EN=True)         # inspect the tra
 |---|---|
 | [`quickstart.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/quickstart.py) | One program on five cores, with a top-down table |
 | [`rob_sweep.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/rob_sweep.py) | ROB size times branch predictor, in parallel, with a plot |
-| [`gpu_saxpy.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_saxpy.py) | SAXPY under three warp schedulers |
+| [`gpu_saxpy.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_saxpy.py) | SAXPY under three SG schedulers |
 | [`gpu_exec_models.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_exec_models.py) | A k-way divergent kernel and a strided copy under the SIMT, ITS and MIMD execution models |
 | [`legacy_regression.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/legacy_regression.py) | The v1 regression on a gem5 trace |
 

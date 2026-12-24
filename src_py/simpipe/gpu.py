@@ -1,6 +1,6 @@
 """SIMT GPU simulation.
 
-An open, NVIDIA-*like* SIMT GPU for research and teaching::
+An open, contemporary-GPU-style SIMT GPU for research and teaching::
 
     from simpipe import gpu
     dev = gpu.Device("edu-small")
@@ -10,6 +10,8 @@ An open, NVIDIA-*like* SIMT GPU for research and teaching::
     stats = dev.launch(k, grid=1, block=32, args=[x, y, 4, 2.0])
     print(y.read(), stats.cycles)
 
+``grid`` counts Work-Groups (WGs) and ``block`` is the WG size in threads.
+Threads run in Sub-Groups (SGs) of ``warp_size`` lanes on Compute Units (CUs).
 NumPy arrays are accepted and returned when NumPy is installed.
 """
 
@@ -89,6 +91,7 @@ class Kernel:
 
     @property
     def shared_bytes(self) -> int:
+        """Local memory per WG in bytes (the kernel's ``.shared`` size)."""
         return self._k.shared_bytes
 
     @property
@@ -191,11 +194,18 @@ class Device:
         self._gpu.free_all()
 
     def occupancy(self, kernel: Kernel, block: Dim) -> Tuple[int, str, float]:
-        """``(blocks_per_sm, limiting_resource, occupancy_fraction)``."""
+        """``(WGs per CU, limiting_resource, occupancy_fraction)`` for WG size ``block``.
+
+        ``limiting_resource`` is ``"SGs"``, ``"WGs"``, ``"registers"`` or
+        ``"local memory"``.
+        """
         return tuple(self._gpu.occupancy(kernel._k, _dim3(block)))  # type: ignore[return-value]
 
     def launch(self, kernel: Union[Kernel, str], grid: Dim, block: Dim, args: Sequence[Any] = ()) -> GpuStats:
-        """Launch ``kernel``; ``args`` may mix buffers, ints and floats."""
+        """Launch ``kernel`` on ``grid`` WGs of ``block`` threads each.
+
+        ``args`` may mix buffers, ints and floats.
+        """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
         params: List[int] = []
         for i, a in enumerate(args):

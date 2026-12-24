@@ -1,4 +1,4 @@
-"""GPU research example: SAXPY and the effect of warp scheduling policy.
+"""GPU research example: SAXPY and the effect of the sub-group (SG) scheduling policy.
 
     python examples/python/gpu_saxpy.py
 """

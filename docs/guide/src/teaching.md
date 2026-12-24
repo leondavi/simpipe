@@ -258,7 +258,7 @@ Four threads do four times the work in 1.5 times the cycles: while one thread wa
 
 <ul class="lab-meta"><li>Kernels: <code>examples/gpu/divergence_demo.simt</code>, <code>docs/guide/kernels/parity_select.simt</code></li><li>GPU: <code>edu-small</code></li><li>About 30 minutes</li></ul>
 
-**Goals.** See how a warp executes a branch where its lanes disagree, find the reconvergence point, and remove the divergence with predication.
+**Goals.** See how a Sub-Group (SG), the set of threads that issue one instruction together, executes a branch where its lanes disagree, find the reconvergence point, and remove the divergence with predication.
 
 {.steps}
 1. **Print the listing** and find the reconvergence point the assembler computed.
@@ -274,7 +274,7 @@ Four threads do four times the work in 1.5 times the cycles: while one thread wa
 
 **What to observe.**
 
-| Kernel | Warp instructions | SIMD efficiency | Cycles |
+| Kernel | SG instructions | SIMD efficiency | Cycles |
 |---|---|---|---|
 | `divergence_demo` | 120 | 71.7% | 423 |
 | `parity_select` | 48 | 100.0% | 361 |
@@ -284,14 +284,14 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 **Discussion questions.**
 
 1. Compute the SIMD efficiency of `divergence_demo` by hand from the listing. Does it match 71.7%?
-2. Change the condition so that whole warps take the same path (for example `%warpid` instead of the lane parity). What happens to SIMD efficiency and `divergent_branches`?
+2. Change the condition so that whole SGs take the same path (for example `%warpid`, the SG index, instead of the lane parity). What happens to SIMD efficiency and `divergent_branches`?
 3. When is a branch better than predication? Think about long paths taken by few lanes.
 
 ## Lab 9: GPU memory
 
 <ul class="lab-meta"><li>Kernels: <code>matmul_naive.simt</code>, <code>matmul_tiled.simt</code>, <code>strided_copy.simt</code></li><li>GPU: <code>edu-small</code>, <code>edu-tiny</code></li><li>About 60 minutes</li></ul>
 
-**Goals.** Measure coalescing, and see how shared-memory tiling cuts global memory traffic.
+**Goals.** Measure coalescing, and see how tiling in local memory (the per-Work-Group (WG) scratchpad, OpenCL `__local`) cuts global memory traffic.
 
 {.steps}
 1. **Coalescing.** Run the strided copy with strides 1, 2 and 32.
@@ -331,7 +331,7 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 1. Why does stride 32 need exactly 8 times the load transactions of stride 1?
 2. `matmul_naive` reports a coalescing efficiency above 100%. What does that mean? (See [coalescing](results.html#coalescing).)
 3. Tiling cuts transactions by 8x but cycles only by 14%. Why? Repeat on `-p edu-tiny` (8 KiB L1) and with a larger matrix.
-4. Compute the theoretical occupancy of `matmul_tiled` by hand from its registers and shared memory, then check with `--listing` and the summary.
+4. Compute the theoretical occupancy of `matmul_tiled` by hand from its registers and local memory, then check with `--listing` and the summary.
 
 ## Tips for instructors
 

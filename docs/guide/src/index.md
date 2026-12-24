@@ -8,7 +8,7 @@ lede: simpipe is a cycle-level CPU and GPU micro-architecture simulator. It runs
 <a class="card" href="quick-start.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Quick start</strong><span>Build simpipe and run a first benchmark in about five minutes.</span></span></a>
 <a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Watch instructions move through the pipeline and read the dashboards.</span></span></a>
 <a class="card" href="python.html"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Python guide</strong><span>Configurations, sweeps, statistics and GPU launches from a script or notebook.</span></span></a>
-<a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned shared-memory code.</span></span></a>
+<a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned local-memory code.</span></span></a>
 <a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Nine ready-to-use labs with commands, observations and questions.</span></span></a>
 <a class="card" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span><strong>Configuration reference</strong><span>Every parameter, its default and what it does.</span></span></a>
 </div>
@@ -100,7 +100,7 @@ You can override any field: `-s ooo.rob_size=256` on the command line, `cfg["ooo
 
 ### The SIMT GPU
 
-The GPU is a separate device model: an NVIDIA-like SIMT GPU with streaming multiprocessors, warps, warp schedulers, shared memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open, PTX-flavoured assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V. The same kernel can also run with independent thread scheduling (per-thread PCs, as on recent NVIDIA GPUs) or on an array of scalar MIMD cores per SM (`exec_model`), to compare the cost of each design.
+The GPU is a separate device model: a contemporary GPU-style SIMT machine with Compute Units (CUs), Sub-Groups (SGs) of threads, SG schedulers, Work-Groups (WGs) sharing a local memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V. The same kernel can also run with independent thread scheduling (per-thread PCs, as on recent GPUs) or on an array of scalar MIMD cores per CU (`exec_model`), to compare the cost of each design.
 
 ## Three ways to use simpipe
 

@@ -231,8 +231,8 @@
       <article class="feature">
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
         <h3>Open SIMT GPU</h3>
-        <p>An NVIDIA-like GPU for teaching and research that models no vendor product, so every parameter is visible.</p>
-        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>LRR, GTO and two-level warp schedulers</li><li>Coalescing and shared-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
+        <p>A contemporary GPU-style device for teaching and research that models no vendor product, so every parameter is visible.</p>
+        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>Compute units (CUs) with LRR, GTO and two-level sub-group (SG) schedulers</li><li>Coalescing and local-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
@@ -364,7 +364,7 @@
         <div class="arch__gpu">
         <svg class="archsvg" viewBox="0 0 300 540" role="img" aria-labelledby="arch-gpu-title arch-gpu-desc">
           <title id="arch-gpu-title">SIMT GPU device model</title>
-          <desc id="arch-gpu-desc">A separate GPU device model: a kernel written in the open SIMT ISA is assembled with CFG-based reconvergence analysis, then runs on streaming multiprocessors with warp schedulers, ALU, SFU and load/store pipelines and per-warp scoreboards. Memory accesses are coalesced into 32-byte sectors and shared memory models bank conflicts, backed by per-SM L1 caches, a shared L2 and DRAM.</desc>
+          <desc id="arch-gpu-desc">A separate GPU device model: a kernel written in the open SIMT ISA is assembled with CFG-based reconvergence analysis, then runs on compute units (CUs) with sub-group (SG) schedulers, ALU, SFU and load/store pipelines and per-SG scoreboards. Memory accesses are coalesced into 32-byte sectors and local memory models bank conflicts, backed by per-CU L1 caches, a shared L2 and DRAM.</desc>
           <defs>
             <marker id="ahg" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 0L10 5L0 10z" class="a-ahead-gpu"/></marker>
           </defs>
@@ -374,7 +374,7 @@
 
           <rect x="16" y="44" width="268" height="52" rx="8" class="a-sub"/>
           <text x="150" y="66" class="a-t a-b" text-anchor="middle">Kernel (.simt)</text>
-          <text x="150" y="84" class="a-m" text-anchor="middle">open, PTX-flavoured ISA</text>
+          <text x="150" y="84" class="a-m" text-anchor="middle">open, assembly-level SIMT ISA</text>
           <path d="M150 98V114" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
 
           <rect x="16" y="118" width="268" height="52" rx="8" class="a-sub"/>
@@ -383,22 +383,22 @@
           <path d="M150 172V188" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
 
           <rect x="16" y="192" width="268" height="118" rx="8" class="a-sub a-sub--gpu"/>
-          <text x="150" y="216" class="a-t a-b" text-anchor="middle">Streaming multiprocessors</text>
+          <text x="150" y="216" class="a-t a-b" text-anchor="middle">Compute units (CUs)</text>
           <rect x="30" y="228" width="240" height="22" rx="5" class="a-chip"/>
           <text x="150" y="243" class="a-m" text-anchor="middle">LRR  &#183;  GTO  &#183;  two-level schedulers</text>
           <rect x="30" y="254" width="240" height="22" rx="5" class="a-chip"/>
           <text x="150" y="269" class="a-m" text-anchor="middle">ALU  &#183;  SFU  &#183;  LDST pipelines</text>
           <rect x="30" y="280" width="240" height="22" rx="5" class="a-chip"/>
-          <text x="150" y="295" class="a-m" text-anchor="middle">per-warp scoreboards  &#183;  SIMT stack</text>
+          <text x="150" y="295" class="a-m" text-anchor="middle">per-SG scoreboards  &#183;  SIMT stack</text>
           <path d="M150 312V328" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
 
           <rect x="16" y="332" width="268" height="52" rx="8" class="a-sub"/>
-          <text x="150" y="354" class="a-t a-b" text-anchor="middle">Coalescing + shared memory</text>
+          <text x="150" y="354" class="a-t a-b" text-anchor="middle">Coalescing + local memory</text>
           <text x="150" y="372" class="a-m" text-anchor="middle">32-byte sectors  &#183;  bank conflicts</text>
           <path d="M150 386V402" class="a-line a-line--gpu" marker-end="url(#ahg)"/>
 
           <rect x="16" y="406" width="268" height="52" rx="8" class="a-sub a-sub--mem"/>
-          <text x="150" y="428" class="a-t a-b" text-anchor="middle">L1 per SM  &#8594;  L2  &#8594;  DRAM</text>
+          <text x="150" y="428" class="a-t a-b" text-anchor="middle">L1 per CU  &#8594;  L2  &#8594;  DRAM</text>
           <text x="150" y="446" class="a-m" text-anchor="middle">shared L2, banked DRAM</text>
 
           <text x="150" y="486" class="a-m" text-anchor="middle">occupancy and its limiter  &#183;  SIMD efficiency</text>
@@ -444,9 +444,9 @@
         <p class="tour__group">GPU mode</p>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/08-gpu-kernel.png" data-alt="GPU kernel editor with syntax highlighting and live assembly listing showing reconvergence points">
           <span class="tour__name">Kernel editor</span><span class="tour__desc">Live assembly with reconvergence points</span></button>
-        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/09-gpu-launch.png" data-alt="GPU launch setup with grid, block, buffers and scalars">
-          <span class="tour__name">Launch</span><span class="tour__desc">Grid, block, buffers and scalars</span></button>
-        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-SM IPC">
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/09-gpu-launch.png" data-alt="GPU launch setup with grid, work-group size, buffers and scalars">
+          <span class="tour__name">Launch</span><span class="tour__desc">Grid, work-group size, buffers and scalars</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-CU IPC">
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/11-gpu-buffers.png" data-alt="GPU buffer viewer showing device memory contents">
           <span class="tour__name">Buffers</span><span class="tour__desc">Inspect device memory after a launch</span></button>
@@ -665,7 +665,7 @@ maturin develop &amp;&amp; pytest</code></pre>
         <div class="teach__text">
           <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-branch"/></svg></span>
           <h3>A GPU ISA with automatic reconvergence</h3>
-          <p>The assembler builds the control-flow graph and computes each branch's immediate post-dominator, which the SIMT stack uses the same way compilers insert SSY/BSYNC. Students write plain branches; the listing shows where the warp reconverges.</p>
+          <p>The assembler builds the control-flow graph and computes each branch's immediate post-dominator, which the SIMT stack uses as the reconvergence point, much as GPU compilers insert explicit reconvergence instructions. Students write plain branches; the listing shows where each sub-group (SG) reconverges.</p>
           <p>Every statistic is explained by a parameter you can see: achieved vs theoretical occupancy and its limiter, SIMD efficiency, coalescing, bank conflicts and a stall reason for every issue slot.</p>
         </div>
         <div class="code code--flush">

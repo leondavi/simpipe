@@ -99,7 +99,7 @@ class Fig:
             f"<desc id=\"desc\">Programs enter functional frontends that execute them exactly and stream "
             f"correct-path micro-ops to cycle-level timing models (in-order multithreaded or out-of-order cores "
             f"with branch prediction) backed by a cache hierarchy and DRAM. A separate SIMT GPU path runs SIMT "
-            f"assembly or OpenCL kernels on streaming multiprocessors. Both produce deterministic statistics, "
+            f"assembly or OpenCL kernels on compute units (CUs). Both produce deterministic statistics, "
             f"pipeline views and results for the CLI, Python and GUI.</desc>\n"
             f'<rect width="{W}" height="{H}" rx="16" fill="{t["bg"]}"/>\n{body}\n</svg>\n'
         )
@@ -156,7 +156,7 @@ def build(theme):
     f.text((L + R) / 2 + 14, my + 44, "class · registers · address · branch outcome", size=11.5,
            color=t["text3"], mono=True)
     f.arrow([((GL + GR) / 2, my), ((GL + GR) / 2, ty)])
-    f.text((GL + GR) / 2 + 14, my + 35, "warps and blocks", size=12, color=t["text3"])
+    f.text((GL + GR) / 2 + 14, my + 35, "work-groups, sub-groups", size=12, color=t["text3"])
 
     # Timing models.
     th = 92
@@ -172,8 +172,8 @@ def build(theme):
     bx0, bx1, by = L + 562, L + 590, ty + th / 2
     f.arrow([(bx0 + 2, by), (bx1, by)], color=t["amber"])
     f.arrow([(bx1 - 2, by), (bx0, by)], color=t["amber"])
-    f.box(GL, ty, GR - GL, th, "Streaming multiprocessors",
-          ["warp schedulers · scoreboard · pipes", "SIMT  ·  ITS  ·  MIMD execution"], accent="green")
+    f.box(GL, ty, GR - GL, th, "Compute units (CUs)",
+          ["sub-group schedulers · scoreboard · pipes", "SIMT  ·  ITS  ·  MIMD execution"], accent="green")
 
     # Memory hierarchy.
     gy, gh = 420, 112
@@ -199,7 +199,7 @@ def build(theme):
         x += w + gap
     f.arrow([((GL + GR) / 2, ty + th), ((GL + GR) / 2, gy)])
     f.group(GL, gy, GR - GL, gh, "GPU memory", "green")
-    f.box(GL + 14, iy, GR - GL - 28, ih, "Sectored L1 · shared memory", ["coalescing · bank conflicts · L2 · DRAM"],
+    f.box(GL + 14, iy, GR - GL - 28, ih, "Sectored L1 · local memory", ["coalescing · bank conflicts · L2 · DRAM"],
           accent="green", fill=t["card2"], title_size=14)
 
     # Outputs.

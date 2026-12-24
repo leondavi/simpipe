@@ -51,8 +51,8 @@ You can reproduce several of these effects in a few seconds with the [teaching l
 The GPU suite checks closed-form results:
 
 - SIMD efficiency under divergence matches the analytic value;
-- shared-memory bank conflicts are 0, 2 and 62 for strides of 1, 2 and 32 words;
-- a coalesced warp moves 4 sectors and a strided warp 32;
+- local-memory bank conflicts are 0, 2 and 62 for strides of 1, 2 and 32 words;
+- a coalesced Sub-Group (SG) moves 4 sectors and a strided SG 32;
 - a dependent chain takes N times the latency;
 - DRAM traffic equals the analytic minimum, and tiled matrix multiplication moves far less data than the naive version;
 - atomics to one address serialize;
@@ -68,7 +68,7 @@ The same binary and configuration always produce the same cycle count, on any ho
 
 ## Speed
 
-On one core of an Apple M4 laptop, with a release build: about 120 to 150 million instructions per second for functional execution of RISC-V programs and 50 to 60 million for x86-64, 6 to 12 million for a detailed 4-wide out-of-order core (`ooo-medium`) on the bundled benchmarks, and about 130 to 160 million thread-instructions per second for compute-bound GPU kernels on one host thread (`simpipe gpu -t N` simulates the SMs of a large GPU on several threads). Programs that miss in the caches most of the time simulate much more slowly, because every miss, MSHR and DRAM bank is modelled cycle by cycle; use `--max-insts`, `--warmup` with `--fast-forward`, or `--sample` for long memory-bound runs.
+On one core of an Apple M4 laptop, with a release build: about 120 to 150 million instructions per second for functional execution of RISC-V programs and 50 to 60 million for x86-64, 6 to 12 million for a detailed 4-wide out-of-order core (`ooo-medium`) on the bundled benchmarks, and about 130 to 160 million thread-instructions per second for compute-bound GPU kernels on one host thread (`simpipe gpu -t N` simulates the Compute Units (CUs) of a large GPU on several threads). Programs that miss in the caches most of the time simulate much more slowly, because every miss, MSHR and DRAM bank is modelled cycle by cycle; use `--max-insts`, `--warmup` with `--fast-forward`, or `--sample` for long memory-bound runs.
 
 ## Limitations
 
@@ -90,6 +90,6 @@ simpipe complements established simulators:
 
 - **gem5** offers full-system simulation and broad ISA coverage, at much higher complexity and lower speed. Use it when the operating system, devices or coherent shared memory matter.
 - **ChampSim** and **Sniper** are trace-driven or interval-based and suited to large studies of caches and predictors.
-- **GPGPU-Sim** and **Accel-Sim** model real NVIDIA GPUs and run CUDA.
+- **GPGPU-Sim** and **Accel-Sim** model commercial GPUs in detail and run CUDA programs.
 
 simpipe sits between them: execution-driven and cycle-level, yet small, fast and easy to modify, with an open GPU that suits teaching and early-stage research.

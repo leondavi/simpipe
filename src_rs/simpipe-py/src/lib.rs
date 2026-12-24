@@ -385,7 +385,7 @@ impl Gpu_ {
     fn read_i32(&self, addr: u64, n: usize) -> Vec<i32> {
         self.g.lock().unwrap().read_i32s(addr, n)
     }
-    /// Occupancy of a kernel: (blocks_per_sm, limiter, fraction).
+    /// Occupancy of a kernel: (WGs per CU, limiter, fraction).
     fn occupancy(&self, kernel: &Kernel_, block: (u32, u32, u32)) -> PyResult<(u32, String, f64)> {
         self.g.lock().unwrap().occupancy(&kernel.k, [block.0, block.1, block.2]).map_err(err)
     }

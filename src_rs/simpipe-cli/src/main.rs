@@ -241,11 +241,11 @@ enum Cmd {
         preset: String,
         #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
-        /// Grid size X[,Y[,Z]].
+        /// Grid size X[,Y[,Z]], in work-groups (WGs).
         #[arg(long, default_value = "1")]
         grid: String,
-        /// Block size X[,Y[,Z]].
-        #[arg(long, default_value = "32")]
+        /// Work-group (WG) size X[,Y[,Z]]: threads per WG.
+        #[arg(long, visible_alias = "wg", default_value = "32")]
         block: String,
         /// Buffer parameter TYPE:COUNT:INIT, TYPE in f32|u32|i32, INIT in zero|iota|rand|ones|<value>.
         #[arg(long = "buffer")]
@@ -263,7 +263,7 @@ enum Cmd {
         /// list with one entry per execution model).
         #[arg(long, value_name = "FILE")]
         json: Option<String>,
-        /// Host threads simulating the SMs (0 = automatic, 1 = sequential).
+        /// Host threads simulating the compute units (0 = automatic, 1 = sequential).
         /// Results do not depend on it.
         #[arg(short = 't', long)]
         threads: Option<u32>,
@@ -491,7 +491,7 @@ fn gpu_model_table(rows: &[(gpu::LaunchStats, Vec<Vec<u32>>)]) -> String {
         ("thread IPC", Box::new(|s| format!("{:.2}", s.thread_ipc))),
         ("issue IPC", Box::new(|s| format!("{:.2}", s.ipc))),
         ("issue-slot utilization", Box::new(move |s| pct(s.issue_utilization))),
-        ("issue units / SM", Box::new(|s| s.issue_units_per_sm.to_string())),
+        ("issue units / CU", Box::new(|s| s.issue_units_per_sm.to_string())),
         ("SIMD efficiency", Box::new(move |s| pct(s.simd_efficiency))),
         ("divergent branches", Box::new(|s| s.divergent_branches.to_string())),
         ("reconvergences (its)", Box::new(|s| s.reconvergences.to_string())),
@@ -507,7 +507,7 @@ fn gpu_model_table(rows: &[(gpu::LaunchStats, Vec<Vec<u32>>)]) -> String {
         ("memory back-pressure slots", Box::new(move |s| pct(stall_fraction(s, "mem_throttle")))),
         ("barrier/sync stall slots", Box::new(move |s| pct(stall_fraction(s, "barrier")))),
     ];
-    let mut out = format!("kernel {}  grid {:?} block {:?}\n\n", rows[0].0.kernel, rows[0].0.grid, rows[0].0.block);
+    let mut out = format!("kernel {}  grid {:?} WG {:?}\n\n", rows[0].0.kernel, rows[0].0.grid, rows[0].0.block);
     out.push_str(&format!("{:<28}", "execution model"));
     for (s, _) in rows {
         out.push_str(&format!("{:>14}", s.exec_model));
@@ -847,7 +847,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 Some(p) => {
                     std::fs::write(&p, out).map_err(|e| SimError::Other(format!("{p}: {e}")))?;
                     eprintln!(
-                        "wrote {p}: kernel `{}`, {} instructions, {} registers, {} B shared memory",
+                        "wrote {p}: kernel `{}`, {} instructions, {} registers, {} B local memory",
                         k.name,
                         k.instrs.len(),
                         k.regs_used,
@@ -867,7 +867,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             for n in gpu::PRESETS {
                 let c = gpu::preset(n).unwrap();
                 println!(
-                    "  {n:<16} {} SMs, warp {}, {} warps/SM, {} schedulers/SM ({:?})",
+                    "  {n:<16} {} CUs, SG {}, {} SGs/CU, {} schedulers/CU ({:?})",
                     c.num_sms, c.warp_size, c.max_warps_per_sm, c.schedulers_per_sm, c.scheduler
                 );
             }

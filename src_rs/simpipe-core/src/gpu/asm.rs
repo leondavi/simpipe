@@ -46,7 +46,7 @@ impl Kernel {
     pub fn disasm(&self) -> String {
         let mut out = format!(".kernel {}\n", self.name);
         out.push_str(&format!(
-            "// regs/thread: {}  shared: {} B  params: {}\n",
+            "// regs/thread: {}  local mem: {} B  params: {}\n",
             self.regs_used, self.shared_bytes, self.params_used
         ));
         for (pc, ins) in self.instrs.iter().enumerate() {

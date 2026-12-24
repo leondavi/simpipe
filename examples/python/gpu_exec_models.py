@@ -5,15 +5,15 @@
 Two kernels show the two sides of the SIMD-vs-MIMD trade-off:
 
 * a k-way divergent kernel (lane l runs only path l % k): SIMT and ITS issue
-  every path once per warp (cost ~ sum of the paths), MIMD threads only run
-  their own path (cost ~ the longest path);
-* a strided copy: a SIMT warp coalesces a unit-stride access into a few
+  every path once per Sub-Group (SG), at a cost of about the sum of the
+  paths; MIMD threads only run their own path (cost ~ the longest path);
+* a strided copy: a SIMT SG coalesces a unit-stride access into a few
   sectors, while MIMD threads make one request each, unless the coalescing
   window merges requests of neighbouring cores again.
 
 The same comparison for any kernel is available from the command line:
 
-    simpipe gpu examples/gpu/divergence_demo.simt --grid 2 --block 128 \\
+    simpipe gpu examples/gpu/divergence_demo.simt --grid 2 --wg 128 \\
         --buffer u32:256:zero --model all
 """
 import sys
@@ -91,7 +91,7 @@ def divergence() -> None:
         results.append(out.read(numpy=False))
         rows.append(row(name, st))
     assert all(r == results[0] for r in results), "results differ between models"
-    print(f"\n{K}-way divergence, {BODY} instructions per path, one warp:")
+    print(f"\n{K}-way divergence, {BODY} instructions per path, one SG:")
     print(sp.table(rows))
 
 
