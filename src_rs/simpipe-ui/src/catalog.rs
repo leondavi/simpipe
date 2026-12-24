@@ -134,12 +134,12 @@ fn gpu_info(stem: &str) -> &'static str {
     match stem {
         "vector_add" => "c[i] = a[i] + b[i]: indexing, bounds checks and perfectly coalesced loads.",
         "saxpy" => "y = a*x + y: a memory-bound kernel with fused multiply-add.",
-        "reduce_shared" => "Tree reduction in shared memory with barriers.",
+        "reduce_shared" => "Tree reduction in local memory with barriers.",
         "matmul_naive" => "Naive matrix multiply: broadcast and strided global loads.",
-        "matmul_tiled" => "Tiled matrix multiply in shared memory: far fewer global transactions.",
+        "matmul_tiled" => "Tiled matrix multiply in local memory: far fewer global transactions.",
         "histogram_atomic" => "Global atomics and contention.",
         "divergence_demo" => "Branch divergence and automatic reconvergence.",
-        "warp_shuffle_reduce" => "Warp shuffles: a reduction without shared memory.",
+        "warp_shuffle_reduce" => "Sub-Group (SG) shuffles: a reduction without local memory.",
         _ => "SIMT kernel.",
     }
 }

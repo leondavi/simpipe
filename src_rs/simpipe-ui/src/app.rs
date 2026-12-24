@@ -394,7 +394,7 @@ impl App {
         match &self.kernel {
             Ok(k) => {
                 let msg = format!(
-                    "assembled {}: {} instructions, {} registers, {} B shared, {} params",
+                    "assembled {}: {} instructions, {} registers, {} B local memory, {} params",
                     k.name,
                     k.instrs.len(),
                     k.regs_used,
@@ -533,7 +533,7 @@ impl App {
             buffers: self.buffers.clone(),
             scalars,
         });
-        self.log(Level::Info, format!("launching grid {:?} x block {:?}", self.grid, self.block));
+        self.log(Level::Info, format!("launching grid {:?} x WG {:?}", self.grid, self.block));
     }
 
     pub(crate) fn start_running(&mut self) {
@@ -1119,7 +1119,10 @@ impl App {
                                         .size(20.0)
                                         .color(theme::ACCENT_2),
                                 );
-                                ui.label(theme::hint(format!("{bps} blocks per SM, limited by {lim}")));
+                                ui.label(theme::hint(format!(
+                                    "{bps} WGs per CU, limited by {}",
+                                    crate::gpu_view::limiter_label(&lim)
+                                )));
                             });
                         }
                     }
@@ -1343,7 +1346,7 @@ impl App {
                 Mode::Gpu => {
                     let st = self.gpu_result.as_ref().map(|r| &r.stats);
                     // Under MIMD every issue slot holds one thread: there are
-                    // no warp instructions and no SIMD lanes to be idle.
+                    // no SG instructions and no SIMD lanes to be idle.
                     let mimd = st.is_some_and(|s| s.exec_model == "mimd");
                     chip(
                         ui,
@@ -1351,25 +1354,29 @@ impl App {
                         st.map(|s| format!("{:.2}", s.ipc)),
                         theme::ACCENT,
                         if mimd {
-                            "Thread instructions issued per cycle (all SMs)"
+                            "Thread instructions issued per cycle (all CUs)"
                         } else {
-                            "Warp instructions per cycle (all SMs)"
+                            "SG instructions per cycle (all CUs)"
                         },
                     );
                     chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Kernel cycles");
                     chip(
                         ui,
-                        if mimd { "Issued" } else { "Warp insts" },
+                        if mimd { "Issued" } else { "SG insts" },
                         st.map(|s| widgets::fmt_count(s.warp_insts)),
                         theme::TEXT,
-                        if mimd { "Instructions issued by the MIMD cores" } else { "Warp instructions issued" },
+                        if mimd {
+                            "Instructions issued by the MIMD cores"
+                        } else {
+                            "Sub-Group (SG) instructions issued"
+                        },
                     );
                     chip(
                         ui,
                         "Occupancy",
                         st.map(|s| pct(s.achieved_occupancy)),
                         theme::TEXT,
-                        "Achieved occupancy (average active warps / maximum)",
+                        "Achieved occupancy (average active SGs / maximum)",
                     );
                     if mimd {
                         chip(
@@ -1385,7 +1392,7 @@ impl App {
                             "SIMD eff.",
                             st.map(|s| pct(s.simd_efficiency)),
                             theme::TEXT,
-                            "Average active lanes per warp instruction",
+                            "Average active lanes per SG instruction",
                         );
                     }
                     chip(
@@ -1906,7 +1913,7 @@ const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
 fn gpu_preset_desc(n: &str) -> String {
     match gpu::preset(n) {
         Some(c) => format!(
-            "{} SMs, warp {}, {} warps/SM, {:?} scheduler",
+            "{} CUs, SG size {}, {} SGs/CU, {:?} scheduler",
             c.num_sms, c.warp_size, c.max_warps_per_sm, c.scheduler
         ),
         None => String::new(),

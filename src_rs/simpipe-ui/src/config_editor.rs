@@ -108,69 +108,67 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "bpred.tage_tag_bits" => ("TAGE tag", " bits", "Tag width."),
         "bpred.tage_max_history" => ("TAGE max history", " bits", "Longest history length."),
         "mem.perfect" => ("Perfect memory", "", "Every access hits with L1 latency (isolates the core)."),
-        "num_sms" => ("SMs", "", "Streaming multiprocessors."),
-        "warp_size" => ("Warp size", " threads", "Threads per warp."),
-        "max_warps_per_sm" => ("Max warps / SM", "", "Resident warp slots per SM."),
-        "max_blocks_per_sm" => ("Max blocks / SM", "", "Resident thread blocks per SM."),
-        "regs_per_sm" => ("Registers / SM", "", "32-bit registers per SM (limits occupancy)."),
-        "reg_alloc_granularity" => {
-            ("Register granularity", "", "Registers are allocated per warp in multiples of this.")
-        }
+        "num_sms" => ("CUs", "", "Number of Compute Units (CUs) on the GPU (num_sms)."),
+        "warp_size" => ("SG size", " threads", "Threads per Sub-Group (SG), which issue together (warp_size)."),
+        "max_warps_per_sm" => ("Max SGs / CU", "", "Resident SG slots per CU (max_warps_per_sm)."),
+        "max_blocks_per_sm" => ("Max WGs / CU", "", "Resident Work-Groups (WGs) per CU (max_blocks_per_sm)."),
+        "regs_per_sm" => ("Registers / CU", "", "32-bit registers per CU (limits occupancy; regs_per_sm)."),
+        "reg_alloc_granularity" => ("Register granularity", "", "Registers are allocated per SG in multiples of this."),
         "max_regs_per_thread" => ("Max regs / thread", "", "Upper bound on registers a kernel may use."),
-        "shared_mem_per_sm" => ("Shared memory / SM", " B", "Shared memory capacity per SM."),
-        "schedulers_per_sm" => ("Schedulers / SM", "", "Warp schedulers (issue partitions) per SM."),
+        "shared_mem_per_sm" => ("Local Memory / CU", " B", "Local Memory capacity per CU (shared_mem_per_sm)."),
+        "schedulers_per_sm" => ("Schedulers / CU", "", "SG schedulers (issue partitions) per CU (schedulers_per_sm)."),
         "issue_width" => ("Issue width", "", "Instructions each scheduler may issue per cycle."),
-        "scheduler" => {
-            ("Warp scheduler", "", "lrr: round robin; gto: greedy-then-oldest; two_level: small active set.")
-        }
-        "two_level_active" => ("Active set", " warps", "Two-level scheduler: warps competing for issue."),
+        "scheduler" => ("SG scheduler", "", "lrr: round robin; gto: greedy-then-oldest; two_level: small active set."),
+        "two_level_active" => ("Active set", " SGs", "Two-level scheduler: SGs competing for issue."),
         "int_div_latency" => ("Integer divide", " cyc", "Latency of integer division."),
-        "shfl_latency" => ("Shuffle latency", " cyc", "Warp shuffle latency."),
-        "shared_latency" => ("Shared latency", " cyc", "Shared-memory access latency."),
-        "shared_banks" => ("Shared banks", "", "Shared-memory banks (conflicts serialize)."),
-        "shared_bank_bytes" => ("Bank width", " B", "Bytes per shared-memory bank."),
+        "shfl_latency" => ("Shuffle latency", " cyc", "SG shuffle latency."),
+        "shared_latency" => ("Local Memory latency", " cyc", "Local Memory access latency (shared_latency)."),
+        "shared_banks" => ("Local Memory banks", "", "Local Memory banks; conflicts serialize (shared_banks)."),
+        "shared_bank_bytes" => ("Bank width", " B", "Bytes per Local Memory bank (shared_bank_bytes)."),
         "sector_bytes" => ("Sector size", " B", "Global-memory transaction granularity."),
         "atomic_serialize_cycles" => {
             ("Atomic serialization", " cyc", "Cycles of one atomic pass (one per lane on the same address).")
         }
         "atomic_unit" => ("Atomic unit", "", "sector: atomics to one sector take turns; address: per address."),
         "warm_caches" => ("Warm caches", "", "Keep cache contents between launches (default: cold)."),
-        "block_launch_latency" => ("Block launch", " cyc", "Cycles to launch a thread block."),
-        "cta_dispatch_per_cycle" => ("Block dispatch rate", "/cyc", "New thread blocks each SM accepts per cycle."),
+        "block_launch_latency" => {
+            ("WG launch latency", " cyc", "Cycles to launch a Work-Group (block_launch_latency).")
+        }
+        "cta_dispatch_per_cycle" => {
+            ("WG dispatch rate", "/cyc", "New WGs each CU accepts per cycle (cta_dispatch_per_cycle).")
+        }
         "kernel_launch_latency" => ("Kernel launch", " cyc", "Fixed overhead paid by every kernel launch."),
         "host_threads" => (
             "Host threads",
             "",
-            "Host threads that simulate SMs in parallel (0 = automatic). Results are identical for any value.",
+            "Host threads that simulate CUs in parallel (0 = automatic). Results are identical for any value.",
         ),
         "timeline_interval" => ("Timeline interval", " cyc", "Sampling interval of the timeline (0 = off)."),
         "max_cycles" => ("Cycle limit", " cyc", "Stop after this many cycles (0 = none)."),
-        "units" => ("Units", "", "Pipelines of this kind per SM."),
+        "units" => ("Units", "", "Pipelines of this kind per CU."),
         "lanes" => ("Lanes", "", "SIMD lanes per pipeline."),
         "latency" => ("Latency", " cyc", "Result latency."),
         "exec_model" => (
             "Execution model",
             "",
-            "simt: lockstep warps with a reconvergence stack; its: per-thread PCs and convergence barriers \
+            "simt: lockstep SGs with a reconvergence stack; its: per-thread PCs and convergence barriers \
              (Volta-style); mimd: every thread on its own scalar core context.",
         ),
         "its.yield_backedges" => (
             "Yield after back-edges",
             "",
-            "ITS: threads waiting at a convergence barrier are released when the running threads of their warp \
+            "ITS: threads waiting at a convergence barrier are released when the running threads of their SG \
              take this many backward branches (forward progress for spin locks).",
         ),
-        "mimd.cores_per_sm" => ("Cores / SM", "", "MIMD: scalar in-order cores per SM (0 = alu.units x alu.lanes)."),
-        "mimd.threads_per_core" => (
-            "Threads / core",
-            "",
-            "MIMD: hardware thread contexts per core (0 = max_warps_per_sm x warp_size / cores).",
-        ),
+        "mimd.cores_per_sm" => ("Cores / CU", "", "MIMD: scalar in-order cores per CU (0 = alu.units x alu.lanes)."),
+        "mimd.threads_per_core" => {
+            ("Threads / core", "", "MIMD: hardware thread contexts per core (0 = Max SGs / CU x SG size / cores).")
+        }
         "mimd.thread_policy" => ("Thread policy", "", "MIMD: rr = fine-grained round robin; gto = switch on stall."),
         "mimd.coalesce_window" => (
             "Coalescing window",
             " cyc",
-            "MIMD: merge a global request into one to the same sector made by a core of the SM within this many \
+            "MIMD: merge a global request into one to the same sector made by a core of the CU within this many \
              cycles (0 = no coalescing across threads).",
         ),
         _ => {
@@ -213,7 +211,7 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
                 "prefetch_throttle" => {
                     Some(("Prefetch throttle", "", "Slow down a prefetcher whose prefetches are rarely used."))
                 }
-                "units" => Some(("Units", "", "Pipelines of this kind per SM.")),
+                "units" => Some(("Units", "", "Pipelines of this kind per CU.")),
                 "lanes" => Some(("Lanes", "", "SIMD lanes per pipeline.")),
                 "latency" => Some(("Latency", " cyc", "Result latency.")),
                 _ => None,
@@ -534,7 +532,7 @@ impl ConfigEditor {
                     "l2" => "L2 cache".to_string(),
                     "l3" => "L3 cache (shared)".to_string(),
                     "dram" => "DRAM".to_string(),
-                    "l1" => "L1 cache (per SM)".to_string(),
+                    "l1" => "L1 cache (per CU)".to_string(),
                     "alu" | "sfu" | "ldst" => format!("{} pipeline", key.to_uppercase()),
                     _ => label.clone(),
                 };
