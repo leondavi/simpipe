@@ -1776,3 +1776,21 @@ fn occupancy_rejects_invalid_blocks() {
     }
     assert_eq!(g.occupancy(&k, [256, 1, 1]).unwrap().0, 4);
 }
+
+#[test]
+fn atomics_without_active_lanes_are_not_counted() {
+    // Lanes >= 40 are guarded off: the second warp of 64 has no active lane
+    // for both atomics, the first one executes them.
+    let src = ".shared 4\nld.param r0, [0]\nmov r1, %tid.x\nsetp.lt.u32 p0, r1, 32
+        @p0 atom.global.add.u32 r2, [r0], 1\n@p0 atom.shared.add.u32 r3, [0], 1
+        @p0 ld.global.u32 r4, [r0]\n@p0 ld.shared.u32 r4, [0]";
+    let k = Gpu::assemble(src).unwrap();
+    for model in [ExecModel::Simt, ExecModel::Its] {
+        let mut cfg = preset("edu-small").unwrap();
+        cfg.exec_model = model;
+        let mut g = Gpu::new(cfg).unwrap();
+        let c = g.alloc(4);
+        let s = g.launch(&k, [1, 1, 1], [64, 1, 1], &[c as u32]).unwrap();
+        assert_eq!((s.atomic_insts, s.global_load_insts, s.shared_insts), (2, 1, 2), "{model:?}");
+    }
+}

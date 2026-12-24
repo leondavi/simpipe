@@ -2041,7 +2041,11 @@ impl Sm {
                     // active lane.
                     let mut maxsame = 1u64;
                     if is_atom {
-                        st.atomic_insts += 1;
+                        // Counted when a lane executes it, as global atomics
+                        // and the other memory instructions are.
+                        if nact > 0 {
+                            st.atomic_insts += 1;
+                        }
                         let aop = match ins.op {
                             O::Atom(_, a) => a,
                             _ => unreachable!(),
