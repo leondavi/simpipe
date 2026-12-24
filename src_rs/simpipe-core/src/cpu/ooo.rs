@@ -1,7 +1,8 @@
 //! Out-of-order superscalar core model.
 //!
-//! Pipeline: fetch (BTB/direction/RAS/indirect prediction, L1I, fetch
-//! blocks, taken-branch limits) → decode pipe (fixed latency) → rename /
+//! Pipeline: fetch (two-level BTB with a bubble for main-BTB targets,
+//! direction/RAS/indirect prediction, L1I, fetch blocks, taken-branch
+//! limits) → decode pipe (fixed latency) → rename /
 //! dispatch (ROB, unified issue queue, load/store queues, physical register
 //! pressure, serialization) → issue/select (oldest-first, functional-unit
 //! pools with latency/initiation interval) → execute (memory disambiguation
@@ -18,11 +19,10 @@
 //! execution; consumers of a load wake exactly when its data arrives (no
 //! load-hit speculation or replay); a store issues once both its address and
 //! its data are ready (no split store-address / store-data micro-ops); the
-//! branch predictor is trained with the outcome at fetch; taken branches that
-//! hit in the BTB cost no fetch bubble; functional units are pools without
-//! issue ports, and a non-pipelined operation (divide, square root) blocks
-//! its whole unit; a load may issue in the same cycle as the older store it
-//! waits for.
+//! branch predictor and the fetch unit are coupled (no fetch target queue
+//! running ahead; the fetch buffer hides frontend bubbles); functional units
+//! are pools without issue ports (the dividers are separate pools); a load
+//! may issue in the same cycle as the older store it waits for.
 //!
 //! Engine notes: the ROB is a power-of-two ring indexed by `id & mask`
 //! (commit and squash move nothing), operand wakeup is event-driven
@@ -73,6 +73,9 @@ struct Entry {
     ready_at: Cycle,
     waiters: [u64; NWAIT],
     nwait: u8,
+    /// Conditional branch macro-fused with the flag-setting instruction
+    /// before it: the pair uses one rename and one commit slot.
+    fused: bool,
 }
 
 impl Entry {
@@ -92,6 +95,7 @@ impl Entry {
             ready_at: 0,
             waiters: [0; NWAIT],
             nwait: 0,
+            fused: false,
         }
     }
 }
@@ -413,6 +417,7 @@ impl OooCore {
     // ------------------------------------------------------------- commit
     fn commit(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
         let mut n = 0;
+        let mut slots = 0;
         let mut sb_full = false;
         while let Some(&(t, _)) = self.store_buf.front() {
             if t <= now {
@@ -421,8 +426,13 @@ impl OooCore {
                 break;
             }
         }
-        while n < self.cfg.commit_width as usize && self.head_id < self.next_id {
+        while self.head_id < self.next_id {
             let id = self.head_id;
+            // A fused branch retires in the slot of the instruction before it.
+            let fused = self.entry(id).fused && n > 0;
+            if slots >= self.cfg.commit_width as usize && !fused {
+                break;
+            }
             let (issued, complete, is_store) = {
                 let e = self.entry(id);
                 // An atomic performed its write at the head (see `issue`).
@@ -468,6 +478,9 @@ impl OooCore {
                     self.stats.store_forwards += 1;
                 }
             }
+            if uop.branch.is_some() && uop.class.is_ctrl() {
+                self.bpred.commit(0, uop.pc);
+            }
             if uop.is_store() {
                 self.stats.stores += 1;
                 self.sq.pop_front();
@@ -499,6 +512,9 @@ impl OooCore {
                 self.pipeview.push(id, self.thread.tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
             }
             n += 1;
+            if !fused {
+                slots += 1;
+            }
         }
         if n > 0 {
             self.last_commit = now;
@@ -874,11 +890,13 @@ impl OooCore {
     }
 
     // ------------------------------------------------------------- rename
-    /// Returns (dispatched, blocked by a backend resource).
+    /// Returns (rename slots used, blocked by a backend resource).
     fn rename(&mut self, now: Cycle) -> (usize, bool) {
         let mut n = 0;
         let mut backend_block = false;
-        while n < self.cfg.rename_width as usize {
+        // The next micro-op is a branch fused with the one just renamed.
+        let mut fuse_next = false;
+        while n < self.cfg.rename_width as usize || fuse_next {
             let Some(f) = self.fetch_q.front() else { break };
             if f.ready > now {
                 break;
@@ -1004,6 +1022,7 @@ impl OooCore {
                 e.pending = pending;
                 e.ready_at = ready_at;
                 e.nwait = 0;
+                e.fused = fuse_next;
             }
             if is_nop {
                 self.completions.push(Reverse(now + 1));
@@ -1029,9 +1048,40 @@ impl OooCore {
             if f.mispredicted {
                 self.fetch_block_on = id;
             }
-            n += 1;
+            if fuse_next {
+                fuse_next = false;
+            } else {
+                n += 1;
+                fuse_next = self.cfg.macro_fusion && self.fuses_with_next(&u, now);
+            }
         }
         (n, backend_block)
+    }
+
+    /// x86 macro-fusion: a single-micro-op ALU instruction that sets the
+    /// flags (cmp, test, add, sub, and, inc, dec ...) followed by a
+    /// conditional branch on them decodes, renames and retires as one
+    /// micro-op, as on Intel and AMD cores. RISC-V needs no fusion here:
+    /// compare-and-branch is already one instruction.
+    fn fuses_with_next(&self, u: &MicroOp, now: Cycle) -> bool {
+        let flags = self.flags_reg;
+        if flags == REG_NONE
+            || u.class != OpClass::IntAlu
+            || !(u.first_uop() && u.last_uop)
+            || u.mem.is_some()
+            || !u.dsts.contains(&flags)
+        {
+            return false;
+        }
+        self.fetch_q.front().is_some_and(|f| {
+            let b = &f.uop;
+            f.ready <= now
+                && b.class == OpClass::Branch
+                && b.first_uop()
+                && b.last_uop
+                && b.branch.is_some_and(|i| i.kind == BranchKind::Cond)
+                && b.srcs.contains(&flags)
+        })
     }
 
     // -------------------------------------------------------------- fetch
@@ -1111,15 +1161,15 @@ impl OooCore {
                 let replayed = self.replay_flags.pop_front();
                 if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
-                        let o = match replayed {
-                            Some(true) => Outcome::Mispredict,
-                            Some(false) => Outcome::Correct,
+                        // A replayed branch keeps its outcome; its BTB bubble
+                        // is not charged again.
+                        let (o, bubble) = match replayed {
+                            Some(true) => (Outcome::Mispredict, 0),
+                            Some(false) => (Outcome::Correct, 0),
                             None => {
-                                let o = self.bpred.predict_and_train(u.pc, &b);
-                                if b.kind.is_call() {
-                                    self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
-                                }
-                                o
+                                let ret = u.pc + u.inst_bytes as u64;
+                                let p = self.bpred.predict(0, u.pc, ret, &b);
+                                (p.outcome, p.bubble)
                             }
                         };
                         match o {
@@ -1133,7 +1183,12 @@ impl OooCore {
                                 stop = true;
                             }
                             Outcome::Correct => {
-                                if b.taken {
+                                if bubble > 0 {
+                                    // Target from the main BTB: fetch resumes
+                                    // `bubble` cycles later.
+                                    self.fetch_stall_until = now + 1 + bubble as u64;
+                                    stop = true;
+                                } else if b.taken {
                                     cur_block = u64::MAX;
                                 }
                             }

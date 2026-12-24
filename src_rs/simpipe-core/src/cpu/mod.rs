@@ -138,7 +138,8 @@ impl ThreadCtx {
 struct FuMap {
     pool: usize,
     latency: u32,
-    pipelined: bool,
+    /// Cycles a unit stays busy per operation.
+    occupancy: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -164,7 +165,13 @@ impl FuTable {
             states.push(PoolState { name: p.name.clone(), units: vec![0; p.count.max(1) as usize], busy: 0 });
             for op in &p.ops {
                 if map[op.class.idx()].is_none() {
-                    map[op.class.idx()] = Some(FuMap { pool: pi, latency: op.latency.max(1), pipelined: op.pipelined });
+                    let latency = op.latency.max(1);
+                    let occupancy = match (op.interval, op.pipelined) {
+                        (0, true) => 1,
+                        (0, false) => latency,
+                        (i, _) => i,
+                    };
+                    map[op.class.idx()] = Some(FuMap { pool: pi, latency, occupancy });
                 }
             }
         }
@@ -174,7 +181,7 @@ impl FuTable {
         // Unmapped classes fall back to the first pool with latency 1.
         for m in map.iter_mut() {
             if m.is_none() {
-                *m = Some(FuMap { pool: 0, latency: 1, pipelined: true });
+                *m = Some(FuMap { pool: 0, latency: 1, occupancy: 1 });
             }
         }
         FuTable { map, pools: states }
@@ -192,7 +199,7 @@ impl FuTable {
         let pool = &mut self.pools[m.pool];
         for u in pool.units.iter_mut() {
             if *u <= now {
-                let occ = if m.pipelined { 1 } else { m.latency as u64 };
+                let occ = m.occupancy as u64;
                 *u = now + occ;
                 pool.busy += occ;
                 return Some(m.latency);

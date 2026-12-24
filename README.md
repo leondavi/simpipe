@@ -454,14 +454,15 @@ These are listed so results are interpreted correctly:
     is no split into store-address and store-data micro-ops. An upper bound
     on the split (stores issue on the address alone) gains 1.7% on
     `ooo-medium` and 14% on `ooo-large`.
-  - The branch predictor is trained with the outcome at fetch. Delaying
-    training raises MPKI by 5–17% and lowers IPC by 0.1–0.7%.
-  - A taken branch that hits in the BTB costs no fetch bubble. A one-cycle
-    bubble per taken branch costs 14% on `ooo-medium` and 15% on `ooo-large`.
-  - Functional units are pools without issue ports. A non-pipelined divide or
-    square root occupies its whole unit, so on `ooo-medium` an integer divide
-    also blocks the multiplier. Moving branches to a single branch unit (the
-    Cortex-A76 arrangement) costs 1.1%.
+  - Branch prediction and fetch are coupled: there is no fetch target queue
+    running ahead of fetch (the fetch buffer hides frontend bubbles) and no
+    override bubble when the main direction predictor disagrees with a
+    faster one. The BTB has two timing levels: a small level 0 redirects
+    with no bubble and every other BTB hit costs `bpred.btb_bubble` cycles,
+    so a core's slower third level is folded into the second.
+  - Functional units are pools without issue ports; the integer and FP
+    dividers are separate pools. Moving branches to a single branch unit
+    (the Cortex-A76 arrangement) costs 1.1%.
   - A load may issue in the same cycle as the older store that it waits for.
 - **Multi-core:** cores run independent programs. There is no cache coherence
   and no shared memory between cores.
@@ -470,8 +471,10 @@ These are listed so results are interpreted correctly:
   `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`) and BCD loads/stores, so `long double`
   functions built on them (musl's `expl`, `logl`, `powl`, `atan2l`...) stop
   with an `Unsupported` error. Unmasked x87/SSE exceptions stop the simulation
-  (signal delivery is not modelled). The decoder front end (uop cache,
-  macro-fusion) is simplified to fetch/decode width parameters.
+  (signal delivery is not modelled). The decoder front end (uop cache, legacy
+  decode limits) is simplified to fetch/decode width parameters; macro-fusion
+  of a flag-setting instruction with a conditional branch is modelled at
+  rename and commit.
 - **Linux emulation:** one single-threaded process per hardware thread (no
   `clone`/`fork`), signals are not delivered to handlers, and the file system
   is read-only (`--file`/`--mount`); time advances one nanosecond per retired

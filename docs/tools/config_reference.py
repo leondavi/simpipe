@@ -43,6 +43,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "ooo.decode_redirect_penalty": ("int", "Bubble when a direct branch misses in the BTB and is redirected at decode.", "0 to 4"),
     "ooo.mem_dep": ("enum", "Memory-dependence policy. `store_sets`: loads speculate and a store-set predictor learns violating pairs. `conservative`: loads wait for every older store address. `oracle`: loads wait only for truly aliasing stores.", "`store_sets`, `conservative`, `oracle`"),
     "ooo.store_forward_latency": ("int", "Store-to-load forwarding latency after address generation.", "1 to 6"),
+    "ooo.macro_fusion": ("bool", "x86: a single-micro-op flag-setting ALU instruction (cmp, test, add, sub, and, inc, dec) followed by a conditional branch on the flags uses one rename slot and one commit slot, as on Intel and AMD cores. No effect on RISC-V.", "`true`, `false`"),
     "ooo.fus": ("list", "Functional-unit pools; see the table below.", "see below"),
     # inorder
     "inorder.threads": ("int", "Hardware threads (fine-grained multithreading). Each thread runs a copy of the program.", "1 to 8"),
@@ -54,7 +55,9 @@ CPU: dict[str, tuple[str, str, str]] = {
     "inorder.issue_width": ("int", "Instructions issued per cycle (superscalar in-order when above 1).", "1 to 2"),
     "inorder.execute_stages": ("int", "Execute stages between issue and commit: the pipeline depth.", "3 to 8"),
     "inorder.forwarding": ("bool", "Bypass network: results usable after the functional-unit latency instead of at writeback.", "`true`, `false`"),
-    "inorder.thread_policy": ("enum", "Thread selection. `rr` round-robin, `event` keeps a thread while its next instruction is an event (load, branch, mul/div), `coarse` switches only on a stall, `icount` favours the thread with fewest instructions in flight.", "`rr`, `event`, `coarse`, `icount`"),
+    "inorder.thread_policy": ("enum", "Thread selection. `rr` round-robin, `event` keeps a thread while its next instruction is an event (load, branch, mul/div), `coarse` switches on a stall or when `switch_quantum` expires, `icount` favours the thread with fewest instructions in flight (ties go to the thread that issued last, so equal threads are not served round-robin).", "`rr`, `event`, `coarse`, `icount`"),
+    "inorder.switch_quantum": ("int", "`coarse` policy: cycles a thread may keep the core while another thread is ready. 0 = until it stalls, so a thread that never stalls monopolises the core.", "0, or 100 to 10000"),
+    "inorder.switch_penalty": ("int", "`coarse` policy: issue cycles lost on each thread switch (pipeline drain and refill).", "0 to 10"),
     "inorder.branch_prediction": ("bool", "Use the branch predictor; otherwise every taken branch flushes.", "`true`, `false`"),
     "inorder.branch_resolve_stage": ("int", "Cycles after issue at which branches resolve.", "1 to execute_stages"),
     "inorder.mispredict_penalty": ("int", "Extra cycles after a misprediction resolves.", "0 to 4"),
@@ -65,12 +68,15 @@ CPU: dict[str, tuple[str, str, str]] = {
     "bpred.history_bits": ("int", "Global history length in bits (gshare, tournament).", "8 to 20"),
     "bpred.btb_entries": ("int", "Branch-target-buffer entries.", "512 to 16384"),
     "bpred.btb_assoc": ("int", "BTB associativity.", "1 to 8"),
+    "bpred.btb_l0_entries": ("int", "Entries of a small fully associative level-0 BTB caching the most recent taken branches; its hits redirect fetch with no bubble. 0 = no level 0.", "0 to 128"),
+    "bpred.btb_bubble": ("int", "Fetch bubble cycles after a correctly predicted taken branch whose target comes from the main BTB (a level-0 miss). 0 = every BTB hit is bubble-free.", "0 to 3"),
     "bpred.ras_entries": ("int", "Return-address-stack entries.", "8 to 64"),
     "bpred.indirect_bits": ("int", "log2 of indirect-target predictor entries (path history).", "8 to 12"),
     "bpred.tage_tables": ("int", "TAGE: number of tagged tables.", "4 to 12"),
     "bpred.tage_table_bits": ("int", "TAGE: log2 entries per tagged table.", "9 to 12"),
     "bpred.tage_tag_bits": ("int", "TAGE: tag width in bits.", "8 to 12"),
     "bpred.tage_max_history": ("int", "TAGE: longest global history length (geometric series up to this).", "100 to 1000"),
+    "bpred.update_at": ("enum", "When the direction and indirect-target tables learn a branch's outcome: `commit` (when the branch commits, using the history its prediction saw; in-order cores train when the branch resolves) or `fetch` (at once, an idealisation). The return stack, BTB and histories are always updated at prediction.", "`fetch`, `commit`"),
     # mem
     "mem.perfect": ("bool", "Every access hits with L1 latency. Isolates the core from the memory system.", "`true`, `false`"),
     "mem.l1i": ("cache", "Level-1 instruction cache.", "see cache table"),
@@ -271,13 +277,18 @@ def config_tables(data: Path) -> str:
     # functional units
     rows = []
     for pool in tree["ooo"]["fus"]:
-        ops = ", ".join(f"{o['class']} {o['latency']}{'' if o['pipelined'] else ' (blocking)'}" for o in pool["ops"])
+        def _op(o: dict[str, Any]) -> str:
+            if o.get("interval"):
+                return f"{o['class']} {o['latency']} (one every {o['interval']})"
+            return f"{o['class']} {o['latency']}{'' if o['pipelined'] else ' (blocking)'}"
+        ops = ", ".join(_op(o) for o in pool["ops"])
         rows.append([f"<code>{pool['name']}</code>", str(pool["count"]), html.escape(ops)])
     out.append(_section("Functional units: ooo.fus and inorder.fus", "ref-fus",
                         "A list of pools. Each pool has a <code>name</code>, a <code>count</code> of units and the "
                         "operation classes it serves with their latency in cycles. Pipelined units accept a new operation every cycle; "
-                        "blocking units are busy for the whole latency. Index pools by position, for example <code>-s ooo.fus.1.count=2</code> "
-                        "adds a second multiply/divide unit."))
+                        "blocking units are busy for the whole latency, or for <code>interval</code> cycles when it is set (partially pipelined "
+                        "units such as dividers). Integer and FP division have their own pools, so a divide does not block the multiplier "
+                        "or the FP adders. Index pools by position, for example <code>-s ooo.fus.1.count=2</code> adds a second multiplier."))
     out.append(_table("ooo.fus in ooo-medium", rows, ["Pool", "Count", "Operation classes and latency (cycles)"]))
     return "\n".join(out)
 

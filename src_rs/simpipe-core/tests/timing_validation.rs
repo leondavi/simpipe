@@ -4,8 +4,8 @@
 //! derived by hand from the configuration (latencies, widths, policies).
 //! These tests pin the models to those first-principles numbers.
 
-use simpipe_core::bpred::DirKind;
-use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig};
+use simpipe_core::bpred::{DirKind, UpdateAt};
+use simpipe_core::config::{preset, CoreModel, MemDepPolicy, SimConfig, ThreadPolicy};
 use simpipe_core::isa::riscv::asm::assemble;
 use simpipe_core::isa::riscv::RiscvFrontend;
 use simpipe_core::isa::{run_functional, Frontend};
@@ -468,8 +468,22 @@ _start:
         ("store buffer overlap", SB_OVERLAP),
         ("violations", &violations()),
     ] {
-        for p in ["ooo-medium", "inorder-dual"] {
-            let cfg = preset(p).unwrap();
+        // Two coarse-grained threads exercise the switch quantum and penalty.
+        let mut coarse = preset("inorder-dual").unwrap();
+        coarse.inorder.threads = 2;
+        coarse.inorder.thread_policy = ThreadPolicy::Coarse;
+        coarse.inorder.switch_quantum = 50;
+        coarse.inorder.switch_penalty = 3;
+        let mut commit = preset("ooo-small").unwrap();
+        commit.bpred.update_at = UpdateAt::Commit;
+        let configs = [
+            ("ooo-medium", preset("ooo-medium").unwrap()),
+            ("ooo-large", preset("ooo-large").unwrap()),
+            ("ooo-small commit-time training", commit),
+            ("inorder-dual", preset("inorder-dual").unwrap()),
+            ("inorder-dual coarse MT", coarse),
+        ];
+        for (p, cfg) in configs {
             let skip = run(cfg.clone(), src);
             let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
             while sim.step(1).unwrap() {}
@@ -1034,7 +1048,10 @@ fn inorder_store_buffer_forwards_covering_loads() {
     let setup = "  li s1, 0x40000000\n  li s2, 4096";
     let n = 400u64;
     for name in ["inorder-scalar", "inorder-dual"] {
-        let cfg = preset(name).unwrap();
+        let mut cfg = preset(name).unwrap();
+        // Without the stride prefetcher, whose timeliness on the page-stride
+        // loads depends on the pipeline's phase, every load really misses.
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
         let l2u = 1.0 + cfg.mem.l1d.hit_latency as f64;
         // Each store misses to DRAM (a new page every iteration).
         let full = run(
@@ -1256,4 +1273,146 @@ fn ooo_preset_load_to_use_latency() {
         let per_load = (c(3000) - c(1000)) as f64 / (2000.0 * 8.0);
         assert!((per_load - want).abs() < 0.05, "{name}: load-to-use {per_load} cycles, expected {want}");
     }
+}
+
+/// A loop of `n` direct jumps, each in its own 8-byte slot (n + 1 taken
+/// branches per iteration with the back-edge).
+fn jump_chain(n: usize, iters: u32) -> String {
+    // The counter update leads, so no instruction waits on its neighbour.
+    let mut s = format!(".text\n_start:\n  li t6, {iters}\nloop:\n  addi t6, t6, -1\n");
+    for i in 0..n {
+        s.push_str(&format!("  j k{i}\n  .word 0\nk{i}:\n"));
+    }
+    s + "  bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n"
+}
+
+/// Two-level BTB timing: taken branches that fit the level-0 BTB follow one
+/// per cycle; beyond its capacity (LRU, cyclic access) every taken branch
+/// waits `btb_bubble` extra cycles. `ideal` never pays a bubble.
+#[test]
+fn level0_btb_capacity_and_main_btb_bubble() {
+    for (model, base) in [("ooo", "ooo-medium"), ("inorder", "inorder-dual")] {
+        for bubble in [1u32, 2] {
+            let mut cfg = perfect(base);
+            cfg.bpred.btb_l0_entries = 16;
+            cfg.bpred.btb_bubble = bubble;
+            let per_taken = |n: usize| {
+                let c = |it| run(cfg.clone(), &jump_chain(n, it)).cycles as f64;
+                (c(600) - c(200)) / 400.0 / (n + 1) as f64
+            };
+            let fits = per_taken(8);
+            let spills = per_taken(64);
+            assert!((fits - 1.0).abs() < 0.05, "{model} bubble {bubble}: {fits} cycles per taken branch within L0");
+            let want = 1.0 + bubble as f64;
+            assert!(
+                (spills - want).abs() < 0.05,
+                "{model} bubble {bubble}: {spills} cycles per taken branch beyond L0"
+            );
+        }
+    }
+    let st = run(preset("ideal").unwrap(), &jump_chain(300, 20));
+    assert_eq!(st.cores[0].bpred.btb_bubbles, 0, "ideal has no BTB bubbles");
+}
+
+/// Minimum misprediction cost: with a static not-taken predictor every taken
+/// branch mispredicts, and the loop `beq x0, x0` + `addi` + `bnez` takes
+/// 2 * P + 1 cycles per iteration, P being the cycles from fetching a
+/// mispredicted branch to fetching its correct successor (the `bnez` waits
+/// one cycle for the `addi`). P is pinned to each preset's core class:
+/// Silvermont 10 (LLVM scheduling model), Cortex-A76 11 (Arm), Golden Cove
+/// 17 (Intel, best case), and for in-order cores P - 1 lost fetch cycles:
+/// 2 for a classic 5-stage pipeline resolving in EX, 6 for the
+/// Cortex-A55 / SiFive U74 class (A55 8 in LLVM's model; U74 4 to 6 in its
+/// manual).
+#[test]
+fn mispredict_cost_matches_core_class() {
+    let src = |iters| looped("  beq x0, x0, 1f\n1:\n", iters, "");
+    for (name, want) in
+        [("ooo-small", 10.0), ("ooo-medium", 11.0), ("ooo-large", 17.0), ("inorder-scalar", 3.0), ("inorder-dual", 7.0)]
+    {
+        let mut cfg = perfect(name);
+        cfg.bpred.kind = DirKind::StaticNotTaken;
+        let c = |it| run(cfg.clone(), &src(it)).cycles as f64;
+        let period = ((c(3000) - c(1000)) / 2000.0 - 1.0) / 2.0;
+        let model = match cfg.model {
+            CoreModel::Ooo => cfg.ooo.frontend_latency + cfg.ooo.mispredict_penalty + 2,
+            CoreModel::InOrder => {
+                cfg.inorder.fetch_delay + cfg.inorder.branch_resolve_stage + cfg.inorder.mispredict_penalty + 1
+            }
+        } as f64;
+        assert!((period - model).abs() < 0.01, "{name}: mispredict period {period}, parameters give {model}");
+        assert!((period - want).abs() < 0.01, "{name}: mispredict period {period}, core class {want}");
+    }
+}
+
+/// One iterative divider per core, separate from the multiplier: a loop of
+/// one independent divide and eight multiplies runs at the divider's issue
+/// interval (18 cycles on ooo-medium, 10 on ooo-large's Golden Cove-class
+/// divider), not divide + multiplies back to back. The same holds for FP
+/// division next to FP adds.
+#[test]
+fn dividers_do_not_block_multipliers() {
+    let setup = "  li x5, 1000\n  li x6, 7";
+    let muls: String = (0..8).map(|i| format!("  mul x{}, x5, x6\n", 10 + i)).collect();
+    let fadds: String = (0..8).map(|i| format!("  fadd.d f{}, f1, f2\n", 10 + i)).collect();
+    for (name, int_ii, fp_ii) in [("ooo-medium", 18.0, 12.0), ("ooo-large", 10.0, 4.0), ("inorder-dual", 18.0, 12.0)] {
+        let per_iter = |body: &str| {
+            let c = |n| run(perfect(name), &looped(body, n, setup)).cycles as f64;
+            (c(600) - c(200)) / 400.0
+        };
+        let d = per_iter(&format!("  div x7, x5, x6\n{muls}"));
+        assert!((d - int_ii).abs() < 0.05, "{name}: divide + 8 multiplies take {d} cycles per iteration");
+        let f = per_iter(&format!("  fdiv.d f7, f1, f2\n{fadds}"));
+        assert!((f - fp_ii).abs() < 0.05, "{name}: FP divide + 8 adds take {f} cycles per iteration");
+    }
+}
+
+/// COARSE multithreading: a thread that never stalls kept the core until it
+/// finished. With a switch quantum the threads share it, and each switch
+/// costs `switch_penalty` issue cycles.
+#[test]
+fn coarse_threads_share_the_core_with_a_quantum() {
+    let body: String = (0..8).map(|i| format!("  addi x{}, x{}, 1\n", 5 + i, 5 + i)).collect();
+    let src = looped(&body, 20_000, "");
+    let insts = |quantum: u32, penalty: u32| {
+        let mut cfg = perfect("inorder-dual");
+        cfg.inorder.threads = 2;
+        cfg.inorder.thread_policy = ThreadPolicy::Coarse;
+        cfg.inorder.switch_quantum = quantum;
+        cfg.inorder.switch_penalty = penalty;
+        cfg.sim.max_cycles = 20_000;
+        let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap();
+        let st = sim.run().unwrap();
+        st.cores[0].threads.iter().map(|t| t.insts as f64).collect::<Vec<_>>()
+    };
+    let hog = insts(0, 0);
+    assert!(hog[1] < 0.01 * hog[0], "without a quantum thread 0 monopolises the core: {hog:?}");
+    let fair = insts(200, 0);
+    assert!((fair[0] - fair[1]).abs() < 0.02 * fair[0], "quantum 200 shares the core: {fair:?}");
+    // About one switch per 200 cycles, 3 cycles each: ~1.5% fewer instructions.
+    let paid = insts(200, 3);
+    let loss = 1.0 - (paid[0] + paid[1]) / (fair[0] + fair[1]);
+    assert!(loss > 0.01 && loss < 0.02, "switch penalty costs {loss}");
+}
+
+/// x86 macro-fusion: `dec ecx; jnz` renames and retires as one micro-op.
+/// A rename-bound loop of 12 `inc` + `dec` + `jnz` (14 micro-ops) on a
+/// 4-wide renamer takes 13 / 4 cycles per iteration with fusion and 14 / 4
+/// without (2000 iterations).
+#[test]
+fn x86_macro_fusion_saves_a_rename_slot() {
+    let per_iter = |fusion: bool| {
+        let mut cfg = preset("ooo-large").unwrap();
+        cfg.mem.perfect = true;
+        cfg.ooo.rename_width = 4;
+        cfg.ooo.fus[0].count = 8;
+        cfg.ooo.macro_fusion = fusion;
+        let st = run_x86(cfg, X86_INC);
+        (st.cycles as f64, st.cores[0].uops)
+    };
+    let (on, uops_on) = per_iter(true);
+    let (off, uops_off) = per_iter(false);
+    assert_eq!(uops_on, uops_off, "fusion changes slots, not micro-ops");
+    assert!((on / 2000.0 - 3.25).abs() < 0.05, "fused: {} cycles per iteration", on / 2000.0);
+    assert!((off / 2000.0 - 3.5).abs() < 0.05, "unfused: {} cycles per iteration", off / 2000.0);
 }

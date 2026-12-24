@@ -20,10 +20,11 @@
     "store_drain_width": 1,
     "int_phys_regs": 180,
     "fp_phys_regs": 160,
-    "mispredict_penalty": 3,
+    "mispredict_penalty": 4,
     "decode_redirect_penalty": 2,
     "mem_dep": "store_sets",
     "store_forward_latency": 4,
+    "macro_fusion": true,
     "fus": [
       {
         "name": "alu",
@@ -32,38 +33,38 @@
           {
             "class": "int_alu",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "branch",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "jump",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "nop",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
       {
-        "name": "muldiv",
+        "name": "mul",
         "count": 1,
         "ops": [
           {
             "class": "int_mul",
             "latency": 3,
-            "pipelined": true
-          },
-          {
-            "class": "int_div",
-            "latency": 18,
-            "pipelined": false
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -74,47 +75,44 @@
           {
             "class": "fp_add",
             "latency": 3,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_mul",
             "latency": 4,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_fma",
             "latency": 4,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_cvt",
             "latency": 3,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_misc",
             "latency": 2,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "simd_alu",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "simd_mul",
             "latency": 4,
-            "pipelined": true
-          },
-          {
-            "class": "fp_div",
-            "latency": 12,
-            "pipelined": false
-          },
-          {
-            "class": "fp_sqrt",
-            "latency": 16,
-            "pipelined": false
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -125,12 +123,14 @@
           {
             "class": "load",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "atomic",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -141,7 +141,8 @@
           {
             "class": "store",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -152,12 +153,44 @@
           {
             "class": "system",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fence",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "div",
+        "count": 1,
+        "ops": [
+          {
+            "class": "int_div",
+            "latency": 18,
+            "pipelined": false,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "fpdiv",
+        "count": 1,
+        "ops": [
+          {
+            "class": "fp_div",
+            "latency": 12,
+            "pipelined": false,
+            "interval": 0
+          },
+          {
+            "class": "fp_sqrt",
+            "latency": 16,
+            "pipelined": false,
+            "interval": 0
           }
         ]
       }
@@ -173,9 +206,11 @@
     "execute_stages": 5,
     "forwarding": true,
     "thread_policy": "rr",
+    "switch_quantum": 0,
+    "switch_penalty": 0,
     "branch_prediction": true,
-    "branch_resolve_stage": 2,
-    "mispredict_penalty": 1,
+    "branch_resolve_stage": 3,
+    "mispredict_penalty": 3,
     "store_buffer": 8,
     "fus": [
       {
@@ -185,38 +220,38 @@
           {
             "class": "int_alu",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "branch",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "jump",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "nop",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
       {
-        "name": "muldiv",
+        "name": "mul",
         "count": 1,
         "ops": [
           {
             "class": "int_mul",
             "latency": 3,
-            "pipelined": true
-          },
-          {
-            "class": "int_div",
-            "latency": 18,
-            "pipelined": false
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -227,47 +262,44 @@
           {
             "class": "fp_add",
             "latency": 3,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_mul",
             "latency": 4,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_fma",
             "latency": 4,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_cvt",
             "latency": 3,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fp_misc",
             "latency": 2,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "simd_alu",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "simd_mul",
             "latency": 4,
-            "pipelined": true
-          },
-          {
-            "class": "fp_div",
-            "latency": 12,
-            "pipelined": false
-          },
-          {
-            "class": "fp_sqrt",
-            "latency": 16,
-            "pipelined": false
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -278,12 +310,14 @@
           {
             "class": "load",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "atomic",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -294,7 +328,8 @@
           {
             "class": "store",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -305,12 +340,44 @@
           {
             "class": "system",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
           },
           {
             "class": "fence",
             "latency": 1,
-            "pipelined": true
+            "pipelined": true,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "div",
+        "count": 1,
+        "ops": [
+          {
+            "class": "int_div",
+            "latency": 18,
+            "pipelined": false,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "fpdiv",
+        "count": 1,
+        "ops": [
+          {
+            "class": "fp_div",
+            "latency": 12,
+            "pipelined": false,
+            "interval": 0
+          },
+          {
+            "class": "fp_sqrt",
+            "latency": 16,
+            "pipelined": false,
+            "interval": 0
           }
         ]
       }
@@ -322,12 +389,15 @@
     "history_bits": 16,
     "btb_entries": 4096,
     "btb_assoc": 4,
+    "btb_l0_entries": 48,
+    "btb_bubble": 2,
     "ras_entries": 32,
     "indirect_bits": 10,
     "tage_tables": 7,
     "tage_table_bits": 10,
     "tage_tag_bits": 10,
-    "tage_max_history": 200
+    "tage_max_history": 200,
+    "update_at": "commit"
   },
   "mem": {
     "perfect": false,

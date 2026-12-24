@@ -489,8 +489,8 @@ impl Simulation {
                 }
                 Core::InOrder(c) => c.warm_parts(),
             };
-            for th in threads {
-                warm_thread(th, bp, ports, &mut self.mem, n, &mut clock)?;
+            for (i, th) in threads.into_iter().enumerate() {
+                warm_thread(th, i, bp, ports, &mut self.mem, n, &mut clock)?;
             }
             bp.stats = Default::default();
         }
@@ -724,10 +724,10 @@ impl Simulation {
                     Core::InOrder(c) => c.warm_parts(),
                 };
                 let bp_stats = bp.stats.clone();
-                for th in threads {
+                for (i, th) in threads.into_iter().enumerate() {
                     let p = th.pulled();
                     th.set_limit(p + warm);
-                    warm_thread(th, bp, ports, &mut self.mem, warm, &mut clock)?;
+                    warm_thread(th, i, bp, ports, &mut self.mem, warm, &mut clock)?;
                 }
                 bp.stats = bp_stats;
             }
@@ -956,8 +956,10 @@ fn trace_sha256(path: &str, prefix: &str) -> String {
     sha256_hex(&all)
 }
 
+/// Functional warming of one hardware thread (`hw` = its index in the core).
 fn warm_thread(
     th: &mut ThreadCtx,
+    hw: usize,
     bp: &mut BranchUnit,
     ports: CoreMemPorts,
     mem: &mut MemSystem,
@@ -977,10 +979,7 @@ fn warm_thread(
         }
         if let Some(b) = u.branch {
             if u.class.is_ctrl() {
-                bp.predict_and_train(u.pc, &b);
-                if b.kind.is_call() {
-                    bp.set_call_return(u.pc + u.inst_bytes as u64);
-                }
+                bp.warm(hw, u.pc, u.pc + u.inst_bytes as u64, &b);
             }
         }
         if let Some(m) = u.mem {

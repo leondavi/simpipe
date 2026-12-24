@@ -58,6 +58,10 @@ pub struct InOrderCore {
     store_buf: VecDeque<(Cycle, MemInfo)>,
     fetch_rr: usize,
     cur: usize,
+    /// COARSE: cycle at which `cur` became the issuing thread.
+    cur_since: Cycle,
+    /// COARSE: no thread issues before this cycle (thread-switch penalty).
+    switch_until: Cycle,
     next_id: u64,
     pub pipeview: PipeView,
     pub stats: CoreStats,
@@ -124,6 +128,8 @@ impl InOrderCore {
             threads: hw,
             fetch_rr: 0,
             cur: 0,
+            cur_since: 0,
+            switch_until: 0,
             next_id: 0,
             pipeview: PipeView::new(pipeview_cap),
             stats: CoreStats { core: core_id, model: "inorder".into(), ..Default::default() },
@@ -201,12 +207,12 @@ impl InOrderCore {
         let mut ready = std::mem::take(&mut self.ready_scratch);
         ready.clear();
         ready.extend((0..n).map(|t| self.head_ready(t, now)));
-        let pick = self.pick_thread(&ready);
+        let pick = self.pick_thread(&ready, now);
         self.ready_scratch = ready;
         pick
     }
 
-    fn pick_thread(&mut self, ready: &[bool]) -> Option<usize> {
+    fn pick_thread(&mut self, ready: &[bool], now: Cycle) -> Option<usize> {
         let n = ready.len();
         if !ready.iter().any(|&r| r) {
             return None;
@@ -224,23 +230,43 @@ impl InOrderCore {
                 }
             }
             ThreadPolicy::Coarse => {
-                if ready[self.cur] {
-                    Some(self.cur)
-                } else {
-                    rr_from(self.cur)
+                // Switch when the current thread stalls, or when its quantum
+                // has expired and another thread is ready.
+                let q = self.cfg.switch_quantum as u64;
+                let expired = q > 0 && now >= self.cur_since + q;
+                match rr_from(self.cur) {
+                    Some(o) if !ready[self.cur] || (expired && o != self.cur) => Some(o),
+                    _ if ready[self.cur] => Some(self.cur),
+                    other => other,
                 }
             }
+            // Fewest instructions in flight. Ties favour the thread that
+            // issued last, then the threads after it in order: with equal
+            // counts ICOUNT keeps issuing from one thread, like COARSE.
             ThreadPolicy::Icount => (0..n)
                 .filter(|&t| ready[t])
                 .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur) % n)),
         };
         if let Some(p) = pick {
+            if p != self.cur && self.cfg.thread_policy == ThreadPolicy::Coarse {
+                // A thread switch drains the pipeline: the new thread issues
+                // `switch_penalty` cycles later.
+                self.cur = p;
+                self.cur_since = now + self.cfg.switch_penalty as u64;
+                if self.cfg.switch_penalty > 0 {
+                    self.switch_until = self.cur_since;
+                    return None;
+                }
+            }
             self.cur = p;
         }
         pick
     }
 
     fn issue(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        if now < self.switch_until {
+            return 0;
+        }
         let Some(t) = self.select_thread(now) else { return 0 };
         let mut issued = 0;
         let stages = self.cfg.execute_stages.max(1) as u64;
@@ -288,6 +314,11 @@ impl InOrderCore {
             for d in u.dst_iter() {
                 th.sb[d as usize] = avail;
                 th.sb_load[d as usize] = u.is_load();
+            }
+            if self.cfg.branch_prediction && u.branch.is_some() && u.class.is_ctrl() {
+                // With `update_at = commit` the predictor learns the outcome
+                // when the branch resolves (in-order issue is program order).
+                self.bpred.commit(t, u.pc);
             }
             if f.mispredicted {
                 let resolve = now + self.cfg.branch_resolve_stage as u64;
@@ -390,12 +421,9 @@ impl InOrderCore {
                 let mut mispredicted = false;
                 if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
-                        let o = if self.cfg.branch_prediction {
-                            let o = self.bpred.predict_and_train(u.pc, &b);
-                            if b.kind.is_call() {
-                                self.bpred.set_call_return(u.pc + u.inst_bytes as u64);
-                            }
-                            o
+                        let (o, bubble) = if self.cfg.branch_prediction {
+                            let p = self.bpred.predict(t, u.pc, u.pc + u.inst_bytes as u64, &b);
+                            (p.outcome, p.bubble)
                         } else {
                             self.bpred.stats.branches += 1;
                             if b.kind == BranchKind::Cond {
@@ -406,9 +434,9 @@ impl InOrderCore {
                                 if b.kind == BranchKind::Cond {
                                     self.bpred.stats.cond_mispredicts += 1;
                                 }
-                                Outcome::Mispredict
+                                (Outcome::Mispredict, 0)
                             } else {
-                                Outcome::Correct
+                                (Outcome::Correct, 0)
                             }
                         };
                         match o {
@@ -418,12 +446,17 @@ impl InOrderCore {
                                 stop = true;
                             }
                             Outcome::DecodeRedirect => {
-                                th.fetch_stall_until = ready + 1;
+                                // Redirected at decode: a frontend bubble,
+                                // not a misprediction.
+                                th.fetch_busy_until = th.fetch_busy_until.max(ready + 1);
                                 stop = true;
                             }
                             Outcome::Correct => {
                                 if b.taken {
                                     stop = true;
+                                    // Target from the main BTB: the next
+                                    // fetch starts `bubble` cycles late.
+                                    th.fetch_busy_until = th.fetch_busy_until.max(now + 1 + bubble as u64);
                                 }
                             }
                         }
@@ -543,6 +576,9 @@ impl InOrderCore {
 
     pub fn next_event(&self, now: Cycle) -> Cycle {
         let mut t = Cycle::MAX;
+        if self.switch_until > now {
+            t = self.switch_until;
+        }
         for th in &self.threads {
             for c in [th.fetch_busy_until, th.fetch_stall_until] {
                 if c > now {

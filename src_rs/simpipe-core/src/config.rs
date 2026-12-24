@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::bpred::{BpredConfig, DirKind};
+use crate::bpred::{BpredConfig, DirKind, UpdateAt};
 use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement};
 use crate::types::{OpClass, SimError, SimResult};
 
@@ -25,6 +25,11 @@ pub struct FuOp {
     /// Fully pipelined (one new op per cycle per unit) or blocking.
     #[serde(default = "yes")]
     pub pipelined: bool,
+    /// Cycles before the unit accepts another operation of this class, for
+    /// partially pipelined units such as radix-16 dividers. 0 = 1 cycle if
+    /// `pipelined`, else the whole latency.
+    #[serde(default)]
+    pub interval: u32,
 }
 
 fn yes() -> bool {
@@ -39,18 +44,25 @@ pub struct FuPool {
 }
 
 fn fu(class: OpClass, latency: u32) -> FuOp {
-    FuOp { class, latency, pipelined: true }
+    FuOp { class, latency, pipelined: true, interval: 0 }
 }
 fn fu_np(class: OpClass, latency: u32) -> FuOp {
-    FuOp { class, latency, pipelined: false }
+    FuOp { class, latency, pipelined: false, interval: 0 }
 }
 
 /// Default functional units, scaled by core width.
+///
+/// Integer and floating-point division (and square root) run on one
+/// iterative divider each, separate from the pipelined multipliers and FP
+/// units, as on Cortex-A76 (a divide blocks only later divides: Arm's
+/// Software Optimization Guide) and Golden Cove (one divider per port 1 /
+/// port 0). The dividers are listed last so the indices of the other pools
+/// (`ooo.fus.N`) stay stable.
 pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> Vec<FuPool> {
     use OpClass::*;
     vec![
         FuPool { name: "alu".into(), count: alus, ops: vec![fu(IntAlu, 1), fu(Branch, 1), fu(Jump, 1), fu(Nop, 1)] },
-        FuPool { name: "muldiv".into(), count: muls, ops: vec![fu(IntMul, 3), fu_np(IntDiv, 18)] },
+        FuPool { name: "mul".into(), count: muls, ops: vec![fu(IntMul, 3)] },
         FuPool {
             name: "fpu".into(),
             count: fpus,
@@ -62,13 +74,13 @@ pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> 
                 fu(FpMisc, 2),
                 fu(SimdAlu, 1),
                 fu(SimdMul, 4),
-                fu_np(FpDiv, 12),
-                fu_np(FpSqrt, 16),
             ],
         },
         FuPool { name: "load".into(), count: loads, ops: vec![fu(Load, 1), fu(Atomic, 1)] },
         FuPool { name: "store".into(), count: stores, ops: vec![fu(Store, 1)] },
         FuPool { name: "system".into(), count: 1, ops: vec![fu(System, 1), fu(Fence, 1)] },
+        FuPool { name: "div".into(), count: 1, ops: vec![fu_np(IntDiv, 18)] },
+        FuPool { name: "fpdiv".into(), count: 1, ops: vec![fu_np(FpDiv, 12), fu_np(FpSqrt, 16)] },
     ]
 }
 
@@ -114,6 +126,9 @@ pub struct OooConfig {
     pub decode_redirect_penalty: u32,
     pub mem_dep: MemDepPolicy,
     pub store_forward_latency: u32,
+    /// x86: fuse a flag-setting ALU instruction with the conditional branch
+    /// that follows it into one rename and commit slot.
+    pub macro_fusion: bool,
     pub fus: Vec<FuPool>,
 }
 
@@ -136,12 +151,16 @@ impl Default for OooConfig {
             store_drain_width: 1,
             int_phys_regs: 180,
             fp_phys_regs: 160,
-            mispredict_penalty: 3,
+            // With the 5-stage frontend, a mispredicted branch's successor
+            // is fetched 11 cycles after the branch (Cortex-A76: 11 cycles,
+            // Arm; LLVM's Neoverse N1 model, copied from the A76, uses 11).
+            mispredict_penalty: 4,
             decode_redirect_penalty: 2,
             mem_dep: MemDepPolicy::StoreSets,
             // Store-to-load forwarding latency after address generation; about
             // the L1D hit latency, as on contemporary cores.
             store_forward_latency: 4,
+            macro_fusion: true,
             fus: default_fus(4, 1, 2, 2, 1),
         }
     }
@@ -156,9 +175,11 @@ pub enum ThreadPolicy {
     /// is an event instruction (load, branch, mul/div), so events issue
     /// back-to-back (classic simpipe EVENT policy, as in v1 `Issue.py`).
     Event,
-    /// Coarse-grained: switch only when the current thread stalls.
+    /// Coarse-grained: switch when the current thread stalls or its
+    /// `switch_quantum` expires; a switch costs `switch_penalty` cycles.
     Coarse,
     /// ICOUNT: favour the thread with the fewest instructions in flight.
+    /// Ties go to the thread that issued last (not round-robin).
     Icount,
 }
 
@@ -184,6 +205,11 @@ pub struct InOrderConfig {
     /// Bypass network: results usable after FU latency rather than at writeback.
     pub forwarding: bool,
     pub thread_policy: ThreadPolicy,
+    /// COARSE: cycles a thread may keep the core while others are ready
+    /// (0 = until it stalls).
+    pub switch_quantum: u32,
+    /// COARSE: issue cycles lost on a thread switch (pipeline drain).
+    pub switch_penalty: u32,
     /// Use the branch predictor; otherwise every taken branch flushes.
     pub branch_prediction: bool,
     /// Stage (cycles after issue) at which branches resolve.
@@ -207,6 +233,8 @@ impl Default for InOrderConfig {
             execute_stages: 4,
             forwarding: true,
             thread_policy: ThreadPolicy::Rr,
+            switch_quantum: 0,
+            switch_penalty: 0,
             branch_prediction: true,
             branch_resolve_stage: 2,
             mispredict_penalty: 1,
@@ -398,12 +426,18 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             // store-to-load forwarding is no slower than an L1D hit.
             c.mem.l1d.hit_latency = 3;
             c.ooo.store_forward_latency = 3;
+            // Cortex-A76 BTBs: a 16-entry nanoBTB redirects with no bubble;
+            // the 64-entry microBTB and 6K-entry main BTB are slower (AnandTech,
+            // "Arm's Cortex-A76 CPU Unveiled", 2018). One bubble models both.
+            c.bpred.btb_l0_entries = 16;
+            c.bpred.btb_bubble = 1;
         }
         "ooo-small" => {
             c.ooo = OooConfig {
                 fetch_width: 2,
                 fetch_block_bytes: 16,
                 fetch_buffer: 16,
+                // 4 + 4 + 2 = 10-cycle mispredict loop (Silvermont: 10, LLVM).
                 frontend_latency: 4,
                 rename_width: 2,
                 issue_width: 3,
@@ -419,6 +453,12 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 ..OooConfig::default()
             };
             c.bpred.kind = DirKind::Gshare;
+            // Efficiency-class BTBs: 32 entries with zero-bubble taken
+            // branches, then one taken branch every three cycles (SiFive P550,
+            // Chips and Cheese 2025; Cortex-A55 behaves alike beyond its
+            // 48-entry micro-BTB).
+            c.bpred.btb_l0_entries = 32;
+            c.bpred.btb_bubble = 2;
             c.mem.l2.as_mut().unwrap().size_kb = 256;
             c.mem.l3 = None;
         }
@@ -428,7 +468,12 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_block_bytes: 64,
                 max_taken_per_cycle: 2,
                 fetch_buffer: 64,
-                frontend_latency: 6,
+                // Deep x86-class frontend (fetch, predecode, decode, micro-op
+                // queue, allocate): with a 5-cycle redirect the successor of a
+                // mispredicted branch is fetched 17 cycles later (Golden Cove
+                // best case per Intel, AnandTech 2021).
+                frontend_latency: 10,
+                mispredict_penalty: 5,
                 rename_width: 6,
                 issue_width: 10,
                 commit_width: 8,
@@ -443,12 +488,30 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(5, 2, 4, 3, 2),
                 ..OooConfig::default()
             };
+            // Golden Cove-class dividers (uops.info, Alder Lake-P): 64-bit
+            // DIV latency 14 to 18, one every 10 cycles; DIVSD latency 13, one
+            // every 4 cycles; SQRTSD latency 13, one every 4.5 cycles.
+            for p in c.ooo.fus.iter_mut() {
+                for op in p.ops.iter_mut() {
+                    (op.latency, op.interval) = match op.class {
+                        OpClass::IntDiv => (16, 10),
+                        OpClass::FpDiv => (13, 4),
+                        OpClass::FpSqrt => (13, 5),
+                        _ => (op.latency, op.interval),
+                    };
+                }
+            }
             c.mem.l1i.ports = 2;
             c.mem.l1i.size_kb = 64;
             c.bpred.tage_tables = 10;
             c.bpred.tage_table_bits = 11;
             c.bpred.tage_max_history = 640;
             c.bpred.btb_entries = 8192;
+            // Golden Cove handles about 128 taken branches back to back; a
+            // miss there that hits the next BTB level costs one cycle
+            // (Chips and Cheese, "Popping the Hood on Golden Cove", 2021).
+            c.bpred.btb_l0_entries = 128;
+            c.bpred.btb_bubble = 1;
             c.mem.l1d.size_kb = 48;
             c.mem.l1d.assoc = 12;
             // Modern big-core class: 5-cycle load-to-use (1 AGU cycle + 4-cycle L1D).
@@ -482,14 +545,22 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(16, 8, 8, 8, 8),
                 ..OooConfig::default()
             };
+            // As many dividers as multipliers and FP units (limit study).
+            for p in c.ooo.fus.iter_mut().filter(|p| p.name.ends_with("div")) {
+                p.count = 8;
+            }
             c.mem.l1i.ports = 16;
             c.mem.l1d.ports = 16;
             c.bpred.kind = DirKind::Perfect;
+            // Indirect targets learn at once (no training delay).
+            c.bpred.update_at = UpdateAt::Fetch;
             c.mem.perfect = true;
         }
         "inorder-scalar" => {
             c.model = CoreModel::InOrder;
-            c.inorder = InOrderConfig { fetch_width: 1, ..InOrderConfig::default() };
+            // Branches resolve in EX and the target is fetched next: a
+            // 2-cycle misprediction bubble.
+            c.inorder = InOrderConfig { fetch_width: 1, branch_resolve_stage: 1, ..InOrderConfig::default() };
             // Classic 5-stage pipeline: address in EX, data in MEM, forwarded
             // to EX: a 2-cycle load-to-use (1 AGU cycle + 1-cycle L1D).
             c.mem.l1d.hit_latency = 1;
@@ -504,6 +575,10 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_queue: 16,
                 issue_width: 2,
                 execute_stages: 5,
+                // 6 lost fetch cycles per misprediction: SiFive U74 4 to 6
+                // (U74 manual, 3.2.6), Cortex-A55 8 (LLVM's A55 model).
+                branch_resolve_stage: 3,
+                mispredict_penalty: 3,
                 fus: default_fus(2, 1, 1, 1, 1),
                 ..InOrderConfig::default()
             };
@@ -511,6 +586,11 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             // (1 AGU cycle + 2-cycle L1D).
             c.mem.l1d.hit_latency = 2;
             c.bpred.kind = DirKind::Gshare;
+            // Cortex-A55: a 48-entry micro-BTB gives zero-bubble taken
+            // branches, others take 3 cycles (Chips and Cheese, "Arm's
+            // Cortex A55", 2024). The fetch queue hides most of these bubbles.
+            c.bpred.btb_l0_entries = 48;
+            c.bpred.btb_bubble = 2;
             c.mem.l3 = None;
         }
         "simpipe-mt" => {
@@ -525,6 +605,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 execute_stages: 4,
                 forwarding: false,
                 thread_policy: ThreadPolicy::Event,
+                switch_quantum: 0,
+                switch_penalty: 0,
                 branch_prediction: false,
                 branch_resolve_stage: 3,
                 mispredict_penalty: 0,
