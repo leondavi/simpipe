@@ -1466,3 +1466,28 @@ fn x86_macro_fusion_saves_a_rename_slot() {
     assert!((on / 2000.0 - 3.25).abs() < 0.05, "fused: {} cycles per iteration", on / 2000.0);
     assert!((off / 2000.0 - 3.5).abs() < 0.05, "unfused: {} cycles per iteration", off / 2000.0);
 }
+
+/// Top-down `retiring` counts rename slots, and a fused branch uses none:
+/// in a run stopped at `max_cycles` (micro-ops still in flight) it equals
+/// the committed micro-ops minus the committed fused branches. Fused
+/// branches were counted as slots when removing the in-flight micro-ops,
+/// so nothing was removed and the in-flight slots stayed `retiring`.
+#[test]
+fn x86_fused_branches_retire_no_topdown_slot() {
+    // Rename-bound, as in `x86_macro_fusion_saves_a_rename_slot`, so every
+    // `jnz` is in the fetch buffer when its `dec` renames and fuses with it.
+    let mut cfg = preset("ooo-large").unwrap();
+    cfg.mem.perfect = true;
+    cfg.ooo.rename_width = 4;
+    cfg.ooo.fus[0].count = 8;
+    cfg.sim.max_cycles = 3001;
+    let st = run_x86(cfg, X86_INC);
+    let c = &st.cores[0];
+    assert_eq!(st.stop_reason, "max_cycles reached");
+    assert!(c.avg_rob_occupancy > 4.0, "micro-ops in flight: {}", c.avg_rob_occupancy);
+    let fused = c.op_mix["branch"];
+    assert_eq!(c.topdown.retiring, c.uops - fused, "{:?}", c.topdown);
+    let td = &c.topdown;
+    let sum = td.retiring + td.bad_speculation + td.frontend_bound + td.backend_memory + td.backend_core;
+    assert_eq!(sum, td.slots);
+}

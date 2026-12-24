@@ -801,15 +801,7 @@ impl Simulation {
         for c in self.cores.iter_mut() {
             match c {
                 Core::Ooo(core) => {
-                    let mut cs = core.finalize(cycles);
-                    // Top-down counts a slot as retiring when its micro-op is
-                    // renamed; at a snapshot (a stop on --max-cycles, or a live
-                    // view) the micro-ops still in flight have not retired yet.
-                    // Count their slots as back-end bound until they commit.
-                    let in_flight = cs.topdown.retiring.saturating_sub(cs.uops);
-                    cs.topdown.retiring -= in_flight;
-                    cs.topdown.backend_core += in_flight;
-                    cores.push(cs);
+                    cores.push(core.finalize(cycles));
                     profile.extend(core.profile());
                 }
                 Core::InOrder(core) => {

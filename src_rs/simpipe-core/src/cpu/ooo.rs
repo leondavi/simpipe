@@ -270,6 +270,9 @@ pub struct OooCore {
     scratch: Vec<u64>,
     pub last_commit: Cycle,
     pub done: bool,
+    /// Committed branches that were renamed fused with the instruction
+    /// before them: they used no rename slot (top-down `retiring`).
+    fused_retired: u64,
 }
 
 impl OooCore {
@@ -337,6 +340,7 @@ impl OooCore {
             scratch: Vec::with_capacity(256),
             last_commit: 0,
             done: false,
+            fused_retired: 0,
             core_id,
             cfg,
             thread,
@@ -494,6 +498,9 @@ impl OooCore {
                 self.serialize_inflight -= 1;
             }
             self.stats.uops += 1;
+            if e.fused {
+                self.fused_retired += 1;
+            }
             if uop.last_uop {
                 self.stats.insts += 1;
             }
@@ -796,6 +803,8 @@ impl OooCore {
         let mut replay: Vec<MicroOp> = Vec::with_capacity((self.next_id - from_id) as usize + self.fetch_q.len());
         let mut flags: Vec<bool> = Vec::with_capacity(replay.capacity());
         let n = self.next_id - from_id;
+        // Rename slots of the squashed micro-ops (a fused branch used none).
+        let mut slots = n;
         for id in from_id..self.next_id {
             let e = self.rob[(id & self.mask) as usize].clone();
             if let Some(m) = e.uop.mem {
@@ -840,6 +849,9 @@ impl OooCore {
                     e.mem_lat,
                 );
             }
+            if e.fused {
+                slots -= 1;
+            }
             replay.push(e.uop);
             flags.push(e.mispredicted);
         }
@@ -853,8 +865,8 @@ impl OooCore {
         rf.extend(self.replay_flags.drain(..));
         self.replay_flags = rf;
         self.stats.squashed_uops += n;
-        self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(n);
-        self.stats.topdown.bad_speculation += n;
+        self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(slots);
+        self.stats.topdown.bad_speculation += slots;
         let heap = std::mem::take(&mut self.wake_heap);
         self.wake_heap = heap.into_iter().filter(|r| r.0 .1 < from_id).collect();
         self.wait_overflow.retain(|&(p, c)| p < from_id && c < from_id);
@@ -1369,6 +1381,14 @@ impl OooCore {
             s.cycles = cycles;
         }
         s.bpred = self.bpred.stats.clone();
+        // Top-down counts a slot as retiring when its micro-op is renamed;
+        // at a snapshot (a stop on --max-cycles, or a live view) the
+        // micro-ops still in flight have not retired yet. Count their slots
+        // as back-end bound until they commit.
+        let retired_slots = s.uops - self.fused_retired;
+        let in_flight = s.topdown.retiring.saturating_sub(retired_slots);
+        s.topdown.retiring -= in_flight;
+        s.topdown.backend_core += in_flight;
         s.op_mix = OpClass::ALL
             .iter()
             .filter(|c| self.op_mix[c.idx()] > 0)
