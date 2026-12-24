@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=simpipe
+GenericName=CPU/GPU Simulator
+Comment=Cycle-level CPU and GPU micro-architecture simulator
+Exec=simpipe-ui %f
+Icon=simpipe
+Terminal=false
+Categories=Development;Education;Science;ComputerScience;
+Keywords=simulator;cpu;gpu;pipeline;risc-v;x86;microarchitecture;
+StartupWMClass=simpipe

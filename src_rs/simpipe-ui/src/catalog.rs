@@ -144,20 +144,29 @@ fn gpu_info(stem: &str) -> &'static str {
     }
 }
 
-/// The repository root (directory containing `examples/`), searched upward
-/// from the current directory and the executable.
+/// The directory containing `examples/`: `SIMPIPE_HOME` if set, else searched
+/// upward from the current directory (a checkout) and from the executable,
+/// which also finds installed copies: `simpipe.app/Contents/Resources` in the
+/// macOS app bundle and `<prefix>/share/simpipe` next to `<prefix>/bin`.
 pub fn repo_root() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("SIMPIPE_HOME").map(PathBuf::from) {
+        if h.join("examples").is_dir() {
+            return Some(h);
+        }
+    }
     let mut starts = vec![];
     if let Ok(c) = std::env::current_dir() {
         starts.push(c);
     }
     if let Ok(e) = std::env::current_exe() {
-        starts.push(e);
+        starts.push(e.canonicalize().unwrap_or(e));
     }
     for s in starts {
         for a in s.ancestors().take(8) {
-            if a.join("examples").is_dir() {
-                return Some(a.to_path_buf());
+            for root in [a.to_path_buf(), a.join("Resources"), a.join("share").join("simpipe")] {
+                if root.join("examples").is_dir() {
+                    return Some(root);
+                }
             }
         }
     }

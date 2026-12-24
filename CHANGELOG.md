@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Installers
+- macOS: `simpipe-<version>-macos-universal.dmg` (drag `simpipe.app` into
+  Applications) and `simpipe-<version>-macos-universal.pkg` (installs the app
+  and links the CLI as `/usr/local/bin/simpipe`). One universal build for
+  Apple silicon and Intel, macOS 11 or newer, with the CLI and the examples
+  inside the app bundle. Signed ad hoc, not notarized.
+- Debian and Ubuntu: `simpipe_<version>-1_amd64.deb` and `_arm64.deb` install
+  `simpipe` and `simpipe-ui` into `/usr/bin`, the examples into
+  `/usr/share/simpipe/examples`, and a desktop entry with icons. Built on
+  Ubuntu 22.04; they install on Ubuntu 22.04 and newer and Debian 12 and newer.
+- `packaging/` holds the scripts (`macos/build.sh`, `linux/build-deb.sh`,
+  `linux/docker-build.sh`), and a Packages workflow builds and attaches the
+  installers to every version tag's release.
+- The GUI finds the examples in installed locations too (the app bundle's
+  `Contents/Resources` and `<prefix>/share/simpipe`), and `SIMPIPE_HOME`
+  points it at any folder that contains `examples/`.
+
 ## v0.1.2 (2026-12-24)
 
 ### Architecture view (GUI)

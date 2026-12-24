@@ -4,6 +4,10 @@ description: Install Rust, build simpipe, run a first benchmark, open the GUI an
 lede: From a fresh machine to your first top-down breakdown in about five minutes. You need Rust 1.82 or newer and, for the Python API, Python 3.9 or newer.
 ---
 
+:::note Installers
+To use the command-line tool and the desktop app without building anything, download an installer from the [latest release](https://github.com/leondavi/simpipe/releases/latest). On macOS (11 or newer, Apple silicon or Intel), the `.dmg` holds `simpipe.app` to drag into Applications, and the `.pkg` also installs the `simpipe` command in `/usr/local/bin`. The app is not notarized, so on first start Control-click it and choose **Open**. On Debian 12+ or Ubuntu 22.04+, install the `.deb` for your architecture with `sudo apt install ./simpipe_<version>-1_amd64.deb`; the examples are in `/usr/share/simpipe/examples`. Build from source, as below, for the Python API or the newest changes.
+:::
+
 ## 1. Install Rust
 
 simpipe is written in Rust. If you do not have it yet, install it with [rustup](https://rustup.rs), the official installer:

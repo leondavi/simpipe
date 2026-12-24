@@ -1,0 +1,108 @@
+#!/bin/sh
+# Build the Debian/Ubuntu package for simpipe on a Debian-based system:
+#
+#   dist/simpipe_<version>-1_<arch>.deb
+#
+# It installs the `simpipe` CLI and the `simpipe-ui` desktop app into
+# /usr/bin, the examples into /usr/share/simpipe/examples, and a desktop
+# entry with icons, so the app appears in the application menu.
+#
+# Usage: packaging/linux/build-deb.sh   (from anywhere in the checkout)
+# Needs: cargo, dpkg-dev, libgtk-3-dev, libxkbcommon-dev (build only).
+# To build for other systems from any machine with Docker, use
+# packaging/linux/docker-build.sh, which runs this in an Ubuntu 22.04
+# container so the package also installs on older releases.
+set -eu
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$ROOT"
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+ARCH=$(dpkg --print-architecture)
+TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target}
+OUT="$ROOT/dist"
+WORK="$TARGET_DIR/package-deb"
+PKG="$WORK/simpipe_${VERSION}-1_${ARCH}"
+
+echo "simpipe $VERSION ($ARCH): building"
+cargo build --release --locked -p simpipe-cli -p simpipe-ui
+
+rm -rf "$WORK"
+mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/simpipe" "$PKG/usr/share/applications" \
+    "$PKG/usr/share/doc/simpipe" "$OUT"
+install -m 0755 -s "$TARGET_DIR/release/simpipe" "$TARGET_DIR/release/simpipe-ui" "$PKG/usr/bin/"
+
+# The examples (bundled benchmarks, assembly, kernels, configs) as committed.
+if git rev-parse --git-dir >/dev/null 2>&1; then
+    git archive HEAD examples | tar -x -C "$PKG/usr/share/simpipe"
+else
+    cp -R examples "$PKG/usr/share/simpipe/"
+fi
+find "$PKG/usr/share/simpipe" -type d -exec chmod 0755 {} +
+find "$PKG/usr/share/simpipe" -type f -exec chmod 0644 {} +
+# Prebuilt guest programs stay executable (simpipe runs them, the host never does).
+find "$PKG/usr/share/simpipe/examples/bin" -type f -exec chmod 0755 {} +
+
+install -m 0644 packaging/linux/simpipe.desktop "$PKG/usr/share/applications/simpipe.desktop"
+for s in 48 128 256 512; do
+    install -D -m 0644 "packaging/assets/simpipe-$s.png" "$PKG/usr/share/icons/hicolor/${s}x${s}/apps/simpipe.png"
+done
+install -D -m 0644 packaging/assets/simpipe.svg "$PKG/usr/share/icons/hicolor/scalable/apps/simpipe.svg"
+
+install -m 0644 README.md "$PKG/usr/share/doc/simpipe/README.md"
+gzip -9n -c CHANGELOG.md > "$PKG/usr/share/doc/simpipe/changelog.gz"
+chmod 0644 "$PKG/usr/share/doc/simpipe/changelog.gz"
+cat > "$PKG/usr/share/doc/simpipe/copyright" <<EOF
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: simpipe
+Upstream-Contact: David Leon
+Source: https://github.com/leondavi/simpipe
+
+Files: *
+Copyright: 2026 David Leon
+License: GPL-3.0-or-later
+ On Debian systems, the full text of the GNU General Public License version 3
+ can be found in /usr/share/common-licenses/GPL-3.
+
+Files: usr/share/simpipe/examples/third_party/* usr/share/simpipe/examples/bin/*
+Copyright: their respective authors
+License: various
+ The bundled benchmarks (CoreMark, Dhrystone, Embench) keep their own
+ licenses; see the license files under
+ /usr/share/simpipe/examples/third_party/.
+EOF
+
+# Shared-library dependencies of the binaries, plus the libraries the GUI
+# loads at run time (OpenGL/EGL and the X11 or Wayland client libraries).
+mkdir -p "$WORK/shlibs/debian"
+printf 'Source: simpipe\n\nPackage: simpipe\nArchitecture: any\n' > "$WORK/shlibs/debian/control"
+SHLIBS=$(cd "$WORK/shlibs" && dpkg-shlibdeps -O "$PKG/usr/bin/simpipe" "$PKG/usr/bin/simpipe-ui" 2>/dev/null \
+    | sed -n 's/^shlibs:Depends=//p')
+SIZE=$(du -sk --exclude=DEBIAN "$PKG" | cut -f1)
+
+cat > "$PKG/DEBIAN/control" <<EOF
+Package: simpipe
+Version: ${VERSION}-1
+Architecture: $ARCH
+Maintainer: David Leon <https://github.com/leondavi>
+Installed-Size: $SIZE
+Depends: $SHLIBS, libgl1, libegl1, libxkbcommon0
+Recommends: libxkbcommon-x11-0, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0, libwayland-cursor0, libwayland-egl1
+Suggests: python3
+Section: science
+Priority: optional
+Homepage: https://leondavi.github.io/simpipe/
+Description: cycle-level CPU and GPU micro-architecture simulator
+ simpipe runs unmodified, statically linked RISC-V and x86-64 Linux programs
+ on configurable in-order and out-of-order cores with caches, prefetchers,
+ modern branch predictors and a DRAM controller, and runs kernels on an open
+ SIMT GPU programmed in a small assembly language or in OpenCL C.
+ .
+ This package contains the simpipe command line tool, the simpipe-ui desktop
+ app with its live pipeline and architecture views, and the bundled
+ benchmarks and examples in /usr/share/simpipe/examples.
+EOF
+
+DEB="$OUT/simpipe_${VERSION}-1_${ARCH}.deb"
+dpkg-deb --root-owner-group -Zxz --build "$PKG" "$DEB" >/dev/null
+echo "built:"
+ls -lh "$DEB" | awk '{print "  " $5 "  " $NF}'

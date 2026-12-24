@@ -20,6 +20,7 @@ includes an open SIMT GPU for research and teaching.
 ![ISAs](https://img.shields.io/badge/ISAs-RISC--V%20%7C%20x86--64%20%7C%20SIMT-success.svg)
 
 [Website and demo video](https://leondavi.github.io/simpipe) ·
+[Install](#install) ·
 [Quick start](#quick-start) ·
 [Documentation](#documentation) ·
 [Cite simpipe](#citing-simpipe)
@@ -65,6 +66,25 @@ to use. It also lets you see exactly what the machine is doing.
 | **Researchers** | Explore branch predictors, memory dependence prediction, cache and prefetcher policies, DRAM timing, core width and window sizes, or GPU schedulers. Parallel sweeps from Python, JSON statistics, reproducible results. |
 | **Instructors** | Show hazards, forwarding, ILP, speculation, memory-level parallelism and SIMT divergence on real code, live in the GUI. The presets range from a classic 5-stage-style pipeline to a modern 8-wide core. |
 | **Students** | Write a few lines of RISC-V assembly, run them on different machines, and watch every instruction move through the pipeline. |
+
+## Install
+
+Installers are attached to every [release](https://github.com/leondavi/simpipe/releases/latest):
+
+| System | File | What you get |
+|---|---|---|
+| macOS 11+ (Apple silicon and Intel) | `simpipe-<version>-macos-universal.dmg` | `simpipe.app`: drag it into Applications |
+| | `simpipe-<version>-macos-universal.pkg` | the app, plus the `simpipe` CLI in `/usr/local/bin` |
+| Debian 12+, Ubuntu 22.04+ | `simpipe_<version>-1_amd64.deb` / `_arm64.deb` | `simpipe` and `simpipe-ui` in `/usr/bin`, the examples in `/usr/share/simpipe/examples`, a menu entry |
+
+```bash
+sudo apt install ./simpipe_*_amd64.deb      # Debian / Ubuntu
+simpipe run /usr/share/simpipe/examples/bin/riscv/coremark
+```
+
+The macOS app is not notarized: on first start, Control-click it in
+Applications and choose **Open**. To build from source, or for the Python
+API, follow the quick start below.
 
 ## Quick start
 
