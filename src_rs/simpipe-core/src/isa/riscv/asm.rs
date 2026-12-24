@@ -1342,6 +1342,45 @@ mod tests {
     }
 
     #[test]
+    fn expressions_match_a_reference_evaluator() {
+        // Random trees of + - * (unary minus, parentheses, decimal and hex
+        // literals) printed with the parentheses precedence requires.
+        fn gen(x: &mut u64, depth: u32) -> (String, i64, u8) {
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            let r = *x;
+            if depth == 0 || r.is_multiple_of(5) {
+                let v = ((r >> 8) % 1000) as i64;
+                let sp = if r & 0x10 != 0 { " " } else { "" };
+                let t = if r & 0x20 != 0 { format!("{sp}0x{v:x}{sp}") } else { format!("{sp}{v}{sp}") };
+                return (t, v, 3);
+            }
+            if r % 5 == 1 {
+                let (t, v, p) = gen(x, depth - 1);
+                let t = if p < 3 { format!("({t})") } else { t };
+                return (format!("-{t}"), v.wrapping_neg(), 3);
+            }
+            let (lt, lv, lp) = gen(x, depth - 1);
+            let (rt, rv, rp) = gen(x, depth - 1);
+            let (op, prec, v) = match (r >> 4) % 3 {
+                0 => ('+', 1, lv.wrapping_add(rv)),
+                1 => ('-', 1, lv.wrapping_sub(rv)),
+                _ => ('*', 2, lv.wrapping_mul(rv)),
+            };
+            let lt = if lp < prec { format!("({lt})") } else { lt };
+            let rt = if rp <= prec { format!("({rt})") } else { rt };
+            (format!("{lt}{op}{rt}"), v, prec)
+        }
+        let mut x = 0x1234_5678_9abc_def1u64;
+        for _ in 0..3000 {
+            let (t, v, _) = gen(&mut x, 4);
+            let p = assemble(&format!(".data\n.dword {t}")).unwrap_or_else(|e| panic!("{t}: {e}"));
+            assert_eq!(i64::from_le_bytes(p.sections[0].1[..8].try_into().unwrap()), v, "{t}");
+        }
+    }
+
+    #[test]
     fn operand_range_errors() {
         for bad in [
             "lui a0, 0x100000",
