@@ -164,7 +164,7 @@ impl App {
                     ui.set_width(colw - 30.0);
                     section(ui, "Branch prediction");
                     let b = &core.bpred;
-                    let rows: [(&str, u64); 10] = [
+                    let rows: [(&str, u64); 12] = [
                         ("Branches", b.branches),
                         ("Conditional", b.cond_branches),
                         ("Cond. mispredicts", b.cond_mispredicts),
@@ -173,12 +173,17 @@ impl App {
                         ("Indirect", b.indirect),
                         ("Indirect mispredicts", b.indirect_mispredicts),
                         ("BTB misses", b.btb_misses),
+                        ("Taken-branch bubbles", b.btb_bubbles),
                         ("Decode redirects", b.decode_redirects),
                         ("Total mispredicts", b.mispredicts),
+                        ("", 0),
                     ];
                     egui::Grid::new("bp").num_columns(4).spacing([18.0, 5.0]).show(ui, |ui| {
                         for pair in rows.chunks(2) {
                             for (name, val) in pair {
+                                if name.is_empty() {
+                                    continue;
+                                }
                                 ui.label(theme::dim(*name));
                                 ui.label(RichText::new(fmt_sep(*val)).monospace().color(theme::TEXT));
                             }
