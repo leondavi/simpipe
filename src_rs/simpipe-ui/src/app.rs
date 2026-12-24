@@ -159,7 +159,13 @@ pub struct App {
     pub(crate) buffers: Vec<BufSpec>,
     pub(crate) scalars: String,
     pub(crate) gpu_result: Option<Box<GpuResult>>,
+    /// A GPU launch session is alive (running or paused).
     pub(crate) gpu_busy: bool,
+    /// The live launch is advancing (false while paused).
+    pub(crate) gpu_running: bool,
+    /// Cycles simulated per step of a GPU launch.
+    pub(crate) gpu_chunk: u64,
+    pub(crate) gpu_speed: worker::GpuSpeed,
     pub(crate) gpu_launch_started: Option<Instant>,
     pub(crate) gpu_launch_from_kernel: bool,
     pub(crate) buffer_show: usize,
@@ -253,6 +259,9 @@ impl App {
             scalars: "4096".into(),
             gpu_result: None,
             gpu_busy: false,
+            gpu_running: false,
+            gpu_chunk: 1_000,
+            gpu_speed: worker::GpuSpeed::Max,
             gpu_launch_started: None,
             gpu_launch_from_kernel: false,
             buffer_show: 64,
@@ -503,6 +512,11 @@ impl App {
     }
 
     pub(crate) fn launch_gpu(&mut self) {
+        self.launch_gpu_with(true);
+    }
+
+    /// Start a GPU launch, running or paused at cycle 0.
+    pub(crate) fn launch_gpu_with(&mut self, run: bool) {
         if self.gpu_busy {
             return;
         }
@@ -523,6 +537,7 @@ impl App {
             }
         }
         self.gpu_busy = true;
+        self.gpu_running = run;
         self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
         self.gpu_launch_started = Some(Instant::now());
         self.send(Cmd::GpuLaunch {
@@ -532,8 +547,60 @@ impl App {
             block: self.block,
             buffers: self.buffers.clone(),
             scalars,
+            chunk: self.gpu_chunk,
+            speed: self.gpu_speed,
+            run,
         });
         self.log(Level::Info, format!("launching grid {:?} x WG {:?}", self.grid, self.block));
+    }
+
+    /// Launch / pause / resume the GPU launch (the split button's action).
+    pub(crate) fn gpu_toggle(&mut self) {
+        if !self.gpu_busy {
+            self.launch_gpu_with(true);
+        } else if self.gpu_running {
+            self.gpu_running = false;
+            self.send(Cmd::Gpu(worker::GpuCmd::Pause));
+        } else {
+            self.gpu_running = true;
+            self.send(Cmd::Gpu(worker::GpuCmd::Run));
+        }
+    }
+
+    /// Advance a paused GPU launch by one step (starting one if needed).
+    pub(crate) fn gpu_step(&mut self) {
+        if !self.gpu_busy {
+            if self.kernel.is_err() {
+                return;
+            }
+            self.launch_gpu_with(false);
+        }
+        if self.gpu_running {
+            self.gpu_running = false;
+            self.send(Cmd::Gpu(worker::GpuCmd::Pause));
+        }
+        self.send(Cmd::Gpu(worker::GpuCmd::Step));
+    }
+
+    /// Abandon the current launch and start again, paused at cycle 0, with
+    /// freshly initialized buffers.
+    pub(crate) fn gpu_restart(&mut self) {
+        if self.gpu_busy {
+            self.send(Cmd::Gpu(worker::GpuCmd::Stop));
+            self.gpu_busy = false;
+        }
+        self.gpu_result = None;
+        self.launch_gpu_with(false);
+    }
+
+    pub(crate) fn set_gpu_chunk(&mut self, n: u64) {
+        self.gpu_chunk = n.max(1);
+        self.send(Cmd::Gpu(worker::GpuCmd::Chunk(self.gpu_chunk)));
+    }
+
+    pub(crate) fn set_gpu_speed(&mut self, s: worker::GpuSpeed) {
+        self.gpu_speed = s;
+        self.send(Cmd::Gpu(worker::GpuCmd::Speed(s)));
     }
 
     pub(crate) fn start_running(&mut self) {
@@ -653,8 +720,17 @@ impl App {
                         }
                     }
                 }
+                Event::GpuSnapshot(sn) => {
+                    // Live statistics and buffers between steps.
+                    if self.gpu_busy {
+                        self.gpu_running = sn.running;
+                        let sn = *sn;
+                        self.gpu_result = Some(Box::new(GpuResult { stats: sn.stats, buffers: sn.buffers }));
+                    }
+                }
                 Event::GpuDone(r) => {
                     self.gpu_busy = false;
+                    self.gpu_running = false;
                     let dt = self.gpu_launch_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
                     self.log(
                         Level::Info,
@@ -670,6 +746,7 @@ impl App {
                 }
                 Event::GpuError(e) => {
                     self.gpu_busy = false;
+                    self.gpu_running = false;
                     self.log(Level::Error, format!("GPU launch failed: {e}"));
                 }
             }
@@ -716,8 +793,17 @@ impl App {
                 }
             }
             Mode::Gpu => {
-                if enter || space {
+                if space {
+                    self.gpu_toggle();
+                }
+                if enter && !self.gpu_busy {
                     self.launch_gpu();
+                }
+                if s {
+                    self.gpu_step();
+                }
+                if r {
+                    self.gpu_restart();
                 }
             }
         }
@@ -798,8 +884,13 @@ impl App {
                     }
                     Mode::Gpu => {
                         if let Some(r) = &self.gpu_result {
-                            widgets::stat_pill(ui, "IPC", &format!("{:.2}", r.stats.ipc), theme::ACCENT_2);
-                            widgets::stat_pill(ui, "Cycles", &widgets::fmt_sep(r.stats.cycles), theme::TEXT);
+                            let room = ui.available_width();
+                            if room > 120.0 {
+                                widgets::stat_pill(ui, "IPC", &format!("{:.2}", r.stats.ipc), theme::ACCENT_2);
+                            }
+                            if room > 260.0 {
+                                widgets::stat_pill(ui, "Cycles", &widgets::fmt_sep(r.stats.cycles), theme::TEXT);
+                            }
                         }
                     }
                 }
@@ -962,20 +1053,75 @@ impl App {
     }
 
     fn gpu_transport(&mut self, ui: &mut egui::Ui) {
-        if widgets::button_sized(ui, Some(Icon::Check), "Assemble", Kind::Secondary, 32.0).clicked() {
+        if widgets::button_sized(ui, Some(Icon::Check), "", Kind::Secondary, 32.0)
+            .on_hover_text("Assemble the kernel")
+            .clicked()
+        {
             self.assemble();
         }
-        ui.add_enabled_ui(!self.gpu_busy && self.kernel.is_ok(), |ui| {
-            let label = if self.gpu_busy { "Running" } else { "Launch" };
-            let r = widgets::button_sized(ui, Some(Icon::Play), label, Kind::Run, 32.0)
-                .on_hover_text("Launch the kernel (Ctrl/Cmd+Enter)");
-            self.marks.insert("launch".into(), r.rect);
-            if r.clicked() {
-                self.launch_gpu();
+        let (icon, label, kind, tip) = if !self.gpu_busy {
+            (Icon::Play, "Launch", Kind::Run, "Launch the kernel and run it step by step to the end (Space, Cmd+Enter)")
+        } else if self.gpu_running {
+            (Icon::Pause, "Pause", Kind::Secondary, "Pause after the current step (Space)")
+        } else {
+            (Icon::Play, "Resume", Kind::Run, "Resume the launch (Space)")
+        };
+        let caption = format!("{} cyc/step", chunk_label(self.gpu_chunk));
+        let mut action = None;
+        ui.add_enabled_ui(self.kernel.is_ok() || self.gpu_busy, |ui| {
+            let (main, chev) = widgets::split_button(ui, Some(icon), label, kind, 32.0, &caption);
+            self.marks.insert("launch".into(), main.rect);
+            if main.on_hover_text(tip).clicked() {
+                action = Some(0);
             }
+            let chev = chev.on_hover_text("Cycles per step, speed and launch options");
+            egui::Popup::menu(&chev).width(250.0).show(|ui| {
+                ui.label(theme::caption("Cycles per step"));
+                for n in [1u64, 10, 100, 1_000, 10_000, 100_000] {
+                    let l = format!("{} cycle{}", widgets::fmt_sep(n), if n > 1 { "s" } else { "" });
+                    if widgets::check_row(ui, &l, self.gpu_chunk == n, "").clicked() {
+                        self.set_gpu_chunk(n);
+                        ui.close();
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label(theme::caption("Speed"));
+                for sp in worker::GpuSpeed::ALL {
+                    if widgets::check_row(ui, sp.label(), self.gpu_speed == sp, "").on_hover_text(sp.about()).clicked()
+                    {
+                        self.set_gpu_speed(sp);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if widgets::check_row(ui, "Step one chunk", false, "S").clicked() {
+                    action = Some(1);
+                    ui.close();
+                }
+                if widgets::check_row(ui, "Restart with fresh buffers", false, "R").clicked() {
+                    action = Some(2);
+                    ui.close();
+                }
+            });
         });
-        if self.gpu_busy {
-            ui.spinner();
+        let step = widgets::button_sized(ui, Some(Icon::Step), "Step", Kind::Secondary, 32.0).on_hover_text(format!(
+            "Advance the launch by {} cycles (S); the split menu sets the cycles per step",
+            widgets::fmt_sep(self.gpu_chunk)
+        ));
+        if step.clicked() {
+            action = Some(1);
+        }
+        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Ghost, 32.0)
+            .on_hover_text("Restart the launch with fresh buffers (R)")
+            .clicked()
+        {
+            action = Some(2);
+        }
+        match action {
+            Some(0) => self.gpu_toggle(),
+            Some(1) => self.gpu_step(),
+            Some(2) => self.gpu_restart(),
+            _ => {}
         }
     }
 
@@ -1202,8 +1348,10 @@ impl App {
     fn state(&self) -> (Color32, &'static str) {
         match self.mode {
             Mode::Gpu => {
-                if self.gpu_busy {
-                    (theme::WARN, "GPU running")
+                if self.gpu_busy && self.gpu_running {
+                    (theme::SUCCESS, "GPU running")
+                } else if self.gpu_busy {
+                    (theme::WARN, "GPU paused")
                 } else if self.gpu_result.is_some() {
                     (theme::SUCCESS, "GPU finished")
                 } else {
@@ -1917,6 +2065,15 @@ fn gpu_preset_desc(n: &str) -> String {
             c.num_sms, c.warp_size, c.max_warps_per_sm, c.scheduler
         ),
         None => String::new(),
+    }
+}
+
+/// Short label of a GPU step size: 1, 10, 100, 1K, 10K, 100K.
+pub(crate) fn chunk_label(n: u64) -> String {
+    if n >= 1_000 && n.is_multiple_of(1_000) {
+        format!("{}K", n / 1_000)
+    } else {
+        n.to_string()
     }
 }
 

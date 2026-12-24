@@ -287,6 +287,139 @@ pub fn button_sized(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, kind: Ki
     resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
 }
 
+/// A split button: the main action on the left and, sharing its rounded
+/// shape behind a thin divider, a chevron segment that opens a menu.
+/// `caption` (e.g. the current step size) is shown small in the chevron
+/// segment. Returns (main, chevron) responses.
+pub fn split_button(
+    ui: &mut egui::Ui,
+    icon: Option<Icon>,
+    label: &str,
+    kind: Kind,
+    height: f32,
+    caption: &str,
+) -> (Response, Response) {
+    let font = FontId::new(13.5, theme::semibold());
+    let cfont = FontId::new(10.5, theme::semibold());
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), theme::TEXT);
+    let cgal = ui.painter().layout_no_wrap(caption.to_string(), cfont.clone(), theme::TEXT);
+    let isz = 13.0;
+    let pad = 12.0;
+    let gap = if icon.is_some() && !label.is_empty() { 7.0 } else { 0.0 };
+    let main_w = pad * 2.0 + if icon.is_some() { isz } else { 0.0 } + gap + galley.size().x;
+    let chev_w = 26.0 + if caption.is_empty() { 0.0 } else { cgal.size().x + 6.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(main_w + chev_w, height), Sense::hover());
+    let main_r = Rect::from_min_size(rect.min, vec2(main_w, height));
+    let chev_r = Rect::from_min_max(pos2(main_r.right(), rect.top()), rect.max);
+    let main = ui.interact(main_r, ui.next_auto_id().with("split_main"), Sense::click());
+    let chev = ui.interact(chev_r, ui.next_auto_id().with("split_chev"), Sense::click());
+    ui.skip_ahead_auto_ids(2);
+    let enabled = ui.is_enabled();
+    let (base, mut fg, stroke) = match kind {
+        Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
+        Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
+    };
+    let shade = |r: &Response| {
+        let mut f = base;
+        if r.hovered() && enabled {
+            f = match kind {
+                Kind::Ghost | Kind::Secondary => theme::HOVER,
+                _ => theme::mix(f, Color32::WHITE, 0.12),
+            };
+        }
+        if r.is_pointer_button_down_on() && enabled {
+            f = theme::mix(f, Color32::BLACK, 0.15);
+        }
+        if !enabled {
+            f = if kind == Kind::Ghost { Color32::TRANSPARENT } else { theme::RAISED };
+        }
+        f
+    };
+    if !enabled {
+        fg = theme::TEXT_3;
+    }
+    let p = ui.painter();
+    let cr = 6u8;
+    p.rect_filled(main_r, CornerRadius { nw: cr, sw: cr, ne: 0, se: 0 }, shade(&main));
+    p.rect_filled(chev_r, CornerRadius { nw: 0, sw: 0, ne: cr, se: cr }, shade(&chev));
+    if stroke != Stroke::NONE {
+        p.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+    }
+    // Divider.
+    let div = if matches!(kind, Kind::Run | Kind::Primary) { Color32::from_black_alpha(70) } else { theme::BORDER };
+    p.line_segment(
+        [pos2(main_r.right(), rect.top() + 6.0), pos2(main_r.right(), rect.bottom() - 6.0)],
+        Stroke::new(1.0, div),
+    );
+    let mut x = main_r.left() + pad;
+    if let Some(i) = icon {
+        let ir = Rect::from_center_size(pos2(x + isz / 2.0, rect.center().y), Vec2::splat(isz));
+        paint_icon(p, ir, i, fg);
+        x += isz + gap;
+    }
+    if !label.is_empty() {
+        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+    }
+    let mut cx = chev_r.left() + 8.0;
+    if !caption.is_empty() {
+        let cc = if matches!(kind, Kind::Run | Kind::Primary) && enabled {
+            theme::mix(fg, base, 0.18)
+        } else {
+            theme::TEXT_2
+        };
+        p.text(pos2(cx, rect.center().y), Align2::LEFT_CENTER, caption, cfont, cc);
+        cx += cgal.size().x + 5.0;
+    }
+    let ir = Rect::from_center_size(pos2(cx + 5.0, rect.center().y), Vec2::splat(10.0));
+    paint_icon(p, ir, Icon::Chevron, fg);
+    for r in [&main, &chev] {
+        if r.has_focus() {
+            p.rect_stroke(
+                r.rect.expand(2.0),
+                CornerRadius::same(8),
+                Stroke::new(2.0, theme::ACCENT),
+                StrokeKind::Outside,
+            );
+        }
+    }
+    let cursor = if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default };
+    (main.on_hover_cursor(cursor), chev.on_hover_cursor(cursor))
+}
+
+/// Menu row with a painter-drawn check mark for the selected option.
+pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, shortcut: &str) -> Response {
+    let font = FontId::proportional(13.0);
+    let w = ui.available_width().max(180.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+    let p = ui.painter();
+    if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, CornerRadius::same(5), theme::HOVER);
+    }
+    if checked {
+        let ir = Rect::from_center_size(pos2(rect.left() + 12.0, rect.center().y), Vec2::splat(11.0));
+        paint_icon(p, ir, Icon::Check, theme::ACCENT);
+    }
+    p.text(
+        pos2(rect.left() + 26.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        if checked { theme::TEXT } else { theme::TEXT_2 },
+    );
+    if !shortcut.is_empty() {
+        p.text(
+            pos2(rect.right() - 8.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            shortcut,
+            FontId::monospace(11.0),
+            theme::TEXT_3,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Square icon-only ghost button.
 pub fn icon_button(ui: &mut egui::Ui, i: Icon, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
