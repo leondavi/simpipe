@@ -129,7 +129,7 @@ Because simpipe is functional-first: the program executes exactly, independent o
 
 ### "out-of-bounds global access at 0x... [block (x,y,z) thread t]"
 
-A thread accessed memory outside every allocated buffer. Check the bounds test against `n` and the buffer sizes on the command line. The message names the kernel line, block and thread.
+A thread accessed memory outside every allocated buffer. Buffers are separated by unmapped guard bytes, so running just past the end of one buffer is reported here too instead of silently writing into the next. Check the bounds test against `n` and the buffer sizes on the command line. The message names the kernel line, block and thread.
 
 ### My kernel parameters arrive in the wrong order
 

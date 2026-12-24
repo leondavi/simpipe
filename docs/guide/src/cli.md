@@ -305,7 +305,7 @@ buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 Errors inside a kernel stop the launch with the kernel line, block and thread, for example an out-of-bounds store when the third buffer above has only 512 elements:
 
 ```output
-simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002800 [block (2,0,0) thread 0]
+simpipe: kernel `vector_add` line 36 (pc 17): out-of-bounds global access at 0x10002a00 [block (2,0,0) thread 0]
 ```
 
 The [GPU programming guide](gpu-simt.html) explains every number in the summary.
