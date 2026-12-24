@@ -397,7 +397,7 @@ impl X86Frontend {
             Operand::Mem(m) => {
                 let a = self.ea(m);
                 let lo = self.mem.read_u64(a) as u128;
-                let hi = self.mem.read_u64(a + 8) as u128;
+                let hi = self.mem.read_u64(a.wrapping_add(8)) as u128;
                 lo | (hi << 64)
             }
             Operand::Reg(r) => self.gpr[*r as usize & 15] as u128,
@@ -412,7 +412,7 @@ impl X86Frontend {
             Operand::Mem(m) => {
                 let a = self.ea(m);
                 self.mem.write_u64(a, v as u64);
-                self.mem.write_u64(a + 8, (v >> 64) as u64);
+                self.mem.write_u64(a.wrapping_add(8), (v >> 64) as u64);
             }
             _ => {}
         }
@@ -1538,7 +1538,7 @@ impl X86Frontend {
             Op::Popf => {
                 let sp = self.gpr[4];
                 let v = self.mem.read_u64(sp);
-                self.gpr[4] = sp + 8;
+                self.gpr[4] = sp.wrapping_add(8);
                 self.rflags = (v & (ARITH_FLAGS | DF)) | 0x202;
                 let u = e.uop(Load, &[], &[REG_RFLAGS]);
                 u.mem = Some(MemInfo { addr: sp, size: 8 });
@@ -1939,18 +1939,18 @@ impl X86Frontend {
                 }
                 let h = sz / 2;
                 let lo = self.mem.read_sized(a, h);
-                let hi = self.mem.read_sized(a + h as u64, h);
+                let hi = self.mem.read_sized(a.wrapping_add(h as u64), h);
                 let (rax, rdx) = (self.get_reg(0, h), self.get_reg(2, h));
                 if lo == rax && hi == rdx {
                     self.set_flags(ZF, ZF);
                     let (nl, nh) = (self.get_reg(3, h), self.get_reg(1, h));
                     self.mem.write_sized(a, h, nl);
-                    self.mem.write_sized(a + h as u64, h, nh);
+                    self.mem.write_sized(a.wrapping_add(h as u64), h, nh);
                 } else {
                     self.set_flags(ZF, 0);
                     // The destination is always written back (locked RMW).
                     self.mem.write_sized(a, h, lo);
-                    self.mem.write_sized(a + h as u64, h, hi);
+                    self.mem.write_sized(a.wrapping_add(h as u64), h, hi);
                     self.set_reg(0, h, lo);
                     self.set_reg(2, h, hi);
                 }

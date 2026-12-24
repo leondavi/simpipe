@@ -3147,3 +3147,62 @@ fn sse_follows_mxcsr_rounding_and_flags() {
     assert!(format!("{err}").contains("#XM"), "{err}");
     assert_eq!(fe.xmm[0], 1.0f64.to_bits() as u128, "destination not written");
 }
+
+#[test]
+fn fxsave_keeps_software_bytes_and_stores_the_renamed_registers() {
+    // fldpi; fld1; fxsave [rbx]
+    let (mut fe, per) = x86_uops(&[0xd9, 0xeb, 0xd9, 0xe8, 0x0f, 0xae, 0x03], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_bytes(DATA, &[0xaa; 512]);
+    });
+    // Bytes 464..511 are available to software: fxsave leaves them alone.
+    let mut b = [0u8; 48];
+    fe.mem.read_bytes(DATA + 464, &mut b);
+    assert_eq!(b, [0xaa; 48]);
+    assert_eq!(fe.mem.read_u8(DATA + 463), 0, "reserved bytes below 464 are written");
+    // The ST(0) and ST(1) slots are stored from the registers holding them.
+    let (st0, st1) = (per[1][0].dsts[0], per[0][0].dsts[0]);
+    let store_at = |off: u64| per[2].iter().find(|u| u.mem.unwrap().addr == DATA + off).unwrap();
+    assert!(store_at(32).src_iter().any(|r| r == st0));
+    assert!(store_at(48).src_iter().any(|r| r == st1));
+    assert!(per[2].iter().all(|u| u.mem.unwrap().addr < DATA + 464));
+}
+
+#[test]
+fn fnsave_stores_depend_on_the_registers_they_save() {
+    // fldpi; fld1; fnsave [rbx]
+    let (mut fe, per) = x86_uops(&[0xd9, 0xeb, 0xd9, 0xe8, 0xdd, 0x33], |fe| fe.gpr[3] = DATA);
+    let (st0, st1) = (per[1][0].dsts[0], per[0][0].dsts[0]);
+    let stores: Vec<(u64, u8, bool, bool)> = per[2]
+        .iter()
+        .filter(|u| u.class == OpClass::Store)
+        .map(|u| {
+            let m = u.mem.unwrap();
+            (m.addr - DATA, m.size, u.src_iter().any(|r| r == st0), u.src_iter().any(|r| r == st1))
+        })
+        .collect();
+    // 28-byte environment, then ST(k) at 28 + 10k as 8 + 2 bytes.
+    assert_eq!(stores.iter().map(|s| s.1 as u64).sum::<u64>(), 108);
+    assert!(stores.contains(&(28, 8, true, false)) && stores.contains(&(36, 2, true, false)));
+    assert!(stores.contains(&(38, 8, false, true)) && stores.contains(&(46, 2, false, true)));
+    let mut b = [0u8; 10];
+    fe.mem.read_bytes(DATA + 28, &mut b);
+    assert_eq!(F80::from_bytes(&b), F80::ONE);
+    assert_eq!(fe.fpu.tag_word(), 0xffff, "fnsave reinitialises the FPU");
+}
+
+#[test]
+fn accesses_at_the_top_of_the_address_space_wrap() {
+    // movups xmm0, [rax]; movups [rax], xmm0: the second 8 bytes wrap to 0.
+    let mut fe = x86(&[0x0f, 0x10, 0x00, 0x0f, 0x11, 0x00], |fe| {
+        fe.gpr[0] = 0u64.wrapping_sub(8);
+        fe.mem.write_u64(0, 0x1122);
+    });
+    assert_eq!(fe.xmm[0] >> 64, 0x1122);
+    assert_eq!(fe.mem.read_u64(0), 0x1122);
+    // fld/fstp tbyte, fnsave and fxsave pieces past the top wrap too.
+    for (code, rax) in [(&[0xdb, 0x28, 0xdb, 0x38][..], 8u64), (&[0xdd, 0x30], 16), (&[0x0f, 0xae, 0x00], 16)] {
+        let (_, per) = x86_uops(code, |fe| fe.gpr[0] = rax.wrapping_neg());
+        assert!(per.iter().flatten().filter_map(|u| u.mem).any(|m| m.addr < 0x1000), "{code:02x?}");
+    }
+}
