@@ -370,11 +370,56 @@ impl Calendar {
         self.fill(start, start + len.max(1) as Cycle);
         start
     }
+
+    /// Units booked at cycles >= `c` (bookings below the window are
+    /// forgotten). Walks the window: for statistics snapshots, not for the
+    /// timing model's inner loop.
+    pub(crate) fn booked_from(&self, c: Cycle) -> u64 {
+        let cap = self.cap as u64;
+        let mut n = 0u64;
+        let (lo, hi) = (c.max(self.base).max(self.dirty_lo), self.dirty_hi.min(self.end()));
+        let mut x = lo;
+        while x < hi {
+            if self.used.is_empty() {
+                let k = (64 - (x & 63)).min(hi - x);
+                let bits = (self.full[slot(x) >> 6] >> (x & 63)) & (u64::MAX >> (64 - k));
+                n += bits.count_ones() as u64;
+                x += k;
+            } else {
+                n += self.used[slot(x)] as u64;
+                x += 1;
+            }
+        }
+        let far = c.max(self.end());
+        if let Some((s, e)) = self.far_run_containing(far) {
+            n += (e - s.max(far)) * cap;
+        }
+        n += self.far_runs.range(far + 1..).map(|(&s, &e)| (e - s) * cap).sum::<u64>();
+        n += self.far_part.range(far..).map(|(_, &v)| v as u64).sum::<u64>();
+        n
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn booked_from_counts_units_at_and_after_a_cycle() {
+        for cap in [1u32, 8] {
+            let mut cal = Calendar::new(cap);
+            // In the window, partly booked cycles and a run beyond it.
+            cal.reserve_amount(100, 3 * cap + 2.min(cap - 1));
+            cal.reserve_span(CAL_WINDOW * 3, 50);
+            cal.reserve_amount(CAL_WINDOW * 5, 1);
+            let total = (3 * cap + 2.min(cap - 1)) as u64 + 50 * cap as u64 + 1;
+            assert_eq!(cal.booked_from(0), total, "cap {cap}");
+            assert_eq!(cal.booked_from(101), total - cap as u64, "cap {cap}");
+            assert_eq!(cal.booked_from(CAL_WINDOW * 3 + 10), 40 * cap as u64 + 1, "cap {cap}");
+            assert_eq!(cal.booked_from(CAL_WINDOW * 5), 1, "cap {cap}");
+            assert_eq!(cal.booked_from(CAL_WINDOW * 5 + 1), 0, "cap {cap}");
+        }
+    }
 
     /// Straightforward per-cycle reference implementation.
     #[derive(Default)]

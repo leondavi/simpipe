@@ -40,8 +40,13 @@ The Embench-IoT programs are:
 
 ## Changes for simpipe
 
-The upstream sources are unmodified. The glue that adapts them to Linux user
-mode on simpipe is separate:
+The upstream sources are unmodified except for Dhrystone's timer: with
+`-DSIMPIPE_CLOCK` (as `build.sh` builds it on both ISAs) `dhrystone.h` times
+the runs with `clock_gettime(CLOCK_MONOTONIC)` in nanoseconds, the simulated
+time, and `dhrystone_main.c` prints fractional microseconds per run and DMIPS
+(Dhrystones per second / 1757). Without the macro both files behave as
+upstream. The glue that adapts them to Linux user mode on simpipe is
+separate:
 
 - `simpipe_roi.h` defines a region-of-interest marker (a simpipe syscall). Use
   `-s sim.roi_only=true` to simulate only the measured region.

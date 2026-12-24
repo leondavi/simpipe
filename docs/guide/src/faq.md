@@ -30,7 +30,7 @@ Link the object into a static executable first. x86-64 relocatable objects (`.o`
 The program uses an instruction simpipe does not implement.
 
 - **x86-64:** AVX/VEX, SSE3 and later, MMX and the x87 transcendental instructions (`fsin`, `fyl2x`, `f2xm1` and others) are not supported; the rest of the x87 FPU, including `long double` arithmetic, works. Compile for the baseline x86-64 ISA, for example `-march=x86-64 -mno-avx`, and avoid `long double` math functions such as `expl`, `logl` and `powl`.
-- **RISC-V:** simpipe implements RV64GC plus Zba, Zbb and Zicond. Vector (V) and other extensions are not supported; zig's default `riscv64-linux-musl` target produces compatible code.
+- **RISC-V:** simpipe implements RV64GC with the vector extension (V 1.0, VLEN set by `vector.vlen`) and Zba, Zbb, Zbs, Zbc, Zicond, Zfh, Zvfh, Zicbom, Zicboz, Zicbop, Zihintpause and Zcb (see [RISC-V extensions and vectors](running-programs.html#risc-v-extensions-and-vectors)). Other extensions (for example the scalar and vector cryptography extensions) are not supported; zig's default `riscv64-linux-musl` target produces compatible code.
 
 `simpipe disasm prog --addr 0x...` shows the instructions around the reported PC.
 
@@ -48,11 +48,11 @@ The timing model stopped making progress, which should not happen with a valid c
 
 ### Can my program read files?
 
-Yes, read-only, the files you list. `--file GUEST=HOST` makes one host file visible at a guest path and `--mount GUEST=HOST` a whole directory (Python: `files=`). simpipe reads them once, before the run, so every run stays bit-for-bit reproducible; time is derived from the instruction count. `/dev/null`, `/dev/zero` and a deterministic `/dev/urandom` are always available, and `--stdin FILE` supplies standard input. Programs cannot create or write files: write results to stdout. See [guest files](running-programs.html#guest-files).
+Yes, the files you list. `--file GUEST=HOST` makes one host file visible at a guest path and `--mount GUEST=HOST` a whole directory (Python: `files=`). simpipe reads them once, before the run, so every run stays bit-for-bit reproducible; the time a program reads is simulated (see [determinism](accuracy.html#determinism)). `/dev/null`, `/dev/zero` and a deterministic `/dev/urandom` are always available, and `--stdin FILE` supplies standard input. Programs can also create, change and delete files, in memory only; `--out-dir DIR` (Python: `sim.written_files()`, `out_dir=`) saves what they wrote after the run. See [guest files](running-programs.html#guest-files).
 
 ### Does simpipe run multithreaded (pthreads) programs?
 
-No. Each core and each hardware thread runs its own copy of a single-threaded program, and memory is not shared between them. Use `cores = N` or `inorder.threads` for multi-programmed workloads.
+Yes. Add `--multithreaded` (`sim.multithreaded`): a statically linked pthreads program then runs as one process whose `clone` threads share its memory and run on every core and hardware thread, with coherent caches (MESI or MOESI) and an optional on-chip interconnect, for example `simpipe run mt-psum -s cores=4 --multithreaded`. Creating processes (`fork`) is not supported. Without the switch, each core and each hardware thread runs its own copy of the program and nothing is shared, which suits multi-programmed workloads. See [Multithreaded programs](multicore.html).
 
 ## Toolchains
 
@@ -124,7 +124,7 @@ Lower cache levels only see the misses of the levels above them. Look at MPKI (m
 
 ### Are simpipe's numbers the same as on real hardware?
 
-The presets resemble classes of real cores (for example `ooo-medium` is a Cortex-A76 or SonicBOOM class machine), but they are not models of specific products, and a few effects are simplified (see the [limitations](accuracy.html#limitations)). simpipe is designed for *relative* comparisons: change one parameter and measure the effect. For absolute calibration against a particular chip, tune the configuration against measurements.
+The presets resemble classes of real cores (for example `ooo-medium` is a 4-wide out-of-order machine of the mobile performance class), but they are not models of specific products, and a few effects are simplified (see the [limitations](accuracy.html#limitations)). simpipe is designed for *relative* comparisons: change one parameter and measure the effect. For absolute calibration against a particular chip, tune the configuration against measurements.
 
 ### Why do two configurations commit exactly the same number of instructions?
 
@@ -148,11 +148,11 @@ On the command line, all `--buffer` parameters come first, then all `--scalar` p
 
 ### Which platforms are supported?
 
-Linux, macOS and Windows: anywhere a current Rust runs (1.87 or newer; 1.96 for the desktop app). Installers exist for macOS, Debian and Ubuntu. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+Linux, macOS and Windows: anywhere a current Rust runs (1.87 or newer; 1.96 for the desktop app), and CI tests every change on all three. Each release has installers for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`) and Windows on x86-64 (a `.zip`, which `install.ps1` installs), and Python wheels for Linux, macOS and Windows. On other systems, build from source. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
 
 ### Which version am I running?
 
-`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.1` is the release, `simpipe 0.1.1 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
+`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.4` is the release, `simpipe 0.1.4 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
 
 ### How do I cite simpipe?
 

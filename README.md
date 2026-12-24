@@ -38,11 +38,12 @@ slow and hard to set up. simpipe aims to be all three: fast, accurate and easy
 to use. It also lets you see exactly what the machine is doing.
 
 - **Execution-driven, no setup.** Run unmodified static Linux binaries (RISC-V
-  RV64GC or x86-64), hand-written assembly, or the bundled CoreMark,
+  RV64GCV or x86-64), hand-written assembly, or the bundled CoreMark,
   Dhrystone and Embench-IoT programs. gem5, full-system images and trace
   generation are not needed.
 - **Accurate by construction.** Functional execution is exact, so program
-  output and instruction counts are bit-identical under every configuration.
+  output and instruction counts are bit-identical under every configuration
+  (programs that read the clock see the simulated time of each configuration).
   The timing models are validated against throughput derived by hand from
   each configuration, and were checked by independent accuracy reviews.
 - **Fast.** On one Apple M4 core the Rust engine does about 120–150 MIPS
@@ -69,11 +70,17 @@ to use. It also lets you see exactly what the machine is doing.
 
 ## Install
 
-One command, on macOS (Apple silicon or Intel) and on Debian, Ubuntu and
-other Debian-based Linux (x86-64 or ARM64):
+One command, on macOS (Apple silicon or Intel) and on Linux (x86-64 or
+ARM64):
 
 ```bash
 curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh
+```
+
+On Windows (x86-64), in PowerShell:
+
+```powershell
+irm https://leondavi.github.io/simpipe/install.ps1 | iex
 ```
 
 That's it. Now run a benchmark and open the app:
@@ -83,10 +90,21 @@ simpipe run coremark      # CoreMark on a 4-wide out-of-order core
 simpipe-ui                # the desktop app (on macOS: open -a simpipe)
 ```
 
-The script downloads the latest release and installs it: on macOS,
-`simpipe.app` in Applications plus the `simpipe` command; on Linux, the
-`.deb` package through apt. It may ask for your password once.
-[Read the script](docs/install.sh) first if you like.
+The scripts download the latest release and install it:
+
+- macOS: `simpipe.app` in Applications plus the `simpipe` command;
+- Debian, Ubuntu and their derivatives: the `.deb` package, through apt;
+- other Linux distributions (Fedora, Arch, openSUSE, ...): the portable
+  tarball, into `~/.local` (or `/usr/local` when run as root or with sudo);
+- Windows: `simpipe.exe`, `simpipe-ui.exe` and the examples in
+  `%LOCALAPPDATA%\simpipe`, added to your PATH and the Start menu, with no
+  administrator rights needed.
+
+They may ask for your password once (not on Windows). Read
+[install.sh](docs/install.sh) or [install.ps1](docs/install.ps1) first if you
+like. The packages include the manual page (`man simpipe`) and completions
+for bash, zsh and fish (`simpipe completions <shell>` prints them, also for
+PowerShell).
 
 <details>
 <summary><b>Download an installer yourself</b></summary>
@@ -98,19 +116,22 @@ From the [latest release](https://github.com/leondavi/simpipe/releases/latest):
 | macOS 11+ (Apple silicon and Intel) | `simpipe-<version>-macos-universal.dmg` | `simpipe.app`: drag it into Applications |
 | | `simpipe-<version>-macos-universal.pkg` | the app, plus the `simpipe` command in `/usr/local/bin` |
 | Debian 12+, Ubuntu 22.04+ | `simpipe_<version>-1_amd64.deb` / `_arm64.deb` | `simpipe` and `simpipe-ui`, a menu entry, and the examples in `/usr/share/simpipe/examples` |
+| Other Linux (glibc 2.35+) | `simpipe-<version>-linux-x86_64.tar.gz` / `-linux-aarch64.tar.gz` | the same files in a `bin/` and `share/` layout: `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1` |
+| Windows 10+ (x86-64) | `simpipe-<version>-windows-x86_64.zip` | `simpipe.exe`, `simpipe-ui.exe` and the examples: unzip anywhere and run |
 
-On Linux: `sudo apt install ./simpipe_<version>-1_amd64.deb`. On macOS, a
-downloaded app or installer is not notarized, so macOS blocks it the first
-time: open it once, then click **Open Anyway** in System Settings › Privacy &
-Security (on macOS 14 and older, Control-click it and choose **Open**). The
-one-line installer above avoids this step.
+On Debian or Ubuntu: `sudo apt install ./simpipe_<version>-1_amd64.deb`. On
+macOS, a downloaded app or installer is not notarized, so macOS blocks it the
+first time: open it once, then click **Open Anyway** in System Settings ›
+Privacy & Security (on macOS 14 and older, Control-click it and choose
+**Open**). On Windows, SmartScreen may warn about the unsigned programs from
+a downloaded zip: click **More info**, then **Run anyway**. The one-line
+installers above avoid these steps.
 </details>
 
-**Python:** `pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3`
-(Python 3.9+, Linux x86-64/ARM64 and macOS).
+**Python:** `pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4`
+(Python 3.9+, Linux x86-64/ARM64, macOS and Windows x86-64).
 
-Other systems (Windows, other Linux distributions), or to change simpipe:
-[build from source](#build-from-source).
+To change simpipe, or on other systems: [build from source](#build-from-source).
 
 ## Quick start
 
@@ -148,15 +169,16 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 
 | Area | What you get |
 |---|---|
-| **Out-of-order core** | Fetch blocks and taken-branch limits, BTB/RAS/indirect prediction, decode redirects, rename with physical-register pressure, ROB, unified scheduler with event-driven wakeup, functional-unit pools, LSQ with store-set memory-dependence prediction, store-to-load forwarding, violation squash and exact replay, store buffer |
+| **Out-of-order core** | Fetch blocks and taken-branch limits, BTB/RAS/indirect prediction, decode redirects, rename with physical-register pressure, ROB, unified scheduler with event-driven wakeup, functional-unit pools, LSQ with store-set memory-dependence prediction, store-to-load forwarding, violation squash and exact replay, store buffer, optional wrong-path execution (`ooo.wrong_path`) with exact state restore |
 | **In-order core** | The original simpipe design, extended: fine-grained multithreading (RR, EVENT, COARSE, ICOUNT), per-register scoreboard, optional bypassing, superscalar issue, configurable depth and branch resolution |
-| **Branch prediction** | TAGE, tournament, gshare, bimodal, static and perfect; set-associative BTB, return-address stack, path-history indirect predictor |
-| **Memory** | Multi-level caches (LRU, tree-PLRU, SRRIP, random), MSHRs with hit-under-miss, next-line and stride prefetchers with late-prefetch accounting, write-allocate, write-validate or no-allocate policies, private L1/L2 and shared L3 |
-| **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh; open, closed or timeout page policy; linear, bank-hash or wide address mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
-| **ISAs** | RISC-V RV64GC + Zba, Zbb, Zicond (built-in assembler and disassembler); x86-64 integer + SSE/SSE2 + x87 with micro-op cracking, a stack engine and macro-fusion; the open SIMT GPU ISA; legacy gem5 traces |
-| **GPU** | Compute Units (CUs) with LRR, GTO or two-level Sub-Group (SG) schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, local-memory bank conflicts, L2 atomics, barriers, occupancy-driven Work-Group (WG) dispatch; OpenCL terms throughout (work-group = WG, sub-group = SG, work-item = thread, `__local` = local memory) |
-| **Analysis** | Top-down breakdown, dispatch-stall reasons, ROB/IQ occupancy, per-PC cycle profiles, time series, Kanata logs for [Konata](https://github.com/shioyadan/Konata), JSON statistics |
-| **Methodology** | Deterministic Linux user-mode emulation with a read-only guest file system (`--file`, `--mount`), warm-up, fast-forward, region-of-interest markers, SMARTS statistical sampling with confidence intervals, multi-core multi-programmed runs |
+| **Branch prediction** | TAGE, TAGE-SC-L, hashed perceptron, tournament, gshare, bimodal, static and perfect; set-associative BTB, return-address stack, path-table or ITTAGE indirect predictor; predictors plug in through a trait and a one-line registry |
+| **Memory** | Multi-level caches (LRU, tree-PLRU, SRRIP, DRRIP, SHiP, random), MSHRs with hit-under-miss, next-line, stride, stream and best-offset prefetchers with late-prefetch accounting, write-allocate, write-validate or no-allocate policies, private L1/L2 and shared L3 |
+| **Multi-core** | Multithreaded (pthreads) programs as one process on many cores (`--multithreaded`): `clone` threads, futexes and deterministic scheduling; MESI/MOESI directory coherence with cache-to-cache transfers, invalidations and true/false-sharing detection; crossbar, ring or mesh interconnect with address-interleaved L3 slices |
+| **DRAM** | FR-FCFS-Cap controller with tCAS, tRCD, tRP, tRAS, tRRD, tFAW, tCCD, tWTR/tRTW and refresh, bank groups (tCCD_L, tRRD_L, tWTR_L); timings at the DRAM clock, so they follow the core clock; DDR4-3200, DDR5-4800/6400, LPDDR5-6400 and HBM2E presets; open, closed or timeout page policy; linear, bank-hash or wide address mapping; per-channel bus bandwidth and write queue; validated against a cycle-by-cycle reference controller |
+| **ISAs** | RISC-V RV64GC + the V vector extension 1.0 (VLEN 128 to 1024, beat-based vector unit timing) + Zba, Zbb, Zbs, Zbc, Zicond, Zfh, Zvfh, Zicbom, Zicboz, Zicbop, Zihintpause, Zcb (built-in assembler for the 32-bit encodings, disassembler for all, compressed included); x86-64 integer + SSE/SSE2 + x87 with micro-op cracking, a stack engine and macro-fusion; the open SIMT GPU ISA; legacy gem5 traces |
+| **GPU** | Compute Units (CUs) with LRR, GTO or two-level Sub-Group (SG) schedulers, scoreboards, ALU/SFU/LDST pipelines, sectored caches, coalescing, local-memory bank conflicts, L2 atomics, barriers, occupancy-driven Work-Group (WG) dispatch; packed FP16/BF16 arithmetic and a matrix unit; optional L2 slices behind a crossbar; streams with timed host-device copies and concurrent kernels; a GPU driven by a simulated CPU program in the same run; OpenCL terms throughout (work-group = WG, sub-group = SG, work-item = thread, `__local` = local memory) |
+| **Analysis** | Top-down breakdown (level 2: memory by cache level, front-end latency and bandwidth), dispatch-stall reasons, ROB/IQ occupancy, per-PC profiles (cycles, stall causes, cache misses, mispredictions, load latency), time series, Kanata logs for [Konata](https://github.com/shioyadan/Konata), JSON statistics, first-order energy and power estimates (`energy.*`), a GPU kernel profile with a roofline summary |
+| **Methodology** | Deterministic Linux user-mode emulation with an in-memory guest file system (`--file`, `--mount` inputs, `--out-dir` for what the program writes), warm-up, fast-forward, region-of-interest markers, SMARTS statistical sampling with confidence intervals, checkpoints and SimPoint (basic-block vectors, weighted simulation points), multi-core multi-programmed runs |
 
 ## Example programs
 
@@ -165,9 +187,10 @@ These programs work straight away, with no compiler needed.
 | Location | Contents |
 |---|---|
 | [`examples/bin/riscv`](examples/bin/riscv), [`examples/bin/x86`](examples/bin/x86) | Prebuilt CoreMark, Dhrystone 2.1 and 17 Embench-IoT benchmarks for both ISAs. Every program checks its own result; see [`examples/third_party`](examples/third_party/README.md) for sources and licenses. |
-| [`examples/riscv`](examples/riscv) | Assembly teaching demos: `dep_chain.s` (ILP), `branchy.s` (prediction), `pointer_chase.s` (memory latency), `mlp.s` (memory-level parallelism), `store_forward.s` (memory disambiguation), `hello.s`; plus C programs and a build script |
+| [`examples/multicore`](examples/multicore) | Six pthreads programs, prebuilt as `mt-*` for both ISAs: parallel sum, mutex counter, barrier stencil, producer/consumer, false sharing and ping-pong |
+| [`examples/riscv`](examples/riscv) | Assembly teaching demos: `dep_chain.s` (ILP), `branchy.s` (prediction), `pointer_chase.s` (memory latency), `mlp.s` (memory-level parallelism), `store_forward.s` (memory disambiguation), `vadd.s` (a RISC-V vector loop), `hello.s`; plus C programs and a build script |
 | [`examples/x86`](examples/x86) | Freestanding and libc x86-64 C programs |
-| [`examples/gpu`](examples/gpu) | Eight commented SIMT kernels (vector add, SAXPY, reductions, tiled matmul, atomics, divergence, SG shuffles) and the ISA reference |
+| [`examples/gpu`](examples/gpu) | Ten commented SIMT kernels (vector add, SAXPY, reductions, naive, tiled and matrix-unit matmul, atomics, divergence, SG shuffles, message passing), OpenCL kernels, stream launch plans and the ISA reference |
 | [`examples/configs`](examples/configs) | Configuration files: a big core, a teaching pipeline, a 4-thread barrel processor |
 | [`examples/python`](examples/python) | Quick start, parallel ROB-size sweep, GPU scheduler comparison, GPU execution models (SIMT / ITS / MIMD), legacy regression |
 
@@ -184,6 +207,8 @@ simpipe sweep <program>... [--param ooo.rob_size=64,128,256] [--param bpred.kind
 simpipe exec <program>                       functional only, reports MIPS
 simpipe gpu kernel.simt --grid 64 --block 256 --buffer f32:16384:iota --scalar 2.0 [-t N]
                       [-m simt|its|mimd|all]
+simpipe checkpoint <program> --at N|roi -o f.ckpt   simpipe run f.ckpt continues it under any preset
+simpipe simpoint <dir> [-p preset]           simulate SimPoint checkpoints, weighted CPI
 simpipe trace <csv|dir>                      legacy simpipe v1 / gem5 traces
 simpipe asm prog.s | simpipe disasm prog.elf --addr main
 simpipe presets | simpipe config ooo-medium --toml
@@ -247,17 +272,18 @@ slides.
 
 ### Configuration
 
-A configuration is one tree (`model`, `cores`, `ooo`, `inorder`, `bpred`,
-`mem`, `sim`). You can start from a preset and override any field on the
-command line, in TOML/JSON files, from Python or in the GUI.
+A configuration is one tree (`model`, `cores`, `freq_ghz`, `ooo`, `inorder`,
+`bpred`, `mem`, `sim`, `vector`, `energy`, `gpu`). You can start from a preset
+and override any field on the command line, in TOML/JSON files, from Python or
+in the GUI.
 
 | CPU preset | Description |
 |---|---|
 | `inorder-scalar` | Scalar in-order pipeline, bimodal predictor |
-| `inorder-dual` | Dual-issue in-order core, gshare (Cortex-A55 / SiFive U74 class) |
+| `inorder-dual` | Dual-issue in-order core, gshare (embedded application class) |
 | `simpipe-mt` | The original simpipe: 4-thread barrel processor, EVENT policy |
 | `ooo-small` | 2-wide out-of-order, 64-entry ROB |
-| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class) |
+| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (mobile performance class) |
 | `ooo-large` | 8-wide fetch, 6-wide rename, 512-entry ROB (modern big core) |
 | `ideal` | Very wide core with perfect caches and prediction, for limit studies |
 
@@ -281,9 +307,10 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null -s bpred.kind=
 simpipe is **functional-first**. An ISA frontend executes the program exactly
 and streams correct-path micro-ops; the timing models decide when everything
 happens. Architectural results are therefore never affected by the
-micro-architecture. Mispredictions are charged by blocking fetch until the
-branch resolves, plus the redirect penalty. Memory-order violations squash
-and replay the affected micro-ops exactly.
+micro-architecture. By default mispredictions are charged by blocking fetch
+until the branch resolves, plus the redirect penalty; `ooo.wrong_path = true`
+fetches and executes the wrong path and then restores the exact state.
+Memory-order violations squash and replay the affected micro-ops exactly.
 
 The engine is fast because:
 
@@ -461,8 +488,7 @@ simpipe complements established simulators rather than replacing them:
 simpipe sits between them. It is execution-driven and cycle-level, but small,
 fast and easy to modify. Its GPU is open and documented instead of
 vendor-specific, which suits teaching and early-stage research. If you need
-full-system effects (OS, devices, coherent multi-core shared memory), use
-gem5.
+full-system effects (operating system, devices, virtual memory), use gem5.
 
 ## Build from source
 
@@ -520,8 +546,10 @@ rows = legacy.regression("data/histtab_tid_0_ctr_0.csv")      # the original RGR
 
 These are listed so results are interpreted correctly:
 
-- **Wrong path:** wrong-path instructions are not executed. Their cost is
-  charged, but they do not pollute caches or predictors.
+- **Wrong path:** by default wrong-path instructions are not executed: their
+  cost is charged, but they do not touch the caches. `ooo.wrong_path = true`
+  fetches and executes them on the out-of-order core (predictor tables are
+  only read on the wrong path, and it stops at system calls).
 - **Out-of-order core simplifications.** Each one makes the core somewhat
   optimistic. The figures are IPC changes on the bundled CoreMark,
   Dhrystone and Embench binaries (geometric mean, RISC-V) when the
@@ -541,10 +569,15 @@ These are listed so results are interpreted correctly:
     so a core's slower third level is folded into the second.
   - Functional units are pools without issue ports; the integer and FP
     dividers are separate pools. Moving branches to a single branch unit
-    (the Cortex-A76 arrangement) costs 1.1%.
+    (an arrangement of mobile performance-class cores) costs 1.1%.
   - A load may issue in the same cycle as the older store that it waits for.
-- **Multi-core:** cores run independent programs. There is no cache coherence
-  and no shared memory between cores.
+- **Multi-core:** threads of a multithreaded program (`--multithreaded`)
+  share memory, with a MESI or MOESI directory and an optional crossbar, ring
+  or mesh interconnect, but functional execution is sequentially consistent
+  in fetch order: coherence decides only timing, and there is no weaker memory
+  model. The directory is unbounded, and context switches and system calls
+  cost no operating-system time. Without `--multithreaded` each core runs its
+  own copy of the program and nothing is shared.
 - **x86-64:** no MMX, AVX or SSE3+ opcodes. The x87 FPU is modelled exactly
   except its transcendental instructions (`fsin`, `fcos`, `fsincos`, `fptan`,
   `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`) and BCD loads/stores, so `long double`
@@ -554,13 +587,19 @@ These are listed so results are interpreted correctly:
   decode limits) is simplified to fetch/decode width parameters; macro-fusion
   of a flag-setting instruction with a conditional branch is modelled at
   rename and commit.
-- **Linux emulation:** one single-threaded process per hardware thread (no
-  `clone`/`fork`), signals are not delivered to handlers, and the file system
-  is read-only (`--file`/`--mount`); time advances one nanosecond per retired
-  instruction plus the time slept.
-- **GPU:** instruction fetch is ideal, there is no constant cache, it uses a
-  classic SIMT stack by default (independent thread scheduling and MIMD are
-  optional models), and it has a single L2 without an interconnect model.
+- **Linux emulation:** each hardware thread runs its own copy of the
+  program, or one multithreaded process runs its `clone` threads on every
+  hardware context; creating processes (`fork`, `vfork`) is not supported.
+  Signals are not delivered to handlers, and the file system lives in memory
+  (`--file`/`--mount` in, `--out-dir` out; no links, no shared writable file
+  mappings). Programs read simulated time: core cycles of the timing model,
+  converted to nanoseconds at `freq_ghz`, plus the time slept; untimed phases
+  count one cycle per instruction, and `simpipe exec` one nanosecond.
+- **GPU:** instruction fetch is ideal, there is no constant cache, and it uses
+  a classic SIMT stack by default (independent thread scheduling and MIMD are
+  optional models). The L2 is one cache by default; `l2_slices` splits it into
+  address-interleaved slices behind a crossbar (`xbar`) with per-port
+  bandwidth and latency.
 
 ## Citing simpipe
 
@@ -569,7 +608,7 @@ research or teaching, please cite it. GitHub's "Cite this repository" button
 uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.3) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.4) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -577,7 +616,7 @@ uses [`CITATION.cff`](CITATION.cff) and produces APA and BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.3},
+  version   = {0.1.4},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

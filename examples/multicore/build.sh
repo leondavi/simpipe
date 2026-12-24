@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+# Build the multithreaded (pthreads) examples as static Linux executables for
+# RISC-V (RV64GC) and x86-64. Results go to ../bin/{riscv,x86}/mt-*.
+#
+#   ./build.sh                     uses `zig cc` (pip install ziglang)
+#   CC="python -m ziglang cc" ./build.sh
+#
+# Run one on four cores as a single multithreaded process:
+#   simpipe run mt-psum -s cores=4 -s sim.multithreaded=true
+set -eu
+cd "$(dirname "$0")"
+CC="${CC:-zig cc}"
+OUT=../bin
+for isa in riscv x86; do
+    case $isa in
+        riscv) target=riscv64-linux-musl ;;
+        x86) target=x86_64-linux-musl ;;
+    esac
+    mkdir -p "$OUT/$isa"
+    for p in psum counter stencil prodcons falseshare pingpong; do
+        $CC -target $target -static -O2 -s -fno-pie -no-pie -pthread -o "$OUT/$isa/mt-$p" "mt_$p.c"
+    done
+done
+echo "built: $(ls $OUT/riscv | grep '^mt-' | tr '\n' ' ')"

@@ -2,11 +2,13 @@
 //!
 //! Syscalls use the asm-generic numbering (as on RISC-V); other ISAs map
 //! their numbers onto it and select their structure layouts with
-//! [`LinuxEnv::set_abi`]. Everything is deterministic: time is derived from
-//! the retired instruction count (1 instruction = 1 ns) plus the time slept,
-//! `getrandom` and `/dev/urandom` use a fixed-seed generator and host files
+//! [`LinuxEnv::set_abi`]. Everything is deterministic: time comes from the
+//! process's simulated clock ([`crate::guest_time`]: core cycles of the
+//! timing model, or 1 instruction = 1 ns in a functional run) plus the time
+//! slept, `getrandom` and `/dev/urandom` use a fixed-seed generator and host files
 //! are never opened by the guest: the files it may read are snapshots taken
-//! before the run ([`LinuxEnv::add_file`], a read-only file system), so
+//! before the run ([`LinuxEnv::add_file`]; what it writes stays in memory,
+//! see [`crate::guestfs`]), so
 //! simulations are bit-for-bit reproducible.
 //!
 //! Signals are tracked (actions, mask, pending set) but not delivered to
@@ -17,8 +19,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::guestfs::{self, inode, Entry, GuestFs, StatInfo};
 use crate::loader::LoadedImage;
 use crate::mem::GuestMemory;
+
+mod ckpt;
 
 pub const STACK_TOP: u64 = 0x7fff_f000_0000;
 pub const STACK_SIZE: u64 = 8 << 20;
@@ -87,9 +92,30 @@ pub mod nr {
     pub const STATX: u64 = 291;
     /// Simpipe extension: region-of-interest markers (`sim_roi_begin/end`).
     pub const SIMPIPE_ROI: u64 = 0x5150;
+    // Writable guest files.
+    pub const MKDIRAT: u64 = 34;
+    pub const UNLINKAT: u64 = 35;
+    pub const TRUNCATE: u64 = 45;
+    pub const FTRUNCATE: u64 = 46;
+    pub const FCHMOD: u64 = 52;
+    pub const FCHMODAT: u64 = 53;
+    pub const PWRITE64: u64 = 68;
+    pub const PREADV: u64 = 69;
+    pub const PWRITEV: u64 = 70;
+    pub const SYNC: u64 = 81;
+    pub const FSYNC: u64 = 82;
+    pub const FDATASYNC: u64 = 83;
+    pub const UMASK: u64 = 166;
+    pub const RENAMEAT2: u64 = 276;
+    pub const FACCESSAT2: u64 = 439;
+    pub const CLONE: u64 = 220;
+    pub const CLONE3: u64 = 435;
 }
 
 const ENOENT: i64 = 2;
+const ENXIO: i64 = 6;
+const EBUSY: i64 = 16;
+const ENODEV: i64 = 19;
 const EEXIST: i64 = 17;
 const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
@@ -98,11 +124,12 @@ const ENOMEM: i64 = 12;
 const EINVAL: i64 = 22;
 const ENOTTY: i64 = 25;
 const EACCES: i64 = 13;
+const EXDEV: i64 = 18;
 const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const ESPIPE: i64 = 29;
-const EROFS: i64 = 30;
 const ERANGE: i64 = 34;
+const ENOTEMPTY: i64 = 39;
 const ENOSYS: i64 = 38;
 
 /// The process and thread id the guest sees.
@@ -134,46 +161,33 @@ enum Fd {
     Stdin,
     Stdout,
     Stderr,
-    /// A read-only file (index into `files`) and the file offset.
+    /// A regular file: key of its open file description in the file
+    /// system (`GuestFs::open`), shared by duplicated descriptors.
     File {
-        file: usize,
-        pos: u64,
+        ofd: u64,
     },
-    /// A directory (index into `dirs`) and the next entry to list.
+    /// A directory: key of its open file description.
     Dir {
-        dir: usize,
-        pos: u64,
+        ofd: u64,
     },
     Null,
     Zero,
     Urandom,
 }
 
-/// A read-only file the guest can open: a snapshot of host data taken
-/// before the run, with its SHA-256 digest for the record.
-#[derive(Clone, Debug)]
-pub struct GuestFile {
-    pub path: String,
-    pub data: std::sync::Arc<[u8]>,
-    pub sha256: [u8; 32],
-}
+pub use crate::guestfs::GuestFile;
 
 /// A path in the guest file system.
 enum Node {
-    File(usize),
+    /// A regular file (key of its inode).
+    File(u64),
     Dir,
     Dev(Fd),
 }
 
-/// File metadata for `fstat`/`newfstatat`/`statx`.
-struct StatInfo {
-    mode: u32,
-    size: u64,
-    ino: u64,
-}
-
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
+#[cfg(test)]
 const S_IFREG: u32 = 0o100000;
 
 /// Devices under `/dev`.
@@ -197,16 +211,14 @@ fn normalize(base: &str, path: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Inode number of an absolute normalized guest path. It depends on the
-/// path alone (not on the order files were added, so a `--mount` gives the
-/// same numbers on every host) and differs between files and directories:
-/// tree walkers such as `nftw` take a repeated inode for a cycle.
-fn inode(path: &str) -> u64 {
-    if path == "/" {
-        return 2;
-    }
-    let h = sha256(path.as_bytes());
-    (u64::from_le_bytes(h[..8].try_into().unwrap()) >> 16) | 1 << 48
+/// `/dev` and the paths below it, which the environment provides.
+fn reserved(path: &str) -> bool {
+    path == "/dev" || path.starts_with("/dev/")
+}
+
+/// The last component of a path as given (`.` for `dir/.`, `..` for `a/..`).
+fn last_component(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
 }
 
 /// A NUL-terminated guest string (at most 4096 bytes, as PATH_MAX).
@@ -307,14 +319,21 @@ pub struct LinuxEnv {
     sigact: Vec<[u64; 4]>,
     sigmask: u64,
     sigpending: u64,
-    /// Time slept (nanoseconds), added to the instruction-derived clocks.
+    /// Time slept (nanoseconds), added to the simulated clock for wall time.
     slept_ns: u64,
-    /// Read-only files visible to the guest.
-    files: Vec<GuestFile>,
-    /// Paths of the directories opened so far (see `Fd::Dir`).
-    dirs: Vec<String>,
+    /// The process's simulated clock (cycles and CPU time).
+    pub clock: crate::guest_time::GuestClock,
+    /// The guest file system: files, directories and open file
+    /// descriptions (see [`GuestFs`] for its state).
+    pub(crate) fs: GuestFs,
     /// Current working directory.
     cwd: String,
+    /// Threads, futexes and their scheduling, for a multithreaded process
+    /// (`sim.multithreaded`; see [`crate::threads`]). Without it `clone`
+    /// is unsupported and futexes return at once.
+    pub threads: Option<Box<crate::threads::ThreadTable>>,
+    /// GPU of a heterogeneous simulation (see `hetero`).
+    pub gpu: Option<crate::hetero::DeviceHandle>,
 }
 
 const PAGE: u64 = 4096;
@@ -351,35 +370,39 @@ impl LinuxEnv {
             sigmask: 0,
             sigpending: 0,
             slept_ns: 0,
-            files: Vec::new(),
-            dirs: Vec::new(),
+            clock: Default::default(),
+            fs: GuestFs::new(),
             cwd: "/".into(),
+            threads: None,
+            gpu: None,
         }
     }
 
-    /// Make `data` readable by the guest at `path` (absolute, or relative to
-    /// `/`), replacing an earlier file at the same path.
+    /// Give the guest a file at `path` (absolute, or relative to `/`)
+    /// before the run, replacing an earlier file at the same path. The
+    /// program may change it; the change stays in the guest file system.
     pub fn add_file(&mut self, path: &str, data: Vec<u8>) -> Result<(), String> {
         let path = normalize("/", path);
-        if path == "/" || path == "/dev" || path.starts_with("/dev/") {
+        if path == "/" || reserved(&path) {
             return Err(format!("guest path {path} is reserved"));
         }
-        if self.node(&path).is_some_and(|n| matches!(n, Node::Dir))
-            || self.files.iter().any(|f| path.starts_with(&(f.path.clone() + "/")))
-        {
-            return Err(format!("guest path {path} conflicts with a directory or file"));
-        }
-        let file = GuestFile { sha256: sha256(&data), data: data.into(), path };
-        match self.files.iter_mut().find(|f| f.path == file.path) {
-            Some(f) => *f = file,
-            None => self.files.push(file),
-        }
-        Ok(())
+        self.fs.add_input(&path, data)
     }
 
-    /// The read-only files given to the guest.
+    /// The files given to the guest before the run, as given.
     pub fn files(&self) -> &[GuestFile] {
-        &self.files
+        self.fs.inputs()
+    }
+
+    /// The guest file system.
+    pub fn fs(&self) -> &GuestFs {
+        &self.fs
+    }
+
+    /// Regular files the program created or changed: (guest path, contents),
+    /// in path order (see [`GuestFs::written_files`]).
+    pub fn written_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.fs.written_files()
     }
 
     /// Look up an absolute normalized path.
@@ -387,14 +410,29 @@ impl LinuxEnv {
         if let Some(name) = path.strip_prefix("/dev/") {
             return DEVICES.iter().find(|(n, _)| *n == name).map(|&(_, fd)| Node::Dev(fd));
         }
-        if path == "/" || path == "/dev" {
+        if path == "/dev" {
             return Some(Node::Dir);
         }
-        if let Some(i) = self.files.iter().position(|f| f.path == path) {
-            return Some(Node::File(i));
+        Some(match self.fs.entry(path)? {
+            Entry::File(k) => Node::File(k),
+            Entry::Dir { .. } => Node::Dir,
+        })
+    }
+
+    /// Path of the directory an open directory descriptor refers to.
+    fn dir_path(&self, ofd: u64) -> String {
+        match self.fs.description(ofd).map(|o| &o.target) {
+            Some(guestfs::Target::Dir(p)) => p.clone(),
+            _ => "/".into(),
         }
-        let prefix = format!("{path}/");
-        self.files.iter().any(|f| f.path.starts_with(&prefix)).then_some(Node::Dir)
+    }
+
+    /// Inode number of directory `path`.
+    fn dir_ino(&self, path: &str) -> u64 {
+        match self.fs.entry(path) {
+            Some(Entry::Dir { ino, .. }) => ino,
+            _ => inode(path),
+        }
     }
 
     /// Resolve a path argument relative to `dirfd`; `Err` is a negative errno.
@@ -403,6 +441,11 @@ impl LinuxEnv {
             return Err(-EFAULT);
         }
         let path = read_cstr(mem, path_addr);
+        self.resolve_str(dirfd, &path)
+    }
+
+    /// [`LinuxEnv::resolve`] of a path string.
+    fn resolve_str(&self, dirfd: u64, path: &str) -> Result<String, i64> {
         if path.is_empty() {
             return Err(-ENOENT);
         }
@@ -410,12 +453,32 @@ impl LinuxEnv {
             self.cwd.clone()
         } else {
             match self.fds.get(&dirfd) {
-                Some(Fd::Dir { dir, .. }) => self.dirs[*dir].clone(),
+                Some(Fd::Dir { ofd }) => self.dir_path(*ofd),
                 Some(_) => return Err(-ENOTDIR),
                 None => return Err(-EBADF),
             }
         };
-        let p = normalize(&base, &path);
+        // `..` steps out of the directory before it, which must be one (as
+        // on Linux: `file/..` is ENOTDIR, `missing/..` ENOENT); the walk is
+        // lexical, so `..` never leaves `/`.
+        let mut parts: Vec<&str> =
+            if path.starts_with('/') { Vec::new() } else { base.split('/').filter(|p| !p.is_empty()).collect() };
+        for c in path.split('/') {
+            match c {
+                "" | "." => {}
+                ".." => {
+                    let cur = format!("/{}", parts.join("/"));
+                    match self.node(&cur) {
+                        Some(Node::Dir) => {}
+                        Some(_) => return Err(-ENOTDIR),
+                        None => return Err(-ENOENT),
+                    }
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        let p = normalize(&base, path);
         // A path through a file or device, or a file named with a trailing
         // slash, is not a directory.
         let not_dir = |n: &str| self.node(n).is_some_and(|n| !matches!(n, Node::Dir));
@@ -426,38 +489,40 @@ impl LinuxEnv {
     }
 
     /// Entries of a directory: `.`, `..`, then the children in name order
-    /// (name, is_dir).
-    fn dir_entries(&self, path: &str) -> Vec<(String, bool)> {
-        let mut names: BTreeMap<String, bool> = BTreeMap::new();
+    /// (name, is_dir, inode number). A removed directory has none.
+    fn dir_entries(&self, path: &str) -> Vec<(String, bool, u64)> {
+        if !matches!(self.node(path), Some(Node::Dir)) {
+            return Vec::new();
+        }
+        let mut names: BTreeMap<String, (bool, u64)> = BTreeMap::new();
         if path == "/" {
-            names.insert("dev".into(), true);
+            names.insert("dev".into(), (true, inode("/dev")));
         }
         if path == "/dev" {
             for (n, _) in DEVICES {
-                names.insert(n.into(), false);
+                names.insert(n.into(), (false, inode(&format!("/dev/{n}"))));
             }
         }
-        let prefix = if path == "/" { "/".to_string() } else { format!("{path}/") };
-        for f in &self.files {
-            if let Some(rest) = f.path.strip_prefix(&prefix) {
-                match rest.split_once('/') {
-                    Some((d, _)) => names.insert(d.into(), true),
-                    None => names.insert(rest.into(), false),
-                };
-            }
+        for (name, e) in self.fs.children(path) {
+            names.insert(name.into(), (matches!(e, Entry::Dir { .. }), self.fs.stat_entry(e).ino));
         }
-        let mut v = vec![(".".to_string(), true), ("..".to_string(), true)];
-        v.extend(names);
+        let mut v = vec![
+            (".".to_string(), true, self.dir_ino(path)),
+            ("..".to_string(), true, self.dir_ino(guestfs::parent(path))),
+        ];
+        v.extend(names.into_iter().map(|(n, (d, i))| (n, d, i)));
         v
     }
 
     /// Metadata of node `n` at the absolute normalized `path`.
     fn node_stat(&self, path: &str, n: &Node) -> StatInfo {
-        let ino = inode(path);
         match n {
-            Node::File(i) => StatInfo { mode: S_IFREG | 0o444, size: self.files[*i].data.len() as u64, ino },
-            Node::Dir => StatInfo { mode: S_IFDIR | 0o555, size: 4096, ino },
-            Node::Dev(_) => StatInfo { mode: S_IFCHR | 0o666, size: 0, ino },
+            Node::File(k) => self.fs.stat_entry(Entry::File(*k)),
+            Node::Dir => match self.fs.entry(path) {
+                Some(e) => self.fs.stat_entry(e),
+                None => StatInfo { mode: S_IFDIR | 0o755, size: 4096, ino: inode(path), nlink: 1 },
+            },
+            Node::Dev(_) => StatInfo { mode: S_IFCHR | 0o666, size: 0, ino: inode(path), nlink: 1 },
         }
     }
 
@@ -468,16 +533,13 @@ impl LinuxEnv {
         match self.fds.get(&fd).copied() {
             Some(Fd::Stdin) if at.is_none() => self.read_stdin(mem, addr, len) as i64,
             Some(Fd::Stdin) => -ESPIPE,
-            Some(Fd::File { file, pos }) => {
-                let data = &self.files[file].data;
-                let off = at.unwrap_or(pos).min(data.len() as u64) as usize;
-                let n = (len as usize).min(data.len() - off);
-                mem.write_bytes(addr, &data[off..off + n]);
-                if at.is_none() {
-                    self.fds.insert(fd, Fd::File { file, pos: pos + n as u64 });
+            Some(Fd::File { ofd }) => match self.fs.read(ofd, at, len as usize) {
+                Ok(data) => {
+                    mem.write_bytes(addr, &data);
+                    data.len() as i64
                 }
-                n as i64
-            }
+                Err(e) => e,
+            },
             Some(Fd::Dir { .. }) => -EISDIR,
             Some(Fd::Null) => 0,
             Some(Fd::Zero) => {
@@ -495,15 +557,111 @@ impl LinuxEnv {
         }
     }
 
+    /// Write up to `len` bytes from guest memory to descriptor `fd` (at
+    /// `at`, or at and advancing the file offset when `None`).
+    fn write_fd(&mut self, mem: &mut GuestMemory, fd: u64, addr: u64, len: u64, at: Option<u64>) -> i64 {
+        // A transfer larger than MAX_IO is a partial write.
+        let len = len.min(MAX_IO);
+        let read = |mem: &mut GuestMemory| {
+            let mut buf = vec![0u8; len as usize];
+            mem.read_bytes(addr, &mut buf);
+            buf
+        };
+        match self.fds.get(&fd).copied() {
+            // The terminal cannot seek.
+            Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) if at.is_some() => -ESPIPE,
+            Some(Fd::Stdout | Fd::Stderr) => {
+                let buf = read(mem);
+                self.emit(&buf);
+                len as i64
+            }
+            Some(Fd::Null | Fd::Zero | Fd::Urandom) => len as i64,
+            Some(Fd::File { ofd }) => {
+                let buf = read(mem);
+                self.fs.write(ofd, at, &buf).map_or_else(|e| e, |n| n as i64)
+            }
+            Some(Fd::Stdin | Fd::Dir { .. }) | None => -EBADF,
+        }
+    }
+
+    /// `readv`/`writev` (and `preadv`/`pwritev` at offset `at`): transfer
+    /// the `cnt` iovecs at `iov` in order, stopping at a short transfer.
+    fn rw_vec(&mut self, mem: &mut GuestMemory, fd: u64, iov: u64, cnt: u64, at: Option<u64>, write: bool) -> i64 {
+        // An empty transfer checks the descriptor.
+        let check = if write { self.write_fd(mem, fd, 0, 0, at) } else { self.read_fd(mem, fd, 0, 0, at) };
+        if check < 0 {
+            return check;
+        }
+        if cnt > IOV_MAX {
+            return -EINVAL;
+        }
+        let mut total = 0u64;
+        for i in 0..cnt {
+            let base = mem.read_u64(iov.wrapping_add(i * 16));
+            let len = mem.read_u64(iov.wrapping_add(i * 16 + 8)).min(MAX_IO - total);
+            let at = at.map(|o| o.saturating_add(total));
+            let n = if write { self.write_fd(mem, fd, base, len, at) } else { self.read_fd(mem, fd, base, len, at) };
+            if n < 0 {
+                return if total == 0 { n } else { total as i64 };
+            }
+            total += n as u64;
+            if (n as u64) < len || total == MAX_IO {
+                break;
+            }
+        }
+        total as i64
+    }
+
+    /// Open `path` in the file system (`open_addr`: the path as given).
+    fn fs_open(&mut self, mem: &mut GuestMemory, path: &str, open_addr: u64, flags: u64, mode: u64) -> Result<Fd, i64> {
+        let slash = read_cstr(mem, open_addr).ends_with('/');
+        let (ofd, dir) = self.fs.open(path, flags, mode as u32, slash)?;
+        Ok(if dir { Fd::Dir { ofd } } else { Fd::File { ofd } })
+    }
+
+    /// Make descriptor `n` refer to what `f` refers to (closing what `n`
+    /// referred to): a file or directory shares its open file description.
+    fn install_fd(&mut self, n: u64, f: Fd) {
+        if let Fd::File { ofd } | Fd::Dir { ofd } = f {
+            self.fs.retain(ofd);
+        }
+        if let Some(old) = self.fds.insert(n, f) {
+            self.release_fd(old);
+        }
+    }
+
+    /// A descriptor referring to `f` was closed.
+    fn release_fd(&mut self, f: Fd) {
+        if let Fd::File { ofd } | Fd::Dir { ofd } = f {
+            self.fs.release(ofd);
+        }
+    }
+
     /// Select the structure layouts of the calling ISA.
     pub fn set_abi(&mut self, abi: Abi) {
         self.abi = abi;
     }
 
-    /// Wall-clock time in nanoseconds: retired instructions plus time slept.
+    /// Wall-clock time in nanoseconds when the instruction after `instret`
+    /// retired instructions runs: simulated time plus time slept.
     pub fn now_ns(&self, instret: u64) -> u64 {
         // Clocks stop at the kernel's KTIME_MAX (2^63 - 1 ns, year 2262).
-        instret.saturating_add(self.slept_ns).min(i64::MAX as u64)
+        self.clock.ns(instret).saturating_add(self.slept_ns).min(i64::MAX as u64)
+    }
+
+    /// CPU time in nanoseconds (simulated time, without time slept).
+    pub fn cpu_ns(&self, instret: u64) -> u64 {
+        self.clock.ns(instret)
+    }
+
+    /// Time slept so far in nanoseconds.
+    pub fn slept_ns(&self) -> u64 {
+        self.slept_ns
+    }
+
+    /// Restore the time slept (checkpoints).
+    pub fn set_slept_ns(&mut self, ns: u64) {
+        self.slept_ns = ns;
     }
 
     /// Unimplemented syscalls seen so far: syscall number -> count.
@@ -532,6 +690,23 @@ impl LinuxEnv {
         self.strict_error.take()
     }
 
+    /// Whether descriptor `fd` may be mapped with protection `prot` and
+    /// `flags` (0, or a negative errno). A file mapping is a private copy of
+    /// the file: it needs read access, and a shared writable mapping (which
+    /// would write the file back) is not supported.
+    fn map_check(&self, fd: u64, prot: u64, flags: u64) -> i64 {
+        const PROT_WRITE: u64 = 2;
+        let Some(&Fd::File { ofd }) = self.fds.get(&fd) else { return 0 };
+        let Some(o) = self.fs.description(ofd) else { return -EBADF };
+        if self.fs.map_data(ofd).is_err() {
+            return -EACCES;
+        }
+        if matches!(flags & 3, 1 | 3) && prot & PROT_WRITE != 0 {
+            return if o.flags & guestfs::O_ACCMODE == guestfs::O_RDWR { -ENODEV } else { -EACCES };
+        }
+        0
+    }
+
     /// Lowest free descriptor at or above `min`.
     fn free_fd(&self, min: u64) -> Option<u64> {
         (min..MAX_FD).find(|f| !self.fds.contains_key(f))
@@ -540,9 +715,12 @@ impl LinuxEnv {
     /// Metadata of an open descriptor.
     fn stat_of(&self, fd: u64) -> Option<StatInfo> {
         Some(match *self.fds.get(&fd)? {
-            Fd::Stdin | Fd::Stdout | Fd::Stderr => StatInfo { mode: S_IFCHR | 0o620, size: 0, ino: 4 },
-            Fd::File { file, .. } => self.node_stat(&self.files[file].path, &Node::File(file)),
-            Fd::Dir { dir, .. } => self.node_stat(&self.dirs[dir], &Node::Dir),
+            Fd::Stdin | Fd::Stdout | Fd::Stderr => StatInfo { mode: S_IFCHR | 0o620, size: 0, ino: 4, nlink: 1 },
+            Fd::File { ofd } => match self.fs.description(ofd)?.target {
+                guestfs::Target::File(k) => self.fs.stat_entry(Entry::File(k)),
+                guestfs::Target::Dir(_) => return None,
+            },
+            Fd::Dir { ofd } => self.node_stat(&self.dir_path(ofd), &Node::Dir),
             d @ (Fd::Null | Fd::Zero | Fd::Urandom) => {
                 let name = DEVICES.iter().find(|e| e.1 == d).map_or("null", |e| e.0);
                 self.node_stat(&format!("/dev/{name}"), &Node::Dev(d))
@@ -555,7 +733,7 @@ impl LinuxEnv {
         let mut b = [0u8; 256];
         b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // stx_mask: STATX_BASIC_STATS
         b[4..8].copy_from_slice(&4096u32.to_le_bytes());
-        b[16..20].copy_from_slice(&1u32.to_le_bytes());
+        b[16..20].copy_from_slice(&st.nlink.to_le_bytes());
         b[20..24].copy_from_slice(&1000u32.to_le_bytes());
         b[24..28].copy_from_slice(&1000u32.to_le_bytes());
         b[28..30].copy_from_slice(&(st.mode as u16).to_le_bytes());
@@ -574,7 +752,7 @@ impl LinuxEnv {
             Abi::Generic => {
                 w64(&mut b, 8, st.ino);
                 w32(&mut b, 16, st.mode);
-                w32(&mut b, 20, 1); // st_nlink
+                w32(&mut b, 20, st.nlink); // st_nlink
                 w32(&mut b, 24, 1000); // st_uid
                 w32(&mut b, 28, 1000); // st_gid
                 w64(&mut b, 48, st.size);
@@ -584,7 +762,7 @@ impl LinuxEnv {
             }
             Abi::X86_64 => {
                 w64(&mut b, 8, st.ino);
-                w64(&mut b, 16, 1); // st_nlink
+                w64(&mut b, 16, st.nlink as u64); // st_nlink
                 w32(&mut b, 24, st.mode);
                 w32(&mut b, 28, 1000);
                 w32(&mut b, 32, 1000);
@@ -735,10 +913,11 @@ impl LinuxEnv {
             &[0x5a, 0x17, 0x3c, 0x9e, 0x42, 0x11, 0x87, 0x6d, 0xa3, 0x05, 0xf1, 0x2b, 0x77, 0xc8, 0x90, 0x01],
         );
         // AT_HWCAP: the implemented features (x86: CPUID.1:EDX; RISC-V: one
-        // bit per base extension letter, IMAFDC).
+        // bit per single-letter extension, IMAFDCV, as Linux reports them;
+        // the others are reported by riscv_hwprobe).
         let hwcap = match img.isa {
             crate::types::Isa::X86 => crate::isa::x86::CPUID1_EDX as u64,
-            _ => b"imafdc".iter().fold(0, |m, c| m | 1 << (c - b'a')),
+            _ => b"imafdcv".iter().fold(0, |m, c| m | 1 << (c - b'a')),
         };
         let execfn = argv.first().copied().unwrap_or(0);
         let auxv: [(u64, u64); 15] = [
@@ -794,42 +973,31 @@ impl LinuxEnv {
     /// Execute a syscall with asm-generic number `num`.
     pub fn syscall(&mut self, num: u64, a: [u64; 6], mem: &mut GuestMemory, instret: u64) -> SysOutcome {
         self.syscall_count += 1;
+        if let Some(t) = self.threads.as_mut() {
+            if let Some(out) = t.syscall(num, a, mem, self.abi) {
+                return out;
+            }
+        }
+        if let (Some(dev), crate::hetero::nr::FIRST..=crate::hetero::nr::LAST) = (&self.gpu, num) {
+            return SysOutcome::Ret(dev.syscall(num, a, mem));
+        }
         use nr::*;
         let ret = match num {
             EXIT | EXIT_GROUP => return SysOutcome::Exit(a[0] as i32 as i64),
-            WRITE => match self.fds.get(&a[0]) {
-                Some(Fd::Stdout | Fd::Stderr) => {
-                    // A transfer larger than MAX_IO is a partial write.
-                    let mut buf = vec![0u8; a[2].min(MAX_IO) as usize];
-                    mem.read_bytes(a[1], &mut buf);
-                    self.emit(&buf);
-                    buf.len() as i64
-                }
-                Some(Fd::Null | Fd::Zero | Fd::Urandom) => a[2].min(MAX_IO) as i64,
-                _ => -EBADF,
-            },
-            WRITEV => {
-                let dev = matches!(self.fds.get(&a[0]), Some(Fd::Null | Fd::Zero | Fd::Urandom));
-                if !dev && !matches!(self.fds.get(&a[0]), Some(Fd::Stdout | Fd::Stderr)) {
-                    -EBADF
-                } else if a[2] > IOV_MAX {
+            WRITE => self.write_fd(mem, a[0], a[1], a[2], None),
+            PWRITE64 => {
+                if (a[3] as i64) < 0 {
                     -EINVAL
                 } else {
-                    let mut total = 0u64;
-                    for i in 0..a[2] {
-                        let base = mem.read_u64(a[1].wrapping_add(i * 16));
-                        let len = mem.read_u64(a[1].wrapping_add(i * 16 + 8)).min(MAX_IO - total);
-                        if !dev {
-                            let mut buf = vec![0u8; len as usize];
-                            mem.read_bytes(base, &mut buf);
-                            self.emit(&buf);
-                        }
-                        total += len;
-                        if total == MAX_IO {
-                            break;
-                        }
-                    }
-                    total as i64
+                    self.write_fd(mem, a[0], a[1], a[2], Some(a[3]))
+                }
+            }
+            WRITEV => self.rw_vec(mem, a[0], a[1], a[2], None, true),
+            PWRITEV => {
+                if (a[3] as i64) < 0 {
+                    -EINVAL
+                } else {
+                    self.rw_vec(mem, a[0], a[1], a[2], Some(a[3]), true)
                 }
             }
             READ => self.read_fd(mem, a[0], a[1], a[2], None),
@@ -840,56 +1008,57 @@ impl LinuxEnv {
                     self.read_fd(mem, a[0], a[1], a[2], Some(a[3]))
                 }
             }
-            READV => {
-                if a[2] > IOV_MAX {
+            READV => self.rw_vec(mem, a[0], a[1], a[2], None, false),
+            PREADV => {
+                if (a[3] as i64) < 0 {
                     -EINVAL
                 } else {
-                    let mut total = 0i64;
-                    for i in 0..a[2] {
-                        let base = mem.read_u64(a[1].wrapping_add(i * 16));
-                        let len = mem.read_u64(a[1].wrapping_add(i * 16 + 8));
-                        let n = self.read_fd(mem, a[0], base, len, None);
-                        if n < 0 {
-                            if total == 0 {
-                                total = n;
-                            }
-                            break;
-                        }
-                        total += n;
-                        if (n as u64) < len {
-                            break;
-                        }
-                    }
-                    total
+                    self.rw_vec(mem, a[0], a[1], a[2], Some(a[3]), false)
                 }
             }
             OPENAT => {
-                const O_ACCMODE: u64 = 3;
-                const O_CREAT: u64 = 0o100;
-                const O_EXCL: u64 = 0o200;
-                const O_DIRECTORY: u64 = 0o200000;
-                match self.resolve(mem, a[0], a[1]) {
+                use guestfs::{O_CREAT, O_DIRECTORY, O_EXCL, O_TRUNC};
+                let flags = a[2];
+                let write = flags & guestfs::O_ACCMODE != 0;
+                let raw = if a[1] == 0 { String::new() } else { read_cstr(mem, a[1]) };
+                // O_CREAT with a trailing slash cannot make a regular file:
+                // EISDIR once the directories before it resolve (Linux).
+                let create_dir = flags & O_CREAT != 0 && raw.len() > 1 && raw.ends_with('/');
+                let resolved = match create_dir {
+                    true => self.resolve_str(a[0], raw.trim_end_matches('/')).and_then(|p| {
+                        // The directory it would be created in must exist.
+                        let parent = p.rsplit_once('/').map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+                        match self.node(parent) {
+                            Some(Node::Dir) => Err(-EISDIR),
+                            _ => Err(-ENOENT),
+                        }
+                    }),
+                    false => self.resolve(mem, a[0], a[1]),
+                };
+                match resolved {
                     Err(e) => e,
+                    // The descriptor is taken before the file is created.
+                    Ok(_) if self.free_fd(0).is_none() => -24, // EMFILE
                     Ok(path) => {
-                        let (flags, write) = (a[2], a[2] & O_ACCMODE != 0);
                         let fd = match self.node(&path) {
-                            None if flags & O_CREAT != 0 => Err(-EROFS),
-                            None => Err(-ENOENT),
-                            Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(-EEXIST),
-                            Some(Node::Dir) if write => Err(-EISDIR),
-                            Some(Node::Dir) => {
-                                self.dirs.push(path);
-                                Ok(Fd::Dir { dir: self.dirs.len() - 1, pos: 0 })
-                            }
-                            Some(_) if flags & O_DIRECTORY != 0 => Err(-ENOTDIR),
-                            Some(Node::File(_)) if write => Err(-EROFS),
-                            Some(Node::File(file)) => Ok(Fd::File { file, pos: 0 }),
-                            Some(Node::Dev(d)) => Ok(d),
+                            // The environment's own nodes: /dev and its devices.
+                            Some(n) if reserved(&path) => match n {
+                                _ if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => Err(-EEXIST),
+                                Node::Dir if write || flags & (O_CREAT | O_TRUNC) != 0 => Err(-EISDIR),
+                                Node::Dir => Ok(Fd::Dir { ofd: self.fs.open_dir(&path) }),
+                                _ if flags & O_DIRECTORY != 0 => Err(-ENOTDIR),
+                                Node::Dev(d) => Ok(d),
+                                Node::File(_) => Err(-ENOENT),
+                            },
+                            // Nothing can be created in /dev.
+                            None if reserved(&path) && flags & O_CREAT != 0 => Err(-EACCES),
+                            None if reserved(&path) => Err(-ENOENT),
+                            _ => self.fs_open(mem, &path, a[1], flags, a[3]),
                         };
-                        match fd.map(|f| (f, self.free_fd(0))) {
+                        match fd {
                             Err(e) => e,
-                            Ok((_, None)) => -24, // EMFILE
-                            Ok((f, Some(n))) => {
+                            Ok(f) => {
+                                let n = self.free_fd(0).unwrap();
                                 self.fds.insert(n, f);
                                 n as i64
                             }
@@ -897,14 +1066,20 @@ impl LinuxEnv {
                     }
                 }
             }
-            FACCESSAT => match self.resolve(mem, a[0], a[1]) {
+            FACCESSAT | FACCESSAT2 => match self.resolve(mem, a[0], a[1]) {
                 Err(e) => e,
                 Ok(path) => match self.node(&path) {
                     None => -ENOENT,
-                    // W_OK on the read-only file system; devices are writable.
-                    Some(Node::File(_) | Node::Dir) if a[2] & 2 != 0 => -EROFS,
-                    Some(Node::File(_)) if a[2] & 1 != 0 => -EACCES, // X_OK
-                    Some(_) => 0,
+                    Some(Node::Dev(_)) => 0,
+                    // The owner's permission bits (R_OK 4, W_OK 2, X_OK 1).
+                    Some(n) => {
+                        let mode = self.node_stat(&path, &n).mode;
+                        if (mode >> 6) & a[2] as u32 & 7 == a[2] as u32 & 7 {
+                            0
+                        } else {
+                            -EACCES
+                        }
+                    }
                 },
             },
             CHDIR => match self.resolve(mem, AT_FDCWD as u64, a[0]) {
@@ -919,19 +1094,19 @@ impl LinuxEnv {
                 },
             },
             GETDENTS64 => match self.fds.get(&a[0]).copied() {
-                Some(Fd::Dir { dir, pos }) => {
-                    let path = self.dirs[dir].clone();
+                Some(Fd::Dir { ofd }) => {
+                    let path = self.dir_path(ofd);
+                    let pos = self.fs.description(ofd).map_or(0, |o| o.pos);
                     let entries = self.dir_entries(&path);
-                    let (mut off, mut k) = (0u64, pos as usize);
+                    let (mut off, mut k) = (0u64, pos.min(entries.len() as u64) as usize);
                     while k < entries.len() {
-                        let (name, is_dir) = &entries[k];
+                        let (name, is_dir, ino) = &entries[k];
                         let reclen = (19 + name.len() as u64 + 1).next_multiple_of(8);
                         if off + reclen > a[2] {
                             break;
                         }
                         let rec = a[1].wrapping_add(off);
-                        let ino = inode(&if name == "." { path.clone() } else { normalize(&path, name) });
-                        mem.write_u64(rec, ino); // d_ino
+                        mem.write_u64(rec, *ino); // d_ino
                         mem.write_u64(rec.wrapping_add(8), k as u64 + 1); // d_off: next entry
                         mem.write_u16(rec.wrapping_add(16), reclen as u16);
                         mem.write_u8(rec.wrapping_add(18), if *is_dir { 4 } else { 8 }); // DT_DIR / DT_REG
@@ -946,20 +1121,22 @@ impl LinuxEnv {
                     if off == 0 && k < entries.len() {
                         -EINVAL // buffer too small for one entry
                     } else {
-                        self.fds.insert(a[0], Fd::Dir { dir, pos: k as u64 });
+                        if k as u64 > pos {
+                            self.fs.set_pos(ofd, k as u64);
+                        }
                         off as i64
                     }
                 }
                 Some(_) => -ENOTDIR,
                 None => -EBADF,
             },
-            CLOSE => {
-                if self.fds.remove(&a[0]).is_some() {
+            CLOSE => match self.fds.remove(&a[0]) {
+                Some(f) => {
+                    self.release_fd(f);
                     0
-                } else {
-                    -EBADF
                 }
-            }
+                None => -EBADF,
+            },
             NEWFSTATAT | STATX => {
                 // newfstatat(dirfd, path, statbuf, flags) /
                 // statx(dirfd, path, flags, mask, statxbuf). An empty path
@@ -1007,33 +1184,31 @@ impl LinuxEnv {
                 None => -EBADF,
                 Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) => -ESPIPE,
                 Some(Fd::Null | Fd::Zero | Fd::Urandom) => 0,
-                Some(f @ (Fd::File { .. } | Fd::Dir { .. })) => {
+                Some(f @ (Fd::File { ofd } | Fd::Dir { ofd })) => {
                     // Directory offsets are entry indices (from getdents64's d_off).
-                    let (cur, end) = match f {
-                        Fd::File { file, pos } => (pos, self.files[file].data.len() as u64),
-                        Fd::Dir { dir, pos } => (pos, self.dir_entries(&self.dirs[dir].clone()).len() as u64),
-                        _ => unreachable!(),
+                    let cur = self.fs.description(ofd).map_or(0, |o| o.pos);
+                    let (file, end) = match f {
+                        Fd::File { .. } => (true, self.fs.size(ofd).unwrap_or(0)),
+                        _ => (false, self.dir_entries(&self.dir_path(ofd)).len() as u64),
                     };
-                    let base = match a[2] {
-                        0 => Some(0),
-                        1 => Some(cur as i64),
-                        2 => Some(end as i64),
-                        _ => None,
+                    let off = a[1] as i64;
+                    let p = match a[2] {
+                        0 => Ok(off),
+                        1 => (cur as i64).checked_add(off).ok_or(-EINVAL),
+                        2 => (end as i64).checked_add(off).ok_or(-EINVAL),
+                        // SEEK_DATA, SEEK_HOLE: files have no holes but the end.
+                        3 | 4 if file && (off < 0 || off as u64 >= end) => Err(-ENXIO),
+                        3 if file => Ok(off),
+                        4 if file => Ok(end as i64),
+                        _ => Err(-EINVAL),
                     };
-                    match base.and_then(|b| b.checked_add(a[1] as i64)) {
-                        Some(p) if p >= 0 => {
-                            let p = p as u64;
-                            self.fds.insert(
-                                a[0],
-                                match f {
-                                    Fd::File { file, .. } => Fd::File { file, pos: p },
-                                    Fd::Dir { dir, .. } => Fd::Dir { dir, pos: p },
-                                    _ => unreachable!(),
-                                },
-                            );
-                            p as i64
+                    match p {
+                        Ok(p) if p >= 0 => {
+                            self.fs.set_pos(ofd, p as u64);
+                            p
                         }
-                        _ => -EINVAL,
+                        Ok(_) => -EINVAL,
+                        Err(e) => e,
                     }
                 }
             },
@@ -1041,7 +1216,7 @@ impl LinuxEnv {
                 (None, _) => -EBADF,
                 (Some(_), None) => -24, // EMFILE
                 (Some(f), Some(n)) => {
-                    self.fds.insert(n, f);
+                    self.install_fd(n, f);
                     n as i64
                 }
             },
@@ -1060,7 +1235,7 @@ impl LinuxEnv {
                     }
                     Some(_) if a[2] != u64::MAX && a[2] & !0o2000000 != 0 => -EINVAL,
                     Some(f) => {
-                        self.fds.insert(a[1], f);
+                        self.install_fd(a[1], f);
                         a[1] as i64
                     }
                 }
@@ -1073,22 +1248,125 @@ impl LinuxEnv {
                         _ if a[2] >= MAX_FD => -EINVAL,
                         None => -24,
                         Some(n) => {
-                            self.fds.insert(n, f);
+                            self.install_fd(n, f);
                             n as i64
                         }
                     },
-                    1 | 2 | 4 => 0, // F_GETFD, F_SETFD, F_SETFL
+                    1 | 2 => 0, // F_GETFD, F_SETFD
+                    // F_SETFL: of the flags kept, only O_APPEND can change.
+                    4 => {
+                        if let Fd::File { ofd } = f {
+                            self.fs.set_append(ofd, a[2] & guestfs::O_APPEND != 0);
+                        }
+                        0
+                    }
                     // F_GETFL: O_WRONLY for the outputs, O_RDWR for devices,
-                    // O_RDONLY (with O_DIRECTORY for directories) otherwise.
+                    // O_RDONLY with O_DIRECTORY for directories, and the
+                    // access mode and O_APPEND a file was opened with.
                     3 => match f {
                         Fd::Stdout | Fd::Stderr => 1,
                         Fd::Null | Fd::Zero | Fd::Urandom => 2,
                         Fd::Dir { .. } => 0o200000,
-                        _ => 0,
+                        Fd::File { ofd } => self.fs.description(ofd).map_or(0, |o| o.flags as i64),
+                        Fd::Stdin => 0,
                     },
                     _ => -EINVAL,
                 },
             },
+            FTRUNCATE => match self.fds.get(&a[0]).copied() {
+                None => -EBADF,
+                Some(_) if (a[1] as i64) < 0 => -EINVAL,
+                Some(Fd::File { ofd }) => self.fs.truncate_open(ofd, a[1]).map_or_else(|e| e, |()| 0),
+                Some(_) => -EINVAL,
+            },
+            TRUNCATE => match self.resolve(mem, AT_FDCWD as u64, a[0]) {
+                Err(e) => e,
+                Ok(_) if (a[1] as i64) < 0 => -EINVAL,
+                Ok(path) => match self.node(&path) {
+                    Some(Node::Dev(_)) => -EINVAL,
+                    Some(Node::Dir) if reserved(&path) => -EISDIR,
+                    _ => self.fs.truncate_path(&path, a[1]).map_or_else(|e| e, |()| 0),
+                },
+            },
+            FSYNC | FDATASYNC => {
+                if self.fds.contains_key(&a[0]) {
+                    0
+                } else {
+                    -EBADF
+                }
+            }
+            SYNC => 0,
+            MKDIRAT => match self.resolve(mem, a[0], a[1]) {
+                Err(e) => e,
+                Ok(path) if self.node(&path).is_some() => -EEXIST,
+                Ok(path) if reserved(&path) => -EACCES,
+                Ok(path) => self.fs.mkdir(&path, a[2] as u32).map_or_else(|e| e, |()| 0),
+            },
+            UNLINKAT => {
+                const AT_REMOVEDIR: u64 = 0x200;
+                let rmdir = a[2] & AT_REMOVEDIR != 0;
+                match self.resolve(mem, a[0], a[1]) {
+                    _ if a[2] & !AT_REMOVEDIR != 0 => -EINVAL,
+                    Err(e) => e,
+                    Ok(path) if path == "/dev" => {
+                        if rmdir {
+                            -EBUSY
+                        } else {
+                            -EISDIR
+                        }
+                    }
+                    Ok(path) if reserved(&path) => {
+                        if self.node(&path).is_some() {
+                            -EACCES
+                        } else {
+                            -ENOENT
+                        }
+                    }
+                    Ok(path) if rmdir => match last_component(&read_cstr(mem, a[1])) {
+                        "." => -EINVAL,
+                        ".." => -ENOTEMPTY,
+                        _ => self.fs.rmdir(&path).map_or_else(|e| e, |()| 0),
+                    },
+                    Ok(path) => self.fs.unlink(&path).map_or_else(|e| e, |()| 0),
+                }
+            }
+            RENAMEAT2 => {
+                // renameat2(olddirfd, old, newdirfd, new, flags)
+                match (self.resolve(mem, a[0], a[1]), self.resolve(mem, a[2], a[3])) {
+                    (Err(e), _) | (_, Err(e)) => e,
+                    (Ok(old), _) if self.node(&old).is_none() => -ENOENT,
+                    (Ok(old), Ok(new)) if reserved(&old) || reserved(&new) => {
+                        if old == "/dev" {
+                            -EBUSY
+                        } else if reserved(&old) != reserved(&new) {
+                            -EXDEV // /dev is another file system
+                        } else {
+                            -EACCES
+                        }
+                    }
+                    (Ok(old), Ok(new)) => {
+                        let slash = read_cstr(mem, a[3]).ends_with('/');
+                        self.fs.rename(&old, &new, a[4], slash).map_or_else(|e| e, |()| 0)
+                    }
+                }
+            }
+            FCHMODAT => match self.resolve(mem, a[0], a[1]) {
+                Err(e) => e,
+                Ok(path) => match self.node(&path) {
+                    None => -ENOENT,
+                    Some(Node::Dev(_)) => 0,
+                    Some(_) if reserved(&path) => 0,
+                    Some(_) => self.fs.chmod_path(&path, a[2] as u32).map_or_else(|e| e, |()| 0),
+                },
+            },
+            FCHMOD => match self.fds.get(&a[0]).copied() {
+                None => -EBADF,
+                Some(Fd::File { ofd } | Fd::Dir { ofd }) => {
+                    self.fs.chmod_open(ofd, a[1] as u32).map_or_else(|e| e, |()| 0)
+                }
+                Some(_) => 0,
+            },
+            UMASK => self.fs.set_umask(a[0] as u32) as i64,
             GETCWD => {
                 // The raw syscall returns the length written, including the NUL.
                 let len = self.cwd.len() as u64 + 1;
@@ -1165,9 +1443,11 @@ impl LinuxEnv {
                     // kill: this process, its group (0) or every process (-1).
                     _ => (if matches!(a[0] as i64, 0 | -1) { PID } else { a[0] }, a[1]),
                 };
+                // The process, or (tkill, tgkill) one of its threads.
+                let thread = num != KILL && self.threads.as_ref().is_some_and(|t| t.is_live_thread(target));
                 if sig > 64 {
                     -EINVAL
-                } else if target != PID {
+                } else if target != PID && !thread {
                     -ESRCH
                 } else if sig == 0 {
                     0
@@ -1194,8 +1474,9 @@ impl LinuxEnv {
                 }
             }
             CLOCK_GETTIME | CLOCK_GETRES => {
-                // 1 instruction == 1 ns. CPU-time clocks (2, 3 and the
-                // negative per-process/thread ids) exclude time slept.
+                // Simulated time (see `crate::guest_time`). CPU-time clocks
+                // (2, 3 and the negative per-process/thread ids) exclude
+                // time slept.
                 let id = a[0] as i32;
                 if id == 10 || id > 11 {
                     -EINVAL
@@ -1208,7 +1489,7 @@ impl LinuxEnv {
                 } else if a[1] == 0 {
                     -EFAULT
                 } else {
-                    let t = if id < 0 || id == 2 || id == 3 { instret } else { self.now_ns(instret) };
+                    let t = if id < 0 || id == 2 || id == 3 { self.cpu_ns(instret) } else { self.now_ns(instret) };
                     mem.write_u64(a[1], t / NS);
                     mem.write_u64(a[1].wrapping_add(8), t % NS);
                     0
@@ -1243,7 +1524,7 @@ impl LinuxEnv {
             }
             TIMES => {
                 // Clock ticks at 100 Hz; all time is user time of this process.
-                let ticks = instret / 10_000_000;
+                let ticks = self.cpu_ns(instret) / 10_000_000;
                 if a[0] != 0 {
                     let mut b = [0u8; 32]; // struct tms: utime, stime, cutime, cstime
                     b[..8].copy_from_slice(&ticks.to_le_bytes());
@@ -1325,6 +1606,7 @@ impl LinuxEnv {
                 let flags = a[3];
                 const MAP_FIXED: u64 = 0x10;
                 const MAP_ANON: u64 = 0x20;
+                let map_err = if flags & MAP_ANON == 0 { self.map_check(a[4], a[2], flags) } else { 0 };
                 match page_up(a[1]) {
                     _ if a[1] == 0 => -EINVAL,
                     None => -ENOMEM,
@@ -1336,6 +1618,7 @@ impl LinuxEnv {
                         -EBADF
                     }
                     Some(_) if flags & MAP_ANON == 0 && a[5] & (PAGE - 1) != 0 => -EINVAL,
+                    Some(_) if map_err != 0 => map_err,
                     Some(len) => {
                         let addr = if flags & MAP_FIXED != 0 {
                             if a[0] & (PAGE - 1) != 0 || a[0].checked_add(len).is_none() {
@@ -1354,8 +1637,8 @@ impl LinuxEnv {
                         };
                         mem.map_region(addr, len);
                         // A file mapping is a private copy of the file's pages.
-                        if let (0, Some(Fd::File { file, .. })) = (flags & MAP_ANON, self.fds.get(&a[4])) {
-                            let data = &self.files[*file].data;
+                        if let (0, Some(&Fd::File { ofd })) = (flags & MAP_ANON, self.fds.get(&a[4])) {
+                            let data = self.fs.map_data(ofd).unwrap_or_default();
                             let off = (a[5] as usize).min(data.len());
                             let n = (a[1] as usize).min(data.len() - off);
                             mem.write_bytes(addr, &data[off..off + n]);
@@ -1393,6 +1676,15 @@ impl LinuxEnv {
                 0
             }
             RISCV_FLUSH_ICACHE => 0, // the frontend drops its decode cache
+            CLONE | CLONE3 => {
+                // Threads need a multithreaded process (`sim.multithreaded`).
+                let isa_num = match (self.abi, num) {
+                    (Abi::X86_64, CLONE) => 56,
+                    _ => num,
+                };
+                self.note_unknown(isa_num);
+                -ENOSYS
+            }
             _ => {
                 self.note_unknown(num);
                 -ENOSYS
@@ -1740,7 +2032,7 @@ mod tests {
             aux.insert(k, v);
             p += 16;
         }
-        assert_eq!(aux[&16], 0x112d, "AT_HWCAP: IMAFDC");
+        assert_eq!(aux[&16], 0x0020_112d, "AT_HWCAP: IMAFDCV");
         assert_eq!(aux[&17], 100, "AT_CLKTCK");
         assert_eq!(aux[&23], 0, "AT_SECURE");
         assert_eq!(aux[&31], mem.read_u64(sp + 8), "AT_EXECFN is argv[0]");
@@ -1764,7 +2056,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_file_system() {
+    fn input_files_and_directories() {
         let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
         env.add_file("/data/in.txt", b"hello world\n".to_vec()).unwrap();
         env.add_file("data/sub/x.bin", vec![1, 2, 3]).unwrap();
@@ -1786,20 +2078,18 @@ mod tests {
         assert_eq!(call(&mut env, &mut mem, LSEEK, &[3, (-2i64) as u64, 2]), 10);
         assert_eq!(call(&mut env, &mut mem, LSEEK, &[3, (-20i64) as u64, 1]), -EINVAL);
         assert_eq!(call(&mut env, &mut mem, FSTAT, &[3, 0x4000]), 0);
-        assert_eq!((mem.read_u32(0x4000 + 16), mem.read_u64(0x4000 + 48)), (S_IFREG | 0o444, 12));
-        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x2000, 1]), -EBADF);
-        // Opening for writing or creating fails on the read-only file system.
-        assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, p, 1, 0]), -EROFS);
+        assert_eq!((mem.read_u32(0x4000 + 16), mem.read_u64(0x4000 + 48)), (S_IFREG | 0o644, 12));
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x2000, 1]), -EBADF, "opened read-only");
         let q = put_str(&mut mem, 0x1100, "/data/new");
-        assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, q, 0o101, 0o644]), -EROFS);
         assert_eq!(call(&mut env, &mut mem, OPENAT, &[cwd, q, 0, 0]), -ENOENT);
         assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd, q, 0x4000, 0]), -ENOENT);
         assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 4]), 0);
-        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 2]), -EROFS);
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 2]), 0, "inputs are writable");
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 1]), -EACCES, "but not executable");
         // Directories: stat, listing, relative lookups and chdir.
         let d = put_str(&mut mem, 0x1200, "/data");
         assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd, d, 0x4000, 0]), 0);
-        assert_eq!(mem.read_u32(0x4000 + 16), S_IFDIR | 0o555);
+        assert_eq!(mem.read_u32(0x4000 + 16), S_IFDIR | 0o755);
         let dfd = call(&mut env, &mut mem, OPENAT, &[cwd, d, 0o200000, 0]) as u64;
         let n = call(&mut env, &mut mem, GETDENTS64, &[dfd, 0x5000, 4096]) as u64;
         let mut names = Vec::new();
@@ -1841,6 +2131,189 @@ mod tests {
         let ur = call(&mut env, &mut mem, OPENAT, &[cwd, path, 0, 0]) as u64;
         assert_eq!(call(&mut env, &mut mem, READ, &[ur, 0x2000, 8]), 8);
         assert_ne!(mem.read_u64(0x2000), 0);
+    }
+
+    /// Names listed by getdents64 on directory `path`.
+    fn dir_names(env: &mut LinuxEnv, mem: &mut GuestMemory, path: &str) -> Vec<String> {
+        let p = put_str(mem, 0xd000, path);
+        let fd = call(env, mem, OPENAT, &[AT_FDCWD as u64, p, 0o200000, 0]) as u64;
+        let n = call(env, mem, GETDENTS64, &[fd, 0xd100, 4096]) as u64;
+        let (mut off, mut names) = (0, Vec::new());
+        while off < n {
+            let mut name = Vec::new();
+            let mut k = 19;
+            while mem.read_u8(0xd100 + off + k) != 0 {
+                name.push(mem.read_u8(0xd100 + off + k));
+                k += 1;
+            }
+            names.push(String::from_utf8(name).unwrap());
+            off += mem.read_u16(0xd100 + off + 16) as u64;
+        }
+        assert_eq!(call(env, mem, CLOSE, &[fd]), 0);
+        names
+    }
+
+    /// `st_size` and `st_mode` of `path` (generic `struct stat`), or the error.
+    fn size_mode(env: &mut LinuxEnv, mem: &mut GuestMemory, path: &str) -> Result<(u64, u32), i64> {
+        let p = put_str(mem, 0xe000, path);
+        match call(env, mem, NEWFSTATAT, &[AT_FDCWD as u64, p, 0xf000, 0]) {
+            0 => Ok((mem.read_u64(0xf000 + 48), mem.read_u32(0xf000 + 16))),
+            e => Err(e),
+        }
+    }
+
+    fn bytes(mem: &mut GuestMemory, addr: u64, n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; n];
+        mem.read_bytes(addr, &mut b);
+        b
+    }
+
+    #[test]
+    fn writable_files() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.add_file("/in/data.txt", b"input".to_vec()).unwrap();
+        let cwd = AT_FDCWD as u64;
+        let open = |env: &mut LinuxEnv, mem: &mut GuestMemory, path: &str, flags: u64, mode: u64| {
+            let p = put_str(mem, 0x1000, path);
+            call(env, mem, OPENAT, &[cwd, p, flags, mode])
+        };
+        let write = |env: &mut LinuxEnv, mem: &mut GuestMemory, fd: i64, data: &[u8]| {
+            mem.write_bytes(0x2000, data);
+            call(env, mem, WRITE, &[fd as u64, 0x2000, data.len() as u64])
+        };
+        // Create, write, read back through a second descriptor.
+        let w = open(&mut env, &mut mem, "/out.txt", 0o1101, 0o666); // O_WRONLY|O_CREAT|O_TRUNC
+        assert_eq!(w, 3);
+        assert_eq!(write(&mut env, &mut mem, w, b"hello"), 5);
+        assert_eq!(size_mode(&mut env, &mut mem, "/out.txt"), Ok((5, S_IFREG | 0o644)));
+        assert_eq!(call(&mut env, &mut mem, READ, &[w as u64, 0x3000, 5]), -EBADF, "write-only");
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[w as u64, 3, 0]), 1, "F_GETFL: O_WRONLY");
+        let r = open(&mut env, &mut mem, "/out.txt", 0, 0);
+        assert_eq!(call(&mut env, &mut mem, READ, &[r as u64, 0x3000, 100]), 5);
+        assert_eq!(bytes(&mut mem, 0x3000, 5), b"hello");
+        assert_eq!(write(&mut env, &mut mem, r, b"x"), -EBADF, "read-only");
+        // lseek past the end, then a write leaves a zero-filled hole.
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[w as u64, 8, 0]), 8);
+        assert_eq!(write(&mut env, &mut mem, w, b"!"), 1);
+        assert_eq!(call(&mut env, &mut mem, PREAD64, &[r as u64, 0x3000, 100, 0]), 9);
+        assert_eq!(bytes(&mut mem, 0x3000, 9), b"hello\0\0\0!");
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[r as u64, 0, 3]), 0, "SEEK_DATA");
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[r as u64, 2, 4]), 9, "SEEK_HOLE: the end");
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[r as u64, 9, 3]), -ENXIO);
+        // pwrite does not move the offset; O_APPEND always writes at the end.
+        mem.write_bytes(0x2000, b"HE");
+        assert_eq!(call(&mut env, &mut mem, PWRITE64, &[w as u64, 0x2000, 2, 0]), 2);
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[w as u64, 0, 1]), 9);
+        assert_eq!(call(&mut env, &mut mem, PWRITE64, &[1, 0x2000, 2, 0]), -ESPIPE);
+        let a = open(&mut env, &mut mem, "/out.txt", 0o2001, 0); // O_WRONLY|O_APPEND
+        assert_eq!(call(&mut env, &mut mem, FCNTL, &[a as u64, 3, 0]), 0o2001);
+        assert_eq!(write(&mut env, &mut mem, a, b"AB"), 2);
+        // writev / pwritev / preadv on files.
+        mem.write_bytes(0x2100, b"cdef");
+        for (i, (base, len)) in [(0x2100u64, 2u64), (0x2102, 2)].iter().enumerate() {
+            mem.write_u64(0x2200 + 16 * i as u64, *base);
+            mem.write_u64(0x2208 + 16 * i as u64, *len);
+        }
+        assert_eq!(call(&mut env, &mut mem, WRITEV, &[a as u64, 0x2200, 2]), 4);
+        assert_eq!(call(&mut env, &mut mem, PWRITEV, &[w as u64, 0x2200, 1, 5]), 2);
+        mem.write_u64(0x2300, 0x3000);
+        mem.write_u64(0x2308, 100);
+        assert_eq!(call(&mut env, &mut mem, PREADV, &[r as u64, 0x2300, 1, 0]), 15);
+        assert_eq!(bytes(&mut mem, 0x3000, 15), b"HEllocd\0!ABcdef");
+        // A private mapping copies the current contents.
+        let m = call(&mut env, &mut mem, MMAP, &[0, 4096, 1, 2, r as u64, 0]) as u64;
+        assert_eq!(bytes(&mut mem, m, 15), b"HEllocd\0!ABcdef");
+        assert_eq!(call(&mut env, &mut mem, MMAP, &[0, 4096, 1, 2, w as u64, 0]), -EACCES, "write-only");
+        let rw = open(&mut env, &mut mem, "/out.txt", 2, 0);
+        assert_eq!(call(&mut env, &mut mem, MMAP, &[0, 4096, 3, 1, rw as u64, 0]), -ENODEV, "shared, writable");
+        assert_eq!(call(&mut env, &mut mem, MMAP, &[0, 4096, 3, 1, r as u64, 0]), -EACCES);
+        // Truncation.
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[w as u64, 3]), 0);
+        assert_eq!(size_mode(&mut env, &mut mem, "/out.txt").unwrap().0, 3);
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[r as u64, 0]), -EINVAL, "not open for writing");
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[w as u64, u64::MAX]), -EINVAL);
+        let p = put_str(&mut mem, 0x1000, "/out.txt");
+        assert_eq!(call(&mut env, &mut mem, TRUNCATE, &[p, 6]), 0);
+        assert_eq!(call(&mut env, &mut mem, PREAD64, &[r as u64, 0x3000, 100, 0]), 6);
+        assert_eq!(bytes(&mut mem, 0x3000, 6), b"HEl\0\0\0");
+        let p = put_str(&mut mem, 0x1000, "/in");
+        assert_eq!(call(&mut env, &mut mem, TRUNCATE, &[p, 0]), -EISDIR);
+        let p = put_str(&mut mem, 0x1000, "/dev/null");
+        assert_eq!(call(&mut env, &mut mem, TRUNCATE, &[p, 0]), -EINVAL);
+        // O_EXCL, and O_TRUNC on open.
+        assert_eq!(open(&mut env, &mut mem, "/out.txt", 0o301, 0o644), -EEXIST);
+        let t = open(&mut env, &mut mem, "/out.txt", 0o1002, 0);
+        assert_eq!(size_mode(&mut env, &mut mem, "/out.txt").unwrap().0, 0);
+        assert_eq!(write(&mut env, &mut mem, t, b"final"), 5);
+        assert_eq!(call(&mut env, &mut mem, FSYNC, &[t as u64]), 0);
+        assert_eq!(call(&mut env, &mut mem, FDATASYNC, &[99]), -EBADF);
+        // Directories: mkdirat, getdents64 listing created files, rmdir.
+        let p = put_str(&mut mem, 0x1000, "/out");
+        assert_eq!(call(&mut env, &mut mem, MKDIRAT, &[cwd, p, 0o777]), 0);
+        assert_eq!(call(&mut env, &mut mem, MKDIRAT, &[cwd, p, 0o777]), -EEXIST);
+        assert_eq!(size_mode(&mut env, &mut mem, "/out"), Ok((4096, S_IFDIR | 0o755)));
+        let p = put_str(&mut mem, 0x1000, "/dev/new");
+        assert_eq!(call(&mut env, &mut mem, MKDIRAT, &[cwd, p, 0o777]), -EACCES);
+        let s = put_str(&mut mem, 0x1100, "/out");
+        assert_eq!(call(&mut env, &mut mem, CHDIR, &[s]), 0);
+        let f = open(&mut env, &mut mem, "b.txt", 0o101, 0o600);
+        assert_eq!(write(&mut env, &mut mem, f, b"bee"), 3);
+        assert!(open(&mut env, &mut mem, "a.txt", 0o101, 0o644) > 0);
+        assert_eq!(dir_names(&mut env, &mut mem, "/out"), [".", "..", "a.txt", "b.txt"]);
+        assert_eq!(dir_names(&mut env, &mut mem, "/"), [".", "..", "dev", "in", "out", "out.txt"]);
+        let p = put_str(&mut mem, 0x1000, "/out");
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0x200]), -ENOTEMPTY);
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0]), -EISDIR);
+        let p = put_str(&mut mem, 0x1000, "/out/.");
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0x200]), -EINVAL);
+        let p = put_str(&mut mem, 0x1000, "/dev/null");
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0]), -EACCES);
+        assert_eq!(open(&mut env, &mut mem, "/dev/new", 0o101, 0o644), -EACCES);
+        // Rename: replace, RENAME_NOREPLACE, errors.
+        let (o, n) = (put_str(&mut mem, 0x1000, "a.txt"), put_str(&mut mem, 0x1100, "/out/b.txt"));
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, o, cwd, n, 1]), -EEXIST);
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, o, cwd, n, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, o, cwd, n, 0]), -ENOENT);
+        assert_eq!(size_mode(&mut env, &mut mem, "/out/b.txt"), Ok((0, S_IFREG | 0o644)));
+        // The replaced file is still open: its descriptor keeps working.
+        assert_eq!(call(&mut env, &mut mem, PREAD64, &[f as u64, 0x3000, 10, 0]), -EBADF, "O_WRONLY");
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[f as u64, 0x4000]), 0);
+        assert_eq!((mem.read_u64(0x4000 + 48), mem.read_u32(0x4000 + 20)), (3, 0), "size 3, unlinked");
+        let n2 = put_str(&mut mem, 0x1200, "/dev/x");
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, n, cwd, n2, 0]), -EXDEV, "/dev is another file system");
+        // unlink with the file still open (dup'd descriptors share the offset).
+        let u = open(&mut env, &mut mem, "/tmp.bin", 0o102, 0o644); // O_RDWR|O_CREAT
+        assert_eq!(write(&mut env, &mut mem, u, b"0123456789"), 10);
+        let d = call(&mut env, &mut mem, DUP, &[u as u64]);
+        let p = put_str(&mut mem, 0x1000, "/tmp.bin");
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0]), 0);
+        assert_eq!(size_mode(&mut env, &mut mem, "/tmp.bin"), Err(-ENOENT));
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[u as u64, 2, 0]), 2);
+        assert_eq!(call(&mut env, &mut mem, READ, &[d as u64, 0x3000, 3]), 3);
+        assert_eq!(bytes(&mut mem, 0x3000, 3), b"234");
+        assert_eq!(call(&mut env, &mut mem, LSEEK, &[u as u64, 0, 1]), 5, "shared offset");
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[u as u64]), 0);
+        assert_eq!(call(&mut env, &mut mem, READ, &[d as u64, 0x3000, 100]), 5);
+        // Permission bits: umask, fchmod, access.
+        assert_eq!(call(&mut env, &mut mem, UMASK, &[0o077]), 0o022);
+        let x = open(&mut env, &mut mem, "/x", 0o101, 0o777);
+        assert_eq!(size_mode(&mut env, &mut mem, "/x").unwrap().1, S_IFREG | 0o700);
+        assert_eq!(call(&mut env, &mut mem, FCHMOD, &[x as u64, 0o444]), 0);
+        let p = put_str(&mut mem, 0x1000, "/x");
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 2]), -EACCES);
+        assert_eq!(open(&mut env, &mut mem, "/x", 1, 0), -EACCES);
+        assert_eq!(call(&mut env, &mut mem, FCHMODAT, &[cwd, p, 0o644]), 0);
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd, p, 6]), 0);
+        // What the program wrote, by path; inputs are not included.
+        assert_eq!(
+            env.written_files(),
+            [
+                ("/out.txt".to_string(), b"final".to_vec()),
+                ("/out/b.txt".to_string(), vec![]),
+                ("/x".to_string(), vec![])
+            ]
+        );
+        assert_eq!(&env.files()[0].data[..], b"input");
     }
 
     /// `st_ino` of `path` (generic `struct stat`).
@@ -1909,6 +2382,23 @@ mod tests {
         assert_eq!(open(&mut env, &mut mem, "/d", 0o300), -EEXIST);
         assert_eq!(open(&mut env, &mut mem, "/d/f", 0o100), 3, "O_CREAT alone opens it");
         assert_eq!(open(&mut env, &mut mem, "/d/", 0o200000), 4);
+        // `..` steps out of a directory only: not out of a file or a missing
+        // name, and never above `/`.
+        assert_eq!(open(&mut env, &mut mem, "/d/f/../f", 0), -ENOTDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/g/../f", 0), -ENOENT);
+        assert_eq!(open(&mut env, &mut mem, "/d/../d/f", 0), 5);
+        assert_eq!(open(&mut env, &mut mem, "/../../d/f", 0), 6);
+        // O_CREAT with a trailing slash: EISDIR, existing or not, once the
+        // directories before it resolve.
+        assert_eq!(open(&mut env, &mut mem, "/d/f/", 0o101), -EISDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/new/", 0o101), -EISDIR);
+        assert_eq!(open(&mut env, &mut mem, "/d/g/new/", 0o101), -ENOENT);
+        assert_eq!(open(&mut env, &mut mem, "/d/f/x/", 0o101), -ENOTDIR);
+        // Renaming into or out of /dev crosses file systems.
+        let (p, q) = (put_str(&mut mem, 0x1000, "/d/f"), put_str(&mut mem, 0x1100, "/dev/x"));
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, p, cwd, q, 0]), -EXDEV);
+        let n = put_str(&mut mem, 0x1200, "/dev/null");
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd, n, cwd, p, 0]), -EXDEV);
     }
 
     #[test]
@@ -2049,8 +2539,10 @@ mod tests {
         enum R {
             Out,
             In,
-            File(usize, u64),
-            Dir(u64),
+            /// A file and its open file description (an index into `pos`).
+            File(usize, usize),
+            /// A directory's open file description.
+            Dir(usize),
             Dev,
         }
         let files: [&[u8]; 2] = [b"0123456789abcdef", b"xyz"];
@@ -2063,6 +2555,8 @@ mod tests {
                 put_str(&mut mem, 0x1000 + 0x100 * i as u64, p);
             }
             let mut model: BTreeMap<u64, R> = BTreeMap::from([(0, R::In), (1, R::Out), (2, R::Out)]);
+            // Offsets of the open file descriptions, shared by duplicates.
+            let mut pos: Vec<u64> = Vec::new();
             let lowest = |m: &BTreeMap<u64, R>, min: u64| (min..).find(|f| !m.contains_key(f)).unwrap();
             let mut x = seed.wrapping_mul(0x2545_f491_4f6c_dd1d);
             for step in 0..300 {
@@ -2074,8 +2568,8 @@ mod tests {
                         let k = ((r >> 16) % paths.len() as u64) as usize;
                         let got = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, 0x1000 + 0x100 * k as u64, 0, 0]);
                         let want = match k {
-                            0 | 1 => Ok(R::File(k, 0)),
-                            2 => Ok(R::Dir(0)),
+                            0 | 1 => Ok(R::File(k, pos.len())),
+                            2 => Ok(R::Dir(pos.len())),
                             3 => Err(-ENOENT),
                             4 => Ok(R::Dev),
                             _ => Err(-ENOTDIR),
@@ -2084,6 +2578,9 @@ mod tests {
                             Ok(f) => {
                                 let n = lowest(&model, 0);
                                 assert_eq!(got, n as i64, "{ctx}");
+                                if matches!(f, R::File(..) | R::Dir(_)) {
+                                    pos.push(0);
+                                }
                                 model.insert(n, f);
                             }
                             Err(e) => assert_eq!(got, e, "{ctx}"),
@@ -2123,16 +2620,16 @@ mod tests {
                             None | Some(R::Out) => assert_eq!(got, -EBADF, "{ctx}"),
                             Some(R::In) | Some(R::Dev) => assert_eq!(got, 0, "{ctx}"),
                             Some(R::Dir(_)) => assert_eq!(got, -EISDIR, "{ctx}"),
-                            Some(R::File(i, pos)) => {
+                            Some(R::File(i, o)) => {
                                 let d = files[i];
-                                let n = (len as usize).min(d.len().saturating_sub(pos as usize));
+                                let n = (len as usize).min(d.len().saturating_sub(pos[o] as usize));
                                 assert_eq!(got, n as i64, "{ctx}");
                                 let mut b = vec![0u8; n];
                                 mem.read_bytes(0x8000, &mut b);
-                                let at = (pos as usize).min(d.len());
+                                let at = (pos[o] as usize).min(d.len());
                                 assert_eq!(b, &d[at..at + n], "{ctx}");
-                                // Duplicates share nothing here: each fd has its own offset.
-                                model.insert(fd, R::File(i, pos + n as u64));
+                                // Duplicates share the description and so the offset.
+                                pos[o] += n as u64;
                             }
                         }
                     }
@@ -2144,22 +2641,23 @@ mod tests {
                             None => assert_eq!(got, -EBADF, "{ctx}"),
                             Some(R::In | R::Out) => assert_eq!(got, -ESPIPE, "{ctx}"),
                             Some(R::Dev) => assert_eq!(got, 0, "{ctx}"),
-                            Some(R::File(_, pos) | R::Dir(pos)) => {
+                            Some(R::File(_, o) | R::Dir(o)) => {
                                 let end = match model[&fd] {
                                     R::File(i, _) => files[i].len() as i64,
                                     _ => 4, // ., .., a, b
                                 };
-                                let base = [Some(0), Some(pos as i64), Some(end), None][whence as usize];
+                                let base = [Some(0), Some(pos[o] as i64), Some(end), None][whence as usize];
+                                let data = matches!(model[&fd], R::File(..)) && whence == 3;
                                 match base.map(|b| b + off) {
+                                    // SEEK_DATA: a file is data up to its end.
+                                    _ if data && (off < 0 || off >= end) => assert_eq!(got, -ENXIO, "{ctx}"),
+                                    _ if data => {
+                                        assert_eq!(got, off, "{ctx}");
+                                        pos[o] = off as u64;
+                                    }
                                     Some(p) if p >= 0 => {
                                         assert_eq!(got, p, "{ctx}");
-                                        model.insert(
-                                            fd,
-                                            match model[&fd] {
-                                                R::File(i, _) => R::File(i, p as u64),
-                                                _ => R::Dir(p as u64),
-                                            },
-                                        );
+                                        pos[o] = p as u64;
                                     }
                                     _ => assert_eq!(got, -EINVAL, "{ctx}"),
                                 }
@@ -2177,11 +2675,11 @@ mod tests {
                         let got = call(&mut env, &mut mem, GETDENTS64, &[fd, 0xa000, 64]);
                         match model.get(&fd).copied() {
                             None => assert_eq!(got, -EBADF, "{ctx}"),
-                            Some(R::Dir(pos)) => {
+                            Some(R::Dir(o)) => {
                                 // 24-byte records: 2 fit in 64 bytes.
-                                let n = 4u64.saturating_sub(pos).min(2);
+                                let n = 4u64.saturating_sub(pos[o]).min(2);
                                 assert_eq!(got, 24 * n as i64, "{ctx}");
-                                model.insert(fd, R::Dir(pos + n));
+                                pos[o] += n;
                             }
                             Some(_) => assert_eq!(got, -ENOTDIR, "{ctx}"),
                         }

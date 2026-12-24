@@ -27,9 +27,11 @@
 //! XMM0..XMM15 = 32..47, x87 registers = 48..55 (renamed stack slots, see
 //! [`x87`]), x87 status/control = 56, internal temporaries = 64..71.
 
+mod ckpt;
 pub mod decode;
 pub mod disasm;
 pub mod f80;
+mod spec;
 mod sse;
 mod x87;
 
@@ -205,8 +207,10 @@ pub struct X86Frontend {
     pub xmm: [u128; 16],
     pub fs_base: u64,
     pub gs_base: u64,
-    pub mem: GuestMemory,
-    pub env: LinuxEnv,
+    /// Boxed so that the threads of a process can swap the shared memory
+    /// and environment in cheaply (see [`crate::threads`]).
+    pub mem: Box<GuestMemory>,
+    pub env: Box<LinuxEnv>,
     exit: Option<i64>,
     instret: u64,
     seq: u64,
@@ -222,6 +226,8 @@ pub struct X86Frontend {
     /// Effective address of the current instruction's explicit memory
     /// operand, computed before any of its register writes.
     cur_ea: u64,
+    /// Architectural state saved while a wrong path executes (see `spec.rs`).
+    spec_saved: Option<Box<X86Frontend>>,
 }
 
 impl X86Frontend {
@@ -244,11 +250,11 @@ impl X86Frontend {
             xmm: [0; 16],
             fs_base: 0,
             gs_base: 0,
-            mem,
+            mem: Box::new(mem),
             env: {
                 let mut env = LinuxEnv::new(brk);
                 env.set_abi(crate::syscall::Abi::X86_64);
-                env
+                Box::new(env)
             },
             exit: None,
             instret: 0,
@@ -261,6 +267,7 @@ impl X86Frontend {
             mxcsr: MXCSR_RESET,
             fpu: x87::X87::default(),
             cur_ea: 0,
+            spec_saved: None,
         }
     }
 
@@ -648,6 +655,7 @@ impl X86Frontend {
             96 => nr::GETTIMEOFDAY,
             97 => nr::GETRLIMIT,
             99 => nr::SYSINFO,
+            100 => nr::TIMES,
             102 => nr::GETUID,
             104 => nr::GETGID,
             107 => nr::GETEUID,
@@ -672,6 +680,8 @@ impl X86Frontend {
             332 => nr::STATX,
             nr::SIMPIPE_ROI => nr::SIMPIPE_ROI,
             17 => nr::PREAD64,
+            56 => nr::CLONE,
+            435 => nr::CLONE3,
             80 => nr::CHDIR,
             217 => nr::GETDENTS64,
             269 | 439 => nr::FACCESSAT,
@@ -681,6 +691,22 @@ impl X86Frontend {
             21 => nr::FACCESSAT,
             // dup2: dup3 that allows equal descriptors.
             33 => nr::DUP3,
+            // Writable files: the *at forms and the legacy path-based calls.
+            18 => nr::PWRITE64,
+            74 => nr::FSYNC,
+            75 => nr::FDATASYNC,
+            76 => nr::TRUNCATE,
+            77 => nr::FTRUNCATE,
+            91 => nr::FCHMOD,
+            95 => nr::UMASK,
+            162 => nr::SYNC,
+            258 | 83 => nr::MKDIRAT,
+            263 | 84 | 87 => nr::UNLINKAT,
+            264 | 316 | 82 => nr::RENAMEAT2,
+            268 | 90 => nr::FCHMODAT,
+            295 => nr::PREADV,
+            296 => nr::PWRITEV,
+            85 => nr::OPENAT,
             // Handled locally below.
             89 | 158 | 63 | 201 => u64::MAX,
             _ => u64::MAX - 1,
@@ -689,6 +715,16 @@ impl X86Frontend {
         let a = match n {
             2 | 4 | 6 | 21 => [AT_FDCWD, a[0], a[1], a[2], 0, 0],
             33 => [a[0], a[1], u64::MAX, 0, 0, 0],
+            // mkdir(path, mode), chmod(path, mode), unlink(path), rmdir(path)
+            // (unlinkat with AT_REMOVEDIR), creat(path, mode) (open with
+            // O_WRONLY | O_CREAT | O_TRUNC), rename(old, new), and renameat,
+            // which is renameat2 without flags.
+            83 | 90 => [AT_FDCWD, a[0], a[1], 0, 0, 0],
+            87 => [AT_FDCWD, a[0], 0, 0, 0, 0],
+            84 => [AT_FDCWD, a[0], 0x200, 0, 0, 0],
+            85 => [AT_FDCWD, a[0], 0o1101, a[1], 0, 0],
+            82 => [AT_FDCWD, a[0], AT_FDCWD, a[1], 0, 0],
+            264 => [a[0], a[1], a[2], a[3], 0, 0],
             _ => a,
         };
         let ret: i64 = if generic == u64::MAX {
@@ -1475,7 +1511,8 @@ impl X86Frontend {
                 e.uop(System, &[0], &[1, 2]).serialize = true;
             }
             Op::Rdtsc => {
-                self.tsc = self.instret;
+                // The time-stamp counter runs at the core clock.
+                self.tsc = self.env.clock.cycles(self.instret);
                 self.gpr[0] = self.tsc & 0xffff_ffff;
                 self.gpr[2] = self.tsc >> 32;
                 let u = e.uop(System, &[], &[0, 2]);
@@ -2186,6 +2223,10 @@ impl Frontend for X86Frontend {
         self.env.set_strict(on);
     }
 
+    fn attach_gpu(&mut self, dev: crate::hetero::DeviceHandle) {
+        self.env.gpu = Some(dev);
+    }
+
     fn isa(&self) -> Isa {
         Isa::X86
     }
@@ -2225,15 +2266,15 @@ impl Frontend for X86Frontend {
     }
 
     fn exit_code(&self) -> Option<i64> {
-        self.exit
+        self.arch().exit
     }
 
     fn pc(&self) -> Addr {
-        self.rip
+        self.arch().rip
     }
 
     fn instret(&self) -> u64 {
-        self.instret
+        self.arch().instret
     }
 
     fn disasm(&mut self, pc: Addr) -> (String, u8) {
@@ -2250,6 +2291,9 @@ impl Frontend for X86Frontend {
     }
 
     fn regs(&self) -> Vec<RegValue> {
+        if let Some(saved) = self.spec_saved.as_deref() {
+            return saved.regs();
+        }
         let mut v: Vec<RegValue> =
             GPR_NAMES.iter().zip(self.gpr.iter()).map(|(n, &x)| RegValue { name: n.to_string(), value: x }).collect();
         v.push(RegValue { name: "rip".into(), value: self.rip });
@@ -2282,13 +2326,74 @@ impl Frontend for X86Frontend {
         &self.env.roi_events
     }
 
+    fn guest_clock(&mut self) -> Option<&mut crate::guest_time::GuestClock> {
+        Some(&mut self.env.clock)
+    }
+
+    fn save_checkpoint(&self, e: &mut crate::checkpoint::Enc) -> Result<(), String> {
+        // Only architectural state is saved: never during a wrong path (whose
+        // registers and store overlay are speculative).
+        if self.spec_saved.is_some() {
+            return Err("a program on a wrong path cannot be checkpointed".into());
+        }
+        if self.env.gpu.is_some() {
+            return Err("a process with an attached GPU (heterogeneous mode) cannot be checkpointed: the \
+                        device state is not saved"
+                .into());
+        }
+        self.save_state(e);
+        Ok(())
+    }
+
+    fn written_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.env.written_files()
+    }
+
+    fn spec_enter(&mut self, pc: Addr) -> bool {
+        self.wp_enter(pc)
+    }
+    fn spec_step(&mut self, out: &mut Vec<MicroOp>) -> bool {
+        self.wp_step(out)
+    }
+    fn spec_redirect(&mut self, pc: Addr) {
+        self.wp_redirect(pc)
+    }
+    fn spec_exit(&mut self) {
+        self.wp_exit()
+    }
+    fn thread_parts(&mut self) -> Option<crate::isa::ThreadParts<'_>> {
+        Some(crate::isa::ThreadParts { mem: &mut self.mem, env: &mut self.env })
+    }
+
+    fn spawn_thread(&mut self, stack: u64, tls: Option<u64>) -> Option<Box<dyn Frontend>> {
+        // Copy everything but the shared state (left empty in the copy).
+        let mem = std::mem::take(&mut self.mem);
+        let env = std::mem::replace(&mut self.env, Box::new(LinuxEnv::new(0)));
+        let mut child = Box::new(self.clone());
+        child.spec_saved = None;
+        self.mem = mem;
+        self.env = env;
+        child.gpr[0] = 0;
+        if stack != 0 {
+            child.gpr[4] = stack;
+        }
+        if let Some(fs) = tls {
+            child.fs_base = fs;
+        }
+        Some(child)
+    }
+
+    fn set_syscall_return(&mut self, value: i64) {
+        self.gpr[0] = value as u64;
+    }
+
     /// 16 GPRs + RFLAGS.
     fn arch_int_regs(&self) -> u32 {
-        17
+        crate::types::Isa::X86.arch_regs().0
     }
 
     fn arch_fp_regs(&self) -> u32 {
-        16
+        crate::types::Isa::X86.arch_regs().1
     }
 
     fn flags_reg(&self) -> Option<ArchReg> {
@@ -2433,5 +2538,116 @@ mod pint_tests {
         assert_eq!(pint(0xda, 0x05ff, 0x0710) & 0xffff, 0x0510);
         assert_eq!(pint(0xdc, 0xf0, 0x20) & 0xff, 0xff);
         assert_eq!(pint(0xf6, 0x0102, 0x0301) & 0xffff_ffff_ffff_ffff, 3);
+    }
+}
+
+#[cfg(test)]
+mod file_syscall_tests {
+    use super::X86Frontend;
+    use crate::isa::{run_functional, Frontend};
+
+    const BASE: u64 = 0x40_0000;
+    const AT_FDCWD: i32 = -100;
+
+    /// Machine code making x86-64 syscalls (number, up to five arguments;
+    /// a `Str` argument is the address of a NUL-terminated string), storing
+    /// each result at `BASE + 0xc00 + 8 * i`, then returning 0.
+    enum Arg {
+        Int(i32),
+        Str(&'static str),
+    }
+
+    fn program(calls: &[(u32, Vec<Arg>)]) -> Vec<u8> {
+        let mut code = Vec::new();
+        let mut strings: Vec<u8> = Vec::new();
+        // rdi, rsi, rdx, r10, r8 as (REX, ModRM) of `mov r64, imm32`.
+        let regs = [(0x48u8, 0xc7u8), (0x48, 0xc6), (0x48, 0xc2), (0x49, 0xc2), (0x49, 0xc0)];
+        for (i, (nr, args)) in calls.iter().enumerate() {
+            code.extend([0x48, 0xc7, 0xc0]);
+            code.extend(nr.to_le_bytes());
+            for (k, a) in args.iter().enumerate() {
+                let v = match a {
+                    Arg::Int(v) => *v,
+                    Arg::Str(s) => {
+                        let at = BASE as i32 + 0x800 + strings.len() as i32;
+                        strings.extend(s.as_bytes());
+                        strings.push(0);
+                        at
+                    }
+                };
+                code.extend([regs[k].0, 0xc7, regs[k].1]);
+                code.extend(v.to_le_bytes());
+            }
+            code.extend([0x0f, 0x05]); // syscall
+            code.extend([0x48, 0x89, 0x04, 0x25]); // mov [abs32], rax
+            code.extend((BASE as u32 + 0xc00 + 8 * i as u32).to_le_bytes());
+        }
+        code.extend([0x31, 0xc0, 0xc3]); // xor eax, eax; ret
+        assert!(code.len() <= 0x800 && strings.len() <= 0x400);
+        code.resize(0x800, 0x90);
+        code.extend(strings);
+        code.resize(0x1000, 0);
+        code
+    }
+
+    #[test]
+    fn legacy_and_at_file_calls_map_to_the_generic_ones() {
+        use Arg::*;
+        let calls = vec![
+            (85, vec![Str("/f"), Int(0o644)]),                                   // creat -> 3
+            (1, vec![Int(3), Str("abc"), Int(3)]),                               // write
+            (18, vec![Int(3), Str("abc"), Int(3), Int(5)]),                      // pwrite64
+            (77, vec![Int(3), Int(7)]),                                          // ftruncate
+            (83, vec![Str("/d"), Int(0o755)]),                                   // mkdir
+            (82, vec![Str("/f"), Str("/d/g")]),                                  // rename
+            (264, vec![Int(AT_FDCWD), Str("/d/g"), Int(AT_FDCWD), Str("/d/h")]), // renameat
+            (76, vec![Str("/d/h"), Int(6)]),                                     // truncate
+            (74, vec![Int(3)]),                                                  // fsync
+            (75, vec![Int(3)]),                                                  // fdatasync
+            (95, vec![Int(0)]),                                                  // umask -> 0o22
+            (90, vec![Str("/d/h"), Int(0o600)]),                                 // chmod
+            (2, vec![Str("/x"), Int(0o101), Int(0o644)]),                        // open -> 4
+            (87, vec![Str("/x")]),                                               // unlink
+            (84, vec![Str("/d")]),                                               // rmdir -> ENOTEMPTY
+            (258, vec![Int(AT_FDCWD), Str("/e"), Int(0o700)]),                   // mkdirat
+            (263, vec![Int(AT_FDCWD), Str("/e"), Int(0x200)]),                   // unlinkat(AT_REMOVEDIR)
+            (316, vec![Int(AT_FDCWD), Str("/d/h"), Int(AT_FDCWD), Str("/d/h"), Int(1)]), // renameat2 -> EEXIST
+            (268, vec![Int(AT_FDCWD), Str("/nope"), Int(0o600)]),                // fchmodat -> ENOENT
+            (91, vec![Int(3), Int(0o640)]),                                      // fchmod
+            (162, vec![]),                                                       // sync
+            (87, vec![Str("/x")]),                                               // unlink -> ENOENT
+        ];
+        let want: [i64; 22] = [3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0o22, 0, 4, 0, -39, 0, 0, -17, -2, 0, 0, -2];
+        let mut fe = X86Frontend::from_code(&program(&calls), BASE);
+        run_functional(&mut fe, 10_000).unwrap();
+        assert_eq!(fe.exit_code(), Some(0));
+        let got: Vec<i64> = (0..want.len() as u64).map(|i| fe.mem.read_u64(BASE + 0xc00 + 8 * i) as i64).collect();
+        assert_eq!(got, want);
+        assert_eq!(fe.env.written_files(), [("/d/h".to_string(), b"abc\0\0a".to_vec())]);
+        assert!(fe.env.unknown_syscalls().is_empty());
+        let e = fe.env.fs().entry("/d/h").unwrap();
+        assert_eq!(fe.env.fs().stat_entry(e).mode, 0o100640);
+    }
+
+    /// The time calls of x86-64 reach the simulated clock (none returns
+    /// -ENOSYS): times, time, gettimeofday, sysinfo, clock_gettime.
+    #[test]
+    fn legacy_time_calls_map_to_the_generic_ones() {
+        use Arg::*;
+        // A 128-byte buffer for the structures the calls write.
+        const BUF: &str = "................................................................................................................................";
+        let calls = vec![
+            (100, vec![Int(0)]),           // times(NULL) -> ticks
+            (201, vec![Int(0)]),           // time(NULL) -> seconds
+            (96, vec![Int(0), Int(0)]),    // gettimeofday(NULL, NULL)
+            (99, vec![Str(BUF)]),          // sysinfo(buf)
+            (228, vec![Int(1), Str(BUF)]), // clock_gettime(MONOTONIC, buf)
+        ];
+        let mut fe = X86Frontend::from_code(&program(&calls), BASE);
+        run_functional(&mut fe, 10_000).unwrap();
+        assert_eq!(fe.exit_code(), Some(0));
+        let got: Vec<i64> = (0..5).map(|i| fe.mem.read_u64(BASE + 0xc00 + 8 * i) as i64).collect();
+        assert_eq!(got, [0, 0, 0, 0, 0]);
+        assert!(fe.env.unknown_syscalls().is_empty(), "{:?}", fe.env.unknown_syscalls());
     }
 }

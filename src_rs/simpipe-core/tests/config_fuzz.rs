@@ -2,7 +2,7 @@
 //! the program's instructions with its exit code, keeps its top-down slots
 //! consistent, and gives the same statistics with and without idle skipping.
 
-use simpipe_core::bpred::{DirKind, UpdateAt};
+use simpipe_core::bpred::{DirKind, IndirectKind, UpdateAt};
 use simpipe_core::config::{preset, MemDepPolicy, SimConfig, ThreadPolicy, PRESETS};
 use simpipe_core::isa::run_functional;
 use simpipe_core::sim::{Program, Simulation};
@@ -96,6 +96,7 @@ fn random_config(r: &mut Rng) -> SimConfig {
     o.mem_dep = r.pick(&[MemDepPolicy::Conservative, MemDepPolicy::StoreSets, MemDepPolicy::Oracle]);
     o.store_forward_latency = r.range(0, 6);
     o.macro_fusion = r.coin();
+    o.wrong_path = r.coin();
     let i = &mut c.inorder;
     i.threads = r.range(1, 4);
     i.fetch_width = r.range(1, 4);
@@ -123,15 +124,8 @@ fn random_config(r: &mut Rng) -> SimConfig {
         }
     }
     let b = &mut c.bpred;
-    b.kind = r.pick(&[
-        DirKind::StaticNotTaken,
-        DirKind::StaticBtfn,
-        DirKind::Bimodal,
-        DirKind::Gshare,
-        DirKind::Tournament,
-        DirKind::Tage,
-        DirKind::Perfect,
-    ]);
+    b.kind = r.pick(&DirKind::all().collect::<Vec<_>>());
+    b.indirect_kind = r.pick(&IndirectKind::all().collect::<Vec<_>>());
     b.update_at = r.pick(&[UpdateAt::Fetch, UpdateAt::Commit]);
     b.btb_assoc = r.pick(&[1, 2, 4]);
     b.btb_entries = b.btb_assoc * r.pick(&[1, 16, 512]);
@@ -143,6 +137,16 @@ fn random_config(r: &mut Rng) -> SimConfig {
     b.tage_tables = r.range(1, 8);
     b.tage_table_bits = r.range(2, 11);
     b.tage_max_history = r.range(8, 300);
+    b.perceptron_tables = r.range(1, 32);
+    b.perceptron_table_bits = r.range(4, 12);
+    b.perceptron_history = r.range(b.perceptron_tables, b.perceptron_tables * 16).min(256);
+    b.loop_bits = r.range(1, 8);
+    b.sc_tables = r.range(1, 8);
+    b.sc_table_bits = r.range(4, 12);
+    b.ittage_tables = r.range(1, 12);
+    b.ittage_table_bits = r.range(4, 11);
+    b.ittage_tag_bits = r.range(4, 16);
+    b.ittage_max_history = r.range(8, 300);
     c.mem.perfect = r.coin() && r.coin();
     c.mem.l1d.hit_latency = r.range(1, 5);
     c.mem.l1d.mshrs = r.range(1, 8);
@@ -154,6 +158,8 @@ fn slots_consistent(st: &SimStats) -> bool {
     st.cores.iter().all(|c| {
         let t = &c.topdown;
         t.retiring + t.bad_speculation + t.frontend_bound + t.backend_memory + t.backend_core == t.slots
+            && t.memory_l1 + t.memory_l2 + t.memory_l3 + t.memory_dram + t.memory_store == t.backend_memory
+            && t.frontend_latency + t.frontend_bandwidth == t.frontend_bound
     })
 }
 
@@ -165,18 +171,21 @@ fn strip(mut st: SimStats) -> SimStats {
 
 #[test]
 fn random_configurations_keep_architectural_results_and_exact_idle_skipping() {
-    let programs: Vec<(&str, Program)> = vec![
-        ("store_forward.s", Program::RiscvAsm(example("riscv/store_forward.s"))),
-        ("branchy.s", Program::RiscvAsm(example("riscv/branchy.s"))),
-        ("atomics", Program::RiscvAsm(ATOMICS.into())),
-        ("x86 loop", Program::X86Code(hex(X86_LOOP))),
-        ("x86 dhrystone", Program::Elf(example_bin("x86/dhrystone"))),
+    // Dhrystone prints the simulated time it measured, so its output, and
+    // the instructions printing it takes, follow the configuration: only its
+    // exit code is architectural.
+    let programs: Vec<(&str, Program, bool)> = vec![
+        ("store_forward.s", Program::RiscvAsm(example("riscv/store_forward.s")), false),
+        ("branchy.s", Program::RiscvAsm(example("riscv/branchy.s")), false),
+        ("atomics", Program::RiscvAsm(ATOMICS.into()), false),
+        ("x86 loop", Program::X86Code(hex(X86_LOOP)), false),
+        ("x86 dhrystone", Program::Elf(example_bin("x86/dhrystone")), true),
     ];
     let mut r = Rng(0x5eed);
     for round in 0..24 {
         let cfg = random_config(&mut r);
         cfg.validate().unwrap_or_else(|e| panic!("round {round}: generated an invalid configuration: {e}"));
-        for (name, prog) in &programs {
+        for (name, prog, reads_clock) in &programs {
             let (mut fe, _) = prog.frontend(&[], &[], false).unwrap();
             let n = run_functional(fe.as_mut(), u64::MAX).unwrap();
             let exit = fe.exit_code();
@@ -184,7 +193,11 @@ fn random_configurations_keep_architectural_results_and_exact_idle_skipping() {
             let st = Simulation::new(cfg.clone(), prog, &[]).unwrap().run().unwrap_or_else(|e| panic!("{what}: {e}"));
             for c in &st.cores {
                 for t in &c.threads {
-                    assert_eq!((t.insts, t.exit_code), (n, exit), "{what}: thread {}", t.tid);
+                    if *reads_clock {
+                        assert_eq!(t.exit_code, exit, "{what}: thread {}", t.tid);
+                    } else {
+                        assert_eq!((t.insts, t.exit_code), (n, exit), "{what}: thread {}", t.tid);
+                    }
                 }
             }
             assert!(slots_consistent(&st), "{what}: top-down slots {:?}", st.cores[0].topdown);

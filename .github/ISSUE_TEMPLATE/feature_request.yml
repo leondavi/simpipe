@@ -1,0 +1,46 @@
+name: Feature request
+description: Suggest a model, instruction, configuration parameter, statistic or tool.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to study or do?
+      description: The question you want to answer, or the task that is hard today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: |
+        What simpipe should do. For a timing model, a reference (paper, textbook
+        section or specification) helps; describe the idea in your own words.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - CPU core models
+        - Memory system (caches, prefetchers, DRAM)
+        - RISC-V
+        - x86-64
+        - GPU / OpenCL
+        - Statistics and output
+        - Command line
+        - Desktop app
+        - Python package
+        - Documentation
+  - type: checkboxes
+    id: contribute
+    attributes:
+      label: Contribution
+      options:
+        - label: I would like to work on this (see CONTRIBUTING.md).

@@ -1,11 +1,16 @@
 [package]
 name = "simpipe-cli"
-description = "Command-line interface for the simpipe simulator"
+description = "simpipe: cycle-level CPU and GPU micro-architecture simulator (command line tool)"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://leondavi.github.io/simpipe/guide/"
+readme = "README.md"
+keywords = ["simulator", "cpu", "gpu", "risc-v", "microarchitecture"]
+categories = ["simulation", "emulators", "command-line-utilities"]
 rust-version.workspace = true
 
 [[bin]]
@@ -13,6 +18,11 @@ name = "simpipe"
 path = "src/main.rs"
 
 [dependencies]
-simpipe-core = { path = "../simpipe-core" }
+# The version is needed to publish on crates.io; keep it equal to the
+# workspace version.
+simpipe-core = { path = "../simpipe-core", version = "0.1.4" }
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
+clap_complete = "4"
+clap_mangen = "0.3"
+toml.workspace = true

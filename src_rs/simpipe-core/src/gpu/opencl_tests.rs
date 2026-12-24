@@ -1486,3 +1486,475 @@ fn opencl_pointer_offsets_structs_and_local_2d() {
         assert_eq!(got[6 * g..6 * g + 6], want, "work-item {g}");
     }
 }
+
+#[test]
+fn opencl_popcount_clz_ctz_rotate_on_every_width() {
+    if !have_compiler() {
+        return;
+    }
+    // 24 results per (value, amount): popcount, clz, ctz, rotate on int,
+    // uint, char, uchar, short, ushort (narrow results zero-extended).
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0), x = in[2 * i], n = in[2 * i + 1];
+        int sx = (int)x; char c = (char)x; uchar uc = (uchar)x; short s = (short)x; ushort us = (ushort)x;
+        o[24 * i + 0] = popcount(sx); o[24 * i + 1] = clz(sx); o[24 * i + 2] = ctz(sx);
+        o[24 * i + 3] = rotate(sx, (int)n);
+        o[24 * i + 4] = popcount(x); o[24 * i + 5] = clz(x); o[24 * i + 6] = ctz(x); o[24 * i + 7] = rotate(x, n);
+        o[24 * i + 8] = (uchar)popcount(c); o[24 * i + 9] = (uchar)clz(c); o[24 * i + 10] = (uchar)ctz(c);
+        o[24 * i + 11] = (uchar)rotate(c, (char)n);
+        o[24 * i + 12] = popcount(uc); o[24 * i + 13] = clz(uc); o[24 * i + 14] = ctz(uc);
+        o[24 * i + 15] = rotate(uc, (uchar)n);
+        o[24 * i + 16] = (ushort)popcount(s); o[24 * i + 17] = (ushort)clz(s); o[24 * i + 18] = (ushort)ctz(s);
+        o[24 * i + 19] = (ushort)rotate(s, (short)n);
+        o[24 * i + 20] = popcount(us); o[24 * i + 21] = clz(us); o[24 * i + 22] = ctz(us);
+        o[24 * i + 23] = rotate(us, (ushort)n);
+    }";
+    let xs = [
+        0u32,
+        0xffff_ffff,
+        0x8000_0000,
+        0x8000,
+        0x80,
+        1,
+        0x7f,
+        0xff00,
+        0x7fff_ffff,
+        0x0001_0000,
+        0x1234_5678,
+        0xdead_beef,
+        0x0000_0100,
+        0x00f0_0f00,
+    ];
+    let amounts = [0u32, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 0xffff_ffff, 0x8000_0005];
+    let mut input = vec![];
+    let mut cases = vec![];
+    for (k, &x) in xs.iter().enumerate() {
+        for j in 0..3 {
+            let n = amounts[(k * 5 + j * 3) % amounts.len()];
+            input.extend([x, n]);
+            cases.push((x, n));
+        }
+    }
+    let got = run1(src, &input, 24 * cases.len(), cases.len() as u32);
+    for (i, &(x, n)) in cases.iter().enumerate() {
+        let (c, s) = (x as u8, x as u16);
+        let want = [
+            x.count_ones(),
+            x.leading_zeros(),
+            x.trailing_zeros(),
+            x.rotate_left(n & 31),
+            x.count_ones(),
+            x.leading_zeros(),
+            x.trailing_zeros(),
+            x.rotate_left(n & 31),
+            c.count_ones(),
+            c.leading_zeros(),
+            c.trailing_zeros(),
+            c.rotate_left(n & 7) as u32,
+            c.count_ones(),
+            c.leading_zeros(),
+            c.trailing_zeros(),
+            c.rotate_left(n & 7) as u32,
+            s.count_ones(),
+            s.leading_zeros(),
+            s.trailing_zeros(),
+            s.rotate_left(n & 15) as u32,
+            s.count_ones(),
+            s.leading_zeros(),
+            s.trailing_zeros(),
+            s.rotate_left(n & 15) as u32,
+        ];
+        assert_eq!(got[24 * i..24 * i + 24], want, "x = {x:#x}, n = {n:#x}");
+    }
+    // The bit counts are single instructions; no SWAR sequences remain.
+    let dis = cl(src, None).disasm();
+    assert!(dis.contains("popc.b32") && dis.contains("clz.b32") && dis.contains("brev.b32"), "{dis}");
+    assert!(!dis.contains("0x55555555") && !dis.contains("1431655765"), "{dis}");
+}
+
+#[test]
+fn opencl_bit_builtins_on_vectors() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint x = in[0], n = in[1];
+        uint4 v = (uint4)(x, ~x, x << 3, 0u);
+        uint4 r = rotate(v, (uint4)(n, n + 1u, 31u, 5u));
+        __global uint4 *o4 = (__global uint4 *)o;
+        o4[0] = r; o4[1] = clz(v); o4[2] = ctz(v); o4[3] = popcount(v);
+        uchar4 c = (uchar4)((uchar)x, (uchar)(x >> 8), 0, 0x80);
+        uchar4 cr = rotate(c, (uchar4)(1, 2, 3, (uchar)n));
+        uchar4 cz = ctz(c), cl = clz(c);
+        o[16] = as_uint(cr); o[17] = as_uint(cz); o[18] = as_uint(cl);
+        short2 s = (short2)((short)x, 0);
+        short2 sr = rotate(s, (short2)(-1, 4)), sz = ctz(s);
+        o[19] = (ushort)sr.x; o[20] = (ushort)sr.y; o[21] = (ushort)sz.x; o[22] = (ushort)sz.y;
+    }";
+    for (x, n) in [(0x8000_0001u32, 4u32), (0x1234_5600, 33), (0, 0), (0xffff_ffff, 0xffff_fff9)] {
+        let got = run1(src, &[x, n], 23, 1);
+        let v = [x, !x, x << 3, 0];
+        let ra = [n, n.wrapping_add(1), 31, 5];
+        let mut want = vec![];
+        want.extend((0..4).map(|k| v[k].rotate_left(ra[k] & 31)));
+        want.extend(v.iter().map(|e| e.leading_zeros()));
+        want.extend(v.iter().map(|e| e.trailing_zeros()));
+        want.extend(v.iter().map(|e| e.count_ones()));
+        let c = [x as u8, (x >> 8) as u8, 0, 0x80];
+        let cra = [1u32, 2, 3, n & 0xff];
+        let pack = |f: &dyn Fn(usize) -> u8| u32::from_le_bytes([f(0), f(1), f(2), f(3)]);
+        want.push(pack(&|k| c[k].rotate_left(cra[k] & 7)));
+        want.push(pack(&|k| c[k].trailing_zeros() as u8));
+        want.push(pack(&|k| c[k].leading_zeros() as u8));
+        let s = [x as u16, 0];
+        want.push(s[0].rotate_left(15) as u32);
+        want.push(s[1].rotate_left(4) as u32);
+        want.push(s[0].trailing_zeros());
+        want.push(16);
+        assert_eq!(got, want, "x = {x:#x}, n = {n:#x}");
+    }
+}
+
+/// Every sub-group function of the test kernel `sg`, per work-item.
+const SG_FIELDS: usize = 52;
+
+const SG_SRC: &str = "
+#define SGT(T, v, base) \\
+    o[base + 0] = as_uint(sub_group_reduce_add(v)); o[base + 1] = as_uint(sub_group_reduce_min(v)); \\
+    o[base + 2] = as_uint(sub_group_reduce_max(v)); \\
+    o[base + 3] = as_uint(sub_group_scan_inclusive_add(v)); o[base + 4] = as_uint(sub_group_scan_inclusive_min(v)); \\
+    o[base + 5] = as_uint(sub_group_scan_inclusive_max(v)); \\
+    o[base + 6] = as_uint(sub_group_scan_exclusive_add(v)); o[base + 7] = as_uint(sub_group_scan_exclusive_min(v)); \\
+    o[base + 8] = as_uint(sub_group_scan_exclusive_max(v)); \\
+    o[base + 9] = as_uint(sub_group_broadcast(v, b % size)); \\
+    o[base + 10] = as_uint(sub_group_shuffle(v, (lane * 3u + 1u) % size)); \\
+    o[base + 11] = as_uint(sub_group_shuffle_xor(v, 5u)); \\
+    o[base + 12] = as_uint(sub_group_shuffle_up(v, 3u)); \\
+    o[base + 13] = as_uint(sub_group_shuffle_down(v, 2u));
+
+__kernel void sg(__global uint *out, __global const uint *in, uint b) {
+    uint wg = get_local_size(0) * get_local_size(1) * get_local_size(2);
+    uint l = get_local_id(0) + get_local_size(0) * (get_local_id(1) + get_local_size(1) * get_local_id(2));
+    uint g = get_group_id(0) * wg + l;
+    __global uint *o = out + 52 * g;
+    uint size = get_sub_group_size(), lane = get_sub_group_local_id();
+    o[0] = size; o[1] = get_max_sub_group_size(); o[2] = get_num_sub_groups(); o[3] = get_sub_group_id();
+    o[4] = lane;
+    uint u = in[g];
+    int i = (int)u;
+    float f = (float)(int)(u % 200001u) / 7.0f - 1000.0f;
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    SGT(int, i, 5)
+    SGT(uint, u, 19)
+    SGT(float, f, 33)
+    o[47] = sub_group_any((int)(u % 5u == 0u)); o[48] = sub_group_all((int)(u % 5u != 0u));
+    o[49] = sub_group_any(i & (int)b); o[50] = sub_group_all(1) + 2 * sub_group_any(0);
+    o[51] = sub_group_all(lane < size);
+}";
+
+/// Reference results of `SG_SRC` for one work-group of `n` work-items
+/// (values `v`, linear order) and sub-group size `ws`.
+fn sg_reference(v: &[u32], ws: usize, b: u32) -> Vec<u32> {
+    let n = v.len();
+    let ff = |u: u32| (u % 200_001) as i32 as f32 / 7.0 - 1000.0;
+    let mut out = vec![0u32; SG_FIELDS * n];
+    for l in 0..n {
+        let (sg, lane) = (l / ws, l % ws);
+        let first = sg * ws;
+        let size = ws.min(n - first);
+        let mem = &v[first..first + size];
+        let o = &mut out[SG_FIELDS * l..SG_FIELDS * (l + 1)];
+        o[0] = size as u32;
+        o[1] = ws.min(n) as u32;
+        o[2] = n.div_ceil(ws) as u32;
+        o[3] = sg as u32;
+        o[4] = lane as u32;
+        // Shuffles: an out-of-range source lane gives the caller's value.
+        let src = |s: i64| if (0..size as i64).contains(&s) { s as usize } else { lane };
+        let sources = [
+            (b as usize) % size,
+            (lane * 3 + 1) % size,
+            src((lane ^ 5) as i64),
+            src(lane as i64 - 3),
+            src(lane as i64 + 2),
+        ];
+        // Integer collectives (as signed and unsigned) and float ones, in
+        // lane order.
+        let ints = |base: usize, o: &mut [u32], signed: bool| {
+            let key = |x: u32| if signed { (x as i32 as i64, x) } else { (x as i64, x) };
+            let min = |a: u32, c: u32| if key(c).0 < key(a).0 { c } else { a };
+            let max = |a: u32, c: u32| if key(c).0 > key(a).0 { c } else { a };
+            let (imin, imax) = if signed { (i32::MAX as u32, i32::MIN as u32) } else { (u32::MAX, 0) };
+            o[base] = mem.iter().fold(0u32, |a, &x| a.wrapping_add(x));
+            o[base + 1] = mem.iter().fold(imin, |a, &x| min(a, x));
+            o[base + 2] = mem.iter().fold(imax, |a, &x| max(a, x));
+            let pre = &mem[..lane];
+            o[base + 6] = pre.iter().fold(0u32, |a, &x| a.wrapping_add(x));
+            o[base + 7] = pre.iter().fold(imin, |a, &x| min(a, x));
+            o[base + 8] = pre.iter().fold(imax, |a, &x| max(a, x));
+            o[base + 3] = o[base + 6].wrapping_add(mem[lane]);
+            o[base + 4] = min(o[base + 7], mem[lane]);
+            o[base + 5] = max(o[base + 8], mem[lane]);
+        };
+        ints(5, o, true);
+        ints(19, o, false);
+        let fm: Vec<f32> = mem.iter().map(|&x| ff(x)).collect();
+        let fold = |s: &[f32], op: &dyn Fn(f32, f32) -> f32| s[1..].iter().fold(s[0], |a, &x| op(a, x));
+        let add = |a: f32, x: f32| a + x;
+        let fmin = |a: f32, x: f32| a.min(x);
+        let fmax = |a: f32, x: f32| a.max(x);
+        let inc = &fm[..=lane];
+        o[33] = fold(&fm, &add).to_bits();
+        o[34] = fold(&fm, &fmin).to_bits();
+        o[35] = fold(&fm, &fmax).to_bits();
+        o[36] = fold(inc, &add).to_bits();
+        o[37] = fold(inc, &fmin).to_bits();
+        o[38] = fold(inc, &fmax).to_bits();
+        let ex = |id: f32, op: &dyn Fn(f32, f32) -> f32| if lane == 0 { id } else { fold(&fm[..lane], op) };
+        o[39] = ex(0.0, &add).to_bits();
+        o[40] = ex(f32::INFINITY, &fmin).to_bits();
+        o[41] = ex(f32::NEG_INFINITY, &fmax).to_bits();
+        for (k, &s) in sources.iter().enumerate() {
+            o[14 + k] = mem[s];
+            o[28 + k] = mem[s];
+            o[42 + k] = fm[s].to_bits();
+        }
+        o[47] = mem.iter().any(|x| x % 5 == 0) as u32;
+        o[48] = mem.iter().all(|x| x % 5 != 0) as u32;
+        o[49] = mem.iter().any(|x| x & b != 0) as u32;
+        o[50] = 1;
+        o[51] = 1;
+    }
+    out
+}
+
+/// Run `SG_SRC` on `groups` work-groups of shape `block` and compare every
+/// result with the reference.
+fn sg_check(cfg: &GpuConfig, k: &Kernel, groups: u32, block: [u32; 3]) {
+    let wg = (block[0] * block[1] * block[2]) as usize;
+    let n = wg * groups as usize;
+    let ws = cfg.warp_size as usize;
+    // Small values so some lanes are multiples of 5 and some are not.
+    let input: Vec<u32> =
+        rnd(n, 99 + n as u32).iter().enumerate().map(|(i, v)| if i % 3 == 0 { v % 40 } else { *v }).collect();
+    let b = 0x40u32 | 6;
+    let mut g = Gpu::new(cfg.clone()).unwrap();
+    let (po, pi) = (g.alloc((4 * SG_FIELDS * n) as u64), g.alloc(4 * n as u64));
+    g.write_u32s(pi, &input);
+    g.launch(k, [groups, 1, 1], block, &[po as u32, pi as u32, b]).unwrap();
+    let got = g.read_u32s(po, SG_FIELDS * n);
+    for grp in 0..groups as usize {
+        let want = sg_reference(&input[grp * wg..(grp + 1) * wg], ws, b);
+        for l in 0..wg {
+            let at = SG_FIELDS * (grp * wg + l);
+            for f in 0..SG_FIELDS {
+                assert_eq!(
+                    got[at + f],
+                    want[SG_FIELDS * l + f],
+                    "{:?} SG size {ws}, block {block:?}, group {grp}, work-item {l}, field {f}",
+                    cfg.exec_model
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn opencl_sub_group_functions_match_reference() {
+    if !have_compiler() {
+        return;
+    }
+    let k = cl(SG_SRC, None);
+    let dis = k.disasm();
+    for m in ["sgreduce.add", "sgscan.excl.min", "shfl.idx", "shfl.bfly", "shfl.up", "shfl.down", "vote.all"] {
+        assert!(dis.contains(m), "{m} missing:\n{dis}");
+    }
+    let mut c8 = config::preset("edu-small").unwrap();
+    c8.warp_size = 8;
+    for cfg in [config::preset("edu-small").unwrap(), c8] {
+        // Full sub-groups, a partial last sub-group, 2-D and 3-D work-groups
+        // (both with partial sub-groups for SG size 8 and 32).
+        for block in [[64, 1, 1], [45, 1, 1], [6, 5, 1], [7, 3, 2], [3, 1, 1]] {
+            sg_check(&cfg, &k, 2, block);
+        }
+    }
+}
+
+#[test]
+fn opencl_sub_group_functions_under_its_and_mimd() {
+    if !have_compiler() {
+        return;
+    }
+    let k = cl(SG_SRC, None);
+    for model in [ExecModel::Its, ExecModel::Mimd] {
+        for ws in [32, 8] {
+            let mut c = config::preset("edu-small").unwrap();
+            c.exec_model = model;
+            c.warp_size = ws;
+            for block in [[64, 1, 1], [45, 1, 1], [6, 5, 1]] {
+                sg_check(&c, &k, 2, block);
+            }
+        }
+    }
+}
+
+#[test]
+fn opencl_sub_group_barrier_orders_local_memory() {
+    if !have_compiler() {
+        return;
+    }
+    // Each work-item reads the value its sub-group neighbour wrote to local
+    // memory before the sub-group barrier. Under MIMD the threads of a
+    // sub-group run independently, so the barrier must make them wait.
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        __local uint t[128];
+        uint l = get_local_id(0), lane = get_sub_group_local_id(), size = get_sub_group_size();
+        uint v = in[l], m = (v & 7u) * 4u;
+        for (uint j = 0; j < m; j++) v = v * 3u + j;
+        t[l] = v;
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        o[l] = t[l - lane + (lane + 1u) % size];
+        sub_group_barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
+    }";
+    let k = cl(src, None);
+    assert_eq!(k.disasm().matches("membar").count(), 1, "{}", k.disasm());
+    let n = 100usize;
+    let input = rnd(n, 5);
+    let vals: Vec<u32> = input
+        .iter()
+        .map(|&x| {
+            let mut v = x;
+            for j in 0..(x & 7) * 4 {
+                v = v.wrapping_mul(3).wrapping_add(j);
+            }
+            v
+        })
+        .collect();
+    for model in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
+        for ws in [32usize, 8] {
+            let mut c = config::preset("edu-small").unwrap();
+            c.exec_model = model;
+            c.warp_size = ws as u32;
+            let mut g = Gpu::new(c).unwrap();
+            let (po, pi) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+            g.write_u32s(pi, &input);
+            g.launch(&k, [1, 1, 1], [n as u32, 1, 1], &[po as u32, pi as u32]).unwrap();
+            let got = g.read_u32s(po, n);
+            for (l, v) in got.iter().enumerate() {
+                let (first, lane) = (l - l % ws, l % ws);
+                let size = ws.min(n - first);
+                assert_eq!(*v, vals[first + (lane + 1) % size], "{model:?} SG size {ws}, work-item {l}");
+            }
+        }
+    }
+}
+
+#[test]
+fn opencl_sub_group_functions_reject_64_bit_values() {
+    if !have_compiler() {
+        return;
+    }
+    let e = Kernel::from_opencl(
+        "__kernel void k(__global uint *o) { o[0] = sub_group_reduce_add(get_local_id(0)); }",
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("sub-group functions on `long`"), "{e}");
+}
+
+#[test]
+fn opencl_spirv_group_instructions_written_directly() {
+    if !have_compiler() {
+        return;
+    }
+    // clang's SPIR-V backend turns `__spirv_*` calls into the instructions
+    // other SPIR-V producers write: a control barrier at sub-group scope is
+    // a sub-group barrier (a global-memory semantics bit adds a fence), at
+    // work-group scope `bar.sync`.
+    let src = "void __attribute__((overloadable)) __spirv_ControlBarrier(int, int, int);
+        __kernel void k(__global uint *o, __global const uint *in) {
+            __local uint t[64];
+            uint l = get_local_id(0);
+            t[l] = in[l] * 7u;
+            __spirv_ControlBarrier(3, 3, 0x100);
+            uint a = t[l ^ 1u];
+            __spirv_ControlBarrier(3, 3, 0x200 | 0x100);
+            __spirv_ControlBarrier(2, 2, 0x100);
+            o[l] = a + t[63u - l];
+        }";
+    let k = cl(src, None);
+    let dis = k.disasm();
+    assert_eq!(dis.matches("vote.any.pred").count(), 2, "{dis}");
+    assert_eq!(dis.matches("membar").count(), 1, "{dis}");
+    assert_eq!(dis.matches("bar.sync").count(), 1, "{dis}");
+    let input = rnd(64, 11);
+    for model in [ExecModel::Simt, ExecModel::Mimd] {
+        let mut c = config::preset("edu-small").unwrap();
+        c.exec_model = model;
+        c.warp_size = 8;
+        let mut g = Gpu::new(c).unwrap();
+        let (po, pi) = (g.alloc(256), g.alloc(256));
+        g.write_u32s(pi, &input);
+        g.launch(&k, [1, 1, 1], [64, 1, 1], &[po as u32, pi as u32]).unwrap();
+        let got = g.read_u32s(po, 64);
+        for l in 0..64 {
+            let want = input[l ^ 1].wrapping_mul(7).wrapping_add(input[63 - l].wrapping_mul(7));
+            assert_eq!(got[l], want, "{model:?} work-item {l}");
+        }
+    }
+    // Work-group collectives and clustered reductions are rejected clearly.
+    let decl = "int __attribute__((overloadable)) __spirv_GroupIAdd(int, int, int);";
+    let e = Kernel::from_opencl(
+        &format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(2, 0, o[1]); }}"),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("work-group collective functions"), "{e}");
+    let e = Kernel::from_opencl(
+        &format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(3, 3, o[1]); }}"),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("clustered"), "{e}");
+}
+
+#[test]
+fn opencl_sub_group_guide_example() {
+    if !have_compiler() {
+        return;
+    }
+    // The example of docs/guide/src/opencl.md.
+    let src = "__kernel void wg_sum(__global const float *in, __global float *out) {
+        __local float part[64];
+        float s = sub_group_reduce_add(in[get_global_id(0)]);
+        if (get_sub_group_local_id() == 0)
+            part[get_sub_group_id()] = s;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (get_local_id(0) == 0) {
+            float t = 0.0f;
+            for (uint i = 0; i < get_num_sub_groups(); i++)
+                t += part[i];
+            out[get_group_id(0)] = t;
+        }
+    }";
+    let k = cl(src, None);
+    let (groups, wg) = (3usize, 200usize);
+    let input: Vec<f32> = rnd(groups * wg, 3).iter().map(|v| (v % 1000) as f32 * 0.125).collect();
+    for ws in [32usize, 8] {
+        let mut c = config::preset("edu-small").unwrap();
+        c.warp_size = ws as u32;
+        let mut g = Gpu::new(c).unwrap();
+        let (pi, po) = (g.alloc(4 * input.len() as u64), g.alloc(4 * groups as u64));
+        g.write_f32s(pi, &input);
+        g.launch(&k, [groups as u32, 1, 1], [wg as u32, 1, 1], &[pi as u32, po as u32]).unwrap();
+        let got = g.read_f32s(po, groups);
+        for (grp, out) in got.iter().enumerate() {
+            let x = &input[grp * wg..(grp + 1) * wg];
+            let want = x.chunks(ws).map(|c| c[1..].iter().fold(c[0], |a, &v| a + v)).fold(0.0f32, |a, s| a + s);
+            assert_eq!(out.to_bits(), want.to_bits(), "SG size {ws}, group {grp}");
+        }
+    }
+}

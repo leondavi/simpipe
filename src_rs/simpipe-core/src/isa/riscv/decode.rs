@@ -1,6 +1,8 @@
-//! RV64GC (+Zba, Zbb, Zicond) instruction decoder. Compressed instructions
-//! are expanded into their 32-bit equivalents so the executor and timing
-//! models see a single uniform representation.
+//! RV64GCV (+Zba, Zbb, Zbs, Zbc, Zicond, Zfh, Zicbom, Zicboz, Zicbop,
+//! Zihintpause, Zcb) instruction decoder. Compressed instructions are
+//! expanded into their 32-bit equivalents so the executor and timing models
+//! see a single uniform representation. Vector instructions decode to a few
+//! coarse opcodes; the vector unit decodes their fields from the raw word.
 
 #![allow(clippy::upper_case_acronyms)]
 
@@ -206,6 +208,72 @@ pub enum Op {
     // Zicond
     CZERO_EQZ,
     CZERO_NEZ,
+    // Zbs
+    BCLR,
+    BCLRI,
+    BEXT,
+    BEXTI,
+    BINV,
+    BINVI,
+    BSET,
+    BSETI,
+    // Zbc
+    CLMUL,
+    CLMULR,
+    CLMULH,
+    // Zfh (Zfhmin: FLH, FSH, FMV_X_H, FMV_H_X, FCVT_S_H, FCVT_H_S, FCVT_D_H, FCVT_H_D)
+    FLH,
+    FSH,
+    FMADD_H,
+    FMSUB_H,
+    FNMSUB_H,
+    FNMADD_H,
+    FADD_H,
+    FSUB_H,
+    FMUL_H,
+    FDIV_H,
+    FSQRT_H,
+    FSGNJ_H,
+    FSGNJN_H,
+    FSGNJX_H,
+    FMIN_H,
+    FMAX_H,
+    FCVT_S_H,
+    FCVT_H_S,
+    FCVT_D_H,
+    FCVT_H_D,
+    FCVT_W_H,
+    FCVT_WU_H,
+    FCVT_L_H,
+    FCVT_LU_H,
+    FCVT_H_W,
+    FCVT_H_WU,
+    FCVT_H_L,
+    FCVT_H_LU,
+    FMV_X_H,
+    FMV_H_X,
+    FEQ_H,
+    FLT_H,
+    FLE_H,
+    FCLASS_H,
+    // Zicbom / Zicboz / Zicbop
+    CBO_INVAL,
+    CBO_CLEAN,
+    CBO_FLUSH,
+    CBO_ZERO,
+    PREFETCH_I,
+    PREFETCH_R,
+    PREFETCH_W,
+    // Zihintpause
+    PAUSE,
+    // V: configuration, loads/stores and OP-V arithmetic. The operation
+    // itself is decoded from `raw` by the vector unit (see `vector.rs`).
+    VSETVLI,
+    VSETIVLI,
+    VSETVL,
+    VLOAD,
+    VSTORE,
+    VARITH,
 }
 
 /// Register file of an operand.
@@ -339,6 +407,12 @@ pub fn decode32(r: u32) -> Inst {
                 2 => SLTI,
                 3 => SLTIU,
                 4 => XORI,
+                // Zicbop: ori x0 with rs2-field 0/1/3 is prefetch.i/r/w; the
+                // offset is imm[11:5] << 5.
+                6 if rd == 0 && matches!(rs2, 0 | 1 | 3) => {
+                    i.imm &= !0x1f;
+                    [PREFETCH_I, PREFETCH_R, Illegal, PREFETCH_W][rs2 as usize]
+                }
                 6 => ORI,
                 7 => ANDI,
                 1 => {
@@ -350,6 +424,9 @@ pub fn decode32(r: u32) -> Inst {
                         (0x18, 2) if bits(r, 25, 25) == 0 => CPOP,
                         (0x18, 4) if bits(r, 25, 25) == 0 => SEXT_B,
                         (0x18, 5) if bits(r, 25, 25) == 0 => SEXT_H,
+                        (0x12, _) => BCLRI,
+                        (0x1a, _) => BINVI,
+                        (0x0a, _) => BSETI,
                         _ => Illegal,
                     }
                 }
@@ -361,6 +438,7 @@ pub fn decode32(r: u32) -> Inst {
                         0x18 => RORI,
                         0x0a if bits(r, 25, 20) == 0x07 => ORC_B,
                         0x1a if bits(r, 25, 20) == 0x38 => REV8,
+                        0x12 => BEXTI,
                         _ => Illegal,
                     }
                 }
@@ -434,6 +512,13 @@ pub fn decode32(r: u32) -> Inst {
             (0x30, 5) => ROR,
             (0x07, 5) => CZERO_EQZ,
             (0x07, 7) => CZERO_NEZ,
+            (0x24, 1) => BCLR,
+            (0x24, 5) => BEXT,
+            (0x34, 1) => BINV,
+            (0x14, 1) => BSET,
+            (0x05, 1) => CLMUL,
+            (0x05, 2) => CLMULR,
+            (0x05, 3) => CLMULH,
             _ => Illegal,
         },
         0x3b => match (f7, f3) {
@@ -457,8 +542,17 @@ pub fn decode32(r: u32) -> Inst {
             _ => Illegal,
         },
         0x0f => match f3 {
+            // fence w, 0 is Zihintpause `pause`.
+            0 if r == 0x0100_000f => PAUSE,
             0 => FENCE,
             1 => FENCE_I,
+            2 if rd == 0 => match r >> 20 {
+                0 => CBO_INVAL,
+                1 => CBO_CLEAN,
+                2 => CBO_FLUSH,
+                4 => CBO_ZERO,
+                _ => Illegal,
+            },
             _ => Illegal,
         },
         0x73 => {
@@ -510,16 +604,20 @@ pub fn decode32(r: u32) -> Inst {
         0x07 => {
             i.imm = imm_i(r);
             match f3 {
+                1 => FLH,
                 2 => FLW,
                 3 => FLD,
+                0 | 5 | 6 | 7 => VLOAD,
                 _ => Illegal,
             }
         }
         0x27 => {
             i.imm = imm_s(r);
             match f3 {
+                1 => FSH,
                 2 => FSW,
                 3 => FSD,
+                0 | 5 | 6 | 7 => VSTORE,
                 _ => Illegal,
             }
         }
@@ -534,10 +632,21 @@ pub fn decode32(r: u32) -> Inst {
                 (0x47, 1) => FMSUB_D,
                 (0x4b, 1) => FNMSUB_D,
                 (0x4f, 1) => FNMADD_D,
+                (0x43, 2) => FMADD_H,
+                (0x47, 2) => FMSUB_H,
+                (0x4b, 2) => FNMSUB_H,
+                (0x4f, 2) => FNMADD_H,
                 _ => Illegal,
             }
         }
         0x53 => decode_fp(r, f7, f3, rs2),
+        0x57 => match f3 {
+            7 if r >> 31 == 0 => VSETVLI,
+            7 if r >> 30 == 3 => VSETIVLI,
+            7 if r >> 25 == 0x40 => VSETVL,
+            7 => Illegal,
+            _ => VARITH,
+        },
         _ => Illegal,
     };
     i
@@ -632,6 +741,52 @@ fn decode_fp(_r: u32, f7: u32, f3: u32, rs2: u8) -> Op {
             _ => Illegal,
         },
         0x79 if rs2 == 0 && f3 == 0 => FMV_D_X,
+        0x02 => FADD_H,
+        0x06 => FSUB_H,
+        0x0a => FMUL_H,
+        0x0e => FDIV_H,
+        0x2e if rs2 == 0 => FSQRT_H,
+        0x12 => match f3 {
+            0 => FSGNJ_H,
+            1 => FSGNJN_H,
+            2 => FSGNJX_H,
+            _ => Illegal,
+        },
+        0x16 => match f3 {
+            0 => FMIN_H,
+            1 => FMAX_H,
+            _ => Illegal,
+        },
+        0x20 if rs2 == 2 => FCVT_S_H,
+        0x21 if rs2 == 2 => FCVT_D_H,
+        0x22 if rs2 == 0 => FCVT_H_S,
+        0x22 if rs2 == 1 => FCVT_H_D,
+        0x62 => match rs2 {
+            0 => FCVT_W_H,
+            1 => FCVT_WU_H,
+            2 => FCVT_L_H,
+            3 => FCVT_LU_H,
+            _ => Illegal,
+        },
+        0x6a => match rs2 {
+            0 => FCVT_H_W,
+            1 => FCVT_H_WU,
+            2 => FCVT_H_L,
+            3 => FCVT_H_LU,
+            _ => Illegal,
+        },
+        0x72 => match f3 {
+            0 if rs2 == 0 => FMV_X_H,
+            1 if rs2 == 0 => FCLASS_H,
+            _ => Illegal,
+        },
+        0x52 => match f3 {
+            2 => FEQ_H,
+            1 => FLT_H,
+            0 => FLE_H,
+            _ => Illegal,
+        },
+        0x7a if rs2 == 0 && f3 == 0 => FMV_H_X,
         _ => Illegal,
     }
 }
@@ -670,6 +825,19 @@ pub fn decode16(h: u16) -> Inst {
         (0, 1) => mk(FLD, rdp, rs1p, 0, ((bits(r, 6, 5) << 6) | (bits(r, 12, 10) << 3)) as i64),
         (0, 2) => mk(LW, rdp, rs1p, 0, ((bits(r, 5, 5) << 6) | (bits(r, 12, 10) << 3) | (bits(r, 6, 6) << 2)) as i64),
         (0, 3) => mk(LD, rdp, rs1p, 0, ((bits(r, 6, 5) << 6) | (bits(r, 12, 10) << 3)) as i64),
+        // Zcb byte/halfword loads and stores.
+        (0, 4) => {
+            let uimm_b = ((bits(r, 5, 5) << 1) | bits(r, 6, 6)) as i64;
+            let uimm_h = (bits(r, 5, 5) << 1) as i64;
+            match (bits(r, 12, 10), bits(r, 6, 6)) {
+                (0, _) => mk(LBU, rdp, rs1p, 0, uimm_b),
+                (1, 0) => mk(LHU, rdp, rs1p, 0, uimm_h),
+                (1, _) => mk(LH, rdp, rs1p, 0, uimm_h),
+                (2, _) => mk(SB, 0, rs1p, rdp, uimm_b),
+                (3, 0) => mk(SH, 0, rs1p, rdp, uimm_h),
+                _ => ill,
+            }
+        }
         (0, 5) => mk(FSD, 0, rs1p, rdp, ((bits(r, 6, 5) << 6) | (bits(r, 12, 10) << 3)) as i64),
         (0, 6) => mk(SW, 0, rs1p, rdp, ((bits(r, 5, 5) << 6) | (bits(r, 12, 10) << 3) | (bits(r, 6, 6) << 2)) as i64),
         (0, 7) => mk(SD, 0, rs1p, rdp, ((bits(r, 6, 5) << 6) | (bits(r, 12, 10) << 3)) as i64),
@@ -724,7 +892,21 @@ pub fn decode16(h: u16) -> Inst {
                         3 => AND,
                         4 => SUBW,
                         5 => ADDW,
-                        _ => return ill,
+                        // Zcb c.mul.
+                        6 => MUL,
+                        // Zcb unary operations on rd'.
+                        _ => {
+                            return match bits(r, 4, 2) {
+                                0 => mk(ANDI, rs1p, rs1p, 0, 0xff),
+                                // (imm as the 32-bit forms decode it; unused)
+                                1 => mk(SEXT_B, rs1p, rs1p, 0, 4),
+                                2 => mk(ZEXT_H, rs1p, rs1p, 0, 0),
+                                3 => mk(SEXT_H, rs1p, rs1p, 0, 5),
+                                4 => mk(ADD_UW, rs1p, rs1p, 0, 0),
+                                5 => mk(XORI, rs1p, rs1p, 0, -1),
+                                _ => ill,
+                            };
+                        }
                     };
                     mk(o, rs1p, rs1p, rdp, 0)
                 }
@@ -798,21 +980,29 @@ impl Op {
         use Op::*;
         use RegFile::{None as N, F, X};
         match self {
-            Illegal | FENCE | FENCE_I | ECALL | EBREAK => (N, N, N, N),
+            Illegal | FENCE | FENCE_I | ECALL | EBREAK | PAUSE => (N, N, N, N),
+            // Vector instructions: operands depend on vtype (see vector.rs).
+            VSETVLI | VSETIVLI | VSETVL | VLOAD | VSTORE | VARITH => (N, N, N, N),
+            CBO_INVAL | CBO_CLEAN | CBO_FLUSH | CBO_ZERO | PREFETCH_I | PREFETCH_R | PREFETCH_W => (N, X, N, N),
             LUI | AUIPC | JAL => (X, N, N, N),
             JALR => (X, X, N, N),
             BEQ | BNE | BLT | BGE | BLTU | BGEU => (N, X, X, N),
             LB | LH | LW | LD | LBU | LHU | LWU => (X, X, N, N),
             SB | SH | SW | SD => (N, X, X, N),
             ADDI | SLTI | SLTIU | XORI | ORI | ANDI | SLLI | SRLI | SRAI | ADDIW | SLLIW | SRLIW | SRAIW | SLLI_UW
-            | CLZ | CTZ | CPOP | CLZW | CTZW | CPOPW | SEXT_B | SEXT_H | ZEXT_H | RORI | RORIW | ORC_B | REV8 => {
-                (X, X, N, N)
-            }
+            | CLZ | CTZ | CPOP | CLZW | CTZW | CPOPW | SEXT_B | SEXT_H | ZEXT_H | RORI | RORIW | ORC_B | REV8
+            | BCLRI | BEXTI | BINVI | BSETI => (X, X, N, N),
             CSRRW | CSRRS | CSRRC => (X, X, N, N),
             CSRRWI | CSRRSI | CSRRCI => (X, N, N, N),
             LR_W | LR_D => (X, X, N, N),
-            FLW | FLD => (F, X, N, N),
-            FSW | FSD => (N, X, F, N),
+            FLW | FLD | FLH => (F, X, N, N),
+            FSW | FSD | FSH => (N, X, F, N),
+            FMADD_H | FMSUB_H | FNMSUB_H | FNMADD_H => (F, F, F, F),
+            FADD_H | FSUB_H | FMUL_H | FDIV_H | FSGNJ_H | FSGNJN_H | FSGNJX_H | FMIN_H | FMAX_H => (F, F, F, N),
+            FSQRT_H | FCVT_S_H | FCVT_H_S | FCVT_D_H | FCVT_H_D => (F, F, N, N),
+            FCVT_W_H | FCVT_WU_H | FCVT_L_H | FCVT_LU_H | FMV_X_H | FCLASS_H => (X, F, N, N),
+            FEQ_H | FLT_H | FLE_H => (X, F, F, N),
+            FCVT_H_W | FCVT_H_WU | FCVT_H_L | FCVT_H_LU | FMV_H_X => (F, X, N, N),
             FMADD_S | FMSUB_S | FNMSUB_S | FNMADD_S | FMADD_D | FMSUB_D | FNMSUB_D | FNMADD_D => (F, F, F, F),
             FADD_S | FSUB_S | FMUL_S | FDIV_S | FSGNJ_S | FSGNJN_S | FSGNJX_S | FMIN_S | FMAX_S | FADD_D | FSUB_D
             | FMUL_D | FDIV_D | FSGNJ_D | FSGNJN_D | FSGNJX_D | FMIN_D | FMAX_D => (F, F, F, N),
@@ -829,11 +1019,16 @@ impl Op {
 
     pub fn is_load(self) -> bool {
         use Op::*;
-        matches!(self, LB | LH | LW | LD | LBU | LHU | LWU | FLW | FLD | LR_W | LR_D)
+        matches!(self, LB | LH | LW | LD | LBU | LHU | LWU | FLW | FLD | FLH | LR_W | LR_D)
     }
     pub fn is_store(self) -> bool {
         use Op::*;
-        matches!(self, SB | SH | SW | SD | FSW | FSD | SC_W | SC_D)
+        matches!(self, SB | SH | SW | SD | FSW | FSD | FSH | SC_W | SC_D)
+    }
+    /// A vector instruction (configuration, memory or arithmetic).
+    pub fn is_vector(self) -> bool {
+        use Op::*;
+        matches!(self, VSETVLI | VSETIVLI | VSETVL | VLOAD | VSTORE | VARITH)
     }
     pub fn is_amo(self) -> bool {
         use Op::*;
@@ -863,7 +1058,7 @@ impl Op {
         use Op::*;
         match self {
             LB | LBU | SB => 1,
-            LH | LHU | SH => 2,
+            LH | LHU | SH | FLH | FSH => 2,
             LW | LWU | SW | FLW | FSW | LR_W | SC_W => 4,
             LD | SD | FLD | FSD | LR_D | SC_D => 8,
             AMOSWAP_W | AMOADD_W | AMOXOR_W | AMOAND_W | AMOOR_W | AMOMIN_W | AMOMAX_W | AMOMINU_W | AMOMAXU_W => 4,
@@ -929,6 +1124,19 @@ mod tests {
             (0, 5) => s(ud, rdp, rs1p, 3, 0x27),
             (0, 6) => s(uw, rdp, rs1p, 2, 0x23),
             (0, 7) => s(ud, rdp, rs1p, 3, 0x23),
+            // Zcb: c.lbu, c.lhu, c.lh, c.sb, c.sh.
+            (0, 4) => {
+                let ub = gather(h, &[(6, 0), (5, 1)]) as i64;
+                let uh = gather(h, &[(5, 1)]) as i64;
+                match ((h >> 10) & 7, (h >> 6) & 1) {
+                    (0, _) => i(ub, rs1p, 4, rdp, 0x03),
+                    (1, 0) => i(uh, rs1p, 5, rdp, 0x03),
+                    (1, _) => i(uh, rs1p, 1, rdp, 0x03),
+                    (2, _) => s(ub, rdp, rs1p, 0, 0x23),
+                    (3, 0) => s(uh, rdp, rs1p, 1, 0x23),
+                    _ => return None,
+                }
+            }
             (1, 0) => i(sx(ci, 6), rd, 0, rd, 0x13),
             (1, 1) if rd != 0 => i(sx(ci, 6), rd, 0, rd, 0x1b),
             (1, 2) => i(sx(ci, 6), 0, 0, rd, 0x13),
@@ -946,7 +1154,17 @@ mod tests {
                 (2, ..) => i(sx(ci, 6), rs1p, 7, rs1p, 0x13),
                 (_, 0, k) => r(if k == 0 { 0x20 } else { 0 }, rdp, rs1p, [0, 4, 6, 7][k as usize], rs1p, 0x33),
                 (_, _, k @ (0 | 1)) => r(if k == 0 { 0x20 } else { 0 }, rdp, rs1p, 0, rs1p, 0x3b),
-                _ => return None,
+                // Zcb: c.mul and the unary group (zext.b, sext.b, zext.h, sext.h, zext.w, not).
+                (_, _, 2) => r(1, rdp, rs1p, 0, rs1p, 0x33),
+                _ => match (h >> 2) & 7 {
+                    0 => i(0xff, rs1p, 7, rs1p, 0x13),
+                    1 => r(0x30, 4, rs1p, 1, rs1p, 0x13),
+                    2 => r(0x04, 0, rs1p, 4, rs1p, 0x3b),
+                    3 => r(0x30, 5, rs1p, 1, rs1p, 0x13),
+                    4 => r(0x04, 0, rs1p, 0, rs1p, 0x3b),
+                    5 => i(-1, rs1p, 4, rs1p, 0x13),
+                    _ => return None,
+                },
             },
             (1, 5) => {
                 let map = [(3, 1), (4, 2), (5, 3), (11, 4), (2, 5), (7, 6), (6, 7), (9, 8), (10, 9), (8, 10), (12, 11)];

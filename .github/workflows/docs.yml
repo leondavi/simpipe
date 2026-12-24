@@ -1,0 +1,87 @@
+name: Docs
+
+# Builds the complete website: the committed pages in docs/ (landing page and
+# guides, rebuilt and checked here), the Python API reference checked against
+# the package's docstrings, and the Rust API reference of simpipe-core
+# (rustdoc, built into docs/api/, which is not committed). The result is
+# uploaded as the "github-pages" artifact on every run.
+#
+# Deployment: today GitHub Pages serves the docs/ folder of master directly,
+# which has no docs/api/. To publish the API reference too, switch the Pages
+# source to "GitHub Actions" (Settings > Pages > Build and deployment) and set
+# the repository variable PAGES_DEPLOY_FROM_ACTIONS to "true" (Settings >
+# Secrets and variables > Actions > Variables). Until then the deploy job is
+# skipped and nothing is published.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "docs/**"
+      - "src_rs/simpipe-core/**"
+      - "src_rs/simpipe-py/**"
+      - "src_py/**"
+      - ".github/workflows/docs.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "src_rs/simpipe-core/**"
+      - "src_rs/simpipe-py/**"
+      - "src_py/**"
+      - ".github/workflows/docs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install the Python package
+        run: |
+          python -m pip install maturin
+          maturin build -o dist
+          python -m pip install dist/*.whl
+      - name: Python API reference is current
+        run: python docs/tools/python_api.py --check
+      - name: Build the guides
+        run: python docs/tools/build_docs.py
+      - name: Generated pages are committed and current
+        run: |
+          if ! git diff --quiet -- docs; then
+            git --no-pager diff --stat -- docs
+            echo "::error::The generated docs differ from the committed ones. Run 'python3 docs/tools/build_docs.py' and commit the result."
+            exit 1
+          fi
+      - name: Rust API reference (rustdoc)
+        run: python docs/tools/build_api.py
+      - name: Check links, including those into the API reference
+        run: python docs/tools/check_links.py
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: docs
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && vars.PAGES_DEPLOY_FROM_ACTIONS == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

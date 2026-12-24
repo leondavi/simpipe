@@ -229,11 +229,23 @@ int main (int argc, char** argv)
   debug_printf("\n");
 
 
+#ifdef SIMPIPE_CLOCK
+  /* simpipe: nanosecond timer; print fractional microseconds and DMIPS
+     (Dhrystones per second / 1757, the VAX 11/780 rate). */
+  {
+    long long ps_per_run = (long long)User_Time * 1000 / Number_Of_Runs;
+    long long dps = (long long)Number_Of_Runs * 1000000000LL / User_Time;
+    printf("Microseconds for one run through Dhrystone: %lld.%06lld\n", ps_per_run / 1000000, ps_per_run % 1000000);
+    printf("Dhrystones per Second:                      %lld\n", dps);
+    printf("DMIPS:                                      %lld.%02lld\n", dps / 1757, dps % 1757 * 100 / 1757);
+  }
+#else
   Microseconds = ((User_Time / Number_Of_Runs) * Mic_secs_Per_Second) / HZ;
   Dhrystones_Per_Second = (HZ * Number_Of_Runs) / User_Time;
 
   printf("Microseconds for one run through Dhrystone: %ld\n", Microseconds);
   printf("Dhrystones per Second:                      %ld\n", Dhrystones_Per_Second);
+#endif
 
   return 0;
 }

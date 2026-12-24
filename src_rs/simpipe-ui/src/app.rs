@@ -44,10 +44,11 @@ pub enum Tab {
     GpuDashboard,
     Buffers,
     Architecture,
+    Compare,
 }
 
 impl Tab {
-    pub const CPU: [Tab; 9] = [
+    pub const CPU: [Tab; 10] = [
         Tab::Home,
         Tab::Dashboard,
         Tab::Architecture,
@@ -57,6 +58,7 @@ impl Tab {
         Tab::Memory,
         Tab::Console,
         Tab::Sweep,
+        Tab::Compare,
     ];
     pub const GPU: [Tab; 7] =
         [Tab::Home, Tab::Kernel, Tab::Launch, Tab::GpuDashboard, Tab::Architecture, Tab::Buffers, Tab::Console];
@@ -75,6 +77,7 @@ impl Tab {
             Tab::GpuDashboard => "GPU Dashboard",
             Tab::Buffers => "Buffers",
             Tab::Architecture => "Architecture",
+            Tab::Compare => "Compare",
         }
     }
 }
@@ -194,6 +197,12 @@ pub struct App {
     pub(crate) video: Option<crate::shots::Video>,
     /// Widget rectangles recorded this frame (for scripted demos).
     pub(crate) marks: crate::shots::Marks,
+    /// The Compare tab (A/B runs).
+    pub(crate) compare: crate::compare_view::CompareState,
+    /// PNG captures and plot positions for exports.
+    pub(crate) export: crate::export::Exporter,
+    /// Saved session, settings and recent files.
+    pub(crate) session: crate::session::Session,
 }
 
 /// Apply the UI's capture defaults to a CPU config tree.
@@ -292,7 +301,11 @@ impl App {
             shots: crate::shots::Shots::from_env(),
             video: crate::shots::Video::from_env(),
             marks: Default::default(),
+            compare: Default::default(),
+            export: Default::default(),
+            session: Default::default(),
         };
+        app.restore_session(cc.storage, &cc.egui_ctx);
         let n = app.catalog.len();
         app.log(Level::Info, format!("simpipe {}: {n} examples available", simpipe_core::VERSION));
         app
@@ -455,6 +468,7 @@ impl App {
                     self.assemble();
                     self.mode = Mode::Gpu;
                     self.tab = Tab::Kernel;
+                    self.note_recent(path, crate::session::RecentKind::Program);
                 }
                 Err(e) => self.log(Level::Error, format!("{p}: {e}")),
             }
@@ -462,12 +476,14 @@ impl App {
         }
         if path.is_dir() || lower.ends_with(".csv") {
             self.load_source(Source::Trace { path: p });
+            self.note_recent(path, crate::session::RecentKind::Program);
             return;
         }
         match Program::from_file(&p) {
             Ok(prog) => {
                 let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(p.clone());
                 self.load_source(Source::Program { prog, name: name.clone(), args: vec![name] });
+                self.note_recent(path, crate::session::RecentKind::Program);
             }
             Err(e) => self.log(Level::Error, format!("{p}: {e}")),
         }
@@ -791,19 +807,24 @@ impl App {
             return;
         }
         let focused = ctx.memory(|m| m.focused().is_some());
-        let (space, s, shift_s, r, open, enter) = ctx.input_mut(|i| {
+        // Extra Shift is ignored when matching, so Shift+S is checked
+        // before S, and Cmd+R before R.
+        let (space, shift_s, s, cmd_r, r, open, enter) = ctx.input_mut(|i| {
             (
                 !focused && i.consume_key(egui::Modifiers::NONE, Key::Space),
-                !focused && i.consume_key(egui::Modifiers::NONE, Key::S),
                 !focused && i.consume_key(egui::Modifiers::SHIFT, Key::S),
+                !focused && i.consume_key(egui::Modifiers::NONE, Key::S),
+                i.consume_key(egui::Modifiers::COMMAND, Key::R),
                 !focused && i.consume_key(egui::Modifiers::NONE, Key::R),
                 i.consume_key(egui::Modifiers::COMMAND, Key::O),
                 i.consume_key(egui::Modifiers::COMMAND, Key::Enter),
             )
         });
+        let space = space || cmd_r;
         if open {
             self.wizard.open_fresh();
         }
+        self.app_shortcuts(ctx);
         match self.mode {
             Mode::Cpu => {
                 if space {
@@ -860,7 +881,9 @@ impl App {
                 p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(12.0, 4.0)), CornerRadius::same(2), c);
             }
             ui.label(RichText::new("simpipe").family(theme::semibold()).size(17.0).color(theme::TEXT));
-            ui.label(theme::hint(format!("v{}", simpipe_core::VERSION)));
+            if top_density(ui) < 2 {
+                ui.label(theme::hint(format!("v{}", simpipe_core::VERSION)));
+            }
             ui.add_space(14.0);
             let sel = if self.mode == Mode::Cpu { 0 } else { 1 };
             let (pick, rects) = widgets::segmented_ex(ui, "mode", &["CPU", "GPU"], sel, 32.0);
@@ -933,7 +956,7 @@ impl App {
         };
         let short: String =
             if label.chars().count() > 30 { label.chars().take(28).collect::<String>() + ".." } else { label };
-        let resp = picker_button(ui, &short, "PROGRAM", 210.0);
+        let resp = picker_button(ui, &short, "PROGRAM", [210.0, 160.0, 130.0][top_density(ui)]);
         let mut chosen: Option<Entry> = None;
         let mut open = false;
         egui::Popup::menu(&resp).width(460.0).show(|ui| {
@@ -978,7 +1001,7 @@ impl App {
                 (self.gpu_preset.clone(), gpu::PRESETS.iter().map(|n| (n.to_string(), gpu_preset_desc(n))).collect())
             }
         };
-        let resp = picker_button(ui, &cur, "MACHINE", 152.0);
+        let resp = picker_button(ui, &cur, "MACHINE", [152.0, 128.0, 128.0][top_density(ui)]);
         self.marks.insert("preset".into(), resp.rect);
         let mut chosen = None;
         egui::Popup::menu(&resp).width(380.0).show(|ui| {
@@ -1009,7 +1032,8 @@ impl App {
         } else {
             (Icon::Play, "Run", Kind::Run)
         };
-        if widgets::button_sized(ui, Some(icon), label, kind, 32.0).on_hover_text("Run / pause (Space)").clicked() {
+        let tip = format!("Run / pause (Space, {})", crate::session::sc("R"));
+        if widgets::button_sized(ui, Some(icon), label, kind, 32.0).on_hover_text(tip).clicked() {
             self.toggle_run();
         }
         let unit = if self.step_insts { "instruction" } else { "cycle" };
@@ -1027,8 +1051,12 @@ impl App {
                 }
             }
         });
-        let (pick, rects) =
-            widgets::segmented_ex(ui, "step_unit", &["Cycle", "Instr"], usize::from(self.step_insts), 30.0);
+        // Narrow windows drop the step-unit switch (Shift+S still steps an instruction).
+        let (pick, rects) = if top_density(ui) < 2 {
+            widgets::segmented_ex(ui, "step_unit", &["Cycle", "Instr"], usize::from(self.step_insts), 30.0)
+        } else {
+            (None, Vec::new())
+        };
         for (k, r) in rects.iter().enumerate() {
             let tip = if k == 0 { "Step one clock cycle at a time" } else { "Step until the next instruction commits" };
             ui.interact(*r, ui.scope_id().with(("unit_tip", k)), Sense::hover()).on_hover_text(tip);
@@ -1048,7 +1076,7 @@ impl App {
 
     fn speed_picker(&mut self, ui: &mut egui::Ui) {
         let cur = SPEEDS[self.speed_idx.min(SPEEDS.len() - 1)];
-        let resp = picker_button(ui, cur.label, "SPEED", 124.0);
+        let resp = picker_button(ui, cur.label, "SPEED", [124.0, 104.0, 104.0][top_density(ui)]);
         self.marks.insert("speed".into(), resp.rect);
         let mut chosen = None;
         egui::Popup::menu(&resp).width(300.0).show(|ui| {
@@ -1087,12 +1115,13 @@ impl App {
             self.assemble();
         }
         let (icon, label, kind, tip) = if !self.gpu_busy {
-            (Icon::Play, "Launch", Kind::Run, "Launch the kernel and run it step by step to the end (Space, Cmd+Enter)")
+            (Icon::Play, "Launch", Kind::Run, "Launch the kernel and run it step by step to the end (Space")
         } else if self.gpu_running {
-            (Icon::Pause, "Pause", Kind::Secondary, "Pause after the current step (Space)")
+            (Icon::Pause, "Pause", Kind::Secondary, "Pause after the current step (Space")
         } else {
-            (Icon::Play, "Resume", Kind::Run, "Resume the launch (Space)")
+            (Icon::Play, "Resume", Kind::Run, "Resume the launch (Space")
         };
+        let tip = format!("{tip}, {})", crate::session::sc("R"));
         let caption = format!("{} cyc/step", chunk_label(self.gpu_chunk));
         let mut action = None;
         ui.add_enabled_ui(self.kernel.is_ok() || self.gpu_busy, |ui| {
@@ -1157,10 +1186,11 @@ impl App {
         let mut action = 0;
         egui::Popup::menu(&resp).width(280.0).show(|ui| {
             ui.label(theme::caption("File"));
-            if ui.button("Import program...    Cmd+O").clicked() {
+            if ui.add(egui::Button::new("Import program...").shortcut_text(crate::session::sc("O"))).clicked() {
                 action = 1;
                 ui.close();
             }
+            self.recent_menu(ui);
             if ui.button("Open a file directly...").clicked() {
                 action = 7;
                 ui.close();
@@ -1177,16 +1207,30 @@ impl App {
                 action = 4;
                 ui.close();
             }
+            match self.export_menu_items(ui) {
+                Some(1) => action = 8,
+                Some(2) => action = 9,
+                _ => {}
+            }
+            ui.separator();
+            if ui.button("Compare runs (A/B)").clicked() {
+                action = 10;
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Settings and all shortcuts...").shortcut_text(crate::session::sc(",")))
+                .clicked()
+            {
+                action = 11;
+                ui.close();
+            }
             ui.separator();
             ui.label(theme::caption("Keyboard"));
             for (k, d) in [
-                ("Space", "Run / pause (launch in GPU mode)"),
-                ("S", "Step a cycle or instruction"),
-                ("Shift+S", "Step one instruction"),
-                ("R", "Reset (applies pending config)"),
-                ("Cmd+O", "Import a program"),
-                ("Cmd+Enter", "Launch kernel"),
-                ("Ctrl+wheel", "Zoom the pipeline"),
+                ("Space".to_string(), "Run / pause (launch in GPU mode)"),
+                ("S / Shift+S".to_string(), "Step a cycle / an instruction"),
+                ("R".to_string(), "Reset (applies pending config)"),
+                ("Tab".to_string(), "Move the focus between controls"),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(k).monospace().color(theme::TEXT));
@@ -1215,6 +1259,13 @@ impl App {
             4 => self.load_config(),
             5 => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             6 => self.about_open = true,
+            8 => self.export_stats_json(),
+            9 => self.export_view_png(),
+            10 => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Compare;
+            }
+            11 => self.session.settings_open = true,
             _ => {}
         }
     }
@@ -1354,21 +1405,17 @@ impl App {
             Err(e) => Err(e),
         };
         match res {
-            Ok(_) => self.log(Level::Info, format!("configuration saved to {}", p.display())),
+            Ok(_) => {
+                self.note_recent(&p, crate::session::RecentKind::Config);
+                self.log(Level::Info, format!("configuration saved to {}", p.display()))
+            }
             Err(e) => self.log(Level::Error, e),
         }
     }
 
     fn load_config(&mut self) {
         let Some(p) = rfd::FileDialog::new().add_filter("Config", &["json", "toml"]).pick_file() else { return };
-        match SimConfig::from_file(&p.to_string_lossy()) {
-            Ok(c) => {
-                self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap();
-                self.cfg_dirty = true;
-                self.log(Level::Info, format!("loaded configuration {}; apply to use it", p.display()));
-            }
-            Err(e) => self.log(Level::Error, e.to_string()),
-        }
+        self.load_config_path(&p);
     }
 
     // ---------------------------------------------------------- status bar
@@ -1586,7 +1633,8 @@ impl App {
 
     fn toasts(&mut self, ctx: &egui::Context) {
         self.toasts.retain(|t| t.born.elapsed().as_secs_f32() < 6.0);
-        if self.toasts.is_empty() {
+        // Exported images show the app, not its notifications.
+        if self.toasts.is_empty() || self.export.busy() {
             return;
         }
         let mut dismiss = None;
@@ -1637,11 +1685,17 @@ impl App {
         };
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
         let font = FontId::new(13.5, theme::semibold());
+        // Narrow windows (or a large interface scale): tighter tabs.
+        let text_w: f32 = tabs
+            .iter()
+            .map(|t| ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT).size().x)
+            .sum();
+        let pad = ((bar.width() - text_w) / tabs.len().max(1) as f32).clamp(8.0, 24.0);
         let mut x = bar.left();
         let mut sel_rect = None;
         for t in tabs {
             let g = ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT);
-            let w = g.size().x + 24.0;
+            let w = g.size().x + pad;
             let r = Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height()));
             let resp = ui.interact(r, ui.scope_id().with(("tab", t.label())), Sense::click());
             let sel = self.tab == t;
@@ -1649,6 +1703,15 @@ impl App {
             ui.painter().text(r.center() - vec2(0.0, 2.0), Align2::CENTER_CENTER, t.label(), font.clone(), c);
             if sel {
                 sel_rect = Some(r);
+            }
+            // Keyboard focus (Tab): a ring; Enter or Space selects.
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    r.shrink2(vec2(2.0, 5.0)),
+                    CornerRadius::same(6),
+                    Stroke::new(2.0, theme::ACCENT),
+                    StrokeKind::Inside,
+                );
             }
             self.marks.insert(format!("tab:{}", t.label()), r);
             if resp.clicked() {
@@ -2037,6 +2100,9 @@ impl App {
                 Err(e) => return self.toast(Level::Error, format!("{name}: {e}")),
             },
         };
+        if let ImportSource::File(p) = &src {
+            self.note_recent(p, crate::session::RecentKind::Program);
+        }
         self.cfg_dirty = false;
         self.load_source(source);
         if self.source.is_none() {
@@ -2073,14 +2139,14 @@ impl App {
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
 const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.3) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.3},
+  version = {0.1.4},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
@@ -2123,6 +2189,19 @@ fn badge(ui: &mut egui::Ui, text: &str, c: Color32) {
     ui.painter().galley(r.min + vec2(7.0, 3.0), g, c);
 }
 
+/// How tightly the top bar packs: 0 normal, 1 compact, 2 tight (narrow
+/// windows, or a large interface scale), so the More menu stays in view.
+fn top_density(ui: &egui::Ui) -> usize {
+    let w = ui.ctx().content_rect().width();
+    if w < 1160.0 {
+        2
+    } else if w < 1280.0 {
+        1
+    } else {
+        0
+    }
+}
+
 /// A field-like button: caption on top, value below, chevron on the right.
 fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
@@ -2149,6 +2228,9 @@ fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> e
         Icon::Chevron,
         theme::TEXT_2,
     );
+    if resp.has_focus() {
+        p.rect_stroke(r.expand(2.0), CornerRadius::same(9), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -2234,6 +2316,9 @@ impl eframe::App for App {
         // Marks from the previous frame drive the scripted demo cursor.
         self.drive_video(&ctx);
         self.marks.clear();
+        self.session_frame(&ctx);
+        self.compare_poll();
+        self.export_frame(&ctx);
         self.handle_drops(&ctx);
         self.shortcuts(&ctx);
         self.update_title(&ctx);
@@ -2294,15 +2379,25 @@ impl eframe::App for App {
                     Tab::GpuDashboard => self.gpu_dashboard(ui),
                     Tab::Buffers => self.buffers_tab(ui),
                     Tab::Architecture => self.arch_tab(ui),
+                    Tab::Compare => self.compare_tab(ui),
                 }
             });
         self.about_window(&ctx);
+        self.settings_window(&ctx);
         let act = self.wizard.show(&ctx);
         self.wizard_action(act);
         self.toasts(&ctx);
-        if self.running || self.gpu_busy || self.sweep.running || !self.reg_changed.is_empty() {
+        if self.running || self.gpu_busy || self.sweep.running || self.compare.busy() || !self.reg_changed.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.save_session(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        !self.session.capture
     }
 }
 

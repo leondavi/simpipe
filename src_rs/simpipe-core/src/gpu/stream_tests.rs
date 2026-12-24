@@ -1,0 +1,296 @@
+//! Tests of streams, timed copies and concurrent kernels (`gpu::stream`).
+
+use super::stream::{copy_cycles, Plan};
+use super::*;
+
+/// `out[i] = in[i] * 3 + 1` for `n` elements, with `iters` dependent
+/// multiply-adds per element so the kernel has some length.
+fn work_kernel() -> Kernel {
+    Gpu::assemble(
+        ".kernel work
+        ld.param r0, [0]   // in
+        ld.param r1, [1]   // out
+        ld.param r2, [2]   // n
+        ld.param r3, [3]   // iterations
+        mov r4, %ctaid.x
+        mov r5, %ntid.x
+        mov r6, %tid.x
+        mad.lo.u32 r7, r4, r5, r6
+        setp.ge.u32 p0, r7, r2
+        @p0 exit
+        shl r8, r7, 2
+        add r9, r0, r8
+        ld.global.u32 r10, [r9]
+        mov r11, 0
+        mov r13, 3
+        mov r14, 1
+    loop:
+        mad.lo.u32 r10, r10, r13, r14
+        add r11, r11, 1
+        setp.lt.u32 p1, r11, r3
+        @p1 bra loop
+        add r12, r1, r8
+        st.global.u32 [r12], r10
+        exit",
+    )
+    .unwrap()
+}
+
+fn expected(v: u32, iters: u32) -> u32 {
+    (0..iters).fold(v, |x, _| x.wrapping_mul(3).wrapping_add(1))
+}
+
+fn bytes(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[test]
+fn copy_time_is_latency_plus_bytes_over_bandwidth() {
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let link = g.cfg.host_link;
+    let n = 10_000u64;
+    let a = g.alloc(n);
+    let mut plan = Plan::new();
+    plan.upload(0, a, &vec![7u8; n as usize]);
+    let d = plan.download(0, a, n);
+    let r = g.run_plan(&plan).unwrap();
+    let one = link.latency as u64 + (n as f64 / link.bytes_per_cycle).ceil() as u64;
+    assert_eq!(copy_cycles(&link, n), one);
+    assert_eq!(g.copy_cycles(n), one);
+    let (up, down) = (&r.commands[0], &r.commands[1]);
+    assert_eq!((up.start, up.end), (0, one));
+    // The download starts when the upload has completed (same stream).
+    assert_eq!((down.start, down.end), (one, 2 * one));
+    assert_eq!(r.cycles, 2 * one);
+    assert_eq!(r.download(d), vec![7u8; n as usize]);
+    assert_eq!(r.link.upload_bytes, n);
+    assert_eq!(r.link.download_busy_cycles, one - link.latency as u64);
+}
+
+#[test]
+fn copies_share_the_link_by_direction() {
+    let mut c = preset("edu-small").unwrap();
+    c.host_link = HostLinkConfig { latency: 100, bytes_per_cycle: 10.0, full_duplex: true };
+    let mut g = Gpu::new(c.clone()).unwrap();
+    let a = g.alloc(1000);
+    let b = g.alloc(1000);
+    // Two uploads on two streams: the second waits for the link's upload
+    // direction (100 transfer cycles), not for the first's latency.
+    let mut plan = Plan::new();
+    plan.upload(0, a, &[1; 1000]);
+    plan.upload(1, b, &[2; 1000]);
+    let r = g.run_plan(&plan).unwrap();
+    assert_eq!(r.commands[0].end, 200);
+    assert_eq!(r.commands[1].end, 300);
+    // An upload and a download overlap on a full-duplex link...
+    let mut plan = Plan::new();
+    plan.upload(0, a, &[1; 1000]);
+    plan.download(1, b, 1000);
+    let r = g.run_plan(&plan).unwrap();
+    assert_eq!((r.commands[0].end, r.commands[1].end), (200, 200));
+    // ... and take turns on a half-duplex one.
+    c.host_link.full_duplex = false;
+    let mut g = Gpu::new(c).unwrap();
+    let (a, b) = (g.alloc(1000), g.alloc(1000));
+    let mut plan = Plan::new();
+    plan.upload(0, a, &[1; 1000]);
+    plan.download(1, b, 1000);
+    let r = g.run_plan(&plan).unwrap();
+    assert_eq!((r.commands[0].end, r.commands[1].end), (200, 300));
+}
+
+#[test]
+fn a_one_launch_plan_matches_a_launch() {
+    let k = work_kernel();
+    let n = 512u32;
+    let input: Vec<u32> = (0..n).collect();
+    let mut g1 = Gpu::from_preset("edu-small").unwrap();
+    let (i1, o1) = (g1.alloc(4 * n as u64), g1.alloc(4 * n as u64));
+    g1.write_u32s(i1, &input);
+    let direct = g1.launch(&k, [4, 1, 1], [128, 1, 1], &[i1 as u32, o1 as u32, n, 20]).unwrap();
+    let mut g2 = Gpu::from_preset("edu-small").unwrap();
+    let (i2, o2) = (g2.alloc(4 * n as u64), g2.alloc(4 * n as u64));
+    g2.write_u32s(i2, &input);
+    let mut plan = Plan::new();
+    let l = plan.launch(0, &k, [4, 1, 1], [128, 1, 1], &[i2 as u32, o2 as u32, n, 20]);
+    let r = g2.run_plan(&plan).unwrap();
+    assert_eq!(r.launch_stats(l), &direct);
+    assert_eq!(r.cycles, direct.cycles);
+    assert_eq!(g1.read_u32s(o1, n as usize), g2.read_u32s(o2, n as usize));
+}
+
+/// Two independent kernels of two WGs each on a 4-CU GPU: on one stream
+/// they run one after the other, on two streams side by side on disjoint
+/// CUs, with bit-identical results.
+fn two_kernels(streams: [u32; 2], threads: u32) -> (stream::PlanResult, Vec<u32>, Vec<u32>) {
+    let k = work_kernel();
+    let mut c = preset("edu-small").unwrap();
+    c.host_threads = threads;
+    let mut g = Gpu::new(c).unwrap();
+    let n = 256u32;
+    let ins: Vec<u64> = (0..2).map(|_| g.alloc(4 * n as u64)).collect();
+    let outs: Vec<u64> = (0..2).map(|_| g.alloc(4 * n as u64)).collect();
+    let data: Vec<Vec<u32>> = (0..2).map(|j| (0..n).map(|i| i * 7 + j).collect()).collect();
+    let mut plan = Plan::new();
+    for j in 0..2 {
+        plan.upload(streams[j], ins[j], &bytes(&data[j]));
+        plan.launch(streams[j], &k, [2, 1, 1], [128, 1, 1], &[ins[j] as u32, outs[j] as u32, n, 200]);
+    }
+    let d0 = plan.download(streams[0], outs[0], 4 * n as u64);
+    let d1 = plan.download(streams[1], outs[1], 4 * n as u64);
+    let r = g.run_plan(&plan).unwrap();
+    for (j, d) in [d0, d1].into_iter().enumerate() {
+        let want: Vec<u32> = data[j].iter().map(|&v| expected(v, 200)).collect();
+        assert_eq!(r.download_u32s(d), want, "kernel {j} streams {streams:?}");
+    }
+    let (a, b) = (r.download_u32s(d0), r.download_u32s(d1));
+    (r, a, b)
+}
+
+#[test]
+fn independent_kernels_on_two_streams_overlap() {
+    let (serial, sa, sb) = two_kernels([0, 0], 1);
+    let (conc, ca, cb) = two_kernels([0, 1], 1);
+    assert_eq!((sa, sb), (ca, cb), "results are bit-identical");
+    let span = |r: &stream::PlanResult| {
+        let l: Vec<_> = r.commands.iter().filter(|c| c.kind == "launch").collect();
+        (l[0].start, l[0].end, l[1].start, l[1].end)
+    };
+    let (s0, e0, s1, e1) = span(&serial);
+    assert!(s1 >= e0, "one stream: the second kernel starts after the first");
+    let (c0, f0, c1, f1) = span(&conc);
+    assert!(c1 < f0, "two streams: the kernels overlap ({c0}..{f0}, {c1}..{f1})");
+    let serial_kernels = (e1 - s0) as f64;
+    let conc_kernels = (f1.max(f0) - c0.min(c1)) as f64;
+    assert!(
+        conc_kernels < 0.75 * serial_kernels,
+        "kernels: {conc_kernels} cycles on two streams vs {serial_kernels} on one"
+    );
+    assert!(conc.cycles < serial.cycles);
+    // Each kernel ran on two CUs of its own.
+    for st in &conc.kernels {
+        assert_eq!(st.sm_warp_insts.iter().filter(|&&n| n > 0).count(), 2, "{:?}", st.sm_warp_insts);
+    }
+    let cus: Vec<Vec<bool>> = conc.kernels.iter().map(|s| s.sm_warp_insts.iter().map(|&n| n > 0).collect()).collect();
+    assert!((0..4).all(|i| !(cus[0][i] && cus[1][i])), "disjoint CUs: {cus:?}");
+}
+
+/// Overlapping kernels share the L2: the one that ends while the other
+/// still runs writes nothing back; the last one writes back both kernels'
+/// lines, as many as the two write back when they run one after another.
+#[test]
+fn the_last_overlapping_kernel_writes_back_the_l2() {
+    let (serial, ..) = two_kernels([0, 0], 1);
+    let (conc, ..) = two_kernels([0, 1], 1);
+    let lines = |r: &stream::PlanResult| r.kernels.iter().map(|k| k.l2_flush_lines).collect::<Vec<_>>();
+    let s = lines(&serial);
+    assert!(s[0] > 0 && s[0] == s[1], "{s:?}");
+    let launches: Vec<_> = conc.commands.iter().filter(|c| c.kind == "launch").collect();
+    let (first, last) = if launches[0].end <= launches[1].end { (0, 1) } else { (1, 0) };
+    let c = lines(&conc);
+    assert_eq!(c[first], 0, "{c:?}");
+    assert_eq!(c[last], s[0] + s[1], "{c:?}");
+    let writes = |r: &stream::PlanResult| r.kernels.iter().map(|k| k.dram.writes).sum::<u64>();
+    assert_eq!(writes(&serial), s[0] + s[1]);
+    assert_eq!(writes(&conc), c[last], "no DRAM write is charged twice");
+}
+
+#[test]
+fn concurrent_plans_are_deterministic_across_host_threads() {
+    let a = two_kernels([0, 1], 1).0;
+    let b = two_kernels([0, 1], 4).0;
+    assert_eq!(a, b);
+}
+
+#[test]
+fn copies_overlap_with_compute() {
+    let k = work_kernel();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let n = 1024u32;
+    let (i, o) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+    let big = g.alloc(64 * 1024);
+    let mut plan = Plan::new();
+    plan.launch(0, &k, [8, 1, 1], [128, 1, 1], &[i as u32, o as u32, n, 100]);
+    plan.upload(1, big, &vec![5u8; 64 * 1024]);
+    let r = g.run_plan(&plan).unwrap();
+    let kernel = r.commands[0].end;
+    let copy = r.commands[1].end;
+    assert_eq!(copy, g.copy_cycles(64 * 1024));
+    assert_eq!(r.cycles, kernel.max(copy), "the copy runs during the kernel");
+    assert!(r.cycles < kernel + copy);
+}
+
+#[test]
+fn events_order_streams() {
+    let k = work_kernel();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let n = 128u32;
+    let (a, b, c) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+    let input: Vec<u32> = (0..n).collect();
+    let mut plan = Plan::new();
+    plan.upload(0, a, &bytes(&input));
+    plan.record(0, "start");
+    let l0 = plan.launch(0, &k, [1, 1, 1], [128, 1, 1], &[a as u32, b as u32, n, 10]);
+    plan.record(0, "produced");
+    // Stream 1 consumes stream 0's output.
+    plan.wait(1, "produced");
+    let l1 = plan.launch(1, &k, [1, 1, 1], [128, 1, 1], &[b as u32, c as u32, n, 10]);
+    plan.record(1, "consumed");
+    let d = plan.download(1, c, 4 * n as u64);
+    let r = g.run_plan(&plan).unwrap();
+    let want: Vec<u32> = input.iter().map(|&v| expected(expected(v, 10), 10)).collect();
+    assert_eq!(r.download_u32s(d), want);
+    assert_eq!(r.commands[l1].start, r.commands[l0].end);
+    assert_eq!(r.events["produced"], r.commands[l0].end);
+    assert_eq!(r.elapsed("start", "produced"), Some(r.commands[l0].end - r.commands[l0].start));
+    assert_eq!(r.events["consumed"], r.commands[l1].end);
+}
+
+#[test]
+fn a_waiting_kernel_takes_cus_as_they_drain() {
+    // A long kernel fills every CU and has WGs to spare; a second kernel
+    // on another stream gets CUs only once the first has none left to
+    // dispatch, and both finish correctly.
+    let k = work_kernel();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let n = 64 * 128u32;
+    let (i, o) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+    let (i2, o2) = (g.alloc(512), g.alloc(512));
+    let input: Vec<u32> = (0..n).collect();
+    g.write_u32s(i, &input);
+    g.write_u32s(i2, &input[..128]);
+    let mut plan = Plan::new();
+    let big = plan.launch(0, &k, [64, 1, 1], [128, 1, 1], &[i as u32, o as u32, n, 50]);
+    let small = plan.launch(1, &k, [1, 1, 1], [128, 1, 1], &[i2 as u32, o2 as u32, 128, 50]);
+    let r = g.run_plan(&plan).unwrap();
+    assert_eq!(g.read_u32s(o, 5), (0..5).map(|v| expected(v, 50)).collect::<Vec<_>>());
+    assert_eq!(g.read_u32s(o2 + 4 * 127, 1), [expected(127, 50)]);
+    // Alone, the small kernel takes this long:
+    let mut alone = Plan::new();
+    alone.launch(0, &k, [1, 1, 1], [128, 1, 1], &[i2 as u32, o2 as u32, 128, 50]);
+    let solo = g.run_plan(&alone).unwrap().cycles;
+    // Next to the big kernel it waits for a CU that holds none of the big
+    // kernel's WGs: the big kernel has 64 WGs for 4 CUs of 8 WGs each, so
+    // that only happens once it has dispatched its last WGs.
+    let (s, b) = (&r.commands[small], &r.commands[big]);
+    assert_eq!(s.start, 0);
+    assert!(s.end - s.start > solo + b.end / 3, "small kernel {}..{} (alone {solo}), big ..{}", s.start, s.end, b.end);
+    assert!(r.launch_stats(small).stalls.idle > 0, "it waited for a CU");
+}
+
+#[test]
+fn plan_errors() {
+    let mut g = Gpu::from_preset("edu-tiny").unwrap();
+    let mut plan = Plan::new();
+    plan.wait(0, "never");
+    assert!(g.run_plan(&plan).is_err());
+    let mut plan = Plan::new();
+    plan.launch(0, &work_kernel(), [1, 1, 1], [8, 1, 1], &[0]);
+    assert!(g.run_plan(&plan).unwrap_err().to_string().contains("parameter"));
+    // The device is still usable.
+    let a = g.alloc(16);
+    let mut plan = Plan::new();
+    plan.upload(0, a, &[1, 2, 3, 4]);
+    g.run_plan(&plan).unwrap();
+    assert_eq!(g.read_u32s(a, 1), [u32::from_le_bytes([1, 2, 3, 4])]);
+}

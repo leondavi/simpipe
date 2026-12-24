@@ -1,11 +1,22 @@
 name: Packages
 
-# Builds the installers: .deb packages for Debian/Ubuntu (amd64, arm64), the
-# macOS .dmg and .pkg (universal), and the Python wheels (Linux x86-64 and
-# ARM64, macOS universal2). On a version tag they are attached to
-# that tag's GitHub release (a draft release is created if none exists yet).
-# Run it by hand to build for an existing tag, or just to get the files as
-# workflow artifacts.
+# Builds the installers:
+# - Linux: .deb packages for Debian/Ubuntu and portable tarballs for other
+#   distributions (x86-64, ARM64), built on Ubuntu 22.04 for an old glibc;
+# - macOS: the .dmg and .pkg, and a tarball for Homebrew (universal);
+# - Windows: a zip (x86-64);
+# - Python: wheels (Linux x86-64 and ARM64, macOS universal2, Windows
+#   x86-64) and the source distribution.
+# On a version tag they are attached to that tag's GitHub release (a draft
+# release is created if none exists yet). Run it by hand to build for an
+# existing tag, or just to get the files as workflow artifacts.
+#
+# Publishing to PyPI and to the GitHub container registry is off until the
+# owner turns it on (see packaging/README.md, "Publishing"):
+# - PyPI: repository variable PYPI_PUBLISH = true, and an environment named
+#   `pypi` with the trusted publisher configured on pypi.org;
+# - Docker image: repository variable DOCKER_PUBLISH = true.
+# Both run only for version tags.
 
 on:
   push:
@@ -21,14 +32,14 @@ permissions:
   contents: read
 
 jobs:
-  deb:
-    name: deb (${{ matrix.arch }})
+  linux:
+    name: linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-22.04 }
-          - { arch: arm64, runner: ubuntu-22.04-arm }
+          - { arch: amd64, uname: x86_64, runner: ubuntu-22.04 }
+          - { arch: arm64, uname: aarch64, runner: ubuntu-22.04-arm }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,15 +48,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev dpkg-dev
       - run: packaging/linux/build-deb.sh
+      - run: packaging/linux/build-tarball.sh
       - name: Smoke test the package
         run: |
           sudo apt-get install -y ./dist/simpipe_*.deb
           simpipe --version
           simpipe run /usr/share/simpipe/examples/bin/riscv/dhrystone -q
+          simpipe run coremark -q
+          contents=$(dpkg-deb -c dist/simpipe_*.deb)
+          for f in usr/share/man/man1/simpipe.1.gz usr/share/bash-completion/completions/simpipe \
+              usr/share/zsh/vendor-completions/_simpipe usr/share/fish/vendor_completions.d/simpipe.fish \
+              usr/share/doc/simpipe/THIRD-PARTY-LICENSES.txt.gz; do
+            grep -q " \./$f\$" <<< "$contents" || { echo "missing from the .deb: $f"; exit 1; }
+          done
+      - name: Smoke test the tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/prefix"
+          tar -xzf dist/simpipe-*-linux-${{ matrix.uname }}.tar.gz -C "$RUNNER_TEMP/prefix" --strip-components=1
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/prefix/bin/simpipe" run coremark -q
+          test -f "$RUNNER_TEMP/prefix/share/man/man1/simpipe.1.gz"
+          test -f "$RUNNER_TEMP/prefix/share/doc/simpipe/THIRD-PARTY-LICENSES.txt"
       - uses: actions/upload-artifact@v4
         with:
-          name: deb-${{ matrix.arch }}
-          path: dist/*.deb
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.deb
+            dist/*.tar.gz
 
   macos:
     runs-on: macos-latest
@@ -58,12 +87,50 @@ jobs:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: packaging/macos/build.sh
+      - name: Smoke test the tarball
+        run: |
+          mkdir -p "$RUNNER_TEMP/prefix"
+          tar -xzf dist/simpipe-*-macos-universal.tar.gz -C "$RUNNER_TEMP/prefix" --strip-components=1
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/prefix/bin/simpipe" run coremark -q
       - uses: actions/upload-artifact@v4
         with:
           name: macos
           path: |
             dist/*.dmg
             dist/*.pkg
+            dist/*.tar.gz
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # Builds the zip and runs the CLI from it once.
+      - run: pwsh -NoProfile -File packaging/windows/build-zip.ps1
+      - name: Test the installer script against the zip
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/mirror/v$version" | Out-Null
+          Copy-Item dist/*.zip "$env:RUNNER_TEMP/mirror/v$version/"
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "$env:RUNNER_TEMP/mirror" -PassThru
+          Start-Sleep -Seconds 3
+          $env:SIMPIPE_VERSION = $version
+          $env:SIMPIPE_DOWNLOAD_BASE = "http://127.0.0.1:8765"
+          $env:SIMPIPE_INSTALL_DIR = "$env:RUNNER_TEMP/simpipe"
+          $env:SIMPIPE_NO_MODIFY_PATH = "1"
+          ./docs/install.ps1
+          & "$env:RUNNER_TEMP/simpipe/simpipe.exe" run coremark -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+          Stop-Process -Id $server.Id
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
 
   wheels:
     name: wheel (${{ matrix.name }})
@@ -71,9 +138,13 @@ jobs:
     strategy:
       matrix:
         include:
-          - { name: linux-x86_64, runner: ubuntu-22.04, target: x86_64, manylinux: "2_28" }
-          - { name: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64, manylinux: "2_28" }
-          - { name: macos-universal2, runner: macos-latest, target: universal2-apple-darwin, manylinux: "off" }
+          - { name: linux-x86_64, runner: ubuntu-22.04, target: x86_64, triple: x86_64-unknown-linux-gnu, manylinux: "2_28" }
+          - { name: linux-aarch64, runner: ubuntu-22.04-arm, target: aarch64, triple: aarch64-unknown-linux-gnu, manylinux: "2_28" }
+          - { name: macos-universal2, runner: macos-latest, target: universal2-apple-darwin, triple: aarch64-apple-darwin, manylinux: "off" }
+          - { name: windows-x86_64, runner: windows-latest, target: x86_64-pc-windows-msvc, triple: x86_64-pc-windows-msvc, manylinux: "off" }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -81,6 +152,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      # The license notices of the crates in the extension, shipped inside the
+      # package (src_py/simpipe/THIRD-PARTY-LICENSES.txt).
+      - run: python scripts/third_party_licenses.py -p simpipe-py --target ${{ matrix.triple }} -o src_py/simpipe/THIRD-PARTY-LICENSES.txt
       - uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -90,13 +165,38 @@ jobs:
         run: |
           python -m pip install dist/*.whl
           python -c "import simpipe as sp; print(sp.__version__, sp.run('examples/riscv/dep_chain.s', 'ooo-medium').ipc)"
+          python -c "import importlib.resources as r; assert (r.files('simpipe') / 'THIRD-PARTY-LICENSES.txt').is_file()"
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.name }}
           path: dist/*.whl
 
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/third_party_licenses.py -p simpipe-py -o src_py/simpipe/THIRD-PARTY-LICENSES.txt
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Build a wheel from the source distribution
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install dist/*.tar.gz
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/venv/bin/python" -c "import simpipe as sp; print(sp.__version__)"
+          "$RUNNER_TEMP/venv/bin/python" -c "import importlib.resources as r; assert (r.files('simpipe') / 'THIRD-PARTY-LICENSES.txt').is_file()"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
   release:
-    needs: [deb, macos, wheels]
+    needs: [linux, macos, windows, wheels, sdist]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -112,7 +212,88 @@ jobs:
       - name: Attach to the release
         run: |
           cd dist
-          sha256sum * > SHA256SUMS-packages
+          sha256sum -- * > SHA256SUMS-packages
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --title "simpipe ${TAG#v}" --notes ""
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber *
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- *
+
+  # Upload the wheels and the source distribution to PyPI with trusted
+  # publishing (no token). Off until the owner sets the repository variable
+  # PYPI_PUBLISH to true and creates the `pypi` environment (Settings >
+  # Environments; add required reviewers to approve each upload).
+  pypi:
+    needs: [wheels, sdist]
+    if: vars.PYPI_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/simpipe/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: wheel-*
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  # The container image ghcr.io/leondavi/simpipe (CLI and examples), built
+  # natively per architecture. Off until the owner sets the repository
+  # variable DOCKER_PUBLISH to true.
+  docker:
+    name: docker (${{ matrix.arch }})
+    if: vars.DOCKER_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ghcr.io/${{ github.repository }}:${{ github.ref_name }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+      - name: Smoke test the image
+        run: docker run --rm "ghcr.io/${GITHUB_REPOSITORY}:${GITHUB_REF_NAME}-${{ matrix.arch }}" simpipe run coremark -q
+
+  docker-manifest:
+    needs: docker
+    if: vars.DOCKER_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the multi-architecture image (vX.Y.Z, X.Y.Z, latest)
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY}"
+          docker buildx imagetools create \
+            -t "$image:${GITHUB_REF_NAME}" -t "$image:${GITHUB_REF_NAME#v}" -t "$image:latest" \
+            "$image:${GITHUB_REF_NAME}-amd64" "$image:${GITHUB_REF_NAME}-arm64"

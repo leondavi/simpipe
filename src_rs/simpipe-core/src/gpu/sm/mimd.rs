@@ -20,7 +20,7 @@ use super::models::{ModelState, WindowEntry};
 use super::*;
 
 fn is_collective(ins: &Instr) -> bool {
-    matches!(ins.op, Opcode::Shfl(_) | Opcode::Vote(_))
+    matches!(ins.op, Opcode::Shfl(_) | Opcode::Vote(_) | Opcode::SgReduce(_) | Opcode::SgScan(..))
 }
 
 /// Issue check of thread `wi`.
@@ -82,6 +82,7 @@ fn fire(sm: &mut Sm, c: &Ctx, wi: usize, t: u64) {
     let mut gmask = 0u64;
     let mut col = [0u32; 64];
     let mut bval = [0i64; 64];
+    let mut segw = [lws as i64; 64];
     let mut pred = 0u64;
     for (l, &m) in members.iter().enumerate() {
         let mw = &sm.warps[m];
@@ -109,9 +110,11 @@ fn fire(sm: &mut Sm, c: &Ctx, wi: usize, t: u64) {
             clock: t as u32,
         };
         match ins.op {
+            Opcode::SgReduce(_) | Opcode::SgScan(..) => col[l] = opv(mw, &ins.srcs[0], 0, 1, &sp),
             Opcode::Shfl(_) => {
                 col[l] = mw.regs[ins.srcs[0].reg().unwrap() as usize];
                 bval[l] = opv(mw, &ins.srcs[1], 0, 1, &sp) as i64;
+                segw[l] = segment(&ins.srcs[2], mw, 0, 1, &sp, lws as i64);
             }
             _ => {
                 if opv(mw, &ins.srcs[0], 0, 1, &sp) != 0 {
@@ -120,10 +123,15 @@ fn fire(sm: &mut Sm, c: &Ctx, wi: usize, t: u64) {
             }
         }
     }
+    let mut red = [0u32; 64];
+    if matches!(ins.op, Opcode::SgReduce(_) | Opcode::SgScan(..)) {
+        super::ext::sg_collective(ins.op, ins.ty, &col, gmask, &mut red);
+    }
     let result = |l: usize| -> u32 {
         match ins.op {
+            Opcode::SgReduce(_) | Opcode::SgScan(..) => red[l],
             Opcode::Shfl(mode) => {
-                let sl = shfl_source(mode, l as i64, bval[l], lws as i64);
+                let sl = shfl_source(mode, l as i64, bval[l], lws as i64, segw[l]);
                 if sl >= 0 && (sl as usize) < lws && (gmask >> sl) & 1 == 1 {
                     col[sl as usize]
                 } else {
@@ -150,7 +158,9 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc, _): (u32, u64)) {
         let ins = &c.k.instrs[pc as usize];
         if let Some(v) = r {
             match ins.op {
-                Opcode::Shfl(_) | Opcode::Vote(VoteMode::Ballot) => w.regs[ins.dst_reg().unwrap() as usize] = v,
+                Opcode::Shfl(_) | Opcode::Vote(VoteMode::Ballot) | Opcode::SgReduce(_) | Opcode::SgScan(..) => {
+                    w.regs[ins.dst_reg().unwrap() as usize] = v
+                }
                 _ => {
                     let d = ins.dst_pred().unwrap() as usize;
                     w.preds[d] = (w.preds[d] & !1) | v as u64;

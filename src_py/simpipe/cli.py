@@ -48,6 +48,7 @@ def _config(args) -> Config:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """Entry point of the ``simpipe-py`` command; returns the exit status."""
     try:
         return _main(argv)
     except (ValueError, KeyError, RuntimeError, OSError) as e:
@@ -142,8 +143,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
         k = Kernel.from_file(a.kernel)
         bufs = [dev.array([float(i) for i in range(a.n)], "f32") for _ in range(a.buffers)]
         scalars = [_parse_value(s) for s in a.scalar]
-        st = dev.launch(k, a.grid, a.block, [*bufs, *scalars])
-        print(json.dumps({k: st[k] for k in ("cycles", "ipc") if k in st}, indent=2))
+        gst = dev.launch(k, a.grid, a.block, [*bufs, *scalars])
+        print(json.dumps({k: gst[k] for k in ("cycles", "ipc") if k in gst}, indent=2))
         for i, b in enumerate(bufs):
             print(f"buffer {i}: {list(b.read(8, numpy=False))}")
         return 0

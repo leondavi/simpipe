@@ -33,7 +33,17 @@
 //!   row-sorted batches between a high and a low watermark; a write to the
 //!   open row of an idle bank is issued at once.
 //!
-//! All timing parameters are in core cycles.
+//! * Bank groups (`bank_groups > 1`): column commands to the same bank group
+//!   are spaced `t_ccd_l` (per-group reservation calendar), activates to the
+//!   same group `t_rrd_l`, and a read waits `t_wtr_l` after write data of its
+//!   own group; across groups the short values `t_ccd`, `t_rrd` and `t_wtr`
+//!   apply. Consecutive `interleave_bytes` chunks of a channel rotate through
+//!   the groups. With one group the model is the one without bank groups.
+//!
+//! The model runs on core cycles: [`Dram::new`] takes timings in core cycles.
+//! A configuration counts its timings in cycles of `clock_ghz` (the DRAM
+//! clock, or a reference clock); [`DramConfig::at_clock`] converts them to
+//! the cycles of a given core clock.
 
 use std::collections::VecDeque;
 
@@ -88,23 +98,43 @@ pub enum DramMapping {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DramConfig {
-    /// Column access (row hit) latency in core cycles.
+    /// DRAM technology the device keys were last loaded from
+    /// (`custom` = the keys as written). Setting this key loads the preset
+    /// (see [`DramConfig::apply_preset`]); it is a label afterwards.
+    pub preset: String,
+    /// Clock, in GHz, whose cycles the timing keys (`t_*`, `overhead`,
+    /// `page_timeout`) and `bytes_per_cycle` count. The model converts them
+    /// to core cycles with the core clock, so a DRAM access keeps its time in
+    /// nanoseconds when the core clock changes. A DRAM preset sets the
+    /// device's command clock (the keys are then JEDEC nCK values); the
+    /// defaults count cycles of a 3 GHz reference clock. 0 = the keys are
+    /// core cycles and do not follow the core clock.
+    pub clock_ghz: f64,
+    /// Column access (row hit) latency (tCL / tCAS).
     pub t_cas: u32,
-    /// Row activate latency in core cycles.
+    /// Row activate to column command (tRCD).
     pub t_rcd: u32,
-    /// Precharge latency in core cycles.
+    /// Precharge latency (tRP).
     pub t_rp: u32,
     /// Minimum time a row stays open after activation (activate -> precharge).
     pub t_ras: u32,
-    /// Minimum spacing of activates to different banks of a channel.
+    /// Minimum spacing of activates to different banks of a channel
+    /// (tRRD_S: different bank groups, or every activate without groups).
     pub t_rrd: u32,
+    /// Activate spacing within one bank group (tRRD_L; 0 = `t_rrd`).
+    pub t_rrd_l: u32,
     /// Window in which at most four activates may be issued per channel.
     pub t_faw: u32,
-    /// Minimum spacing of column commands to the same bank.
+    /// Minimum spacing of column commands to the same bank (tCCD_S).
     pub t_ccd: u32,
+    /// Column command spacing within one bank group (tCCD_L; 0 = `t_ccd`).
+    pub t_ccd_l: u32,
     /// Write-to-read turnaround: a read column command waits this long after
-    /// the end of write data on its channel.
+    /// the end of write data on its channel (tWTR_S).
     pub t_wtr: u32,
+    /// Write-to-read turnaround after write data of the same bank group
+    /// (tWTR_L; 0 = `t_wtr`).
+    pub t_wtr_l: u32,
     /// Read-to-write turnaround: a write column command waits this long after
     /// a read column command on its channel.
     pub t_rtw: u32,
@@ -114,15 +144,18 @@ pub struct DramConfig {
     /// every refresh.
     pub t_rfc: u32,
     pub banks: u32,
+    /// Bank groups per channel (`banks` must be a multiple). 1 = no bank
+    /// groups: the `_l` timings are not used.
+    pub bank_groups: u32,
     pub row_bytes: u32,
-    /// Data bandwidth of *each channel* in bytes per core cycle.
+    /// Data bandwidth of *each channel* in bytes per `clock_ghz` cycle.
     pub bytes_per_cycle: f64,
     pub channels: u32,
     /// Address interleaving granularity across channels (bytes).
     pub interleave_bytes: u32,
     /// Address to channel/bank/row mapping.
     pub mapping: DramMapping,
-    /// Fixed controller + interconnect overhead in cycles (split request/response).
+    /// Fixed controller + interconnect overhead (split request/response).
     pub overhead: u32,
     /// Write-queue high watermark *per channel*: posted writes are buffered
     /// and, once a channel holds this many, drained in a row-sorted burst down
@@ -136,29 +169,38 @@ pub struct DramConfig {
     pub frfcfs_cap: u32,
     /// Row-buffer management.
     pub page_policy: PagePolicy,
-    /// Idle cycles after which a row is closed (`page_policy = "timeout"`).
+    /// Idle time after which a row is closed (`page_policy = "timeout"`).
     pub page_timeout: u32,
 }
 
 impl Default for DramConfig {
     fn default() -> Self {
-        // DDR4-3200 (22-22-22, x8 8 Gb devices), one 64-bit channel, behind a
-        // 3 GHz core: 1 tCK = 0.625 ns = 1.875 core cycles.
+        // DDR4-3200 (22-22-22, x8 8 Gb devices), one 64-bit channel, in
+        // cycles of a 3 GHz reference clock (the clock of the CPU presets):
+        // 1 tCK = 0.625 ns = 1.875 cycles. No bank groups, as in the model
+        // of earlier versions; `preset = "ddr4-3200"` loads the JEDEC values
+        // with four bank groups.
         DramConfig {
+            preset: "custom".into(),
+            clock_ghz: 3.0,
             t_cas: 42,
             t_rcd: 42,
             t_rp: 42,
             t_ras: 96,
             t_rrd: 15,
+            t_rrd_l: 0,
             t_faw: 90,
             t_ccd: 8,
+            t_ccd_l: 0,
             // tWTR_L = 7.5 ns; tRTW = CL - CWL + BL/2 + 2 = 12 tCK.
             t_wtr: 22,
+            t_wtr_l: 0,
             t_rtw: 22,
             // tREFI = 7.8 us, tRFC = 350 ns (8 Gb).
             t_refi: 23_400,
             t_rfc: 1050,
             banks: 16,
+            bank_groups: 1,
             row_bytes: 8192,
             bytes_per_cycle: 8.0,
             channels: 1,
@@ -171,6 +213,50 @@ impl Default for DramConfig {
             page_policy: PagePolicy::Timeout,
             page_timeout: 480,
         }
+    }
+}
+
+impl DramConfig {
+    /// The configuration with every timing (`t_*`, `overhead`,
+    /// `page_timeout`) and `bytes_per_cycle` in cycles of a `core_ghz`
+    /// clock, as [`Dram::new`] expects them. A cycle count `n` of
+    /// `clock_ghz` becomes `ceil(n * core_ghz / clock_ghz)` core cycles (a
+    /// command cannot issue before its constraint has elapsed). The result
+    /// has `clock_ghz = 0` (core cycles). Unchanged when `clock_ghz` is 0 or
+    /// equals `core_ghz`.
+    pub fn at_clock(&self, core_ghz: f64) -> DramConfig {
+        let mut c = self.clone();
+        c.clock_ghz = 0.0;
+        if !(self.clock_ghz > 0.0 && core_ghz > 0.0 && core_ghz.is_finite()) {
+            return c;
+        }
+        let r = core_ghz / self.clock_ghz;
+        if r == 1.0 {
+            return c;
+        }
+        let cyc = |n: u32| -> u32 { (n as f64 * r - 1e-9).ceil().clamp(0.0, u32::MAX as f64) as u32 };
+        for (dst, src) in [
+            (&mut c.t_cas, self.t_cas),
+            (&mut c.t_rcd, self.t_rcd),
+            (&mut c.t_rp, self.t_rp),
+            (&mut c.t_ras, self.t_ras),
+            (&mut c.t_rrd, self.t_rrd),
+            (&mut c.t_rrd_l, self.t_rrd_l),
+            (&mut c.t_faw, self.t_faw),
+            (&mut c.t_ccd, self.t_ccd),
+            (&mut c.t_ccd_l, self.t_ccd_l),
+            (&mut c.t_wtr, self.t_wtr),
+            (&mut c.t_wtr_l, self.t_wtr_l),
+            (&mut c.t_rtw, self.t_rtw),
+            (&mut c.t_refi, self.t_refi),
+            (&mut c.t_rfc, self.t_rfc),
+            (&mut c.overhead, self.overhead),
+            (&mut c.page_timeout, self.page_timeout),
+        ] {
+            *dst = cyc(src);
+        }
+        c.bytes_per_cycle = self.bytes_per_cycle / r;
+        c
     }
 }
 
@@ -196,9 +282,38 @@ pub struct DramStats {
     /// Activates delayed by a refresh.
     #[serde(default)]
     pub refresh_delays: u64,
+    /// Data-bus busy cycles of each channel (summing to `bus_busy_cycles`):
+    /// like it, booked when a transfer is scheduled, which can be ahead of
+    /// the simulated time.
+    #[serde(default)]
+    pub channel_busy_cycles: Vec<u64>,
+    /// Of `channel_busy_cycles`, the cycles booked at or after the cycle of
+    /// the snapshot (filled by snapshots of a run in progress or ended; not
+    /// a cumulative counter): the busy time that has elapsed is the
+    /// difference.
+    #[serde(default)]
+    pub channel_busy_ahead: Vec<u64>,
+    /// Reads and writes requested from each channel.
+    #[serde(default)]
+    pub channel_reads: Vec<u64>,
+    #[serde(default)]
+    pub channel_writes: Vec<u64>,
+}
+
+/// Add `n` to entry `i` of a per-channel counter of `len` channels.
+#[inline]
+fn bump_channel(v: &mut Vec<u64>, i: usize, len: usize, n: u64) {
+    if v.len() < len {
+        v.resize(len, 0);
+    }
+    v[i] += n;
 }
 
 const NONE: Cycle = Cycle::MAX;
+/// Data-bus capacity units per byte: the bus calendar counts sixteenths of
+/// a byte, so a fractional `bytes_per_cycle` (a DRAM clock that is not a
+/// multiple of the core clock) keeps its bandwidth to 1/16 byte per cycle.
+const BUS_SCALE: u32 = 16;
 /// Row epochs remembered per bank (older ones can no longer be joined).
 const MAX_EPOCHS: usize = 16;
 
@@ -244,6 +359,11 @@ struct Channel {
     wr_span: Cycle,
     /// Posted writes: address, size and arrival at the controller.
     write_q: Vec<(Addr, u32, Cycle)>,
+    /// Per bank group (only with bank groups): its activates (tRRD_L), read
+    /// columns and writes (tWTR_L), kept like `acts`, `rd` and `wr`.
+    acts_g: Vec<Vec<Cycle>>,
+    rd_g: Vec<Vec<Cycle>>,
+    wr_g: Vec<Vec<(Cycle, Cycle, Cycle)>>,
 }
 
 /// Timing parameters as cycles.
@@ -261,6 +381,28 @@ struct Timing {
     refi: Cycle,
     rfc: Cycle,
     timeout: Cycle,
+    /// Bank groups per channel (1 = none).
+    bg: usize,
+    /// Same-group spacings (equal to the short ones without bank groups).
+    ccd_l: Cycle,
+    rrd_l: Cycle,
+    wtr_l: Cycle,
+}
+
+impl Timing {
+    /// Columns of a bank group are spaced by a per-group calendar.
+    #[inline]
+    fn group_ccd(&self) -> bool {
+        self.ccd_l > self.ccd
+    }
+    #[inline]
+    fn group_rrd(&self) -> bool {
+        self.rrd_l > self.rrd
+    }
+    #[inline]
+    fn group_wtr(&self) -> bool {
+        self.wtr_l > self.wtr
+    }
 }
 
 #[derive(Clone)]
@@ -269,8 +411,11 @@ pub struct Dram {
     tm: Timing,
     banks: Vec<Bank>,
     chans: Vec<Channel>,
-    /// Data-bus occupancy per channel, in bytes per cycle.
+    /// Data-bus occupancy per channel, in `1 / BUS_SCALE` bytes per cycle.
     bus: Vec<Calendar>,
+    /// Column slots per bank group (`t_ccd_l` each), `channel * bg + group`;
+    /// empty unless `t_ccd_l > t_ccd` with bank groups.
+    groups: Vec<Calendar>,
     /// No request arrives before this cycle (see `MemSystem::advance`).
     pub(crate) floor: Cycle,
     pub stats: DramStats,
@@ -283,11 +428,53 @@ fn mix(x: u64) -> u64 {
     h ^ (h >> 29)
 }
 
+/// Bus calendar capacity for `bytes_per_cycle` (see [`BUS_SCALE`]).
+#[inline]
+fn bus_cap(bytes_per_cycle: f64) -> u32 {
+    (bytes_per_cycle.max(1.0 / BUS_SCALE as f64) * BUS_SCALE as f64).round() as u32
+}
+
+/// Insert a write booked at column `c` with data ending at `done` into a
+/// column-ordered write list with running maxima of the data ends.
+fn insert_write(wr: &mut Vec<(Cycle, Cycle, Cycle)>, c: Cycle, done: Cycle) {
+    let i = wr.partition_point(|&(w, _, _)| w <= c);
+    let before = if i > 0 { wr[i - 1].2 } else { 0 };
+    wr.insert(i, (c, done, before.max(done)));
+    for x in wr[i + 1..].iter_mut() {
+        if x.2 >= done {
+            break;
+        }
+        x.2 = done;
+    }
+}
+
+/// Drop the writes of `wr` whose data and turnaround `span` ended before
+/// `floor`.
+fn forget_writes(wr: &mut Vec<(Cycle, Cycle, Cycle)>, span: Cycle, floor: Cycle) {
+    if wr.first().is_some_and(|&(w, _, _)| w + span <= floor) {
+        let k = wr.partition_point(|&(w, _, _)| w + span <= floor);
+        wr.drain(..k);
+    }
+}
+
+/// Activates within `win` of `c` in the sorted list `acts`.
+#[inline]
+fn around(acts: &[Cycle], c: Cycle, win: Cycle) -> &[Cycle] {
+    let lo = acts.partition_point(|&a| a + win <= c);
+    let hi = lo + acts[lo..].partition_point(|&a| a < c + win);
+    &acts[lo..hi]
+}
+
 impl Dram {
+    /// A controller for `cfg`, whose timings are in core cycles (convert a
+    /// configuration with [`DramConfig::at_clock`] first).
     pub fn new(cfg: DramConfig) -> Self {
         let ch = cfg.channels.max(1) as usize;
         let nb = cfg.banks.max(1) as usize * ch;
-        let bw = cfg.bytes_per_cycle.max(1.0).round() as u32;
+        let bw = bus_cap(cfg.bytes_per_cycle);
+        let bg =
+            if cfg.bank_groups > 1 && cfg.banks.is_multiple_of(cfg.bank_groups) { cfg.bank_groups as usize } else { 1 };
+        let long = |l: u32, s: u32| (if bg > 1 && l > s { l } else { s }) as Cycle;
         let tm = Timing {
             cas: cfg.t_cas as Cycle,
             rcd: cfg.t_rcd as Cycle,
@@ -306,12 +493,25 @@ impl Dram {
             },
             rfc: cfg.t_rfc as Cycle,
             timeout: cfg.page_timeout as Cycle,
+            bg,
+            ccd_l: long(cfg.t_ccd_l, cfg.t_ccd.max(1)),
+            rrd_l: long(cfg.t_rrd_l, cfg.t_rrd),
+            wtr_l: long(cfg.t_wtr_l, cfg.t_wtr),
         };
+        let per_group = if bg > 1 { bg } else { 0 };
         Dram {
             tm,
             banks: (0..nb).map(|_| Bank { epochs: VecDeque::new(), cols: Calendar::new(1) }).collect(),
-            chans: (0..ch).map(|_| Channel::default()).collect(),
+            chans: (0..ch)
+                .map(|_| Channel {
+                    acts_g: vec![Vec::new(); per_group],
+                    rd_g: vec![Vec::new(); per_group],
+                    wr_g: vec![Vec::new(); per_group],
+                    ..Channel::default()
+                })
+                .collect(),
             bus: (0..ch).map(|_| Calendar::new(bw)).collect(),
+            groups: (0..if tm.group_ccd() { ch * bg } else { 0 }).map(|_| Calendar::new(1)).collect(),
             floor: 0,
             stats: DramStats::default(),
             cfg,
@@ -324,29 +524,41 @@ impl Dram {
         let il = self.cfg.interleave_bytes.max(64) as u64;
         let channels = self.cfg.channels.max(1) as u64;
         let banks = self.cfg.banks.max(1) as u64;
+        let bg = self.tm.bg as u64;
+        // Banks of one group (the bank of a group is `bank * bg + group`).
+        let bpg = banks / bg;
         let chunk = addr / il;
         let local = chunk / channels;
+        // Consecutive chunks of a channel rotate through the bank groups.
+        let (group, local) = (local % bg, local / bg);
         let chunks_per_row = (self.cfg.row_bytes as u64 / il).max(1);
-        // Row-sized groups of a channel; consecutive groups rotate through
-        // the banks.
+        // Row-sized groups of a channel (and bank group); consecutive groups
+        // rotate through the banks.
         let row_group = local / chunks_per_row;
-        let row = row_group / banks;
+        let row = row_group / bpg;
         let (ch, bank) = match self.cfg.mapping {
-            DramMapping::Linear => (chunk % channels, row_group % banks),
+            DramMapping::Linear => (chunk % channels, row_group % bpg),
             // Offset by a hash of the row: two streams a fixed distance apart
             // do not persistently share a bank (digit-XOR folding cancels for
             // some distances, a multiplicative hash does not).
-            DramMapping::BankHash => (chunk % channels, row_group.wrapping_add(mix(row)) % banks),
+            DramMapping::BankHash => (chunk % channels, row_group.wrapping_add(mix(row)) % bpg),
             // The channel offset depends on every bit above the column
             // within a channel row, so it is constant over a row group
             // (sequential data still interleaves perfectly) and both maps
             // stay bijective.
             DramMapping::Wide => (
                 (chunk % channels + mix(row_group ^ 0x632B_E59B_D9B4_E019) % channels) % channels,
-                row_group.wrapping_add(mix(row)) % banks,
+                row_group.wrapping_add(mix(row)) % bpg,
             ),
         };
+        let bank = bank * bg + group;
         (ch as usize, (ch * banks + bank) as usize, row)
+    }
+
+    /// Bank group of global bank `b` within its channel.
+    #[inline]
+    fn group(&self, b: usize) -> usize {
+        (b % self.cfg.banks.max(1) as usize) % self.tm.bg
     }
 
     // ------------------------------------------------------------ refresh
@@ -393,22 +605,27 @@ impl Dram {
 
     // ------------------------------------------------------------ activates
 
-    /// Earliest activate >= `t` on channel `ch` that keeps tRRD and tFAW
-    /// against every activate booked around it (not only the latest ones:
-    /// requests are not booked in time order) and avoids refreshes. Returns
-    /// the cycle and whether a refresh delayed it.
-    fn act_slot(&self, ch: usize, t: Cycle) -> (Cycle, bool) {
-        let (rrd, faw) = (self.tm.rrd, self.tm.faw);
+    /// Earliest activate >= `t` on channel `ch` (bank group `g`) that keeps
+    /// tRRD (tRRD_L within the group) and tFAW against every activate booked
+    /// around it (not only the latest ones: requests are not booked in time
+    /// order) and avoids refreshes. Returns the cycle and whether a refresh
+    /// delayed it.
+    fn act_slot(&self, ch: usize, g: usize, t: Cycle) -> (Cycle, bool) {
+        let (rrd, rrd_l, faw) = (self.tm.rrd, self.tm.rrd_l, self.tm.faw);
         let acts = &self.chans[ch].acts;
+        let same: &[Cycle] = if self.tm.group_rrd() { &self.chans[ch].acts_g[g] } else { &[] };
         let mut c = self.refresh_ok(ch, t);
         let mut refreshed = c != t;
         // Each step moves to the next cycle at which a constraint lets go;
         // the first valid cycle is one of them.
+        // Activates that can constrain `c` (tRRD may exceed tFAW in a
+        // hand-written configuration).
+        let win = faw.max(rrd);
         for _ in 0..4096 {
-            let lo = acts.partition_point(|&a| a + faw <= c);
-            let hi = lo + acts[lo..].partition_point(|&a| a < c + faw);
-            let near = &acts[lo..hi];
-            if near.iter().all(|&a| a.abs_diff(c) >= rrd) && faw_ok(near, c, faw) {
+            let near = around(acts, c, win);
+            // Activates of the group closer than tRRD_L.
+            let near_g = around(same, c, rrd_l);
+            if near.iter().all(|&a| a.abs_diff(c) >= rrd) && faw_ok(near, c, faw) && near_g.is_empty() {
                 let r = self.refresh_ok(ch, c);
                 if r == c {
                     return (c, refreshed);
@@ -417,16 +634,27 @@ impl Dram {
                 c = r;
                 continue;
             }
-            c = near.iter().flat_map(|&a| [a + rrd, a + faw]).filter(|&x| x > c).min().unwrap_or(c + 1);
+            c = near
+                .iter()
+                .flat_map(|&a| [a + rrd, a + faw])
+                .chain(near_g.iter().map(|&a| a + rrd_l))
+                .filter(|&x| x > c)
+                .min()
+                .unwrap_or(c + 1);
         }
-        let end = acts.last().map_or(c, |&a| a.max(c) + rrd.max(faw));
+        let end = acts.last().map_or(c, |&a| a.max(c) + rrd.max(faw).max(rrd_l));
         (self.refresh_ok(ch, end), refreshed)
     }
 
-    fn book_act(&mut self, ch: usize, a: Cycle) {
-        let acts = &mut self.chans[ch].acts;
-        let i = acts.partition_point(|&x| x <= a);
-        acts.insert(i, a);
+    fn book_act(&mut self, ch: usize, g: usize, a: Cycle) {
+        let insert = |acts: &mut Vec<Cycle>| {
+            let i = acts.partition_point(|&x| x <= a);
+            acts.insert(i, a);
+        };
+        insert(&mut self.chans[ch].acts);
+        if self.tm.group_rrd() {
+            insert(&mut self.chans[ch].acts_g[g]);
+        }
     }
 
     // ------------------------------------------------------------ columns
@@ -449,10 +677,19 @@ impl Dram {
     fn col_slot(&self, ch: usize, b: usize, from: Cycle, write: bool, len: Cycle, xfer: Cycle) -> (Cycle, bool) {
         let s = &self.chans[ch];
         let (rtw, wtr) = (self.tm.rtw, self.tm.wtr);
+        let g = self.group(b);
         let mut c = from;
         let mut turned = false;
         for _ in 0..64 {
             c = self.banks[b].cols.first_span(c, len as u32);
+            if self.tm.group_ccd() {
+                // tCCD_L after every column of the bank group.
+                let cg = self.groups[ch * self.tm.bg + g].first_span(c, self.tm.ccd_l as u32);
+                if cg != c {
+                    c = cg;
+                    continue;
+                }
+            }
             // Every booked column has been issued: a write needs tRTW after
             // each earlier read, and each later read needs tWTR after its
             // data; a read likewise against the booked writes.
@@ -468,15 +705,38 @@ impl Dram {
                     t = t.max(r + rtw);
                     i += 1;
                 }
+                if self.tm.group_wtr() {
+                    // Reads of the same bank group need tWTR_L after the
+                    // data: move past every one closer than that.
+                    let span_l = self.tm.cas + xfer + self.tm.wtr_l;
+                    let rd = &s.rd_g[g];
+                    let mut i = rd.partition_point(|&r| r + rtw <= t);
+                    while let Some(&r) = rd.get(i) {
+                        if r >= t + span_l {
+                            break;
+                        }
+                        t = t.max(r + rtw);
+                        i += 1;
+                    }
+                }
                 t
             } else {
                 // The writes with a column before c + tRTW: the latest end of
                 // their data, plus tWTR, unless that is already past.
                 let j = s.wr.partition_point(|&(w, _, _)| w < c + rtw);
-                match j.checked_sub(1).map(|i| s.wr[i].2 + wtr) {
+                let mut t = match j.checked_sub(1).map(|i| s.wr[i].2 + wtr) {
                     Some(t) if t > c => t,
                     _ => c,
+                };
+                if self.tm.group_wtr() {
+                    // tWTR_L after the writes of the same bank group.
+                    let wr = &s.wr_g[g];
+                    let j = wr.partition_point(|&(w, _, _)| w < c + rtw);
+                    if let Some(tl) = j.checked_sub(1).map(|i| wr[i].2 + self.tm.wtr_l) {
+                        t = t.max(tl);
+                    }
                 }
+                t
             };
             if t == c {
                 break;
@@ -495,29 +755,42 @@ impl Dram {
         let xfer = (bytes as f64 / self.cfg.bytes_per_cycle.max(0.01)).ceil() as Cycle;
         let len = tm.ccd.max(xfer).max(1);
         let floor = self.floor;
+        let g = self.group(b);
         // A write drained into idle time that began in the past still
         // issues no earlier than the floor (nothing is booked below it).
         let t = t.max(floor);
         self.banks[b].cols.set_floor(floor);
         self.bus[ch].set_floor(floor);
+        if tm.group_ccd() {
+            self.groups[ch * tm.bg + g].set_floor(floor);
+        }
         // Forget what no request can observe any more.
         {
             let s = &mut self.chans[ch];
-            let cut = floor.saturating_sub(tm.faw);
-            if s.acts.first().is_some_and(|&a| a < cut) {
-                let k = s.acts.partition_point(|&a| a < cut);
-                s.acts.drain(..k);
-            }
-            if s.rd.first().is_some_and(|&r| r + tm.rtw <= floor) {
-                let k = s.rd.partition_point(|&r| r + tm.rtw <= floor);
-                s.rd.drain(..k);
-            }
-            let span = s.wr_span + tm.wtr;
+            let forget_acts = |acts: &mut Vec<Cycle>, win: Cycle| {
+                let cut = floor.saturating_sub(win);
+                if acts.first().is_some_and(|&a| a < cut) {
+                    let k = acts.partition_point(|&a| a < cut);
+                    acts.drain(..k);
+                }
+            };
+            let forget_reads = |rd: &mut Vec<Cycle>| {
+                if rd.first().is_some_and(|&r| r + tm.rtw <= floor) {
+                    let k = rd.partition_point(|&r| r + tm.rtw <= floor);
+                    rd.drain(..k);
+                }
+            };
+            forget_acts(&mut s.acts, tm.faw.max(tm.rrd));
+            forget_reads(&mut s.rd);
             // (The running maxima of the remaining writes may include the
             // forgotten ones; those ended before any request to come.)
-            if s.wr.first().is_some_and(|&(w, _, _)| w + span <= floor) {
-                let k = s.wr.partition_point(|&(w, _, _)| w + span <= floor);
-                s.wr.drain(..k);
+            forget_writes(&mut s.wr, s.wr_span + tm.wtr, floor);
+            if tm.group_rrd() {
+                forget_acts(&mut s.acts_g[g], tm.rrd_l);
+            }
+            if tm.group_wtr() {
+                forget_reads(&mut s.rd_g[g]);
+                forget_writes(&mut s.wr_g[g], s.wr_span + tm.wtr_l, floor);
             }
             let ep = &mut self.banks[b].epochs;
             while ep.len() > 1 && ep[0].close <= floor {
@@ -528,25 +801,26 @@ impl Dram {
             Some(c) => c,
             None => self.open_row(ch, b, row, write, t, len, xfer),
         };
-        let done = self.bus[ch].reserve_amount(c + tm.cas, bytes.max(1));
+        let done = self.bus[ch].reserve_amount(c + tm.cas, bytes.max(1).saturating_mul(BUS_SCALE));
         let s = &mut self.chans[ch];
         if write {
-            let i = s.wr.partition_point(|&(w, _, _)| w <= c);
-            let before = if i > 0 { s.wr[i - 1].2 } else { 0 };
-            s.wr.insert(i, (c, done, before.max(done)));
-            for x in s.wr[i + 1..].iter_mut() {
-                if x.2 >= done {
-                    break;
-                }
-                x.2 = done;
+            insert_write(&mut s.wr, c, done);
+            if tm.group_wtr() {
+                insert_write(&mut s.wr_g[g], c, done);
             }
             s.wr_span = s.wr_span.max(done - c);
         } else {
             let i = s.rd.partition_point(|&r| r <= c);
             s.rd.insert(i, c);
+            if tm.group_wtr() {
+                let rd = &mut s.rd_g[g];
+                let i = rd.partition_point(|&r| r <= c);
+                rd.insert(i, c);
+            }
         }
         self.stats.bus_busy_cycles += xfer;
         self.stats.bytes += bytes as u64;
+        bump_channel(&mut self.stats.channel_busy_cycles, ch, self.chans.len(), xfer);
         (c, done)
     }
 
@@ -596,7 +870,7 @@ impl Dram {
             if reorder {
                 self.stats.reordered_hits += 1;
             }
-            self.banks[b].cols.reserve_span(c, len as u32);
+            self.reserve_col(ch, b, c, len);
             self.stats.row_hits += 1;
             self.stats.turnarounds += turned as u64;
             return Some(c);
@@ -628,8 +902,9 @@ impl Dram {
             }
         };
         let mut refreshed = false;
+        let g = self.group(b);
         let (act, c, turned) = loop {
-            let (act, r) = self.act_slot(ch, ready);
+            let (act, r) = self.act_slot(ch, g, ready);
             refreshed |= r;
             let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, len, xfer);
             let limit = self.refresh_limit(ch, act);
@@ -640,14 +915,14 @@ impl Dram {
             ready = limit + tm.rp + tm.rfc;
             refreshed = true;
         };
-        self.book_act(ch, act);
+        self.book_act(ch, g, act);
         let limit = self.refresh_limit(ch, act);
         let bank = &mut self.banks[b];
         bank.epochs.push_back(Epoch { row, opened_at: t, act, last_col: c, close: NONE, limit, served: 1 });
         if bank.epochs.len() > MAX_EPOCHS {
             bank.epochs.pop_front();
         }
-        bank.cols.reserve_span(c, len as u32);
+        self.reserve_col(ch, b, c, len);
         if conflict {
             self.stats.row_conflicts += 1;
         } else {
@@ -656,6 +931,16 @@ impl Dram {
         self.stats.turnarounds += turned as u64;
         self.stats.refresh_delays += refreshed as u64;
         c
+    }
+
+    /// Book the column slot `c` of bank `b` (and of its bank group).
+    #[inline]
+    fn reserve_col(&mut self, ch: usize, b: usize, c: Cycle, len: Cycle) {
+        self.banks[b].cols.reserve_span(c, len as u32);
+        if self.tm.group_ccd() {
+            let g = ch * self.tm.bg + self.group(b);
+            self.groups[g].reserve_span(c, self.tm.ccd_l as u32);
+        }
     }
 
     /// Read `bytes` at `addr` requested at `now`; returns completion cycle.
@@ -671,6 +956,7 @@ impl Dram {
         }
         let done = self.column(addr, bytes, false, now + half).1 + half;
         self.stats.reads += 1;
+        bump_channel(&mut self.stats.channel_reads, ch, self.chans.len(), 1);
         self.stats.total_latency += done - now;
         done
     }
@@ -685,6 +971,7 @@ impl Dram {
     pub fn write(&mut self, addr: Addr, bytes: u32, now: Cycle) {
         self.stats.writes += 1;
         let ch = self.map(addr).0;
+        bump_channel(&mut self.stats.channel_writes, ch, self.chans.len(), 1);
         let at = now + self.cfg.overhead as u64 / 2;
         self.chans[ch].write_q.push((addr, bytes, at));
         if self.reads_done(ch, at) || self.chans[ch].write_q.len() >= self.cfg.write_queue.max(1) as usize {
@@ -755,9 +1042,47 @@ impl Dram {
         self.banks[b].epochs.back().is_none_or(|l| l.row == row || t >= self.policy_close(l, len))
     }
 
+    /// Serve every posted write now: one write-mode episode per channel that
+    /// empties its queue (row-sorted, as in `write_mode`), starting no
+    /// earlier than `now`. Returns the cycle the data of the last booked
+    /// write (drained here or earlier) has crossed the bus, or `now` if
+    /// that is earlier.
+    pub fn drain_writes(&mut self, now: Cycle) -> Cycle {
+        let mut end = now;
+        for ch in 0..self.chans.len() {
+            let mut batch = std::mem::take(&mut self.chans[ch].write_q);
+            if batch.is_empty() {
+                end = end.max(self.chans[ch].wr.last().map_or(0, |w| w.2));
+                continue;
+            }
+            self.stats.write_drains += 1;
+            batch.sort_by_key(|&(a, _, _)| {
+                let (_, b, r) = self.map(a);
+                (b, r)
+            });
+            for (a, bytes, t) in batch {
+                self.column(a, bytes, true, t.max(now));
+            }
+            // The running maximum of the data ends of the channel's writes.
+            end = end.max(self.chans[ch].wr.last().map_or(0, |w| w.2));
+        }
+        end
+    }
+
+    /// The statistics as of cycle `now`, with `channel_busy_ahead` filled:
+    /// the data-bus cycles of each channel booked at or after `now`.
+    pub fn snapshot(&self, now: Cycle) -> DramStats {
+        let mut st = self.stats.clone();
+        // The bus calendar counts 1 / BUS_SCALE bytes; its capacity per cycle
+        // is `bus_cap` of those units.
+        let cap = bus_cap(self.cfg.bytes_per_cycle).max(1) as u64;
+        st.channel_busy_ahead = self.bus.iter().map(|b| b.booked_from(now).div_ceil(cap)).collect();
+        st
+    }
+
     /// Forget all bookings (after functional warm-up) but keep the open rows.
     pub fn reset_timing(&mut self) {
-        let bw = self.cfg.bytes_per_cycle.max(1.0).round() as u32;
+        let bw = bus_cap(self.cfg.bytes_per_cycle);
         let banks = self.cfg.banks.max(1) as usize;
         for i in 0..self.banks.len() {
             let row = self.banks[i].epochs.back().map(|e| e.row);
@@ -774,6 +1099,12 @@ impl Dram {
             c.rd.clear();
             c.wr.clear();
             c.wr_span = 0;
+            for v in c.acts_g.iter_mut().chain(c.rd_g.iter_mut()) {
+                v.clear();
+            }
+            for v in c.wr_g.iter_mut() {
+                v.clear();
+            }
             // Posted writes stay queued, but their arrival times belong to
             // the old timeline (a warm-up clock runs far ahead).
             for w in c.write_q.iter_mut() {
@@ -782,6 +1113,9 @@ impl Dram {
         }
         for c in self.bus.iter_mut() {
             *c = Calendar::new(bw);
+        }
+        for c in self.groups.iter_mut() {
+            *c = Calendar::new(1);
         }
         self.floor = 0;
     }
@@ -1078,6 +1412,202 @@ mod tests {
                 assert!(seen.insert((ch, b, row, col, a % base.interleave_bytes as u64)), "{mapping:?} aliases {a:#x}");
             }
         }
+    }
+
+    /// Quiet, open-page DRAM with four bank groups of four banks and a bus
+    /// that moves a 64-byte burst in 4 cycles.
+    fn grouped(ccd_l: u32, rrd_l: u32, wtr_l: u32) -> DramConfig {
+        DramConfig {
+            clock_ghz: 0.0,
+            t_refi: 0,
+            page_policy: PagePolicy::Open,
+            banks: 16,
+            bank_groups: 4,
+            t_ccd: 4,
+            t_ccd_l: ccd_l,
+            t_rrd: 2,
+            t_rrd_l: rrd_l,
+            t_faw: 4,
+            t_wtr: 6,
+            t_wtr_l: wtr_l,
+            bytes_per_cycle: 16.0,
+            ..DramConfig::default()
+        }
+    }
+
+    /// For the bank of address 0: an address in another bank of its group,
+    /// and one in another group (address 0's own when there are no groups).
+    fn group_partners(d: &Dram) -> (u64, u64) {
+        let (il, b0) = (d.cfg.interleave_bytes as u64, d.map(0).1);
+        let rows = (1..1u64 << 20).map(|k| k * il);
+        let same = rows.clone().find(|&a| d.map(a).1 != b0 && d.group(d.map(a).1) == d.group(b0)).unwrap();
+        let other = rows.clone().find(|&a| d.group(d.map(a).1) != d.group(b0)).unwrap_or(0);
+        (same, other)
+    }
+
+    #[test]
+    fn columns_within_a_bank_group_are_spaced_tccd_l() {
+        // Rows open in three banks; then two row hits at the same time: in
+        // the same bank group the second column waits tCCD_L, in another
+        // group only the bus (tCCD_S = the 4-cycle burst).
+        let run = |cfg: DramConfig, same_group: bool| {
+            let mut d = Dram::new(cfg);
+            let (same, other) = group_partners(&d);
+            let b = if same_group { same } else { other };
+            d.access(0, 64, false, 0);
+            d.access(b, 64, false, 0);
+            let t = 10_000;
+            let a0 = d.access(64, 64, false, t);
+            d.access(b + 64, 64, false, t) - a0
+        };
+        assert_eq!(run(grouped(10, 0, 0), true), 10, "same group: tCCD_L");
+        assert_eq!(run(grouped(10, 0, 0), false), 4, "other group: tCCD_S");
+        assert_eq!(run(DramConfig { bank_groups: 1, ..grouped(10, 0, 0) }, true), 4, "no bank groups");
+        // Back-to-back hits to one bank: max(tCCD_L, burst).
+        let mut d = Dram::new(grouped(10, 0, 0));
+        d.access(0, 64, false, 0);
+        let a = d.access(64, 64, false, 10_000);
+        assert_eq!(d.access(128, 64, false, 10_000) - a, 10);
+    }
+
+    #[test]
+    fn activates_within_a_bank_group_are_spaced_trrd_l() {
+        // Two row misses at once to different banks: the activates are
+        // tRRD_L apart in one group, tRRD_S apart across groups. A wide bus
+        // keeps the data out of the way.
+        let run = |cfg: DramConfig, same_group: bool| {
+            let mut d = Dram::new(DramConfig { bytes_per_cycle: 64.0, t_ccd: 1, ..cfg });
+            let (same, other) = group_partners(&d);
+            let a0 = d.access(0, 64, false, 0);
+            d.access(if same_group { same } else { other }, 64, false, 0) - a0
+        };
+        assert_eq!(run(grouped(0, 12, 0), true), 12);
+        assert_eq!(run(grouped(0, 12, 0), false), 2);
+        assert_eq!(run(DramConfig { bank_groups: 1, ..grouped(0, 12, 0) }, true), 2);
+        let mut d = Dram::new(DramConfig { bytes_per_cycle: 64.0, ..grouped(0, 12, 0) });
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..2000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            d.access((x >> 24) & !63, 64, false, x % 20_000);
+        }
+        for g in d.chans[0].acts_g.iter() {
+            assert!(g.windows(2).all(|w| w[1] - w[0] >= 12), "tRRD_L violated");
+        }
+    }
+
+    #[test]
+    fn reads_wait_twtr_l_after_write_data_of_their_bank_group() {
+        // A write on an idle channel is issued at once; a read to another
+        // bank right after it waits for the write data plus tWTR_L in the
+        // write's group, plus tWTR_S in another group.
+        let cfg = grouped(0, 0, 20);
+        let run = |same_group: bool| {
+            let mut d = Dram::new(cfg.clone());
+            let (same, other) = group_partners(&d);
+            d.access(0, 64, true, 0);
+            d.access(if same_group { same } else { other }, 64, false, 1)
+        };
+        let half = cfg.overhead as u64 / 2;
+        let write_end = half + (cfg.t_rcd + cfg.t_cas) as u64 + burst(&cfg);
+        let read = |wtr: u32| write_end + wtr as u64 + cfg.t_cas as u64 + burst(&cfg) + half;
+        assert_eq!(run(true), read(cfg.t_wtr_l));
+        assert_eq!(run(false), read(cfg.t_wtr));
+    }
+
+    #[test]
+    fn equal_short_and_long_timings_change_only_the_address_mapping() {
+        // With tCCD_L = tCCD_S etc. bank groups only change which bank an
+        // address maps to: the same (bank, row) sequence completes at the
+        // same cycles as without groups.
+        let grp = DramConfig { mapping: DramMapping::Linear, bank_groups: 4, ..DramConfig::default() };
+        let flat = DramConfig { bank_groups: 1, ..grp.clone() };
+        let (mut dg, mut df) = (Dram::new(grp.clone()), Dram::new(flat.clone()));
+        let il = grp.interleave_bytes as u64;
+        let cpr = (grp.row_bytes as u64 / il).max(1);
+        let banks = grp.banks as u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut t = 0;
+        for i in 0..20_000u64 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let a = (x >> 30) & !63;
+            // The address of the same bank, row and column without groups.
+            let local = a / il;
+            let (g, l2) = (local % 4, local / 4);
+            let (col, rg) = (l2 % cpr, l2 / cpr);
+            let (bank, row) = ((rg % (banks / 4)) * 4 + g, rg / (banks / 4));
+            let flat_addr = ((row * banks + bank) * cpr + col) * il + a % il;
+            assert_eq!(dg.map(a), df.map(flat_addr));
+            t += x % 40;
+            let w = i % 3 == 0;
+            assert_eq!(dg.access(a, 64, w, t), df.access(flat_addr, 64, w, t), "request {i}");
+        }
+        assert_eq!(dg.stats, df.stats);
+    }
+
+    #[test]
+    fn bank_group_mapping_is_a_bijection_and_rotates_groups() {
+        for mapping in [DramMapping::Linear, DramMapping::BankHash, DramMapping::Wide] {
+            let cfg = DramConfig { mapping, channels: 2, bank_groups: 4, ..DramConfig::default() };
+            let d = Dram::new(cfg.clone());
+            let il = cfg.interleave_bytes as u64;
+            let mut seen = std::collections::HashSet::new();
+            for chunk in 0..1u64 << 14 {
+                let (ch, b, row) = d.map(chunk * il);
+                assert!(seen.insert((ch, b, row, (chunk / 2 / 4) % (cfg.row_bytes as u64 / il))), "{mapping:?}");
+            }
+            // Consecutive chunks of a channel are in consecutive groups.
+            let groups: Vec<usize> = (0..8u64).map(|k| d.group(d.map(k * 2 * il).1)).collect();
+            assert_eq!(groups, [0, 1, 2, 3, 0, 1, 2, 3], "{mapping:?}");
+        }
+    }
+
+    #[test]
+    fn timings_follow_the_core_clock() {
+        // The defaults count cycles of 3 GHz: at 3 GHz they are unchanged,
+        // at 6 GHz every timing doubles and the bus moves half the bytes per
+        // cycle, at 4 GHz they are rounded up.
+        let cfg = DramConfig::default();
+        assert_eq!(cfg.at_clock(3.0), DramConfig { clock_ghz: 0.0, ..cfg.clone() });
+        let fast = cfg.at_clock(6.0);
+        assert_eq!((fast.t_cas, fast.t_rcd, fast.t_ras, fast.t_refi, fast.overhead), (84, 84, 192, 46_800, 60));
+        assert_eq!((fast.bytes_per_cycle, fast.clock_ghz), (4.0, 0.0));
+        let c4 = cfg.at_clock(4.0);
+        assert_eq!((c4.t_cas, c4.t_rrd, c4.t_wtr, c4.page_timeout), (56, 20, 30, 640));
+        assert_eq!(fast.at_clock(1.0), fast, "converted keys are core cycles");
+        let legacy = DramConfig { clock_ghz: 0.0, ..cfg.clone() };
+        assert_eq!(legacy.at_clock(6.0), legacy, "clock_ghz = 0: core cycles");
+        // An idle row miss: overhead (split in two halves) + tRCD + tCAS +
+        // burst, the same time at every clock up to the rounding of the
+        // halves.
+        for (ghz, expect) in [(1.5, 7 + 21 + 21 + 4 + 7), (3.0, 122), (6.0, 30 + 84 + 84 + 16 + 30)] {
+            let quiet = DramConfig { t_refi: 0, ..cfg.clone() }.at_clock(ghz);
+            assert_eq!(Dram::new(quiet).access(0, 64, false, 0), expect, "{ghz} GHz");
+        }
+    }
+
+    #[test]
+    fn fractional_bus_rates_keep_their_bandwidth() {
+        // 6.4 bytes per cycle (DDR5-4800 behind a 3 GHz core): a long
+        // stream of row hits moves 6.4 bytes per cycle, not 6.
+        let cfg = DramConfig {
+            t_refi: 0,
+            bytes_per_cycle: 6.4,
+            t_ccd: 1,
+            page_policy: PagePolicy::Open,
+            ..Default::default()
+        };
+        let mut d = Dram::new(cfg);
+        let mut last = 0;
+        let n = 4000u64;
+        for i in 0..n {
+            last = last.max(d.access(i * 64, 64, false, 0));
+        }
+        let bw = (n * 64) as f64 / last as f64;
+        assert!(bw > 6.3 && bw <= 6.4 + 1e-9, "{bw} B/cycle");
     }
 
     /// Four strided streams 256 KiB apart (the GPU `stream_read` pattern)

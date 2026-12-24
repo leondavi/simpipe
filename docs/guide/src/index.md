@@ -9,7 +9,7 @@ lede: simpipe is a cycle-level CPU and GPU micro-architecture simulator. It runs
 <a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Watch instructions move through the pipeline and read the dashboards.</span></span></a>
 <a class="card" href="python.html"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Python guide</strong><span>Configurations, sweeps, statistics and GPU launches from a script or notebook.</span></span></a>
 <a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned local-memory code.</span></span></a>
-<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Nine ready-to-use labs with commands, observations and questions.</span></span></a>
+<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Ten ready-to-use labs with commands, observations and questions.</span></span></a>
 <a class="card" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span><strong>Configuration reference</strong><span>Every parameter, its default and what it does.</span></span></a>
 </div>
 
@@ -20,7 +20,7 @@ A micro-architecture simulator answers the question *"how fast would this progra
 simpipe is built to be:
 
 - **Easy to start with.** One `cargo build`, no full-system images, no trace generation. Prebuilt CoreMark, Dhrystone and Embench-IoT binaries are included, and you can write small experiments in RISC-V assembly without a cross compiler.
-- **Accurate by construction.** Programs execute exactly. Their output, exit code and instruction count are identical under every timing configuration, and the timing models are checked against throughput derived by hand from each configuration.
+- **Accurate by construction.** Programs execute exactly. Their output, exit code and instruction count are identical under every timing configuration (unless they depend on the simulated time they read), and the timing models are checked against throughput derived by hand from each configuration.
 - **Fast.** The Rust engine simulates a detailed 4-wide out-of-order core at millions of instructions per second on compute-bound code, and statistical sampling estimates long runs in a fraction of the time.
 - **Transparent.** Every parameter is visible and editable, and the results explain themselves: top-down breakdowns, per-instruction stall profiles, a pipeline diagram and cache statistics.
 
@@ -57,13 +57,13 @@ simpipe separates *what* a program computes from *when* each step happens. An IS
 <text x="241" y="186" text-anchor="middle" class="a-m">what the program computes</text>
 <text x="509" y="186" text-anchor="middle" class="a-m">how long it takes</text>
 </svg>
-<figcaption>The frontend never depends on the timing model, so changing the machine never changes the program's results.</figcaption>
+<figcaption>The frontend depends on the timing model only for the simulated time a program reads, so changing the machine never changes the results of a program that does not act on the clock.</figcaption>
 </figure>
 
 Two consequences are worth remembering:
 
 - **Results are deterministic and comparable.** Two configurations commit exactly the same instructions, so a difference in cycles is caused by the machine, not by a different execution.
-- **Wrong-path instructions are not executed.** A branch misprediction is charged in time (fetch is blocked until the branch resolves, plus a redirect penalty), but the wrong path does not touch the caches or predictors. The [accuracy page](accuracy.html) lists this and other modelling choices.
+- **The wrong path is optional.** By default a branch misprediction is charged in time (fetch is blocked until the branch resolves, plus a redirect penalty) and the wrong path does not touch the caches. With `ooo.wrong_path = true` the out-of-order core fetches and executes the mispredicted path speculatively, as hardware does, and the frontend restores the exact architectural state when the branch resolves, so the results stay identical. See [wrong-path execution](results.html#wrong-path-execution); the [accuracy page](accuracy.html) lists the other modelling choices.
 
 ### Micro-ops
 
@@ -76,11 +76,11 @@ simpipe has two CPU core models:
 - The **in-order pipeline** issues instructions in program order. It supports fine-grained multithreading with four thread-selection policies, configurable depth, optional forwarding and branch prediction. It is the descendant of the original simpipe model.
 - The **out-of-order core** renames registers, keeps up to hundreds of instructions in a reorder buffer (ROB), issues them as soon as their operands are ready, and retires them in order. It models fetch blocks, a unified scheduler, load and store queues with memory-dependence prediction, store-to-load forwarding and functional-unit pools.
 
-You can run several independent cores (`cores = N`). Each runs its own copy of the program with private L1 and L2 caches and a shared L3.
+You can run several cores (`cores = N`), each with private L1 and L2 caches and a shared L3. By default each core runs its own copy of the program; with `--multithreaded` the cores run the threads of one pthreads program, which share its memory, and a coherence directory keeps their caches coherent (see [Multithreaded programs](multicore.html)).
 
 ### Caches, DRAM and branch predictors
 
-The memory system has any number of set-associative cache levels with MSHRs (outstanding-miss slots), prefetchers and replacement policies, backed by a DRAM controller model with FR-FCFS scheduling, standard DDR timing parameters, refresh, read/write turnarounds, open, closed or timeout page policies and hashed address mappings. Branch prediction includes TAGE, tournament, gshare, bimodal, static and perfect predictors, a BTB, a return-address stack and an indirect-target predictor.
+The memory system has any number of set-associative cache levels with MSHRs (outstanding-miss slots), prefetchers and replacement policies, backed by a DRAM controller model with FR-FCFS scheduling, standard DDR timing parameters, refresh, read/write turnarounds, open, closed or timeout page policies and hashed address mappings. Branch prediction includes TAGE, TAGE-SC-L, hashed perceptron, tournament, gshare, bimodal, static and perfect predictors, a BTB, a return-address stack and a path-table or ITTAGE indirect-target predictor; new predictors plug in through a small trait interface (see [Extending simpipe](extending.html)).
 
 ### Presets and parameters
 
@@ -89,10 +89,10 @@ A configuration is one tree of parameters. **Presets** are named starting points
 | Preset | What it models |
 |---|---|
 | `inorder-scalar` | Scalar in-order pipeline, bimodal predictor (classic 5-stage RISC) |
-| `inorder-dual` | Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class) |
+| `inorder-dual` | Dual-issue in-order core with gshare (embedded application class) |
 | `simpipe-mt` | The original simpipe: 4-thread barrel processor, EVENT policy |
 | `ooo-small` | 2-wide out-of-order, 64-entry ROB |
-| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class); the default |
+| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (mobile performance class); the default |
 | `ooo-large` | 8-wide fetch, 6-wide rename, 512-entry ROB |
 | `ideal` | Very wide core with perfect caches and prediction, for limit studies |
 
@@ -115,9 +115,9 @@ All three use the same engine and the same configuration tree, so a configuratio
 ## How these guides are organized
 
 1. **Getting started**: this page and the [quick start](quick-start.html).
-2. **Using simpipe**: the [GUI](gui.html), [running programs](running-programs.html), the [CLI](cli.html), [configuration](configuration.html) and [Python](python.html).
-3. **Analysis**: [understanding results](results.html): IPC, top-down, MPKI, occupancy and more.
-4. **GPU**: [SIMT programming](gpu-simt.html) and [OpenCL kernels](opencl.html).
+2. **Using simpipe**: the [GUI](gui.html), [running programs](running-programs.html), [multithreaded programs](multicore.html), the [CLI](cli.html), [configuration](configuration.html) and [Python](python.html).
+3. **Analysis**: [understanding results](results.html) (IPC, top-down, MPKI, occupancy and more) and [energy and power](energy.html).
+4. **GPU**: [SIMT programming](gpu-simt.html), [OpenCL kernels](opencl.html) and [CPU + GPU simulation](heterogeneous.html).
 5. **Teaching**: [labs and tips for instructors](teaching.html).
 6. **Reference**: [accuracy](accuracy.html), the [FAQ](faq.html) and [how to cite simpipe](cite.html).
 

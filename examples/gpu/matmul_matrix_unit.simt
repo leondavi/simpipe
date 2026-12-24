@@ -1,0 +1,64 @@
+// matmul_matrix_unit.simt -- C = A * B on the matrix unit.
+//
+// A and B are N x N matrices of f16 (2 bytes per element, row-major); C is
+// N x N f32. Each sub-group (SG) computes one 16 x 16 tile of C with
+// `tmac.m16n16k16.f32.f16`, stepping through K 16 columns at a time:
+// D = A_tile x B_tile + D, accumulated in f32.
+//
+// Fragment layout (see examples/gpu/README.md): a fragment is the tile's
+// row-major image cut into SG-size pieces, lane L holding the L-th piece.
+// With 32 lanes a 16 x 16 f16 tile is 128 words, 4 per lane: lane L holds
+// row L/2, columns (L%2)*8 .. +8, which one 16-byte vector load fetches.
+// The f32 accumulator tile is 256 words, 8 per lane: the same row and
+// columns as 8 f32 values, written back with two vector stores.
+//
+// Parameters: [0] A  [1] B  [2] C  [3] N   (N a multiple of 16)
+// Launch: SG size 32, block = (32, 1, 1), grid = (N/16, N/16).
+
+.kernel matmul_matrix_unit
+    ld.param r0, [0]            // A (f16)
+    ld.param r1, [1]            // B (f16)
+    ld.param r2, [2]            // C (f32)
+    ld.param r3, [3]            // N
+    mov r4, %laneid
+    mov r5, %ctaid.x            // tile column
+    mov r6, %ctaid.y            // tile row
+    shr r7, r4, 1               // lane / 2: the tile row this lane holds
+    and r8, r4, 1
+    shl r8, r8, 3               // (lane % 2) * 8: its first column
+    shl r12, r6, 4
+    add r12, r12, r7            // row of A and C = tile_row*16 + lane/2
+    mad.lo.u32 r9, r12, r3, r8
+    shl r9, r9, 1
+    add r9, r9, r0              // &A[row][k0 + (lane%2)*8], k0 = 0
+    shl r13, r5, 4
+    add r13, r13, r8            // column of B and C = tile_col*16 + (lane%2)*8
+    mad.lo.u32 r10, r7, r3, r13
+    shl r10, r10, 1
+    add r10, r10, r1            // &B[k0 + lane/2][col]
+    shl r14, r3, 5              // 16 rows of B: 16 * N * 2 bytes
+    mov r16, 0                  // the accumulator fragment {r16..r23} = 0.0
+    mov r17, 0
+    mov r18, 0
+    mov r19, 0
+    mov r20, 0
+    mov r21, 0
+    mov r22, 0
+    mov r23, 0
+    mov r11, 0                  // k0
+STEP:
+    ld.global.v4.b32 {r24..r27}, [r9]     // A fragment
+    ld.global.v4.b32 {r28..r31}, [r10]    // B fragment
+    tmac.m16n16k16.f32.f16 {r16..r23}, {r24..r27}, {r28..r31}, {r16..r23}
+    add r9, r9, 32              // next 16 columns of A
+    add r10, r10, r14           // next 16 rows of B
+    add r11, r11, 16
+    setp.lt.u32 p0, r11, r3
+    @p0 bra STEP
+
+    mad.lo.u32 r15, r12, r3, r13
+    shl r15, r15, 2
+    add r15, r15, r2            // &C[row][col]
+    st.global.v4.f32 [r15], {r16..r19}
+    st.global.v4.f32 [r15+16], {r20..r23}
+    exit

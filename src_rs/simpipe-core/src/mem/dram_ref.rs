@@ -9,8 +9,10 @@
 //! low watermark once reads wait. It enforces
 //! the same constraints as the model (tRCD, tRP, tRAS, tCCD/burst, tRRD,
 //! tFAW, tWTR, tRTW, all-bank refresh, page policy, one data burst at a time
-//! on the channel bus) with the textbook mechanics instead of the model's
-//! closed forms, so the two can be compared on the same traces.
+//! on the channel bus, and with bank groups tCCD_L, tRRD_L and tWTR_L within
+//! a group) with the textbook mechanics instead of the model's closed forms,
+//! so the two can be compared on the same traces. Timings are in core cycles
+//! (convert a configuration with `DramConfig::at_clock` first).
 
 use std::collections::VecDeque;
 
@@ -56,6 +58,11 @@ struct Chan {
     drain: bool,
     next_ref: Cycle,
     ref_pending: bool,
+    /// Per bank group: earliest next column (tCCD_L), latest activate
+    /// (tRRD_L) and end of the latest write data (tWTR_L).
+    grp_next_col: Vec<Cycle>,
+    grp_last_act: Vec<Option<Cycle>>,
+    grp_wr_end: Vec<Cycle>,
 }
 
 /// Simulate `trace` (sorted by arrival time); returns the completion cycle
@@ -74,6 +81,14 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
         cfg.t_faw as Cycle,
     );
     let (wtr, rtw, refi, rfc) = (cfg.t_wtr as Cycle, cfg.t_rtw as Cycle, cfg.t_refi as Cycle, cfg.t_rfc as Cycle);
+    // Bank groups: the long (same-group) spacings, as in the model.
+    let ng =
+        if cfg.bank_groups > 1 && cfg.banks.is_multiple_of(cfg.bank_groups) { cfg.bank_groups as usize } else { 1 };
+    let long = |l: u32, s: Cycle| if ng > 1 && l as Cycle > s { l as Cycle } else { s };
+    let ccd_l = long(cfg.t_ccd_l, cfg.t_ccd.max(1) as Cycle);
+    let rrd_l = long(cfg.t_rrd_l, rrd);
+    let wtr_l = long(cfg.t_wtr_l, wtr);
+    let group_ccd = ccd_l > cfg.t_ccd.max(1) as Cycle;
     let bytes = trace.first().map_or(64, |q| q.bytes);
     let burst = bytes as f64 / cfg.bytes_per_cycle;
     let xfer = burst.ceil() as Cycle;
@@ -94,6 +109,9 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
             drain: false,
             next_ref: if refi > 0 { c as Cycle * refi / nch as Cycle + refi } else { Cycle::MAX },
             ref_pending: false,
+            grp_next_col: vec![0; ng],
+            grp_last_act: vec![None; ng],
+            grp_wr_end: vec![0; ng],
         })
         .collect();
     let mut done = vec![0; trace.len()];
@@ -163,14 +181,26 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
             }
             let use_w = c.drain;
             let issued = {
-                let Chan { banks, rq, wq, acts, bus_free, last_wr_end, last_rd_col, .. } = c;
+                let Chan {
+                    banks,
+                    rq,
+                    wq,
+                    acts,
+                    bus_free,
+                    last_wr_end,
+                    last_rd_col,
+                    grp_next_col,
+                    grp_last_act,
+                    grp_wr_end,
+                    ..
+                } = c;
                 let q = if use_w { wq } else { rq };
                 let write = use_w;
-                let col_ok = |t: Cycle| {
+                let col_ok = |t: Cycle, g: usize| {
                     if write {
                         last_rd_col.is_none_or(|r| t >= r + rtw)
                     } else {
-                        t >= *last_wr_end + wtr
+                        t >= *last_wr_end + wtr && t >= grp_wr_end[g] + wtr_l
                     }
                 };
                 // Oldest request per bank (FCFS candidates).
@@ -180,10 +210,12 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
                 for k in 0..q.len() {
                     let p = q[k];
                     let b = &banks[p.bank];
+                    let g = p.bank % ng;
                     if b.open != Some(p.row)
                         || t < b.next_col
+                        || (group_ccd && t < grp_next_col[g])
                         || ((t + cas + 1) as f64) < *bus_free + 1e-9
-                        || !col_ok(t)
+                        || !col_ok(t, g)
                     {
                         continue;
                     }
@@ -199,6 +231,8 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
                 let mut issued = false;
                 if let Some(k) = pick {
                     let p = q.remove(k);
+                    let g = p.bank % ng;
+                    grp_next_col[g] = t + ccd_l;
                     let b = &mut banks[p.bank];
                     b.streak += 1;
                     b.next_col = t + len;
@@ -209,6 +243,7 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
                     let end = (end - 1e-9).ceil() as Cycle;
                     if write {
                         *last_wr_end = end;
+                        grp_wr_end[g] = end;
                     } else {
                         *last_rd_col = Some(t);
                         done[p.id] = end + half;
@@ -242,7 +277,8 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
                                 }
                             }
                             None => {
-                                let rrd_ok = acts.back().is_none_or(|&a| t >= a + rrd);
+                                let rrd_ok = acts.back().is_none_or(|&a| t >= a + rrd)
+                                    && grp_last_act[p.bank % ng].is_none_or(|a| t >= a + rrd_l);
                                 let faw_ok = acts.len() < 4 || t >= acts[acts.len() - 4] + faw;
                                 if t >= b.next_act && rrd_ok && faw_ok {
                                     let b = &mut banks[p.bank];
@@ -256,6 +292,7 @@ pub(crate) fn run(cfg: &DramConfig, trace: &[Req]) -> (Vec<Cycle>, u64) {
                                         streak: 0,
                                     };
                                     acts.push_back(t);
+                                    grp_last_act[p.bank % ng] = Some(t);
                                     if acts.len() > 4 {
                                         acts.pop_front();
                                     }
@@ -502,6 +539,61 @@ mod tests {
             let r = reference(&cfg, &tr);
             let m = model(&cfg, &tr, Some(&skewed(&tr, 100, 3)));
             assert!((m.avg / r.avg - 1.0).abs() < 0.06, "{pat:?}: {:.1} vs {:.1}", m.avg, r.avg);
+        }
+    }
+
+    /// JEDEC presets with bank groups (tCCD_L, tRRD_L, tWTR_L) behind a
+    /// 3 GHz core: random accesses up to 60% of the activate rate, 4 and 16
+    /// streams up to 75% of the bus, reads only and with a third of the
+    /// requests writes. Closer to the activate limit the model is
+    /// pessimistic: it books each activate when its request arrives, so it
+    /// cannot slip a later request of another bank group into a tRRD_L gap
+    /// as the reference's scheduler does (+8 to +17% at 75%, mostly after
+    /// refreshes).
+    #[test]
+    fn model_matches_reference_with_bank_groups() {
+        for name in ["ddr4-3200", "ddr5-4800"] {
+            let cfg = DramConfig::preset_named(name).unwrap().at_clock(3.0);
+            let ch = cfg.channels as f64;
+            // Capacity in requests per cycle: four activates per tFAW (and
+            // one per tRRD_S) for random accesses, the bus for streams.
+            let act = ch * (4.0 / cfg.t_faw as f64).min(1.0 / cfg.t_rrd as f64);
+            let bus = ch * cfg.bytes_per_cycle / 64.0;
+            for (pat, cap, top) in
+                [(Pat::Random, act, 0.6), (Pat::Streams(4), bus, 0.75), (Pat::Streams(16), bus, 0.75)]
+            {
+                for (u, wf, tol) in [(0.25, 0.0, 0.1), (0.5, 0.0, 0.1), (top, 0.0, 0.1), (0.5, 0.33, 0.25)] {
+                    let e = lat_err(&cfg, &trace(10_000, u * cap, pat, wf, 42));
+                    assert!(e.abs() < tol, "{name} {pat:?} at {u} ({wf} writes): latency error {:+.1}%", e * 100.0);
+                }
+            }
+        }
+    }
+
+    /// Model vs reference with bank groups (--ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn print_bank_groups() {
+        for name in ["ddr4-3200", "ddr5-4800", "lpddr5-6400", "hbm2e"] {
+            for groups in [true, false] {
+                let mut cfg = DramConfig::preset_named(name).unwrap().at_clock(3.0);
+                if !groups {
+                    cfg.bank_groups = 1;
+                }
+                let ch = cfg.channels as f64;
+                let act = ch * (4.0 / cfg.t_faw as f64).min(1.0 / cfg.t_rrd as f64);
+                let bus = ch * cfg.bytes_per_cycle / 64.0;
+                for (pat, cap) in [(Pat::Random, act), (Pat::Streams(4), bus), (Pat::Streams(16), bus)] {
+                    for (u, wf) in [(0.25, 0.0), (0.5, 0.0), (0.75, 0.0), (0.5, 0.33)] {
+                        let tr = trace(10_000, u * cap, pat, wf, 42);
+                        let (m, r) = (model(&cfg, &tr, None), reference(&cfg, &tr));
+                        println!(
+                            "{name:<12} bg {groups:<5} {pat:<12?} {u:.2} w{wf:.2}: lat {:7.1} vs {:7.1} ({:+5.1}%) bw {:5.2} vs {:5.2} hit {:.2} vs {:.2}",
+                            m.avg, r.avg, (m.avg / r.avg - 1.0) * 100.0, m.bw, r.bw, m.hit, r.hit
+                        );
+                    }
+                }
+            }
         }
     }
 

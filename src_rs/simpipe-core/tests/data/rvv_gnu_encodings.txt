@@ -1,0 +1,314 @@
+01880457	vadd.vv v8, v24, v16, v0.t
+0185c457	vadd.vx v8, v24, a1, v0.t
+018eb457	vadd.vi v8, v24, -3, v0.t
+09880457	vsub.vv v8, v24, v16, v0.t
+0985c457	vsub.vx v8, v24, a1, v0.t
+0d85c457	vrsub.vx v8, v24, a1, v0.t
+0d8eb457	vrsub.vi v8, v24, -3, v0.t
+11880457	vminu.vv v8, v24, v16, v0.t
+1185c457	vminu.vx v8, v24, a1, v0.t
+15880457	vmin.vv v8, v24, v16, v0.t
+1585c457	vmin.vx v8, v24, a1, v0.t
+19880457	vmaxu.vv v8, v24, v16, v0.t
+1985c457	vmaxu.vx v8, v24, a1, v0.t
+1d880457	vmax.vv v8, v24, v16, v0.t
+1d85c457	vmax.vx v8, v24, a1, v0.t
+25880457	vand.vv v8, v24, v16, v0.t
+2585c457	vand.vx v8, v24, a1, v0.t
+258eb457	vand.vi v8, v24, -3, v0.t
+29880457	vor.vv v8, v24, v16, v0.t
+2985c457	vor.vx v8, v24, a1, v0.t
+298eb457	vor.vi v8, v24, -3, v0.t
+2d880457	vxor.vv v8, v24, v16, v0.t
+2d85c457	vxor.vx v8, v24, a1, v0.t
+2d8eb457	vxor.vi v8, v24, -3, v0.t
+31880457	vrgather.vv v8, v24, v16, v0.t
+3185c457	vrgather.vx v8, v24, a1, v0.t
+3183b457	vrgather.vi v8, v24, 7, v0.t
+3985c457	vslideup.vx v8, v24, a1, v0.t
+3983b457	vslideup.vi v8, v24, 7, v0.t
+39880457	vrgatherei16.vv v8, v24, v16, v0.t
+3d85c457	vslidedown.vx v8, v24, a1, v0.t
+3d83b457	vslidedown.vi v8, v24, 7, v0.t
+41880457	vadc.vvm v8, v24, v16, v0
+45880457	vmadc.vvm v8, v24, v16, v0
+5d880457	vmerge.vvm v8, v24, v16, v0
+49880457	vsbc.vvm v8, v24, v16, v0
+4d880457	vmsbc.vvm v8, v24, v16, v0
+4185c457	vadc.vxm v8, v24, a1, v0
+4585c457	vmadc.vxm v8, v24, a1, v0
+5d85c457	vmerge.vxm v8, v24, a1, v0
+4985c457	vsbc.vxm v8, v24, a1, v0
+4d85c457	vmsbc.vxm v8, v24, a1, v0
+418eb457	vadc.vim v8, v24, -3, v0
+458eb457	vmadc.vim v8, v24, -3, v0
+5d8eb457	vmerge.vim v8, v24, -3, v0
+47880457	vmadc.vv v8, v24, v16
+4f880457	vmsbc.vv v8, v24, v16
+4785c457	vmadc.vx v8, v24, a1
+4f85c457	vmsbc.vx v8, v24, a1
+478eb457	vmadc.vi v8, v24, -3
+5e080457	vmv.v.v v8, v16
+5e05c457	vmv.v.x v8, a1
+5e0eb457	vmv.v.i v8, -3
+61880457	vmseq.vv v8, v24, v16, v0.t
+6185c457	vmseq.vx v8, v24, a1, v0.t
+618eb457	vmseq.vi v8, v24, -3, v0.t
+65880457	vmsne.vv v8, v24, v16, v0.t
+6585c457	vmsne.vx v8, v24, a1, v0.t
+658eb457	vmsne.vi v8, v24, -3, v0.t
+69880457	vmsltu.vv v8, v24, v16, v0.t
+6985c457	vmsltu.vx v8, v24, a1, v0.t
+6d880457	vmslt.vv v8, v24, v16, v0.t
+6d85c457	vmslt.vx v8, v24, a1, v0.t
+71880457	vmsleu.vv v8, v24, v16, v0.t
+7185c457	vmsleu.vx v8, v24, a1, v0.t
+718eb457	vmsleu.vi v8, v24, -3, v0.t
+75880457	vmsle.vv v8, v24, v16, v0.t
+7585c457	vmsle.vx v8, v24, a1, v0.t
+758eb457	vmsle.vi v8, v24, -3, v0.t
+7985c457	vmsgtu.vx v8, v24, a1, v0.t
+798eb457	vmsgtu.vi v8, v24, -3, v0.t
+7d85c457	vmsgt.vx v8, v24, a1, v0.t
+7d8eb457	vmsgt.vi v8, v24, -3, v0.t
+81880457	vsaddu.vv v8, v24, v16, v0.t
+8185c457	vsaddu.vx v8, v24, a1, v0.t
+818eb457	vsaddu.vi v8, v24, -3, v0.t
+85880457	vsadd.vv v8, v24, v16, v0.t
+8585c457	vsadd.vx v8, v24, a1, v0.t
+858eb457	vsadd.vi v8, v24, -3, v0.t
+89880457	vssubu.vv v8, v24, v16, v0.t
+8985c457	vssubu.vx v8, v24, a1, v0.t
+8d880457	vssub.vv v8, v24, v16, v0.t
+8d85c457	vssub.vx v8, v24, a1, v0.t
+95880457	vsll.vv v8, v24, v16, v0.t
+9585c457	vsll.vx v8, v24, a1, v0.t
+9583b457	vsll.vi v8, v24, 7, v0.t
+9d880457	vsmul.vv v8, v24, v16, v0.t
+9d85c457	vsmul.vx v8, v24, a1, v0.t
+9f803457	vmv1r.v v8, v24
+9f80b457	vmv2r.v v8, v24
+9f81b457	vmv4r.v v8, v24
+9f83b457	vmv8r.v v8, v24
+a1880457	vsrl.vv v8, v24, v16, v0.t
+a185c457	vsrl.vx v8, v24, a1, v0.t
+a183b457	vsrl.vi v8, v24, 7, v0.t
+a5880457	vsra.vv v8, v24, v16, v0.t
+a585c457	vsra.vx v8, v24, a1, v0.t
+a583b457	vsra.vi v8, v24, 7, v0.t
+a9880457	vssrl.vv v8, v24, v16, v0.t
+a985c457	vssrl.vx v8, v24, a1, v0.t
+a983b457	vssrl.vi v8, v24, 7, v0.t
+ad880457	vssra.vv v8, v24, v16, v0.t
+ad85c457	vssra.vx v8, v24, a1, v0.t
+ad83b457	vssra.vi v8, v24, 7, v0.t
+b1880457	vnsrl.wv v8, v24, v16, v0.t
+b185c457	vnsrl.wx v8, v24, a1, v0.t
+b183b457	vnsrl.wi v8, v24, 7, v0.t
+b5880457	vnsra.wv v8, v24, v16, v0.t
+b585c457	vnsra.wx v8, v24, a1, v0.t
+b583b457	vnsra.wi v8, v24, 7, v0.t
+b9880457	vnclipu.wv v8, v24, v16, v0.t
+b985c457	vnclipu.wx v8, v24, a1, v0.t
+b983b457	vnclipu.wi v8, v24, 7, v0.t
+bd880457	vnclip.wv v8, v24, v16, v0.t
+bd85c457	vnclip.wx v8, v24, a1, v0.t
+bd83b457	vnclip.wi v8, v24, 7, v0.t
+c1880457	vwredsumu.vs v8, v24, v16, v0.t
+c5880457	vwredsum.vs v8, v24, v16, v0.t
+01882457	vredsum.vs v8, v24, v16, v0.t
+05882457	vredand.vs v8, v24, v16, v0.t
+09882457	vredor.vs v8, v24, v16, v0.t
+0d882457	vredxor.vs v8, v24, v16, v0.t
+11882457	vredminu.vs v8, v24, v16, v0.t
+15882457	vredmin.vs v8, v24, v16, v0.t
+19882457	vredmaxu.vs v8, v24, v16, v0.t
+1d882457	vredmax.vs v8, v24, v16, v0.t
+21882457	vaaddu.vv v8, v24, v16, v0.t
+2185e457	vaaddu.vx v8, v24, a1, v0.t
+25882457	vaadd.vv v8, v24, v16, v0.t
+2585e457	vaadd.vx v8, v24, a1, v0.t
+29882457	vasubu.vv v8, v24, v16, v0.t
+2985e457	vasubu.vx v8, v24, a1, v0.t
+2d882457	vasub.vv v8, v24, v16, v0.t
+2d85e457	vasub.vx v8, v24, a1, v0.t
+3985e457	vslide1up.vx v8, v24, a1, v0.t
+3d85e457	vslide1down.vx v8, v24, a1, v0.t
+43802557	vmv.x.s a0, v24
+41882557	vcpop.m a0, v24, v0.t
+4188a557	vfirst.m a0, v24, v0.t
+4205e457	vmv.s.x v8, a1
+49812457	vzext.vf8 v8, v24, v0.t
+4981a457	vsext.vf8 v8, v24, v0.t
+49822457	vzext.vf4 v8, v24, v0.t
+4982a457	vsext.vf4 v8, v24, v0.t
+49832457	vzext.vf2 v8, v24, v0.t
+4983a457	vsext.vf2 v8, v24, v0.t
+5180a457	vmsbf.m v8, v24, v0.t
+51812457	vmsof.m v8, v24, v0.t
+5181a457	vmsif.m v8, v24, v0.t
+51882457	viota.m v8, v24, v0.t
+5008a457	vid.v v8, v0.t
+5f882457	vcompress.vm v8, v24, v16
+63882457	vmandn.mm v8, v24, v16
+67882457	vmand.mm v8, v24, v16
+6b882457	vmor.mm v8, v24, v16
+6f882457	vmxor.mm v8, v24, v16
+73882457	vmorn.mm v8, v24, v16
+77882457	vmnand.mm v8, v24, v16
+7b882457	vmnor.mm v8, v24, v16
+7f882457	vmxnor.mm v8, v24, v16
+81882457	vdivu.vv v8, v24, v16, v0.t
+8185e457	vdivu.vx v8, v24, a1, v0.t
+85882457	vdiv.vv v8, v24, v16, v0.t
+8585e457	vdiv.vx v8, v24, a1, v0.t
+89882457	vremu.vv v8, v24, v16, v0.t
+8985e457	vremu.vx v8, v24, a1, v0.t
+8d882457	vrem.vv v8, v24, v16, v0.t
+8d85e457	vrem.vx v8, v24, a1, v0.t
+91882457	vmulhu.vv v8, v24, v16, v0.t
+9185e457	vmulhu.vx v8, v24, a1, v0.t
+95882457	vmul.vv v8, v24, v16, v0.t
+9585e457	vmul.vx v8, v24, a1, v0.t
+99882457	vmulhsu.vv v8, v24, v16, v0.t
+9985e457	vmulhsu.vx v8, v24, a1, v0.t
+9d882457	vmulh.vv v8, v24, v16, v0.t
+9d85e457	vmulh.vx v8, v24, a1, v0.t
+a5882457	vmadd.vv v8, v16, v24, v0.t
+a585e457	vmadd.vx v8, a1, v24, v0.t
+ad882457	vnmsub.vv v8, v16, v24, v0.t
+ad85e457	vnmsub.vx v8, a1, v24, v0.t
+b5882457	vmacc.vv v8, v16, v24, v0.t
+b585e457	vmacc.vx v8, a1, v24, v0.t
+bd882457	vnmsac.vv v8, v16, v24, v0.t
+bd85e457	vnmsac.vx v8, a1, v24, v0.t
+c1882457	vwaddu.vv v8, v24, v16, v0.t
+c185e457	vwaddu.vx v8, v24, a1, v0.t
+c5882457	vwadd.vv v8, v24, v16, v0.t
+c585e457	vwadd.vx v8, v24, a1, v0.t
+c9882457	vwsubu.vv v8, v24, v16, v0.t
+c985e457	vwsubu.vx v8, v24, a1, v0.t
+cd882457	vwsub.vv v8, v24, v16, v0.t
+cd85e457	vwsub.vx v8, v24, a1, v0.t
+d1882457	vwaddu.wv v8, v24, v16, v0.t
+d185e457	vwaddu.wx v8, v24, a1, v0.t
+d5882457	vwadd.wv v8, v24, v16, v0.t
+d585e457	vwadd.wx v8, v24, a1, v0.t
+d9882457	vwsubu.wv v8, v24, v16, v0.t
+d985e457	vwsubu.wx v8, v24, a1, v0.t
+dd882457	vwsub.wv v8, v24, v16, v0.t
+dd85e457	vwsub.wx v8, v24, a1, v0.t
+e1882457	vwmulu.vv v8, v24, v16, v0.t
+e185e457	vwmulu.vx v8, v24, a1, v0.t
+e9882457	vwmulsu.vv v8, v24, v16, v0.t
+e985e457	vwmulsu.vx v8, v24, a1, v0.t
+ed882457	vwmul.vv v8, v24, v16, v0.t
+ed85e457	vwmul.vx v8, v24, a1, v0.t
+f1882457	vwmaccu.vv v8, v16, v24, v0.t
+f185e457	vwmaccu.vx v8, a1, v24, v0.t
+f5882457	vwmacc.vv v8, v16, v24, v0.t
+f585e457	vwmacc.vx v8, a1, v24, v0.t
+f985e457	vwmaccus.vx v8, a1, v24, v0.t
+fd882457	vwmaccsu.vv v8, v16, v24, v0.t
+fd85e457	vwmaccsu.vx v8, a1, v24, v0.t
+01881457	vfadd.vv v8, v24, v16, v0.t
+0185d457	vfadd.vf v8, v24, fa1, v0.t
+05881457	vfredusum.vs v8, v24, v16, v0.t
+09881457	vfsub.vv v8, v24, v16, v0.t
+0985d457	vfsub.vf v8, v24, fa1, v0.t
+0d881457	vfredosum.vs v8, v24, v16, v0.t
+11881457	vfmin.vv v8, v24, v16, v0.t
+1185d457	vfmin.vf v8, v24, fa1, v0.t
+15881457	vfredmin.vs v8, v24, v16, v0.t
+19881457	vfmax.vv v8, v24, v16, v0.t
+1985d457	vfmax.vf v8, v24, fa1, v0.t
+1d881457	vfredmax.vs v8, v24, v16, v0.t
+21881457	vfsgnj.vv v8, v24, v16, v0.t
+2185d457	vfsgnj.vf v8, v24, fa1, v0.t
+25881457	vfsgnjn.vv v8, v24, v16, v0.t
+2585d457	vfsgnjn.vf v8, v24, fa1, v0.t
+29881457	vfsgnjx.vv v8, v24, v16, v0.t
+2985d457	vfsgnjx.vf v8, v24, fa1, v0.t
+3985d457	vfslide1up.vf v8, v24, fa1, v0.t
+3d85d457	vfslide1down.vf v8, v24, fa1, v0.t
+43801557	vfmv.f.s fa0, v24
+4205d457	vfmv.s.f v8, fa1
+49801457	vfcvt.xu.f.v v8, v24, v0.t
+49809457	vfcvt.x.f.v v8, v24, v0.t
+49811457	vfcvt.f.xu.v v8, v24, v0.t
+49819457	vfcvt.f.x.v v8, v24, v0.t
+49831457	vfcvt.rtz.xu.f.v v8, v24, v0.t
+49839457	vfcvt.rtz.x.f.v v8, v24, v0.t
+49841457	vfwcvt.xu.f.v v8, v24, v0.t
+49849457	vfwcvt.x.f.v v8, v24, v0.t
+49851457	vfwcvt.f.xu.v v8, v24, v0.t
+49859457	vfwcvt.f.x.v v8, v24, v0.t
+49861457	vfwcvt.f.f.v v8, v24, v0.t
+49871457	vfwcvt.rtz.xu.f.v v8, v24, v0.t
+49879457	vfwcvt.rtz.x.f.v v8, v24, v0.t
+49881457	vfncvt.xu.f.w v8, v24, v0.t
+49889457	vfncvt.x.f.w v8, v24, v0.t
+49891457	vfncvt.f.xu.w v8, v24, v0.t
+49899457	vfncvt.f.x.w v8, v24, v0.t
+498a1457	vfncvt.f.f.w v8, v24, v0.t
+498a9457	vfncvt.rod.f.f.w v8, v24, v0.t
+498b1457	vfncvt.rtz.xu.f.w v8, v24, v0.t
+498b9457	vfncvt.rtz.x.f.w v8, v24, v0.t
+4d801457	vfsqrt.v v8, v24, v0.t
+4d821457	vfrsqrt7.v v8, v24, v0.t
+4d829457	vfrec7.v v8, v24, v0.t
+4d881457	vfclass.v v8, v24, v0.t
+5d85d457	vfmerge.vfm v8, v24, fa1, v0
+5e05d457	vfmv.v.f v8, fa1
+61881457	vmfeq.vv v8, v24, v16, v0.t
+6185d457	vmfeq.vf v8, v24, fa1, v0.t
+65881457	vmfle.vv v8, v24, v16, v0.t
+6585d457	vmfle.vf v8, v24, fa1, v0.t
+6d881457	vmflt.vv v8, v24, v16, v0.t
+6d85d457	vmflt.vf v8, v24, fa1, v0.t
+71881457	vmfne.vv v8, v24, v16, v0.t
+7185d457	vmfne.vf v8, v24, fa1, v0.t
+7585d457	vmfgt.vf v8, v24, fa1, v0.t
+7d85d457	vmfge.vf v8, v24, fa1, v0.t
+81881457	vfdiv.vv v8, v24, v16, v0.t
+8185d457	vfdiv.vf v8, v24, fa1, v0.t
+8585d457	vfrdiv.vf v8, v24, fa1, v0.t
+91881457	vfmul.vv v8, v24, v16, v0.t
+9185d457	vfmul.vf v8, v24, fa1, v0.t
+9d85d457	vfrsub.vf v8, v24, fa1, v0.t
+a1881457	vfmadd.vv v8, v16, v24, v0.t
+a185d457	vfmadd.vf v8, fa1, v24, v0.t
+a5881457	vfnmadd.vv v8, v16, v24, v0.t
+a585d457	vfnmadd.vf v8, fa1, v24, v0.t
+a9881457	vfmsub.vv v8, v16, v24, v0.t
+a985d457	vfmsub.vf v8, fa1, v24, v0.t
+ad881457	vfnmsub.vv v8, v16, v24, v0.t
+ad85d457	vfnmsub.vf v8, fa1, v24, v0.t
+b1881457	vfmacc.vv v8, v16, v24, v0.t
+b185d457	vfmacc.vf v8, fa1, v24, v0.t
+b5881457	vfnmacc.vv v8, v16, v24, v0.t
+b585d457	vfnmacc.vf v8, fa1, v24, v0.t
+b9881457	vfmsac.vv v8, v16, v24, v0.t
+b985d457	vfmsac.vf v8, fa1, v24, v0.t
+bd881457	vfnmsac.vv v8, v16, v24, v0.t
+bd85d457	vfnmsac.vf v8, fa1, v24, v0.t
+c1881457	vfwadd.vv v8, v24, v16, v0.t
+c185d457	vfwadd.vf v8, v24, fa1, v0.t
+c5881457	vfwredusum.vs v8, v24, v16, v0.t
+c9881457	vfwsub.vv v8, v24, v16, v0.t
+c985d457	vfwsub.vf v8, v24, fa1, v0.t
+cd881457	vfwredosum.vs v8, v24, v16, v0.t
+d1881457	vfwadd.wv v8, v24, v16, v0.t
+d185d457	vfwadd.wf v8, v24, fa1, v0.t
+d9881457	vfwsub.wv v8, v24, v16, v0.t
+d985d457	vfwsub.wf v8, v24, fa1, v0.t
+e1881457	vfwmul.vv v8, v24, v16, v0.t
+e185d457	vfwmul.vf v8, v24, fa1, v0.t
+f1881457	vfwmacc.vv v8, v16, v24, v0.t
+f185d457	vfwmacc.vf v8, fa1, v24, v0.t
+f5881457	vfwnmacc.vv v8, v16, v24, v0.t
+f585d457	vfwnmacc.vf v8, fa1, v24, v0.t
+f9881457	vfwmsac.vv v8, v16, v24, v0.t
+f985d457	vfwmsac.vf v8, fa1, v24, v0.t
+fd881457	vfwnmsac.vv v8, v16, v24, v0.t
+fd85d457	vfwnmsac.vf v8, fa1, v24, v0.t

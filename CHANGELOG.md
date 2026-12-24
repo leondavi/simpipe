@@ -1,5 +1,195 @@
 # Changelog
 
+## v0.1.4 (2026-12-24)
+
+### Multithreaded programs, coherence and the interconnect
+- `--multithreaded` (`sim.multithreaded`) runs one statically linked pthreads
+  program as a single Linux process whose threads share its memory, files
+  and mappings and run on every hardware context: each core, and each
+  hardware thread of a multithreaded in-order core. RISC-V and x86-64, glibc
+  and musl. `clone`/`clone3` with the flags `pthread_create` uses, `exit` vs
+  `exit_group`, `set_tid_address`, `gettid`, `sched_yield`,
+  `sched_getaffinity`, `tkill`/`tgkill` to any thread, and `futex` wait,
+  wake, requeue, compare-and-requeue, wake-op and the bitset variants.
+- Deterministic scheduling: threads spread over the cores, then a FIFO ready
+  queue with round-robin preemption after `sim.thread_quantum` instructions.
+  When every live thread is blocked the run stops with a deadlock error. AMOs
+  and x86 `lock` instructions are atomic; another thread's store (never a
+  failed `sc`) breaks an LR reservation. Threads read one simulated clock and
+  share one guest file system.
+- A directory at the L3 keeps the private caches coherent: MESI by default,
+  MOESI or `none` (`mem.coherence.protocol`), with cache-to-cache transfers,
+  invalidations with per-sharer probes, upgrades and downgrades. Coherence
+  misses are split into true and false sharing, per core, with the lines
+  that false-share most. Statistics under `coherence` and `threading`.
+- `mem.noc.topology = crossbar | ring | mesh` adds an on-chip network with hop
+  latency, link bandwidth and contention, and splits the L3 into
+  address-interleaved slices (`mem.noc.l3_slices`); prefetches are routed to
+  their home slice. Statistics under `noc`. The default `none` keeps the
+  monolithic L3, and runs of independent program copies are unchanged.
+- Six pthreads examples (`mt-psum`, `mt-counter`, `mt-stencil`,
+  `mt-prodcons`, `mt-falseshare`, `mt-pingpong`) for both ISAs, a
+  "Multithreaded programs" guide page and Lab 10 (coherence and false
+  sharing).
+
+### Programs see simulated time
+- In timing runs RISC-V `cycle`/`mcycle` and x86-64 `rdtsc` count core
+  cycles; the `time` CSR, `clock_gettime`, `gettimeofday`, `time`, `times`
+  and `sysinfo` count simulated nanoseconds (cycles / `freq_ghz`). An
+  instruction reads the cycle at which the fetch stage first asks for it.
+  Functional runs keep 1 instruction = 1 ns. Before, all of them counted
+  retired instructions, so self-timed benchmarks reported the same speed on
+  every machine.
+- The bundled CoreMark and Dhrystone are rebuilt to time themselves with the
+  simulated clock: their scores now match the simulated cycles of the
+  configuration (Dhrystone prints microseconds per run, Dhrystones per
+  second and DMIPS).
+
+### DRAM
+- DRAM timings count cycles of `mem.dram.clock_ghz` (GPU `dram.clock_ghz`)
+  and are converted to core cycles with the core clock, so a frequency sweep
+  shows the memory wall. The default 3 GHz reference keeps the presets'
+  results unchanged; `clock_ghz = 0` keeps timings in core cycles.
+- Presets `mem.dram.preset = ddr4-3200 | ddr5-4800 | ddr5-6400 |
+  lpddr5-6400 | hbm2e` with JEDEC-style timings, and bank groups
+  (`bank_groups`, `t_ccd_l`, `t_rrd_l`, `t_wtr_l`) in the controller and the
+  reference controller.
+
+### Checkpoints, SimPoint and writable files
+- `simpipe checkpoint PROG --at N|roi -o FILE` saves the architectural state
+  (registers including x87, XMM and vector state, memory, the Linux
+  environment and guest files) in a versioned file with a SHA-256 trailer;
+  `simpipe run FILE` continues it under any configuration with identical
+  results. A restore under a different VLEN or L1D line size is refused.
+- SimPoint: `simpipe exec --bbv FILE --bbv-interval N` writes basic-block
+  vectors, `simpipe checkpoint --simpoints F --weights W` saves one checkpoint
+  per point, and `simpipe simpoint DIR` combines the weighted CPI. Python:
+  `sp.checkpoint`, `sp.bbv`, `sp.checkpoint_simpoints`, `sp.run_simpoints`.
+- Programs can create, write, rename and delete files in a deterministic
+  in-memory file system; `--out-dir DIR` writes them to DIR after the run.
+  The host is never written.
+
+### RISC-V
+- The vector extension 1.0: VLEN 128 to 1024 (`vector.vlen`), every SEW and
+  LMUL, all load/store forms (strided, indexed, segment, fault-only-first,
+  whole-register), integer, fixed-point and floating-point arithmetic with
+  exact rounding and flags (including Zvfh), reductions, permutations and
+  mask operations; every RVV 1.0 instruction except `vfrec7.v` and
+  `vfrsqrt7.v`. Checked against a reference emulator with differential
+  tests and clang-vectorized programs.
+- A beat-based vector unit in both core models (`vector.datapath_bits`, the
+  `vec` and `vecdiv` pools, `ooo.vec_phys_regs`); vector memory accesses go
+  through the LSQ and caches per cache line and register pair.
+- Zbs, Zbc, Zfh/Zfhmin, Zicbom/Zicboz/Zicbop, Zihintpause and Zcb;
+  `riscv_hwprobe`, and `misa`/`AT_HWCAP` report the implemented extensions.
+  The assembler emits every new 32-bit instruction and the standard vector
+  pseudo-instructions.
+
+### Out-of-order core and branch prediction
+- Wrong-path execution (`ooo.wrong_path = true`, off by default): after a
+  misprediction the core fetches and executes the predicted path. Wrong-path
+  micro-ops occupy the window and functional units and their loads and
+  fetches use the caches; their stores go to a private store overlay that no
+  other thread sees, and everything is squashed exactly when the branch
+  resolves.
+- New predictors: `perceptron`, `tage_sc_l` (TAGE with a loop predictor and
+  a statistical corrector) and `bpred.indirect_kind = ittage`.
+- Per-PC profiles gain cache misses at every level, mispredictions, load
+  latency and stall cycles by cause (`--profile-sort COLUMN`), and the
+  top-down breakdown goes to level 2 (memory bound by level, front end
+  latency and bandwidth).
+
+### Caches
+- Replacement policies `drrip` and `ship`, prefetchers `stream` and
+  `best_offset`, and `inclusive` / `exclusive` / `non_inclusive` (default)
+  L2 and L3. Prefetchers and learning policies also work at exclusive
+  levels.
+- Extension points: branch predictors, replacement policies and prefetchers
+  are plug-ins behind traits; a new one is one file plus one registry line.
+  New guide page "Extending simpipe" with worked examples.
+
+### Energy and power
+- A first-order energy model for every CPU run and GPU launch: energy,
+  average power, energy per instruction, EDP and a per-structure breakdown,
+  from activity counts and simpipe's own per-event table (a generic 16
+  nm-class process, scaled by structure size). `simpipe run --energy`,
+  `simpipe gpu --energy`, `simpipe config --energy-table`, the `energy.*`
+  keys, Python `energy_breakdown()`, and a Power mode in the Architecture tab.
+
+### GPU
+- f16 and bf16 storage and packed arithmetic, correctly rounded; an original
+  matrix unit (`tmac`, f16/bf16 with f32 accumulation and 8-bit with s32
+  accumulation) and `dot4`. `matmul_matrix_unit.simt` is about 10 times
+  faster than the tiled f32 kernel.
+- Vector loads and stores (`.v2`, `.v4`), `popc`, `clz`, `brev`, `bfe`, `bfi`,
+  `perm`, shuffle segments, `red`, named barriers, and SG-wide `sgreduce` /
+  `sgscan`. OpenCL kernels can use the sub-group functions.
+- A kernel profile: per-instruction executions and stalls, operations by
+  precision, bytes per level and a roofline (`simpipe gpu --profile`, the GPU
+  dashboard, Python). One GPU clock, `clock_ghz`, drives rates, energy and
+  DRAM conversion.
+- `l2_slices` and a crossbar (`xbar.*`); timed host-device copies, streams,
+  events and concurrent kernels through launch plans (`simpipe gpu --plan`,
+  Python `gpu.Plan`).
+- A CPU program can drive the GPU in the same simulation through device
+  system calls (`examples/hetero/simpipe_gpu.h`, `simpipe run PROG
+  --gpu-preset X`); CPU and GPU share the DRAM and one clock.
+- `memory_model = "relaxed"` (default `coherent`) shows stale L1 data
+  without fences.
+- Dirty L2 lines, atomics and `red` results included, are written back to
+  DRAM when a launch ends, so DRAM write traffic counts a kernel's output
+  (`l2_flush_lines`, `l2_flush_cycles`).
+- Nine original OpenCL benchmark kernels in `examples/gpu/opencl/suite`,
+  each verified against a CPU reference.
+
+### Benchmarks
+- Eight new self-checking CPU programs for both ISAs: `mem-stream`,
+  `mem-chase`, `mem-spmv`, `mem-bfs`, `loop-matmul`, `loop-stencil2d`,
+  `loop-lu`, `loop-trisolv`.
+
+### Desktop app
+- A Compare tab for two runs side by side with deltas and overlaid time
+  series; JSON statistics export and PNG/SVG plot export; a remembered
+  session with recent files; a Settings window with interface scale and the
+  keyboard reference; keyboard navigation.
+- The Architecture tab draws L3 slices and the interconnect, GPU L2 slices,
+  the crossbar and matrix units, per-channel memory controllers, and counts
+  only the traffic each wire really carries; its Power mode counts every
+  energy component exactly once.
+
+### Python and command line
+- Python: stepped GPU launches (`Device.begin`), guest memory access
+  (`read_mem`, `read_array`, symbols), periodic callbacks (`run_with`),
+  notebook rendering of statistics, a complete typed `_core.pyi`, docstrings
+  everywhere, and an example notebook.
+- CLI: `simpipe completions <shell>` and a full manual page (`simpipe
+  manpage`); `-` writes any output file to standard output; `gpu -c FILE`;
+  `sweep --json`.
+
+### Installers, CI and documentation
+- Windows: a zip with the CLI, the desktop app and the examples, wheels, and
+  `irm https://leondavi.github.io/simpipe/install.ps1 | iex`.
+- Linux beyond Debian: portable tarballs; `install.sh` installs them on
+  Fedora, Arch and others, or without root into `~/.local`.
+- Every package ships the manual page, shell completions and the license
+  notices of the Rust crates it contains.
+- Prepared but off until enabled: PyPI publishing (trusted publishing), a
+  container image on GHCR, a Homebrew formula and cask, and crates.io
+  metadata.
+- CI adds Windows, Python 3.9 to 3.15, minimum Rust version checks, a docs
+  build with link checks, shellcheck, cargo-deny and coverage.
+- New guide pages: multithreaded programs, CPU + GPU simulation, energy and
+  power, extending simpipe, the code architecture, and Python and Rust API
+  references. CONTRIBUTING, CODE_OF_CONDUCT and SECURITY files and issue
+  templates.
+- Preset descriptions and documentation no longer name commercial
+  processors.
+
+### Compatibility
+- Default results are unchanged from v0.1.3 for every preset, except for
+  programs that read the clock (CoreMark, Dhrystone), which now see
+  simulated time. Older statistics JSON still loads.
+
 ## v0.1.3 (2026-12-24)
 
 ### One-command install

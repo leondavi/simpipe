@@ -1,0 +1,69 @@
+# cargo-deny configuration: licenses, security advisories, banned or
+# duplicated crates, and crate sources. Run locally with
+#
+#     cargo deny check
+#
+# CI runs the same check (.github/workflows/ci.yml, job "deny").
+
+[graph]
+# Check the dependency graph of every platform simpipe is built for, so a
+# Windows- or macOS-only dependency is checked on a Linux runner too.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+# Every RustSec advisory (vulnerability, unsound, unmaintained, yanked) of a
+# crate in the graph is an error unless it is listed here with a reason.
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+version = 2
+# Licenses that may be combined with simpipe's GPL-3.0-or-later. For an
+# "A OR B" expression one allowed choice is enough.
+allow = [
+    "GPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+]
+confidence-threshold = 0.9
+
+# The GUI's default fonts (bundled by egui) are distributed under font
+# licenses. Fonts are data the program displays, not code linked into it.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[bans]
+# Several GUI dependencies pull in two major versions of the same crate
+# (windows-sys, bitflags, ...). Report them without failing.
+multiple-versions = "warn"
+# The workspace crates depend on each other by path without a version, which
+# cargo-deny counts as a wildcard because the crates do not set
+# `publish = false`. A wildcard on a registry crate would also only warn, so
+# keep an eye on the report.
+wildcards = "warn"
+allow-wildcard-paths = true
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

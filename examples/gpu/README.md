@@ -35,6 +35,8 @@ The kernels in this directory are commented for students:
 | `histogram_atomic.simt` | global atomics and contention |
 | `divergence_demo.simt` | branch divergence and automatic reconvergence |
 | `warp_shuffle_reduce.simt` | SG shuffles: a reduction without local memory |
+| `matmul_matrix_unit.simt` | the matrix unit (`tmac`) with f16 inputs, vector loads and stores: about 10x faster than `matmul_tiled` |
+| `message_passing.simt` | the relaxed memory model: a stale read without a fence, the right value with one |
 
 ## Quick start (Rust)
 
@@ -98,14 +100,20 @@ label:
 
 Immediates can be decimal, `0x` hex or `0b` binary. Float immediates
 (`1.5`, `2e-3`, `inf`) are accepted for `.f32` instructions. `0fXXXXXXXX` gives
-raw float bits. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`;
+raw float bits. For `.f16x2` and `.bf16x2` a number is rounded to the 16-bit
+format and put in both elements (`mov.f16x2 r1, 1.5`); a `0x` immediate is the
+bit pattern. Memory operands are `[rN]`, `[rN+imm]`, `[rN-imm]` or `[imm]`;
 the offset must fit in 32 bits and the address wraps around 32 bits.
+Vector operands name consecutive registers: `{r4, r5, r6, r7}` or `{r4..r7}`
+(a single register is a one-element vector).
 
 The assembler is strict: a type or modifier an instruction does not support
-(for example `add.u64`, `add.f16` or `ld.global.v4.f32`) is an error that
+(for example `add.u64`, `add.f16` or `ld.global.v8.f32`) is an error that
 names the line, the token and what the instruction accepts. A few modifiers
 common in other GPU assembly languages are accepted everywhere and **ignored
 on purpose**, because they do not change results in this model: `.lo .rn .approx .sync .pred .nc .ca .cg .uni`.
+(Under the relaxed memory model `.cg` on a global load means "read at the
+L2"; see *Memory model*.)
 
 `mad.f32` is a fused multiply-add (one rounding), like `fma.f32`. `cvt`
 takes an optional rounding modifier: `.rzi` (toward zero), `.rni` (nearest,
@@ -148,14 +156,27 @@ patterns (`x.to_bits()`).
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | convert between types (float to int truncates by default and saturates) | ALU |
 | `ld.{global,shared}.T d, [addr]` | load | LDST |
 | `st.{global,shared}.T [addr], a` | store | LDST |
+| `ld/st.{global,shared}.{v2,v4}.T {regs}, [addr]` | vector load / store of 2 or 4 consecutive 32-bit registers (`T` is a 32-bit type); the address must be aligned to the access size | LDST |
 | `ld.param d, [i]` | read launch parameter `i` | ALU |
 | `atom.{global,shared}.OP.T d, [addr], b [, c]` | OP is `add min max exch cas and or xor`; d = old value; `cas` stores c if old == b | LDST |
+| `red.{global,shared}.OP.T [addr], b` | reduction to memory: the atomic `OP` (`add min max and or xor`) without a result, so the SG does not wait for it | LDST |
 | `vote.{any,all}.pred pD, [!]p` | SG-wide OR / AND over the active lanes | ALU |
 | `vote.ballot.b32 d, [!]p` | bit mask of active lanes with p true | ALU |
-| `shfl.{idx,up,down,xor}.b32 d, a, b` | read `a` from another lane (`idx`: lane b modulo the SG size, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range (`up`/`down`/`xor`) or inactive source lane gives the caller's own value | ALU |
+| `shfl.{idx,up,down,xor}.b32 d, a, b [, w]` | read `a` from another lane (`idx`: lane b modulo the SG size, `up`: lane-b, `down`: lane+b, `xor`: lane^b); an out-of-range (`up`/`down`/`xor`) or inactive source lane gives the caller's own value. With `w` (a power of two) the SG is split into segments of `w` lanes: sources outside the lane's segment are out of range and `idx` reads lane `b mod w` of the segment | ALU |
+| `sgreduce.{add,min,max}.T d, a` | SG-wide reduction of `a` over the active lanes, the result in every active lane (`.u32 .s32 .f32`; f32 sums are taken in lane order) | ALU |
+| `sgscan[.excl].{add,min,max}.T d, a` | prefix scan over the active lanes in lane order, inclusive (default) or exclusive (the first lane gets 0, the type's largest value for min, smallest for max) | ALU |
+| `popc/clz/brev.b32 d, a` | population count, count of leading zeros, bit reverse | ALU |
+| `bfe.{u32,s32} d, a, pos, len` | bit-field extract: `len` bits of `a` from bit `pos`, zero- or sign-extended (`pos` and `len` use their low 8 bits; the field is clipped at bit 31; a field starting past bit 31 gives 0, or the sign of `a` for `.s32`) | ALU |
+| `bfi.b32 d, a, b, pos, len` | bit-field insert: `b` with bits `pos..pos+len` replaced by the low bits of `a` | ALU |
+| `perm.b32 d, a, b, sel` | byte permute: result byte i is byte `sel[4i+2:4i]` of the 8 bytes `{b, a}` (a is bytes 0-3), or zero when `sel` bit `4i+3` is set | ALU |
+| `dot4.{s32.s8,u32.u8} d, a, b, c` | d = c + the four products of corresponding bytes of a and b (wrapping 32-bit) | ALU |
+| `add/sub/mul/min/max/neg/abs.{f16x2,bf16x2}`, `fma.{f16x2,bf16x2} d, a, b, c` | element-wise on two packed 16-bit floats (see *16-bit floating point*) | ALU |
+| `cvt.f32.{f16,bf16} d, a` / `cvt[.rn/.rz/.rm/.rp].{f16,bf16}.f32 d, a` / `cvt.rn.{f16x2,bf16x2}.f32 d, a, b` | widen element 0 to f32 (exact), narrow f32 with rounding, or pack two f32 (a into element 0) | ALU |
+| `tmac.SHAPE.ACC.IN D, A, B, C` | SG-wide tile multiply-accumulate D = A x B + C on the matrix unit (see *The matrix unit*) | MATRIX |
 | `bra label` | branch (diverges when guarded and lanes disagree) | CTRL |
-| `bar.sync [id]` | WG-wide barrier (the id is ignored) | CTRL |
-| `membar` | wait until this SG's outstanding memory operations are done | CTRL |
+| `bar.sync [id [, n]]` | WG barrier `id` (0..15, default 0). Without `n` every live SG of the WG takes part; with `n` threads (a multiple of the SG size) the barrier releases when `n / SG size` SGs have arrived | CTRL |
+| `bar.arrive id [, n]` | arrive at barrier `id` without waiting (producer side of a producer/consumer pair) | CTRL |
+| `membar` | wait until this SG's outstanding memory operations are done (under the relaxed memory model it also invalidates the CU's L1) | CTRL |
 | `exit` / `ret` | terminate the executing lanes | CTRL |
 | `nop` | | CTRL |
 
@@ -177,6 +198,91 @@ no flush of denormals. Results are bit-identical on every host:
   bit, also of a NaN.
 * `min`/`max` return the other operand when one is NaN and treat -0 as
   smaller than +0.
+
+### 16-bit floating point
+
+`.f16` is IEEE 754 binary16 (5 exponent and 10 fraction bits) and `.bf16`
+is bfloat16 (8 exponent and 7 fraction bits, the upper half of an f32).
+In memory they take 2 bytes (`ld.global.f16` loads the bits zero-extended,
+`st.global.f16` stores the low half). Arithmetic works on *packed* registers,
+`.f16x2` and `.bf16x2`: element 0 in bits 0..15, element 1 in bits 16..31, and
+every operation acts on both elements.
+
+Every operation is correctly rounded (round to nearest, ties to even): the
+result is the exact result rounded once to the 16-bit format, `fma` included
+(a single rounding of `a * b + c`). Subnormals are kept, NaN results are the
+canonical NaN `0x7fff`, and `min`/`max` follow the f32 rules. Narrowing
+conversions from f32 take a rounding modifier (`.rn` default, `.rz`, `.rm`,
+`.rp`); overflow gives infinity, or the largest finite value when the mode
+rounds toward zero. Widening to f32 is exact. The tests check every rounding
+against independent integer arithmetic.
+
+### The matrix unit
+
+Each CU has `matrix.units` matrix units (by default one per scheduler
+partition, split among the schedulers like the other pipelines). They
+execute `tmac` (tile multiply-accumulate), which one SG issues as a whole:
+
+```
+tmac.m16n16k16.f32.f16 {r16..r23}, {r24..r27}, {r28..r31}, {r16..r23}
+     shape      acc in   D           A           B           C
+```
+
+`D = A x B + C` for an M x K tile A, a K x N tile B and M x N tiles C and D.
+Shapes are `m8n8k8` and `m16n16k16`; the type pairs are `.f32.f16` and
+`.f32.bf16` (f32 accumulation) and `.s32.s8` and `.s32.u8` (32-bit integer
+accumulation). Every lane of the SG must be active (a WG size that is a
+multiple of the SG size, no divergence). Accumulation is defined exactly:
+for each element, starting from C, the K products are added in order of k
+with one f32 fused multiply-add each (or wrapping integer arithmetic), so
+results are bit-exact and reproducible.
+
+**Fragment layout.** A tile lives in the registers of the SG as a
+*fragment*. Take the tile's elements in row-major order and pack them into
+32-bit words (two 16-bit or four 8-bit inputs per word, element 0 in the low
+bits; one 32-bit accumulator per word). With `W` words and an SG of `S`
+lanes, each lane holds `R = ceil(W / S)` consecutive words, in `R`
+consecutive registers: word `w` is in lane `w / R`, register `base + w % R`.
+The fragment is the tile's row-major memory image, cut into `S` equal pieces:
+
+```
+ A: 16 x 16 f16 tile = 128 words, SG of 32 lanes -> R = 4 registers per lane
+
+            columns 0..7        columns 8..15
+          +-----------------+-----------------+
+  row  0  | lane  0 r0..r3  | lane  1 r0..r3  |
+  row  1  | lane  2         | lane  3         |
+  row  2  | lane  4         | lane  5         |
+   ...    |       ...       |       ...       |
+  row 15  | lane 30         | lane 31         |
+          +-----------------+-----------------+
+  each cell: 8 f16 values = 4 words = one 16-byte vector load
+
+ C, D: 16 x 16 f32 = 256 words -> R = 8: lane L holds row L/2,
+       columns (L%2)*8 .. +7, one f32 per register
+```
+
+| Fragment registers per lane | SG 8 | SG 32 | SG 64 |
+|------------------------------|------|-------|-------|
+| `m8n8k8` A or B, f16/bf16 (32 words) | 4 | 1 | 1 (lanes 32..63 hold nothing) |
+| `m8n8k8` A or B, 8-bit (16 words) | 2 | 1 | 1 |
+| `m8n8k8` C or D (64 words) | 8 | 2 | 1 |
+| `m16n16k16` A or B, f16/bf16 (128 words) | 16 | 4 | 2 |
+| `m16n16k16` A or B, 8-bit (64 words) | 8 | 2 | 1 |
+| `m16n16k16` C or D (256 words) | 32 | 8 | 4 |
+
+The register counts depend on the SG size, so a launch checks every `tmac`
+against the configured `warp_size` and reports the expected count.
+`matmul_matrix_unit.simt` loads each fragment with one `ld.global.v4` per
+lane, straight from row-major matrices.
+
+**Timing.** A tile occupies a matrix unit for `ceil(M*N*K / rate)` cycles,
+with `rate = matrix.macs_per_cycle` for 16-bit inputs and
+`matrix.int8_macs_per_cycle` for 8-bit ones; D is ready `matrix.latency`
+cycles after that. The scoreboard tracks every register of the fragments, so
+an SG waits for its A, B and C registers before issuing and for D before
+using it; independent `tmac`s of one SG issue back to back at the unit's
+rate. `tmac` is not available under `exec_model = "mimd"`.
 
 ### Reconvergence
 
@@ -377,7 +483,7 @@ moment it issues. Its effects on time are then modelled:
 * **Scoreboard**: an SG cannot issue while any source or destination register
   or predicate still has a write in flight (RAW and WAW). `exit` and `membar`
   also wait for the SG's outstanding memory operations.
-* **Pipelines** (`alu`, `sfu`, `ldst`): `units` per CU, split among the
+* **Pipelines** (`alu`, `sfu`, `ldst`, and the matrix units): `units` per CU, split among the
   schedulers. An SG instruction occupies a pipeline for
   `warp_size / lanes` cycles (its initiation interval). Its result arrives
   after `latency` cycles. Integer `div`/`rem` take `int_div_latency`; shuffles
@@ -450,9 +556,89 @@ moment it issues. Its effects on time are then modelled:
   `simpipe gpu -t N`; 0 chooses automatically), a cycle is simulated in
   parallel only when enough CUs have work in it; results never depend on
   the number of threads.
+* **Vector accesses** (`.v2`, `.v4`) move 8 or 16 bytes per lane: coalescing
+  counts every sector they touch, and a local-memory vector access needs at
+  least `bytes / (banks x bank width)` passes of the banks (a `.v4` by 32
+  lanes on 32 four-byte banks takes four), which are not counted as bank
+  conflicts.
+* **End of the launch**: when the last SG retires, the dirty lines of the L2
+  are written back to DRAM and the DRAM serves every write still queued. The
+  launch's `cycles` end at the retirement; the write-back's duration is
+  reported as `l2_flush_cycles` (and its lines as `l2_flush_lines`), and its
+  writes, bytes and bus time are part of the DRAM statistics. Atomics and
+  `red` mark the sectors they modify at the L2 dirty, like stores. Every byte a
+  kernel launched on its own stores is therefore counted in the DRAM traffic
+  of that launch, even when it would still sit in the L2. The lines stay
+  valid (clean), so `warm_caches` keeps them. Kernels running concurrently
+  on streams share the L2: only the one that ends with no other kernel
+  running writes it back, with the dirty lines of every kernel that
+  overlapped it. In heterogeneous mode the write-back is queued at the DRAM
+  shared with the CPU without draining it (`l2_flush_cycles` is 0).
 * **Caches between launches**: every launch starts with cold caches by
   default. Set `warm_caches = true` to keep the cache contents (and DRAM open
   rows) between launches on the same `Gpu`, as when kernels run back to back.
+* **L2 slices and the crossbar**: with `l2_slices = N` (default 1) the L2 is
+  cut into N address-interleaved slices. Slice `s` holds the addresses with
+  `(addr / xbar.interleave_bytes) mod N = s` and gets `1/N` of `l2.size_kb`,
+  `l2.ports` and `l2.mshrs` (these stay totals), with its own sets, ports and
+  MSHRs. Every L1 miss, store and atomic crosses a crossbar to its slice: each
+  CU and each slice has one port per direction moving `xbar.port_bytes` per
+  cycle (0 = unlimited), and a packet takes `xbar.latency` cycles between
+  ports. A read request is one 8-byte control packet, the response and a
+  store carry the sector; stores are posted. Uncontended, a packet of `b`
+  bytes arrives `latency + ceil(b / port_bytes) - 1` cycles after it was
+  sent. Accesses that all fall in one slice (a stride of
+  `N x interleave_bytes`) are limited by that slice's ports: a slice hot
+  spot. With the interleave equal to `dram.interleave_bytes` and N a
+  multiple of `dram.channels`, each slice talks to one DRAM channel.
+  `LaunchStats.l2` sums the slices; `l2_slices` has per-slice accesses,
+  misses and port stalls, and `xbar` the bytes through every port and the
+  cycles packets waited for a busy port. The defaults (one slice, an ideal
+  crossbar) are exactly the hierarchy of earlier versions; the presets keep
+  them.
+* **Streams and timed copies** (`gpu::stream`, `simpipe gpu --plan` or
+  `--copy-timing`, `Device.run_plan` in Python): host-device copies take
+  `host_link.latency + ceil(bytes / host_link.bytes_per_cycle)` cycles, and
+  copies in one direction queue for the link (`host_link.full_duplex` lets
+  uploads and downloads overlap). Commands of one stream run in order,
+  streams overlap, and `record`/`wait` events order streams. Concurrent
+  kernels share the CUs at CU granularity with a left-over policy: every
+  cycle the kernels are visited oldest first and each may dispatch WGs to
+  the CUs that hold no WGs of another kernel, so a younger kernel runs on
+  the CUs older kernels leave free and takes over CUs as they drain. They
+  share the L2, crossbar and DRAM. See the GPU guide for plan files.
+
+### Memory model
+
+By default (`memory_model = "coherent"`) every global access takes effect in
+memory when it issues: all CUs see one memory and an L1 never returns stale
+data. Timing still goes through the caches.
+
+`memory_model = "relaxed"` models what that hides:
+
+* A store becomes **visible to other CUs** only when it reaches the L2 (the
+  cycle the L2 accepts it). Its own CU sees it at once: the CU's SGs share
+  the L1, which the store writes through.
+* A load that **hits in the L1** returns the data the line was filled with,
+  which is stale if another CU's store became visible after the fill. A miss
+  reads the current data at the L2. `stale_loads` counts loads whose value
+  differed from memory.
+* `membar` waits for the SG's earlier accesses (as always) and **invalidates
+  the CU's L1**, so later loads read the current data. `ld.global.acquire`
+  reads at the L2 and invalidates the L1 after it; `st.global.release` waits
+  for the SG's earlier accesses before it stores; `ld.global.cg` reads at the
+  L2 (use it to poll a flag).
+* Atomics and `red` are performed at the L2, after the CU's own pending
+  stores to the same word.
+* A launch boundary acts as a fence: every store is visible when a launch
+  ends, and the next launch starts without stale copies (with `warm_caches`
+  its L1 lines are kept, but they hold the current data).
+
+The results are deterministic. `message_passing.simt` is the classic
+example: the consumer, which read the message once before, waits for the
+producer's flag and then reads the message again. Without a fence the read
+hits its stale L1 line and returns 0; with `membar` it returns 42; under the
+coherent model it is 42 either way.
 
 ### Statistics (`LaunchStats`)
 
@@ -469,6 +655,23 @@ The statistics include:
 * local-memory bank conflicts (`shared_bank_conflicts`), atomics and barriers
 * L1, L2 and DRAM statistics
 * an optional per-CU timeline, sampled every `timeline_interval` cycles
+* a **per-instruction profile** (`pc_profile`): for every instruction, SG
+  and thread executions, the issue slots lost while the first waiting SG of a
+  scheduler was stalled at it (by reason: scoreboard, memory, pipeline,
+  mem_throttle, barrier), global sectors and 128-byte transactions, and
+  local-memory bank conflicts. The stall columns add up exactly to the
+  launch's issue-slot breakdown
+* operations by precision (`flops`: fp32, fp16, bf16, 8-bit `dot4`, matrix
+  fp16 and int8, and special-function operations), bytes at each memory
+  level (`mem_bytes`: local, L1, L2, DRAM) and a **roofline** summary
+  (`roofline`): achieved operations and DRAM bandwidth per cycle and per
+  second (at `clock_ghz`) against the configured peaks, the arithmetic
+  intensity, the ridge point and whether the kernel is memory or compute
+  bound. Rates are taken over the launch plus its L2 write-back, whose
+  bytes the DRAM count includes. `simpipe gpu --profile` prints all of it,
+  and the GUI's GPU dashboard shows the roofline and the instruction table
+* the L2 write-back at the end (`l2_flush_lines`, `l2_flush_cycles`) and,
+  under the relaxed memory model, `stale_loads`
 * per execution model: thread IPC, issue-slot utilization, a histogram of
   active lanes per issued instruction, the issue-slot breakdown of every
   scheduler (or MIMD core), ITS reconvergences and yields, MIMD collectives
@@ -497,11 +700,14 @@ field can be changed from Rust, Python, JSON or TOML.
 * The default execution model is the classic SIMT stack. Independent thread
   scheduling and MIMD execution are available as alternative models (see
   *Execution models* above).
-* The interconnect between the CUs and the L2 is not modelled beyond L2 port
-  contention. The L2 is a single cache with `ports` accesses per cycle, not
-  sliced into memory partitions, so partition camping and crossbar
-  contention do not appear. `research-large` has 256 L2 sector ports
-  (8 KB per cycle).
+* The presets use one L2 (with `ports` accesses per cycle; `research-large`
+  has 256 sector ports, 8 KB per cycle) and an ideal crossbar, so slice hot
+  spots and crossbar contention appear only when `l2_slices` and `xbar` are
+  set. The crossbar is a single stage with per-port bandwidth: no virtual
+  channels, routers or credit flow control.
+* Concurrent kernels share CUs one kernel per CU at a time; WGs of two
+  kernels never share a CU. Timed copies are limited by the host link only:
+  their device-memory traffic is not simulated.
 * The L1 and local memory are separate structures: there is no unified
   L1/local-memory carve-out (`research-large` has both a 192 KB L1 and
   164 KB of local memory per CU).
@@ -514,8 +720,12 @@ field can be changed from Rust, Python, JSON or TOML.
   tests). Refresh is all-bank, and there are no bank groups (one `t_ccd`).
 * There are no register-file bank conflicts or operand collectors, and a
   barrier costs only the issue slots of the `bar.sync` instructions.
-* The L1 is write-through and does not invalidate lines on stores. That only
-  matters for timing, never for functional results.
+* The L1 is write-through and does not invalidate lines on stores. Under
+  the default coherent memory model that only matters for timing, never for
+  functional results.
+* The matrix unit's operands come straight from the register file (no
+  operand staging or swizzling), and accumulation through the same D
+  registers waits for the full unit latency (no accumulator forwarding).
 * Caches start cold at every launch unless `warm_caches` is set, so results
   are deterministic and reproducible.
 * `vote.ballot` returns the low 32 lanes when `warp_size` is 64.

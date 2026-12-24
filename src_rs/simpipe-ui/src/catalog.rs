@@ -96,6 +96,34 @@ fn benchmark_info(name: &str) -> Option<(&'static str, &'static str, Vec<&'stati
         "tarfind" => ("tarfind", "Embench: searching a tar archive for files.", vec!["Strings", "Memory"]),
         "ud" => ("ud", "Embench: LU decomposition of an integer matrix.", vec!["Integer", "Divide"]),
         "wikisort" => ("wikisort", "Embench: WikiSort, a stable in-place merge sort.", vec!["Memory", "Branchy"]),
+        "mem-stream" => (
+            "mem-stream",
+            "Streaming copy, scale, add and triad over double arrays: bandwidth.",
+            vec!["Memory", "Bandwidth"],
+        ),
+        "mem-chase" => (
+            "mem-chase",
+            "Dependent pointer chase through randomly linked cache lines: latency.",
+            vec!["Memory", "Latency"],
+        ),
+        "mem-spmv" => (
+            "mem-spmv",
+            "Sparse matrix-vector multiply in CSR form: streaming plus scattered gathers.",
+            vec!["Memory", "Irregular"],
+        ),
+        "mem-bfs" => (
+            "mem-bfs",
+            "Breadth-first search on a random graph: data-dependent loads and branches.",
+            vec!["Memory", "Branchy"],
+        ),
+        "loop-matmul" => {
+            ("loop-matmul", "Dense matrix multiply as a plain affine loop nest.", vec!["Loops", "Floating point"])
+        }
+        "loop-stencil2d" => {
+            ("loop-stencil2d", "Five-point 2D Jacobi stencil over two grids.", vec!["Loops", "Floating point"])
+        }
+        "loop-lu" => ("loop-lu", "LU decomposition without pivoting.", vec!["Loops", "Divide"]),
+        "loop-trisolv" => ("loop-trisolv", "Lower-triangular solve by forward substitution.", vec!["Loops", "Divide"]),
         _ => return None,
     })
 }
@@ -284,6 +312,7 @@ mod tests {
         assert!(c.iter().filter(|e| matches!(e.source, EntrySource::Demo(_))).count() >= 4);
         assert!(benchmark_info("coremark").is_some());
         assert!(benchmark_info("embench-wikisort").is_some());
+        assert!(benchmark_info("mem-chase").is_some() && benchmark_info("loop-lu").is_some());
         assert!(benchmark_info("nope").is_none());
     }
 }

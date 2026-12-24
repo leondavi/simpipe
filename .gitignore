@@ -80,3 +80,10 @@ __pycache__/
 /dist/
 *_results_*.csv
 /examples/*/build/
+
+# Rust API reference, built by docs/tools/build_api.py
+/docs/api/
+
+# License notices of the Python extension's crates, written at package time
+# by scripts/third_party_licenses.py
+/src_py/simpipe/THIRD-PARTY-LICENSES.txt

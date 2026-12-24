@@ -1,0 +1,883 @@
+//! Streams: in-order queues of host-device copies, kernel launches and
+//! events, executed on one clock.
+//!
+//! * **Copies** move data over the host link (`GpuConfig::host_link`). A
+//!   copy of `b` bytes occupies its direction of the link for `ceil(b /
+//!   bytes_per_cycle)` cycles and completes `latency` cycles after its last
+//!   byte, so an unloaded copy takes `latency + ceil(b / bytes_per_cycle)`
+//!   cycles. Copies in one direction queue for the link; with
+//!   `full_duplex`, uploads and downloads overlap. An upload's data reaches
+//!   device memory, and a download's data is read, when the copy completes.
+//!   Copies are limited by the link only: their device-memory traffic is not
+//!   simulated.
+//! * **Launches** run the cycle-level model. Kernels of different streams
+//!   run at the same time and share the L2, the crossbar and the DRAM.
+//! * **Events**: `record` marks the point in a stream after everything
+//!   submitted to it before; `wait` holds a stream until the most recent
+//!   `record` of that event (in submission order) has been reached.
+//!
+//! Commands of one stream run one after another; commands of different
+//! streams overlap whenever their dependences allow.
+//!
+//! **Work-group dispatch with concurrent kernels (left-over policy, CU
+//! granularity).** A CU holds the WGs of one kernel at a time. Every cycle
+//! the kernels are visited in launch order; each may dispatch WGs (as a
+//! single launch would) to the CUs that hold no WGs of another kernel. An
+//! older kernel therefore keeps every CU it can fill, and a younger kernel
+//! starts on the CUs the older ones leave free (because they have fewer
+//! WGs than CUs, or have no WGs left to dispatch), taking over CUs as they
+//! drain. Two small kernels that each need only part of the GPU run side
+//! by side.
+//!
+//! A kernel's statistics count the cycles from its launch to its end; its
+//! cache, crossbar and DRAM counters are those of the shared memory system
+//! during that time (they include the traffic of kernels that ran at the
+//! same time). Caches stay warm from one kernel to the next within a run.
+//! The dirty L2 lines are written back to DRAM when a kernel ends with no
+//! other kernel running: a kernel that ends while another still runs leaves
+//! the shared L2 to it, and the last one writes back the lines of every
+//! kernel that overlapped it (`l2_flush_lines`). A kernel alone writes back
+//! exactly what it stored, as a launch does.
+
+use super::asm::Kernel;
+use super::config::{GpuConfig, HostLinkConfig};
+use super::sm;
+use super::stats::LaunchStats;
+use crate::mem::{CacheStats, Dram, DramStats, GuestMemory, MemSystem, XbarStats};
+use crate::types::{SimError, SimResult};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+/// Most streams of one device.
+pub const MAX_STREAMS: usize = 64;
+
+/// A command of a stream.
+#[derive(Clone, Debug)]
+pub enum Command<'a> {
+    /// Copy `data` from the host to device address `addr`.
+    Upload { addr: u64, data: Vec<u8> },
+    /// Copy `len` bytes at device address `addr` to the host.
+    Download { addr: u64, len: u64 },
+    /// Launch a kernel.
+    Launch { kernel: &'a Kernel, grid: [u32; 3], block: [u32; 3], params: Vec<u32> },
+    /// Record an event.
+    Record { event: String },
+    /// Wait for the most recent record of an event.
+    Wait { event: String },
+}
+
+impl Command<'_> {
+    fn kind(&self) -> &'static str {
+        match self {
+            Command::Upload { .. } => "upload",
+            Command::Download { .. } => "download",
+            Command::Launch { .. } => "launch",
+            Command::Record { .. } => "record",
+            Command::Wait { .. } => "wait",
+        }
+    }
+}
+
+/// When a command ran.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommandTiming {
+    pub stream: u32,
+    /// `upload`, `download`, `launch`, `record` or `wait`.
+    pub kind: String,
+    /// Kernel name, event name or buffer description.
+    pub label: String,
+    /// Cycle the command was submitted.
+    pub submit: u64,
+    /// Cycle it started (its stream reached it and its dependences were met).
+    pub start: u64,
+    /// Cycle it completed.
+    pub end: u64,
+    /// Bytes copied (copies).
+    pub bytes: u64,
+}
+
+/// Host-link counters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkStats {
+    pub uploads: u64,
+    pub downloads: u64,
+    pub upload_bytes: u64,
+    pub download_bytes: u64,
+    /// Cycles each direction of the link was transferring.
+    pub upload_busy_cycles: u64,
+    pub download_busy_cycles: u64,
+}
+
+/// Cycles a copy of `bytes` takes on an unloaded link.
+pub fn copy_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
+    link.latency as u64 + transfer_cycles(link, bytes)
+}
+
+fn transfer_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
+    (bytes as f64 / link.bytes_per_cycle).ceil() as u64
+}
+
+/// Statistics of the shared memory system at one moment.
+#[derive(Clone)]
+struct MemSnap {
+    caches: Vec<CacheStats>,
+    dram: DramStats,
+    xbar: Option<XbarStats>,
+}
+
+impl MemSnap {
+    fn take(ms: &MemSystem) -> Self {
+        MemSnap {
+            caches: ms.caches.iter().map(|c| c.stats.clone()).collect(),
+            dram: ms.dram.stats.clone(),
+            xbar: ms.xbar.as_ref().map(|x| x.stats.clone()),
+        }
+    }
+
+    fn restore(&self, ms: &mut MemSystem) {
+        for (c, s) in ms.caches.iter_mut().zip(&self.caches) {
+            c.stats = s.clone();
+        }
+        ms.dram.stats = self.dram.clone();
+        if let (Some(x), Some(s)) = (ms.xbar.as_mut(), &self.xbar) {
+            x.stats = s.clone();
+        }
+    }
+
+    /// `self - before`, counter by counter.
+    fn minus(&self, before: &MemSnap) -> MemSnap {
+        MemSnap {
+            caches: self.caches.iter().zip(&before.caches).map(|(a, b)| sub_stats(a, b)).collect(),
+            dram: sub_stats(&self.dram, &before.dram),
+            xbar: match (&self.xbar, &before.xbar) {
+                (Some(a), Some(b)) => Some(sub_stats(a, b)),
+                _ => self.xbar.clone(),
+            },
+        }
+    }
+}
+
+/// `a - b` for statistics structures: every number, also inside lists and
+/// nested structures, is subtracted (unsigned counters saturate at 0).
+fn sub_stats<T: Serialize + serde::de::DeserializeOwned + Clone>(a: &T, b: &T) -> T {
+    use serde_json::Value;
+    fn sub(a: &Value, b: &Value) -> Value {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => match (x.as_u64(), y.as_u64()) {
+                (Some(x), Some(y)) => Value::from(x.saturating_sub(y)),
+                _ => Value::from(x.as_f64().unwrap_or(0.0) - y.as_f64().unwrap_or(0.0)),
+            },
+            (Value::Array(x), Value::Array(y)) => {
+                Value::Array(x.iter().enumerate().map(|(i, v)| y.get(i).map_or(v.clone(), |w| sub(v, w))).collect())
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                Value::Object(x.iter().map(|(k, v)| (k.clone(), y.get(k).map_or(v.clone(), |w| sub(v, w)))).collect())
+            }
+            _ => a.clone(),
+        }
+    }
+    let (va, vb) = (serde_json::to_value(a), serde_json::to_value(b));
+    match (va, vb) {
+        (Ok(va), Ok(vb)) => serde_json::from_value(sub(&va, &vb)).unwrap_or_else(|_| a.clone()),
+        _ => a.clone(),
+    }
+}
+
+struct Queued<'a> {
+    id: usize,
+    cmd: Command<'a>,
+    /// For a wait: the record command it waits for.
+    dep: Option<usize>,
+}
+
+struct Copy {
+    id: usize,
+    stream: usize,
+    end: u64,
+    /// Upload: (address, data) written at the end. Download: (address,
+    /// length) read at the end.
+    upload: Option<(u64, Vec<u8>)>,
+    download: Option<(u64, u64)>,
+}
+
+struct Running<'a> {
+    id: usize,
+    stream: usize,
+    run: sm::Stepper<'a>,
+    snap: MemSnap,
+}
+
+/// A device's streams, executed on a clock that the owner advances (see
+/// [`Runtime::advance_to`]). [`super::Gpu::run_plan`] drives one to the end
+/// of a [`Plan`]; the heterogeneous mode advances one in step with the CPU
+/// cores.
+pub(crate) struct Runtime<'a> {
+    cfg: &'a GpuConfig,
+    /// Warp size seen by kernels (differs from `cfg.warp_size` under MIMD).
+    lws: u32,
+    link: HostLinkConfig,
+    /// Device memory and its allocations.
+    pub mem: GuestMemory,
+    pub allocs: Vec<(u64, u64)>,
+    /// The memory system shared by all kernels.
+    pub ms: MemSystem,
+    /// Global-memory placeholders lent to running launches (see
+    /// `sm::Stepper::memory_mut`): the device memory is swapped into a
+    /// launch only while it runs.
+    scratch: Vec<&'a mut GuestMemory>,
+    streams: Vec<VecDeque<Queued<'a>>>,
+    /// Command each stream is executing.
+    busy: Vec<Option<usize>>,
+    copies: Vec<Copy>,
+    /// Running kernels, oldest first.
+    kernels: Vec<Running<'a>>,
+    /// Every cycle before `now` has been simulated.
+    pub now: u64,
+    up_free: u64,
+    down_free: u64,
+    pub timings: Vec<CommandTiming>,
+    done: Vec<bool>,
+    last_record: HashMap<String, usize>,
+    pub events: BTreeMap<String, u64>,
+    /// Finished launches: (command id, statistics), in completion order.
+    pub finished: Vec<(usize, LaunchStats)>,
+    /// Finished downloads: (command id, data), in completion order.
+    pub downloaded: Vec<(usize, Vec<u8>)>,
+    pub link_stats: LinkStats,
+    mem_base: u64,
+    /// The DRAM is shared with a CPU (heterogeneous mode): the end-of-launch
+    /// write-back does not drain it.
+    shared_dram: bool,
+}
+
+impl<'a> Runtime<'a> {
+    /// A runtime for a device of configuration `cfg` (the simulated one:
+    /// `GpuConfig::effective`), `lws` its logical warp size, `ms` its memory
+    /// system (from `gpu::noc::build`), with up to `scratch.len()` kernels
+    /// running at once.
+    pub(crate) fn new(
+        cfg: &'a GpuConfig,
+        lws: u32,
+        link: HostLinkConfig,
+        mem: GuestMemory,
+        allocs: Vec<(u64, u64)>,
+        ms: MemSystem,
+        scratch: Vec<&'a mut GuestMemory>,
+    ) -> Self {
+        Runtime {
+            cfg,
+            lws,
+            link,
+            mem,
+            allocs,
+            ms,
+            scratch,
+            streams: Vec::new(),
+            busy: Vec::new(),
+            copies: Vec::new(),
+            kernels: Vec::new(),
+            now: 0,
+            up_free: 0,
+            down_free: 0,
+            timings: Vec::new(),
+            done: Vec::new(),
+            last_record: HashMap::new(),
+            events: BTreeMap::new(),
+            finished: Vec::new(),
+            downloaded: Vec::new(),
+            link_stats: LinkStats::default(),
+            mem_base: 0,
+            shared_dram: false,
+        }
+    }
+
+    /// The global-memory placeholders not lent to a running launch.
+    pub(crate) fn take_scratch(&mut self) -> Vec<&'a mut GuestMemory> {
+        std::mem::take(&mut self.scratch)
+    }
+
+    /// Device memory sits at `base` of a DRAM shared with a CPU (see
+    /// `sm::Engine::set_mem_base`); end-of-launch write-backs do not drain it.
+    pub(crate) fn share_dram_at(&mut self, base: u64) {
+        self.mem_base = base;
+        self.shared_dram = true;
+    }
+
+    /// Append `cmd` to `stream` at the current cycle; returns its id.
+    pub(crate) fn submit(&mut self, stream: usize, cmd: Command<'a>, label: String) -> SimResult<usize> {
+        if stream >= MAX_STREAMS {
+            return Err(SimError::Config(format!("stream {stream} out of range (at most {MAX_STREAMS} streams)")));
+        }
+        if self.streams.len() <= stream {
+            self.streams.resize_with(stream + 1, VecDeque::new);
+            self.busy.resize(stream + 1, None);
+        }
+        let id = self.timings.len();
+        let dep = match &cmd {
+            Command::Wait { event } => Some(*self.last_record.get(event).ok_or_else(|| {
+                SimError::Config(format!("wait for event `{event}`, which no earlier command records"))
+            })?),
+            Command::Record { event } => {
+                self.last_record.insert(event.clone(), id);
+                None
+            }
+            Command::Launch { kernel, grid, block, .. } => {
+                if grid.contains(&0) || block.contains(&0) {
+                    return Err(SimError::Config(format!("launch of `{}`: dimensions must be >= 1", kernel.name)));
+                }
+                None
+            }
+            _ => None,
+        };
+        let bytes = match &cmd {
+            Command::Upload { data, .. } => data.len() as u64,
+            Command::Download { len, .. } => *len,
+            _ => 0,
+        };
+        self.timings.push(CommandTiming {
+            stream: stream as u32,
+            kind: cmd.kind().into(),
+            label,
+            submit: self.now,
+            start: 0,
+            end: 0,
+            bytes,
+        });
+        self.done.push(false);
+        self.streams[stream].push_back(Queued { id, cmd, dep });
+        Ok(id)
+    }
+
+    /// Bytes of upload data held by queued or running uploads.
+    pub(crate) fn queued_upload_bytes(&self) -> u64 {
+        let queued: u64 = self
+            .streams
+            .iter()
+            .flatten()
+            .map(|q| match &q.cmd {
+                Command::Upload { data, .. } => data.len() as u64,
+                _ => 0,
+            })
+            .sum();
+        queued + self.copies.iter().filter_map(|c| c.upload.as_ref()).map(|u| u.1.len() as u64).sum::<u64>()
+    }
+
+    /// Nothing queued or running.
+    pub(crate) fn idle(&self) -> bool {
+        self.kernels.is_empty() && self.copies.is_empty() && self.streams.iter().all(|q| q.is_empty())
+    }
+
+    /// Everything submitted to `stream` so far has completed.
+    pub(crate) fn stream_idle(&self, stream: usize) -> bool {
+        self.streams.get(stream).is_none_or(|q| q.is_empty()) && self.busy.get(stream).is_none_or(|b| b.is_none())
+    }
+
+    /// The first cycle at or after `now` at which the state can change by
+    /// itself: `now` while kernels run or commands can start, else the next
+    /// copy completion. None when idle or blocked forever.
+    pub(crate) fn next_event(&self) -> Option<u64> {
+        if !self.kernels.is_empty() || self.startable() {
+            return Some(self.now);
+        }
+        self.copies.iter().map(|c| c.end).min()
+    }
+
+    /// Some stream's head command can start now.
+    fn startable(&self) -> bool {
+        self.streams
+            .iter()
+            .zip(&self.busy)
+            .any(|(q, b)| b.is_none() && q.front().is_some_and(|h| h.dep.is_none_or(|d| self.done[d])))
+    }
+
+    fn complete(&mut self, id: usize, stream: usize, end: u64) {
+        self.timings[id].end = end;
+        self.done[id] = true;
+        if self.busy[stream] == Some(id) {
+            self.busy[stream] = None;
+        }
+    }
+
+    /// Finish the copies that end at or before `now`.
+    fn complete_copies(&mut self) {
+        let now = self.now;
+        let mut i = 0;
+        while i < self.copies.len() {
+            if self.copies[i].end > now {
+                i += 1;
+                continue;
+            }
+            let c = self.copies.remove(i);
+            if let Some((addr, data)) = &c.upload {
+                self.mem.write_bytes(*addr, data);
+            }
+            if let Some((addr, len)) = c.download {
+                let mut out = vec![0u8; len as usize];
+                self.mem.read_bytes(addr, &mut out);
+                self.downloaded.push((c.id, out));
+            }
+            self.complete(c.id, c.stream, c.end);
+        }
+    }
+
+    /// Start every command that can start at `now`.
+    fn start_ready(&mut self) -> SimResult<()> {
+        loop {
+            let mut progress = false;
+            for s in 0..self.streams.len() {
+                while self.busy[s].is_none() {
+                    let Some(head) = self.streams[s].front() else { break };
+                    if head.dep.is_some_and(|d| !self.done[d]) {
+                        break;
+                    }
+                    let q = self.streams[s].pop_front().expect("head");
+                    progress = true;
+                    self.start(s, q)?;
+                }
+            }
+            if !progress {
+                return Ok(());
+            }
+        }
+    }
+
+    fn start(&mut self, s: usize, q: Queued<'a>) -> SimResult<()> {
+        let now = self.now;
+        self.timings[q.id].start = now;
+        match q.cmd {
+            Command::Record { event } => {
+                self.events.insert(event, now);
+                self.complete(q.id, s, now);
+            }
+            Command::Wait { .. } => self.complete(q.id, s, now),
+            Command::Upload { addr, data } => {
+                let n = transfer_cycles(&self.link, data.len() as u64);
+                let free = if self.link.full_duplex { &mut self.up_free } else { &mut self.down_free };
+                let begin = now.max(*free);
+                *free = begin + n;
+                self.link_stats.uploads += 1;
+                self.link_stats.upload_bytes += data.len() as u64;
+                self.link_stats.upload_busy_cycles += n;
+                let end = begin + n + self.link.latency as u64;
+                self.busy[s] = Some(q.id);
+                self.copies.push(Copy { id: q.id, stream: s, end, upload: Some((addr, data)), download: None });
+            }
+            Command::Download { addr, len } => {
+                let n = transfer_cycles(&self.link, len);
+                let begin = now.max(self.down_free);
+                self.down_free = begin + n;
+                self.link_stats.downloads += 1;
+                self.link_stats.download_bytes += len;
+                self.link_stats.download_busy_cycles += n;
+                let end = begin + n + self.link.latency as u64;
+                self.busy[s] = Some(q.id);
+                self.copies.push(Copy { id: q.id, stream: s, end, upload: None, download: Some((addr, len)) });
+            }
+            Command::Launch { kernel, grid, block, params } => {
+                let scratch = self.scratch.pop().ok_or_else(|| {
+                    SimError::Other(format!("more than {} kernels running at once", self.kernels.len()))
+                })?;
+                let mut eng = sm::Engine::new(self.cfg, kernel, &params, grid, block, scratch, &self.allocs)?;
+                eng.set_logical_warp(self.lws);
+                eng.set_start(now);
+                eng.set_mem_base(self.mem_base);
+                // The L2 is written back once the last running kernel ends
+                // (see `step_kernels`).
+                eng.set_end_write_back(false, !self.shared_dram);
+                let snap = MemSnap::take(&self.ms);
+                self.busy[s] = Some(q.id);
+                self.kernels.push(Running { id: q.id, stream: s, run: eng.start(), snap });
+            }
+        }
+        Ok(())
+    }
+
+    /// Simulate every cycle before `target`. With `dram`, the kernels use
+    /// that DRAM (shared with its owner) instead of their own.
+    pub(crate) fn advance_to(&mut self, target: u64, dram: Option<&mut Dram>) -> SimResult<()> {
+        if let Some(d) = &dram {
+            debug_assert!(d.cfg.channels > 0);
+        }
+        let mut dram = dram;
+        if let Some(d) = dram.as_deref_mut() {
+            std::mem::swap(&mut self.ms.dram, d);
+        }
+        let r = self.advance_inner(target);
+        if let Some(d) = dram {
+            std::mem::swap(&mut self.ms.dram, d);
+        }
+        r
+    }
+
+    fn advance_inner(&mut self, target: u64) -> SimResult<()> {
+        loop {
+            self.complete_copies();
+            self.start_ready()?;
+            if self.now >= target {
+                return Ok(());
+            }
+            if self.idle() {
+                // Nothing to simulate: the clock still reaches `target`.
+                if target != u64::MAX {
+                    self.now = target;
+                }
+                return Ok(());
+            }
+            let next_copy = self.copies.iter().map(|c| c.end).min();
+            if self.kernels.is_empty() {
+                self.now = match next_copy {
+                    Some(c) => c.min(target),
+                    None if target == u64::MAX => {
+                        return Err(SimError::Other(
+                            "streams are blocked: a wait can never be satisfied (its record is queued behind it)"
+                                .into(),
+                        ))
+                    }
+                    None => target,
+                };
+                continue;
+            }
+            // One kernel alone runs to the next copy completion (nothing
+            // else can change before then); several run in lockstep.
+            let step_to = if self.kernels.len() == 1 { next_copy.unwrap_or(target).min(target) } else { self.now + 1 };
+            let end = self.step_kernels(step_to)?;
+            self.now = end;
+        }
+    }
+
+    /// Advance the running kernels to `step_to`; returns the cycle the
+    /// runtime has reached (earlier when a kernel finished on the way).
+    fn step_kernels(&mut self, step_to: u64) -> SimResult<u64> {
+        let n = self.kernels.len();
+        let multi = n > 1;
+        let mut busy: Vec<Vec<bool>> =
+            if multi { self.kernels.iter().map(|k| k.run.cu_busy()).collect() } else { vec![] };
+        let parallel = step_to.saturating_sub(self.now) >= 256;
+        let mut reached = step_to;
+        let mut finished = vec![];
+        for i in 0..n {
+            if multi {
+                let ncu = busy[i].len();
+                let mask = (0..ncu).map(|c| !busy.iter().enumerate().any(|(j, b)| j != i && b[c])).collect();
+                self.kernels[i].run.set_cu_mask(mask);
+            }
+            let k = &mut self.kernels[i];
+            std::mem::swap(k.run.memory_mut(), &mut self.mem);
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+            let r = k.run.advance(step_to, parallel);
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+            std::mem::swap(k.run.memory_mut(), &mut self.mem);
+            if r? {
+                reached = reached.min(k.run.cycle());
+                finished.push(i);
+            }
+            if multi {
+                busy[i] = self.kernels[i].run.cu_busy();
+            }
+        }
+        // The last kernel to end writes back the shared L2: the dirty lines
+        // of the kernels that overlapped it are written back with it, not
+        // charged to a kernel that ended while another was still storing.
+        if !finished.is_empty() && finished.len() == self.kernels.len() {
+            let last = *finished.iter().max_by_key(|&&i| (self.kernels[i].run.cycle(), i)).expect("one finished");
+            let k = &mut self.kernels[last];
+            std::mem::swap(k.run.memory_mut(), &mut self.mem);
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+            k.run.write_back_l2_now();
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+            std::mem::swap(k.run.memory_mut(), &mut self.mem);
+        }
+        for i in finished.into_iter().rev() {
+            let k = self.kernels.remove(i);
+            self.finish_kernel(k)?;
+        }
+        Ok(reached.max(self.now))
+    }
+
+    fn finish_kernel(&mut self, mut k: Running<'a>) -> SimResult<()> {
+        let end = k.run.cycle();
+        let totals = MemSnap::take(&self.ms);
+        totals.minus(&k.snap).restore(&mut self.ms);
+        std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+        let (st, ms, scratch) = k.run.finish_parts()?;
+        self.ms = ms;
+        totals.restore(&mut self.ms);
+        self.scratch.push(scratch);
+        self.finished.push((k.id, st));
+        self.complete(k.id, k.stream, end);
+        Ok(())
+    }
+
+    /// Run until every submitted command completed.
+    pub(crate) fn run_to_end(&mut self) -> SimResult<()> {
+        self.advance_to(u64::MAX, None)
+    }
+}
+
+/// A sequence of commands on streams, run by [`super::Gpu::run_plan`].
+///
+/// ```
+/// use simpipe_core::gpu::{Gpu, preset, stream::Plan};
+/// let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
+/// let k = Gpu::assemble("
+///     .kernel twice
+///     ld.param r0, [0]
+///     mov r1, %tid.x
+///     shl r2, r1, 2
+///     add r2, r2, r0
+///     ld.global.u32 r3, [r2]
+///     add r3, r3, r3
+///     st.global.u32 [r2], r3
+/// ").unwrap();
+/// let buf = gpu.alloc(4 * 8);
+/// let data: Vec<u8> = (1..=8u32).flat_map(|v| v.to_le_bytes()).collect();
+/// let mut plan = Plan::new();
+/// plan.upload(0, buf, &data);
+/// plan.launch(0, &k, [1, 1, 1], [8, 1, 1], &[buf as u32]);
+/// let d = plan.download(0, buf, 32);
+/// let res = gpu.run_plan(&plan).unwrap();
+/// assert_eq!(res.download_u32s(d), [2, 4, 6, 8, 10, 12, 14, 16]);
+/// assert!(res.cycles > res.kernels[0].cycles);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Plan {
+    cmds: Vec<(u32, PlanCmd)>,
+    kernels: Vec<Kernel>,
+}
+
+#[derive(Clone, Debug)]
+enum PlanCmd {
+    Upload { addr: u64, data: Vec<u8> },
+    Download { addr: u64, len: u64 },
+    Launch { kernel: usize, grid: [u32; 3], block: [u32; 3], params: Vec<u32> },
+    Record(String),
+    Wait(String),
+}
+
+impl Plan {
+    pub fn new() -> Self {
+        Plan::default()
+    }
+
+    /// Number of commands.
+    pub fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cmds.is_empty()
+    }
+
+    /// Copy `data` to device address `addr`. Returns the command index.
+    pub fn upload(&mut self, stream: u32, addr: u64, data: &[u8]) -> usize {
+        self.push(stream, PlanCmd::Upload { addr, data: data.to_vec() })
+    }
+
+    /// Copy `len` bytes from device address `addr` back to the host. Returns
+    /// the command index; the data is [`PlanResult::download`] of it.
+    pub fn download(&mut self, stream: u32, addr: u64, len: u64) -> usize {
+        self.push(stream, PlanCmd::Download { addr, len })
+    }
+
+    /// Launch `kernel` (see [`super::Gpu::launch`]).
+    pub fn launch(&mut self, stream: u32, kernel: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> usize {
+        let k = match self.kernels.iter().position(|x| x == kernel) {
+            Some(i) => i,
+            None => {
+                self.kernels.push(kernel.clone());
+                self.kernels.len() - 1
+            }
+        };
+        self.push(stream, PlanCmd::Launch { kernel: k, grid, block, params: params.to_vec() })
+    }
+
+    /// Record event `name` in `stream`.
+    pub fn record(&mut self, stream: u32, name: &str) -> usize {
+        self.push(stream, PlanCmd::Record(name.into()))
+    }
+
+    /// Make `stream` wait for the most recent earlier record of `name`.
+    pub fn wait(&mut self, stream: u32, name: &str) -> usize {
+        self.push(stream, PlanCmd::Wait(name.into()))
+    }
+
+    fn push(&mut self, stream: u32, c: PlanCmd) -> usize {
+        self.cmds.push((stream, c));
+        self.cmds.len() - 1
+    }
+
+    /// Number of streams used.
+    pub fn streams(&self) -> usize {
+        self.cmds.iter().map(|c| c.0 as usize + 1).max().unwrap_or(0)
+    }
+}
+
+/// The outcome of [`super::Gpu::run_plan`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanResult {
+    /// Cycles from the start of the plan to the end of its last command.
+    pub cycles: u64,
+    /// Timing of every command, in plan order.
+    pub commands: Vec<CommandTiming>,
+    /// Statistics of every launch, in plan order.
+    pub kernels: Vec<LaunchStats>,
+    /// Data of every download, in plan order.
+    #[serde(skip)]
+    pub downloads: Vec<Vec<u8>>,
+    /// Cycle of the last record of every event.
+    pub events: BTreeMap<String, u64>,
+    pub link: LinkStats,
+    /// For each plan command, its index among the launches or downloads.
+    #[serde(skip)]
+    index: Vec<usize>,
+}
+
+impl PlanResult {
+    /// The data of download command `cmd` (an index returned by
+    /// [`Plan::download`]).
+    pub fn download(&self, cmd: usize) -> &[u8] {
+        &self.downloads[self.index[cmd]]
+    }
+
+    pub fn download_u32s(&self, cmd: usize) -> Vec<u32> {
+        self.download(cmd).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    pub fn download_f32s(&self, cmd: usize) -> Vec<f32> {
+        self.download_u32s(cmd).into_iter().map(f32::from_bits).collect()
+    }
+
+    /// Statistics of launch command `cmd` (an index returned by [`Plan::launch`]).
+    pub fn launch_stats(&self, cmd: usize) -> &LaunchStats {
+        &self.kernels[self.index[cmd]]
+    }
+
+    /// Cycles between the records of two events.
+    pub fn elapsed(&self, from: &str, to: &str) -> Option<u64> {
+        Some(self.events.get(to)?.saturating_sub(*self.events.get(from)?))
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// Short human-readable report: one line per command.
+    pub fn summary(&self) -> String {
+        let mut s = format!("plan: {} commands, {} cycles\n", self.commands.len(), self.cycles);
+        for (i, c) in self.commands.iter().enumerate() {
+            s.push_str(&format!(
+                "  [{i:>3}] stream {:<2} {:<8} {:<24} {:>10} .. {:<10} ({} cycles{})\n",
+                c.stream,
+                c.kind,
+                c.label,
+                c.start,
+                c.end,
+                c.end - c.start,
+                if c.bytes > 0 { format!(", {} bytes", c.bytes) } else { String::new() }
+            ));
+        }
+        let l = &self.link;
+        if l.uploads + l.downloads > 0 {
+            s.push_str(&format!(
+                "host link: {} uploads ({} B), {} downloads ({} B)\n",
+                l.uploads, l.upload_bytes, l.downloads, l.download_bytes
+            ));
+        }
+        s
+    }
+}
+
+impl super::Gpu {
+    /// Run `plan` on this device: copies over the host link, kernel
+    /// launches and events on their streams, all on one clock starting at
+    /// 0 (see the [module documentation](self)). Device memory keeps what
+    /// the plan wrote; `last_stats` becomes the statistics of the last
+    /// launch to finish.
+    pub fn run_plan(&mut self, plan: &Plan) -> SimResult<PlanResult> {
+        let eff = self.cfg.effective().into_owned();
+        let lws = self.cfg.warp_size;
+        let nstreams = plan.streams();
+        let mut placeholders: Vec<GuestMemory> = (0..nstreams).map(|_| GuestMemory::new()).collect();
+        let ms = self.take_warm_memory(&eff).unwrap_or_else(|| super::noc::build(&eff).ms);
+        let mem = std::mem::take(&mut self.mem);
+        let mut rt = Runtime::new(
+            &eff,
+            lws,
+            self.cfg.host_link,
+            mem,
+            self.allocations().to_vec(),
+            ms,
+            placeholders.iter_mut().collect(),
+        );
+        let label = |c: &PlanCmd| -> String {
+            match c {
+                PlanCmd::Upload { addr, data } => format!("{addr:#x} ({} B)", data.len()),
+                PlanCmd::Download { addr, len } => format!("{addr:#x} ({len} B)"),
+                PlanCmd::Launch { kernel, .. } => plan.kernels[*kernel].name.clone(),
+                PlanCmd::Record(e) | PlanCmd::Wait(e) => e.clone(),
+            }
+        };
+        let mut submitted = Ok(());
+        for (s, c) in &plan.cmds {
+            let cmd = match c {
+                PlanCmd::Upload { addr, data } => Command::Upload { addr: *addr, data: data.clone() },
+                PlanCmd::Download { addr, len } => Command::Download { addr: *addr, len: *len },
+                PlanCmd::Launch { kernel, grid, block, params } => Command::Launch {
+                    kernel: &plan.kernels[*kernel],
+                    grid: *grid,
+                    block: *block,
+                    params: params.clone(),
+                },
+                PlanCmd::Record(e) => Command::Record { event: e.clone() },
+                PlanCmd::Wait(e) => Command::Wait { event: e.clone() },
+            };
+            if let Err(e) = rt.submit(*s as usize, cmd, label(c)) {
+                submitted = Err(e);
+                break;
+            }
+        }
+        let run = submitted.and_then(|_| rt.run_to_end());
+        let Runtime { mem, ms, timings, finished, downloaded, events, link_stats, .. } = rt;
+        self.mem = mem;
+        run?;
+        let mut index = vec![0; plan.cmds.len()];
+        let mut kernels = Vec::new();
+        let mut downloads = Vec::new();
+        let mut fin: HashMap<usize, LaunchStats> = finished.iter().cloned().collect();
+        let mut dl: HashMap<usize, Vec<u8>> = downloaded.into_iter().collect();
+        for (i, (_, c)) in plan.cmds.iter().enumerate() {
+            match c {
+                PlanCmd::Launch { .. } => {
+                    index[i] = kernels.len();
+                    kernels.push(fin.remove(&i).expect("every launch finished"));
+                }
+                PlanCmd::Download { .. } => {
+                    index[i] = downloads.len();
+                    downloads.push(dl.remove(&i).expect("every download finished"));
+                }
+                _ => {}
+            }
+        }
+        if let Some((_, st)) = finished.last() {
+            self.last_stats = Some(st.clone());
+        }
+        self.keep_warm_memory(&eff, ms);
+        Ok(PlanResult {
+            cycles: timings.iter().map(|t| t.end).max().unwrap_or(0),
+            commands: timings,
+            kernels,
+            downloads,
+            events,
+            link: link_stats,
+            index,
+        })
+    }
+
+    /// The time a copy of `bytes` takes on this device's idle host link.
+    pub fn copy_cycles(&self, bytes: u64) -> u64 {
+        copy_cycles(&self.cfg.host_link, bytes)
+    }
+}

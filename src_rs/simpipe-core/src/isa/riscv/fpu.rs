@@ -1,15 +1,16 @@
-//! IEEE 754 binary32/binary64 arithmetic with the five RISC-V rounding modes
-//! and exact exception flags, built on host f64 arithmetic.
+//! IEEE 754 binary16/binary32/binary64 arithmetic with the five RISC-V
+//! rounding modes and exact exception flags, built on host f64 arithmetic.
 //!
 //! Each operation first handles NaN, infinity and zero operands, then forms
 //! the exact result as `(hi + tail) * 2^k`: `hi` is the round-to-nearest f64
 //! result computed in a normalized range and `tail` the exact (error-free
 //! transform) residual. [`round_exact`] rounds that value to the destination
 //! format with any rounding mode, detecting inexact, overflow and underflow
-//! (tininess after rounding, as RISC-V specifies). Single-precision operands
-//! are widened to f64 exactly, so the same code serves both formats without
-//! double-rounding errors.
+//! (tininess after rounding, as RISC-V specifies). Half- and
+//! single-precision operands are widened to f64 exactly, so the same code
+//! serves every format without double-rounding errors.
 
+pub const CNAN16: u16 = 0x7e00;
 pub const CNAN32: u32 = 0x7fc0_0000;
 pub const CNAN64: u64 = 0x7ff8_0000_0000_0000;
 pub const FLAG_NX: u32 = 1;
@@ -23,6 +24,47 @@ pub const FLAG_NV: u32 = 16;
 pub enum Fmt {
     S,
     D,
+    /// binary16 (Zfh); result bits are the low 16 bits.
+    H,
+}
+
+/// Exact binary16 value of `bits` as an f64.
+pub fn f16_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let e = ((bits >> 10) & 0x1f) as i32;
+    let m = (bits & 0x3ff) as f64;
+    match e {
+        0 => sign * m * pow2(-24),
+        31 if m == 0.0 => sign * f64::INFINITY,
+        31 => {
+            // Keep the payload's quiet bit so callers can tell sNaN from qNaN.
+            let q = if bits & 0x200 != 0 { 0x0008_0000_0000_0000 } else { 0x0004_0000_0000_0000 };
+            f64::from_bits(0x7ff0_0000_0000_0000 | q | ((bits & 0x8000) as u64) << 48)
+        }
+        _ => sign * (1024.0 + m) * pow2(e - 25),
+    }
+}
+
+/// binary16 bits of an f64 that is exactly representable in binary16 (or
+/// infinite; NaN gives the canonical NaN).
+fn f64_to_f16_exact(v: f64) -> u64 {
+    if v.is_nan() {
+        return CNAN16 as u64;
+    }
+    let sign = if v.is_sign_negative() { 0x8000u64 } else { 0 };
+    let a = v.abs();
+    if a.is_infinite() {
+        return sign | 0x7c00;
+    }
+    if a == 0.0 {
+        return sign;
+    }
+    if a < pow2(-14) {
+        // Subnormal: an integer multiple of 2^-24.
+        return sign | (a * pow2(24)) as u64;
+    }
+    let (m, e) = split(a);
+    sign | (((e + 15) as u64) << 10) | ((m - 1.0) * 1024.0) as u64
 }
 
 /// 2^e as an f64 (0 below the subnormal range, inf above the normal range).
@@ -122,6 +164,7 @@ fn round_exact(x: Exact, fmt: Fmt, rm: u8) -> (u64, u32) {
     let (p, emin, emax) = match fmt {
         Fmt::S => (24, -126, 127),
         Fmt::D => (53, -1022, 1023),
+        Fmt::H => (11, -14, 15),
     };
     let neg = x.hi < 0.0;
     let (hi, tail) = if neg { (-x.hi, x.tail.map(|t| -t)) } else { (x.hi, x.tail) };
@@ -187,6 +230,7 @@ fn round_exact(x: Exact, fmt: Fmt, rm: u8) -> (u64, u32) {
     let to_bits = |v: f64| match fmt {
         Fmt::S => (v as f32).to_bits() as u64,
         Fmt::D => v.to_bits(),
+        Fmt::H => f64_to_f16_exact(v),
     };
     if m != 0 && (63 - m.leading_zeros() as i32) + qe > emax {
         let to_max = match rm {
@@ -241,6 +285,7 @@ fn pack(fmt: Fmt, v: f64) -> u64 {
         Fmt::S => (v as f32).to_bits() as u64,
         Fmt::D if v.is_nan() => CNAN64,
         Fmt::D => v.to_bits(),
+        Fmt::H => f64_to_f16_exact(v),
     }
 }
 
@@ -374,6 +419,7 @@ pub fn div(a: f64, b: f64, snan: bool, fmt: Fmt, rm: u8) -> (u64, u32) {
                     return (q.to_bits(), if (-q).mul_add(b, a) != 0.0 { FLAG_NX } else { 0 });
                 }
             }
+            Fmt::H => {}
         }
     }
     let (ma, ea) = split(a);
@@ -402,7 +448,7 @@ pub fn sqrt(a: f64, snan: bool, fmt: Fmt, rm: u8) -> (u64, u32) {
                 }
             }
             Fmt::D if safe(a) => return (r.to_bits(), if (-r).mul_add(r, a) != 0.0 { FLAG_NX } else { 0 }),
-            Fmt::D => {}
+            Fmt::D | Fmt::H => {}
         }
     }
     let (mut m, mut e) = split(a);
@@ -445,13 +491,13 @@ pub fn fma(a: f64, b: f64, c: f64, snan: bool, fmt: Fmt, rm: u8) -> (u64, u32) {
         return mul(a, b, false, fmt, rm);
     }
     let x = match fmt {
-        Fmt::S => {
-            // Single-precision products are exact in f64.
+        Fmt::S | Fmt::H => {
+            // Half- and single-precision products are exact in f64.
             let (s, e) = two_sum(a * b, c);
             if s == 0.0 {
                 return (pack(fmt, cancel_zero(rm)), 0);
             }
-            if rm == 0 {
+            if rm == 0 && fmt == Fmt::S {
                 if let Some(r) = fast_s((a as f32).mul_add(b as f32, c as f32), s, e != 0.0) {
                     return r;
                 }
@@ -512,13 +558,30 @@ pub fn from_int(v: i128, fmt: Fmt, rm: u8) -> (u64, u32) {
 
 /// Double to single precision.
 pub fn narrow(a: f64, snan: bool, rm: u8) -> (u64, u32) {
+    narrow_to(a, snan, Fmt::S, rm)
+}
+
+/// Round a value to a narrower format (`a` is exact in f64).
+pub fn narrow_to(a: f64, snan: bool, fmt: Fmt, rm: u8) -> (u64, u32) {
     if a.is_nan() {
-        return (CNAN32 as u64, if snan { FLAG_NV } else { 0 });
+        return (pack(fmt, f64::NAN), if snan { FLAG_NV } else { 0 });
     }
     if a == 0.0 || a.is_infinite() {
-        return (pack(Fmt::S, a), 0);
+        return (pack(fmt, a), 0);
     }
-    round_exact(Exact::new(a, 0.0, 0), Fmt::S, rm)
+    round_exact(Exact::new(a, 0.0, 0), fmt, rm)
+}
+
+/// Round to odd (`vfncvt.rod.f.f.w`): truncate, and set the lowest
+/// significand bit of an inexact result. Overflow gives the largest finite
+/// value (as round-toward-zero does) and still raises OF and NX.
+pub fn narrow_odd(a: f64, snan: bool, fmt: Fmt) -> (u64, u32) {
+    let (bits, fl) = narrow_to(a, snan, fmt, 1);
+    if fl & FLAG_NX != 0 && fl & FLAG_OF == 0 {
+        (bits | 1, fl)
+    } else {
+        (bits, fl)
+    }
 }
 
 #[inline]
@@ -573,6 +636,176 @@ pub fn to_int(x: f64, rm: u8, signed: bool, bits: u32) -> (u64, u32) {
         (false, _) => r as u64,
     };
     (v, nx)
+}
+
+/// Floating point to an integer of `bits` (8, 16, 32 or 64) with RISC-V
+/// saturation semantics; the result is the low `bits` bits (not extended).
+pub fn to_int_w(x: f64, rm: u8, signed: bool, bits: u32) -> (u64, u32) {
+    let m = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    if bits >= 32 {
+        let (v, f) = to_int(x, rm, signed, bits);
+        return (v & m, f);
+    }
+    let (min, max) =
+        if signed { (-((1i64 << (bits - 1)) as f64), ((1i64 << (bits - 1)) - 1) as f64) } else { (0.0, m as f64) };
+    if x.is_nan() {
+        return (max as i64 as u64 & m, FLAG_NV);
+    }
+    let r = round_rm(x, rm);
+    if r < min {
+        return (min as i64 as u64 & m, FLAG_NV);
+    }
+    if r > max {
+        return (max as i64 as u64 & m, FLAG_NV);
+    }
+    (r as i64 as u64 & m, if r != x { FLAG_NX } else { 0 })
+}
+
+// ------------------------------------------------- format-generic helpers
+// Operands and results here are raw bits of the format, without NaN boxing
+// (the low 16, 32 or 64 bits). Used by the Zfh instructions and the vector
+// unit, which handle all three formats alike.
+
+impl Fmt {
+    /// The format of `sew`-bit elements (16, 32 or 64).
+    pub fn of_sew(sew: u32) -> Option<Fmt> {
+        match sew {
+            16 => Some(Fmt::H),
+            32 => Some(Fmt::S),
+            64 => Some(Fmt::D),
+            _ => None,
+        }
+    }
+    pub fn bits(self) -> u32 {
+        match self {
+            Fmt::H => 16,
+            Fmt::S => 32,
+            Fmt::D => 64,
+        }
+    }
+    /// Canonical NaN bits.
+    pub fn cnan(self) -> u64 {
+        match self {
+            Fmt::H => CNAN16 as u64,
+            Fmt::S => CNAN32 as u64,
+            Fmt::D => CNAN64,
+        }
+    }
+    fn exp_mask(self) -> u64 {
+        match self {
+            Fmt::H => 0x7c00,
+            Fmt::S => 0x7f80_0000,
+            Fmt::D => 0x7ff0_0000_0000_0000,
+        }
+    }
+    fn man_mask(self) -> u64 {
+        match self {
+            Fmt::H => 0x3ff,
+            Fmt::S => 0x7f_ffff,
+            Fmt::D => 0xf_ffff_ffff_ffff,
+        }
+    }
+    pub fn sign_bit(self) -> u64 {
+        1 << (self.bits() - 1)
+    }
+}
+
+pub fn is_nan_bits(b: u64, f: Fmt) -> bool {
+    b & f.exp_mask() == f.exp_mask() && b & f.man_mask() != 0
+}
+
+pub fn is_snan_bits(b: u64, f: Fmt) -> bool {
+    is_nan_bits(b, f) && b & (f.man_mask() + 1) >> 1 == 0
+}
+
+/// Exact f64 value of `b`.
+pub fn to_f64(b: u64, f: Fmt) -> f64 {
+    match f {
+        Fmt::H => f16_to_f64(b as u16),
+        Fmt::S => f32::from_bits(b as u32) as f64,
+        Fmt::D => f64::from_bits(b),
+    }
+}
+
+/// `fclass` result for `b`.
+pub fn fclass_bits(b: u64, f: Fmt) -> u64 {
+    let neg = b & f.sign_bit() != 0;
+    let (e, m) = (b & f.exp_mask(), b & f.man_mask());
+    let bit = if e == f.exp_mask() {
+        if m == 0 {
+            if neg {
+                0
+            } else {
+                7
+            }
+        } else if is_snan_bits(b, f) {
+            8
+        } else {
+            9
+        }
+    } else if e == 0 {
+        match (m == 0, neg) {
+            (true, true) => 3,
+            (true, false) => 4,
+            (false, true) => 2,
+            (false, false) => 5,
+        }
+    } else if neg {
+        1
+    } else {
+        6
+    };
+    1 << bit
+}
+
+/// IEEE 754-2019 minimumNumber / maximumNumber (RISC-V fmin/fmax).
+pub fn minmax_bits(a: u64, b: u64, f: Fmt, is_max: bool) -> (u64, u32) {
+    let nv = if is_snan_bits(a, f) || is_snan_bits(b, f) { FLAG_NV } else { 0 };
+    let (an, bn) = (is_nan_bits(a, f), is_nan_bits(b, f));
+    let r = if an && bn {
+        f.cnan()
+    } else if an {
+        b
+    } else if bn {
+        a
+    } else {
+        let (x, y) = (to_f64(a, f), to_f64(b, f));
+        if x == y {
+            // Equal values: only the signs of zeros can differ (-0 < +0).
+            let a_neg = a & f.sign_bit() != 0;
+            if a_neg == is_max {
+                b
+            } else {
+                a
+            }
+        } else if (x > y) == is_max {
+            a
+        } else {
+            b
+        }
+    };
+    (r, nv)
+}
+
+/// Comparison kinds for [`compare_bits`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Cmp {
+    Eq,
+    Lt,
+    Le,
+}
+
+/// Quiet equality / signaling less-than and less-or-equal.
+pub fn compare_bits(a: u64, b: u64, f: Fmt, c: Cmp) -> (bool, u32) {
+    let any_nan = is_nan_bits(a, f) || is_nan_bits(b, f);
+    let nv = if (c != Cmp::Eq && any_nan) || is_snan_bits(a, f) || is_snan_bits(b, f) { FLAG_NV } else { 0 };
+    let (x, y) = (to_f64(a, f), to_f64(b, f));
+    let r = match c {
+        Cmp::Eq => x == y,
+        Cmp::Lt => x < y,
+        Cmp::Le => x <= y,
+    };
+    (r && !any_nan, nv)
 }
 
 #[cfg(test)]

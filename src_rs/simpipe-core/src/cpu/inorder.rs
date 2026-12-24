@@ -34,6 +34,9 @@ struct HwThread {
     sb: Vec<Cycle>,
     /// Register written by a load still in flight (for top-down attribution).
     sb_load: Vec<bool>,
+    /// Top-down memory level (see `cpu::mem_level`) of the load that
+    /// writes each register.
+    sb_lvl: Vec<u8>,
     fetch_busy_until: Cycle,
     fetch_stall_until: Cycle,
     waiting_branch: bool,
@@ -66,7 +69,7 @@ pub struct InOrderCore {
     pub pipeview: PipeView,
     pub stats: CoreStats,
     op_mix: [u64; OpClass::COUNT],
-    profile: Option<crate::mem::guest::FastMap<Addr, (u64, u64)>>,
+    profile: Option<crate::mem::guest::FastMap<Addr, crate::cpu::PcAcc>>,
     load_lat_acc: u64,
     ready_scratch: Vec<bool>,
     /// Structure activity counters (lane histograms, occupancies).
@@ -116,6 +119,7 @@ impl InOrderCore {
                 fq: VecDeque::with_capacity(cfg.fetch_queue as usize + 8),
                 sb: vec![0; MAX_ARCH_REGS],
                 sb_load: vec![false; MAX_ARCH_REGS],
+                sb_lvl: vec![0; MAX_ARCH_REGS],
                 fetch_busy_until: 0,
                 fetch_stall_until: 0,
                 waiting_branch: false,
@@ -290,18 +294,39 @@ impl InOrderCore {
             let Some(lat) = self.fus.try_issue(u.class, now) else { break };
             let mut complete = now + lat as u64;
             let mut mem_lat = 0;
+            let mut lvl = 0u8;
             if let Some(m) = u.mem {
                 // Addresses in this thread's private address space.
                 let m = in_space(m, self.threads[t].ctx.addr_space);
-                if u.class == OpClass::Load && self.store_buffer_lookup(m, now) == Some(true) {
+                if u.class == OpClass::Prefetch {
+                    // A software prefetch starts the line fill; nothing waits for it.
+                    self.ports.load(mem, m.addr, u.pc, now + lat as u64);
+                } else if u.class == OpClass::Load && self.store_buffer_lookup(m, now) == Some(true) {
                     // Forwarded from a buffered store, as fast as an L1 hit.
                     complete = now + lat as u64 + self.ports.l1d_latency as u64;
                     mem_lat = (complete - now) as u32;
                     self.load_lat_acc += complete - now;
                     self.stats.loads += 1;
                     self.stats.store_forwards += 1;
+                    if let Some(p) = self.profile.as_mut() {
+                        let e = p.entry(u.pc).or_default();
+                        e.loads += 1;
+                        e.load_lat += mem_lat as u64;
+                    }
                 } else if u.is_load() {
-                    complete = self.ports.load(mem, m.addr, u.pc, now + lat as u64);
+                    let (c, depth, levels) = if u.class == OpClass::Atomic {
+                        self.ports.load_exclusive_depth(mem, m.addr, u.pc, now + lat as u64)
+                    } else {
+                        self.ports.load_depth(mem, m.addr, u.pc, now + lat as u64)
+                    };
+                    complete = c;
+                    lvl = crate::cpu::mem_level(depth, levels) as u8;
+                    if let Some(p) = self.profile.as_mut() {
+                        let e = p.entry(u.pc).or_default();
+                        e.loads += 1;
+                        e.load_lat += complete - now;
+                        e.miss(depth);
+                    }
                     if u.class == OpClass::Atomic {
                         // The read-modify-write also writes the line.
                         self.ports.store(mem, m.addr, u.pc, complete);
@@ -310,7 +335,14 @@ impl InOrderCore {
                     self.load_lat_acc += complete - now;
                     self.stats.loads += 1;
                 } else {
-                    let done = self.ports.store(mem, m.addr, u.pc, now + lat as u64);
+                    let done = match self.profile.as_mut() {
+                        Some(p) => {
+                            let (done, depth) = self.ports.store_depth(mem, m.addr, u.pc, now + lat as u64);
+                            p.entry(u.pc).or_default().miss(depth);
+                            done
+                        }
+                        None => self.ports.store(mem, m.addr, u.pc, now + lat as u64),
+                    };
                     self.store_buf.retain(|&(t, _)| t > now);
                     self.store_buf.push_back((done, m));
                     self.act.store_buffer_occ += done.saturating_sub(now);
@@ -326,6 +358,7 @@ impl InOrderCore {
             for d in u.dst_iter() {
                 th.sb[d as usize] = avail;
                 th.sb_load[d as usize] = u.is_load();
+                th.sb_lvl[d as usize] = lvl;
             }
             if self.cfg.branch_prediction && u.branch.is_some() && u.class.is_ctrl() {
                 // With `update_at = commit` the predictor learns the outcome
@@ -349,10 +382,13 @@ impl InOrderCore {
             self.last_commit = self.last_commit.max(now);
             self.op_mix[u.class.idx()] += 1;
             if let Some(p) = self.profile.as_mut() {
+                let e = p.entry(u.pc).or_default();
                 if u.first_uop() {
-                    let e = p.entry(u.pc).or_default();
-                    e.0 += 1;
-                    e.1 += now.saturating_sub(f.ready);
+                    e.count += 1;
+                    e.stall += now.saturating_sub(f.ready);
+                }
+                if f.mispredicted {
+                    e.mispredicts += 1;
                 }
             }
             if self.pipeview.enabled() {
@@ -548,6 +584,8 @@ impl InOrderCore {
         // Attribute lost slots to the most "advanced" reason among threads.
         let mut have_inst = false;
         let mut mem_wait = false;
+        // Deepest memory level a waiting load comes from (4 = none).
+        let mut lvl = 4u8;
         let mut sb_full = false;
         let mut serialize = false;
         let mut badspec = false;
@@ -558,8 +596,12 @@ impl InOrderCore {
             if let Some(f) = th.fq.front() {
                 if f.ready <= now {
                     have_inst = true;
-                    if f.uop.src_iter().any(|r| th.sb[r as usize] > now && th.sb_load[r as usize]) {
-                        mem_wait = true;
+                    for r in f.uop.src_iter() {
+                        let r = r as usize;
+                        if th.sb[r] > now && th.sb_load[r] {
+                            mem_wait = true;
+                            lvl = if lvl == 4 { th.sb_lvl[r] } else { lvl.max(th.sb_lvl[r]) };
+                        }
                     }
                     // Waiting for the store buffer (a free entry, or a drain
                     // before a fence, atomic or partially overlapping load).
@@ -575,6 +617,14 @@ impl InOrderCore {
         if have_inst {
             if mem_wait {
                 td.backend_memory += lost;
+                match lvl {
+                    0 => td.memory_l1 += lost,
+                    1 => td.memory_l2 += lost,
+                    2 => td.memory_l3 += lost,
+                    3 => td.memory_dram += lost,
+                    // Waiting for the store buffer.
+                    _ => td.memory_store += lost,
+                }
             } else {
                 td.backend_core += lost;
             }
@@ -589,6 +639,11 @@ impl InOrderCore {
             self.stats.stalls.mispredict_recovery += k;
         } else {
             td.frontend_bound += lost;
+            if issued == 0 {
+                td.frontend_latency += lost;
+            } else {
+                td.frontend_bandwidth += lost;
+            }
             self.stats.stalls.fetch_empty += k;
         }
     }
@@ -629,6 +684,10 @@ impl InOrderCore {
         }
         if let Some(c) = self.store_buf.iter().map(|&(c, _)| c).filter(|&c| c > now).min() {
             t = t.min(c);
+        }
+        if t == Cycle::MAX && self.threads.iter().all(|th| th.done || th.ctx.waiting()) {
+            // Idle until the scheduler gives a context a thread.
+            return t;
         }
         if t == Cycle::MAX {
             now + 1
@@ -674,7 +733,7 @@ impl InOrderCore {
 
     pub fn profile(&self) -> Vec<PcProfile> {
         match &self.profile {
-            Some(p) => p.iter().map(|(&pc, &(count, stall))| PcProfile { pc, count, stall_cycles: stall }).collect(),
+            Some(p) => p.iter().map(|(&pc, &a)| a.to_profile(pc)).collect(),
             None => vec![],
         }
     }

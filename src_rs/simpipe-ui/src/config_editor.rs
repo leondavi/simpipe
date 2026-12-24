@@ -11,8 +11,15 @@ use crate::widgets::{self, Icon};
 pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
     Some(match path {
         "model" => ("Core model", "", "Out-of-order superscalar core or multithreaded in-order pipeline."),
-        "cores" => ("Cores", "", "Independent cores, each running its own copy of the program."),
-        "freq_ghz" => ("Clock", " GHz", "Core clock, only used to convert cycles to seconds in reports."),
+        "cores" => ("Cores", "", "Cores, each running a copy of the program, or the threads of one (multithreaded)."),
+        "freq_ghz" => (
+            "Clock",
+            " GHz",
+            "Core clock: converts cycles to seconds (also the time programs read), and the DRAM timings (at the DRAM clock) to core cycles.",
+        ),
+        "clock_ghz" => {
+            ("GPU clock", " GHz", "GPU core clock: converts cycles to seconds (energy, roofline rates) and the DRAM timings (at the DRAM clock) to GPU cycles.")
+        }
         "name" => ("Name", "", "Configuration name shown in reports."),
         "ooo.fetch_width" => ("Fetch width", " inst", "Instructions fetched per cycle."),
         "ooo.fetch_block_bytes" => ("Fetch block", " B", "Bytes per fetch block; fetch stops at block boundaries."),
@@ -26,6 +33,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "ooo.commit_width" => ("Commit width", " uops", "Micro-ops retired per cycle."),
         "ooo.rob_size" => ("ROB entries", "", "Reorder-buffer capacity: maximum micro-ops in flight."),
         "ooo.macro_fusion" => ("Macro-fusion", "", "x86: fuse a flag-setting ALU op with the next conditional branch."),
+        "ooo.wrong_path" => (
+            "Wrong-path execution",
+            "",
+            "Fetch and execute the predicted path after a misprediction until it resolves.",
+        ),
         "ooo.store_drain_width" => {
             ("Store drain width", "/cyc", "Stores written from the store buffer to the L1D per cycle.")
         }
@@ -44,6 +56,25 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             ("Taken-branch bubble", " cyc", "Fetch bubble for a taken branch that misses the L0 BTB.")
         }
         "bpred.update_at" => ("Train at", "", "fetch = instantly with the outcome; commit = when the branch retires."),
+        "mem.coherence.protocol" => {
+            ("Coherence", "", "mesi, moesi or none: keeps the cores' private caches coherent in multithreaded runs.")
+        }
+        "mem.coherence.dir_latency" => ("Directory latency", " cyc", "Directory lookup when there is no L3."),
+        "mem.noc.topology" => {
+            ("Interconnect", "", "none (monolithic L3), crossbar, ring or mesh between cores and L3 slices.")
+        }
+        "mem.noc.l3_slices" => {
+            ("L3 slices", "", "Address-interleaved L3 slices (0 = one per core with an interconnect).")
+        }
+        "mem.noc.hop_latency" => ("Hop latency", " cyc", "Cycles per ring or mesh hop, or per crossbar traversal."),
+        "mem.noc.link_bytes" => ("Link width", " B/cyc", "Bytes a link carries per cycle."),
+        "mem.noc.mesh_columns" => ("Mesh columns", "", "Columns of the mesh (0 = near-square)."),
+        "sim.multithreaded" => {
+            ("Multithreaded", "", "Run the program's threads (pthreads) on all hardware contexts, sharing memory.")
+        }
+        "sim.thread_quantum" => {
+            ("Thread quantum", " inst", "Instructions before a thread yields to a ready one (0 = never preempt).")
+        }
         "mem.phys_alloc" => {
             ("Physical frames", "", "identity, or random_4k: a deterministic scattering of 4 KiB pages per core.")
         }
@@ -62,6 +93,10 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "sim.echo_stdout" => ("Echo output", "", "Print the program's output while it runs."),
         "sim.sample_interval" => ("Sample interval", " cyc", "Cycles between time-series samples."),
         "sim.strict_syscalls" => ("Strict system calls", "", "Stop at the first unimplemented system call."),
+        "vector.vlen" => ("VLEN", " bits", "Bits per vector register (RISC-V V); compiled vector code adapts to it."),
+        "vector.datapath_bits" => {
+            ("Vector datapath", " bits", "Bits of a vector register processed per cycle (one beat).")
+        }
         "sim.sampling.unit_insts" => ("Sampling unit", " inst", "Instructions measured in detail per sample."),
         "sim.sampling.interval_insts" => ("Sampling interval", " inst", "Instructions between samples."),
         "sim.sampling.detail_warmup_insts" => {
@@ -96,7 +131,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "inorder.branch_prediction" => ("Branch prediction", "", "Without prediction every taken branch flushes."),
         "inorder.branch_resolve_stage" => ("Branch resolve stage", "", "Cycles after issue at which branches resolve."),
         "inorder.mispredict_penalty" => ("Mispredict penalty", " cyc", "Extra refill cycles after a misprediction."),
-        "bpred.kind" => ("Predictor", "", "Direction predictor: TAGE, tournament, gshare, bimodal, static or perfect."),
+        "bpred.kind" => (
+            "Predictor",
+            "",
+            "Direction predictor: TAGE, TAGE-SC-L, perceptron, tournament, gshare, bimodal, static or perfect.",
+        ),
         "bpred.table_bits" => ("Table size", " bits", "log2 of pattern-table entries."),
         "bpred.history_bits" => ("Global history", " bits", "History length for gshare and tournament."),
         "bpred.btb_entries" => ("BTB entries", "", "Branch target buffer capacity."),
@@ -107,6 +146,17 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "bpred.tage_table_bits" => ("TAGE table size", " bits", "log2 entries per tagged table."),
         "bpred.tage_tag_bits" => ("TAGE tag", " bits", "Tag width."),
         "bpred.tage_max_history" => ("TAGE max history", " bits", "Longest history length."),
+        "bpred.perceptron_tables" => ("Perceptron tables", "", "Weight tables, one per history segment."),
+        "bpred.perceptron_table_bits" => ("Perceptron table size", " bits", "log2 weights per table."),
+        "bpred.perceptron_history" => ("Perceptron history", " bits", "Global history split between the tables."),
+        "bpred.loop_bits" => ("Loop predictor", " bits", "TAGE-SC-L: log2 loop-predictor entries."),
+        "bpred.sc_tables" => ("Corrector tables", "", "TAGE-SC-L: statistical-corrector tables."),
+        "bpred.sc_table_bits" => ("Corrector table size", " bits", "TAGE-SC-L: log2 counters per table."),
+        "bpred.indirect_kind" => ("Indirect predictor", "", "table = PC and path hash; ittage = tagged tables."),
+        "bpred.ittage_tables" => ("ITTAGE tables", "", "Number of tagged tables."),
+        "bpred.ittage_table_bits" => ("ITTAGE table size", " bits", "log2 entries per tagged table."),
+        "bpred.ittage_tag_bits" => ("ITTAGE tag", " bits", "Tag width."),
+        "bpred.ittage_max_history" => ("ITTAGE max history", " bits", "Longest history length."),
         "mem.perfect" => ("Perfect memory", "", "Every access hits with L1 latency (isolates the core)."),
         "num_sms" => ("CUs", "", "Number of Compute Units (CUs) on the GPU (num_sms)."),
         "warp_size" => ("SG size", " threads", "Threads per Sub-Group (SG), which issue together (warp_size)."),
@@ -151,8 +201,8 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "exec_model" => (
             "Execution model",
             "",
-            "simt: lockstep SGs with a reconvergence stack; its: per-thread PCs and convergence barriers \
-             (Volta-style); mimd: every thread on its own scalar core context.",
+            "simt: lockstep SGs with a reconvergence stack; its: per-thread PCs and convergence barriers; \
+             mimd: every thread on its own scalar core context.",
         ),
         "its.yield_backedges" => (
             "Yield after back-edges",
@@ -165,47 +215,133 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             ("Threads / core", "", "MIMD: hardware thread contexts per core (0 = Max SGs / CU x SG size / cores).")
         }
         "mimd.thread_policy" => ("Thread policy", "", "MIMD: rr = fine-grained round robin; gto = switch on stall."),
+        "matrix.units" => {
+            ("Matrix units / CU", "", "Matrix units (tmac) per CU, split among the schedulers (0 = none).")
+        }
+        "matrix.macs_per_cycle" => {
+            ("Matrix rate (16-bit)", " MAC/cyc", "f16 / bf16 multiply-accumulates per cycle per matrix unit.")
+        }
+        "matrix.int8_macs_per_cycle" => {
+            ("Matrix rate (8-bit)", " MAC/cyc", "8-bit integer multiply-accumulates per cycle per matrix unit.")
+        }
+        "matrix.latency" => ("Matrix latency", " cyc", "Cycles from the end of a tile's occupancy to its result."),
+        "memory_model" => (
+            "Memory model",
+            "",
+            "coherent: every access takes effect at once; relaxed: stores reach other CUs via the L2 and L1 hits \
+             can be stale until a fence (membar) or acquire.",
+        ),
         "mimd.coalesce_window" => (
             "Coalescing window",
             " cyc",
             "MIMD: merge a global request into one to the same sector made by a core of the CU within this many \
              cycles (0 = no coalescing across threads).",
         ),
+        "l2_slices" => ("L2 slices", "", "Address-interleaved L2 slices; size, ports and MSHRs are split among them."),
+        "xbar.latency" => ("Crossbar latency", " cyc", "Cycles a packet takes between a CU port and an L2 slice port."),
+        "xbar.port_bytes" => {
+            ("Crossbar port width", " B/cyc", "Bytes per cycle of each crossbar port and direction (0 = unlimited).")
+        }
+        "xbar.interleave_bytes" => ("Slice interleave", " B", "Consecutive bytes mapped to one L2 slice."),
+        "host_link.latency" => ("Copy latency", " cyc", "Fixed cost of every host-device copy."),
+        "host_link.bytes_per_cycle" => ("Link bandwidth", " B/cyc", "Host-device bytes per cycle in each direction."),
+        "host_link.full_duplex" => ("Full duplex", "", "Uploads and downloads use separate directions and overlap."),
+        "gpu.preset" => ("Attached GPU", "", "GPU preset the program drives (heterogeneous mode; empty = none)."),
+        "gpu.set" => ("GPU overrides", "", "KEY=VALUE overrides of the attached GPU's configuration."),
+        "ooo.vec_phys_regs" => {
+            ("Vector phys regs", "", "Physical vector registers for renaming (RISC-V V reserves 32 architectural ones).")
+        }
+        "sim.strict_memory" => (
+            "Strict memory",
+            "",
+            "Stop at a load or store to a page the program never mapped (null or wild pointers) instead of reading zero.",
+        ),
+        "sim.max_guest_mem_mb" => (
+            "Guest memory limit",
+            " MiB",
+            "Stop when a program's written memory exceeds this, per hardware thread (0 = no limit).",
+        ),
+        "energy.table" => (
+            "Energy table file",
+            "",
+            "TOML or JSON file of name = value energy parameters (empty = none); overrides win over it.",
+        ),
+        "energy.overrides" => (
+            "Energy overrides",
+            "",
+            "Energy parameters replacing the defaults, by name (simpipe config --energy-table lists them).",
+        ),
+        "mem.dram.scheduler" | "dram.scheduler" => (
+            "DRAM scheduler",
+            "",
+            "fr_fcfs: row hits first (up to the FR-FCFS cap); fcfs: strict arrival order per bank.",
+        ),
         _ => {
             let leaf = path.rsplit('.').next().unwrap_or(path);
             return match leaf {
+                "name" => Some(("Name", "", "Name of this cache in the statistics.")),
                 "size_kb" => Some(("Size", " KB", "Capacity.")),
                 "assoc" => Some(("Associativity", " ways", "Ways per set.")),
                 "line_bytes" => Some(("Line size", " B", "Cache line size.")),
                 "hit_latency" => Some(("Hit latency", " cyc", "Tag + data access latency.")),
                 "mshrs" => Some(("MSHRs", "", "Outstanding misses supported.")),
                 "ports" => Some(("Ports", "", "Accesses accepted per cycle.")),
-                "replacement" => Some(("Replacement", "", "lru, plru, srrip or random.")),
+                "replacement" => Some((
+                    "Replacement",
+                    "",
+                    "lru, plru, srrip, random, drrip (set dueling SRRIP / bimodal RRIP) or ship (PC-signature insertion).",
+                )),
+                "inclusion" => Some((
+                    "Inclusion",
+                    "",
+                    "Relation to the levels above: non_inclusive, inclusive (back-invalidates) or exclusive (victim cache).",
+                )),
+                "vdd" => Some(("Supply voltage", " V", "Energy model: dynamic energy scales with V squared, leakage with V.")),
+                "dynamic_scale" => Some(("Dynamic energy scale", "", "Energy model: factor on every per-event energy.")),
+                "static_scale" => Some(("Static power scale", "", "Energy model: factor on every leakage power.")),
                 "write_miss" => Some((
                     "Write miss",
                     "",
                     "fetch (write-allocate), validate (allocate without fetch) or no_allocate.",
                 )),
-                "t_cas" => Some(("tCAS", " cyc", "Column access latency (row hit).")),
-                "t_rcd" => Some(("tRCD", " cyc", "Row activate latency.")),
-                "t_rp" => Some(("tRP", " cyc", "Precharge latency.")),
-                "t_ras" => Some(("tRAS", " cyc", "Minimum row-open time.")),
-                "t_rrd" => Some(("tRRD", " cyc", "Activate-to-activate spacing.")),
-                "t_faw" => Some(("tFAW", " cyc", "Four-activate window.")),
-                "t_ccd" => Some(("tCCD", " cyc", "Column-to-column spacing.")),
+                "preset" => Some((
+                    "DRAM technology",
+                    "",
+                    "Loads a JEDEC-style preset into the DRAM keys (custom = keep the keys as they are).",
+                )),
+                "clock_ghz" => Some((
+                    "DRAM clock",
+                    " GHz",
+                    "Clock the DRAM timings count cycles of; converted to core cycles (0 = already core cycles).",
+                )),
+                "t_cas" => Some(("tCAS", " clk", "Column access latency (row hit), in DRAM clocks.")),
+                "t_rcd" => Some(("tRCD", " clk", "Row activate latency, in DRAM clocks.")),
+                "t_rp" => Some(("tRP", " clk", "Precharge latency, in DRAM clocks.")),
+                "t_ras" => Some(("tRAS", " clk", "Minimum row-open time.")),
+                "t_rrd" => Some(("tRRD_S", " clk", "Activate-to-activate spacing (different bank groups).")),
+                "t_rrd_l" => Some(("tRRD_L", " clk", "Activate spacing within a bank group (0 = tRRD_S).")),
+                "t_faw" => Some(("tFAW", " clk", "Four-activate window.")),
+                "t_ccd" => Some(("tCCD_S", " clk", "Column-to-column spacing (same bank, or different groups).")),
+                "t_ccd_l" => Some(("tCCD_L", " clk", "Column spacing within a bank group (0 = tCCD_S).")),
+                "bank_groups" => Some(("Bank groups", "", "Bank groups per channel (1 = none).")),
                 "banks" => Some(("Banks", "", "Banks per channel.")),
                 "row_bytes" => Some(("Row size", " B", "DRAM row (page) size.")),
-                "bytes_per_cycle" => Some(("Bandwidth", " B/cyc", "Data bandwidth per channel.")),
+                "bytes_per_cycle" => Some(("Bandwidth", " B/clk", "Data bandwidth per channel, per DRAM clock.")),
                 "channels" => Some(("Channels", "", "Independent DRAM channels.")),
                 "interleave_bytes" => Some(("Interleave", " B", "Channel interleaving granularity.")),
-                "overhead" => Some(("Controller overhead", " cyc", "Fixed controller and interconnect latency.")),
+                "overhead" => {
+                    Some(("Controller overhead", " clk", "Fixed controller and interconnect latency, in DRAM clocks."))
+                }
                 "write_queue" => Some(("Write queue", " entries", "Writes buffered before a drain burst.")),
-                "t_refi" => Some(("tREFI", " cyc", "Refresh interval (0 = no refresh).")),
-                "t_rfc" => Some(("tRFC", " cyc", "Refresh duration: the channel is blocked.")),
-                "t_wtr" => Some(("tWTR", " cyc", "Write-to-read turnaround.")),
-                "t_rtw" => Some(("tRTW", " cyc", "Read-to-write turnaround.")),
+                "t_refi" => Some(("tREFI", " clk", "Refresh interval (0 = no refresh).")),
+                "t_rfc" => Some(("tRFC", " clk", "Refresh duration: the channel is blocked.")),
+                "t_wtr" => Some(("tWTR_S", " clk", "Write-to-read turnaround (different bank groups).")),
+                "t_wtr_l" => Some(("tWTR_L", " clk", "Write-to-read turnaround within a bank group (0 = tWTR_S).")),
+                "t_rtw" => Some(("tRTW", " clk", "Read-to-write turnaround.")),
                 "page_policy" => Some(("Page policy", "", "open, closed, or timeout (close idle rows).")),
-                "page_timeout" => Some(("Page timeout", " cyc", "Idle cycles before a row closes (timeout policy).")),
+                "page_timeout" => {
+                    Some(("Page timeout", " clk", "Idle DRAM clocks before a row closes (timeout policy)."))
+                }
                 "frfcfs_cap" => Some(("FR-FCFS cap", "", "Row hits that may overtake an older request (0 = FCFS).")),
                 "mapping" => Some(("Address mapping", "", "linear, bank_hash, or wide (also hashes the channel).")),
                 "prefetch_throttle" => {
@@ -221,14 +357,28 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
 }
 
 /// Display order of top-level CPU sections.
-const CPU_ORDER: [(&str, &str); 6] = [
+const CPU_ORDER: [(&str, &str); 9] = [
     ("ooo", "Out-of-order core"),
     ("inorder", "In-order pipeline"),
     ("bpred", "Branch predictor"),
     ("mem", "Memory hierarchy"),
     ("sim", "Simulation control"),
+    ("energy", "Energy model"),
+    ("vector", "Vector unit (RISC-V V)"),
+    ("gpu", "Attached GPU (CPU + GPU)"),
     ("", ""),
 ];
+
+static DIR_KINDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+static IND_KINDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+
+/// Names from a predictor registry, collected once.
+fn registered(
+    cell: &'static std::sync::OnceLock<Vec<&'static str>>,
+    f: fn() -> Vec<&'static str>,
+) -> &'static [&'static str] {
+    cell.get_or_init(f).as_slice()
+}
 
 /// Known enum-valued keys and their variants.
 fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
@@ -236,34 +386,159 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
     let parent = if path.len() >= 2 { path[path.len() - 2].as_str() } else { "" };
     Some(match (parent, key) {
         (_, "model") => &["inorder", "ooo"],
-        ("bpred", "kind") => &["static_not_taken", "static_btfn", "bimodal", "gshare", "tournament", "tage", "perfect"],
+        ("bpred", "kind") => registered(&DIR_KINDS, || simpipe_core::bpred::DirKind::all().map(|k| k.name()).collect()),
+        ("bpred", "indirect_kind") => {
+            registered(&IND_KINDS, || simpipe_core::bpred::IndirectKind::all().map(|k| k.name()).collect())
+        }
         ("mimd", "thread_policy") => &["rr", "gto"],
         (_, "thread_policy") => &["rr", "event", "coarse", "icount"],
         (_, "exec_model") => &["simt", "its", "mimd"],
         (_, "mem_dep") => &["conservative", "store_sets", "oracle"],
-        (_, "replacement") => &["lru", "plru", "srrip", "random"],
+        (_, "replacement") => replacement_names(),
+        (_, "inclusion") => &["non_inclusive", "inclusive", "exclusive"],
         (_, "write_miss") => &["fetch", "validate", "no_allocate"],
+        ("dram", "scheduler") => &["fr_fcfs", "fcfs"],
         (_, "scheduler") => &["lrr", "gto", "two_level"],
         (_, "atomic_unit") => &["sector", "address"],
+        (_, "memory_model") => &["coherent", "relaxed"],
         (_, "update_at") => &["fetch", "commit"],
         (_, "page_policy") => &["open", "closed", "timeout"],
         (_, "mapping") => &["linear", "bank_hash", "wide"],
         (_, "phys_alloc") => &["identity", "random_4k"],
+        ("dram", "preset") => simpipe_core::mem::DRAM_PRESET_NAMES,
+        ("coherence", "protocol") => &["mesi", "moesi", "none"],
+        ("noc", "topology") => &["none", "crossbar", "ring", "mesh"],
         (_, "class") => &[
             "nop", "int_alu", "int_mul", "int_div", "fp_add", "fp_mul", "fp_fma", "fp_div", "fp_sqrt", "fp_cvt",
             "fp_misc", "simd_alu", "simd_mul", "load", "store", "atomic", "branch", "jump", "system", "fence",
+            "vec_alu", "vec_mul", "vec_fp", "vec_div", "vec_perm", "prefetch",
         ],
         _ => return None,
     })
 }
 
-/// Default value of a prefetcher of the given kind.
-pub fn prefetcher_of(kind: &str) -> Value {
-    match kind {
-        "next_line" => json!({"kind": "next_line", "degree": 1}),
-        "stride" => json!({"kind": "stride", "degree": 2, "table": 64}),
-        _ => json!({"kind": "none"}),
+/// JSON pointer of the `preset` key of the DRAM object at dotted `path`.
+fn dram_pointer(path: &str) -> String {
+    format!("/{}/preset", path.replace('.', "/"))
+}
+
+/// The label row of a list or map editor.
+fn list_header(ui: &mut egui::Ui, path: &[String]) {
+    let key = path.join(".");
+    let (label, tip) = match meta(&key) {
+        Some((l, _, t)) => (l.to_string(), t),
+        None => (path.last().cloned().unwrap_or_default().replace('_', " "), ""),
+    };
+    let r = ui.label(RichText::new(label).family(theme::semibold()).color(theme::TEXT));
+    if !tip.is_empty() {
+        r.on_hover_text(tip);
     }
+}
+
+/// Text typed into the "add" field of a list or map editor, kept between
+/// frames.
+fn pending_text(ui: &egui::Ui, salt: egui::Id) -> String {
+    ui.data(|d| d.get_temp::<String>(salt)).unwrap_or_default()
+}
+
+/// Editor for a list of strings (such as `gpu.set`): edit, remove and add
+/// entries. Returns true if the list changed.
+fn string_list(ui: &mut egui::Ui, path: &[String], arr: &mut Vec<Value>, id: &str) -> bool {
+    let mut changed = false;
+    list_header(ui, path);
+    let mut remove = None;
+    for (i, item) in arr.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            let mut text = item.as_str().unwrap_or_default().to_string();
+            if ui.add(egui::TextEdit::singleline(&mut text).desired_width(220.0)).changed() {
+                *item = Value::String(text);
+                changed = true;
+            }
+            if widgets::icon_button(ui, Icon::Close, "Remove this entry").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        arr.remove(i);
+        changed = true;
+    }
+    let salt = ui.scope_id().with((id, path.join("."), "add"));
+    let mut text = pending_text(ui, salt);
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("key=value").desired_width(220.0));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if (widgets::button(ui, None, "Add", widgets::Kind::Ghost).clicked() || enter) && !text.trim().is_empty() {
+            arr.push(Value::String(text.trim().to_string()));
+            text.clear();
+            changed = true;
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(salt, text));
+    changed
+}
+
+/// Editor for a map from names to numbers (such as `energy.overrides`):
+/// edit and remove values, add a name with a value. Returns true if the map
+/// changed.
+fn number_map(ui: &mut egui::Ui, path: &[String], map: &mut Map<String, Value>, id: &str) -> bool {
+    let mut changed = false;
+    list_header(ui, path);
+    let mut remove = None;
+    for (k, v) in map.iter_mut() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(k).color(theme::TEXT_2));
+            let mut x = v.as_f64().unwrap_or(0.0);
+            let speed = drag_speed(x.abs());
+            if ui.add(egui::DragValue::new(&mut x).speed(speed).max_decimals(6)).changed() {
+                *v = json!(x);
+                changed = true;
+            }
+            if widgets::icon_button(ui, Icon::Close, "Remove this entry").clicked() {
+                remove = Some(k.clone());
+            }
+        });
+    }
+    if let Some(k) = remove {
+        map.remove(&k);
+        changed = true;
+    }
+    let salt = ui.scope_id().with((id, path.join("."), "add"));
+    let mut text = pending_text(ui, salt);
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text("name = value").desired_width(220.0));
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if widgets::button(ui, None, "Add", widgets::Kind::Ghost).clicked() || enter {
+            if let Some((name, value)) = parse_named_number(&text) {
+                map.insert(name, json!(value));
+                text.clear();
+                changed = true;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(salt, text));
+    changed
+}
+
+/// `name = value` or `name=value` with a number: the entry to add.
+fn parse_named_number(text: &str) -> Option<(String, f64)> {
+    let (name, value) = text.split_once('=')?;
+    let name = name.trim();
+    let value: f64 = value.trim().parse().ok()?;
+    (!name.is_empty() && value.is_finite()).then(|| (name.to_string(), value))
+}
+
+/// The registered replacement policies.
+fn replacement_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(simpipe_core::mem::replacement::names)
+}
+
+/// Default value of a prefetcher of the given kind (the registry's defaults).
+pub fn prefetcher_of(kind: &str) -> Value {
+    simpipe_core::mem::prefetch::default_of(kind)
+        .and_then(|p| serde_json::to_value(p).ok())
+        .unwrap_or_else(|| json!({"kind": "none"}))
 }
 
 /// Set a value by dotted path inside a JSON tree. Returns false if a parent is missing.
@@ -314,6 +589,23 @@ impl ConfigEditor {
 
     /// Draw the editor. Returns true if anything changed.
     pub fn ui(&mut self, ui: &mut egui::Ui, value: &mut Value, id: &str) -> bool {
+        // Choosing a DRAM technology loads it into the DRAM keys.
+        let presets: Vec<(&str, Option<Value>)> =
+            ["mem.dram", "dram"].iter().map(|p| (*p, value.pointer(&dram_pointer(p)).cloned())).collect();
+        let changed = self.draw(ui, value, id);
+        if changed {
+            for (p, before) in presets {
+                let now = value.pointer(&dram_pointer(p)).cloned();
+                if now.is_some() && now != before {
+                    // An unknown name cannot be chosen from the list.
+                    let _ = simpipe_core::mem::dram_presets::after_set(value, &format!("{p}.preset"));
+                }
+            }
+        }
+        changed
+    }
+
+    fn draw(&mut self, ui: &mut egui::Ui, value: &mut Value, id: &str) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
             widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_3);
@@ -347,7 +639,7 @@ impl ConfigEditor {
                 }
                 if let Some(v) = map.get_mut(*k) {
                     let path = vec![k.to_string()];
-                    changed |= self.section(ui, &path, v, &filter, id, title, *k != "sim");
+                    changed |= self.section(ui, &path, v, &filter, id, title, *k != "sim" && *k != "energy");
                 }
             }
         } else {
@@ -525,6 +817,9 @@ impl ConfigEditor {
             {
                 changed |= self.prefetcher(ui, path, v, id);
             }
+            Value::Object(map) if path.len() == 2 && path[0] == "energy" && key == "overrides" => {
+                changed |= number_map(ui, path, map, id);
+            }
             Value::Object(_) => {
                 let title = match key.as_str() {
                     "l1i" => "L1 instruction cache".to_string(),
@@ -557,6 +852,9 @@ impl ConfigEditor {
                     *v = Value::Null;
                     changed = true;
                 }
+            }
+            Value::Array(arr) if key == "set" || (!arr.is_empty() && arr.iter().all(Value::is_string)) => {
+                changed |= string_list(ui, path, arr, id);
             }
             Value::Array(arr) if key == "fus" => {
                 egui::CollapsingHeader::new(
@@ -603,7 +901,7 @@ impl ConfigEditor {
             ui.label(RichText::new("Prefetcher").color(theme::TEXT_2));
             let mut sel = kind.clone();
             egui::ComboBox::from_id_salt((id, path.join("."), "pf")).selected_text(&sel).show_ui(ui, |ui| {
-                for k in ["none", "next_line", "stride"] {
+                for k in simpipe_core::mem::prefetch::names() {
                     ui.selectable_value(&mut sel, k.to_string(), k);
                 }
             });
@@ -612,13 +910,11 @@ impl ConfigEditor {
                 changed = true;
             }
             if let Value::Object(m) = v {
-                for k in ["degree", "table"] {
-                    if let Some(n) = m.get_mut(k) {
-                        ui.label(k);
-                        let mut p = path.to_vec();
-                        p.push(k.into());
-                        changed |= self.leaf(ui, &p, n, id);
-                    }
+                for (k, n) in m.iter_mut().filter(|(k, _)| k.as_str() != "kind") {
+                    ui.label(k.as_str());
+                    let mut p = path.to_vec();
+                    p.push(k.clone());
+                    changed |= self.leaf(ui, &p, n, id);
                 }
             }
         });
@@ -767,6 +1063,8 @@ mod tests {
     fn enums_are_known() {
         let p = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         assert!(enum_variants(&p(&["bpred", "kind"])).unwrap().contains(&"tage"));
+        assert!(enum_variants(&p(&["bpred", "kind"])).unwrap().contains(&"tage_sc_l"));
+        assert_eq!(enum_variants(&p(&["bpred", "indirect_kind"])).unwrap(), &["table", "ittage"]);
         assert!(enum_variants(&p(&["ooo", "mem_dep"])).unwrap().contains(&"store_sets"));
         assert!(enum_variants(&p(&["ooo", "rob_size"])).is_none());
         // Every variant offered must deserialize.
@@ -785,10 +1083,157 @@ mod tests {
                 c.validate().unwrap();
             }
         }
-        for pf in ["none", "next_line", "stride"] {
+        // Every DRAM technology offered loads and validates, CPU and GPU.
+        for name in enum_variants(&p(&["mem", "dram", "preset"])).unwrap() {
+            let mut v = serde_json::to_value(preset("ooo-small").unwrap()).unwrap();
+            set_path(&mut v, "mem.dram.preset", json!(name));
+            simpipe_core::mem::dram_presets::after_set(&mut v, "mem.dram.preset").unwrap();
+            let c: SimConfig = serde_json::from_value(v).unwrap();
+            c.validate().unwrap();
+            assert_eq!(c.mem.dram.preset, *name);
+            let mut v = serde_json::to_value(simpipe_core::gpu::preset("edu-small").unwrap()).unwrap();
+            set_path(&mut v, "dram.preset", json!(name));
+            simpipe_core::mem::dram_presets::after_set(&mut v, "dram.preset").unwrap();
+            let c: simpipe_core::gpu::GpuConfig = serde_json::from_value(v).unwrap();
+            c.validate().unwrap();
+        }
+        for pf in simpipe_core::mem::prefetch::names() {
             let mut v = serde_json::to_value(preset("ooo-small").unwrap()).unwrap();
             set_path(&mut v, "mem.l2.prefetcher", prefetcher_of(pf));
-            serde_json::from_value::<SimConfig>(v).unwrap();
+            let c = serde_json::from_value::<SimConfig>(v).unwrap();
+            assert_eq!(c.mem.l2.as_ref().unwrap().prefetcher.kind(), pf);
+            c.validate().unwrap();
         }
+        // Every replacement policy and inclusion policy offered is valid.
+        for r in enum_variants(&p(&["mem", "l2", "replacement"])).unwrap() {
+            for inc in enum_variants(&p(&["mem", "l2", "inclusion"])).unwrap() {
+                let mut v = serde_json::to_value(preset("ooo-small").unwrap()).unwrap();
+                set_path(&mut v, "mem.l2.replacement", json!(r));
+                set_path(&mut v, "mem.l2.inclusion", json!(inc));
+                serde_json::from_value::<SimConfig>(v).unwrap().validate().unwrap();
+            }
+        }
+    }
+
+    /// Every string leaf of every CPU and GPU preset: where the editor offers
+    /// choices, the current value is one of them and every choice
+    /// deserializes; where it offers none, the key takes free text (an enum
+    /// key without choices would make the editor accept invalid values).
+    #[test]
+    fn enum_choices_match_the_engine_for_every_string_key() {
+        fn leaves(v: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, String)>) {
+            match v {
+                Value::Object(m) => {
+                    for (k, x) in m {
+                        path.push(k.clone());
+                        leaves(x, path, out);
+                        path.pop();
+                    }
+                }
+                Value::Array(a) => {
+                    for (i, x) in a.iter().enumerate() {
+                        path.push(i.to_string());
+                        leaves(x, path, out);
+                        path.pop();
+                    }
+                }
+                Value::String(s) => out.push((path.clone(), s.clone())),
+                _ => {}
+            }
+        }
+        type Check = fn(Value) -> bool;
+        let cpu: Check = |v| serde_json::from_value::<SimConfig>(v).is_ok();
+        let gpu: Check = |v| serde_json::from_value::<simpipe_core::gpu::GpuConfig>(v).is_ok();
+        let mut trees: Vec<(String, Value, Check)> = vec![];
+        for (name, _) in simpipe_core::config::PRESETS {
+            trees.push((name.to_string(), serde_json::to_value(preset(name).unwrap()).unwrap(), cpu));
+        }
+        for name in simpipe_core::gpu::PRESETS {
+            trees.push((
+                name.to_string(),
+                serde_json::to_value(simpipe_core::gpu::preset(name).unwrap()).unwrap(),
+                gpu,
+            ));
+        }
+        let mut problems = vec![];
+        for (name, tree, ok) in &trees {
+            let mut out = vec![];
+            leaves(tree, &mut vec![], &mut out);
+            for (path, value) in out {
+                let dotted = path.join(".");
+                let ptr = format!("/{}", path.join("/"));
+                let with = |s: &str| {
+                    let mut t = tree.clone();
+                    *t.pointer_mut(&ptr).unwrap() = json!(s);
+                    t
+                };
+                match enum_variants(&path) {
+                    Some(vs) => {
+                        if !vs.contains(&value.as_str()) {
+                            problems.push(format!("{name}: {dotted} = {value:?} is not among {vs:?}"));
+                        }
+                        for v in vs {
+                            if !ok(with(v)) {
+                                problems.push(format!("{name}: {dotted} offers {v:?}, which does not deserialize"));
+                            }
+                        }
+                    }
+                    None => {
+                        if !ok(with("no-such-choice")) {
+                            problems.push(format!("{name}: {dotted} is an enum without choices in the editor"));
+                        }
+                    }
+                }
+            }
+        }
+        problems.sort();
+        problems.dedup();
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Every parameter of every CPU and GPU preset has a label and an
+    /// explanation in the editor (list elements by their field name).
+    #[test]
+    fn every_parameter_has_a_label() {
+        fn walk(v: &Value, path: &mut Vec<String>, out: &mut std::collections::BTreeSet<String>) {
+            match v {
+                // The prefetcher has its own picker, labelled "Prefetcher".
+                Value::Object(_) if path.last().is_some_and(|k| k == "prefetcher") => {}
+                // A removed cache level is a checkbox naming the level.
+                Value::Null if path.last().is_some_and(|k| k == "l2" || k == "l3") => {}
+                Value::Object(m) if path.last().is_none_or(|k| k != "overrides") => {
+                    for (k, x) in m {
+                        path.push(k.clone());
+                        walk(x, path, out);
+                        path.pop();
+                    }
+                }
+                // Functional-unit rows have their own table; string lists and
+                // maps are labelled as a whole.
+                Value::Array(a) if a.iter().any(|x| x.is_object()) => {}
+                _ => {
+                    out.insert(path.join("."));
+                }
+            }
+        }
+        let mut keys = std::collections::BTreeSet::new();
+        for (name, _) in simpipe_core::config::PRESETS {
+            walk(&serde_json::to_value(preset(name).unwrap()).unwrap(), &mut vec![], &mut keys);
+        }
+        for name in simpipe_core::gpu::PRESETS {
+            walk(&serde_json::to_value(simpipe_core::gpu::preset(name).unwrap()).unwrap(), &mut vec![], &mut keys);
+        }
+        let missing: Vec<&String> = keys.iter().filter(|k| meta(k).is_none_or(|m| m.2.is_empty())).collect();
+        assert!(missing.is_empty(), "no label: {missing:?}");
+    }
+
+    #[test]
+    fn named_numbers_parse_for_the_map_editor() {
+        assert_eq!(parse_named_number("l1d_read_pj = 12.5"), Some(("l1d_read_pj".into(), 12.5)));
+        assert_eq!(parse_named_number("x=3"), Some(("x".into(), 3.0)));
+        assert_eq!(parse_named_number("x"), None);
+        assert_eq!(parse_named_number(" = 3"), None);
+        assert_eq!(parse_named_number("x = big"), None);
+        assert_eq!(parse_named_number("x = inf"), None);
     }
 }

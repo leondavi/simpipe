@@ -55,17 +55,28 @@ NAV = [
     ("Using simpipe", [
         ("gui", "GUI tour"),
         ("running-programs", "Running programs"),
+        ("multicore", "Multithreaded programs"),
         ("cli", "CLI reference"),
         ("configuration", "Configuration reference"),
         ("python", "Python guide"),
     ]),
-    ("Analysis", [("results", "Understanding results")]),
-    ("GPU", [("gpu-simt", "GPU programming with SIMT"), ("opencl", "OpenCL kernels")]),
+    ("Analysis", [("results", "Understanding results"), ("energy", "Energy and power")]),
+    ("GPU", [
+        ("gpu-simt", "GPU programming with SIMT"),
+        ("opencl", "OpenCL kernels"),
+        ("heterogeneous", "CPU + GPU simulation"),
+    ]),
     ("Teaching", [("teaching", "Teaching with simpipe")]),
     ("Reference", [
         ("accuracy", "Accuracy and validation"),
         ("faq", "FAQ and troubleshooting"),
         ("cite", "Citing and credits"),
+    ]),
+    ("Developing", [
+        ("extending", "Extending simpipe"),
+        ("architecture", "Architecture guide"),
+        ("api", "API reference"),
+        ("python-api", "Python API reference"),
     ]),
 ]
 

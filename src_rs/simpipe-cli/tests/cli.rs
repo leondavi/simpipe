@@ -200,6 +200,8 @@ fn a_closed_output_pipe_is_not_an_error() {
     assert!(std::fs::read_to_string(&json).unwrap().contains("\"stop_reason\": \"program exited\""));
 }
 
+/// Uses `sh` for the pipe, so it runs on Unix hosts only.
+#[cfg(unix)]
 #[test]
 fn program_output_comes_before_the_report_through_a_pipe() {
     let dir = scratch("order");
@@ -245,4 +247,127 @@ fn version_names_the_revision_unless_it_is_a_release() {
     assert_eq!(v, format!("simpipe {}", simpipe_core::meta::LONG_VERSION));
     let rest = v.strip_prefix(&format!("simpipe {}", env!("CARGO_PKG_VERSION"))).unwrap();
     assert!(rest.is_empty() || (rest.starts_with(" (") && rest.ends_with(')') && rest.len() >= 10), "{v}");
+}
+
+#[test]
+fn checkpoints_restore_under_any_configuration_with_identical_results() {
+    let dir = scratch("ckpt");
+    let prog = repo("examples/bin/riscv/embench-crc32");
+    let whole = simpipe(&["exec", &prog]);
+    assert!(whole.status.success());
+    let pattern = dir.join("crc-{at}.ckpt").to_string_lossy().into_owned();
+    let out = simpipe(&["checkpoint", &prog, "--at", "1000,2000000", "-o", &pattern]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ckpt = dir.join("crc-2000000.ckpt").to_string_lossy().into_owned();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("checkpoint at instruction 2000000 written to"));
+    // Run to the end from the checkpoint, given as the program or with --restore.
+    let a = simpipe(&["run", &ckpt, "-p", "inorder-scalar", "-q"]);
+    let b = simpipe(&["run", "--restore", &ckpt, "-p", "ooo-large", "-q"]);
+    for r in [&a, &b] {
+        assert_eq!(r.status.code(), whole.status.code(), "{}", String::from_utf8_lossy(&r.stderr));
+    }
+    // Several positions need {at} in the output name; inputs cannot be
+    // given to a restored program.
+    let out = simpipe(&["checkpoint", &prog, "--at", "1,2", "-o", "x.ckpt"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("must contain `{at}`"));
+    let out = simpipe(&["run", &ckpt, "--env", "A=1"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("carries its own"));
+    let out = simpipe(&["run", &ckpt, "--", "foo", "bar"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("keeps the arguments"));
+    let out = simpipe(&["checkpoint", &prog, "--at", "10", "-o", &pattern, "--out-dir", "x"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--out-dir"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn simpoint_flow_from_vectors_to_weighted_cpi() {
+    let dir = scratch("simpoint");
+    let prog = repo("examples/bin/riscv/coremark");
+    let bb = dir.join("cm.bb").to_string_lossy().into_owned();
+    let out = simpipe(&["exec", &prog, "--bbv", &bb, "--bbv-interval", "500000"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&bb).unwrap();
+    // 3.56 million instructions: 7 full intervals and a partial one.
+    assert_eq!(text.lines().count(), 8);
+    assert!(text.lines().all(|l| l.starts_with("T:")));
+    // Hand-made SimPoint output: intervals 1 and 4, weights 0.7 and 0.3.
+    let sp = write(&dir, "cm.simpoints", "1 0\n4 1\n");
+    let w = write(&dir, "cm.weights", "0.7 0\n0.3 1\n");
+    let points = dir.join("points").to_string_lossy().into_owned();
+    let out = simpipe(&[
+        "checkpoint",
+        &prog,
+        "--simpoints",
+        &sp,
+        "--weights",
+        &w,
+        "--interval",
+        "500000",
+        "--warmup",
+        "100000",
+        "-o",
+        &points,
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let json = dir.join("r.json").to_string_lossy().into_owned();
+    let out = simpipe(&["simpoint", &points, "-p", "ooo-small", "--json", &json, "-j", "2"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("weighted CPI"));
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    let cpi = |i: usize| v["points"][i]["cpi"].as_f64().unwrap();
+    let want = 0.7 * cpi(0) + 0.3 * cpi(1);
+    assert!((v["weighted_cpi"].as_f64().unwrap() - want).abs() < 1e-9);
+    assert_eq!(v["points"][1]["insts"], 500000);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// `--out-dir`: the files a program created or changed are written under
+/// the directory at their guest paths after `run`, `exec` and `sweep` (one
+/// subdirectory per CSV row); the host input files are never written.
+#[test]
+fn out_dir_receives_the_files_the_program_wrote() {
+    let dir = scratch("out-dir");
+    let input = write(&dir, "data.txt", "original input\n");
+    let prog = repo("src_rs/simpipe-core/tests/data/files_rw.riscv64");
+    let file = format!("/in/data.txt={input}");
+    let check = |out_dir: &Path| {
+        let read = |p: &str| std::fs::read_to_string(out_dir.join(p)).unwrap();
+        assert_eq!(read("out/report.txt"), "line 1\nline 2\nline 3\nappended\n");
+        assert_eq!(read("out/sub/deep.txt"), "deep\n");
+        assert_eq!(read("in/data.txt"), "CHANGEDl input\n");
+        assert!(!out_dir.join("out/tmp.txt").exists(), "deleted files are not written");
+    };
+    for cmd in ["run", "exec"] {
+        let out_dir = dir.join(cmd);
+        let mut args = vec![cmd, &prog, "--file", &file, "--out-dir", out_dir.to_str().unwrap()];
+        if cmd == "run" {
+            args.extend(["-p", "inorder-scalar"]);
+        }
+        let out = simpipe(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{cmd}: {err}");
+        assert!(err.contains(&format!("3 guest files written to {}", out_dir.display())), "{cmd}: {err}");
+        check(&out_dir);
+    }
+    let sweep = dir.join("sweep");
+    let out = simpipe(&[
+        "sweep",
+        &prog,
+        "-p",
+        "inorder-scalar",
+        "--param",
+        "bpred.kind=bimodal,gshare",
+        "--file",
+        &file,
+        "--out-dir",
+        sweep.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    check(&sweep.join("0"));
+    check(&sweep.join("1"));
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), "original input\n", "the host input is unchanged");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

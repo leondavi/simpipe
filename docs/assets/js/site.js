@@ -187,7 +187,7 @@
     });
     // Highlight the installer for the visitor's system.
     var ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
-    var os = /mac/i.test(ua) ? "mac" : /linux|x11/i.test(ua) && !/android/i.test(navigator.userAgent) ? "linux" : "";
+    var os = /mac/i.test(ua) ? "mac" : /^win|windows/i.test(ua) ? "windows" : /linux|x11/i.test(ua) && !/android/i.test(navigator.userAgent) ? "linux" : "";
     if (os) {
       document.querySelectorAll('.dl-card[data-os="' + os + '"]').forEach(function (card) {
         card.classList.add("dl-card--match");

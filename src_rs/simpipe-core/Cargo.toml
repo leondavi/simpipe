@@ -6,6 +6,11 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/simpipe-core"
+readme = "README.md"
+keywords = ["simulator", "cpu", "gpu", "risc-v", "microarchitecture"]
+categories = ["simulation", "emulators", "science"]
 rust-version.workspace = true
 
 [dependencies]

@@ -35,6 +35,11 @@ pub struct ThreadCtx {
     /// The stream ended at an ROI-end marker: the program itself has not
     /// finished (see [`ThreadCtx::finish_untimed`]).
     roi_ended: bool,
+    /// Fetching down a wrong path (see [`ThreadCtx::begin_wrong_path`]).
+    wp_active: bool,
+    /// The wrong path stopped (system call, fault, illegal instruction...).
+    wp_stalled: bool,
+    wp_pending: VecDeque<MicroOp>,
 }
 
 impl ThreadCtx {
@@ -54,12 +59,75 @@ impl ThreadCtx {
             stop_at_roi_end: false,
             roi_seen,
             roi_ended: false,
+            wp_active: false,
+            wp_stalled: false,
+            wp_pending: VecDeque::new(),
+        }
+    }
+
+    /// Start delivering a wrong path at `pc`, right after the mispredicted
+    /// branch was pulled: [`ThreadCtx::peek`] and [`ThreadCtx::pop`] then
+    /// return micro-ops the frontend executes speculatively, until
+    /// [`ThreadCtx::end_wrong_path`] restores its state. Returns false (and
+    /// changes nothing) when the frontend cannot do it, or when correct-path
+    /// micro-ops are still queued (a replay) so its state is not the
+    /// branch's.
+    pub fn begin_wrong_path(&mut self, pc: Addr) -> bool {
+        if self.wp_active || !self.pending.is_empty() || self.fe_ended || !self.fe.spec_enter(pc) {
+            return false;
+        }
+        self.wp_active = true;
+        self.wp_stalled = false;
+        true
+    }
+
+    /// Send the wrong path to `pc` (the branch predictor disagrees with the
+    /// direction the speculative execution computed).
+    pub fn redirect_wrong_path(&mut self, pc: Addr) {
+        if self.wp_active {
+            self.wp_pending.clear();
+            self.wp_stalled = false;
+            self.fe.spec_redirect(pc);
+        }
+    }
+
+    /// Squash the wrong path: the frontend is back at the state after the
+    /// mispredicted branch.
+    pub fn end_wrong_path(&mut self) {
+        if self.wp_active {
+            self.fe.spec_exit();
+            self.wp_pending.clear();
+            self.wp_active = false;
+            self.wp_stalled = false;
+        }
+    }
+
+    /// Delivering a wrong path.
+    #[inline]
+    pub fn in_wrong_path(&self) -> bool {
+        self.wp_active
+    }
+
+    /// The wrong path stopped before an instruction it must not execute.
+    #[inline]
+    pub fn wrong_path_stalled(&self) -> bool {
+        self.wp_active && self.wp_stalled && self.wp_pending.is_empty()
+    }
+
+    fn refill_wrong_path(&mut self) {
+        while self.wp_pending.is_empty() && !self.wp_stalled {
+            self.scratch.clear();
+            if self.fe.spec_step(&mut self.scratch) {
+                self.wp_pending.extend(self.scratch.drain(..));
+            } else {
+                self.wp_stalled = true;
+            }
         }
     }
 
     #[inline]
     fn refill(&mut self) {
-        while self.pending.is_empty() && !self.fe_done {
+        while self.pending.is_empty() && !self.fe_done && !self.wp_active {
             if self.max_insts != 0 && self.pulled >= self.max_insts {
                 self.fe_done = true;
                 break;
@@ -67,6 +135,10 @@ impl ThreadCtx {
             self.scratch.clear();
             match self.fe.step(&mut self.scratch) {
                 Ok(true) => {
+                    if self.scratch.is_empty() && self.fe.waiting() {
+                        // No thread to run on this hardware context yet.
+                        break;
+                    }
                     self.pulled += 1;
                     self.pending.extend(self.scratch.drain(..));
                     if self.stop_at_roi_end {
@@ -96,14 +168,34 @@ impl ThreadCtx {
 
     #[inline]
     pub fn peek(&mut self) -> Option<&MicroOp> {
+        if self.wp_active {
+            return self.peek_wrong_path();
+        }
         self.refill();
         self.pending.front()
     }
 
     #[inline]
     pub fn pop(&mut self) -> Option<MicroOp> {
+        if self.wp_active {
+            return self.pop_wrong_path();
+        }
         self.refill();
         self.pending.pop_front()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn peek_wrong_path(&mut self) -> Option<&MicroOp> {
+        self.refill_wrong_path();
+        self.wp_pending.front()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_wrong_path(&mut self) -> Option<MicroOp> {
+        self.refill_wrong_path();
+        self.wp_pending.pop_front()
     }
 
     /// Re-inject squashed micro-ops (in program order) ahead of the stream.
@@ -135,6 +227,13 @@ impl ThreadCtx {
             crate::isa::run_functional(self.fe.as_mut(), u64::MAX)?;
         }
         Ok(())
+    }
+
+    /// The hardware context waits for a thread to run (a multithreaded
+    /// process): nothing will arrive until the scheduler gives it one, and
+    /// the simulation then ticks its core (see [`crate::threads`]).
+    pub fn waiting(&self) -> bool {
+        self.pending.is_empty() && !self.fe_done && self.fe.waiting()
     }
 
     /// The program itself has ended (not just a limit).
@@ -276,6 +375,69 @@ impl CoreMemPorts {
             mem.access(self.l1d, addr.wrapping_add(self.addr_offset), AccessKind::Write, pc, now)
         }
     }
+    /// [`CoreMemPorts::load`] that also returns how many cache levels the
+    /// access missed (0 = L1 hit) and how many levels there are.
+    #[inline]
+    pub(crate) fn load_depth(&self, mem: &mut MemSystem, addr: Addr, pc: Addr, now: Cycle) -> (Cycle, u8, u8) {
+        if self.perfect {
+            return (now + self.l1d_latency as u64, 0, 1);
+        }
+        let probe = MissProbe::new(mem, self.l1d);
+        let t = self.load(mem, addr, pc, now);
+        (t, probe.depth(mem), probe.levels())
+    }
+
+    /// [`CoreMemPorts::load_exclusive`] that also returns how many cache
+    /// levels the access missed and how many levels there are.
+    #[inline]
+    pub(crate) fn load_exclusive_depth(
+        &self,
+        mem: &mut MemSystem,
+        addr: Addr,
+        pc: Addr,
+        now: Cycle,
+    ) -> (Cycle, u8, u8) {
+        if self.perfect {
+            return (now + self.l1d_latency as u64, 0, 1);
+        }
+        let probe = MissProbe::new(mem, self.l1d);
+        let t = self.load_exclusive(mem, addr, pc, now);
+        (t, probe.depth(mem), probe.levels())
+    }
+
+    /// [`CoreMemPorts::store`] that also returns how many cache levels the
+    /// write missed.
+    #[inline]
+    pub(crate) fn store_depth(&self, mem: &mut MemSystem, addr: Addr, pc: Addr, now: Cycle) -> (Cycle, u8) {
+        if self.perfect {
+            return (now + 1, 0);
+        }
+        let probe = MissProbe::new(mem, self.l1d);
+        let t = self.store(mem, addr, pc, now);
+        (t, probe.depth(mem))
+    }
+
+    /// [`CoreMemPorts::fetch`] that also returns how many levels missed.
+    #[inline]
+    pub(crate) fn fetch_depth(&self, mem: &mut MemSystem, pc: Addr, now: Cycle) -> (Cycle, u8) {
+        if self.perfect {
+            return (now + self.l1i_latency as u64, 0);
+        }
+        let probe = MissProbe::new(mem, self.l1i);
+        let t = self.fetch(mem, pc, now);
+        (t, probe.depth(mem))
+    }
+
+    /// The read of an atomic read-modify-write: it also takes ownership of
+    /// the line when caches are coherent (the write follows at once).
+    #[inline]
+    pub fn load_exclusive(&self, mem: &mut MemSystem, addr: Addr, pc: Addr, now: Cycle) -> Cycle {
+        if self.perfect {
+            now + self.l1d_latency as u64
+        } else {
+            mem.access_exclusive(self.l1d, addr.wrapping_add(self.addr_offset), pc, now)
+        }
+    }
     /// Instruction fetch; returns the cycle the line is available.
     #[inline]
     pub fn fetch(&self, mem: &mut MemSystem, pc: Addr, now: Cycle) -> Cycle {
@@ -284,6 +446,118 @@ impl CoreMemPorts {
         } else {
             mem.access(self.l1i, pc.wrapping_add(self.addr_offset), AccessKind::Fetch, pc, now)
         }
+    }
+}
+
+/// Per-PC profile counters of a core (see [`crate::stats::PcProfile`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PcAcc {
+    pub count: u64,
+    pub stall: u64,
+    pub l1d: u64,
+    pub l2: u64,
+    pub l3: u64,
+    pub mispredicts: u64,
+    pub loads: u64,
+    pub load_lat: u64,
+    /// Head-of-window stall cycles: L1, L2, L3, memory, store buffer, core.
+    pub stall_by: [u64; 6],
+    pub bad_spec: u64,
+}
+
+impl PcAcc {
+    /// Count a memory access of this PC that missed `depth` cache levels.
+    #[inline]
+    pub fn miss(&mut self, depth: u8) {
+        self.l1d += (depth >= 1) as u64;
+        self.l2 += (depth >= 2) as u64;
+        self.l3 += (depth >= 3) as u64;
+    }
+
+    pub fn to_profile(self, pc: Addr) -> crate::stats::PcProfile {
+        let b = &self.stall_by;
+        crate::stats::PcProfile {
+            pc,
+            count: self.count,
+            stall_cycles: self.stall,
+            l1d_misses: self.l1d,
+            l2_misses: self.l2,
+            l3_misses: self.l3,
+            mispredicts: self.mispredicts,
+            loads: self.loads,
+            avg_load_latency: if self.loads > 0 { self.load_lat as f64 / self.loads as f64 } else { 0.0 },
+            stall_l1: b[0],
+            stall_l2: b[1],
+            stall_l3: b[2],
+            stall_dram: b[3],
+            stall_store: b[4],
+            stall_core: b[5],
+            bad_spec_cycles: self.bad_spec,
+        }
+    }
+}
+
+/// Top-down memory level of an access that missed `depth` of `levels`
+/// cache levels: 0 = L1, 1 = L2, 2 = L3 (or deeper cache), 3 = memory.
+#[inline]
+pub(crate) fn mem_level(depth: u8, levels: u8) -> usize {
+    if depth >= levels.max(1) {
+        3
+    } else {
+        (depth as usize).min(2)
+    }
+}
+
+/// How many cache levels a core's demand access missed: the memory
+/// system's demand-miss total ([`MemSystem::demand_misses`]) sampled before
+/// the access, compared afterwards. Every level misses an access at most
+/// once, and prefetches and write-backs are not demand misses, so the
+/// difference is the depth (0 = L1 hit, `levels` = served by memory),
+/// whichever L3 slice or crossbar path served the access.
+#[derive(Clone, Copy)]
+pub(crate) struct MissProbe {
+    levels: u8,
+    before: u64,
+}
+
+impl MissProbe {
+    #[inline]
+    pub(crate) fn new(mem: &MemSystem, first: usize) -> Self {
+        let mut levels = 0u8;
+        let mut n = Some(first);
+        while let Some(i) = n {
+            if levels == 8 || i >= mem.caches.len() {
+                break;
+            }
+            levels += 1;
+            n = mem.caches[i].next;
+        }
+        MissProbe { levels, before: mem.demand_misses }
+    }
+
+    /// Levels that missed since `new`, counted from the first.
+    #[inline]
+    pub(crate) fn depth(&self, mem: &MemSystem) -> u8 {
+        self.depth_since(mem, self.before)
+    }
+
+    /// The memory system's demand-miss total now (for
+    /// [`MissProbe::depth_since`]), so that one probe serves every access.
+    #[inline]
+    pub(crate) fn snapshot(&self, mem: &MemSystem) -> u64 {
+        mem.demand_misses
+    }
+
+    /// Levels that missed since `before` was taken.
+    #[inline]
+    pub(crate) fn depth_since(&self, mem: &MemSystem, before: u64) -> u8 {
+        (mem.demand_misses - before).min(self.levels as u64) as u8
+    }
+
+    /// Cache levels on the path (a depth equal to this means memory).
+    #[inline]
+    pub(crate) fn levels(&self) -> u8 {
+        self.levels
     }
 }
 

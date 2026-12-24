@@ -13,8 +13,14 @@ ooo.*                               out-of-order core       (used when model = "
 inorder.*                           in-order core           (used when model = "inorder")
 bpred.*                             branch prediction       (both models)
 mem.perfect, mem.l1i, mem.l1d,      memory system
-mem.l2, mem.l3, mem.dram
-sim.*                               stop conditions, warm-up, instrumentation, sampling
+mem.l2, mem.l3, mem.dram,
+mem.phys_alloc
+mem.coherence, mem.noc              coherence directory, interconnect and L3 slices
+sim.*                               stop conditions, warm-up, instrumentation, sampling,
+                                    multithreaded processes
+gpu.preset, gpu.set                 a GPU driven by the program (heterogeneous mode)
+energy.*                            energy and power model
+vector.*                            RISC-V vector unit: VLEN and datapath width
 ```
 
 Every parameter has a **dotted path**, such as `ooo.rob_size`, `mem.l1d.mshrs` or `sim.sampling.unit_insts`. The same paths work everywhere:
@@ -38,10 +44,10 @@ simpipe config ooo-medium --toml      # or without --toml for JSON
 | Preset | Description |
 |---|---|
 | `inorder-scalar` | Scalar in-order pipeline, 4 execute stages, bimodal predictor (classic 5-stage RISC) |
-| `inorder-dual` | Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class) |
+| `inorder-dual` | Dual-issue in-order core with gshare (embedded application class) |
 | `simpipe-mt` | Original simpipe: 4-thread fine-grained MT in-order barrel, EVENT policy, no prediction |
 | `ooo-small` | 2-wide out-of-order, 64-entry ROB (efficiency core class) |
-| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class); the default |
+| `ooo-medium` | 4-wide out-of-order, 192-entry ROB, TAGE (mobile performance class); the default |
 | `ooo-large` | 8-wide fetch, 6-wide rename, 512-entry ROB (modern big-core class) |
 | `ideal` | Very wide OoO with perfect caches and predictor (limit studies) |
 
@@ -135,10 +141,47 @@ The engine checks every configuration before it runs and reports all problems at
 - **Out-of-order core:** every width (`fetch_width`, `rename_width`, `issue_width`, `commit_width`), queue (`iq_size`, `lq_size`, `sq_size`, `store_buffer`), `store_drain_width` and `max_taken_per_cycle` is at least 1; `fetch_buffer >= fetch_width`; `rob_size >= rename_width`; `fetch_block_bytes` is a power of two of at least 4; `int_phys_regs` and `fp_phys_regs` exceed 32 (the architectural registers must fit).
 - **In-order core:** `threads` is 1 to 256; `fetch_width`, `issue_width`, `execute_stages` and `store_buffer` are at least 1; `fetch_queue >= fetch_width`.
 - **Functional units** (`ooo.fus`, `inorder.fus`): at least one pool, each with `count >= 1`, at least one op class, and latencies of at least 1.
-- **Branch predictor:** `table_bits` 1 to 24, `history_bits` 1 to 63, `indirect_bits` 2 to 20, `tage_tables` 1 to 16, `tage_table_bits` 1 to 24, `tage_tag_bits` 4 to 16, `btb_assoc` 1 to 64, `ras_entries` 1 to 65536, and `btb_entries >= btb_assoc`.
-- **Caches** (every level present): `size_kb`, `assoc`, `mshrs` and `ports` at least 1; `line_bytes` a power of two of at least 4; at least one set (`size_kb x 1024 >= assoc x line_bytes`); a next-line prefetcher `degree` of at least 1, a stride prefetcher `degree` of 1 to 8 and `table` of at least 1.
-- **DRAM:** `channels`, `banks`, `t_ccd` and `write_queue` at least 1; `bytes_per_cycle >= 1`; `interleave_bytes` a power of two of at least 64; `row_bytes` a power of two no smaller than `interleave_bytes`; `t_refi` either 0 (no refresh) or larger than `t_rfc + t_ras + t_rp + t_rcd`.
+- **Branch predictor:** `table_bits` 1 to 24, `history_bits` 1 to 63, `indirect_bits` 2 to 20, `tage_tables` 1 to 16, `tage_table_bits` 1 to 24, `tage_tag_bits` 4 to 16, `btb_assoc` 1 to 64, `ras_entries` 1 to 65536, and `btb_entries >= btb_assoc`; `perceptron_tables` 1 to 32, `perceptron_table_bits` 4 to 16, `perceptron_history` 1 to 256 and between `perceptron_tables` and 16 times it; `loop_bits` 1 to 12, `sc_tables` 1 to 8, `sc_table_bits` 4 to 16; `ittage_tables` 1 to 16, `ittage_table_bits` 4 to 20, `ittage_tag_bits` 4 to 16, `ittage_max_history` 8 to 4096. `kind` and `indirect_kind` must name a registered predictor.
+- **Caches** (every level present): `size_kb`, `assoc`, `mshrs` and `ports` at least 1; `line_bytes` a power of two of at least 4; at least one set (`size_kb x 1024 >= assoc x line_bytes`); a next-line prefetcher `degree` of 1 to 64, a stride prefetcher `degree` of 1 to 8 and `table` of at least 1, a stream prefetcher `degree` of 1 to 64, `distance` of `degree` to 1024 and `streams` of 1 to 1024, a best-offset prefetcher `degree` of 1 to 8; a `replacement` policy and prefetcher `kind` that are registered; `inclusion` = `non_inclusive` on the L1 caches.
+- **DRAM:** `channels`, `banks`, `t_ccd` and `write_queue` at least 1; `bytes_per_cycle >= 1`; `interleave_bytes` a power of two of at least 64; `row_bytes` a power of two no smaller than `interleave_bytes`; `t_refi` either 0 (no refresh) or larger than `t_rfc + t_ras + t_rp + t_rcd`; `preset` a known name; `clock_ghz` 0 or in (0, 100]; `bank_groups` at least 1 and a divisor of `banks`; `t_ccd_l`, `t_rrd_l` and `t_wtr_l` either 0 or no smaller than `t_ccd`, `t_rrd` and `t_wtr`; and the bus must move at least 1/16 byte per core cycle (`bytes_per_cycle x clock_ghz / freq_ghz`). The GPU checks its `dram` the same way, against its `clock_ghz`.
 - **Sampling:** `sim.sampling.unit_insts >= 1`.
+- **Energy:** `energy.vdd` greater than 0, `energy.dynamic_scale` and `energy.static_scale` at least 0, every name in `energy.overrides` and in the `energy.table` file a parameter of the [energy table](energy.html#default-values) with a value of at least 0, and the table file readable.
+
+## DRAM technologies and clocks
+
+The DRAM timings count cycles of `mem.dram.clock_ghz`, not core cycles. The model converts each value `n` to `ceil(n x freq_ghz / clock_ghz)` core cycles, as a controller cannot issue a command before its constraint has elapsed. A DRAM access therefore keeps its time in nanoseconds when `freq_ghz` changes, and a frequency sweep shows the memory wall: at twice the clock a memory-bound program takes almost twice the cycles. The defaults count cycles of a 3 GHz reference clock, the clock of every CPU preset, so at 3 GHz they are the values of earlier versions unchanged. Set `mem.dram.clock_ghz = 0` to give the timings in core cycles that do not follow the clock (the behaviour before 0.1.4).
+
+`mem.dram.preset` loads a DRAM technology. The presets follow the JEDEC speed bins and give their timings in clock cycles of the device (nCK), so `t_cas = 40` with `clock_ghz = 2.4` is the CL40 of DDR5-4800:
+
+| Preset | Device | Clock | CL / tRCD / tRP (nCK) | Banks | Channels x peak |
+|---|---|---|---|---|---|
+| `ddr4-3200` | DDR4-3200AA, 64-bit channel of x8 8 Gb devices | 1.6 GHz | 22 / 22 / 22 | 4 groups x 4 | 1 x 25.6 GB/s |
+| `ddr5-4800` | DDR5-4800B, one module of two 32-bit subchannels | 2.4 GHz | 40 / 39 / 39 | 8 groups x 4 | 2 x 19.2 GB/s |
+| `ddr5-6400` | DDR5-6400B, one module of two 32-bit subchannels | 3.2 GHz | 52 / 52 / 52 | 8 groups x 4 | 2 x 25.6 GB/s |
+| `lpddr5-6400` | LPDDR5-6400 bank-group mode, a 64-bit package of four 16-bit channels | 0.8 GHz (CK) | 17 / 15 / 15 | 4 groups x 4 | 4 x 12.8 GB/s |
+| `hbm2e` | HBM2E 3.2 Gb/s, one stack of 16 pseudo-channels | 1.6 GHz | 23 / 23 / 23 | 4 groups x 4 | 16 x 25.6 GB/s |
+
+A preset sets the device keys: `clock_ghz`, every `t_*` timing, `banks`, `bank_groups`, `row_bytes`, `bytes_per_cycle` and `channels`. It keeps the controller keys (`mapping`, `interleave_bytes`, `write_queue`, `scheduler`, `frfcfs_cap`, `page_policy`) and rescales `overhead` and `page_timeout` to its clock, so that they keep their time in nanoseconds. The rules, in order:
+
+1. The configuration preset (`-p`, or `preset` in a file) gives every key.
+2. Setting `mem.dram.preset` loads the DRAM technology into the device keys.
+3. Keys set after it on the command line, or beside it in a file or table, override single values, in cycles of the preset's clock: `-s mem.dram.preset=ddr5-4800 -s mem.dram.t_cas=46` is DDR5-4800 with CL46. The `preset` key then stays as a label.
+4. When the simulation is built, every timing is converted to core cycles with `freq_ghz` (the GPU uses its `clock_ghz`).
+
+```shell
+simpipe run prog -s mem.dram.preset=ddr5-6400
+simpipe run prog -s mem.dram.preset=hbm2e -s mem.dram.channels=8
+simpipe run prog -s freq_ghz=4.5                      # DRAM costs 1.5x the cycles of 3 GHz
+simpipe gpu kernel.simt -s dram.preset=hbm2e -s clock_ghz=1.8
+```
+
+In Python, `cfg.set("mem.dram.preset", "ddr5-4800")` loads the preset the same way, and `simpipe.dram_presets()` lists them. In the GUI, choose the technology in the DRAM section of the configuration editor.
+
+With `bank_groups > 1` the controller applies the same-group spacings: column commands to the same bank group are `t_ccd_l` apart, activates `t_rrd_l`, and a read waits `t_wtr_l` after write data of its own group; across groups `t_ccd`, `t_rrd` and `t_wtr` apply. Consecutive `interleave_bytes` chunks of a channel rotate through the bank groups, so a sequential stream alternates groups. With one bank group the controller is the one of earlier versions. Ranks are not modelled: a channel's banks behave as one rank.
+
+Refresh is all-bank (REFab) per channel, staggered across the channels, with the preset's tREFI and tRFC. DDR5, LPDDR5 and HBM also define per-bank refresh, which a controller can use to hide most of it; the model does not, so a preset with many channels (`hbm2e` has 16) pays more for refresh than such a controller would: a stream that touches every channel meets a refresh in one of them every tREFI / channels. Set `t_refi = 0` to see that cost. The `timeout` page policy keeps its 160 ns: with many channels and bank groups a slow stream comes back to a row later, so it finds fewer rows still open than on single-channel DDR4.
+
+The GPU's DRAM works the same way. Its presets count the DRAM timings in cycles of 1.4 GHz (`dram.clock_ghz = 1.4`), the GPU clock `clock_ghz` defaults to 1.4, and a GPU configuration written before 0.1.4 keeps that meaning.
 
 ## Parameter reference
 

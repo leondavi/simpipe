@@ -1,6 +1,6 @@
 //! GPU configuration and presets.
 
-use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement, WriteMiss};
+use crate::mem::{CacheConfig, DramConfig, Prefetcher, Replacement, WriteMiss, XbarConfig};
 use crate::types::{SimError, SimResult};
 use serde::{Deserialize, Serialize};
 
@@ -23,10 +23,10 @@ pub enum SchedPolicy {
 #[serde(rename_all = "snake_case")]
 pub enum ExecModel {
     /// Lockstep warps: one PC per warp, divergence handled by a SIMT
-    /// reconvergence stack (pre-Volta style).
+    /// reconvergence stack (the classic SIMT scheme).
     #[default]
     Simt,
-    /// Independent thread scheduling (Volta style): per-thread PCs and
+    /// Independent thread scheduling: per-thread PCs and
     /// convergence barriers at the reconvergence points; the scheduler picks
     /// one PC group of a warp per issue.
     Its,
@@ -134,6 +134,50 @@ impl Default for PipeConfig {
     }
 }
 
+/// The matrix unit of a CU (one per scheduler partition by default): it
+/// executes `tmac`, an SG-wide tile multiply-accumulate. A tile of M x N x K
+/// multiply-accumulates occupies a unit for `ceil(M*N*K / rate)` cycles,
+/// where the rate is `macs_per_cycle` for f16/bf16 inputs and
+/// `int8_macs_per_cycle` for 8-bit inputs; the result D is ready `latency`
+/// cycles after that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatrixConfig {
+    /// Matrix units per CU, partitioned among the schedulers like the other
+    /// pipelines (0 = none: kernels that use `tmac` are rejected).
+    pub units: u32,
+    /// f16 / bf16 multiply-accumulates per cycle per unit.
+    pub macs_per_cycle: u32,
+    /// 8-bit integer multiply-accumulates per cycle per unit.
+    pub int8_macs_per_cycle: u32,
+    /// Cycles from the end of the unit's occupancy to the result.
+    pub latency: u32,
+}
+
+impl Default for MatrixConfig {
+    fn default() -> Self {
+        MatrixConfig { units: 2, macs_per_cycle: 128, int8_macs_per_cycle: 256, latency: 8 }
+    }
+}
+
+/// When global stores become visible to other CUs, and whether loads can
+/// return stale L1 data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryModel {
+    /// Every global access takes effect in memory when it issues: all CUs
+    /// see one memory and the L1s never hold stale data.
+    #[default]
+    Coherent,
+    /// A store becomes visible to other CUs when it reaches the L2 (when
+    /// the L2 has accepted it); its own CU sees it at once. A load that
+    /// hits in the L1 returns the data the L1 filled the line with, which
+    /// can be stale. `membar` (or `ld.acquire`) invalidates the CU's L1,
+    /// `st.release` and `membar` wait for the SG's earlier accesses, and
+    /// `ld.global.cg` reads at the L2.
+    Relaxed,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GpuConfig {
@@ -173,9 +217,9 @@ pub struct GpuConfig {
     /// Lanes of a warp on the same address take one pass each; with
     /// `atomic_unit = sector`, warps on the same sector also take turns. A
     /// global atomic therefore costs `L2 latency + passes x this`, and one
-    /// contended address sustains one atomic per this many cycles. (Kepler
-    /// reached one same-address atomic per clock, Fermi about one per nine;
-    /// the default sits between them.) Shared-memory atomics serialize in
+    /// contended address sustains one atomic per this many cycles. (Published
+    /// GPU generations range from one same-address atomic per clock to about
+    /// one per nine; the default sits between them.) Shared-memory atomics serialize in
     /// the bank array at the same rate.
     pub atomic_serialize_cycles: u32,
     /// Granularity of the L2 atomic serialization points (default `sector`).
@@ -196,7 +240,17 @@ pub struct GpuConfig {
     pub kernel_launch_latency: u32,
     pub l1: CacheConfig,
     pub l2: CacheConfig,
+    /// Device DRAM. Its timings count cycles of `dram.clock_ghz` and are
+    /// converted to GPU cycles with `clock_ghz`. A configuration written
+    /// before the DRAM had a clock counts them in cycles of the 1.4 GHz clock
+    /// the GPU presets were derived for.
+    #[serde(deserialize_with = "gpu_dram")]
     pub dram: DramConfig,
+    /// GPU core clock in GHz (default 1.4): the one GPU clock. It converts
+    /// cycles to seconds (energy and power, the roofline's GOP/s and GB/s)
+    /// and the DRAM timings (given at `dram.clock_ghz`) to GPU cycles: at a
+    /// higher clock a DRAM access costs more GPU cycles and the same time.
+    pub clock_ghz: f64,
     /// Keep the contents of the caches (and the DRAM open rows) from one
     /// launch to the next on the same `Gpu`, as on real hardware when
     /// kernels run back to back (default false: every launch starts with
@@ -215,6 +269,46 @@ pub struct GpuConfig {
     pub exec_model: ExecModel,
     pub its: ItsConfig,
     pub mimd: MimdConfig,
+    /// The matrix unit (`tmac`).
+    pub matrix: MatrixConfig,
+    /// Global memory model: `coherent` (default) or `relaxed`.
+    pub memory_model: MemoryModel,
+    /// Energy and power model (`energy.*`).
+    pub energy: crate::energy::EnergyConfig,
+    /// Address-interleaved L2 slices (default 1: one L2). `l2.size_kb`,
+    /// `l2.ports` and `l2.mshrs` are totals, divided evenly among the
+    /// slices; every slice has its own ports, MSHRs and sets. Slice `s`
+    /// holds the addresses with `(addr / xbar.interleave_bytes) mod
+    /// l2_slices = s`.
+    pub l2_slices: u32,
+    /// Crossbar between the CUs' L1s and the L2 slices (default ideal: no
+    /// latency, unlimited bandwidth, so it has no timing effect).
+    pub xbar: XbarConfig,
+    /// Link between the host and the device, used by timed buffer copies
+    /// (`gpu::stream`).
+    pub host_link: HostLinkConfig,
+}
+
+/// The host-device link of timed copies (see `gpu::stream`): a copy of `b`
+/// bytes occupies its direction of the link for `ceil(b / bytes_per_cycle)`
+/// cycles and completes `latency` cycles after its last byte was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostLinkConfig {
+    /// Fixed cost of every copy in cycles (setup and the flight time).
+    pub latency: u32,
+    /// Bytes per cycle in each direction.
+    pub bytes_per_cycle: f64,
+    /// Uploads and downloads use separate directions of the link and can
+    /// overlap (true), or share one (false).
+    pub full_duplex: bool,
+}
+
+impl Default for HostLinkConfig {
+    fn default() -> Self {
+        // About 16 GB/s and 1 us at 1.4 GHz.
+        HostLinkConfig { latency: 1400, bytes_per_cycle: 11.4, full_duplex: true }
+    }
 }
 
 impl Default for GpuConfig {
@@ -239,6 +333,7 @@ fn l1(kb: u32, lat: u32, mshrs: u32) -> CacheConfig {
         // GPU L1s are write-through / no-write-allocate.
         write_miss: WriteMiss::NoAllocate,
         prefetch_throttle: true,
+        ..CacheConfig::default()
     }
 }
 
@@ -256,13 +351,30 @@ fn l2(kb: u32, lat: u32, mshrs: u32, ports: u32) -> CacheConfig {
         // Byte-masked write-back L2: stores allocate without fetching.
         write_miss: WriteMiss::Validate,
         prefetch_throttle: true,
+        ..CacheConfig::default()
     }
 }
 
-/// GDDR-like DRAM timing in GPU core cycles (~1.4 GHz). `bytes_per_cycle`
+/// Clock of the GPU presets, and of the DRAM timings of a GPU
+/// configuration that does not give `dram.clock_ghz`.
+pub const GPU_CLOCK_GHZ: f64 = 1.4;
+
+/// The GPU's DRAM: as [`DramConfig`], with a missing `clock_ghz` taken as
+/// [`GPU_CLOCK_GHZ`] (the cycles the GPU DRAM values were written in), not
+/// the 3 GHz of the CPU default.
+fn gpu_dram<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DramConfig, D::Error> {
+    let mut v = serde_json::Value::deserialize(d)?;
+    if let Some(o) = v.as_object_mut() {
+        o.entry("clock_ghz").or_insert(serde_json::json!(GPU_CLOCK_GHZ));
+    }
+    serde_json::from_value(v).map_err(serde::de::Error::custom)
+}
+
+/// GDDR-like DRAM timing in GPU core cycles (1.4 GHz). `bytes_per_cycle`
 /// is per channel.
 fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramConfig {
     DramConfig {
+        clock_ghz: GPU_CLOCK_GHZ,
         t_cas: 40,
         t_rcd: 40,
         t_rp: 40,
@@ -325,6 +437,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         l2: l2(512, 120, 256, 4),
         // 4 channels x 16 B/cycle = 64 B/cycle peak.
         dram: gddr(4, 16.0, 16, 80),
+        clock_ghz: GPU_CLOCK_GHZ,
         warm_caches: false,
         timeline_interval: 0,
         max_cycles: 0,
@@ -332,6 +445,12 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         exec_model: ExecModel::Simt,
         its: ItsConfig::default(),
         mimd: MimdConfig::default(),
+        l2_slices: 1,
+        xbar: XbarConfig::default(),
+        host_link: HostLinkConfig::default(),
+        matrix: MatrixConfig::default(),
+        memory_model: MemoryModel::Coherent,
+        energy: crate::energy::EnergyConfig::default(),
     };
     Some(match name {
         "edu-tiny" => GpuConfig {
@@ -346,6 +465,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
             alu: PipeConfig { units: 1, lanes: 8, latency: 4 },
             sfu: PipeConfig { units: 1, lanes: 2, latency: 16 },
             ldst: PipeConfig { units: 1, lanes: 8, latency: 1 },
+            matrix: MatrixConfig { units: 1, macs_per_cycle: 64, int8_macs_per_cycle: 128, latency: 8 },
             shared_banks: 8,
             l1: l1(8, 20, 8),
             l2: l2(64, 80, 16, 1),
@@ -363,6 +483,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
             alu: PipeConfig { units: 4, lanes: 16, latency: 4 },
             sfu: PipeConfig { units: 4, lanes: 4, latency: 16 },
             ldst: PipeConfig { units: 4, lanes: 8, latency: 1 },
+            matrix: MatrixConfig { units: 4, macs_per_cycle: 256, int8_macs_per_cycle: 512, latency: 8 },
             l1: l1(128, 28, 64),
             l2: l2(4096, 160, 1024, 16),
             // 8 channels x 36 B/cycle ~ 290 B/cycle (~400 GB/s at 1.4 GHz).
@@ -379,6 +500,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
             alu: PipeConfig { units: 4, lanes: 16, latency: 4 },
             sfu: PipeConfig { units: 4, lanes: 4, latency: 16 },
             ldst: PipeConfig { units: 4, lanes: 8, latency: 1 },
+            matrix: MatrixConfig { units: 4, macs_per_cycle: 256, int8_macs_per_cycle: 512, latency: 8 },
             l1: l1(192, 30, 128),
             l2: l2(40 * 1024, 200, 4096, 64),
             // 32 channels x 34 B/cycle ~ 1.1 KB/cycle (~1.5 TB/s at 1.4 GHz).
@@ -420,14 +542,63 @@ impl GpuConfig {
         if !self.l1.line_bytes.is_power_of_two() || self.l1.line_bytes < self.sector_bytes {
             return e("l1.line_bytes must be a power of two >= sector_bytes");
         }
+        let m = &self.matrix;
+        if m.units > 4096 || (m.units > 0 && (m.macs_per_cycle == 0 || m.int8_macs_per_cycle == 0)) {
+            return e("matrix: at most 4096 units, and macs_per_cycle and int8_macs_per_cycle must be > 0");
+        }
+        let mut errs = Vec::new();
+        for (k, c) in [("l1", &self.l1), ("l2", &self.l2)] {
+            crate::config::check_cache(&format!("gpu: {k}"), c, &mut errs);
+            if c.inclusion != crate::mem::Inclusion::NonInclusive {
+                errs.push(format!("gpu: {k}.inclusion must be non_inclusive (the GPU L1s are write-through)"));
+            }
+        }
+        crate::energy::check("gpu: energy", &self.energy, &crate::energy::gpu_params(self), &mut errs);
+        if !errs.is_empty() {
+            return Err(SimError::Config(errs.join("; ")));
+        }
         if self.exec_model == ExecModel::Its && self.its.yield_backedges == 0 {
             return e("its.yield_backedges must be > 0");
+        }
+        if self.l2_slices == 0 || self.l2_slices > 1024 {
+            return e("l2_slices must be in 1..=1024");
+        }
+        if self.l2_slices > 1 {
+            let s = self.l2_slices;
+            if self.l2.ports < s || self.l2.mshrs < s {
+                return e("l2.ports and l2.mshrs are totals over the slices: each must be at least l2_slices");
+            }
+            if (self.l2.size_kb as u64) * 1024 / (s as u64) < (self.l2.line_bytes.max(1) * self.l2.assoc.max(1)) as u64
+            {
+                return e("l2.size_kb is too small for l2_slices slices (each needs at least one set)");
+            }
+        }
+        if self.xbar.interleave_bytes == 0
+            || !self.xbar.interleave_bytes.is_power_of_two()
+            || self.xbar.interleave_bytes < self.l2.line_bytes
+        {
+            return e("xbar.interleave_bytes must be a power of two of at least l2.line_bytes");
+        }
+        if self.xbar.port_bytes > u16::MAX as u32 {
+            return e("xbar.port_bytes must be at most 65535");
+        }
+        if !(self.host_link.bytes_per_cycle > 0.0 && self.host_link.bytes_per_cycle.is_finite()) {
+            return e("host_link.bytes_per_cycle must be a positive number");
         }
         if self.exec_model == ExecModel::Mimd {
             let (cores, tpc) = self.mimd_shape();
             if cores > 4096 || cores as u64 * tpc as u64 > 1 << 16 {
                 return e("mimd: at most 4096 cores and 65536 thread contexts per CU");
             }
+        }
+        if !(self.clock_ghz.is_finite() && self.clock_ghz > 0.0) {
+            return e(&format!("clock_ghz must be > 0 (got {})", self.clock_ghz));
+        }
+        let mut errs = Vec::new();
+        crate::config::check_dram("dram", &self.dram, &mut errs);
+        crate::config::check_dram_clock("dram", &self.dram, "clock_ghz", self.clock_ghz, &mut errs);
+        if !errs.is_empty() {
+            return e(&errs.join("; "));
         }
         Ok(())
     }
@@ -470,5 +641,40 @@ impl GpuConfig {
             ldst: scalar(self.ldst),
             ..self.clone()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_dram_counts_cycles_of_its_clock() {
+        for p in PRESETS {
+            let c = preset(p).unwrap();
+            c.validate().unwrap();
+            // At the preset clock the DRAM keys are GPU cycles unchanged.
+            assert_eq!(c.dram.at_clock(c.clock_ghz), DramConfig { clock_ghz: 0.0, ..c.dram.clone() }, "{p}");
+            assert_eq!(c.dram.at_clock(2.0 * c.clock_ghz).t_cas, 2 * c.dram.t_cas, "{p}");
+        }
+        // A configuration written before the DRAM had a clock: its DRAM keys
+        // are cycles of 1.4 GHz, not of the CPU default's 3 GHz.
+        let mut old = serde_json::to_value(preset("research-medium").unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("clock_ghz");
+        old["dram"].as_object_mut().unwrap().remove("clock_ghz");
+        let back: GpuConfig = serde_json::from_value(old).unwrap();
+        assert_eq!(back, preset("research-medium").unwrap());
+        // `dram.preset` loads a technology, as for the CPU.
+        let mut v = serde_json::to_value(preset("edu-small").unwrap()).unwrap();
+        v["dram"]["preset"] = serde_json::json!("hbm2e");
+        crate::mem::dram_presets::after_set(&mut v, "dram.preset").unwrap();
+        let c: GpuConfig = serde_json::from_value(v).unwrap();
+        assert_eq!((c.dram.channels, c.dram.clock_ghz, c.dram.preset.as_str()), (16, 1.6, "hbm2e"));
+        // The GPU's own 80-cycle overhead keeps its time at the new clock.
+        assert_eq!(c.dram.overhead, (80.0f64 * 1.6 / 1.4).round() as u32);
+        c.validate().unwrap();
+        let bad = GpuConfig { dram: DramConfig { bank_groups: 5, ..c.dram.clone() }, ..c.clone() };
+        assert!(bad.validate().unwrap_err().to_string().contains("dram.bank_groups"));
+        assert!(GpuConfig { clock_ghz: 0.0, ..c }.validate().is_err());
     }
 }

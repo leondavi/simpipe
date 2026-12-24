@@ -1,13 +1,23 @@
-//! RISC-V RV64GC (+Zba/Zbb/Zicond) functional frontend with Linux user-mode
-//! emulation.
+//! RISC-V RV64GCV (+Zba/Zbb/Zbs/Zbc/Zicond/Zfh/Zicbom/Zicboz/Zicbop/
+//! Zihintpause/Zcb/Zvfh) functional frontend with Linux user-mode emulation.
 
 pub mod asm;
+mod ckpt;
 pub mod decode;
 pub mod disasm;
 pub mod fpu;
+mod hwprobe;
+mod spec;
+mod valu;
+mod vasm;
+pub mod vector;
+pub mod vtable;
+pub mod vuops;
 
 use decode::{decode, Inst, Op, RegFile};
-use fpu::{Fmt, CNAN32, CNAN64, FLAG_NV};
+use fpu::{Fmt, CNAN16, CNAN32, CNAN64, FLAG_NV};
+use vector::VState;
+use vuops::{VAccess, VPlan, VTiming};
 
 use crate::isa::{Frontend, RegValue};
 use crate::loader::LoadedImage;
@@ -26,6 +36,21 @@ pub const FABI_NAMES: [&str; 32] = [
 
 /// Unified-arch-register index of FP register `f`.
 pub const FREG_BASE: u16 = 32;
+pub use vector::VREG_BASE;
+
+/// misa: RV64 with I, M, A, F, D, C, V and B (Zba + Zbb + Zbs).
+pub const MISA: u64 = (2u64 << 62) | letters(b"abcdfimv");
+
+/// One bit per extension letter (bit 0 = 'a').
+const fn letters(s: &[u8]) -> u64 {
+    let mut m = 0;
+    let mut k = 0;
+    while k < s.len() {
+        m |= 1 << (s[k] - b'a');
+        k += 1;
+    }
+    m
+}
 
 const DCACHE_BITS: u32 = 14;
 const DCACHE_SIZE: usize = 1 << DCACHE_BITS;
@@ -53,8 +78,12 @@ const EMPTY_DENTRY: DEntry = DEntry {
 pub fn op_class(op: Op) -> OpClass {
     use Op::*;
     match op {
-        Illegal => OpClass::Nop,
-        MUL | MULH | MULHSU | MULHU | MULW => OpClass::IntMul,
+        Illegal | PAUSE => OpClass::Nop,
+        MUL | MULH | MULHSU | MULHU | MULW | CLMUL | CLMULR | CLMULH => OpClass::IntMul,
+        CBO_ZERO => OpClass::Store,
+        // Data prefetches start an L1D fill; prefetch.i (instruction side) is
+        // not modelled and executes as address generation only.
+        PREFETCH_R | PREFETCH_W => OpClass::Prefetch,
         DIV | DIVU | REM | REMU | DIVW | DIVUW | REMW | REMUW => OpClass::IntDiv,
         o if o.is_amo() => OpClass::Atomic,
         SC_W | SC_D => OpClass::Atomic,
@@ -62,11 +91,15 @@ pub fn op_class(op: Op) -> OpClass {
         o if o.is_store() => OpClass::Store,
         BEQ | BNE | BLT | BGE | BLTU | BGEU => OpClass::Branch,
         JAL | JALR => OpClass::Jump,
-        FADD_S | FSUB_S | FADD_D | FSUB_D => OpClass::FpAdd,
-        FMUL_S | FMUL_D => OpClass::FpMul,
-        FMADD_S | FMSUB_S | FNMSUB_S | FNMADD_S | FMADD_D | FMSUB_D | FNMSUB_D | FNMADD_D => OpClass::FpFma,
-        FDIV_S | FDIV_D => OpClass::FpDiv,
-        FSQRT_S | FSQRT_D => OpClass::FpSqrt,
+        FADD_S | FSUB_S | FADD_D | FSUB_D | FADD_H | FSUB_H => OpClass::FpAdd,
+        FMUL_S | FMUL_D | FMUL_H => OpClass::FpMul,
+        FMADD_S | FMSUB_S | FNMSUB_S | FNMADD_S | FMADD_D | FMSUB_D | FNMSUB_D | FNMADD_D | FMADD_H | FMSUB_H
+        | FNMSUB_H | FNMADD_H => OpClass::FpFma,
+        FDIV_S | FDIV_D | FDIV_H => OpClass::FpDiv,
+        FSQRT_S | FSQRT_D | FSQRT_H => OpClass::FpSqrt,
+        FCVT_S_H | FCVT_H_S | FCVT_D_H | FCVT_H_D | FCVT_W_H | FCVT_WU_H | FCVT_L_H | FCVT_LU_H | FCVT_H_W
+        | FCVT_H_WU | FCVT_H_L | FCVT_H_LU | FMV_X_H | FMV_H_X => OpClass::FpCvt,
+        FSGNJ_H | FSGNJN_H | FSGNJX_H | FMIN_H | FMAX_H | FEQ_H | FLT_H | FLE_H | FCLASS_H => OpClass::FpMisc,
         FCVT_W_S | FCVT_WU_S | FCVT_L_S | FCVT_LU_S | FCVT_S_W | FCVT_S_WU | FCVT_S_L | FCVT_S_LU | FCVT_S_D
         | FCVT_D_S | FCVT_W_D | FCVT_WU_D | FCVT_L_D | FCVT_LU_D | FCVT_D_W | FCVT_D_WU | FCVT_D_L | FCVT_D_LU
         | FMV_X_W | FMV_W_X | FMV_X_D | FMV_D_X => OpClass::FpCvt,
@@ -85,6 +118,17 @@ fn reg_of(file: RegFile, r: u8) -> ArchReg {
         RegFile::X => r as ArchReg,
         RegFile::F => FREG_BASE + r as ArchReg,
     }
+}
+
+/// Carry-less product of two 64-bit values (Zbc).
+fn clmul(a: u64, b: u64) -> u128 {
+    let mut r = 0u128;
+    for k in 0..64 {
+        if (b >> k) & 1 != 0 {
+            r ^= (a as u128) << k;
+        }
+    }
+    r
 }
 
 fn make_entry(pc: u64, inst: Inst) -> DEntry {
@@ -159,6 +203,19 @@ fn unbox32(v: u64) -> f32 {
 #[inline]
 fn box32_bits(b: u32) -> u64 {
     0xffff_ffff_0000_0000 | b as u64
+}
+/// Half-precision bits of a NaN-boxed register (canonical NaN otherwise).
+#[inline]
+fn unbox16(v: u64) -> u64 {
+    if v >> 16 == 0xffff_ffff_ffff {
+        v & 0xffff
+    } else {
+        CNAN16 as u64
+    }
+}
+#[inline]
+fn box16_bits(b: u64) -> u64 {
+    0xffff_ffff_ffff_0000 | (b & 0xffff)
 }
 #[inline]
 fn f64r(v: u64) -> f64 {
@@ -263,16 +320,21 @@ fn fminmax32(a: f32, b: f32, is_max: bool) -> (u64, u32) {
 
 // ----------------------------------------------------------------- frontend
 
+#[derive(Clone)]
 pub struct RiscvFrontend {
     pub x: [u64; 32],
     pub f: [u64; 32],
     pub pc: u64,
     pub fcsr: u32,
-    pub mem: GuestMemory,
-    pub env: LinuxEnv,
+    /// Boxed so that the threads of a process can swap the shared memory
+    /// and environment in cheaply (see [`crate::threads`]).
+    pub mem: Box<GuestMemory>,
+    pub env: Box<LinuxEnv>,
     instret: u64,
     exit: Option<i64>,
     reservation: Option<u64>,
+    /// The last store-conditional failed (it wrote nothing).
+    sc_failed: bool,
     tohost: Option<u64>,
     dcache: Box<[DEntry]>,
     /// Address range covering every decoded instruction, so that stores into
@@ -283,6 +345,17 @@ pub struct RiscvFrontend {
     hart_id: u64,
     /// Address of a failed instruction fetch (unmapped memory).
     fetch_fault: Option<u64>,
+    /// Architectural state saved while a wrong path executes (see `spec.rs`).
+    spec_saved: Option<Box<RiscvFrontend>>,
+    /// Vector registers and CSRs (part of the architectural state).
+    pub v: VState,
+    /// Timing plan of the last vector instruction and its element accesses.
+    vplan: VPlan,
+    vacc: Vec<VAccess>,
+    /// Vector datapath and cache line sizes for vector micro-ops.
+    vtiming: VTiming,
+    /// Cache-block size of the Zicbom/Zicboz/Zicbop instructions (bytes).
+    cbo_bytes: u64,
 }
 
 impl RiscvFrontend {
@@ -298,17 +371,24 @@ impl RiscvFrontend {
             f: [0; 32],
             pc: img.entry,
             fcsr: 0,
-            env: LinuxEnv::new(img.brk),
-            mem,
+            env: Box::new(LinuxEnv::new(img.brk)),
+            mem: Box::new(mem),
             instret: 0,
             exit: None,
             reservation: None,
+            sc_failed: false,
             tohost: img.tohost,
             dcache: vec![EMPTY_DENTRY; DCACHE_SIZE].into_boxed_slice(),
             code_lo: u64::MAX,
             code_hi: 0,
             hart_id: 0,
             fetch_fault: None,
+            spec_saved: None,
+            v: VState::new(vector::DEFAULT_VLEN),
+            vplan: VPlan::Nop,
+            vacc: Vec::with_capacity(64),
+            vtiming: VTiming { vlenb: vector::DEFAULT_VLEN / 8, datapath_bits: 128, line_bytes: 64 },
+            cbo_bytes: 64,
         };
         fe.x[2] = sp;
         if let Some(gp) = img.lookup("__global_pointer$") {
@@ -329,6 +409,20 @@ impl RiscvFrontend {
     /// thread index; 0 by default).
     pub fn set_hart_id(&mut self, id: u64) {
         self.hart_id = id;
+    }
+
+    /// Configure VLEN (bits), the vector datapath width (bits per beat) and
+    /// the data-cache line size (the Zicbo* block size and the granule of
+    /// vector memory micro-ops). Resets the vector state; call before running.
+    pub fn set_uarch(&mut self, p: &crate::isa::UarchParams) {
+        // A new VLEN resets the vector state (at process start it is the
+        // reset state anyway); the same VLEN keeps it, so a program restored
+        // from a checkpoint keeps its vector registers.
+        if self.v.vlenb != (p.vlen / 8) as usize {
+            self.v = VState::new(p.vlen);
+        }
+        self.vtiming = VTiming { vlenb: p.vlen / 8, datapath_bits: p.vec_datapath_bits, line_bytes: p.line_bytes };
+        self.cbo_bytes = p.line_bytes as u64;
     }
 
     /// Unimplemented syscalls seen so far: syscall number -> count.
@@ -387,18 +481,24 @@ impl RiscvFrontend {
     }
 
     /// Read a CSR; `None` for CSRs that are not implemented (illegal instruction).
-    /// cycle and time count retired instructions, like instret: the functional
-    /// model has no notion of cycles, and 1 instruction = 1 ns matches the
-    /// clock_gettime emulation.
+    /// cycle/mcycle count simulated core cycles and time counts simulated
+    /// nanoseconds (a 1 GHz timebase, the clock of clock_gettime), both from
+    /// the process's clock ([`crate::guest_time`]); instret/minstret count
+    /// retired instructions.
     fn csr_read(&self, csr: u16) -> Option<u64> {
+        if let Some(v) = self.vcsr_read(csr) {
+            return Some(v);
+        }
         Some(match csr {
             0x001 => (self.fcsr & 0x1f) as u64,
             0x002 => ((self.fcsr >> 5) & 7) as u64,
             0x003 => (self.fcsr & 0xff) as u64,
-            0xc00 | 0xc01 | 0xc02 | 0xb00 | 0xb02 => self.instret,
-            0xf11..=0xf13 => 0,             // mvendorid, marchid, mimpid
-            0xf14 => self.hart_id,          // mhartid
-            0x301 => (2u64 << 62) | 0x112d, // misa: RV64 IMAFDC
+            0xc00 | 0xb00 => self.env.clock.cycles(self.instret),
+            0xc01 => self.env.now_ns(self.instret),
+            0xc02 | 0xb02 => self.instret,
+            0xf11..=0xf13 => 0,    // mvendorid, marchid, mimpid
+            0xf14 => self.hart_id, // mhartid
+            0x301 => MISA,
             _ => return None,
         })
     }
@@ -408,7 +508,9 @@ impl RiscvFrontend {
             0x001 => self.fcsr = (self.fcsr & !0x1f) | (v as u32 & 0x1f),
             0x002 => self.fcsr = (self.fcsr & !0xe0) | ((v as u32 & 7) << 5),
             0x003 => self.fcsr = v as u32 & 0xff,
-            _ => {}
+            _ => {
+                self.vcsr_write(csr, v);
+            }
         }
     }
 
@@ -435,6 +537,32 @@ impl RiscvFrontend {
         if Some(addr) == self.tohost && v != 0 && v & 1 == 1 {
             self.exit = Some((v >> 1) as i64);
         }
+    }
+
+    /// Execute a vector instruction and append its micro-ops.
+    #[cold]
+    #[inline(never)]
+    fn step_vector(&mut self, i: &Inst, pc: u64, out: &mut Vec<MicroOp>) -> SimResult<bool> {
+        match i.op {
+            Op::VSETVLI | Op::VSETIVLI | Op::VSETVL => {
+                let vl = self.exec_vset(i);
+                if i.rd != 0 {
+                    self.x[i.rd as usize] = vl;
+                }
+            }
+            Op::VLOAD => self.exec_vmem(i, pc, false)?,
+            Op::VSTORE => self.exec_vmem(i, pc, true)?,
+            _ => self.exec_varith(i, pc)?,
+        }
+        if self.mem.has_fault() {
+            return Err(self.mem.fault_error(pc));
+        }
+        let t = MicroOp { pc, seq: self.instret, inst_bytes: i.len, ..Default::default() };
+        let acc: &[VAccess] = if matches!(self.vplan, VPlan::Mem(_)) { &self.vacc } else { &[] };
+        vuops::emit(&self.vplan, acc, self.vtiming, t, out);
+        self.pc = pc.wrapping_add(i.len as u64);
+        self.instret += 1;
+        Ok(true)
     }
 
     /// Execute one instruction. Returns (next_pc, mem_addr, taken).
@@ -534,8 +662,12 @@ impl RiscvFrontend {
             // pred/succ sets, FENCE.TSO and the aq/rl bits of atomics are ignored;
             // timing models conservatively treat each fence as a full
             // serialization point (see `make_entry`).
-            FENCE => {}
+            FENCE | PAUSE => {}
             FENCE_I => self.dcache.fill(EMPTY_DENTRY),
+            ECALL if self.x[17] == hwprobe::RISCV_HWPROBE => {
+                let a = [self.x[10], self.x[11], self.x[12], self.x[13], self.x[14]];
+                self.x[10] = self.hwprobe(a) as u64;
+            }
             ECALL => {
                 let num = self.x[17];
                 if num == crate::syscall::nr::RISCV_FLUSH_ICACHE {
@@ -605,13 +737,15 @@ impl RiscvFrontend {
             }
             SC_W | SC_D => {
                 addr = rs1;
-                if self.reservation == Some(addr) {
+                let ok = self.reservation == Some(addr);
+                if ok {
                     let size = i.op.mem_size();
                     self.store(addr, size, rs2);
                     wr!(0);
                 } else {
                     wr!(1);
                 }
+                self.sc_failed = !ok;
                 self.reservation = None;
             }
             op if op.is_amo() => {
@@ -679,6 +813,40 @@ impl RiscvFrontend {
             REV8 => wr!(rs1.swap_bytes()),
             CZERO_EQZ => wr!(if rs2 == 0 { 0 } else { rs1 }),
             CZERO_NEZ => wr!(if rs2 != 0 { 0 } else { rs1 }),
+            // ---------------- Zbs
+            BCLR => wr!(rs1 & !(1u64 << (rs2 & 63))),
+            BCLRI => wr!(rs1 & !(1u64 << (imm & 63))),
+            BEXT => wr!((rs1 >> (rs2 & 63)) & 1),
+            BEXTI => wr!((rs1 >> (imm & 63)) & 1),
+            BINV => wr!(rs1 ^ (1u64 << (rs2 & 63))),
+            BINVI => wr!(rs1 ^ (1u64 << (imm & 63))),
+            BSET => wr!(rs1 | (1u64 << (rs2 & 63))),
+            BSETI => wr!(rs1 | (1u64 << (imm & 63))),
+            // ---------------- Zbc
+            CLMUL => wr!(clmul(rs1, rs2) as u64),
+            CLMULH => wr!((clmul(rs1, rs2) >> 64) as u64),
+            CLMULR => wr!((clmul(rs1, rs2) >> 63) as u64),
+            // ---------------- Zicbom / Zicboz / Zicbop
+            CBO_ZERO => {
+                addr = rs1 & !(self.cbo_bytes - 1);
+                for k in (0..self.cbo_bytes).step_by(8) {
+                    self.store(addr + k, (self.cbo_bytes - k).min(8) as u8, 0);
+                }
+            }
+            // The functional memory is coherent and holds no cached copies:
+            // clean, flush and invalidate (performed as flush) change nothing.
+            CBO_CLEAN | CBO_FLUSH | CBO_INVAL => addr = rs1,
+            PREFETCH_I | PREFETCH_R | PREFETCH_W => addr = rs1.wrapping_add(imm as u64),
+            // ---------------- Zfh loads/stores
+            FLH => {
+                addr = rs1.wrapping_add(imm as u64);
+                self.f[rd] = box16_bits(self.mem.read_u16(addr) as u64);
+            }
+            FSH => {
+                addr = rs1.wrapping_add(imm as u64);
+                let v = self.f[i.rs2 as usize] & 0xffff;
+                self.store(addr, 2, v);
+            }
             // ---------------- F / D
             FLW => {
                 addr = rs1.wrapping_add(imm as u64);
@@ -905,10 +1073,152 @@ impl RiscvFrontend {
             }
             FCLASS_S => xwr!(fclass32(a32)),
             FCLASS_D => xwr!(fclass64(a64)),
+            op if is_half_op(op) => flags |= self.exec_fp_h(i, rm),
             _ => return Err(SimError::IllegalInstruction { pc: self.pc, raw: i.raw as u64 }),
         }
         self.fcsr |= flags;
         Ok(())
+    }
+}
+
+/// A Zfh instruction handled by [`RiscvFrontend::exec_fp_h`].
+fn is_half_op(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        FMADD_H
+            | FMSUB_H
+            | FNMSUB_H
+            | FNMADD_H
+            | FADD_H
+            | FSUB_H
+            | FMUL_H
+            | FDIV_H
+            | FSQRT_H
+            | FSGNJ_H
+            | FSGNJN_H
+            | FSGNJX_H
+            | FMIN_H
+            | FMAX_H
+            | FCVT_S_H
+            | FCVT_H_S
+            | FCVT_D_H
+            | FCVT_H_D
+            | FCVT_W_H
+            | FCVT_WU_H
+            | FCVT_L_H
+            | FCVT_LU_H
+            | FCVT_H_W
+            | FCVT_H_WU
+            | FCVT_H_L
+            | FCVT_H_LU
+            | FMV_X_H
+            | FMV_H_X
+            | FEQ_H
+            | FLT_H
+            | FLE_H
+            | FCLASS_H
+    )
+}
+
+impl RiscvFrontend {
+    /// Execute a half-precision (Zfh) instruction with rounding mode `rm`;
+    /// returns the exception flags.
+    fn exec_fp_h(&mut self, i: &Inst, rm: u8) -> u32 {
+        use Op::*;
+        let h = Fmt::H;
+        let rd = i.rd as usize;
+        let (fa, fb, fc) = (self.f[i.rs1 as usize], self.f[i.rs2 as usize], self.f[i.rs3 as usize]);
+        let xa = self.x[i.rs1 as usize];
+        let (ha, hb, hc) = (unbox16(fa), unbox16(fb), unbox16(fc));
+        let (va, vb, vc) = (fpu::to_f64(ha, h), fpu::to_f64(hb, h), fpu::to_f64(hc, h));
+        let sn = |b: u64| fpu::is_snan_bits(b, h);
+        let (sn2, sn3) = (sn(ha) || sn(hb), sn(ha) || sn(hb) || sn(hc));
+        let wr = |me: &mut Self, (bits, fl): (u64, u32)| {
+            me.f[rd] = box16_bits(bits);
+            fl
+        };
+        let xwr = |me: &mut Self, v: u64| {
+            if rd != 0 {
+                me.x[rd] = v;
+            }
+        };
+        match i.op {
+            FADD_H => wr(self, fpu::add(va, vb, sn2, h, rm)),
+            FSUB_H => wr(self, fpu::add(va, -vb, sn2, h, rm)),
+            FMUL_H => wr(self, fpu::mul(va, vb, sn2, h, rm)),
+            FDIV_H => wr(self, fpu::div(va, vb, sn2, h, rm)),
+            FSQRT_H => wr(self, fpu::sqrt(va, sn(ha), h, rm)),
+            FMADD_H => wr(self, fpu::fma(va, vb, vc, sn3, h, rm)),
+            FMSUB_H => wr(self, fpu::fma(va, vb, -vc, sn3, h, rm)),
+            FNMSUB_H => wr(self, fpu::fma(-va, vb, vc, sn3, h, rm)),
+            FNMADD_H => wr(self, fpu::fma(-va, vb, -vc, sn3, h, rm)),
+            FSGNJ_H => wr(self, ((ha & 0x7fff) | (hb & 0x8000), 0)),
+            FSGNJN_H => wr(self, ((ha & 0x7fff) | (!hb & 0x8000), 0)),
+            FSGNJX_H => wr(self, (ha ^ (hb & 0x8000), 0)),
+            FMIN_H | FMAX_H => wr(self, fpu::minmax_bits(ha, hb, h, i.op == FMAX_H)),
+            FCVT_S_H => {
+                // Exact; NaNs become the canonical NaN.
+                let (bits, fl) = if fpu::is_nan_bits(ha, h) {
+                    (CNAN32 as u64, if sn(ha) { FLAG_NV } else { 0 })
+                } else {
+                    ((va as f32).to_bits() as u64, 0)
+                };
+                self.f[rd] = box32_bits(bits as u32);
+                fl
+            }
+            FCVT_D_H => {
+                let (bits, fl) = if fpu::is_nan_bits(ha, h) {
+                    (CNAN64, if sn(ha) { FLAG_NV } else { 0 })
+                } else {
+                    (va.to_bits(), 0)
+                };
+                self.f[rd] = bits;
+                fl
+            }
+            FCVT_H_S => {
+                let a = unbox32(fa);
+                wr(self, fpu::narrow_to(a as f64, is_snan32(a), h, rm))
+            }
+            FCVT_H_D => {
+                let a = f64r(fa);
+                wr(self, fpu::narrow_to(a, is_snan64(a), h, rm))
+            }
+            FCVT_W_H | FCVT_WU_H | FCVT_L_H | FCVT_LU_H => {
+                let (signed, bits) = match i.op {
+                    FCVT_W_H => (true, 32),
+                    FCVT_WU_H => (false, 32),
+                    FCVT_L_H => (true, 64),
+                    _ => (false, 64),
+                };
+                let (r, f) = fpu::to_int(va, rm, signed, bits);
+                xwr(self, r);
+                f
+            }
+            FCVT_H_W => wr(self, fpu::from_int(xa as i32 as i128, h, rm)),
+            FCVT_H_WU => wr(self, fpu::from_int(xa as u32 as i128, h, rm)),
+            FCVT_H_L => wr(self, fpu::from_int(xa as i64 as i128, h, rm)),
+            FCVT_H_LU => wr(self, fpu::from_int(xa as i128, h, rm)),
+            FMV_X_H => {
+                xwr(self, fa as u16 as i16 as i64 as u64);
+                0
+            }
+            FMV_H_X => wr(self, (xa & 0xffff, 0)),
+            FEQ_H | FLT_H | FLE_H => {
+                let c = match i.op {
+                    FEQ_H => fpu::Cmp::Eq,
+                    FLT_H => fpu::Cmp::Lt,
+                    _ => fpu::Cmp::Le,
+                };
+                let (r, f) = fpu::compare_bits(ha, hb, h, c);
+                xwr(self, r as u64);
+                f
+            }
+            _ => {
+                xwr(self, fpu::fclass_bits(ha, h));
+                0
+            }
+        }
     }
 }
 
@@ -917,7 +1227,28 @@ fn has_rm(op: Op) -> bool {
     use Op::*;
     matches!(
         op,
-        FADD_S
+        FADD_H
+            | FSUB_H
+            | FMUL_H
+            | FDIV_H
+            | FSQRT_H
+            | FMADD_H
+            | FMSUB_H
+            | FNMSUB_H
+            | FNMADD_H
+            | FCVT_S_H
+            | FCVT_H_S
+            | FCVT_D_H
+            | FCVT_H_D
+            | FCVT_W_H
+            | FCVT_WU_H
+            | FCVT_L_H
+            | FCVT_LU_H
+            | FCVT_H_W
+            | FCVT_H_WU
+            | FCVT_H_L
+            | FCVT_H_LU
+            | FADD_S
             | FSUB_S
             | FMUL_S
             | FDIV_S
@@ -967,6 +1298,10 @@ impl Frontend for RiscvFrontend {
         RiscvFrontend::set_strict_syscalls(self, on);
     }
 
+    fn attach_gpu(&mut self, dev: crate::hetero::DeviceHandle) {
+        self.env.gpu = Some(dev);
+    }
+
     fn isa(&self) -> Isa {
         Isa::Riscv
     }
@@ -976,6 +1311,7 @@ impl Frontend for RiscvFrontend {
         if self.exit.is_some() {
             return Ok(false);
         }
+        self.sc_failed = false;
         let pc = self.pc;
         let e = self.fetch_entry(pc);
         if e.inst.op == Op::Illegal {
@@ -984,6 +1320,9 @@ impl Frontend for RiscvFrontend {
                 return Err(SimError::MemoryFault { pc, addr });
             }
             return Err(SimError::IllegalInstruction { pc, raw: e.inst.raw as u64 });
+        }
+        if e.inst.op.is_vector() {
+            return self.step_vector(&e.inst, pc, out);
         }
         let (npc, addr, taken) = self.exec(&e.inst, pc)?;
         if self.mem.has_fault() {
@@ -1004,9 +1343,22 @@ impl Frontend for RiscvFrontend {
             branch: None,
         };
         match e.class {
+            OpClass::Store if i.op == Op::CBO_ZERO => {
+                // One store per 128 bytes of the block (MemInfo sizes are u8).
+                let n = self.cbo_bytes.div_ceil(128);
+                for k in 0..n {
+                    let size = (self.cbo_bytes - 128 * k).min(128) as u8;
+                    let m = MemInfo { addr: addr + 128 * k, size };
+                    out.push(MicroOp { mem: Some(m), uop_idx: k as u8, last_uop: k + 1 == n, ..u });
+                }
+                self.pc = npc;
+                self.instret += 1;
+                return Ok(true);
+            }
             OpClass::Load | OpClass::Store | OpClass::Atomic => {
                 u.mem = Some(MemInfo { addr, size: i.op.mem_size() });
             }
+            OpClass::Prefetch => u.mem = Some(MemInfo { addr, size: 1 }),
             OpClass::Branch => {
                 u.branch = Some(BranchInfo { kind: BranchKind::Cond, taken, target: pc.wrapping_add(i.imm as u64) });
             }
@@ -1022,13 +1374,31 @@ impl Frontend for RiscvFrontend {
     }
 
     fn exit_code(&self) -> Option<i64> {
-        self.exit
+        self.arch().exit
+    }
+    fn set_uarch(&mut self, p: &crate::isa::UarchParams) {
+        RiscvFrontend::set_uarch(self, p);
+    }
+    fn arch_int_regs(&self) -> u32 {
+        crate::types::Isa::Riscv.arch_regs().0
+    }
+    fn arch_fp_regs(&self) -> u32 {
+        crate::types::Isa::Riscv.arch_regs().1
+    }
+    fn arch_vec_regs(&self) -> u32 {
+        crate::types::Isa::Riscv.arch_regs().2
+    }
+    fn vlen_bits(&self) -> u32 {
+        self.v.vlenb as u32 * 8
+    }
+    fn cache_block_bytes(&self) -> u32 {
+        self.cbo_bytes as u32
     }
     fn pc(&self) -> Addr {
-        self.pc
+        self.arch().pc
     }
     fn instret(&self) -> u64 {
-        self.instret
+        self.arch().instret
     }
     fn disasm(&mut self, pc: Addr) -> (String, u8) {
         let mut w = [0u8; 4];
@@ -1041,6 +1411,9 @@ impl Frontend for RiscvFrontend {
         &self.env.stdout
     }
     fn regs(&self) -> Vec<RegValue> {
+        if let Some(saved) = self.spec_saved.as_deref() {
+            return saved.regs();
+        }
         let mut v: Vec<RegValue> = Vec::with_capacity(66);
         v.push(RegValue { name: "pc".into(), value: self.pc });
         for (n, r) in ABI_NAMES.iter().zip(self.x.iter()) {
@@ -1050,6 +1423,16 @@ impl Frontend for RiscvFrontend {
             v.push(RegValue { name: n.to_string(), value: *r });
         }
         v.push(RegValue { name: "fcsr".into(), value: self.fcsr as u64 });
+        for (n, c) in [
+            ("vl", vector::csr::VL),
+            ("vtype", vector::csr::VTYPE),
+            ("vstart", vector::csr::VSTART),
+            ("vxrm", vector::csr::VXRM),
+            ("vxsat", vector::csr::VXSAT),
+            ("vlenb", vector::csr::VLENB),
+        ] {
+            v.push(RegValue { name: n.into(), value: self.vcsr_read(c).unwrap_or(0) });
+        }
         v
     }
     fn memory(&mut self) -> &mut GuestMemory {
@@ -1060,6 +1443,8 @@ impl Frontend for RiscvFrontend {
             ABI_NAMES[r as usize].to_string()
         } else if r < 64 {
             FABI_NAMES[(r - 32) as usize].to_string()
+        } else if r < VREG_BASE + 32 {
+            format!("v{}", r - VREG_BASE)
         } else {
             format!("r{r}")
         }
@@ -1067,7 +1452,79 @@ impl Frontend for RiscvFrontend {
     fn roi_events(&self) -> &[(u64, bool)] {
         &self.env.roi_events
     }
+
+    fn guest_clock(&mut self) -> Option<&mut crate::guest_time::GuestClock> {
+        Some(&mut self.env.clock)
+    }
+
+    fn save_checkpoint(&self, e: &mut crate::checkpoint::Enc) -> Result<(), String> {
+        // Only architectural state is saved: never during a wrong path (whose
+        // registers and store overlay are speculative).
+        if self.spec_saved.is_some() {
+            return Err("a program on a wrong path cannot be checkpointed".into());
+        }
+        if self.env.gpu.is_some() {
+            return Err("a process with an attached GPU (heterogeneous mode) cannot be checkpointed: the \
+                        device state is not saved"
+                .into());
+        }
+        self.save_state(e);
+        Ok(())
+    }
+
+    fn written_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.env.written_files()
+    }
+
+    fn spec_enter(&mut self, pc: Addr) -> bool {
+        self.wp_enter(pc)
+    }
+    fn spec_step(&mut self, out: &mut Vec<MicroOp>) -> bool {
+        self.wp_step(out)
+    }
+    fn spec_redirect(&mut self, pc: Addr) {
+        self.wp_redirect(pc)
+    }
+    fn spec_exit(&mut self) {
+        self.wp_exit()
+    }
+    fn thread_parts(&mut self) -> Option<crate::isa::ThreadParts<'_>> {
+        Some(crate::isa::ThreadParts { mem: &mut self.mem, env: &mut self.env })
+    }
+    fn spawn_thread(&mut self, stack: u64, tls: Option<u64>) -> Option<Box<dyn Frontend>> {
+        // Copy everything but the shared state (left empty in the copy).
+        let mem = std::mem::take(&mut self.mem);
+        let env = std::mem::replace(&mut self.env, Box::new(LinuxEnv::new(0)));
+        let mut child = Box::new(self.clone());
+        child.spec_saved = None;
+        self.mem = mem;
+        self.env = env;
+        child.x[10] = 0;
+        if stack != 0 {
+            child.x[2] = stack;
+        }
+        if let Some(tp) = tls {
+            child.x[4] = tp;
+        }
+        child.reservation = None;
+        Some(child)
+    }
+    fn set_syscall_return(&mut self, value: i64) {
+        self.x[10] = value as u64;
+    }
+    fn reservation(&self) -> Option<Addr> {
+        self.reservation
+    }
+    fn clear_reservation(&mut self) {
+        self.reservation = None;
+    }
+    fn store_suppressed(&self) -> bool {
+        self.sc_failed
+    }
 }
+
+#[cfg(test)]
+mod vtests;
 
 #[cfg(test)]
 mod tests {

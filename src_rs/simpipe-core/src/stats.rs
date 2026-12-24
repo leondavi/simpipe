@@ -17,6 +17,27 @@ pub struct TopDown {
     pub frontend_bound: u64,
     pub backend_memory: u64,
     pub backend_core: u64,
+    // Level 2 (out-of-order cores). `backend_memory` splits by what the
+    // oldest micro-op waits for: a load served by the L1D, the L2, the L3
+    // (and any deeper cache) or memory, or a full store buffer.
+    #[serde(default)]
+    pub memory_l1: u64,
+    #[serde(default)]
+    pub memory_l2: u64,
+    #[serde(default)]
+    pub memory_l3: u64,
+    #[serde(default)]
+    pub memory_dram: u64,
+    #[serde(default)]
+    pub memory_store: u64,
+    /// `frontend_bound` slots of cycles in which the front end delivered
+    /// nothing (I-cache misses, redirects).
+    #[serde(default)]
+    pub frontend_latency: u64,
+    /// `frontend_bound` slots of cycles in which it delivered some micro-ops,
+    /// but fewer than the rename width.
+    #[serde(default)]
+    pub frontend_bandwidth: u64,
 }
 
 impl TopDown {
@@ -41,6 +62,9 @@ pub struct DispatchStalls {
     pub sq_full: u64,
     pub int_regs_full: u64,
     pub fp_regs_full: u64,
+    /// No free physical vector register (RISC-V V).
+    #[serde(default)]
+    pub vec_regs_full: u64,
     pub serialize: u64,
     pub fetch_empty: u64,
     pub mispredict_recovery: u64,
@@ -75,6 +99,106 @@ pub struct PcProfile {
     pub count: u64,
     /// Cycles this PC sat at the head of the commit window without committing.
     pub stall_cycles: u64,
+    /// Committed loads and stores of this PC that missed in the L1D, and of
+    /// those the ones that also missed in the L2 and in the L3 (or the
+    /// deepest cache level).
+    #[serde(default)]
+    pub l1d_misses: u64,
+    #[serde(default)]
+    pub l2_misses: u64,
+    #[serde(default)]
+    pub l3_misses: u64,
+    /// Committed mispredicted branches.
+    #[serde(default)]
+    pub mispredicts: u64,
+    /// Committed loads, and their mean latency from issue to data (cycles).
+    #[serde(default)]
+    pub loads: u64,
+    #[serde(default)]
+    pub avg_load_latency: f64,
+    /// `stall_cycles` by cause (out-of-order cores; they sum to
+    /// `stall_cycles`): the head is a load served by the L1D, the L2, the L3
+    /// or memory, the store buffer is full, or the head waits for operands
+    /// or a functional unit (`stall_core`).
+    #[serde(default)]
+    pub stall_l1: u64,
+    #[serde(default)]
+    pub stall_l2: u64,
+    #[serde(default)]
+    pub stall_l3: u64,
+    #[serde(default)]
+    pub stall_dram: u64,
+    #[serde(default)]
+    pub stall_store: u64,
+    #[serde(default)]
+    pub stall_core: u64,
+    /// Cycles lost to the misprediction recovery of this branch (fetch
+    /// blocked or on the wrong path, then the redirect), out-of-order cores.
+    #[serde(default)]
+    pub bad_spec_cycles: u64,
+}
+
+impl PcProfile {
+    /// Columns a profile can be sorted by (see [`PcProfile::sort_key`]).
+    pub const SORT_KEYS: [&'static str; 9] =
+        ["cycles", "count", "stall", "misses", "l2_misses", "l3_misses", "mispredicts", "load_latency", "bad_spec"];
+
+    /// Sort key of a column name (descending order is the useful one):
+    /// `cycles` = executions + stall cycles (the default), `misses` = L1D
+    /// misses, `load_latency` = total load latency (count x mean).
+    pub fn sort_key(&self, key: &str) -> Option<f64> {
+        Some(match key {
+            "cycles" => (self.count + self.stall_cycles) as f64,
+            "count" => self.count as f64,
+            "stall" => self.stall_cycles as f64,
+            "misses" | "l1d_misses" => self.l1d_misses as f64,
+            "l2_misses" => self.l2_misses as f64,
+            "l3_misses" => self.l3_misses as f64,
+            "mispredicts" => self.mispredicts as f64,
+            "load_latency" => self.avg_load_latency * self.loads as f64,
+            "bad_spec" => self.bad_spec_cycles as f64,
+            _ => return None,
+        })
+    }
+
+    /// Sort `profile` by column `key`, largest first (ties by PC).
+    pub fn sort_by(profile: &mut [PcProfile], key: &str) -> Result<(), String> {
+        if PcProfile::default().sort_key(key).is_none() {
+            return Err(format!("unknown profile column `{key}` (valid: {})", PcProfile::SORT_KEYS.join(", ")));
+        }
+        profile.sort_by(|a, b| {
+            let (x, y) = (a.sort_key(key).unwrap_or(0.0), b.sort_key(key).unwrap_or(0.0));
+            y.total_cmp(&x).then(a.pc.cmp(&b.pc))
+        });
+        Ok(())
+    }
+}
+
+/// Wrong-path execution counters (`ooo.wrong_path = true`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WrongPathStats {
+    /// Mispredictions whose wrong path was fetched.
+    pub episodes: u64,
+    /// Episodes in which the wrong path stopped before the branch resolved,
+    /// at an instruction it must not execute (system call, serializing
+    /// instruction, illegal instruction, fault, write to unallocated memory).
+    pub stopped: u64,
+    /// Wrong-path micro-ops fetched, renamed into the window and issued to
+    /// a functional unit.
+    pub fetched: u64,
+    pub renamed: u64,
+    pub executed: u64,
+    /// Wrong-path loads and software prefetches that accessed the L1D, and
+    /// how many of them missed in the L1D, the L2 and the L3 (or the
+    /// deepest level).
+    pub loads: u64,
+    pub l1d_misses: u64,
+    pub l2_misses: u64,
+    pub l3_misses: u64,
+    /// I-cache lines the wrong path fetched, and how many missed.
+    pub icache_accesses: u64,
+    pub icache_misses: u64,
 }
 
 /// Cumulative activity of a core's structures, for utilization views such
@@ -112,6 +236,8 @@ pub struct CoreActivity {
     /// Renamed (non-architectural) physical registers in use x cycles.
     pub int_regs_occ: u64,
     pub fp_regs_occ: u64,
+    #[serde(default)]
+    pub vec_regs_occ: u64,
     /// Busy cycles of every unit of every functional-unit pool, in the
     /// order of the configuration's pools (`ooo.fus` / `inorder.fus`).
     pub fu_unit_busy: Vec<Vec<u64>>,
@@ -157,6 +283,7 @@ impl CoreActivity {
         self.store_buffer_occ += o.store_buffer_occ;
         self.int_regs_occ += o.int_regs_occ;
         self.fp_regs_occ += o.fp_regs_occ;
+        self.vec_regs_occ += o.vec_regs_occ;
         if self.fu_unit_busy.len() < o.fu_unit_busy.len() {
             self.fu_unit_busy.resize(o.fu_unit_busy.len(), Vec::new());
         }
@@ -192,6 +319,9 @@ pub struct CoreStats {
     /// Structure activity counters (utilization views).
     #[serde(default)]
     pub activity: CoreActivity,
+    /// Wrong-path execution (out-of-order cores with `ooo.wrong_path`).
+    #[serde(default)]
+    pub wrong_path: WrongPathStats,
 }
 
 impl CoreStats {
@@ -304,6 +434,21 @@ pub struct SimStats {
     /// What produced these results (version, configuration, program digests).
     #[serde(default)]
     pub meta: RunMeta,
+    /// Cache coherence (multithreaded runs on several cores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coherence: Option<crate::mem::coherence::CoherenceStats>,
+    /// On-chip interconnect (`mem.noc.topology`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noc: Option<crate::mem::noc::NocStats>,
+    /// Threads and scheduling (`sim.multithreaded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threading: Option<crate::threads::ThreadingStats>,
+    /// GPU results of a heterogeneous run (see `hetero`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<crate::hetero::HeteroStats>,
+    /// Energy and power estimate (first-order model, see `energy`).
+    #[serde(default)]
+    pub energy: crate::energy::EnergyReport,
 }
 
 impl SimStats {
@@ -488,6 +633,14 @@ impl SimStats {
                     c.avg_rob_occupancy, c.avg_iq_occupancy, c.avg_load_latency, c.store_forwards
                 );
             }
+            let w = &c.wrong_path;
+            if w.episodes > 0 {
+                let _ = writeln!(
+                    s,
+                    "  wrong path: {} episodes  uops fetched {}  executed {}  loads {} (L1D misses {})",
+                    w.episodes, w.fetched, w.executed, w.loads, w.l1d_misses
+                );
+            }
         }
         for c in &self.caches {
             let _ = writeln!(
@@ -511,6 +664,54 @@ impl SimStats {
                 d.writes,
                 d.row_hits as f64 * 100.0 / (d.row_hits + d.row_misses + d.row_conflicts).max(1) as f64,
                 d.total_latency as f64 / (d.reads + d.writes).max(1) as f64
+            );
+        }
+        if let Some(t) = &self.threading {
+            let _ = writeln!(
+                s,
+                "threads: {} created on {} contexts  switches {}  preemptions {}  migrations {}  futex waits {}",
+                t.threads_created, t.contexts, t.context_switches, t.preemptions, t.migrations, t.futex_waits
+            );
+            let per: Vec<String> = t.threads.iter().map(|th| format!("{}:{}", th.tid, th.insts)).collect();
+            let _ = writeln!(s, "  instructions per thread (tid:insts) {}", per.join(" "));
+        }
+        if let Some(c) = &self.coherence {
+            let _ = writeln!(
+                s,
+                "coherence ({}): c2c {}  invalidations {}  upgrades {}  downgrades {}  coherence misses {} \
+                 (true sharing {}, false sharing {})",
+                c.protocol,
+                c.c2c_transfers,
+                c.invalidations,
+                c.upgrades,
+                c.downgrades,
+                c.coherence_misses,
+                c.true_sharing_misses,
+                c.false_sharing_misses
+            );
+            for (a, n) in c.false_sharing_lines.iter().take(3) {
+                let _ = writeln!(s, "  false sharing: line 0x{a:x} {n} misses");
+            }
+        }
+        if let Some(n) = &self.noc {
+            let _ = writeln!(
+                s,
+                "noc ({}): messages {}  avg hops {:.2}  avg latency {:.1}  contention cycles {}",
+                n.topology,
+                n.messages,
+                n.avg_hops(),
+                n.avg_latency(),
+                n.contention_cycles
+            );
+        }
+        let e = &self.energy;
+        if e.total_j > 0.0 {
+            let _ = writeln!(
+                s,
+                "energy {:.4} mJ  avg power {:.3} W  {:.3} nJ/inst  (first-order model; --energy for the breakdown)",
+                e.total_j * 1e3,
+                e.avg_power_w,
+                e.energy_per_inst_nj
             );
         }
         s

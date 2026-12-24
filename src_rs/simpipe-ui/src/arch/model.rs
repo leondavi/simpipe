@@ -24,6 +24,8 @@ pub enum Probe {
     StoreBuffer(u16),
     IntRegs(u16),
     FpRegs(u16),
+    /// Vector physical register file (out-of-order core with a vector unit).
+    VecRegs(u16),
     /// Functional unit (core, pool, unit).
     Port(u16, u16, u16),
     Commit(u16),
@@ -34,6 +36,12 @@ pub enum Probe {
     /// Cache level (0 l1i, 1 l1d, 2 l2, 3 l3) of a core (the L3 is shared).
     Cache(u16, u8),
     Dram,
+    /// One DRAM channel and its memory controller (CPU and GPU).
+    DramChannel(u16),
+    /// One slice of a sliced L3.
+    L3Slice(u16),
+    /// The on-chip interconnect between the cores and the L3 slices.
+    Noc,
     /// A whole core (chip overview).
     Core(u16),
     // ---- CPU wires
@@ -49,7 +57,7 @@ pub enum Probe {
     // ---- GPU (compute unit index first)
     Cu(u16),
     Sched(u16, u16),
-    /// Pipeline unit (cu, kind 0 alu / 1 sfu / 2 ldst, unit).
+    /// Pipeline unit (cu, kind 0 alu / 1 sfu / 2 ldst / 3 matrix, unit).
     Pipe(u16, u8, u16),
     /// All units of a pipeline kind.
     PipeKind(u16, u8),
@@ -62,7 +70,15 @@ pub enum Probe {
     GpuDram,
     /// Memory requests of a cluster of compute units (first, count).
     FlowCluster(u16, u16),
+    /// Global memory requests of a CU's LD/ST units (to its L1, stores and
+    /// atomics past it).
     FlowCuMem(u16),
+    /// The part of them a CU sends on to the L2.
+    FlowCuL2(u16),
+    /// One slice of a sliced L2.
+    L2Slice(u16),
+    /// The crossbar between the CUs and the L2 slices.
+    Xbar,
 }
 
 /// Visual family of a block (drives its internal texture).

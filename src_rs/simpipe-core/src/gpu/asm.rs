@@ -93,6 +93,18 @@ fn parse_imm(s: &str, ty: Ty, line: usize) -> SimResult<u32> {
     let looks_float = !s.starts_with("0x")
         && !s.starts_with("-0x")
         && (s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("nan") || s.ends_with('f'));
+    if let Some(fmt) = ty.half() {
+        // A hexadecimal immediate is the bit pattern; a number is rounded to
+        // the 16-bit format (to nearest even) and, for a packed type, put in
+        // both elements.
+        if s.starts_with("0x") {
+            let v = parse_int(s).ok_or_else(|| err(line, format!("bad immediate `{s}`")))?;
+            return u32::try_from(v).map_err(|_| err(line, format!("immediate `{s}` does not fit in 32 bits")));
+        }
+        let v = parse_imm(s, Ty::F32, line)?;
+        let h = super::f16::from_f32_bits(v, fmt, Rnd::Nearest) as u32;
+        return Ok(if ty.is_packed() { h | (h << 16) } else { h });
+    }
     if ty.is_float() {
         if let Some(h) = s.strip_prefix("0f") {
             return u32::from_str_radix(h, 16).map_err(|_| err(line, format!("bad float bit pattern `{s}`")));
@@ -147,11 +159,11 @@ fn split_operands(s: &str) -> Vec<String> {
     let mut cur = String::new();
     for c in s.chars() {
         match c {
-            '[' => {
+            '[' | '{' => {
                 depth += 1;
                 cur.push(c)
             }
-            ']' => {
+            ']' | '}' => {
                 depth -= 1;
                 cur.push(c)
             }
@@ -204,6 +216,30 @@ impl Ctx {
             .ok_or_else(|| err(self.line, format!("expected a register r0..r255, found `{s}`")))
     }
 
+    /// A vector of consecutive registers: `{r4, r5, r6, r7}`, `{r4..r7}`,
+    /// or a single register (a one-element vector).
+    fn vec(&self, s: &str) -> SimResult<Operand> {
+        if let Some(r) = parse_reg(s) {
+            return Ok(Operand::Vec { base: r, n: 1 });
+        }
+        let bad =
+            || err(self.line, format!("expected consecutive registers `{{r4, r5}}` or `{{r4..r7}}`, found `{s}`"));
+        let inner = s.strip_prefix('{').and_then(|x| x.strip_suffix('}')).ok_or_else(bad)?.replace(' ', "");
+        let regs: Vec<u8> = if let Some((a, b)) = inner.split_once("..") {
+            let (a, b) = (parse_reg(a).ok_or_else(bad)?, parse_reg(b).ok_or_else(bad)?);
+            if b < a {
+                return Err(bad());
+            }
+            (a..=b).collect()
+        } else {
+            inner.split(',').map(|r| parse_reg(r).ok_or_else(bad)).collect::<SimResult<_>>()?
+        };
+        if regs.is_empty() || regs.windows(2).any(|w| w[1] != w[0].wrapping_add(1)) || regs.len() > 64 {
+            return Err(err(self.line, format!("the registers of `{s}` must be consecutive (at most 64)")));
+        }
+        Ok(Operand::Vec { base: regs[0], n: regs.len() as u8 })
+    }
+
     fn pred(&self, s: &str, allow_neg: bool) -> SimResult<Operand> {
         match parse_pred(s) {
             Some((idx, neg)) if allow_neg || !neg => Ok(Operand::Pred { idx, neg }),
@@ -251,8 +287,17 @@ impl Ctx {
 pub const IGNORED_MODIFIERS: [&str; 9] = ["lo", "rn", "approx", "sync", "pred", "nc", "ca", "cg", "uni"];
 
 /// Type names that exist in PTX but not in this 32-bit ISA.
-const UNSUPPORTED_TYPES: [&str; 12] =
-    ["u64", "s64", "b64", "f64", "f16", "f16x2", "bf16", "bf16x2", "b16", "b8", "b128", "tf32"];
+const UNSUPPORTED_TYPES: [&str; 8] = ["u64", "s64", "b64", "f64", "b16", "b8", "b128", "tf32"];
+
+/// Vector widths of `ld` and `st`.
+const VECTORS: &[&str] = &["v2", "v4"];
+
+/// Instructions that take the packed 16-bit float types `.f16x2 .bf16x2`.
+fn packed_ok(op: Opcode) -> bool {
+    use Opcode as O;
+    matches!(op, O::Mov | O::Add | O::Sub | O::Mul | O::Fma | O::Min | O::Max | O::Neg | O::Abs | O::Selp | O::Cvt)
+        || matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_))
+}
 
 const SPACES: &[&str] = &["global", "shared", "param"];
 
@@ -263,8 +308,14 @@ const SETP_CMPS: &[&str] =
 fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
     use Opcode as O;
     match op {
-        O::Ld(_) | O::St(_) => &[SPACES],
+        O::Ld(_) => &[SPACES, VECTORS, &["acquire"]],
+        O::St(_) => &[SPACES, VECTORS, &["release"]],
         O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"]],
+        O::Red(..) => &[SPACES, &["add", "min", "max", "and", "or", "xor"]],
+        O::Tmac(_) => &[&["m8n8k8", "m16n16k16"]],
+        O::BarArrive => &[&["arrive"]],
+        O::SgReduce(_) => &[&["add", "min", "max"]],
+        O::SgScan(..) => &[&["add", "min", "max"], &["incl", "excl"]],
         O::Setp(_) => &[SETP_CMPS],
         O::Mul | O::MulHi => &[&["hi"]],
         O::Cvt => &[&["rni", "rzi", "rmi", "rpi", "rn", "rz", "rm", "rp"]],
@@ -282,8 +333,8 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
     let groups = modifier_groups(op);
     let mut seen = vec![None::<&str>; groups.len()];
     let mut ntypes = 0;
-    let narrow_ok = matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_) | O::Cvt);
-    let typeless = matches!(op, O::Bra | O::Bar | O::Membar | O::Exit | O::Nop);
+    let narrow_ok = matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_) | O::Cvt | O::Dot4 | O::Tmac(_));
+    let typeless = matches!(op, O::Bra | O::Bar | O::BarArrive | O::Membar | O::Exit | O::Nop);
     for m in mods {
         let m = m.as_str();
         if let Some(t) = Ty::parse(m) {
@@ -293,7 +344,13 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
             if t.bytes() < 4 && !narrow_ok {
                 return Err(err(
                     line,
-                    format!("type `.{m}` in `{mn}` is only supported by global/shared ld/st and cvt; registers are 32-bit (use .u32 .s32 .f32 .b32)"),
+                    format!("type `.{m}` in `{mn}` is only supported by global/shared ld/st and cvt (and as the input type of dot4 and tmac); registers are 32-bit (use .u32 .s32 .f32 .b32)"),
+                ));
+            }
+            if t.is_packed() && !packed_ok(op) {
+                return Err(err(
+                    line,
+                    format!("`{base}` does not support `.{m}`; the packed 16-bit float types work with mov add sub mul fma min max neg abs selp cvt and global/shared ld/st"),
                 ));
             }
             ntypes += 1;
@@ -303,14 +360,16 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
             return Err(err(
                 line,
                 format!(
-                    "unsupported type `.{m}` in `{mn}`: registers are 32-bit; supported types are .u32 .s32 .f32 .b32 (and .u8 .s8 .u16 .s16 for ld/st/cvt)"
+                    "unsupported type `.{m}` in `{mn}`: registers are 32-bit; supported types are .u32 .s32 .f32 .b32 and .f16x2 .bf16x2 (and .u8 .s8 .u16 .s16 .f16 .bf16 for ld/st/cvt)"
                 ),
             ));
         }
-        if matches!(m, "v2" | "v4" | "v8") {
+        if m == "v8" || (matches!(m, "v2" | "v4") && !matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_))) {
             return Err(err(
                 line,
-                format!("vector access `.{m}` in `{mn}` is not supported; use one scalar ld/st per element"),
+                format!(
+                    "vector access `.{m}` in `{mn}` is not supported; global and local-memory ld/st take .v2 and .v4"
+                ),
             ));
         }
         if let Some(g) = groups.iter().position(|g| g.contains(&m)) {
@@ -334,7 +393,7 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
             ),
         ));
     }
-    let max_types = if op == O::Cvt { 2 } else { 1 };
+    let max_types = if matches!(op, O::Cvt | O::Dot4 | O::Tmac(_)) { 2 } else { 1 };
     if ntypes > max_types {
         return Err(err(line, format!("`{mn}` has more than {max_types} type(s)")));
     }
@@ -469,7 +528,7 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
     let mut max_reg: i32 = -1;
     let mut max_param: i32 = -1;
     for ins in &instrs {
-        for r in ins.src_regs().chain(ins.dst_reg()) {
+        for r in ins.src_regs().chain(ins.dst_regs()) {
             max_reg = max_reg.max(r as i32);
         }
         if ins.op == Opcode::Ld(Space::Param) {
@@ -519,6 +578,7 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         None
     };
     let cmp = mods.iter().find_map(|m| Cmp::parse(m));
+    let tile = mods.iter().find_map(|m| Tile::parse(m));
     let atom_op = mods.iter().find_map(|m| {
         Some(match m.as_str() {
             "add" => AtomOp::Add,
@@ -582,7 +642,39 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
                 atom_op.ok_or_else(|| err(line, "atom needs an operation: .add .min .max .exch .cas .and .or .xor"))?,
             )
         }
+        "red" => {
+            let s = match space {
+                Some(Space::Param) | None => return Err(err(line, "red needs .global or .shared")),
+                Some(s) => s,
+            };
+            match atom_op {
+                Some(a @ (AtomOp::Add | AtomOp::Min | AtomOp::Max | AtomOp::And | AtomOp::Or | AtomOp::Xor)) => {
+                    O::Red(s, a)
+                }
+                _ => return Err(err(line, "red needs an operation: .add .min .max .and .or .xor")),
+            }
+        }
+        "sgreduce" | "sgscan" => {
+            let a = match atom_op {
+                Some(a @ (AtomOp::Add | AtomOp::Min | AtomOp::Max)) => a,
+                _ => return Err(err(line, format!("{base} needs an operation: .add .min .max"))),
+            };
+            if base == "sgreduce" {
+                O::SgReduce(a)
+            } else {
+                O::SgScan(a, has("excl"))
+            }
+        }
+        "popc" => O::Popc,
+        "clz" => O::Clz,
+        "brev" => O::Brev,
+        "bfe" => O::Bfe,
+        "bfi" => O::Bfi,
+        "perm" => O::Perm,
+        "dot4" => O::Dot4,
+        "tmac" => O::Tmac(tile.ok_or_else(|| err(line, "tmac needs a tile shape: .m8n8k8 or .m16n16k16"))?),
         "bra" => O::Bra,
+        "bar" if has("arrive") => O::BarArrive,
         "bar" => O::Bar,
         "membar" => O::Membar,
         "exit" | "ret" => O::Exit,
@@ -618,6 +710,42 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         _ => Ty::U32,
     };
     ins.ty = types.first().copied().unwrap_or(default_ty);
+    if has("acquire") {
+        ins.flags |= MEM_ACQUIRE;
+    }
+    if has("release") {
+        ins.flags |= MEM_RELEASE;
+    }
+    if has("cg") && op == O::Ld(Space::Global) {
+        ins.flags |= MEM_L2_ONLY;
+    }
+    if ins.flags & (MEM_ACQUIRE | MEM_RELEASE) != 0 && !matches!(op, O::Ld(Space::Global) | O::St(Space::Global)) {
+        return Err(err(line, format!("`{mn}`: .acquire is for ld.global and .release for st.global")));
+    }
+    let vec_n: u8 = if has("v4") {
+        4
+    } else if has("v2") {
+        2
+    } else {
+        1
+    };
+    if vec_n > 1 && ins.ty.bytes() != 4 {
+        return Err(err(line, format!("`{mn}`: vector ld/st need a 32-bit type (.u32 .s32 .f32 .b32 .f16x2 .bf16x2)")));
+    }
+    if matches!(op, O::Dot4 | O::Tmac(_)) {
+        if types.len() != 2 {
+            return Err(err(line, format!("`{base}` needs an accumulator and an input type, e.g. {base}.s32.s8")));
+        }
+        ins.src_ty = types[1];
+        let ok = match op {
+            O::Dot4 => matches!((ins.ty, ins.src_ty), (Ty::S32, Ty::S8) | (Ty::U32, Ty::U8)),
+            _ => super::matrix::valid_types(ins.ty, ins.src_ty),
+        };
+        if !ok {
+            let want = if op == O::Dot4 { ".s32.s8 or .u32.u8" } else { ".f32.f16, .f32.bf16, .s32.s8 or .s32.u8" };
+            return Err(err(line, format!("`{mn}`: types must be {want}")));
+        }
+    }
     if op == O::Cvt {
         if types.len() != 2 {
             return Err(err(line, "cvt needs a destination and a source type, e.g. cvt.f32.s32"));
@@ -634,7 +762,27 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             };
             int_rnd = m.ends_with('i');
         }
+        let (dh, sh) = (ins.ty.half().is_some(), ins.src_ty.half().is_some());
+        if dh || sh {
+            // 16-bit floats convert to and from f32 only: widening is exact,
+            // narrowing rounds (to nearest even unless .rz .rm .rp).
+            match (ins.ty, ins.src_ty) {
+                (Ty::F32, Ty::F16 | Ty::Bf16) => ins.rnd = Rnd::None,
+                (Ty::F16 | Ty::Bf16 | Ty::F16x2 | Ty::Bf16x2, Ty::F32) if !int_rnd => {
+                    if ins.rnd == Rnd::None {
+                        ins.rnd = Rnd::Nearest;
+                    }
+                }
+                _ => {
+                    return Err(err(
+                        line,
+                        format!("`{mn}`: 16-bit floats convert to and from .f32 only (cvt.f32.f16, cvt.rn.f16.f32, cvt.rn.f16x2.f32)"),
+                    ))
+                }
+            }
+        }
         match (ins.ty.is_float(), ins.src_ty.is_float()) {
+            _ if dh || sh => {}
             // Same-size float rounding (.rn .rz .rm .rp) loses no precision:
             // only the integer roundings (.rni ...) change the value.
             (true, true) if !int_rnd => ins.rnd = Rnd::None,
@@ -647,8 +795,26 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             _ => {}
         }
     }
-    if matches!(op, O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma) && ins.ty != Ty::F32 {
+    if matches!(op, O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2) && ins.ty != Ty::F32 {
         return Err(err(line, format!("`{base}` only supports .f32")));
+    }
+    if op == O::Fma && !matches!(ins.ty, Ty::F32 | Ty::F16x2 | Ty::Bf16x2) {
+        return Err(err(line, "`fma` supports .f32, .f16x2 and .bf16x2"));
+    }
+    if ins.ty.half().is_some() && !ins.ty.is_packed() && !matches!(op, O::Ld(_) | O::St(_) | O::Cvt | O::Tmac(_)) {
+        return Err(err(
+            line,
+            format!("`{mn}`: the scalar .f16 and .bf16 types are for ld/st and cvt; compute with .f16x2 / .bf16x2"),
+        ));
+    }
+    if matches!(op, O::Popc | O::Clz | O::Brev | O::Bfi | O::Perm) && !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::B32) {
+        return Err(err(line, format!("`{base}` operates on .b32 (or .u32 .s32)")));
+    }
+    if matches!(op, O::SgReduce(_) | O::SgScan(..)) && !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::F32) {
+        return Err(err(line, format!("`{base}` operates on .u32, .s32 or .f32")));
+    }
+    if op == O::Bfe && !matches!(ins.ty, Ty::U32 | Ty::S32) {
+        return Err(err(line, "`bfe` needs .u32 (zero-extend) or .s32 (sign-extend)"));
     }
     if let O::Setp(c) = op {
         if c.float_only() && !ins.ty.is_float() {
@@ -661,12 +827,12 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     if matches!(op, O::Ld(_) | O::St(_)) && !matches!(op, O::Ld(Space::Param)) && types.is_empty() {
         ins.ty = Ty::U32;
     }
-    if let O::Atom(_, a) = op {
+    if let O::Atom(_, a) | O::Red(_, a) = op {
         if !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::F32 | Ty::B32) {
             return Err(err(line, "atomics operate on 32-bit types"));
         }
         if ins.ty.is_float() && a != AtomOp::Add && a != AtomOp::Exch {
-            return Err(err(line, "only atom.add and atom.exch support .f32"));
+            return Err(err(line, "only atom.add, atom.exch and red.add support .f32"));
         }
     }
 
@@ -684,10 +850,47 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         | O::Cos
         | O::Ex2
         | O::Lg2
-        | O::Cvt => {
+        | O::Popc
+        | O::Clz
+        | O::Brev
+        | O::SgReduce(_)
+        | O::SgScan(..) => {
             expect_n(&ops, 2, line, mn)?;
             ins.dst = ctx.reg(&ops[0])?;
             ins.srcs[0] = ctx.value(&ops[1])?;
+        }
+        O::Cvt if ins.ty.is_packed() => {
+            // Pack two f32 values: element 0 from the first source.
+            expect_n(&ops, 3, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.value(&ops[1])?;
+            ins.srcs[1] = ctx.value(&ops[2])?;
+        }
+        O::Cvt => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.value(&ops[1])?;
+        }
+        O::Bfe | O::Perm | O::Dot4 => {
+            expect_n(&ops, 4, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            for k in 0..3 {
+                ins.srcs[k] = val(Ty::U32, &ops[k + 1], line)?;
+            }
+        }
+        O::Bfi => {
+            expect_n(&ops, 5, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            for k in 0..4 {
+                ins.srcs[k] = val(Ty::U32, &ops[k + 1], line)?;
+            }
+        }
+        O::Tmac(_) => {
+            expect_n(&ops, 4, line, mn)?;
+            ins.dst = ctx.vec(&ops[0])?;
+            for k in 0..3 {
+                ins.srcs[k] = ctx.vec(&ops[k + 1])?;
+            }
         }
         O::Add
         | O::Sub
@@ -739,10 +942,15 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         }
         O::Ld(_) => {
             expect_n(&ops, 2, line, mn)?;
-            ins.dst = ctx.reg(&ops[0])?;
+            ins.dst = if vec_n > 1 { vector(&ctx, &ops[0], vec_n, mn)? } else { ctx.reg(&ops[0])? };
             ins.srcs[0] = ctx.mem(&ops[1])?;
         }
         O::St(_) => {
+            expect_n(&ops, 2, line, mn)?;
+            ins.srcs[0] = ctx.mem(&ops[0])?;
+            ins.srcs[1] = if vec_n > 1 { vector(&ctx, &ops[1], vec_n, mn)? } else { ctx.value(&ops[1])? };
+        }
+        O::Red(..) => {
             expect_n(&ops, 2, line, mn)?;
             ins.srcs[0] = ctx.mem(&ops[0])?;
             ins.srcs[1] = ctx.value(&ops[1])?;
@@ -765,9 +973,29 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             }
             pending.push((idx, l.to_string(), line));
         }
-        O::Bar => {
-            if n > 1 || (n == 1 && parse_int(&ops[0]).is_none()) {
-                return Err(err(line, "bar.sync takes at most one (ignored) constant barrier id"));
+        O::Bar | O::BarArrive => {
+            // [barrier id [, thread count]]: ids 0..15 (default 0); without a
+            // count, every live SG of the WG takes part.
+            let num = |k: usize| parse_int(&ops[k]);
+            if n > 2 || ops.iter().enumerate().any(|(k, _)| num(k).is_none()) {
+                return Err(err(
+                    line,
+                    format!("`{mn}` takes a constant barrier id (0..15) and an optional thread count"),
+                ));
+            }
+            if n >= 1 {
+                let id = num(0).unwrap();
+                if !(0..16).contains(&id) {
+                    return Err(err(line, format!("barrier id {id} out of range 0..15")));
+                }
+                ins.srcs[0] = Operand::Imm(id as u32);
+            }
+            if n == 2 {
+                let c = num(1).unwrap();
+                if !(1..=4096).contains(&c) {
+                    return Err(err(line, format!("barrier thread count {c} out of range 1..4096")));
+                }
+                ins.srcs[1] = Operand::Imm(c as u32);
             }
         }
         O::Membar | O::Exit | O::Nop => expect_n(&ops, 0, line, mn)?,
@@ -782,10 +1010,22 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             ins.srcs[0] = ctx.pred(&ops[1], true)?;
         }
         O::Shfl(_) => {
-            expect_n(&ops, 3, line, mn)?;
+            // An optional fourth operand splits the SG into segments of that
+            // many lanes (a power of two); lanes exchange within a segment.
+            if n != 4 {
+                expect_n(&ops, 3, line, mn)?;
+            }
             ins.dst = ctx.reg(&ops[0])?;
             ins.srcs[0] = ctx.reg(&ops[1])?;
             ins.srcs[1] = val(Ty::U32, &ops[2], line)?;
+            if n == 4 {
+                ins.srcs[2] = val(Ty::U32, &ops[3], line)?;
+                if let Operand::Imm(w) = ins.srcs[2] {
+                    if !w.is_power_of_two() || w > 64 {
+                        return Err(err(line, format!("shfl segment width {w} must be a power of two up to 64")));
+                    }
+                }
+            }
         }
     }
     if ins.dst == Operand::None && matches!(op, O::Setp(_)) {
@@ -796,6 +1036,15 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
 
 fn val(ty: Ty, s: &str, line: usize) -> SimResult<Operand> {
     Ctx { line, ty }.value(s)
+}
+
+/// The vector operand of an `ld.vN` / `st.vN`, of exactly `n` registers.
+fn vector(ctx: &Ctx, s: &str, n: u8, mn: &str) -> SimResult<Operand> {
+    let v = ctx.vec(s)?;
+    match v {
+        Operand::Vec { n: m, .. } if m == n => Ok(v),
+        _ => Err(err(ctx.line, format!("`{mn}` needs {n} consecutive registers, found `{s}`"))),
+    }
 }
 
 /// Compute the immediate post-dominator of every conditional branch.
@@ -920,7 +1169,8 @@ mod tests {
         };
         bad("add.u64 r1, r2, r3", &["`.u64`", "add.u64", ".u32 .s32 .f32 .b32"]);
         bad("add.f16 r1, r2, r3", &["`.f16`", "32-bit"]);
-        bad("ld.global.v4.f32 r1, [r2]", &["`.v4`", "scalar"]);
+        bad("ld.global.v8.f32 r1, [r2]", &["`.v8`", ".v2 and .v4"]);
+        bad("ld.global.v4.f32 r1, [r2]", &["4 consecutive registers"]);
         bad("st.global.u64 [r1], r2", &["`.u64`"]);
         bad("add.foo.u32 r1, r2, r3", &["`.foo`", "ignored on purpose: .lo .rn .approx .sync .pred .nc .ca .cg"]);
         bad("mad.hi.u32 r1, r2, r3, r4", &["`.hi`"]);

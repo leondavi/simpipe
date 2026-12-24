@@ -2,7 +2,7 @@
 //!
 //! Every lane of a warp has its own PC. Lanes that share a PC form a *group*
 //! and issue together, so lanes reconverge whenever they happen to meet at
-//! the same instruction. Reconvergence is also enforced, as on Volta, with
+//! the same instruction. Reconvergence is also enforced with
 //! **convergence barriers**: a divergent branch registers a barrier at its
 //! reconvergence point (the immediate post-dominator computed by the
 //! assembler, the place where a compiler puts `BSYNC`) for the lanes of the

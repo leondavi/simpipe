@@ -67,6 +67,48 @@ impl Default for X87 {
 }
 
 impl X87 {
+    /// Checkpoint state (see [`crate::checkpoint`]).
+    pub(super) fn save_checkpoint(&self, e: &mut crate::checkpoint::Enc) {
+        for r in &self.st {
+            e.u16(r.se);
+            e.u64(r.sig);
+        }
+        e.raw(&self.slot);
+        e.u8(self.top);
+        e.u8(self.empty);
+        e.u16(self.fcw);
+        e.u16(self.fsw);
+        e.u64(self.fip);
+        e.u64(self.fdp);
+        e.u16(self.fop);
+    }
+
+    pub(super) fn restore_checkpoint(d: &mut crate::checkpoint::Dec) -> crate::types::SimResult<Self> {
+        let mut st = [F80::ZERO; 8];
+        for r in st.iter_mut() {
+            r.se = d.u16()?;
+            r.sig = d.u64()?;
+        }
+        let mut slot = [0u8; 8];
+        slot.copy_from_slice(d.raw(8)?);
+        if slot.iter().any(|&s| s > 7) {
+            return Err(crate::types::SimError::Load("checkpoint: invalid x87 register map".into()));
+        }
+        Ok(X87 {
+            st,
+            slot,
+            top: d.u8()? & 7,
+            empty: d.u8()?,
+            fcw: d.u16()?,
+            fsw: d.u16()?,
+            fip: d.u64()?,
+            fdp: d.u64()?,
+            fop: d.u16()?,
+        })
+    }
+}
+
+impl X87 {
     #[inline]
     fn phys(&self, i: u8) -> usize {
         ((self.top + i) & 7) as usize

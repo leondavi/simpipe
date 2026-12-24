@@ -17,9 +17,10 @@ NumPy arrays are accepted and returned when NumPy is installed.
 
 from __future__ import annotations
 
+import json
 import numbers
 import struct
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
 
 from . import _core
 from .config import GpuConfig
@@ -54,6 +55,7 @@ class Kernel:
     """
 
     def __init__(self, source: str):
+        """Assemble a kernel from SIMT assembly ``source``."""
         self._k = _core.Kernel(source)
         self.source = source
 
@@ -83,10 +85,12 @@ class Kernel:
 
     @property
     def name(self) -> str:
+        """The kernel's name (its ``.kernel`` directive)."""
         return self._k.name
 
     @property
     def regs_used(self) -> int:
+        """Registers per thread; with the WG size it limits occupancy."""
         return self._k.regs_used
 
     @property
@@ -116,15 +120,20 @@ class Buffer:
     """A typed device buffer."""
 
     def __init__(self, device: "Device", addr: int, count: int, dtype: str):
+        """A view of ``count`` values of ``dtype`` at device address ``addr``
+        (use :meth:`Device.alloc` or :meth:`Device.array` to make one)."""
         if dtype not in _DTYPES:
             raise ValueError(f"dtype must be one of {sorted(_DTYPES)}")
         self.device, self.addr, self.count, self.dtype = device, addr, count, dtype
 
     @property
     def nbytes(self) -> int:
+        """Size in bytes."""
         return 4 * self.count
 
     def write(self, values: Any) -> "Buffer":
+        """Write ``values`` (a list or NumPy array, at most ``count``) from
+        the start of the buffer; returns the buffer."""
         vals = list(values.tolist() if hasattr(values, "tolist") else values)
         if len(vals) > self.count:
             raise ValueError(f"{len(vals)} values do not fit in a buffer of {self.count}")
@@ -138,6 +147,8 @@ class Buffer:
         return self
 
     def read(self, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any:
+        """Read the first ``n`` values (default: all). Returns a NumPy array
+        when NumPy is installed (``numpy=False``: always a list)."""
         n = self.count if n is None else int(n)
         if not 0 <= n <= self.count:
             raise ValueError(f"cannot read {n} values from a buffer of {self.count}")
@@ -161,6 +172,9 @@ class Device:
     """A simulated GPU (global memory + timing model)."""
 
     def __init__(self, config: Union[GpuConfig, str, None] = None, **overrides: Any):
+        """A device from a :class:`GpuConfig` or a preset name (default
+        ``edu-small``); keyword overrides use ``__`` for dots
+        (``Device("edu-small", l1__hit_latency=20)``)."""
         if config is None:
             cfg = GpuConfig.preset("edu-small")
         elif isinstance(config, str):
@@ -174,9 +188,12 @@ class Device:
         self.last_stats: Optional[GpuStats] = None
 
     def alloc(self, count: int, dtype: str = "f32") -> Buffer:
+        """Allocate a buffer of ``count`` values of ``dtype`` (``f32``,
+        ``u32`` or ``i32``)."""
         return Buffer(self, self._gpu.alloc(4 * int(count)), int(count), dtype)
 
     def zeros(self, count: int, dtype: str = "f32") -> Buffer:
+        """Allocate a zero-filled buffer (fresh device memory is zero)."""
         return self.alloc(count, dtype)
 
     def array(self, values: Any, dtype: Optional[str] = None) -> Buffer:
@@ -191,6 +208,7 @@ class Device:
         return self.alloc(len(vals), dtype).write(vals)
 
     def free_all(self) -> None:
+        """Free every buffer; their addresses may be reused."""
         self._gpu.free_all()
 
     def occupancy(self, kernel: Kernel, block: Dim) -> Tuple[int, str, float]:
@@ -207,21 +225,278 @@ class Device:
         ``args`` may mix buffers, ints and floats.
         """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
-        params: List[int] = []
-        for i, a in enumerate(args):
-            if isinstance(a, Buffer):
-                params.append(a.addr & 0xFFFFFFFF)
-            elif isinstance(a, numbers.Integral):  # int, bool, NumPy integers
-                v = int(a)
-                if not -(2**31) <= v < 2**32:
-                    raise ValueError(f"kernel argument {i} ({v}) does not fit in 32 bits")
-                params.append(v & 0xFFFFFFFF)
-            elif isinstance(a, numbers.Real):  # float, NumPy floats
-                params.append(struct.unpack("<I", struct.pack("<f", float(a)))[0])
-            else:
-                raise TypeError(f"unsupported kernel argument {i}: {a!r}")
-        self.last_stats = GpuStats.from_json(self._gpu.launch(k._k, _dim3(grid), _dim3(block), params))
+        self.last_stats = GpuStats.from_json(self._gpu.launch(k._k, _dim3(grid), _dim3(block), _params(args)))
         return self.last_stats
+
+    def begin(self, kernel: Union[Kernel, str], grid: Dim, block: Dim, args: Sequence[Any] = ()) -> "LaunchRun":
+        """Start a launch that advances step by step (see :class:`LaunchRun`),
+        to watch its statistics or memory while it runs::
+
+            run = dev.begin(k, grid=8, block=256, args=[x, y, n])
+            while run.step(1000):
+                print(run.cycle, run.stats().ipc)
+            stats = run.finish()
+
+        Running it to the end, in steps of any size, gives exactly the
+        results of :meth:`launch`. Until the run is finished (or abandoned)
+        the device belongs to it: other device calls raise ``RuntimeError``.
+        """
+        k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
+        return LaunchRun(self, self._gpu.begin_launch(k._k, _dim3(grid), _dim3(block), _params(args)))
+
+    @property
+    def busy(self) -> bool:
+        """Whether a stepped launch (:meth:`begin`) holds the device."""
+        return bool(self._gpu.busy)
+
+    def copy_cycles(self, nbytes: int) -> int:
+        """Cycles a copy of ``nbytes`` takes on the idle host link
+        (``host_link.latency + ceil(nbytes / host_link.bytes_per_cycle)``)."""
+        return int(self._gpu.copy_cycles(int(nbytes)))
+
+    def run_plan(self, plan: "Plan") -> "PlanResult":
+        """Run a :class:`Plan` of copies, launches and events on streams."""
+        cmds, blobs, kernels = plan._encode()
+        text, data = self._gpu.run_plan(json.dumps(cmds), blobs, [k._k for k in kernels])
+        res = PlanResult(json.loads(text), list(data), plan._downloads)
+        if res.kernels:
+            self.last_stats = res.kernels[-1]
+        return res
+
+    def run_plan_file(self, path: str) -> "PlanResult":
+        """Run a TOML launch plan file (see ``simpipe gpu --plan``)."""
+        text, data, bufs = self._gpu.run_plan_file(str(path))
+        by_addr = {b["addr"]: b for b in json.loads(bufs)}
+        res = json.loads(text)
+        downloads: List[Tuple[str, int]] = []
+        for c in res["commands"]:
+            if c["kind"] == "download":
+                b = by_addr.get(int(c["label"].split()[0], 16))
+                downloads.append((b["type"], b["count"]) if b else ("u32", 0))
+        return PlanResult(res, list(data), downloads)
 
     def __repr__(self) -> str:
         return f"Device(config={self.config.name or self.config.get('name', '?')!r})"
+
+
+class LaunchRun:
+    """A GPU launch in progress, started by :meth:`Device.begin`.
+
+    Advance it with :meth:`step`; between steps read :attr:`cycle`,
+    :meth:`stats` (statistics of the cycles so far) and buffers
+    (:meth:`read`). :meth:`finish` runs to the end and returns the final
+    :class:`GpuStats`; :meth:`abandon` stops where it is (memory keeps what
+    was written so far). Used as a context manager, the run is abandoned on
+    exit unless it was finished.
+    """
+
+    def __init__(self, device: Device, core_run: Any):
+        """Wrap the engine's run (use :meth:`Device.begin` to make one)."""
+        self.device = device
+        self._run = core_run
+
+    def step(self, cycles: int = 1000) -> bool:
+        """Advance at most ``cycles`` cycles; ``True`` while unfinished.
+        A kernel error (fault, deadlock, ``max_cycles``) raises here."""
+        return self._run.step(int(cycles))
+
+    @property
+    def cycle(self) -> int:
+        """Cycles simulated so far."""
+        return self._run.cycle
+
+    @property
+    def done(self) -> bool:
+        """Whether the launch has ended (or is over)."""
+        return self._run.done
+
+    def stats(self) -> GpuStats:
+        """Statistics of the cycles simulated so far (the final statistics'
+        fields; timeline windows still open are left out)."""
+        return GpuStats.from_json(self._run.stats())
+
+    def read(self, buf: Buffer, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any:
+        """Read the first ``n`` values of ``buf`` as the launch has written
+        them so far (like :meth:`Buffer.read`)."""
+        n = buf.count if n is None else int(n)
+        if not 0 <= n <= buf.count:
+            raise ValueError(f"cannot read {n} values from a buffer of {buf.count}")
+        words = self._run.read_u32(buf.addr, n)
+        raw = struct.pack(f"<{n}I", *words)
+        vals = list(struct.unpack(f"<{n}{_DTYPES[buf.dtype]}", raw))
+        if numpy is not False:
+            try:
+                import numpy as np
+
+                return np.array(vals, dtype={"f32": np.float32, "u32": np.uint32, "i32": np.int32}[buf.dtype])
+            except ModuleNotFoundError:
+                if numpy:
+                    raise
+        return vals
+
+    def run_with(self, callback: Callable[["LaunchRun"], Optional[bool]], every: int = 1000) -> GpuStats:
+        """Run to the end, calling ``callback(run)`` every ``every`` cycles;
+        returning ``False`` from it abandons the launch (the statistics so
+        far are returned). Otherwise returns :meth:`finish`'s statistics."""
+        every = int(every)
+        if every <= 0:
+            raise ValueError("every must be a positive number of cycles")
+        while self.step(every):
+            if callback(self) is False:
+                st = self.stats()
+                self.abandon()
+                return st
+        return self.finish()
+
+    def finish(self) -> GpuStats:
+        """Run to the end and return the final statistics, exactly those of
+        :meth:`Device.launch` (also stored as ``device.last_stats``). The
+        device is free again afterwards."""
+        st = GpuStats.from_json(self._run.finish())
+        self.device.last_stats = st
+        return st
+
+    def abandon(self) -> None:
+        """Stop the launch here and free the device (no-op if it is over)."""
+        self._run.abandon()
+
+    def __enter__(self) -> "LaunchRun":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.abandon()
+
+    def __repr__(self) -> str:
+        return f"LaunchRun(cycle={self.cycle if not self.done else 'done'}, done={self.done})"
+
+
+def _params(args: Sequence[Any]) -> List[int]:
+    """Kernel parameters as 32-bit words: buffers by address, integers and
+    floats by value."""
+    params: List[int] = []
+    for i, a in enumerate(args):
+        if isinstance(a, Buffer):
+            params.append(a.addr & 0xFFFFFFFF)
+        elif isinstance(a, numbers.Integral):  # int, bool, NumPy integers
+            v = int(a)
+            if not -(2**31) <= v < 2**32:
+                raise ValueError(f"kernel argument {i} ({v}) does not fit in 32 bits")
+            params.append(v & 0xFFFFFFFF)
+        elif isinstance(a, numbers.Real):  # float, NumPy floats
+            params.append(struct.unpack("<I", struct.pack("<f", float(a)))[0])
+        else:
+            raise TypeError(f"unsupported kernel argument {i}: {a!r}")
+    return params
+
+
+def _pack(values: Any, dtype: str) -> bytes:
+    vals = values.tolist() if hasattr(values, "tolist") else list(values)
+    if dtype == "f32":
+        return struct.pack(f"<{len(vals)}f", *[float(v) for v in vals])
+    if dtype == "u32":
+        return struct.pack(f"<{len(vals)}I", *[int(v) & 0xFFFFFFFF for v in vals])
+    return struct.pack(f"<{len(vals)}i", *[int(v) for v in vals])
+
+
+class Plan:
+    """Copies, kernel launches and events on streams, run on one clock::
+
+        plan = gpu.Plan()
+        plan.upload(x, host_values)            # stream 0
+        plan.launch(k, grid=4, block=256, args=[x, y, n])
+        plan.download(y)
+        plan.upload(z, other_values, stream=1) # overlaps with stream 0
+        res = dev.run_plan(plan)
+        print(res.cycles, res.downloads[0][:4], res.commands)
+
+    Commands of one stream run in order; different streams overlap.
+    ``record(name, stream)`` marks a point of a stream and ``wait(name,
+    stream)`` holds another stream until it. Copies go over the device's
+    host link (``host_link`` in the GPU configuration).
+    """
+
+    def __init__(self) -> None:
+        self._cmds: List[dict] = []
+        self._blobs: List[bytes] = []
+        self._kernels: List[Kernel] = []
+        self._downloads: List[Tuple[str, int]] = []
+
+    def upload(self, buf: Buffer, values: Any, stream: int = 0) -> int:
+        """Copy host ``values`` to ``buf``. Returns the command index."""
+        data = _pack(values, buf.dtype)
+        if len(data) > buf.nbytes:
+            raise ValueError(f"{len(data) // 4} values do not fit in a buffer of {buf.count}")
+        self._blobs.append(data)
+        return self._push({"op": "upload", "stream": stream, "addr": buf.addr, "blob": len(self._blobs) - 1})
+
+    def download(self, buf: Buffer, stream: int = 0) -> int:
+        """Copy ``buf`` back to the host; its values are in ``PlanResult.downloads``."""
+        self._downloads.append((buf.dtype, buf.count))
+        return self._push({"op": "download", "stream": stream, "addr": buf.addr, "len": buf.nbytes})
+
+    def launch(
+        self, kernel: Union[Kernel, str], grid: Dim, block: Dim, args: Sequence[Any] = (), stream: int = 0
+    ) -> int:
+        """Launch ``kernel`` (see :meth:`Device.launch`) on ``stream``."""
+        k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
+        self._kernels.append(k)
+        return self._push(
+            {
+                "op": "launch",
+                "stream": stream,
+                "kernel": len(self._kernels) - 1,
+                "grid": list(_dim3(grid)),
+                "block": list(_dim3(block)),
+                "params": _params(args),
+            }
+        )
+
+    def record(self, event: str, stream: int = 0) -> int:
+        """Record ``event`` at this point of ``stream``."""
+        return self._push({"op": "record", "stream": stream, "event": event})
+
+    def wait(self, event: str, stream: int = 0) -> int:
+        """Hold ``stream`` until the most recent earlier record of ``event``."""
+        return self._push({"op": "wait", "stream": stream, "event": event})
+
+    def _push(self, c: dict) -> int:
+        if not 0 <= int(c["stream"]) < 64:
+            raise ValueError("stream must be in 0..63")
+        self._cmds.append(c)
+        return len(self._cmds) - 1
+
+    def _encode(self) -> Tuple[List[dict], List[bytes], List[Kernel]]:
+        return self._cmds, self._blobs, self._kernels
+
+    def __len__(self) -> int:
+        return len(self._cmds)
+
+
+class PlanResult:
+    """The outcome of :meth:`Device.run_plan`.
+
+    ``cycles`` is the plan's total time, ``commands`` the timing of every
+    command (stream, kind, label, submit, start, end, bytes), ``kernels``
+    the statistics of every launch, ``downloads`` the values of every
+    download (in plan order), ``events`` the cycle of every recorded event
+    and ``link`` the host-link counters.
+    """
+
+    def __init__(self, res: dict, data: List[bytes], downloads: List[Tuple[str, int]]):
+        self.raw = res
+        self.cycles: int = res["cycles"]
+        self.commands: List[dict] = res["commands"]
+        self.kernels: List[GpuStats] = [GpuStats.from_json(json.dumps(k)) for k in res["kernels"]]
+        self.events: dict = res["events"]
+        self.link: dict = res["link"]
+        self.downloads: List[List[Any]] = []
+        for (dtype, _), d in zip(downloads, data):
+            fmt = {"f32": "f", "u32": "I", "i32": "i"}[dtype]
+            self.downloads.append(list(struct.unpack(f"<{len(d) // 4}{fmt}", d)))
+
+    def elapsed(self, start: str, end: str) -> int:
+        """Cycles between the records of two events."""
+        return int(self.events[end] - self.events[start])
+
+    def __repr__(self) -> str:
+        return f"PlanResult(cycles={self.cycles}, commands={len(self.commands)}, kernels={len(self.kernels)})"

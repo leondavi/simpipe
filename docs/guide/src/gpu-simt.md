@@ -461,9 +461,132 @@ Every launch reports where the issue slots went. Use it as a decision tree:
 
 The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupancy, SIMD efficiency, coalescing, cache hit rates, a per-CU timeline (set `timeline_interval`) and IPC per CU. Compare SG schedulers with `-s scheduler=lrr`, `gto` or `two_level`.
 
+### Which instruction? The per-instruction profile
+
+The breakdown says *why* slots are lost; the per-instruction profile says *where*. Every instruction of the kernel gets its executions, active lanes, global sectors and transactions, local-memory bank conflicts, and the stalled slots charged to it: when a scheduler cannot issue, the slots are charged to the instruction its first waiting SG is stuck at, so the stall columns of all instructions add up exactly to the breakdown above. Print it with `--profile` (the 20 most expensive instructions; `--profile 0` lists all):
+
+```shell
+simpipe gpu matmul_matrix_unit.simt --grid 4,4 --block 32 \
+    --buffer u32:2048:ones --buffer u32:2048:ones --buffer f32:4096:zero --scalar 64 --profile
+```
+
+The same report starts with the operations by precision (fp32, fp16, bf16, 8-bit, matrix), the bytes moved at each memory level and a **roofline** summary: achieved operations per second and DRAM bandwidth against the configured peaks (`clock_ghz` turns cycles into seconds), the arithmetic intensity (operations per DRAM byte) and whether the kernel sits left of the ridge point (memory bound) or right of it (compute bound). The GPU Dashboard draws the roofline and lists the instructions in a table; Python gets the same data in `stats.pc_profile`, `stats.flops` and `stats.roofline`.
+
+DRAM traffic includes the write-back of the L2's dirty lines when the launch ends (`l2_flush_lines`, `l2_flush_cycles`), so a kernel's output is counted even if it would still sit in the L2. Kernels that overlap on [streams](#streams-timed-copies-and-launch-plans) share the L2: the last one to end writes back the lines of all of them.
+## L2 slices and the crossbar
+
+By default the L2 is one cache shared by all CUs. Real GPUs cut it into slices, each in front of part of the memory, with an on-chip network between the CUs and the slices. Turn that on with two settings:
+
+```bash
+simpipe gpu vector_add.simt --grid 64 --block 256 \
+    --buffer f32:16384:iota --buffer f32:16384:ones --buffer f32:16384:zero --scalar 16384 \
+    -s l2_slices=4 -s 'xbar={"latency":8,"port_bytes":32,"interleave_bytes":256}'
+```
+
+* `l2_slices = N` makes N address-interleaved slices. Consecutive `xbar.interleave_bytes` (256) bytes belong to one slice, the next 256 to the next slice, and so on. `l2.size_kb`, `l2.ports` and `l2.mshrs` stay totals: each slice gets a share and has its own ports and miss registers.
+* `xbar` is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves `port_bytes` per cycle (0 = unlimited), and a packet takes `latency` cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network.
+
+The summary then shows the accesses per slice, and `LaunchStats.l2_slices` and `LaunchStats.xbar` hold the details. Two effects to try:
+
+| Experiment | What you see |
+|---|---|
+| Spread accesses: consecutive SGs touch consecutive 256-byte chunks | Every slice does a quarter of the work; bandwidth grows with the number of slices |
+| A hot spot: a stride of `slices x 256` bytes between SGs | Every access lands in slice 0: its ports are the bottleneck and the kernel slows down by up to the number of slices |
+| A narrow crossbar: `port_bytes = 16` | A CU needs two cycles per 32-byte sector; streaming kernels become crossbar-bound (`xbar.contention_cycles`) |
+
+The presets keep one slice and an ideal crossbar, so their results are the same as before.
+
+## Streams, timed copies and launch plans
+
+`simpipe gpu kernel` measures the kernel alone: buffers appear in device memory for free. To include the host-device copies, add `--copy-timing`. Every buffer is uploaded over the host link, the kernel runs and every buffer is downloaded, one after another:
+
+```bash
+simpipe gpu vector_add.simt --grid 4 --block 256 --copy-timing \
+    --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
+```
+
+A copy of `b` bytes takes `host_link.latency + ceil(b / host_link.bytes_per_cycle)` cycles (defaults: 1400 cycles and 11.4 bytes per cycle, about 1 microsecond and 16 GB/s at 1.4 GHz). Copies in the same direction wait for each other; uploads and downloads overlap unless `host_link.full_duplex = false`.
+
+To overlap copies with kernels, or kernels with each other, write a **launch plan**: buffers, kernels and a list of commands on **streams**. Commands of one stream run in order; different streams overlap. `record` marks a point of a stream and `wait` holds another stream until that point.
+
+```toml
+# overlap.toml: two independent pipelines on two streams
+preset = "edu-small"
+
+[buffers]
+a = { type = "f32", count = 4096, init = "iota" }
+b = { type = "f32", count = 4096, init = "ones" }
+c = { type = "f32", count = 4096 }
+x = { type = "f32", count = 4096, init = "rand" }
+y = { type = "f32", count = 4096, init = "ones" }
+
+[kernels]
+vadd = { file = "vector_add.simt" }   # next to the plan, or a bundled example
+saxpy = { file = "saxpy.simt" }
+
+[[command]]
+upload = "a"
+[[command]]
+upload = "b"
+[[command]]
+launch = "vadd"
+grid = 16
+block = 256
+args = ["a", "b", "c", 4096]
+[[command]]
+download = "c"
+
+[[command]]
+stream = 1
+upload = "x"
+[[command]]
+stream = 1
+upload = "y"
+[[command]]
+stream = 1
+launch = "saxpy"
+grid = 16
+block = 256
+args = [4096, 2.0, "x", "y"]
+[[command]]
+stream = 1
+download = "y"
+```
+
+```bash
+simpipe gpu --plan overlap.toml
+```
+
+The output lists every command with its stream, start and end cycle, then the first values of every downloaded buffer. `--json FILE` writes the whole result, with the statistics of every kernel. A buffer's `init` is its host data (`zero`, `iota`, `ones`, `rand` with an optional `seed`, a number, or a list); device buffers start at zero until an `upload`. Launch arguments are buffer names, integers or floats.
+
+How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. Two small kernels therefore run side by side, on different CUs. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.
+
+From Python:
+
+```python
+from simpipe import gpu
+
+dev = gpu.Device("edu-small")
+k = gpu.Kernel.from_file("examples/gpu/vector_add.simt")
+a, b, c = dev.zeros(1024), dev.zeros(1024), dev.zeros(1024)
+plan = gpu.Plan()
+plan.upload(a, range(1024))
+plan.upload(b, [1.0] * 1024, stream=1)
+plan.record("b_ready", stream=1)
+plan.wait("b_ready")                  # stream 0 waits for stream 1's upload
+plan.launch(k, grid=4, block=256, args=[a, b, c, 1024])
+plan.download(c)
+res = dev.run_plan(plan)
+print(res.cycles, res.downloads[0][:4])
+for cmd in res.commands:
+    print(cmd["stream"], cmd["kind"], cmd["start"], cmd["end"])
+```
+
+`dev.run_plan_file("overlap.toml")` runs a plan file, and the Rust API is `gpu::stream::Plan` with `Gpu::run_plan`.
+
 ## ISA quick reference
 
-`T` is a type suffix: `.u32`, `.s32`, `.f32`, `.b32`; memory accesses also accept `.u8 .s8 .u16 .s16`. Operands are registers `r0`-`r255`, predicates `p0`-`p7`, special registers, or immediates (decimal, `0x` hex, `0b` binary, floats such as `1.5` for `.f32`).
+`T` is a type suffix: `.u32`, `.s32`, `.f32`, `.b32`, and the packed 16-bit floats `.f16x2 .bf16x2`; memory accesses also accept `.u8 .s8 .u16 .s16 .f16 .bf16`. Vector operands name consecutive registers: `{r4, r5, r6, r7}` or `{r4..r7}`. Operands are registers `r0`-`r255`, predicates `p0`-`p7`, special registers, or immediates (decimal, `0x` hex, `0b` binary, floats such as `1.5` for `.f32`).
 
 | Instruction | Semantics | Unit |
 |---|---|---|
@@ -480,19 +603,26 @@ The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupan
 | `rcp`, `sqrt`, `rsqrt`, `sin`, `cos`, `ex2`, `lg2.f32 d, a` | Transcendentals | SFU |
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | Type conversion | ALU |
 | `ld.{global,shared}.T d, [addr]`; `st.{global,shared}.T [addr], a` | Load and store; `[rN]`, `[rN+imm]`, `[imm]` | LDST |
+| `ld/st.{global,shared}.{v2,v4}.T` | Vector load and store of 2 or 4 consecutive registers | LDST |
 | `ld.param d, [i]` | Launch parameter `i` | ALU |
 | `atom.{global,shared}.OP.T d, [addr], b [, c]` | Atomic read-modify-write; returns the old value | LDST |
+| `red.{global,shared}.OP.T [addr], b` | Atomic without a result: the SG does not wait for it | LDST |
 | `vote.{any,all}.pred pD, [!]p`; `vote.ballot.b32 d, [!]p` | SG votes | ALU |
-| `shfl.{idx,up,down,xor}.b32 d, a, b` | SG shuffles | ALU |
+| `shfl.{idx,up,down,xor}.b32 d, a, b [, w]` | SG shuffles, optionally within segments of `w` lanes | ALU |
+| `sgreduce.OP.T d, a`; `sgscan[.excl].OP.T d, a` | SG-wide reduction and prefix scan (`add min max`) | ALU |
+| `popc`, `clz`, `brev.b32 d, a`; `bfe`, `bfi`, `perm` | Bit counting, bit reverse, bit-field extract and insert, byte permute | ALU |
+| `dot4.s32.s8 d, a, b, c` | `c` plus the dot product of the four bytes of `a` and `b` | ALU |
+| `add`, `mul`, `fma`, ... `.f16x2` / `.bf16x2` | Two 16-bit floats per register, correctly rounded | ALU |
+| `tmac.m16n16k16.f32.f16 D, A, B, C` | SG-wide tile multiply-accumulate on the matrix unit | MATRIX |
 | `bra label` | Branch; diverges when guarded and lanes disagree | CTRL |
-| `bar.sync [id]` | WG-wide barrier | CTRL |
-| `membar` | Wait for this SG's outstanding memory operations | CTRL |
+| `bar.sync [id [, n]]`; `bar.arrive id [, n]` | WG barrier `id` (0 to 15), optionally for `n` threads; `arrive` does not wait | CTRL |
+| `membar` | Wait for this SG's outstanding memory operations (and, under `memory_model = "relaxed"`, invalidate the CU's L1) | CTRL |
 | `exit`, `ret` | End the executing lanes | CTRL |
 | `nop` | | CTRL |
 
 Directives: `.kernel name` starts a kernel (a file may contain several; select one with `--kernel`), `.shared BYTES` reserves local memory per WG, `.reg N` reserves registers. Comments start with `//` or `#`. Every kernel ends with an implicit `exit`.
 
-The complete reference, including the timing model, the GPU presets and the known simplifications, is in [`examples/gpu/README.md`](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md). Prefer to write C-like code? See [OpenCL kernels](opencl.html).
+The complete reference, including 16-bit floating point, the matrix unit and its fragment layout, the memory models, the timing model, the GPU presets and the known simplifications, is in [`examples/gpu/README.md`](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md). Prefer to write C-like code? See [OpenCL kernels](opencl.html).
 
 ## Example kernels
 
@@ -506,5 +636,7 @@ The complete reference, including the timing model, the GPU presets and the know
 | `histogram_atomic.simt` | Global atomics and contention |
 | `divergence_demo.simt` | Branch divergence and automatic reconvergence |
 | `warp_shuffle_reduce.simt` | SG shuffles: a reduction without local memory |
+| `matmul_matrix_unit.simt` | The matrix unit with f16 inputs and vector loads, about 10 times faster than `matmul_tiled` |
+| `message_passing.simt` | The relaxed memory model: why a consumer needs a fence |
 
 All are in [`examples/gpu`](https://github.com/leondavi/simpipe/tree/master/examples/gpu). The three kernels written for this page are in [`docs/guide/kernels`](https://github.com/leondavi/simpipe/tree/master/docs/guide/kernels).

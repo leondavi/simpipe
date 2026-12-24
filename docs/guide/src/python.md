@@ -1,7 +1,7 @@
 ---
 title: Python guide
 description: The simpipe Python API - Config, Simulator, run and step, statistics and top-down, pipeline views, parallel sweeps with pandas and matplotlib, sampling, the GPU Device, Kernel and Buffer, and the legacy v1 API.
-lede: `import simpipe` gives you the full engine from Python: presets and validated overrides, step-by-step control and inspection, statistics as plain dictionaries, parallel sweeps that release the GIL, and the GPU. The outputs shown on this page come from simpipe 0.1.2.
+lede: `import simpipe` gives you the full engine from Python: presets and validated overrides, step-by-step control and inspection, statistics as plain dictionaries, parallel sweeps that release the GIL, and the GPU. The outputs shown on this page come from a release build; rerun a command to check it against your version.
 ---
 
 ## Installing
@@ -10,7 +10,7 @@ Every release carries prebuilt wheels for Python 3.9 or newer on Linux (x86-64, 
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
@@ -34,7 +34,7 @@ Stats(ooo-medium: 5433531 insts, 2110429 cycles, IPC 2.575, branch MPKI 0.04, L1
 2.574609712053805 2110429 5433531
 ```
 
-`sp.run(program, config, args=(), stdin=None, env=None, **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). `args`, `stdin` and `env` are passed to the program as for `Simulator` (below). Keyword overrides use double underscores for dots:
+`sp.run(program, config, args=(), stdin=None, env=None, files=None, out_dir=None, **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). `args`, `stdin`, `env` and `files` are passed to the program as for `Simulator` (below); with `out_dir`, the files the program created or changed are written there afterwards, like the CLI's `--out-dir`. Keyword overrides use double underscores for dots:
 
 ```python
 st = sp.run("prog", "ooo-medium", ooo__rob_size=256, bpred__kind="gshare", mem__l3=None)
@@ -70,13 +70,14 @@ KeyError: "unknown config key `rob_sz` in `ooo.rob_sz`; valid: ['commit_width', 
 | `Config.from_dict(partial)` | Merge a partial tree (optionally with `"preset"`) over a preset |
 | `Config.from_file(path)` | Load a JSON or TOML file (TOML needs Python 3.11+ or `tomli`) |
 | `cfg[path]`, `cfg.get(path, default)` | Read a value |
-| `cfg[path] = v`, `cfg.set(path, v)`, `cfg.update({...})` | Change values |
+| `cfg[path] = v`, `cfg.set(path, v)`, `cfg.update({...})` | Change values (setting a DRAM `preset` loads it) |
 | `cfg.copy()` | Independent copy |
 | `cfg.validate()` | Validate with the engine now (raises `ValueError`) |
 | `cfg.keys(prefix="")` | Iterate leaf paths |
 | `cfg.to_dict()`, `cfg.to_json()`, `cfg.to_toml()` | Export |
 | `cfg.save(path)` | Write a TOML file for a `.toml` path, JSON otherwise; `Config.from_file` and `simpipe -c` read both back |
 | `sp.presets()`, `sp.gpu_presets()` | List presets |
+| `sp.dram_presets()` | List DRAM technologies; `cfg.set("mem.dram.preset", "ddr5-4800")` (GPU: `dram.preset`) loads one into the DRAM keys, and keys set after it override it ([DRAM technologies](configuration.html#dram-technologies-and-clocks)) |
 
 Type and range errors are caught by the engine when the simulation is built, or earlier if you call `cfg.validate()`.
 
@@ -104,7 +105,7 @@ After 100 cycles nothing has committed yet: the first instruction fetches miss a
 
 | Member | What it does |
 |---|---|
-| `Simulator(program, config=None, args=(), stdin=None, env=None, **overrides)` | Build a simulation. `args` is the full argument vector, `argv[0]` included; when empty, the program gets its file name (without directories) as `argv[0]`. `stdin` is bytes or text the program reads; `env` is a dict or `KEY=VALUE` list extending the default environment |
+| `Simulator(program, config=None, args=(), stdin=None, env=None, files=None, **overrides)` | Build a simulation. `args` is the full argument vector, `argv[0]` included; when empty, the program gets its file name (without directories) as `argv[0]`. `stdin` is bytes or text the program reads; `env` is a dict or `KEY=VALUE` list extending the default environment; `files` maps guest paths to contents (`bytes`) or host paths, the initial contents of the program's in-memory [guest file system](running-programs.html#guest-files) |
 | `run()` | Run to completion or a stop condition; returns `Stats` |
 | `step(cycles=1)` | Advance up to `cycles` cycles; `True` while running |
 | `run_until(insts, chunk=10000)` | Run until at least `insts` instructions have committed |
@@ -119,10 +120,47 @@ After 100 cycles nothing has committed yet: the first instruction fetches miss a
 | `symbols()` | Symbol table `{name: address}` |
 | `pipeview(core=0)` | Recorded pipeline timelines (needs `sim.pipeview_capacity`) |
 | `kanata(path=None, core=0)` | Kanata log text, written to `path` if given |
+| `written_files(core=0, thread=0)` | Files the program created or changed: `{guest path: bytes}` (deleted files and unchanged inputs are not included) |
+| `write_files(out_dir, core=0, thread=0)` | Write those files under the host directory `out_dir` at their guest paths, like `--out-dir`; returns how many |
+| `run_with(callback, every=10000)` | Run to completion, calling `callback(sim)` every `every` cycles; returning `False` stops early |
+| `symbol(name)`, `address(where)` | A symbol's address (`KeyError` naming close matches); `address` also takes `"name+offset"` |
+| `read_mem(addr, size)`, `write_mem(addr, data)` | Raw bytes of guest memory; `addr` is an address or a symbol |
+| `read_int(addr, size=8, signed=False)`, `write_int(addr, value, size=8)` | Little-endian integers |
+| `read_array(addr, count, dtype="u32")`, `write_array(addr, values, dtype="u32")` | Arrays of `u8`..`u64`, `i8`..`i64`, `f32`, `f64` |
+| `read_cstring(addr, max_len=4096)` | A NUL-terminated string |
+
+### Periodic callbacks
+
+`run_with` steps the simulation and calls a function between steps, for live plots or custom stop conditions. Stepping does not change results: a run in steps of any size is the same as `run()`.
+
+```python
+ipc = []
+sim = sp.Simulator("dep_chain.s", "ooo-medium")
+final = sim.run_with(lambda s: ipc.append(s.stats.ipc), every=5000)
+# Stop at the first 100000 committed instructions:
+sim = sp.Simulator("coremark", "ooo-medium")
+sim.run_with(lambda s: s.committed < 100_000, every=1000)
+```
+
+There is no per-instruction callback: calling into Python on every commit would slow simulation by orders of magnitude, so the hook works at a granularity of cycles. For per-instruction detail use the pipeline records below, the `--profile` hot-PC table, or the Kanata log.
+
+### Guest memory
+
+The program's memory can be read and written from Python at any time, without costing simulated time. Addresses are integers or symbol names, optionally with an offset:
+
+```python
+sim = sp.Simulator("prog.elf", "ooo-medium")
+sim.write_array("input", [5, 3, 9, 1], "i32")   # set the program's input before it runs
+sim.write_int("count", 4, size=4)
+sim.run()
+print(sim.read_array("input", 4, "i32"), sim.read_cstring("message"))
+```
+
+Reads return the functional state of the program, which runs ahead of commit by the instructions in flight (at most the core's window). Writes are seen by instructions that have not executed yet; write before the first step for results that do not depend on how the run is stepped. Memory never written reads as zero. `core=` and `thread=` select another hardware thread.
 
 ### Pipeline records
 
-With `sim.pipeview_capacity` set, `pipeview()` returns the last N micro-ops, in fetch order, with the cycle each stage started: fetch, decode, issue queue (rename), execute (issue), complete, retire. A stage that was never reached is 0 (in-order cores have no rename stage); fetch is always reached, possibly in cycle 0. A squashed micro-op is followed by its replay, and its retire entry is the cycle of the flush. `resolve` is the cycle a mispredicted branch resolved and redirected fetch:
+With `sim.pipeview_capacity` set, `pipeview()` returns the last N micro-ops, in fetch order, with the cycle each stage started: fetch, decode, issue queue (rename), execute (issue), complete, retire. A stage that was never reached is 0 (in-order cores have no rename stage); fetch is always reached, possibly in cycle 0. A squashed micro-op is followed by its replay (wrong-path micro-ops, with `ooo.wrong_path`, are squashed and never replayed), and its retire entry is the cycle of the flush. `resolve` is the cycle a mispredicted branch resolved and redirected fetch:
 
 ```python
 pv = sim.pipeview()
@@ -159,12 +197,14 @@ print(st.dram)
 | `branch_mpki()` | Branch mispredictions per 1000 instructions over all cores |
 | `level_miss_rate("l1d")` | Miss rate of a cache level over all cores' instances (`l1d.0`, `l1d.1`, ...); `None` if the level does not exist |
 | `meta` | What produced the result: version, command, program digests, the full configuration ([details](results.html#reproducing-a-result)) |
-| `cores[i]` | Per core: `ipc`, `cpi`, `uops`, `bpred`, `branch_mpki`, `topdown`, `stalls`, `op_mix`, `squashed_uops`, `loads`, `stores`, `store_forwards`, `avg_rob_occupancy`, `avg_iq_occupancy`, `avg_load_latency`, `fu_busy` |
+| `cores[i]` | Per core: `ipc`, `cpi`, `uops`, `bpred`, `branch_mpki`, `topdown`, `stalls`, `op_mix`, `squashed_uops`, `loads`, `stores`, `store_forwards`, `avg_rob_occupancy`, `avg_iq_occupancy`, `avg_load_latency`, `fu_busy`, `wrong_path` ([wrong-path execution](results.html#wrong-path-execution)) |
 | `caches` | List of cache levels; `cache("l1d")` finds one by exact name (with several cores, private caches are `l1d.0`, `l1d.1`, ...) |
 | `dram` | Reads, writes, row hits/misses/conflicts, latency, bytes, and the controller's reordered row hits, read/write turnarounds and refresh delays |
 | `samples` | Time series (needs `sim.sample_interval`) |
 | `profile` | Hot PCs (needs `sim.profile`) |
 | `topdown(core=0)` | Top-down fractions of issue slots |
+| `topdown_level2(core=0)` | Level-2 fractions: memory by level (`memory_l1` ... `memory_dram`, `memory_store`) and `frontend_latency` / `frontend_bandwidth` |
+| `profile_table(sort="cycles", n=None)` | Per-PC profile entries sorted by a column (`cycles`, `count`, `stall`, `misses`, `l2_misses`, `l3_misses`, `mispredicts`, `load_latency`, `bad_spec`), see [per-instruction profile](results.html#per-instruction-profile) |
 | `summary()` | One-line summary |
 | `flat()` | All numeric leaves as `{"a.b.c": value}` (without `meta`), handy for DataFrames |
 | `to_pandas_samples()` | Time series as a DataFrame |
@@ -219,6 +259,7 @@ rows = sp.sweep("examples/riscv/dep_chain.s", "ooo-medium",
 | `keep_stats` | Also store the full `Stats` in each row under `"stats"` |
 | `args` | Program arguments (full argv) |
 | `stdin`, `env`, `files` | Program inputs given to every run, as for `sp.run` (host files are read once) |
+| `out_dir` | Write the files each run created or changed under `out_dir/<i>`, `i` being the row's index |
 | `on_result` | Callback called with each finished row, for progress bars |
 
 `sp.compare(program, {"name": config, ...})` runs one program on several named configurations, and `sp.grid(params)` returns the list of points without running anything.
@@ -284,6 +325,29 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 
 The confidence interval describes the *statistical* uncertainty: here CPI 0.777 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2896, 0.2% away from the estimate of 1.2871. More units (a smaller `interval`) narrow the interval.
 
+## Checkpoints and SimPoint
+
+`sp.checkpoint` runs a program functionally and saves its state at instruction counts or at `"roi"` (the region-of-interest marker); it returns the files' contents and writes them when given `out`. A checkpoint is a program like any other: pass its path, or `sp.Program.checkpoint(data)`, to `sp.run`, `Simulator` or `sp.sweep`.
+
+```python
+data, = sp.checkpoint("coremark", at=[2_000_000], out="coremark-2M.ckpt")
+small = sp.run("coremark-2M.ckpt", "inorder-scalar", sim__warmup_insts=100_000, sim__max_insts=500_000)
+large = sp.run(sp.Program.checkpoint(data), "ooo-large", sim__warmup_insts=100_000, sim__max_insts=500_000)
+print(small.ipc, large.ipc)
+```
+
+The SimPoint flow (see [checkpoints and SimPoint](running-programs.html#checkpoints-and-simpoint)) has one function per step. `sp.bbv` returns the basic-block vectors as `.bb` text, and writes them with `out=`. `sp.checkpoint_simpoints` takes the SimPoint tool's `.simpoints` and `.weights` files (paths or their text) and saves the checkpoints and their plan into a directory. `sp.run_simpoints` simulates them under a configuration and returns the per-point results with `weighted_cpi` and `weighted_ipc`.
+
+```python
+sp.bbv("prog", interval=10_000_000, out="prog.bb")
+# ... run the SimPoint tool on prog.bb ...
+sp.checkpoint_simpoints("prog", "prog.simpoints", "prog.weights", interval=10_000_000,
+                        warmup=1_000_000, out_dir="points")
+for preset in ["ooo-medium", "ooo-large"]:
+    r = sp.run_simpoints("points", preset)
+    print(preset, r["weighted_cpi"], r["weighted_ipc"])
+```
+
 ## GPU: Device, Kernel and Buffer
 
 A kernel launches on a `grid` of **Work-Groups (WGs)** of `block` threads each. Each WG runs on one **Compute Unit (CU)**, in **Sub-Groups (SGs)** of `warp_size` lanes, and shares the CU's **local memory** (OpenCL's `__local`, declared with `.shared` in `.simt`).
@@ -324,6 +388,7 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 | `gpu.Kernel(source)`, `gpu.Kernel.from_file(path, name=None)` | Assemble a kernel (`name` selects one of several in a file) |
 | `kernel.name`, `regs_used`, `shared_bytes`, `disasm()` | Kernel information (`shared_bytes` is the local memory per WG) and the listing with reconvergence points |
 | `gpu.Kernel.from_opencl(src)`, `from_spirv(data)` | OpenCL C and SPIR-V; see [OpenCL kernels](opencl.html) |
+| `dev.begin(kernel, grid, block, args)` | Start a stepped launch; returns a `LaunchRun` (below) |
 
 `GpuStats` is a dictionary whose keys are also attributes. It holds every launch statistic. Field names keep their historical spelling: `warp` means SG, `block` WG, `sm` CU and `shared` local memory (so `warp_insts` counts SG instructions and `blocks_per_sm` is WGs per CU):
 
@@ -333,14 +398,43 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 | Throughput | `cycles`, `warp_insts`, `thread_insts`, `ipc`, `ipc_per_sm`, `sm_active_cycles`, `sm_warp_insts` |
 | Occupancy | `achieved_occupancy`, `theoretical_occupancy`, `occupancy_limiter`, `blocks_per_sm` |
 | Control flow | `simd_efficiency`, `branches`, `divergent_branches`, `lane_activity` (issued instructions by number of active lanes) |
-| Issue slots | `stalls` (`issued`, `scoreboard`, `memory`, `pipeline`, `mem_throttle`, `barrier`, `idle`, `drained`), `scheduler_stalls` (the same per scheduler or MIMD core), `unit_mix` (`alu`, `sfu`, `ldst`, `ctrl`) |
+| Issue slots | `stalls` (`issued`, `scoreboard`, `memory`, `pipeline`, `mem_throttle`, `barrier`, `idle`, `drained`), `scheduler_stalls` (the same per scheduler or MIMD core), `unit_mix` (`alu`, `sfu`, `ldst`, `ctrl`, `matrix`) |
 | Global memory | `global_load_insts`, `global_store_insts`, `global_load_transactions`, `global_store_transactions`, `global_atomic_transactions`, `global_requested_bytes`, `global_transferred_bytes`, `coalescing_efficiency` |
 | Local memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `atomic_insts`, `barriers` |
-| Caches and DRAM | `l1`, `l2` (the same fields as CPU caches), `l1_hit_rate`, `l2_hit_rate`, `dram` |
+| Caches and DRAM | `l1`, `l2` (the same fields as CPU caches), `l1_hit_rate`, `l2_hit_rate`, `dram`, `l2_flush_lines` and `l2_flush_cycles` (the L2 write-back at the end of the launch, included in `dram`) |
+| Profile | `pc_profile` (per instruction: `pc`, `line`, `text`, `execs`, `thread_execs`, `stalls` by reason, `sectors`, `transactions`, `bank_conflicts`), `flops` (`fp32`, `fp16`, `bf16`, `int8`, `matrix_fp16`, `matrix_int8`, `sfu`), `mem_bytes` (`local`, `l1`, `l2`, `dram`), `roofline` (achieved and peak rates, `arithmetic_intensity`, `ridge_point`, `bound`, `ceilings`) |
+| Memory model | `memory_model`, `stale_loads` |
 | Execution model | `exec_model`, `thread_ipc`, `issue_utilization`, `issue_units_per_sm`, `threads_per_issue_unit`, `logical_warp_size`, `reconvergences` and `its_yields` (ITS), `collectives` and `coalesce_merges` (MIMD) |
 | Time series | `timeline` (needs `timeline_interval`) |
 
-The [GPU guide](gpu-simt.html) explains them.
+The [GPU guide](gpu-simt.html) explains them. `stats.hot_instructions(n)` returns the `n` instructions that took the most issue slots, `stats.profile_table(n)` prints them, `stats.bound()` gives the roofline verdict, and `stats.plot_roofline()` draws the roofline with matplotlib.
+
+### Stepping a launch
+
+`dev.begin` starts a launch that advances in steps. Between steps, `stats()` gives the statistics of the cycles so far and `read(buf)` the contents of a buffer as the launch has written it. Run to the end in steps of any size, the results are exactly those of `dev.launch`:
+
+```python
+run = dev.begin(k, grid=4, block=256, args=[a, b, c, 1024])
+while run.step(100):
+    print(run.cycle, run.stats().thread_insts, run.read(c, 4))
+final = run.finish()            # also stored as dev.last_stats
+```
+
+| `LaunchRun` member | What it does |
+|---|---|
+| `step(cycles=1000)` | Advance at most `cycles` cycles; `True` while unfinished. A kernel error raises here |
+| `cycle`, `done` | Progress |
+| `stats()` | `GpuStats` of the cycles so far (timeline windows still open are left out) |
+| `read(buf, n=None, numpy=None)` | A buffer as written so far |
+| `run_with(callback, every=1000)` | Run to the end, calling `callback(run)` every `every` cycles; returning `False` abandons the launch |
+| `finish()` | Run to the end; the final `GpuStats` |
+| `abandon()` | Stop here; memory keeps what was written |
+
+While a launch is in progress the device belongs to it: other calls on the device or its buffers raise `RuntimeError` until it is finished or abandoned. Used in a `with` block, the launch is abandoned on exit unless it was finished.
+
+### Notebooks
+
+`Stats` and `GpuStats` display as summary tables in Jupyter. [`design_space.ipynb`](https://github.com/leondavi/simpipe/blob/master/examples/python/design_space.ipynb) sweeps the ROB size against the L1D MSHRs, plots the result, follows IPC during a run and steps a GPU launch.
 
 ### Comparing SG schedulers
 
@@ -416,9 +510,9 @@ n, code, out = sp.execute("examples/riscv/build/hello")   # functional only: (in
 print(sp.disassemble(0x00100513))                 # li a0, 1
 ```
 
-`sp.execute(program, max_insts=None, args=(), stdin=None, env=None)` runs a program functionally, without a timing model, and returns `(instructions, exit code, output)`; the exit code is `None` if `max_insts` stopped it first.
+`sp.execute(program, max_insts=None, args=(), stdin=None, env=None, files=None, out_dir=None)` runs a program functionally, without a timing model, and returns `(instructions, exit code, output)`; the exit code is `None` if `max_insts` stopped it first. With `out_dir`, the files the program created or changed are written there.
 
-`sp.Program.file(path)`, `Program.asm(source)`, `Program.elf(data)` and `Program.x86(code)` make the program type explicit; `sp.assemble(source)` returns the sections, symbols and entry point of a RISC-V source.
+`sp.Program.file(path)`, `Program.asm(source)`, `Program.elf(data)`, `Program.x86(code)` and `Program.checkpoint(data)` make the program type explicit; `sp.assemble(source)` returns the sections, symbols and entry point of a RISC-V source.
 
 ## Legacy v1 API
 
@@ -450,5 +544,6 @@ cfg = legacy.to_config(NUM_THREADS=2, FORWARD_EN=True)         # inspect the tra
 | [`gpu_saxpy.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_saxpy.py) | SAXPY under three SG schedulers |
 | [`gpu_exec_models.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/gpu_exec_models.py) | A k-way divergent kernel and a strided copy under the SIMT, ITS and MIMD execution models |
 | [`legacy_regression.py`](https://github.com/leondavi/simpipe/blob/master/examples/python/legacy_regression.py) | The v1 regression on a gem5 trace |
+| [`design_space.ipynb`](https://github.com/leondavi/simpipe/blob/master/examples/python/design_space.ipynb) | A Jupyter notebook: ROB size times L1D MSHRs with plots, IPC during a run, and a stepped GPU launch |
 
 Every function has a docstring: `help(sp.sweep)` or `help(gpu.Device)` in a Python shell.

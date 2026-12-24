@@ -30,11 +30,36 @@ pub fn root() -> Option<PathBuf> {
 /// Where the installers put the examples, for programs that do not live next
 /// to them (the Python package, a copied binary).
 fn installed() -> Vec<PathBuf> {
-    let mut v = vec![PathBuf::from("/usr/share/simpipe"), PathBuf::from("/usr/local/share/simpipe")];
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let mut v = vec![];
+    // install.sh's tarball prefix without root: `$XDG_DATA_HOME` or
+    // `~/.local`.
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        v.push(PathBuf::from(data).join("simpipe"));
+    }
+    if let Some(h) = &home {
+        v.push(h.join(".local/share/simpipe"));
+    }
+    // The .deb, the tarball as root, Homebrew (Apple silicon and Linux).
+    v.extend(
+        [
+            "/usr/share/simpipe",
+            "/usr/local/share/simpipe",
+            "/opt/homebrew/share/simpipe",
+            "/home/linuxbrew/.linuxbrew/share/simpipe",
+        ]
+        .map(PathBuf::from),
+    );
     if cfg!(target_os = "macos") {
         v.push(PathBuf::from("/Applications/simpipe.app/Contents/Resources"));
-        if let Some(home) = std::env::var_os("HOME") {
-            v.push(PathBuf::from(home).join("Applications/simpipe.app/Contents/Resources"));
+        if let Some(h) = &home {
+            v.push(h.join("Applications/simpipe.app/Contents/Resources"));
+        }
+    }
+    // The Windows installer (install.ps1) unpacks the release zip here.
+    if cfg!(windows) {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            v.push(PathBuf::from(local).join("simpipe"));
         }
     }
     v
@@ -99,6 +124,18 @@ pub fn benchmarks_in(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looks_where_every_installer_puts_the_examples() {
+        let dirs = installed();
+        for d in ["/usr/share/simpipe", "/usr/local/share/simpipe", "/opt/homebrew/share/simpipe"] {
+            assert!(dirs.contains(&PathBuf::from(d)), "{d}");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            // install.sh without root: the tarball under ~/.local.
+            assert!(dirs.contains(&PathBuf::from(home).join(".local/share/simpipe")));
+        }
+    }
 
     #[test]
     fn finds_the_installed_copy_first_and_needs_the_benchmarks() {

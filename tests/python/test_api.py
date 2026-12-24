@@ -155,6 +155,29 @@ def test_gpu_execution_models():
         gpu.Device("edu-small", exec_model="vliw")
 
 
+def test_gpu_profile_roofline_and_new_config():
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "vector_add.simt"))
+    dev = gpu.Device("edu-small", matrix__units=1, clock_ghz=1.0)
+    n = 4096
+    a, b, c = dev.zeros(n), dev.zeros(n), dev.zeros(n)
+    st = dev.launch(k, grid=n // 256, block=256, args=[a, b, c, n])
+    assert sum(p["execs"] for p in st.pc_profile) == st.warp_insts
+    assert sum(p["stalls"]["memory"] for p in st.pc_profile) == st.stalls["memory"]
+    hot = st.hot_instructions(3)
+    assert len(hot) == 3 and hot[0]["slots"] >= hot[-1]["slots"]
+    assert "ld.global" in st.profile_table(20)
+    assert st.flops["fp32"] == n and st.bound() == "memory"
+    assert st.mem_bytes["dram"] == st.dram["bytes"] == 3 * 4 * n
+    assert st.l2_flush_lines == 4 * n // 32
+    assert st.roofline["peak_dram_gbs"] == pytest.approx(st.roofline["peak_dram_bytes_per_cycle"])
+    assert "pc_profile.0.execs" not in st.flat()
+    relaxed = gpu.Device("edu-small", memory_model="relaxed")
+    bufs = [relaxed.zeros(n) for _ in range(3)]
+    assert relaxed.launch(k, grid=n // 256, block=256, args=bufs + [n]).memory_model == "relaxed"
+    with pytest.raises(ValueError):
+        gpu.Device("edu-small", memory_model="sequential")
+
+
 def test_gpu_errors():
     with pytest.raises(ValueError):
         gpu.Kernel(".kernel broken\n  addd r0, r1, r2\n")
@@ -367,7 +390,7 @@ buf: .space 64
 """
 
 
-def test_read_only_files_reach_the_program(tmp_path):
+def test_input_files_reach_the_program(tmp_path):
     prog = sp.Program.asm(CAT)
     assert sp.execute(prog, files={"/in/data.txt": b"from bytes"})[2] == "from bytes"
     host = tmp_path / "data.txt"
@@ -377,6 +400,34 @@ def test_read_only_files_reach_the_program(tmp_path):
     assert sim.output == "from a host file"
     # Without the file the open fails and nothing is printed.
     assert sp.execute(prog)[2] == ""
+
+
+def test_programs_write_files_in_memory(tmp_path):
+    prog = str(ROOT / "src_rs/simpipe-core/tests/data/files_rw.riscv64")
+    host = tmp_path / "data.txt"
+    host.write_bytes(b"original input\n")
+    files = {"/in/data.txt": host}
+    want = {
+        "/in/data.txt": b"CHANGEDl input\n",
+        "/out/report.txt": b"line 1\nline 2\nline 3\nappended\n",
+        "/out/sub/deep.txt": b"deep\n",
+    }
+    sim = sp.Simulator(prog, "inorder-scalar", files=files)
+    assert sim.written_files() == {}
+    assert sim.run().exit_code == 0
+    assert sim.written_files() == want
+    assert host.read_bytes() == b"original input\n", "the host file is never written"
+    assert sim.write_files(tmp_path / "o") == 3
+    assert (tmp_path / "o/out/sub/deep.txt").read_bytes() == b"deep\n"
+    n, code, out = sp.execute(prog, files=files, out_dir=tmp_path / "e")
+    assert code == 0 and "input now: CHANGEDl input" in out
+    assert (tmp_path / "e/in/data.txt").read_bytes() == want["/in/data.txt"]
+    sp.run(prog, "inorder-scalar", files=files, out_dir=tmp_path / "r")
+    assert (tmp_path / "r/out/report.txt").read_bytes() == want["/out/report.txt"]
+    rows = sp.sweep(prog, "inorder-scalar", {"bpred.kind": ["bimodal", "gshare"]}, files=files, out_dir=tmp_path / "s")
+    assert [r["error"] for r in rows] == [None, None]
+    for i in (0, 1):
+        assert (tmp_path / f"s/{i}/out/sub/deep.txt").read_bytes() == b"deep\n"
 
 
 def test_config_save_follows_the_extension(tmp_path):
@@ -425,3 +476,168 @@ def test_python_cli_prints_output_before_the_report(tmp_path):
         [sys.executable, "-m", "simpipe", "run", str(prog), "-p", "ooo-small"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
     ).stdout
     assert out.index("ok\n") < out.index("simpipe report"), out[:300]
+
+
+def test_checkpoints_continue_a_program_under_any_configuration(tmp_path):
+    whole = sp.execute(LOOP)
+    data = sp.checkpoint(LOOP, at=[100, 5000], out=str(tmp_path / "loop-{at}.ckpt"))
+    assert len(data) == 2 and data[0][:8] == b"SIMPCKPT"
+    assert (tmp_path / "loop-5000.ckpt").read_bytes() == data[1]
+    for prog, preset in [(sp.Program.checkpoint(data[1]), "inorder-scalar"), (str(tmp_path / "loop-5000.ckpt"), "ooo-large")]:
+        sim = sp.Simulator(prog, preset)
+        st = sim.run()
+        # The restored run commits the rest of the program and prints the
+        # same output with the same exit code.
+        assert st.insts + 5000 == whole[0]
+        assert st.exit_code == whole[1] == 7
+        assert sim.output == whole[2] == "ok\n"
+    with pytest.raises(ValueError, match="carries its own"):
+        sp.Simulator(sp.Program.checkpoint(data[0]), "ooo-small", stdin=b"x")
+    with pytest.raises(RuntimeError, match="before instruction"):
+        sp.checkpoint(LOOP, at=[10**9])
+
+
+def test_basic_block_vectors_and_simpoints(tmp_path):
+    text = sp.bbv(LOOP, interval=1000, out=str(tmp_path / "loop.bb"))
+    lines = text.splitlines()
+    assert (tmp_path / "loop.bb").read_text() == text
+    assert len(lines) == 9 and all(l.startswith("T:") for l in lines)
+    total = sum(int(p.split(":")[2]) for l in lines for p in l[1:].split(" "))
+    assert total == sp.execute(LOOP)[0]
+    plan = sp.checkpoint_simpoints(LOOP, "2 0\n6 1\n", "0.25 0\n0.75 1\n", interval=1000, warmup=500, out_dir=tmp_path / "pts")
+    assert [p["start"] for p in plan["points"]] == [1500, 5500]
+    r = sp.run_simpoints(tmp_path / "pts", "inorder-scalar", jobs=2)
+    cpis = [p["cpi"] for p in r["points"]]
+    assert r["weighted_cpi"] == pytest.approx(0.25 * cpis[0] + 0.75 * cpis[1])
+    assert r["weighted_ipc"] == pytest.approx(1 / r["weighted_cpi"])
+
+
+def test_dram_presets_and_clocks():
+    names = [n for n, _ in sp.dram_presets()]
+    assert names[0] == "custom" and "ddr5-4800" in names and "hbm2e" in names
+    cfg = sp.Config.preset("ooo-medium")
+    assert cfg["mem.dram.clock_ghz"] == 3.0 and cfg["mem.dram.preset"] == "custom"
+    # Setting the preset loads the device keys; later keys override them.
+    cfg.set("mem.dram.preset", "ddr5-4800")
+    assert (cfg["mem.dram.clock_ghz"], cfg["mem.dram.t_cas"], cfg["mem.dram.channels"]) == (2.4, 40, 2)
+    assert cfg["mem.dram.overhead"] == 24  # 10 ns at 2.4 GHz
+    cfg.set("mem.dram.t_cas", 44)
+    assert cfg.validate()["mem.dram.t_cas"] == 44
+    with pytest.raises(ValueError, match="unknown DRAM preset"):
+        sp.Config.preset("ooo-medium").set("mem.dram.preset", "ddr9")
+    part = sp.Config.from_dict({"mem": {"dram": {"t_rcd": 30, "preset": "ddr5-6400"}}})
+    assert (part["mem.dram.t_rcd"], part["mem.dram.t_cas"]) == (30, 52)
+    # The GPU: `dram.preset` and the GPU clock.
+    g = sp.GpuConfig.preset("edu-small", dram__preset="hbm2e", clock_ghz=1.8)
+    assert (g["dram.channels"], g["dram.clock_ghz"], g["clock_ghz"]) == (16, 1.6, 1.8)
+    g.validate()
+    gd = sp.GpuConfig.from_dict({"dram": {"preset": "lpddr5-6400", "channels": 8}})
+    assert (gd["dram.channels"], gd["dram.t_cas"]) == (8, 17)
+    # Memory-bound time follows the DRAM, not the core clock.
+    src = """
+.text
+_start:
+    li a0, 0x40000000
+    li s1, 4096
+    li t6, 3000
+1:  ld a1, 0(a0)
+    add a0, a0, s1
+    addi t6, t6, -1
+    bnez t6, 1b
+    li a0, 0
+    li a7, 93
+    ecall
+"""
+    slow = sp.run(src, config=sp.Config.preset("ooo-medium", freq_ghz=3.0, mem__l1d__prefetcher={"kind": "none"}))
+    fast = sp.run(src, config=sp.Config.preset("ooo-medium", freq_ghz=6.0, mem__l1d__prefetcher={"kind": "none"}))
+    assert fast.cycles > 1.5 * slow.cycles
+
+
+def test_profile_columns_topdown_level2_and_wrong_path():
+    src = (ROOT / "examples" / "riscv" / "pointer_chase.s").read_text()
+    st = sp.run(src, sp.Config.preset("ooo-medium", sim__profile=True))
+    rows = st.profile_table("misses", n=5)
+    assert rows[0].l1d_misses > 0
+    assert [r.l1d_misses for r in rows] == sorted((r.l1d_misses for r in rows), reverse=True)
+    for p in st.profile:
+        parts = p.stall_l1 + p.stall_l2 + p.stall_l3 + p.stall_dram + p.stall_store + p.stall_core
+        assert parts == p.stall_cycles
+        assert p.l1d_misses >= p.l2_misses >= p.l3_misses
+    with pytest.raises(ValueError):
+        st.profile_table("no_such_column")
+    td, l2 = st.topdown(), st.topdown_level2()
+    mem = sum(l2[k] for k in ("memory_l1", "memory_l2", "memory_l3", "memory_dram", "memory_store"))
+    assert mem == pytest.approx(td["backend_memory"])
+    assert l2["frontend_latency"] + l2["frontend_bandwidth"] == pytest.approx(td["frontend_bound"])
+    branchy = (ROOT / "examples" / "riscv" / "branchy.s").read_text()
+    off = sp.run(branchy, "ooo-medium")
+    on = sp.run(branchy, sp.Config.preset("ooo-medium", ooo__wrong_path=True))
+    assert on.insts == off.insts and on.exit_code == off.exit_code
+    assert off.core.wrong_path.episodes == 0 < on.core.wrong_path.episodes
+
+
+def test_multithreaded_process_with_coherence_and_interconnect():
+    cfg = sp.Config.preset("ooo-medium", cores=2, sim__multithreaded=True, mem__noc__topology="ring")
+    sim = sp.Simulator(ROOT / "examples/bin/riscv/mt-counter", cfg, args=["mt-counter", "2", "100"])
+    st = sim.run()
+    assert sim.output == "threads 2 counter 200 ok\n"
+    assert st.exit_code == 0
+    assert st.threading.threads_created == 2 and len(st.threading.threads) == 3
+    assert sum(st.threading.context_insts) == st.insts
+    assert st.coherence.protocol == "mesi" and st.coherence.c2c_transfers > 0
+    assert st.noc.topology == "ring" and st.noc.messages > 0
+    # Independent copies share nothing: no coherence or thread statistics.
+    plain = sp.run(ROOT / "examples/riscv/mlp.s", "ooo-small", cores=2, sim__max_insts=2000)
+    assert "coherence" not in plain and "threading" not in plain
+
+
+def test_gpu_plan_streams_and_copies():
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "vector_add.simt"))
+    dev = gpu.Device("edu-small")
+    n = 1024
+    a, b, c = dev.zeros(n), dev.zeros(n), dev.zeros(n)
+    plan = gpu.Plan()
+    plan.upload(a, [float(i) for i in range(n)])
+    plan.upload(b, [1.0] * n, stream=1)
+    plan.record("b_ready", stream=1)
+    plan.wait("b_ready")
+    launch = plan.launch(k, grid=4, block=256, args=[a, b, c, n])
+    plan.download(c)
+    res = dev.run_plan(plan)
+    assert res.downloads[0][:4] == [1.0, 2.0, 3.0, 4.0]
+    assert c.read(numpy=False)[n - 1] == float(n)
+    up = res.commands[0]
+    assert up["end"] - up["start"] == dev.copy_cycles(4 * n)
+    assert res.commands[launch]["start"] >= res.events["b_ready"]
+    assert len(res.kernels) == 1 and res.kernels[0].cycles > 0
+    assert res.cycles == max(cmd["end"] for cmd in res.commands)
+
+
+def test_gpu_plan_file_and_sliced_l2():
+    dev = gpu.Device("edu-small", l2_slices=4)
+    res = dev.run_plan_file(str(ROOT / "examples" / "gpu" / "plans" / "overlap.toml"))
+    assert len(res.kernels) == 2
+    assert res.downloads[0][:3] == [1.0, 2.0, 3.0]
+    assert len(res.kernels[0]["l2_slices"]) == 4
+
+
+def test_energy_estimates_in_cpu_and_gpu_stats():
+    st = sp.Simulator(LOOP, "ooo-medium").run()
+    e = st.energy
+    assert e.total_j == pytest.approx(e.dynamic_j + e.static_j)
+    assert e.avg_power_w == pytest.approx(e.total_j / e.seconds)
+    assert e.energy_per_inst_nj == pytest.approx(e.total_j * 1e9 / st.insts)
+    parts = st.energy_breakdown()
+    assert sum(parts.values()) == pytest.approx(e.total_j)
+    assert {"fetch", "rob", "l1d", "dram"} <= set(parts)
+    assert 0 < st.energy_share("l1d") < 1
+    assert st.flat()["energy.total_j"] == pytest.approx(e.total_j)
+    # A larger supply voltage costs more energy for the same run.
+    hot = sp.Config.preset("ooo-medium").set("energy.vdd", 1.0)
+    assert sp.Simulator(LOOP, hot).run().energy.total_j > e.total_j
+    src = (ROOT / "examples" / "gpu" / "vector_add.simt").read_text()
+    dev = gpu.Device("edu-small")
+    n = 256
+    a, b, c = dev.array([1.0] * n, "f32"), dev.array([2.0] * n, "f32"), dev.zeros(n, "f32")
+    g = dev.launch(gpu.Kernel(src), grid=2, block=128, args=[a, b, c, n])
+    assert g.energy.total_j > 0 and g.energy_share("cu.alu") > 0

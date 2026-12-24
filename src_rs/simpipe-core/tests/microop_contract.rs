@@ -24,8 +24,10 @@ fn reg_ok(isa: Isa, fe: &dyn Frontend, r: ArchReg) -> bool {
     let int = fe.arch_int_regs() as usize;
     let fp = fe.arch_fp_regs() as usize;
     match isa {
-        // x1..x31 (x0 is never a dependency) and f0..f31 at 32.
-        Isa::Riscv | Isa::Trace => (1..=int).contains(&r) || (32..32 + fp).contains(&r),
+        // x1..x31 (x0 is never a dependency), f0..f31 at 32 and v0..v31 at 64.
+        Isa::Riscv | Isa::Trace => {
+            (1..=int).contains(&r) || (32..32 + fp).contains(&r) || (64..64 + fe.arch_vec_regs() as usize).contains(&r)
+        }
         // 16 GPRs + RFLAGS, 16 XMM at 32, the 8 x87 registers at 48 and
         // the x87 status/control word at 56, two internal temporaries at 64.
         Isa::X86 => r < int || (32..32 + fp).contains(&r) || (48..57).contains(&r) || (64..66).contains(&r),
@@ -124,7 +126,11 @@ fn audit(name: &str, fe: &mut dyn Frontend, budget: u64, rep: &mut Report) -> (u
                 _ => {}
             }
             if let Some(m) = u.mem {
-                if !matches!(m.size, 1 | 2 | 4 | 8 | 16) {
+                // RISC-V vector accesses and cache-block zeroing cover a
+                // piece of a cache line (at most 128 bytes apart).
+                let piece = isa == Isa::Riscv && (dis.starts_with('v') || dis.starts_with("cbo."));
+                let size_ok = matches!(m.size, 1 | 2 | 4 | 8 | 16) || (piece && (1..=135).contains(&m.size));
+                if !size_ok {
                     rep.fail("mem size is 1/2/4/8/16", || at(u));
                 }
                 if m.addr < 0x1000 || m.addr >= 1 << 48 {
@@ -307,6 +313,16 @@ fn riscv_elf_programs_honour_the_microop_contract() {
 #[test]
 fn riscv_assembly_examples_honour_the_microop_contract() {
     check("riscv-asm", asm_programs(), u64::MAX, &[]);
+}
+
+/// Vector and newer scalar extensions (V, Zvfh, Zfh, Zbs, Zbc, Zicbo*).
+#[test]
+fn riscv_vector_programs_honour_the_microop_contract() {
+    let progs = ["rvv_kernels.riscv64", "rvv_half.riscv64", "bitmanip.riscv64"]
+        .iter()
+        .map(|n| (n.to_string(), Program::from_file(&format!("{ROOT}src_rs/simpipe-core/tests/data/{n}")).unwrap()))
+        .collect();
+    check("riscv-vector", progs, u64::MAX, &[]);
 }
 
 #[test]

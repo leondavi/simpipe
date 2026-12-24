@@ -1,0 +1,814 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Python API reference | simpipe docs</title>
+<meta name="description" content="Every public module, class, function and property of the simpipe Python package, with signatures and documentation, generated from the package itself.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/guide/python-api.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Python API reference | simpipe docs">
+<meta property="og:description" content="Every public module, class, function and property of the simpipe Python package, with signatures and documentation, generated from the package itself.">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/site.css">
+<link rel="stylesheet" href="../assets/css/docs.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/docs.js" defer></script>
+</head>
+<body class="docs-body">
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol><symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol><symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></g></symbol><symbol id="i-tip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0012 3z"/></g></symbol><symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.01"/></g></symbol><symbol id="i-warning" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.2L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z"/><path d="M12 9.5v4.5M12 17.5v.01"/></g></symbol><symbol id="i-new" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l2.3 5.3L20 9l-4.3 3.9L17 19l-5-3-5 3 1.3-6.1L4 9l5.7-.7z"/></g></symbol><symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 006.4 0l3-3a4.5 4.5 0 00-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 00-6.4 0l-3 3a4.5 4.5 0 006.4 6.4l1-1"/></g></symbol><symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol><symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol><symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol><symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></g></symbol><symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol><symbol id="i-school" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9L12 4.5 21.5 9 12 13.5z"/><path d="M6.5 11v5c1.5 1.5 3.5 2.3 5.5 2.3s4-.8 5.5-2.3v-5M21.5 9v5"/></g></symbol><symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol></svg>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav nav--docs" id="top">
+  <div class="nav__inner nav__inner--wide">
+    <a class="brand" href="../index.html" aria-label="simpipe home"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="5" y="8" width="13.5" height="4.5" rx="2.25" fill="#4C8DFF"/><rect x="9.5" y="14.75" width="13.5" height="4.5" rx="2.25" fill="#A07CFF"/><rect x="14" y="21.5" width="13.5" height="4.5" rx="2.25" fill="#FFB23E"/></svg><span class="brand__name">simpipe</span><span class="brand__tag">docs</span></a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="true" class="is-active">Docs</a>
+      <a href="gpu-simt.html">GPU</a>
+      <a href="python.html">Python</a>
+      <a href="cite.html">Cite</a>
+    </nav>
+    <div class="search" data-search role="search">
+      <label class="sr-only" for="search-input">Search the docs</label>
+      <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" class="search__input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+      <kbd class="search__key" aria-hidden="true">/</kbd>
+      <div class="search__panel" id="search-results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="icon-btn" href="https://github.com/leondavi/simpipe" aria-label="simpipe on GitHub" title="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="docs-bar">
+  <button class="docs-bar__btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" data-sidebar-toggle>
+    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span>Guides</span>
+  </button>
+  <span class="docs-bar__here">Developing <span aria-hidden="true">/</span> Python API reference</span>
+</div>
+
+<div class="docs">
+  <aside class="docs-sidebar" id="docs-sidebar" aria-label="Guides navigation">
+    <div class="docs-sidebar__head"><span>Guides</span>
+      <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="multicore.html">Multithreaded programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li><li><a href="energy.html">Energy and power</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li><li><a href="heterogeneous.html">CPU + GPU simulation</a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul><p class="docs-nav__section">Developing</p><ul><li><a href="extending.html">Extending simpipe</a></li><li><a href="architecture.html">Architecture guide</a></li><li><a href="api.html">API reference</a></li><li><a href="python-api.html" aria-current="page">Python API reference</a></li></ul></nav>
+  </aside>
+  <div class="docs-scrim" data-sidebar-close hidden></div>
+
+  <main id="main" class="docs-main">
+    <article class="prose">
+      <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Developing</li><li><span aria-current="page">Python API reference</span></li></ol></nav>
+      <header class="prose__head">
+        <h1>Python API reference</h1>
+        <p class="lede">The complete reference of the <code>simpipe</code> Python package, generated from its docstrings. For a guided introduction with examples, read the <a href="python.html">Python guide</a> first.</p>
+      </header>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#simpipe">Package <code>simpipe</code></a></li><li class="toc__l2"><a href="#simpipe-config">Module <code>simpipe.config</code></a></li><li class="toc__l3"><a href="#simpipe-config-presets"><code>presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-gpu_presets"><code>gpu_presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-dram_presets"><code>dram_presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-config"><code>Config</code></a></li><li class="toc__l3"><a href="#simpipe-config-gpuconfig"><code>GpuConfig</code></a></li><li class="toc__l2"><a href="#simpipe-sim">Module <code>simpipe.sim</code></a></li><li class="toc__l3"><a href="#simpipe-sim-program"><code>Program</code></a></li><li class="toc__l3"><a href="#simpipe-sim-simulator"><code>Simulator</code></a></li><li class="toc__l3"><a href="#simpipe-sim-run"><code>run()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-execute"><code>execute()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-run_trace"><code>run_trace()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-assemble"><code>assemble()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-disassemble"><code>disassemble()</code></a></li><li class="toc__l2"><a href="#simpipe-sweep">Module <code>simpipe.sweep</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-grid"><code>grid()</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-sweep"><code>sweep()</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-compare"><code>compare()</code></a></li><li class="toc__l2"><a href="#simpipe-stats">Module <code>simpipe.stats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-record"><code>Record</code></a></li><li class="toc__l3"><a href="#simpipe-stats-stats"><code>Stats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-gpustats"><code>GpuStats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-to_dataframe"><code>to_dataframe()</code></a></li><li class="toc__l3"><a href="#simpipe-stats-table"><code>table()</code></a></li><li class="toc__l2"><a href="#simpipe-simpoint">Module <code>simpipe.simpoint</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-bbv"><code>bbv()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-checkpoint"><code>checkpoint()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-checkpoint_simpoints"><code>checkpoint_simpoints()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-run_simpoints"><code>run_simpoints()</code></a></li><li class="toc__l2"><a href="#simpipe-gpu">Module <code>simpipe.gpu</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-kernel"><code>Kernel</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-opencl_available"><code>opencl_available()</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-buffer"><code>Buffer</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-device"><code>Device</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-launchrun"><code>LaunchRun</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-plan"><code>Plan</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-planresult"><code>PlanResult</code></a></li><li class="toc__l2"><a href="#simpipe-legacy">Module <code>simpipe.legacy</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-to_config"><code>to_config()</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-run"><code>run()</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-regression"><code>regression()</code></a></li></ul></nav>
+<!-- Generated by docs/tools/python_api.py from the installed package; do not edit by hand. -->
+<aside class="callout callout--note" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>How this page is made</p><p>This page is generated from the installed package by <code>docs/tools/python_api.py</code>, so it lists exactly what <code>import simpipe</code> provides. Signatures show the annotations as written in the source.</p></aside>
+<h2 id="simpipe">Package <code>simpipe</code><a class="anchor" href="#simpipe" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>simpipe — a fast, flexible and accurate CPU/GPU micro-architecture simulator.</p>
+<p>The simulation engine is written in Rust (<code>simpipe._core</code>); this package provides the Python API:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">import</span> simpipe <span class="k">as</span> sp
+
+stats = sp.run(<span class="s">&quot;prog.elf&quot;</span>, <span class="s">&quot;ooo-medium&quot;</span>, ooo__rob_size=256)
+<span class="f">print</span>(stats.ipc, stats.topdown())
+
+rows = sp.sweep(<span class="s">&quot;prog.elf&quot;</span>, <span class="s">&quot;ooo-medium&quot;</span>, {<span class="s">&quot;ooo.rob_size&quot;</span>: [64, 128, 256]})
+<span class="f">print</span>(sp.table(rows, [<span class="s">&quot;ooo.rob_size&quot;</span>, <span class="s">&quot;ipc&quot;</span>]))
+
+dev = sp.gpu.Device(<span class="s">&quot;edu-small&quot;</span>)</code></pre></div>
+<p>Modules: <code>simpipe.config</code>, <code>simpipe.sim</code>, <code>simpipe.sweep</code>, <code>simpipe.gpu</code>, <code>simpipe.stats</code>, <code>simpipe.legacy</code>, <code>simpipe.simpoint</code> (checkpoints and SimPoint).</p>
+<p>The names below can be used directly as <code>simpipe.&lt;name&gt;</code>:</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Name</th><th scope="col">Defined in</th></tr></thead><tbody><tr><td data-label="Name"><a href="#simpipe-config-config"><code>Config</code></a></td><td data-label="Defined in"><code>simpipe.config</code></td></tr><tr><td data-label="Name"><a href="#simpipe-config-gpuconfig"><code>GpuConfig</code></a></td><td data-label="Defined in"><code>simpipe.config</code></td></tr><tr><td data-label="Name"><a href="#simpipe-stats-gpustats"><code>GpuStats</code></a></td><td data-label="Defined in"><code>simpipe.stats</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-program"><code>Program</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-stats-record"><code>Record</code></a></td><td data-label="Defined in"><code>simpipe.stats</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-simulator"><code>Simulator</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-stats-stats"><code>Stats</code></a></td><td data-label="Defined in"><code>simpipe.stats</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-assemble"><code>assemble</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-simpoint-bbv"><code>bbv</code></a></td><td data-label="Defined in"><code>simpipe.simpoint</code></td></tr><tr><td data-label="Name"><a href="#simpipe-simpoint-checkpoint"><code>checkpoint</code></a></td><td data-label="Defined in"><code>simpipe.simpoint</code></td></tr><tr><td data-label="Name"><a href="#simpipe-simpoint-checkpoint_simpoints"><code>checkpoint_simpoints</code></a></td><td data-label="Defined in"><code>simpipe.simpoint</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sweep-compare"><code>compare</code></a></td><td data-label="Defined in"><code>simpipe.sweep</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-disassemble"><code>disassemble</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-config-dram_presets"><code>dram_presets</code></a></td><td data-label="Defined in"><code>simpipe.config</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-execute"><code>execute</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-gpu"><code>gpu</code></a></td><td data-label="Defined in">module <code>simpipe.gpu</code></td></tr><tr><td data-label="Name"><a href="#simpipe-config-gpu_presets"><code>gpu_presets</code></a></td><td data-label="Defined in"><code>simpipe.config</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sweep-grid"><code>grid</code></a></td><td data-label="Defined in"><code>simpipe.sweep</code></td></tr><tr><td data-label="Name"><a href="#simpipe-legacy"><code>legacy</code></a></td><td data-label="Defined in">module <code>simpipe.legacy</code></td></tr><tr><td data-label="Name"><a href="#simpipe-config-presets"><code>presets</code></a></td><td data-label="Defined in"><code>simpipe.config</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-run"><code>run</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-simpoint-run_simpoints"><code>run_simpoints</code></a></td><td data-label="Defined in"><code>simpipe.simpoint</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sim-run_trace"><code>run_trace</code></a></td><td data-label="Defined in"><code>simpipe.sim</code></td></tr><tr><td data-label="Name"><a href="#simpipe-sweep-sweep"><code>sweep</code></a></td><td data-label="Defined in"><code>simpipe.sweep</code></td></tr><tr><td data-label="Name"><a href="#simpipe-stats-table"><code>table</code></a></td><td data-label="Defined in"><code>simpipe.stats</code></td></tr><tr><td data-label="Name"><a href="#simpipe-stats-to_dataframe"><code>to_dataframe</code></a></td><td data-label="Defined in"><code>simpipe.stats</code></td></tr></tbody></table></div>
+<h2 id="simpipe-config">Module <code>simpipe.config</code><a class="anchor" href="#simpipe-config" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Simulation configuration with dotted-path access.</p>
+<p>A <code>Config</code> wraps the engine's JSON configuration tree:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cfg = Config.preset(<span class="s">&quot;ooo-medium&quot;</span>)
+cfg[<span class="s">&quot;ooo.rob_size&quot;</span>] = 256
+cfg.set(<span class="s">&quot;bpred.kind&quot;</span>, <span class="s">&quot;gshare&quot;</span>).set(<span class="s">&quot;mem.l3&quot;</span>, <span class="k">None</span>)
+<span class="f">print</span>(cfg[<span class="s">&quot;mem.l1d.size_kb&quot;</span>])</code></pre></div>
+<p>Every change is validated by the Rust engine when the simulation is built (or eagerly with <code>Config.validate</code>).</p>
+<h3 id="simpipe-config-presets"><code>presets()</code><a class="anchor" href="#simpipe-config-presets" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>presets() -&gt; List[Tuple[str, str]]</code></pre></div>
+<p>List CPU presets as <code>(name, description)</code> pairs.</p>
+<h3 id="simpipe-config-gpu_presets"><code>gpu_presets()</code><a class="anchor" href="#simpipe-config-gpu_presets" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>gpu_presets() -&gt; List[str]</code></pre></div>
+<p>List GPU presets.</p>
+<h3 id="simpipe-config-dram_presets"><code>dram_presets()</code><a class="anchor" href="#simpipe-config-dram_presets" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>dram_presets() -&gt; List[Tuple[str, str]]</code></pre></div>
+<p>List DRAM technology presets (<code>mem.dram.preset</code>, GPU <code>dram.preset</code>) as <code>(name, description)</code> pairs.</p>
+<h3 id="simpipe-config-config"><code>Config</code><a class="anchor" href="#simpipe-config-config" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Config(tree: Dict[str, Any] | <span class="k">None</span> = <span class="k">None</span>)</code></pre></div>
+<p>A CPU simulation configuration (engine <code>SimConfig</code>).</p>
+<p>Wrap a complete configuration tree (default: <code>ooo-medium</code>).</p>
+<h4 id="simpipe-config-config-preset"><code>Config.preset()</code><a class="anchor" href="#simpipe-config-config-preset" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+preset(name: str, **overrides: Any) -&gt; Config</code></pre></div>
+<p>Start from a named preset; keyword overrides use <code>__</code> for dots (<code>Config.preset(&quot;ooo-small&quot;, ooo__rob_size=96)</code>).</p>
+<h4 id="simpipe-config-config-from_dict"><code>Config.from_dict()</code><a class="anchor" href="#simpipe-config-config-from_dict" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_dict(partial: Dict[str, Any]) -&gt; Config</code></pre></div>
+<p>Merge a partial tree (optionally containing <code>&quot;preset&quot;</code>) over a preset.</p>
+<h4 id="simpipe-config-config-from_file"><code>Config.from_file()</code><a class="anchor" href="#simpipe-config-config-from_file" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_file(path: PathLike) -&gt; Config</code></pre></div>
+<p>Load a JSON or TOML file (TOML needs Python 3.11+ or <code>tomli</code>).</p>
+<h4 id="simpipe-config-config-get"><code>Config.get()</code><a class="anchor" href="#simpipe-config-config-get" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>get(path: str, default: Any = ...) -&gt; Any</code></pre></div>
+<p>The value at a dotted path (<code>&quot;mem.l1d.size_kb&quot;</code>); raises <code>KeyError</code> for an unknown key unless <code>default</code> is given.</p>
+<h4 id="simpipe-config-config-set"><code>Config.set()</code><a class="anchor" href="#simpipe-config-config-set" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>set(path: str, value: Any) -&gt; Config</code></pre></div>
+<p>Set a value by dotted path; returns <code>self</code> for chaining. Setting a DRAM <code>preset</code> (<code>mem.dram.preset</code>, GPU <code>dram.preset</code>) loads that DRAM technology into the DRAM keys.</p>
+<h4 id="simpipe-config-config-update"><code>Config.update()</code><a class="anchor" href="#simpipe-config-config-update" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>update(values: Dict[str, Any]) -&gt; Config</code></pre></div>
+<p>Set several dotted paths from a dict; returns <code>self</code>.</p>
+<h4 id="simpipe-config-config-copy"><code>Config.copy()</code><a class="anchor" href="#simpipe-config-config-copy" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>copy(: _C) -&gt; _C</code></pre></div>
+<p>An independent deep copy (of the same class).</p>
+<h4 id="simpipe-config-config-validate"><code>Config.validate()</code><a class="anchor" href="#simpipe-config-config-validate" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>validate() -&gt; Config</code></pre></div>
+<p>Validate with the engine (raises <code>ValueError</code>) and normalize.</p>
+<h4 id="simpipe-config-config-to_dict"><code>Config.to_dict()</code><a class="anchor" href="#simpipe-config-config-to_dict" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_dict() -&gt; Dict[str, Any]</code></pre></div>
+<p>The configuration tree as a (deep-copied) dict.</p>
+<h4 id="simpipe-config-config-to_json"><code>Config.to_json()</code><a class="anchor" href="#simpipe-config-config-to_json" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_json(indent: int | <span class="k">None</span> = 2) -&gt; str</code></pre></div>
+<p>The configuration as JSON (<code>simpipe -c</code> reads it).</p>
+<h4 id="simpipe-config-config-to_toml"><code>Config.to_toml()</code><a class="anchor" href="#simpipe-config-config-to_toml" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_toml() -&gt; str</code></pre></div>
+<p>The configuration as TOML (a removed cache level is written <code>l3 = false</code>, since TOML has no null; <code>from_file</code> and <code>simpipe -c</code> read it back as removed).</p>
+<h4 id="simpipe-config-config-save"><code>Config.save()</code><a class="anchor" href="#simpipe-config-config-save" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>save(path: PathLike) -&gt; <span class="k">None</span></code></pre></div>
+<p>Write the configuration to <code>path</code>: TOML for a <code>.toml</code> file, JSON otherwise. <code>from_file</code> and <code>simpipe -c</code> read both.</p>
+<h4 id="simpipe-config-config-keys"><code>Config.keys()</code><a class="anchor" href="#simpipe-config-config-keys" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>keys(prefix: str = <span class="s">&#x27;&#x27;</span>) -&gt; Iterator[str]</code></pre></div>
+<p>Iterate all leaf paths (optionally under <code>prefix</code>).</p>
+<h4 id="simpipe-config-config-name"><code>Config.name</code><a class="anchor" href="#simpipe-config-config-name" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>name: str  <span class="c"># read-only</span></code></pre></div>
+<p>The configuration's name (the preset it started from, unless changed).</p>
+<h3 id="simpipe-config-gpuconfig"><code>GpuConfig</code><a class="anchor" href="#simpipe-config-gpuconfig" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> GpuConfig(tree: Dict[str, Any] | <span class="k">None</span> = <span class="k">None</span>)  <span class="c"># subclass of Config</span></code></pre></div>
+<p>A GPU configuration (engine <code>GpuConfig</code>).</p>
+<p>Wrap a complete GPU configuration tree (default: <code>edu-small</code>).</p>
+<h4 id="simpipe-config-gpuconfig-preset"><code>GpuConfig.preset()</code><a class="anchor" href="#simpipe-config-gpuconfig-preset" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+preset(name: str, **overrides: Any) -&gt; GpuConfig</code></pre></div>
+<p>Start from a named GPU preset; keyword overrides use <code>__</code> for dots (<code>GpuConfig.preset(&quot;edu-small&quot;, l1__hit_latency=20)</code>).</p>
+<h4 id="simpipe-config-gpuconfig-from_dict"><code>GpuConfig.from_dict()</code><a class="anchor" href="#simpipe-config-gpuconfig-from_dict" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_dict(partial: Dict[str, Any]) -&gt; GpuConfig</code></pre></div>
+<p>Merge a partial tree (optionally containing <code>&quot;preset&quot;</code>, default <code>edu-small</code>) over a GPU preset.</p>
+<h4 id="simpipe-config-gpuconfig-to_toml"><code>GpuConfig.to_toml()</code><a class="anchor" href="#simpipe-config-gpuconfig-to_toml" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_toml() -&gt; str</code></pre></div>
+<p>The GPU configuration as TOML (<code>simpipe gpu -c</code> reads it).</p>
+<h4 id="simpipe-config-gpuconfig-validate"><code>GpuConfig.validate()</code><a class="anchor" href="#simpipe-config-gpuconfig-validate" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>validate() -&gt; GpuConfig</code></pre></div>
+<p>Validate with the engine (raises <code>ValueError</code>); returns <code>self</code>.</p>
+<h2 id="simpipe-sim">Module <code>simpipe.sim</code><a class="anchor" href="#simpipe-sim" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>CPU simulation front end.</p>
+<h3 id="simpipe-sim-program"><code>Program</code><a class="anchor" href="#simpipe-sim-program" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Program(**kind: Any)</code></pre></div>
+<p>A program to simulate.</p>
+<p>Use one of the constructors:</p>
+<ul><li><code>Program.file(path)</code> — ELF (RISC-V / x86-64), x86-64 <code>.o</code>, RISC-V assembly (<code>.s</code>) or a legacy gem5 <code>.csv</code> trace.</li><li><code>Program.asm(source)</code> — RISC-V assembly text (built-in assembler).</li><li><code>Program.elf(data)</code> — ELF bytes.</li><li><code>Program.x86(code)</code> — raw x86-64 machine code.</li><li><code>Program.checkpoint(data)</code> — a saved program state (the contents of a checkpoint file, see <code>simpipe.simpoint</code>); <code>Program.file</code> also accepts checkpoint files.</li></ul>
+<p>Exactly one source keyword: <code>path</code>, <code>asm</code>, <code>elf</code>, <code>x86_code</code> or <code>csv</code> (prefer the class-method constructors).</p>
+<h4 id="simpipe-sim-program-file"><code>Program.file()</code><a class="anchor" href="#simpipe-sim-program-file" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+file(path: Union[str, Path]) -&gt; Program</code></pre></div>
+<p>A program file: ELF, x86-64 <code>.o</code>, RISC-V assembly or a gem5 <code>.csv</code> trace, or a bundled program by name (<code>&quot;coremark&quot;</code>).</p>
+<h4 id="simpipe-sim-program-asm"><code>Program.asm()</code><a class="anchor" href="#simpipe-sim-program-asm" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+asm(source: str) -&gt; Program</code></pre></div>
+<p>RISC-V assembly source, assembled by the built-in assembler.</p>
+<h4 id="simpipe-sim-program-elf"><code>Program.elf()</code><a class="anchor" href="#simpipe-sim-program-elf" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+elf(data: bytes) -&gt; Program</code></pre></div>
+<p>An ELF executable given as bytes.</p>
+<h4 id="simpipe-sim-program-x86"><code>Program.x86()</code><a class="anchor" href="#simpipe-sim-program-x86" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+x86(code: bytes) -&gt; Program</code></pre></div>
+<p>Raw x86-64 machine code.</p>
+<h4 id="simpipe-sim-program-checkpoint"><code>Program.checkpoint()</code><a class="anchor" href="#simpipe-sim-program-checkpoint" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+checkpoint(data: bytes) -&gt; Program</code></pre></div>
+<p>A program continued from a saved state: the contents of a checkpoint file (see <code>simpipe.checkpoint</code>).</p>
+<h4 id="simpipe-sim-program-coerce"><code>Program.coerce()</code><a class="anchor" href="#simpipe-sim-program-coerce" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+coerce(p: ProgramLike) -&gt; Program</code></pre></div>
+<p>A <code>Program</code> from a program, ELF bytes, a path, or assembly text (a string with line breaks).</p>
+<h3 id="simpipe-sim-simulator"><code>Simulator</code><a class="anchor" href="#simpipe-sim-simulator" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Simulator(
+    program: ProgramLike,
+    config: Union[Config, str, Dict[str, Any], <span class="k">None</span>] = <span class="k">None</span>,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    **overrides: Any,
+)</code></pre></div>
+<p>A CPU simulation.</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>&gt;&gt;&gt; sim = Simulator(<span class="s">&quot;prog.elf&quot;</span>, <span class="s">&quot;ooo-medium&quot;</span>, ooo__rob_size=256)  <span class="c"># doctest: +SKIP</span>
+&gt;&gt;&gt; stats = sim.run()                                              <span class="c"># doctest: +SKIP</span>
+&gt;&gt;&gt; stats.ipc, stats.core.topdown                                  <span class="c"># doctest: +SKIP</span></code></pre></div>
+<p>Build a simulation of <code>program</code> (a <code>Program</code>, a path, a bundled program name, ELF bytes or assembly text) on <code>config</code> (a <code>Config</code>, a preset name or a partial dict; default <code>ooo-medium</code>). <code>args</code> is the full guest argv (default: the program's file name), <code>stdin</code> its standard input, <code>env</code> extra <code>KEY=VALUE</code> environment entries and <code>files</code> read-only guest files (guest path -&gt; bytes or a host path). Keyword overrides use <code>__</code> for dots (<code>ooo__rob_size=256</code>).</p>
+<h4 id="simpipe-sim-simulator-run"><code>Simulator.run()</code><a class="anchor" href="#simpipe-sim-simulator-run" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run() -&gt; Stats</code></pre></div>
+<p>Run to completion (or a stop condition) and return statistics.</p>
+<h4 id="simpipe-sim-simulator-run_with"><code>Simulator.run_with()</code><a class="anchor" href="#simpipe-sim-simulator-run_with" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_with(
+    callback: Callable[[<span class="s">&#x27;Simulator&#x27;</span>], Optional[bool]],
+    every: int = 10000,
+) -&gt; Stats</code></pre></div>
+<p>Run to completion, calling <code>callback(sim)</code> every <code>every</code> cycles (and once at the end). The callback may inspect the simulation (<code>stats</code>, <code>cycle</code>, <code>read_mem</code>, ...); returning <code>False</code> stops the run early. Results do not depend on <code>every</code>: the run is the same as <code>run</code>.</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>&gt;&gt;&gt; ipc = []                                                   <span class="c"># doctest: +SKIP</span>
+&gt;&gt;&gt; sim.run_with(<span class="k">lambda</span> s: ipc.append(s.stats.ipc), every=5000)  <span class="c"># doctest: +SKIP</span></code></pre></div>
+<h4 id="simpipe-sim-simulator-run_sampled"><code>Simulator.run_sampled()</code><a class="anchor" href="#simpipe-sim-simulator-run_sampled" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_sampled(
+    unit: Optional[int] = <span class="k">None</span>,
+    interval: Optional[int] = <span class="k">None</span>,
+    warmup: Optional[int] = <span class="k">None</span>,
+) -&gt; Record</code></pre></div>
+<p>SMARTS-style statistical sampling. Configure via arguments or <code>sim.sampling.*</code> &#42;before&#42; construction; arguments here must be given at construction time too, so they are applied by rebuilding.</p>
+<p>Returns a record with <code>ipc_estimate</code>, <code>cpi_mean</code>, <code>cpi_ci95</code>, <code>rel_error_95</code>, <code>cycles_estimate</code>, <code>units</code> and <code>detailed</code> stats.</p>
+<h4 id="simpipe-sim-simulator-step"><code>Simulator.step()</code><a class="anchor" href="#simpipe-sim-simulator-step" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>step(cycles: int = 1) -&gt; bool</code></pre></div>
+<p>Advance up to <code>cycles</code> cycles; returns <code>True</code> while running.</p>
+<h4 id="simpipe-sim-simulator-run_until"><code>Simulator.run_until()</code><a class="anchor" href="#simpipe-sim-simulator-run_until" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_until(insts: int, chunk: int = 10000) -&gt; Stats</code></pre></div>
+<p>Run until at least <code>insts</code> instructions committed (or done).</p>
+<h4 id="simpipe-sim-simulator-stats"><code>Simulator.stats</code><a class="anchor" href="#simpipe-sim-simulator-stats" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>stats: Stats  <span class="c"># read-only</span></code></pre></div>
+<p>Statistics of the cycles simulated so far.</p>
+<h4 id="simpipe-sim-simulator-cycle"><code>Simulator.cycle</code><a class="anchor" href="#simpipe-sim-simulator-cycle" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cycle: int  <span class="c"># read-only</span></code></pre></div>
+<p>Cycles simulated so far.</p>
+<h4 id="simpipe-sim-simulator-done"><code>Simulator.done</code><a class="anchor" href="#simpipe-sim-simulator-done" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>done: bool  <span class="c"># read-only</span></code></pre></div>
+<p>Whether the simulation has finished (or stopped).</p>
+<h4 id="simpipe-sim-simulator-committed"><code>Simulator.committed</code><a class="anchor" href="#simpipe-sim-simulator-committed" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>committed: int  <span class="c"># read-only</span></code></pre></div>
+<p>Instructions committed so far, over all hardware threads.</p>
+<h4 id="simpipe-sim-simulator-output"><code>Simulator.output</code><a class="anchor" href="#simpipe-sim-simulator-output" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>output: str  <span class="c"># read-only</span></code></pre></div>
+<p>Program stdout/stderr (thread 0).</p>
+<h4 id="simpipe-sim-simulator-report"><code>Simulator.report()</code><a class="anchor" href="#simpipe-sim-simulator-report" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>report() -&gt; str</code></pre></div>
+<p>The human-readable report of the statistics so far.</p>
+<h4 id="simpipe-sim-simulator-regs"><code>Simulator.regs()</code><a class="anchor" href="#simpipe-sim-simulator-regs" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>regs(core: int = 0, thread: int = 0) -&gt; Dict[str, int]</code></pre></div>
+<p>Architectural registers of a hardware thread, by name.</p>
+<h4 id="simpipe-sim-simulator-pc"><code>Simulator.pc()</code><a class="anchor" href="#simpipe-sim-simulator-pc" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>pc(core: int = 0, thread: int = 0) -&gt; int</code></pre></div>
+<p>Current PC of a hardware thread.</p>
+<h4 id="simpipe-sim-simulator-disasm"><code>Simulator.disasm()</code><a class="anchor" href="#simpipe-sim-simulator-disasm" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>disasm(pc: Optional[Address] = <span class="k">None</span>, n: int = 16) -&gt; List[Tuple[int, str]]</code></pre></div>
+<p>Disassemble <code>n</code> instructions from <code>pc</code> (an address or a symbol; default: the current PC) as <code>(address, text)</code> pairs.</p>
+<h4 id="simpipe-sim-simulator-symbols"><code>Simulator.symbols()</code><a class="anchor" href="#simpipe-sim-simulator-symbols" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>symbols() -&gt; Dict[str, int]</code></pre></div>
+<p>Program symbols as <code>{name: address}</code>.</p>
+<h4 id="simpipe-sim-simulator-symbol"><code>Simulator.symbol()</code><a class="anchor" href="#simpipe-sim-simulator-symbol" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>symbol(name: str) -&gt; int</code></pre></div>
+<p>Address of the program symbol <code>name</code>; <code>KeyError</code> (naming similar symbols) if there is none.</p>
+<h4 id="simpipe-sim-simulator-address"><code>Simulator.address()</code><a class="anchor" href="#simpipe-sim-simulator-address" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>address(where: Address) -&gt; int</code></pre></div>
+<p>An address from an integer or <code>&quot;symbol&quot;</code> / <code>&quot;symbol+offset&quot;</code> (the offset in decimal or <code>0x</code> hex).</p>
+<h4 id="simpipe-sim-simulator-read_mem"><code>Simulator.read_mem()</code><a class="anchor" href="#simpipe-sim-simulator-read_mem" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read_mem(addr: Address, size: int, core: int = 0, thread: int = 0) -&gt; bytes</code></pre></div>
+<p>Read <code>size</code> bytes of guest memory at <code>addr</code> (an address or a symbol). Costs no simulated time and changes nothing; memory never written reads as zero. The memory is the functional state, which may run ahead of commit by the instructions in flight.</p>
+<h4 id="simpipe-sim-simulator-write_mem"><code>Simulator.write_mem()</code><a class="anchor" href="#simpipe-sim-simulator-write_mem" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>write_mem(
+    addr: Address,
+    data: Union[bytes, bytearray],
+    core: int = 0,
+    thread: int = 0,
+) -&gt; <span class="k">None</span></code></pre></div>
+<p>Write <code>data</code> into guest memory at <code>addr</code> (an address or a symbol), for example to set a program's input before running it. Instructions already executed do not see the change; write before the first step for results that do not depend on step sizes.</p>
+<h4 id="simpipe-sim-simulator-read_int"><code>Simulator.read_int()</code><a class="anchor" href="#simpipe-sim-simulator-read_int" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read_int(
+    addr: Address,
+    size: int = 8,
+    signed: bool = <span class="k">False</span>,
+    core: int = 0,
+    thread: int = 0,
+) -&gt; int</code></pre></div>
+<p>Read a little-endian integer of <code>size</code> bytes (1, 2, 4 or 8).</p>
+<h4 id="simpipe-sim-simulator-write_int"><code>Simulator.write_int()</code><a class="anchor" href="#simpipe-sim-simulator-write_int" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>write_int(
+    addr: Address,
+    value: int,
+    size: int = 8,
+    core: int = 0,
+    thread: int = 0,
+) -&gt; <span class="k">None</span></code></pre></div>
+<p>Write a little-endian integer of <code>size</code> bytes (1, 2, 4 or 8); negative values are stored in two's complement.</p>
+<h4 id="simpipe-sim-simulator-read_array"><code>Simulator.read_array()</code><a class="anchor" href="#simpipe-sim-simulator-read_array" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read_array(
+    addr: Address,
+    count: int,
+    dtype: str = <span class="s">&#x27;u32&#x27;</span>,
+    core: int = 0,
+    thread: int = 0,
+) -&gt; List[Any]</code></pre></div>
+<p>Read <code>count</code> values of <code>dtype</code> (<code>u8</code>..<code>u64</code>, <code>i8</code>..<code>i64</code>, <code>f32</code> or <code>f64</code>) starting at <code>addr</code>.</p>
+<h4 id="simpipe-sim-simulator-write_array"><code>Simulator.write_array()</code><a class="anchor" href="#simpipe-sim-simulator-write_array" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>write_array(
+    addr: Address,
+    values: Sequence[Any],
+    dtype: str = <span class="s">&#x27;u32&#x27;</span>,
+    core: int = 0,
+    thread: int = 0,
+) -&gt; <span class="k">None</span></code></pre></div>
+<p>Write <code>values</code> as <code>dtype</code> (see <code>read_array</code>) at <code>addr</code>.</p>
+<h4 id="simpipe-sim-simulator-read_cstring"><code>Simulator.read_cstring()</code><a class="anchor" href="#simpipe-sim-simulator-read_cstring" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read_cstring(
+    addr: Address,
+    max_len: int = 4096,
+    core: int = 0,
+    thread: int = 0,
+) -&gt; str</code></pre></div>
+<p>Read a NUL-terminated string (at most <code>max_len</code> bytes).</p>
+<h4 id="simpipe-sim-simulator-pipeview"><code>Simulator.pipeview()</code><a class="anchor" href="#simpipe-sim-simulator-pipeview" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>pipeview(core: int = 0) -&gt; List[Record]</code></pre></div>
+<p>Recorded pipeline timelines (enable with <code>sim.pipeview_capacity</code>).</p>
+<h4 id="simpipe-sim-simulator-written_files"><code>Simulator.written_files()</code><a class="anchor" href="#simpipe-sim-simulator-written_files" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>written_files(core: int = 0, thread: int = 0) -&gt; Dict[str, bytes]</code></pre></div>
+<p>Files the program created or changed in its in-memory guest file system (<code>files=</code> are the initial contents; the host is never written): guest path -&gt; contents. Each hardware thread runs its own copy of the program with its own file system.</p>
+<h4 id="simpipe-sim-simulator-write_files"><code>Simulator.write_files()</code><a class="anchor" href="#simpipe-sim-simulator-write_files" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>write_files(out_dir: Union[str, Path], core: int = 0, thread: int = 0) -&gt; int</code></pre></div>
+<p>Write <code>written_files</code> under the host directory <code>out_dir</code>, each at its guest path (<code>/out/r.txt</code> -&gt; <code>out_dir/out/r.txt</code>); returns how many were written.</p>
+<h4 id="simpipe-sim-simulator-kanata"><code>Simulator.kanata()</code><a class="anchor" href="#simpipe-sim-simulator-kanata" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>kanata(path: Optional[Union[str, Path]] = <span class="k">None</span>, core: int = 0) -&gt; str</code></pre></div>
+<p>Kanata log (Konata viewer); written to <code>path</code> if given.</p>
+<h3 id="simpipe-sim-run"><code>run()</code><a class="anchor" href="#simpipe-sim-run" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run(
+    program: ProgramLike,
+    config: Union[Config, str, Dict[str, Any], <span class="k">None</span>] = <span class="k">None</span>,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    out_dir: Union[str, Path, <span class="k">None</span>] = <span class="k">None</span>,
+    **overrides: Any,
+) -&gt; Stats</code></pre></div>
+<p>Simulate <code>program</code> and return <code>Stats</code> (one-liner). With <code>out_dir</code>, the files the program created or changed are written there at their guest paths.</p>
+<h3 id="simpipe-sim-execute"><code>execute()</code><a class="anchor" href="#simpipe-sim-execute" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>execute(
+    program: ProgramLike,
+    max_insts: Optional[int] = <span class="k">None</span>,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    out_dir: Union[str, Path, <span class="k">None</span>] = <span class="k">None</span>,
+) -&gt; Tuple[int, Optional[int], str]</code></pre></div>
+<p>Run functionally (no timing): returns <code>(instructions, exit_code, output)</code>. With <code>out_dir</code>, the files the program created or changed are written there at their guest paths.</p>
+<h3 id="simpipe-sim-run_trace"><code>run_trace()</code><a class="anchor" href="#simpipe-sim-run_trace" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_trace(
+    path: Union[str, Path],
+    config: Union[Config, str, Dict[str, Any], <span class="k">None</span>] = <span class="s">&#x27;simpipe-mt&#x27;</span>,
+    max_insts: int = 0,
+    **overrides: Any,
+) -&gt; Stats</code></pre></div>
+<p>Replay legacy gem5 CSV traces (a file or a directory of <code>histtab_tid_*.csv</code>).</p>
+<h3 id="simpipe-sim-assemble"><code>assemble()</code><a class="anchor" href="#simpipe-sim-assemble" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>assemble(source: str) -&gt; Dict[str, Any]</code></pre></div>
+<p>Assemble RISC-V source: <code>{&quot;sections&quot;: [(addr, bytes, exec)], &quot;symbols&quot;: {...}, &quot;entry&quot;: int}</code>.</p>
+<h3 id="simpipe-sim-disassemble"><code>disassemble()</code><a class="anchor" href="#simpipe-sim-disassemble" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>disassemble(word: int, pc: int = 0) -&gt; str</code></pre></div>
+<p>Disassemble one RISC-V instruction word.</p>
+<h2 id="simpipe-sweep">Module <code>simpipe.sweep</code><a class="anchor" href="#simpipe-sweep" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Design-space exploration: parallel parameter sweeps.</p>
+<p>The engine releases the GIL while simulating, so sweeps run truly in parallel on a thread pool:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>rows = sweep(<span class="s">&quot;prog.elf&quot;</span>, <span class="s">&quot;ooo-medium&quot;</span>,
+             {<span class="s">&quot;ooo.rob_size&quot;</span>: [64, 128, 256], <span class="s">&quot;bpred.kind&quot;</span>: [<span class="s">&quot;gshare&quot;</span>, <span class="s">&quot;tage&quot;</span>]})
+<span class="f">print</span>(table(rows, [<span class="s">&quot;ooo.rob_size&quot;</span>, <span class="s">&quot;bpred.kind&quot;</span>, <span class="s">&quot;ipc&quot;</span>]))</code></pre></div>
+<h3 id="simpipe-sweep-grid"><code>grid()</code><a class="anchor" href="#simpipe-sweep-grid" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>grid(params: Mapping[str, Sequence[Any]]) -&gt; List[Dict[str, Any]]</code></pre></div>
+<p>Cartesian product of parameter values.</p>
+<h3 id="simpipe-sweep-sweep"><code>sweep()</code><a class="anchor" href="#simpipe-sweep-sweep" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>sweep(
+    program: ProgramLike,
+    config: Union[Config, str, Dict[str, Any], <span class="k">None</span>],
+    params: Union[Mapping[str, Sequence[Any]], Iterable[Mapping[str, Any]]],
+    metrics: Optional[Mapping[str, Metric]] = <span class="k">None</span>,
+    jobs: Optional[int] = <span class="k">None</span>,
+    keep_stats: bool = <span class="k">False</span>,
+    args: Sequence[str] = (),
+    on_result: Optional[Callable[[Dict[str, Any]], <span class="k">None</span>]] = <span class="k">None</span>,
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    out_dir: Union[str, Path, <span class="k">None</span>] = <span class="k">None</span>,
+) -&gt; List[Dict[str, Any]]</code></pre></div>
+<p>Run <code>program</code> for every parameter point and collect metrics.</p>
+<p><code>params</code> is either <code>{&quot;path&quot;: [values...]}</code> (cartesian product) or an explicit list of <code>{&quot;path&quot;: value}</code> points. Each row contains the parameters, the requested metrics (default: cycles, insts, IPC, branch MPKI, L1D/L2 miss rates), <code>error</code> (if the run failed) and optionally the full <code>stats</code>. <code>args</code>, <code>stdin</code>, <code>env</code> and <code>files</code> are given to every run, as in <code>simpipe.run</code>. With <code>out_dir</code>, the files each run created or changed are written under <code>out_dir/&lt;i&gt;</code>, <code>i</code> being the point's index in the returned list.</p>
+<h3 id="simpipe-sweep-compare"><code>compare()</code><a class="anchor" href="#simpipe-sweep-compare" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>compare(
+    program: ProgramLike,
+    configs: Mapping[str, Union[Config, str]],
+    jobs: Optional[int] = <span class="k">None</span>,
+    **kw: Any,
+) -&gt; List[Dict[str, Any]]</code></pre></div>
+<p>Run the same program on several named configurations.</p>
+<h2 id="simpipe-stats">Module <code>simpipe.stats</code><a class="anchor" href="#simpipe-stats" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Statistics containers with attribute access and analysis helpers.</p>
+<h3 id="simpipe-stats-record"><code>Record</code><a class="anchor" href="#simpipe-stats-record" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Record(...)  <span class="c"># subclass of dict</span></code></pre></div>
+<p>A dict whose keys are also attributes (recursively).</p>
+<h4 id="simpipe-stats-record-wrap"><code>Record.wrap()</code><a class="anchor" href="#simpipe-stats-record-wrap" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+wrap(v: Any) -&gt; Any</code></pre></div>
+<p>Convert nested dicts (and dicts in lists) to records.</p>
+<h4 id="simpipe-stats-record-flat"><code>Record.flat()</code><a class="anchor" href="#simpipe-stats-record-flat" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>flat(prefix: str = <span class="s">&#x27;&#x27;</span>) -&gt; Dict[str, float]</code></pre></div>
+<p>Flatten numeric leaves into <code>a.b.c</code> keys (lists by <code>name</code> or index).</p>
+<h3 id="simpipe-stats-stats"><code>Stats</code><a class="anchor" href="#simpipe-stats-stats" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Stats(...)  <span class="c"># subclass of _EnergyMixin, Record</span></code></pre></div>
+<p>Results of a CPU simulation.</p>
+<p>Common fields: <code>cycles</code>, <code>insts</code>, <code>ipc</code>, <code>cores</code> (per-core details incl. <code>topdown</code>, <code>bpred</code>, <code>stalls</code>), <code>caches</code>, <code>dram</code>, <code>samples</code> (time series), <code>profile</code> (hot PCs) and <code>energy</code> (total energy, average power, energy per instruction, EDP and a per-component breakdown from the first-order energy model).</p>
+<h4 id="simpipe-stats-stats-from_json"><code>Stats.from_json()</code><a class="anchor" href="#simpipe-stats-stats-from_json" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_json(text: str) -&gt; Stats</code></pre></div>
+<p>Statistics from the engine's JSON (as written by <code>--json</code>).</p>
+<h4 id="simpipe-stats-stats-load"><code>Stats.load()</code><a class="anchor" href="#simpipe-stats-stats-load" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+load(path: Any) -&gt; Stats</code></pre></div>
+<p>Statistics from a JSON file written by <code>simpipe run --json</code>.</p>
+<h4 id="simpipe-stats-stats-core"><code>Stats.core</code><a class="anchor" href="#simpipe-stats-stats-core" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>core: Record  <span class="c"># read-only</span></code></pre></div>
+<p>Statistics of core 0.</p>
+<h4 id="simpipe-stats-stats-cache"><code>Stats.cache()</code><a class="anchor" href="#simpipe-stats-stats-cache" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cache(name: str) -&gt; Optional[Record]</code></pre></div>
+<p>Statistics of the cache named <code>name</code> exactly (with several cores, private caches are named <code>l1d.0</code>, <code>l1d.1</code>, ...).</p>
+<h4 id="simpipe-stats-stats-level_miss_rate"><code>Stats.level_miss_rate()</code><a class="anchor" href="#simpipe-stats-stats-level_miss_rate" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>level_miss_rate(level: str) -&gt; Optional[float]</code></pre></div>
+<p>Miss rate of a cache level over all its instances: <code>&quot;l1d&quot;</code> covers <code>l1d</code> (one core) or <code>l1d.0</code>, <code>l1d.1</code>, ... (one per core). <code>None</code> if the level does not exist.</p>
+<h4 id="simpipe-stats-stats-branch_mpki"><code>Stats.branch_mpki()</code><a class="anchor" href="#simpipe-stats-stats-branch_mpki" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>branch_mpki() -&gt; float</code></pre></div>
+<p>Branch mispredictions per 1000 instructions over all cores.</p>
+<h4 id="simpipe-stats-stats-topdown"><code>Stats.topdown()</code><a class="anchor" href="#simpipe-stats-stats-topdown" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>topdown(core: int = 0) -&gt; Dict[str, float]</code></pre></div>
+<p>Top-down level-1/2 fractions of issue slots.</p>
+<h4 id="simpipe-stats-stats-topdown_level2"><code>Stats.topdown_level2()</code><a class="anchor" href="#simpipe-stats-stats-topdown_level2" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>topdown_level2(core: int = 0) -&gt; Dict[str, float]</code></pre></div>
+<p>Top-down level-2 fractions of issue slots (out-of-order cores): backend memory by level (<code>memory_l1</code>, <code>memory_l2</code>, <code>memory_l3</code>, <code>memory_dram</code>, <code>memory_store</code>) and frontend latency / bandwidth. They sum to <code>backend_memory</code> and <code>frontend_bound</code>.</p>
+<h4 id="simpipe-stats-stats-profile_table"><code>Stats.profile_table()</code><a class="anchor" href="#simpipe-stats-stats-profile_table" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>profile_table(sort: str = <span class="s">&#x27;cycles&#x27;</span>, n: Optional[int] = <span class="k">None</span>) -&gt; List[Record]</code></pre></div>
+<p>Per-PC profile entries (run with <code>sim.profile = true</code>) sorted by a column, largest first: <code>cycles</code> (executions + head stall cycles), <code>count</code>, <code>stall</code>, <code>misses</code> (L1D), <code>l2_misses</code>, <code>l3_misses</code>, <code>mispredicts</code>, <code>load_latency</code> (total) or <code>bad_spec</code>. <code>n</code> keeps the first entries only.</p>
+<h4 id="simpipe-stats-stats-summary"><code>Stats.summary()</code><a class="anchor" href="#simpipe-stats-stats-summary" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>summary() -&gt; str</code></pre></div>
+<p>One line: configuration, instructions, cycles, IPC, branch MPKI and the L1D miss rate.</p>
+<h4 id="simpipe-stats-stats-to_pandas_samples"><code>Stats.to_pandas_samples()</code><a class="anchor" href="#simpipe-stats-stats-to_pandas_samples" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_pandas_samples()</code></pre></div>
+<p>Time-series samples as a pandas DataFrame (requires pandas).</p>
+<h4 id="simpipe-stats-stats-plot_topdown"><code>Stats.plot_topdown()</code><a class="anchor" href="#simpipe-stats-stats-plot_topdown" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>plot_topdown(ax=<span class="k">None</span>, core: int = 0)</code></pre></div>
+<p>Horizontal stacked bar of the top-down breakdown (requires matplotlib).</p>
+<h3 id="simpipe-stats-gpustats"><code>GpuStats</code><a class="anchor" href="#simpipe-stats-gpustats" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> GpuStats(...)  <span class="c"># subclass of _EnergyMixin, Record</span></code></pre></div>
+<p>Results of a GPU kernel launch.</p>
+<p>Common fields: <code>cycles</code>, <code>thread_insts</code>, <code>ipc</code> (issue IPC), <code>thread_ipc</code>, <code>simd_efficiency</code>, <code>issue_utilization</code>, <code>coalescing_efficiency</code>, <code>l1_hit_rate</code>, <code>l1</code>, <code>l2</code>, <code>dram</code>, <code>stalls</code> and <code>timeline</code>.</p>
+<p>Besides the launch totals it holds the kernel profile: <code>pc_profile</code> (one entry per instruction: executions, active lanes, stalled issue slots by reason, global sectors and transactions, bank conflicts), <code>flops</code> (operations by precision), <code>mem_bytes</code> (bytes per memory level) and <code>roofline</code>.</p>
+<p><code>energy</code> holds the launch's energy estimate; its energy per instruction is per SG instruction.</p>
+<h4 id="simpipe-stats-gpustats-from_json"><code>GpuStats.from_json()</code><a class="anchor" href="#simpipe-stats-gpustats-from_json" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_json(text: str) -&gt; GpuStats</code></pre></div>
+<p>Statistics from the engine's JSON (as written by <code>simpipe gpu --json</code>).</p>
+<h4 id="simpipe-stats-gpustats-hot_instructions"><code>GpuStats.hot_instructions()</code><a class="anchor" href="#simpipe-stats-gpustats-hot_instructions" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>hot_instructions(n: int = 10) -&gt; List[Record]</code></pre></div>
+<p>The <code>n</code> instructions that took the most issue slots (issued plus stalled), most expensive first; each entry gains <code>slots</code>.</p>
+<h4 id="simpipe-stats-gpustats-profile_table"><code>GpuStats.profile_table()</code><a class="anchor" href="#simpipe-stats-gpustats-profile_table" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>profile_table(n: int = 10) -&gt; str</code></pre></div>
+<p>Plain-text table of <code>hot_instructions</code>.</p>
+<h4 id="simpipe-stats-gpustats-bound"><code>GpuStats.bound()</code><a class="anchor" href="#simpipe-stats-gpustats-bound" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>bound() -&gt; str</code></pre></div>
+<p><code>&quot;memory&quot;</code>, <code>&quot;compute&quot;</code> or <code>&quot;none&quot;</code>, from the roofline.</p>
+<h4 id="simpipe-stats-gpustats-plot_roofline"><code>GpuStats.plot_roofline()</code><a class="anchor" href="#simpipe-stats-gpustats-plot_roofline" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>plot_roofline(ax=<span class="k">None</span>)</code></pre></div>
+<p>Log-log roofline of the launch (requires matplotlib).</p>
+<h3 id="simpipe-stats-to_dataframe"><code>to_dataframe()</code><a class="anchor" href="#simpipe-stats-to_dataframe" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_dataframe(rows: Iterable[Dict[str, Any]])</code></pre></div>
+<p>Convert sweep rows to a pandas DataFrame (requires pandas).</p>
+<h3 id="simpipe-stats-table"><code>table()</code><a class="anchor" href="#simpipe-stats-table" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>table(rows: List[Dict[str, Any]], columns: Optional[List[str]] = <span class="k">None</span>) -&gt; str</code></pre></div>
+<p>Render rows as a plain-text table (no dependencies).</p>
+<h2 id="simpipe-simpoint">Module <code>simpipe.simpoint</code><a class="anchor" href="#simpipe-simpoint" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Checkpoints, basic-block vectors and SimPoint.</p>
+<p>Save a program's architectural state at an instruction count or at its region-of-interest marker, continue it under any configuration, and simulate a long program from a few weighted SimPoint intervals:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">import</span> simpipe <span class="k">as</span> sp
+
+<span class="c"># Save the state after 5 million instructions and continue it on two cores.</span>
+data, = sp.checkpoint(<span class="s">&quot;prog.elf&quot;</span>, at=[5_000_000], out=<span class="s">&quot;prog-{at}.ckpt&quot;</span>)
+small = sp.run(sp.Program.checkpoint(data), <span class="s">&quot;inorder-scalar&quot;</span>, sim__max_insts=1_000_000)
+large = sp.run(<span class="s">&quot;prog-5000000.ckpt&quot;</span>, <span class="s">&quot;ooo-large&quot;</span>, sim__max_insts=1_000_000)
+
+<span class="c"># SimPoint: vectors, then (with the SimPoint tool) points and weights.</span>
+sp.bbv(<span class="s">&quot;prog.elf&quot;</span>, interval=10_000_000, out=<span class="s">&quot;prog.bb&quot;</span>)
+sp.checkpoint_simpoints(<span class="s">&quot;prog.elf&quot;</span>, <span class="s">&quot;prog.simpoints&quot;</span>, <span class="s">&quot;prog.weights&quot;</span>,
+                        interval=10_000_000, warmup=1_000_000, out_dir=<span class="s">&quot;points&quot;</span>)
+result = sp.run_simpoints(<span class="s">&quot;points&quot;</span>, <span class="s">&quot;ooo-large&quot;</span>)
+<span class="f">print</span>(result[<span class="s">&quot;weighted_cpi&quot;</span>])</code></pre></div>
+<h3 id="simpipe-simpoint-bbv"><code>bbv()</code><a class="anchor" href="#simpipe-simpoint-bbv" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>bbv(
+    program: ProgramLike,
+    interval: int,
+    out: Union[str, Path, <span class="k">None</span>] = <span class="k">None</span>,
+    max_insts: Optional[int] = <span class="k">None</span>,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+) -&gt; str</code></pre></div>
+<p>SimPoint basic-block vectors (<code>.bb</code> text) of a functional run, one line per <code>interval</code> instructions; <code>out</code> also writes them to a file.</p>
+<h3 id="simpipe-simpoint-checkpoint"><code>checkpoint()</code><a class="anchor" href="#simpipe-simpoint-checkpoint" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>checkpoint(
+    program: ProgramLike,
+    at: Sequence[Union[int, str]],
+    out: Union[str, Path, Sequence[Union[str, Path]], <span class="k">None</span>] = <span class="k">None</span>,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    vlen: int = 128,
+    line_bytes: int = 64,
+) -&gt; List[bytes]</code></pre></div>
+<p>Run <code>program</code> functionally and save its state at each position of <code>at</code> (instruction counts, or <code>&quot;roi&quot;</code> for the region-of-interest marker). Returns the checkpoint files' contents in the order of <code>at</code>.</p>
+<p><code>out</code> writes them too: a list of paths, or one path, containing <code>{at}</code> when there are several positions. <code>vlen</code> and <code>line_bytes</code> are the RISC-V vector length and cache-block size the checkpoints will be restored with (<code>vector.vlen</code>, <code>mem.l1d.line_bytes</code>).</p>
+<h3 id="simpipe-simpoint-checkpoint_simpoints"><code>checkpoint_simpoints()</code><a class="anchor" href="#simpipe-simpoint-checkpoint_simpoints" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>checkpoint_simpoints(
+    program: ProgramLike,
+    simpoints: Union[str, Path],
+    weights: Union[str, Path],
+    interval: int,
+    out_dir: Union[str, Path],
+    warmup: int = 0,
+    args: Sequence[str] = (),
+    stdin: Union[bytes, str, <span class="k">None</span>] = <span class="k">None</span>,
+    env: Union[Dict[str, str], Sequence[str], <span class="k">None</span>] = <span class="k">None</span>,
+    files: Optional[Dict[str, Union[bytes, str, Path]]] = <span class="k">None</span>,
+    vlen: int = 128,
+    line_bytes: int = 64,
+) -&gt; Dict[str, Any]</code></pre></div>
+<p>Save one checkpoint per SimPoint simulation point into <code>out_dir</code> with the plan <code>simpoints.json</code>. <code>simpoints</code> and <code>weights</code> are the SimPoint tool's output files (paths or their text); <code>vlen</code> and <code>line_bytes</code> are the RISC-V vector length and cache-block size the points will run with. Returns the plan.</p>
+<h3 id="simpipe-simpoint-run_simpoints"><code>run_simpoints()</code><a class="anchor" href="#simpipe-simpoint-run_simpoints" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_simpoints(
+    out_dir: Union[str, Path],
+    config: Union[Config, str, Dict[str, Any], <span class="k">None</span>] = <span class="k">None</span>,
+    jobs: int = 0,
+    **overrides: Any,
+) -&gt; Dict[str, Any]</code></pre></div>
+<p>Simulate the points of a <code>checkpoint_simpoints</code> directory under <code>config</code> and combine them: <code>weighted_cpi</code>, <code>weighted_ipc</code> and the per-point <code>points</code>. <code>jobs</code> host threads (0: all); results do not depend on it.</p>
+<h2 id="simpipe-gpu">Module <code>simpipe.gpu</code><a class="anchor" href="#simpipe-gpu" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>SIMT GPU simulation.</p>
+<p>An open, contemporary-GPU-style SIMT GPU for research and teaching:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> gpu
+dev = gpu.Device(<span class="s">&quot;edu-small&quot;</span>)
+x = dev.array([1.0, 2.0, 3.0, 4.0], <span class="s">&quot;f32&quot;</span>)
+y = dev.zeros(4, <span class="s">&quot;f32&quot;</span>)
+k = gpu.Kernel(<span class="f">open</span>(<span class="s">&quot;examples/gpu/saxpy.simt&quot;</span>).read())
+stats = dev.launch(k, grid=1, block=32, args=[x, y, 4, 2.0])
+<span class="f">print</span>(y.read(), stats.cycles)</code></pre></div>
+<p><code>grid</code> counts Work-Groups (WGs) and <code>block</code> is the WG size in threads. Threads run in Sub-Groups (SGs) of <code>warp_size</code> lanes on Compute Units (CUs). NumPy arrays are accepted and returned when NumPy is installed.</p>
+<h3 id="simpipe-gpu-kernel"><code>Kernel</code><a class="anchor" href="#simpipe-gpu-kernel" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Kernel(source: str)</code></pre></div>
+<p>A GPU kernel.</p>
+<p>Kernels can be written in three ways:</p>
+<ul><li>SIMT assembly: <code>Kernel(source)</code> or <code>Kernel.from_file(&quot;k.simt&quot;)</code> (see <code>examples/gpu/README.md</code> for the ISA);</li><li>OpenCL C: <code>Kernel.from_opencl(source)</code> or <code>Kernel.from_file(&quot;k.cl&quot;)</code>. The kernel is compiled to SPIR-V with an open-source clang (<code>pip install ziglang</code>, or set <code>SIMPIPE_CLANG</code>) and translated to SIMT;</li><li>SPIR-V: <code>Kernel.from_spirv(data)</code> or <code>Kernel.from_file(&quot;k.spv&quot;)</code>.</li></ul>
+<p><code>simt_source</code> returns the SIMT assembly that actually runs, and <code>disasm()</code> the listing with automatically computed reconvergence points.</p>
+<p>Assemble a kernel from SIMT assembly <code>source</code>.</p>
+<h4 id="simpipe-gpu-kernel-from_opencl"><code>Kernel.from_opencl()</code><a class="anchor" href="#simpipe-gpu-kernel-from_opencl" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_opencl(source: str, name: Optional[str] = <span class="k">None</span>) -&gt; Kernel</code></pre></div>
+<p>Compile an OpenCL C kernel (<code>name</code> selects one of several).</p>
+<h4 id="simpipe-gpu-kernel-from_spirv"><code>Kernel.from_spirv()</code><a class="anchor" href="#simpipe-gpu-kernel-from_spirv" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_spirv(data: bytes, name: Optional[str] = <span class="k">None</span>) -&gt; Kernel</code></pre></div>
+<p>Translate a SPIR-V module produced from OpenCL C.</p>
+<h4 id="simpipe-gpu-kernel-from_file"><code>Kernel.from_file()</code><a class="anchor" href="#simpipe-gpu-kernel-from_file" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>@classmethod
+from_file(path: str, name: Optional[str] = <span class="k">None</span>) -&gt; Kernel</code></pre></div>
+<p>Load <code>.simt</code> (assembly), <code>.cl</code> (OpenCL C) or <code>.spv</code> (SPIR-V).</p>
+<h4 id="simpipe-gpu-kernel-name"><code>Kernel.name</code><a class="anchor" href="#simpipe-gpu-kernel-name" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>name: str  <span class="c"># read-only</span></code></pre></div>
+<p>The kernel's name (its <code>.kernel</code> directive).</p>
+<h4 id="simpipe-gpu-kernel-regs_used"><code>Kernel.regs_used</code><a class="anchor" href="#simpipe-gpu-kernel-regs_used" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>regs_used: int  <span class="c"># read-only</span></code></pre></div>
+<p>Registers per thread; with the WG size it limits occupancy.</p>
+<h4 id="simpipe-gpu-kernel-shared_bytes"><code>Kernel.shared_bytes</code><a class="anchor" href="#simpipe-gpu-kernel-shared_bytes" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>shared_bytes: int  <span class="c"># read-only</span></code></pre></div>
+<p>Local memory per WG in bytes (the kernel's <code>.shared</code> size).</p>
+<h4 id="simpipe-gpu-kernel-simt_source"><code>Kernel.simt_source</code><a class="anchor" href="#simpipe-gpu-kernel-simt_source" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simt_source: str  <span class="c"># read-only</span></code></pre></div>
+<p>The SIMT assembly that runs on the simulated GPU.</p>
+<h4 id="simpipe-gpu-kernel-disasm"><code>Kernel.disasm()</code><a class="anchor" href="#simpipe-gpu-kernel-disasm" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>disasm() -&gt; str</code></pre></div>
+<p>Listing with automatically computed reconvergence points.</p>
+<h3 id="simpipe-gpu-opencl_available"><code>opencl_available()</code><a class="anchor" href="#simpipe-gpu-opencl_available" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>opencl_available() -&gt; bool</code></pre></div>
+<p>Whether an OpenCL C compiler (clang with SPIR-V support) was found.</p>
+<h3 id="simpipe-gpu-buffer"><code>Buffer</code><a class="anchor" href="#simpipe-gpu-buffer" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Buffer(device: Device, addr: int, count: int, dtype: str)</code></pre></div>
+<p>A typed device buffer.</p>
+<p>A view of <code>count</code> values of <code>dtype</code> at device address <code>addr</code> (use <code>Device.alloc</code> or <code>Device.array</code> to make one).</p>
+<h4 id="simpipe-gpu-buffer-nbytes"><code>Buffer.nbytes</code><a class="anchor" href="#simpipe-gpu-buffer-nbytes" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>nbytes: int  <span class="c"># read-only</span></code></pre></div>
+<p>Size in bytes.</p>
+<h4 id="simpipe-gpu-buffer-write"><code>Buffer.write()</code><a class="anchor" href="#simpipe-gpu-buffer-write" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>write(values: Any) -&gt; Buffer</code></pre></div>
+<p>Write <code>values</code> (a list or NumPy array, at most <code>count</code>) from the start of the buffer; returns the buffer.</p>
+<h4 id="simpipe-gpu-buffer-read"><code>Buffer.read()</code><a class="anchor" href="#simpipe-gpu-buffer-read" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read(n: Optional[int] = <span class="k">None</span>, numpy: Optional[bool] = <span class="k">None</span>) -&gt; Any</code></pre></div>
+<p>Read the first <code>n</code> values (default: all). Returns a NumPy array when NumPy is installed (<code>numpy=False</code>: always a list).</p>
+<h3 id="simpipe-gpu-device"><code>Device</code><a class="anchor" href="#simpipe-gpu-device" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Device(config: Union[GpuConfig, str, <span class="k">None</span>] = <span class="k">None</span>, **overrides: Any)</code></pre></div>
+<p>A simulated GPU (global memory + timing model).</p>
+<p>A device from a <code>GpuConfig</code> or a preset name (default <code>edu-small</code>); keyword overrides use <code>__</code> for dots (<code>Device(&quot;edu-small&quot;, l1__hit_latency=20)</code>).</p>
+<h4 id="simpipe-gpu-device-alloc"><code>Device.alloc()</code><a class="anchor" href="#simpipe-gpu-device-alloc" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>alloc(count: int, dtype: str = <span class="s">&#x27;f32&#x27;</span>) -&gt; Buffer</code></pre></div>
+<p>Allocate a buffer of <code>count</code> values of <code>dtype</code> (<code>f32</code>, <code>u32</code> or <code>i32</code>).</p>
+<h4 id="simpipe-gpu-device-zeros"><code>Device.zeros()</code><a class="anchor" href="#simpipe-gpu-device-zeros" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>zeros(count: int, dtype: str = <span class="s">&#x27;f32&#x27;</span>) -&gt; Buffer</code></pre></div>
+<p>Allocate a zero-filled buffer (fresh device memory is zero).</p>
+<h4 id="simpipe-gpu-device-array"><code>Device.array()</code><a class="anchor" href="#simpipe-gpu-device-array" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>array(values: Any, dtype: Optional[str] = <span class="k">None</span>) -&gt; Buffer</code></pre></div>
+<p>Allocate a buffer initialized with <code>values</code> (list or NumPy array).</p>
+<h4 id="simpipe-gpu-device-free_all"><code>Device.free_all()</code><a class="anchor" href="#simpipe-gpu-device-free_all" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>free_all() -&gt; <span class="k">None</span></code></pre></div>
+<p>Free every buffer; their addresses may be reused.</p>
+<h4 id="simpipe-gpu-device-occupancy"><code>Device.occupancy()</code><a class="anchor" href="#simpipe-gpu-device-occupancy" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>occupancy(kernel: Kernel, block: Dim) -&gt; Tuple[int, str, float]</code></pre></div>
+<p><code>(WGs per CU, limiting_resource, occupancy_fraction)</code> for WG size <code>block</code>.</p>
+<p><code>limiting_resource</code> is <code>&quot;SGs&quot;</code>, <code>&quot;WGs&quot;</code>, <code>&quot;registers&quot;</code> or <code>&quot;local memory&quot;</code>.</p>
+<h4 id="simpipe-gpu-device-launch"><code>Device.launch()</code><a class="anchor" href="#simpipe-gpu-device-launch" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>launch(
+    kernel: Union[Kernel, str],
+    grid: Dim,
+    block: Dim,
+    args: Sequence[Any] = (),
+) -&gt; GpuStats</code></pre></div>
+<p>Launch <code>kernel</code> on <code>grid</code> WGs of <code>block</code> threads each.</p>
+<p><code>args</code> may mix buffers, ints and floats.</p>
+<h4 id="simpipe-gpu-device-begin"><code>Device.begin()</code><a class="anchor" href="#simpipe-gpu-device-begin" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>begin(
+    kernel: Union[Kernel, str],
+    grid: Dim,
+    block: Dim,
+    args: Sequence[Any] = (),
+) -&gt; LaunchRun</code></pre></div>
+<p>Start a launch that advances step by step (see <code>LaunchRun</code>), to watch its statistics or memory while it runs:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run = dev.begin(k, grid=8, block=256, args=[x, y, n])
+<span class="k">while</span> run.step(1000):
+    <span class="f">print</span>(run.cycle, run.stats().ipc)
+stats = run.finish()</code></pre></div>
+<p>Running it to the end, in steps of any size, gives exactly the results of <code>launch</code>. Until the run is finished (or abandoned) the device belongs to it: other device calls raise <code>RuntimeError</code>.</p>
+<h4 id="simpipe-gpu-device-busy"><code>Device.busy</code><a class="anchor" href="#simpipe-gpu-device-busy" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>busy: bool  <span class="c"># read-only</span></code></pre></div>
+<p>Whether a stepped launch (<code>begin</code>) holds the device.</p>
+<h4 id="simpipe-gpu-device-copy_cycles"><code>Device.copy_cycles()</code><a class="anchor" href="#simpipe-gpu-device-copy_cycles" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>copy_cycles(nbytes: int) -&gt; int</code></pre></div>
+<p>Cycles a copy of <code>nbytes</code> takes on the idle host link (<code>host_link.latency + ceil(nbytes / host_link.bytes_per_cycle)</code>).</p>
+<h4 id="simpipe-gpu-device-run_plan"><code>Device.run_plan()</code><a class="anchor" href="#simpipe-gpu-device-run_plan" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_plan(plan: Plan) -&gt; PlanResult</code></pre></div>
+<p>Run a <code>Plan</code> of copies, launches and events on streams.</p>
+<h4 id="simpipe-gpu-device-run_plan_file"><code>Device.run_plan_file()</code><a class="anchor" href="#simpipe-gpu-device-run_plan_file" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_plan_file(path: str) -&gt; PlanResult</code></pre></div>
+<p>Run a TOML launch plan file (see <code>simpipe gpu --plan</code>).</p>
+<h3 id="simpipe-gpu-launchrun"><code>LaunchRun</code><a class="anchor" href="#simpipe-gpu-launchrun" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> LaunchRun(device: Device, core_run: Any)</code></pre></div>
+<p>A GPU launch in progress, started by <code>Device.begin</code>.</p>
+<p>Advance it with <code>step</code>; between steps read <code>cycle</code>, <code>stats</code> (statistics of the cycles so far) and buffers (<code>read</code>). <code>finish</code> runs to the end and returns the final <code>GpuStats</code>; <code>abandon</code> stops where it is (memory keeps what was written so far). Used as a context manager, the run is abandoned on exit unless it was finished.</p>
+<p>Wrap the engine's run (use <code>Device.begin</code> to make one).</p>
+<h4 id="simpipe-gpu-launchrun-step"><code>LaunchRun.step()</code><a class="anchor" href="#simpipe-gpu-launchrun-step" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>step(cycles: int = 1000) -&gt; bool</code></pre></div>
+<p>Advance at most <code>cycles</code> cycles; <code>True</code> while unfinished. A kernel error (fault, deadlock, <code>max_cycles</code>) raises here.</p>
+<h4 id="simpipe-gpu-launchrun-cycle"><code>LaunchRun.cycle</code><a class="anchor" href="#simpipe-gpu-launchrun-cycle" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cycle: int  <span class="c"># read-only</span></code></pre></div>
+<p>Cycles simulated so far.</p>
+<h4 id="simpipe-gpu-launchrun-done"><code>LaunchRun.done</code><a class="anchor" href="#simpipe-gpu-launchrun-done" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>done: bool  <span class="c"># read-only</span></code></pre></div>
+<p>Whether the launch has ended (or is over).</p>
+<h4 id="simpipe-gpu-launchrun-stats"><code>LaunchRun.stats()</code><a class="anchor" href="#simpipe-gpu-launchrun-stats" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>stats() -&gt; GpuStats</code></pre></div>
+<p>Statistics of the cycles simulated so far (the final statistics' fields; timeline windows still open are left out).</p>
+<h4 id="simpipe-gpu-launchrun-read"><code>LaunchRun.read()</code><a class="anchor" href="#simpipe-gpu-launchrun-read" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>read(buf: Buffer, n: Optional[int] = <span class="k">None</span>, numpy: Optional[bool] = <span class="k">None</span>) -&gt; Any</code></pre></div>
+<p>Read the first <code>n</code> values of <code>buf</code> as the launch has written them so far (like <code>Buffer.read</code>).</p>
+<h4 id="simpipe-gpu-launchrun-run_with"><code>LaunchRun.run_with()</code><a class="anchor" href="#simpipe-gpu-launchrun-run_with" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run_with(
+    callback: Callable[[<span class="s">&#x27;LaunchRun&#x27;</span>], Optional[bool]],
+    every: int = 1000,
+) -&gt; GpuStats</code></pre></div>
+<p>Run to the end, calling <code>callback(run)</code> every <code>every</code> cycles; returning <code>False</code> from it abandons the launch (the statistics so far are returned). Otherwise returns <code>finish</code>'s statistics.</p>
+<h4 id="simpipe-gpu-launchrun-finish"><code>LaunchRun.finish()</code><a class="anchor" href="#simpipe-gpu-launchrun-finish" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>finish() -&gt; GpuStats</code></pre></div>
+<p>Run to the end and return the final statistics, exactly those of <code>Device.launch</code> (also stored as <code>device.last_stats</code>). The device is free again afterwards.</p>
+<h4 id="simpipe-gpu-launchrun-abandon"><code>LaunchRun.abandon()</code><a class="anchor" href="#simpipe-gpu-launchrun-abandon" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>abandon() -&gt; <span class="k">None</span></code></pre></div>
+<p>Stop the launch here and free the device (no-op if it is over).</p>
+<h3 id="simpipe-gpu-plan"><code>Plan</code><a class="anchor" href="#simpipe-gpu-plan" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> Plan() -&gt; <span class="k">None</span></code></pre></div>
+<p>Copies, kernel launches and events on streams, run on one clock:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>plan = gpu.Plan()
+plan.upload(x, host_values)            <span class="c"># stream 0</span>
+plan.launch(k, grid=4, block=256, args=[x, y, n])
+plan.download(y)
+plan.upload(z, other_values, stream=1) <span class="c"># overlaps with stream 0</span>
+res = dev.run_plan(plan)
+<span class="f">print</span>(res.cycles, res.downloads[0][:4], res.commands)</code></pre></div>
+<p>Commands of one stream run in order; different streams overlap. <code>record(name, stream)</code> marks a point of a stream and <code>wait(name, stream)</code> holds another stream until it. Copies go over the device's host link (<code>host_link</code> in the GPU configuration).</p>
+<h4 id="simpipe-gpu-plan-upload"><code>Plan.upload()</code><a class="anchor" href="#simpipe-gpu-plan-upload" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>upload(buf: Buffer, values: Any, stream: int = 0) -&gt; int</code></pre></div>
+<p>Copy host <code>values</code> to <code>buf</code>. Returns the command index.</p>
+<h4 id="simpipe-gpu-plan-download"><code>Plan.download()</code><a class="anchor" href="#simpipe-gpu-plan-download" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>download(buf: Buffer, stream: int = 0) -&gt; int</code></pre></div>
+<p>Copy <code>buf</code> back to the host; its values are in <code>PlanResult.downloads</code>.</p>
+<h4 id="simpipe-gpu-plan-launch"><code>Plan.launch()</code><a class="anchor" href="#simpipe-gpu-plan-launch" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>launch(
+    kernel: Union[Kernel, str],
+    grid: Dim,
+    block: Dim,
+    args: Sequence[Any] = (),
+    stream: int = 0,
+) -&gt; int</code></pre></div>
+<p>Launch <code>kernel</code> (see <code>Device.launch</code>) on <code>stream</code>.</p>
+<h4 id="simpipe-gpu-plan-record"><code>Plan.record()</code><a class="anchor" href="#simpipe-gpu-plan-record" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>record(event: str, stream: int = 0) -&gt; int</code></pre></div>
+<p>Record <code>event</code> at this point of <code>stream</code>.</p>
+<h4 id="simpipe-gpu-plan-wait"><code>Plan.wait()</code><a class="anchor" href="#simpipe-gpu-plan-wait" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>wait(event: str, stream: int = 0) -&gt; int</code></pre></div>
+<p>Hold <code>stream</code> until the most recent earlier record of <code>event</code>.</p>
+<h3 id="simpipe-gpu-planresult"><code>PlanResult</code><a class="anchor" href="#simpipe-gpu-planresult" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">class</span> PlanResult(res: dict, data: List[bytes], downloads: List[Tuple[str, int]])</code></pre></div>
+<p>The outcome of <code>Device.run_plan</code>.</p>
+<p><code>cycles</code> is the plan's total time, <code>commands</code> the timing of every command (stream, kind, label, submit, start, end, bytes), <code>kernels</code> the statistics of every launch, <code>downloads</code> the values of every download (in plan order), <code>events</code> the cycle of every recorded event and <code>link</code> the host-link counters.</p>
+<h4 id="simpipe-gpu-planresult-elapsed"><code>PlanResult.elapsed()</code><a class="anchor" href="#simpipe-gpu-planresult-elapsed" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h4>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>elapsed(start: str, end: str) -&gt; int</code></pre></div>
+<p>Cycles between the records of two events.</p>
+<h2 id="simpipe-legacy">Module <code>simpipe.legacy</code><a class="anchor" href="#simpipe-legacy" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Compatibility with the original Python simpipe (v1).</p>
+<p>The original model is kept verbatim under <code>src_py/legacy</code> for reference. This module maps its parameters (<code>Definitions.py</code>) onto the new engine's in-order multithreaded pipeline so old experiments can be reproduced at native speed:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> legacy
+stats = legacy.run(<span class="s">&quot;data/histtab_tid_0_ctr_0.csv&quot;</span>,
+                   NUM_THREADS=4, ISSUE_POLICY=<span class="s">&quot;EVENT&quot;</span>, NUM_STAGES=4)
+rows = legacy.regression(<span class="s">&quot;data/histtab_tid_0_ctr_0.csv&quot;</span>, legacy.RGR)</code></pre></div>
+<h3 id="simpipe-legacy-to_config"><code>to_config()</code><a class="anchor" href="#simpipe-legacy-to_config" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>to_config(**params: Any) -&gt; Config</code></pre></div>
+<p>Translate v1 parameters into a <code>Config</code>.</p>
+<h3 id="simpipe-legacy-run"><code>run()</code><a class="anchor" href="#simpipe-legacy-run" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>run(trace: str, max_insts: int = 0, **params: Any) -&gt; Stats</code></pre></div>
+<p>Run a gem5 trace with v1-style parameters.</p>
+<h3 id="simpipe-legacy-regression"><code>regression()</code><a class="anchor" href="#simpipe-legacy-regression" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
+<div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>regression(
+    trace: str,
+    rgr: Sequence[Tuple[str, Sequence[Any]]] = [(<span class="s">&#x27;NUM_THREADS&#x27;</span>, [1, 2, 4]), (<span class="s">&#x27;ISSUE_POLICY&#x27;</span>, [<span class="s">&#x27;RR&#x27;</span>, <span class="s">&#x27;EVENT&#x27;</span>, <span class="s">&#x27;COARSE&#x27;</span>]), (<span class="s">&#x27;SPECULATIVE&#x27;</span>, [<span class="k">False</span>, <span class="k">True</span>]), (<span class="s">&#x27;NUM_STAGES&#x27;</span>, [3, 4, 5]), (<span class="s">&#x27;PREFETCH_DELAY&#x27;</span>, [2, 3, 4]), (<span class="s">&#x27;FORWARD_EN&#x27;</span>, [<span class="k">True</span>, <span class="k">False</span>])],
+    max_insts: int = 0,
+) -&gt; List[Dict[str, Any]]</code></pre></div>
+<p>Run the v1 regression permutations; returns rows like the old CSV.</p>
+      <footer class="prose__foot">
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/python-api.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Python API reference"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
+      </footer>
+      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="api.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>API reference</span></a></nav>
+    </article>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#simpipe">Package <code>simpipe</code></a></li><li class="toc__l2"><a href="#simpipe-config">Module <code>simpipe.config</code></a></li><li class="toc__l3"><a href="#simpipe-config-presets"><code>presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-gpu_presets"><code>gpu_presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-dram_presets"><code>dram_presets()</code></a></li><li class="toc__l3"><a href="#simpipe-config-config"><code>Config</code></a></li><li class="toc__l3"><a href="#simpipe-config-gpuconfig"><code>GpuConfig</code></a></li><li class="toc__l2"><a href="#simpipe-sim">Module <code>simpipe.sim</code></a></li><li class="toc__l3"><a href="#simpipe-sim-program"><code>Program</code></a></li><li class="toc__l3"><a href="#simpipe-sim-simulator"><code>Simulator</code></a></li><li class="toc__l3"><a href="#simpipe-sim-run"><code>run()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-execute"><code>execute()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-run_trace"><code>run_trace()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-assemble"><code>assemble()</code></a></li><li class="toc__l3"><a href="#simpipe-sim-disassemble"><code>disassemble()</code></a></li><li class="toc__l2"><a href="#simpipe-sweep">Module <code>simpipe.sweep</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-grid"><code>grid()</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-sweep"><code>sweep()</code></a></li><li class="toc__l3"><a href="#simpipe-sweep-compare"><code>compare()</code></a></li><li class="toc__l2"><a href="#simpipe-stats">Module <code>simpipe.stats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-record"><code>Record</code></a></li><li class="toc__l3"><a href="#simpipe-stats-stats"><code>Stats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-gpustats"><code>GpuStats</code></a></li><li class="toc__l3"><a href="#simpipe-stats-to_dataframe"><code>to_dataframe()</code></a></li><li class="toc__l3"><a href="#simpipe-stats-table"><code>table()</code></a></li><li class="toc__l2"><a href="#simpipe-simpoint">Module <code>simpipe.simpoint</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-bbv"><code>bbv()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-checkpoint"><code>checkpoint()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-checkpoint_simpoints"><code>checkpoint_simpoints()</code></a></li><li class="toc__l3"><a href="#simpipe-simpoint-run_simpoints"><code>run_simpoints()</code></a></li><li class="toc__l2"><a href="#simpipe-gpu">Module <code>simpipe.gpu</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-kernel"><code>Kernel</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-opencl_available"><code>opencl_available()</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-buffer"><code>Buffer</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-device"><code>Device</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-launchrun"><code>LaunchRun</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-plan"><code>Plan</code></a></li><li class="toc__l3"><a href="#simpipe-gpu-planresult"><code>PlanResult</code></a></li><li class="toc__l2"><a href="#simpipe-legacy">Module <code>simpipe.legacy</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-to_config"><code>to_config()</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-run"><code>run()</code></a></li><li class="toc__l3"><a href="#simpipe-legacy-regression"><code>regression()</code></a></li></ul></nav></aside>
+</div>
+
+<footer class="docs-footer">
+  <div class="docs-footer__inner">
+    <p>simpipe is created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.
+    Co-author: <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model.
+    Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license. <a href="cite.html">Cite simpipe</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

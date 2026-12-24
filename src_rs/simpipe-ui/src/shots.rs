@@ -18,9 +18,17 @@
 //!   animation follows the video clock, so the result does not depend on the
 //!   host's speed.
 //! * `SIMPIPE_UI_SHOTS_ONLY=<tab>[,<tab>]`: captures only these tabs (and
-//!   `wizard` / `step`), for quick layout checks.
-//! * `SIMPIPE_UI_ARCH_VIEW=chip|core:N|device|cu:N[,whole][,noflow]`: the
-//!   Architecture tab's initial view.
+//!   `wizard` / `step` / `compare` / `settings`), for quick layout checks.
+//!
+//! Screenshot and video modes never read or write the saved session (see
+//! `session.rs`), so every capture starts from the same defaults.
+//! * `SIMPIPE_UI_ARCH_VIEW=chip|core:N|device|cu:N[,whole][,noflow][,power]`:
+//!   the Architecture tab's initial view (`power`: the Power colour mode).
+//! * `SIMPIPE_UI_SCALE=<factor>`: the interface scale of the captures
+//!   (0.75 to 2.0), for layout checks.
+//! * `SIMPIPE_UI_GPU_KERNEL=<file.simt>` and `SIMPIPE_UI_GPU_LAUNCH=
+//!   grid=X,Y,Z;block=X,Y,Z;scalars=..;buffers=type:count:init,..`: the GPU
+//!   shots run this kernel and launch instead of the built-in vector add.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -62,6 +70,10 @@ enum Shot {
     Wizard(usize),
     /// The Pipeline view right after a single-cycle step.
     Step,
+    /// The Compare tab after running the showcase program on two machines.
+    Compare,
+    /// The Settings window.
+    Settings,
 }
 
 pub struct Shots {
@@ -86,22 +98,29 @@ impl Shots {
         let dir = PathBuf::from(std::env::var_os("SIMPIPE_UI_SHOTS")?);
         std::fs::create_dir_all(&dir).ok()?;
         let mut plan: Vec<Shot> = vec![Shot::Tab(Mode::Cpu, Tab::Home)];
-        plan.extend(Tab::CPU.iter().filter(|t| **t != Tab::Home).map(|&t| Shot::Tab(Mode::Cpu, t)));
+        plan.extend(
+            Tab::CPU.iter().filter(|t| !matches!(t, Tab::Home | Tab::Compare)).map(|&t| Shot::Tab(Mode::Cpu, t)),
+        );
         plan.extend(
             Tab::GPU.iter().filter(|t| !matches!(t, Tab::Console | Tab::Home)).map(|&t| Shot::Tab(Mode::Gpu, t)),
         );
         plan.extend((0..4).map(Shot::Wizard));
         plan.push(Shot::Step);
-        // File numbers follow the full plan, with the Architecture tab
-        // numbered after everything else so that adding it kept the names
-        // of the other screenshots.
-        let regular = plan.iter().filter(|s| !matches!(s, Shot::Tab(_, Tab::Architecture))).count();
+        plan.push(Shot::Compare);
+        plan.push(Shot::Settings);
+        // File numbers follow the full plan, with the shots added later (the
+        // Architecture tab, Compare, Settings) numbered after everything
+        // else, so that adding them kept the names of the other screenshots.
+        let late = |s: &Shot| matches!(s, Shot::Tab(_, Tab::Architecture) | Shot::Compare | Shot::Settings);
+        let regular = plan.iter().filter(|s| !late(s)).count();
         let mut k = 0;
         let mut numbers = Vec::new();
         for s in &plan {
             numbers.push(match s {
                 Shot::Tab(Mode::Cpu, Tab::Architecture) => regular,
                 Shot::Tab(Mode::Gpu, Tab::Architecture) => regular + 1,
+                Shot::Compare => regular + 2,
+                Shot::Settings => regular + 3,
                 _ => {
                     k += 1;
                     k - 1
@@ -118,6 +137,8 @@ impl Shots {
                 Shot::Tab(_, t) => keep.contains(&format!("{t:?}").to_lowercase()),
                 Shot::Wizard(_) => keep.iter().any(|k| k == "wizard"),
                 Shot::Step => keep.iter().any(|k| k == "step"),
+                Shot::Compare => keep.iter().any(|k| k == "compare"),
+                Shot::Settings => keep.iter().any(|k| k == "settings"),
             });
         }
         let (plan, numbers) = numbered.into_iter().unzip();
@@ -147,6 +168,8 @@ fn shot_name(i: usize, shot: Shot) -> String {
         ),
         Shot::Wizard(k) => format!("{:02}-wizard-{}.png", i, crate::wizard::STEPS[k].to_lowercase()),
         Shot::Step => format!("{i:02}-cpu-pipeline-step.png"),
+        Shot::Compare => format!("{i:02}-cpu-compare.png"),
+        Shot::Settings => format!("{i:02}-settings.png"),
     }
 }
 
@@ -188,6 +211,9 @@ impl App {
                     *cur = val;
                 }
             }
+            // Also for a program opened on the command line (it is loaded
+            // already): the run below applies the configuration first.
+            self.cfg_dirty = true;
         }
         // SIMPIPE_UI_GPU_SET="exec_model=mimd" does the same for the GPU configuration.
         if let Ok(sets) = std::env::var("SIMPIPE_UI_GPU_SET") {
@@ -226,6 +252,37 @@ impl App {
         self.start_running();
     }
 
+    /// `SIMPIPE_UI_GPU_LAUNCH="grid=2,2,1;block=32,1,1;scalars=32;
+    /// buffers=u32:512:ones,f32:1024:zero"`: the launch of the kernel given
+    /// by `SIMPIPE_UI_GPU_KERNEL`.
+    fn apply_launch_env(&mut self) {
+        let Ok(spec) = std::env::var("SIMPIPE_UI_GPU_LAUNCH") else { return };
+        let dims = |v: &str| -> Option<[u32; 3]> {
+            let d: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (!d.is_empty()).then(|| [d[0], d.get(1).copied().unwrap_or(1), d.get(2).copied().unwrap_or(1)])
+        };
+        for part in spec.split(';') {
+            match part.split_once('=') {
+                Some(("grid", v)) => self.grid = dims(v).unwrap_or(self.grid),
+                Some(("block", v)) => self.block = dims(v).unwrap_or(self.block),
+                Some(("scalars", v)) => self.scalars = v.replace(',', " "),
+                Some(("buffers", v)) => {
+                    self.buffers = v
+                        .split(',')
+                        .filter_map(|b| {
+                            let f: Vec<&str> = b.split(':').collect();
+                            let name = *f.first()?;
+                            let ty = crate::worker::BufType::ALL.into_iter().find(|t| t.name() == name)?;
+                            let count = f.get(1)?.parse().ok()?;
+                            Some(crate::worker::BufSpec { ty, count, init: f.get(2).unwrap_or(&"zero").to_string() })
+                        })
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Drive screenshot mode; call once per frame.
     pub(crate) fn drive_shots(&mut self, ctx: &egui::Context) {
         let Some(mut s) = self.shots.take() else { return };
@@ -261,7 +318,7 @@ impl App {
                 let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);
                 let wizard_moving = self.wizard.open && !self.wizard.settled(ctx.input(|i| i.time));
                 let settled = s.entered.elapsed() >= std::time::Duration::from_millis(350);
-                if n == 0 && settled && !self.gpu_busy && !dry_busy && !wizard_moving {
+                if n == 0 && settled && !self.gpu_busy && !dry_busy && !wizard_moving && !self.compare.busy() {
                     let slot = s.slot.clone();
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
@@ -349,13 +406,43 @@ impl App {
                 self.toasts.clear();
                 return Phase::Settle(12);
             }
+            Shot::Compare => {
+                // The showcase program on its machine (A) and on a smaller
+                // out-of-order core (B), 2M instructions each.
+                if self.running {
+                    self.toggle_run();
+                }
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Compare;
+                self.compare.base = [crate::compare::Base::Current, crate::compare::Base::Preset("ooo-small".into())];
+                self.compare.max_insts = 2_000_000;
+                self.compare_start();
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
+            Shot::Settings => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                self.session.settings_open = true;
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
         };
         if mode == Mode::Gpu && self.mode != Mode::Gpu {
             if self.running {
                 self.toggle_run();
             }
-            let gpu_demo = crate::demos::DEMOS.iter().position(|d| d.kind == crate::demos::DemoKind::Simt).unwrap_or(0);
-            self.load_demo(gpu_demo);
+            match std::env::var_os("SIMPIPE_UI_GPU_KERNEL") {
+                Some(path) => {
+                    self.open_path(std::path::Path::new(&path));
+                    self.apply_launch_env();
+                }
+                None => {
+                    let gpu_demo =
+                        crate::demos::DEMOS.iter().position(|d| d.kind == crate::demos::DemoKind::Simt).unwrap_or(0);
+                    self.load_demo(gpu_demo);
+                }
+            }
             self.mode = Mode::Gpu;
             self.launch_gpu();
         }

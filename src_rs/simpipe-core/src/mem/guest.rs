@@ -16,8 +16,19 @@
 //! A fault does not interrupt the access (reads return zero, writes are
 //! dropped): the frontend collects it with [`GuestMemory::take_fault`] after
 //! the instruction and stops with an error.
+//!
+//! Speculative mode ([`GuestMemory::spec_begin`] / [`GuestMemory::spec_end`])
+//! lets a frontend execute instructions on a wrong path: writes do not touch
+//! the memory but go to a store overlay ([`SpecStores`]) that reads of the
+//! same wrong path see, writes that would allocate a page fault instead, and
+//! `spec_end` drops the overlay. The memory itself never holds a wrong-path
+//! byte, so the threads of a multithreaded process, which share one memory,
+//! never observe another thread's wrong path: the overlay belongs to the
+//! wrong path and moves with its thread ([`GuestMemory::spec_take`]).
 
 use std::collections::{BTreeMap, HashMap};
+
+mod ckpt;
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub const PAGE_BITS: u32 = 12;
@@ -58,6 +69,9 @@ pub enum MemFault {
     Unmapped { addr: u64, write: bool },
     /// Allocating the page at `addr` would exceed the memory limit.
     Limit { addr: u64, max_pages: usize },
+    /// A speculative write (see [`GuestMemory::spec_begin`]) to a page that
+    /// is not allocated: the wrong path stops there.
+    Speculative { addr: u64 },
 }
 
 impl MemFault {
@@ -65,7 +79,7 @@ impl MemFault {
     pub fn error(self, pc: u64) -> crate::types::SimError {
         use crate::types::SimError;
         match self {
-            MemFault::Unmapped { addr, .. } => SimError::MemoryFault { pc, addr },
+            MemFault::Unmapped { addr, .. } | MemFault::Speculative { addr } => SimError::MemoryFault { pc, addr },
             MemFault::Limit { max_pages, .. } => {
                 SimError::MemoryLimit { pc, mb: (max_pages as u64) << PAGE_BITS >> 20 }
             }
@@ -94,6 +108,36 @@ pub struct GuestMemory {
     fault: Option<MemFault>,
     /// Page that absorbs writes refused by the limit or strict mode.
     sink: Option<usize>,
+    /// Speculative mode: the wrong path's store overlay (see `spec_begin`).
+    spec: Option<Box<SpecStores>>,
+}
+
+/// The stores of a wrong path, in program order: they overlay the memory
+/// for the reads of the same wrong path and are dropped when it ends.
+#[derive(Clone, Debug, Default)]
+pub struct SpecStores {
+    /// (address, offset into `bytes`, length).
+    stores: Vec<(u64, u32, u32)>,
+    bytes: Vec<u8>,
+}
+
+impl SpecStores {
+    /// Overlay the stores that overlap `[addr, addr + out.len())`, oldest
+    /// first so the newest wins.
+    fn overlay(&self, addr: u64, out: &mut [u8]) {
+        let end = addr.wrapping_add(out.len() as u64);
+        for &(a, off, len) in &self.stores {
+            let e = a.wrapping_add(len as u64);
+            if a < end && addr < e {
+                let lo = a.max(addr);
+                let hi = e.min(end);
+                let src = off as usize + (lo - a) as usize;
+                let dst = (lo - addr) as usize;
+                let n = (hi - lo) as usize;
+                out[dst..dst + n].copy_from_slice(&self.bytes[src..src + n]);
+            }
+        }
+    }
 }
 
 impl Default for GuestMemory {
@@ -117,6 +161,78 @@ impl GuestMemory {
             max_pages: DEFAULT_MAX_PAGES,
             fault: None,
             sink: None,
+            spec: None,
+        }
+    }
+
+    /// Enter speculative mode: from now on writes go to a store overlay
+    /// that reads see, instead of the memory, and a write to a page that is
+    /// not allocated faults ([`MemFault::Speculative`]) instead.
+    pub fn spec_begin(&mut self) {
+        debug_assert!(self.spec.is_none(), "nested speculation");
+        self.spec = Some(Box::default());
+    }
+
+    /// Leave speculative mode and drop the overlay. Calls `written` with the
+    /// address and length of each wrong-path write (for decode caches that
+    /// may hold instructions decoded from them), and drops any fault the
+    /// speculative accesses recorded.
+    pub fn spec_end(&mut self, mut written: impl FnMut(u64, u64)) {
+        let Some(sp) = self.spec.take() else { return };
+        for &(addr, _, len) in &sp.stores {
+            written(addr, len as u64);
+        }
+        self.fault = None;
+    }
+
+    /// In speculative mode (see [`GuestMemory::spec_begin`]).
+    #[inline(always)]
+    pub fn in_spec(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    /// Take the store overlay out (the memory leaves speculative mode
+    /// without dropping it), so that it can follow its thread while other
+    /// threads use the memory; [`GuestMemory::spec_put`] puts it back.
+    pub fn spec_take(&mut self) -> Option<Box<SpecStores>> {
+        self.spec.take()
+    }
+
+    /// Re-enter speculative mode with an overlay from
+    /// [`GuestMemory::spec_take`] (`None`: leave it).
+    pub fn spec_put(&mut self, sp: Option<Box<SpecStores>>) {
+        self.spec = sp;
+    }
+
+    /// A speculative write: recorded in the overlay if every page it touches
+    /// is allocated, else a [`MemFault::Speculative`] fault.
+    #[cold]
+    #[inline(never)]
+    fn spec_write(&mut self, addr: u64, data: &[u8]) {
+        let last = addr.wrapping_add(data.len().max(1) as u64 - 1);
+        let mut p = addr >> PAGE_BITS;
+        loop {
+            if !self.pages.contains_key(&p) {
+                let at = if p == addr >> PAGE_BITS { addr } else { p << PAGE_BITS };
+                self.fault.get_or_insert(MemFault::Speculative { addr: at });
+                return;
+            }
+            if p == last >> PAGE_BITS {
+                break;
+            }
+            p += 1;
+        }
+        let sp = self.spec.as_mut().expect("speculative mode");
+        sp.stores.push((addr, sp.bytes.len() as u32, data.len() as u32));
+        sp.bytes.extend_from_slice(data);
+    }
+
+    /// Apply the wrong path's stores to the bytes just read at `addr`.
+    #[cold]
+    #[inline(never)]
+    fn spec_read(&self, addr: u64, out: &mut [u8]) {
+        if let Some(sp) = &self.spec {
+            sp.overlay(addr, out);
         }
     }
 
@@ -365,10 +481,16 @@ impl GuestMemory {
             done += n;
             a = a.wrapping_add(n as u64);
         }
+        if self.spec.is_some() {
+            self.spec_read(addr, out);
+        }
     }
 
     #[inline]
     pub fn write_bytes(&mut self, addr: u64, data: &[u8]) {
+        if self.spec.is_some() {
+            return self.spec_write(addr, data);
+        }
         let mut a = addr;
         let mut done = 0;
         while done < data.len() {
@@ -404,6 +526,9 @@ impl GuestMemory {
                     self.refuse(addr, false);
                 }
             }
+            if self.spec.is_some() {
+                self.spec_read(addr, &mut buf);
+            }
         } else {
             self.read_bytes(addr, &mut buf);
         }
@@ -413,6 +538,9 @@ impl GuestMemory {
     #[inline(always)]
     fn write_n<const N: usize>(&mut self, addr: u64, v: [u8; N]) {
         let off = (addr & PAGE_MASK) as usize;
+        if self.spec.is_some() {
+            return self.spec_write(addr, &v);
+        }
         if off + N <= PAGE_SIZE {
             let i = self.lookup_or_alloc(addr);
             self.store[i][off..off + N].copy_from_slice(&v);
@@ -567,6 +695,52 @@ mod tests {
         assert_eq!((m.take_fault(), m.num_pages()), (None, 4));
         let e = MemFault::Limit { addr: 0, max_pages: 2048 }.error(0x40).to_string();
         assert!(e.contains("limit of 8 MiB") && e.contains("sim.max_guest_mem_mb"), "{e}");
+    }
+
+    #[test]
+    fn speculative_writes_stay_in_the_overlay() {
+        let mut m = GuestMemory::new();
+        m.write_bytes(0x1000, &[7u8; 2 * PAGE_SIZE]);
+        let pages = m.num_pages();
+        let before: Vec<u8> = (0..2 * PAGE_SIZE as u64).map(|i| m.peek_u8(0x1000 + i)).collect();
+        m.spec_begin();
+        m.write_u64(0x1ffc, 0x1122_3344_5566_7788); // crosses a page boundary
+        m.write_u32(0x1100, 0xdead_beef);
+        m.write_u32(0x1102, 0x0bad_f00d); // overlaps the previous store
+        m.write_bytes(0x2800, &[1u8; 100]);
+        // Wrong-path reads see the wrong path's stores, newest last...
+        assert_eq!(m.read_u64(0x1ffc), 0x1122_3344_5566_7788);
+        assert_eq!(m.read_u32(0x1100), 0xf00d_beef);
+        assert_eq!(m.read_u16(0x1104), 0x0bad);
+        let mut b = [0u8; 4];
+        m.read_bytes(0x27fe, &mut b);
+        assert_eq!(b, [7, 7, 1, 1]);
+        // ...but the memory itself never holds them.
+        assert_eq!(m.peek_u8(0x1100), 7);
+        assert_eq!(m.take_fault(), None);
+        // A write that would allocate a page faults and allocates nothing.
+        m.write_u8(0x9000_0000, 1);
+        assert_eq!(m.take_fault(), Some(MemFault::Speculative { addr: 0x9000_0000 }));
+        m.write_u16(0x2fff, 0xffff); // half on an unallocated page
+        assert_eq!(m.take_fault(), Some(MemFault::Speculative { addr: 0x3000 }));
+        assert_eq!(m.read_u8(0x2fff), 7, "a faulting write records nothing");
+        // The overlay can leave the memory (another thread runs) and return.
+        let sp = m.spec_take();
+        assert!(!m.in_spec() && sp.is_some());
+        assert_eq!(m.read_u32(0x1100), 0x0707_0707);
+        m.spec_put(sp);
+        assert_eq!(m.read_u32(0x1100), 0xf00d_beef);
+        m.read_u8(0x9000_0000);
+        let mut written = Vec::new();
+        m.spec_end(|a, n| written.push((a, n)));
+        assert_eq!(written, vec![(0x1ffc, 8), (0x1100, 4), (0x1102, 4), (0x2800, 100)]);
+        assert!(!m.has_fault() && !m.in_spec());
+        let after: Vec<u8> = (0..2 * PAGE_SIZE as u64).map(|i| m.peek_u8(0x1000 + i)).collect();
+        assert_eq!(before, after);
+        assert_eq!(m.num_pages(), pages);
+        assert!(!m.is_mapped(0x9000_0000) && !m.is_mapped(0x3000));
+        m.write_u8(0x9000_0000, 1);
+        assert_eq!((m.take_fault(), m.read_u8(0x9000_0000)), (None, 1));
     }
 
     #[test]

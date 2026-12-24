@@ -9,7 +9,7 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.3
+version: 0.1.4
 date-released: 2026-12-24
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"

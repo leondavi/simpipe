@@ -357,6 +357,40 @@ fn coalescing_efficiency_excludes_atomics() {
     assert!((s.coalescing_efficiency - 1.0).abs() < 1e-12);
 }
 
+/// Atomics write: the sectors an atomic (or `red`) modifies at the L2 are
+/// dirty and reach the DRAM, on eviction or in the end-of-launch write-back.
+/// A 256-bin histogram (32 sectors of 32 bytes) writes exactly its 32
+/// sectors, also on a sliced L2. They used to be read-only at the L2, so
+/// the DRAM never saw an atomic's result.
+#[test]
+fn atomic_results_reach_the_dram() {
+    let k = Gpu::assemble(example!("histogram_atomic.simt")).unwrap();
+    let red = Gpu::assemble(
+        &example!("histogram_atomic.simt").replace("atom.global.add.u32 r11, [r10], 1", "red.global.add.u32 [r10], 1"),
+    )
+    .unwrap();
+    assert!(red.instrs.iter().any(|i| matches!(i.op, isa::Opcode::Red(..))), "the example's atomic was replaced");
+    for p in ["edu-small", "research-medium"] {
+        for kernel in [&k, &red] {
+            let mut g = Gpu::new(preset(p).unwrap()).unwrap();
+            let n = 64 * 256u32;
+            let data: Vec<u32> = (0..n).map(|i| i.wrapping_mul(2654435761)).collect();
+            let (dd, db) = (g.alloc(4 * n as u64), g.alloc(4 * 256));
+            g.write_u32s(dd, &data);
+            let s = g.launch(kernel, [n / 256, 1, 1], [256, 1, 1], &[dd as u32, db as u32, n, 256]).unwrap();
+            assert!(s.global_atomic_transactions > 0);
+            assert_eq!(s.dram.writes, 32, "{p} {}", kernel.name);
+            assert_eq!(s.l2_flush_lines, 32, "{p}");
+            assert_eq!(s.l2.writebacks, 32, "{p}");
+            let mut want = vec![0u32; 256];
+            for d in &data {
+                want[(d % 256) as usize] += 1;
+            }
+            assert_eq!(g.read_u32s(db, 256), want, "{p} {}", kernel.name);
+        }
+    }
+}
+
 /// `warm_caches`: a second launch of the same kernel hits in the caches it
 /// left; by default every launch starts cold and is identical.
 #[test]
@@ -381,6 +415,36 @@ fn warm_caches_keep_contents_between_launches() {
     assert_eq!(c2.dram.reads, 2 * 4 * n as u64 / 32);
     assert_eq!(w2.dram.reads, 0);
     assert!(w2.l2.hits > 0 && w2.cycles < c2.cycles);
+    // The end-of-launch write-back left the lines clean: the second launch
+    // dirties them again and writes the output once more, as a cold one does.
+    assert_eq!(w2.dram.writes, 4 * n as u64 / 32);
+    assert_eq!(w2.l2_flush_lines, 4 * n as u64 / 32);
+}
+
+/// DRAM traffic equals the analytic minimum, writes included: vector_add
+/// reads two arrays and writes one, all of which fit in the L2, so every
+/// output sector reaches the DRAM only through the write-back at the end of
+/// the launch. Before it existed the DRAM saw no write at all.
+#[test]
+fn dram_traffic_equals_the_analytic_minimum() {
+    let k = Gpu::assemble(example!("vector_add.simt")).unwrap();
+    let n = 4096u32;
+    let mut g = Gpu::new(preset("edu-small").unwrap()).unwrap();
+    let (a, b, d) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[a as u32, b as u32, d as u32, n]).unwrap();
+    let sectors = 4 * n as u64 / 32;
+    assert_eq!(s.dram.reads, 2 * sectors);
+    assert_eq!(s.dram.writes, sectors);
+    assert_eq!(s.dram.bytes, 3 * 4 * n as u64);
+    assert_eq!(s.l2_flush_lines, sectors);
+    assert_eq!(s.l2.writebacks, sectors);
+    // 16 KB at 64 B/cycle take at least 256 cycles of bus time after the end.
+    let peak = g.cfg.dram.bytes_per_cycle * g.cfg.dram.channels as f64;
+    assert!(s.l2_flush_cycles as f64 >= (4 * n) as f64 / peak, "flush {} cycles", s.l2_flush_cycles);
+    // A kernel that stores nothing writes nothing back.
+    let k = Gpu::assemble(".kernel noop\nmov r0, 1\n").unwrap();
+    let s = g.launch(&k, [4, 1, 1], [64, 1, 1], &[]).unwrap();
+    assert_eq!((s.dram.writes, s.l2_flush_lines, s.l2_flush_cycles), (0, 0, 0));
 }
 
 /// Streaming DRAM bandwidth does not collapse with the problem size: four

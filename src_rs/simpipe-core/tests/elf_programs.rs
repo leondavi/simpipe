@@ -55,6 +55,17 @@ fn bundled_benchmarks_pass_their_self_checks() {
             let (mut fe, _) = prog.frontend(&["bench".to_string()], &[], false).unwrap();
             // Strict memory: no benchmark touches a page it never mapped.
             fe.set_memory_protection(true, 512);
+            if path.file_name().unwrap().to_str().unwrap().starts_with("mt-") {
+                // Multithreaded examples: their threads take turns on one context.
+                let (_, proc) = simpipe_core::threads::run_functional(fe, 2_000_000_000, 10_000)
+                    .unwrap_or_else(|e| panic!("{p}: {e}"));
+                let proc = simpipe_core::threads::locked(&proc);
+                let out = String::from_utf8_lossy(proc.output()).into_owned();
+                assert_eq!(proc.exit_code(), Some(0), "{p} failed its self-check: {out}");
+                assert!(out.ends_with(" ok\n"), "{p}: {out}");
+                ran += 1;
+                continue;
+            }
             run_functional(fe.as_mut(), 2_000_000_000).unwrap_or_else(|e| panic!("{p}: {e}"));
             assert_eq!(fe.exit_code(), Some(0), "{p} failed its self-check");
             if p.ends_with("coremark") {
@@ -67,7 +78,7 @@ fn bundled_benchmarks_pass_their_self_checks() {
             ran += 1;
         }
     }
-    assert!(ran >= 38, "only {ran} bundled programs found");
+    assert!(ran >= 50, "only {ran} bundled programs found");
 }
 
 /// Runs a program bundled under `tests/data` to completion, with strict
@@ -144,10 +155,12 @@ fn linux_process_environment() {
     }
 }
 
-/// Read-only files given with `RunIo::files` (`--file`/`--mount`): stdio,
-/// stat, directory listing, relative paths, pread, file mmap and /dev nodes.
+/// Files given with `RunIo::files` (`--file`/`--mount`): stdio, stat,
+/// directory listing, relative paths, pread, file mmap and /dev nodes. The
+/// output is that of the same binary on Linux (x86-64 and RISC-V), except
+/// that directories list in name order and descriptors start at 3.
 #[test]
-fn read_only_guest_files() {
+fn guest_input_files() {
     use simpipe_core::sim::{Program, RunIo};
     for isa in ["x86_64", "riscv64"] {
         let path = format!("{}/tests/data/vfs.{isa}", env!("CARGO_MANIFEST_DIR"));
@@ -165,10 +178,59 @@ fn read_only_guest_files() {
         let out = String::from_utf8_lossy(fe.output()).into_owned();
         let want = "line: hello world\nline: second line\nsize via ftell: 24\nfirst char: h\n\
                     stat: 0 size=24 reg=1\nstat dir: 0 dir=1\nstat missing: -1 errno=2\n\
-                    open write: -1 errno=30\ncreat: -1 errno=30\naccess R: 0 W: -1 errno=30\n\
-                    entry: . type=4\nentry: .. type=4\nentry: in.txt type=8\nentry: sub type=4\n\
+                    open write: 3 errno=2\ncreat: 4 errno=2\naccess R: 0 W: 0 errno=2\n\
+                    entry: . type=4\nentry: .. type=4\nentry: in.txt type=8\nentry: new.txt type=8\n\
+                    entry: sub type=4\n\
                     chdir: 0\nrelative open: 1 pread: 5 'world'\nmmap: hello\nbinary: 4 deadbeef\n\
                     devnull write: 3\ndevzero read: 8 0\nurandom: 743676ad\ncwd: /data/sub\n";
         assert_eq!(out, want, "{isa}");
+    }
+}
+
+/// A program that creates, writes, appends to, truncates, renames and
+/// deletes files and directories, and changes an input file. Its output is
+/// that of the same binary on Linux (x86-64 and RISC-V; directories list in
+/// name order here). The files it leaves are its written files; the input's
+/// record is unchanged.
+#[test]
+fn guest_programs_write_files() {
+    use simpipe_core::sim::{Program, RunIo};
+    let want = "fopen missing dir: 0 errno=2\nmkdir: 0 -1 errno=17\nread: line 1\nread: line 2\nread: line 3\n\
+                read: appended\nsize: 30 mode: 644\nexcl again: -1 errno=17\npread: 6 0000XY\nftruncate: 5 mmap: X\n\
+                dup shares offset: 1\nfsync: 0 flags: 2\nrename: 0\nunlink open: 0\nwrite after unlink: 1 size: 10\n\
+                unlink: 0 stat: -1 errno=2\nmkdir sub: 0 rmdir nonempty: -1 errno=39\nmkdir gone: 0 rmdir: 0\n\
+                open input rw: 1\ninput now: CHANGEDl input\naccess W: 0\nentry: . type=4\nentry: .. type=4\n\
+                entry: report.txt type=8\nentry: sub type=4\n";
+    let written = vec![
+        ("/in/data.txt".to_string(), b"CHANGEDl input\n".to_vec()),
+        ("/out/report.txt".to_string(), b"line 1\nline 2\nline 3\nappended\n".to_vec()),
+        ("/out/sub/deep.txt".to_string(), b"deep\n".to_vec()),
+    ];
+    for isa in ["x86_64", "riscv64"] {
+        let path = format!("{}/tests/data/files_rw.{isa}", env!("CARGO_MANIFEST_DIR"));
+        let prog = Program::from_file(&path).unwrap();
+        let io = RunIo { files: vec![("/in/data.txt".into(), b"original input\n".to_vec())], ..Default::default() };
+        let (mut fe, _) = prog.frontend_io(&["files_rw".into()], &io, false).unwrap();
+        fe.set_memory_protection(true, 512);
+        run_functional(fe.as_mut(), 10_000_000).unwrap();
+        assert_eq!(fe.exit_code(), Some(0), "{isa}");
+        assert_eq!(String::from_utf8_lossy(fe.output()), want, "{isa}");
+        assert!(fe.unknown_syscalls().is_empty(), "{isa}: {:?}", fe.unknown_syscalls());
+        assert_eq!(fe.written_files(), written, "{isa}");
+        // The same under a timing model.
+        let cfg = simpipe_core::config::preset("inorder-scalar").unwrap();
+        let mut sim =
+            simpipe_core::sim::Simulation::new_io(cfg, std::slice::from_ref(&prog), &["files_rw".into()], &io).unwrap();
+        sim.run().unwrap();
+        assert_eq!(sim.written_files(), written, "{isa} timed");
+        assert_eq!(sim.written_files_of(0, 1), vec![], "no such thread");
+        // Written out under a directory, at their guest paths.
+        let dir = std::env::temp_dir().join(format!("simpipe-files-rw-{isa}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(simpipe_core::guestfs::write_tree(&dir, &written).unwrap(), 3);
+        for (guest, data) in &written {
+            assert_eq!(&std::fs::read(dir.join(&guest[1..])).unwrap(), data, "{isa}: {guest}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

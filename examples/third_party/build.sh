@@ -18,14 +18,17 @@ build() { # isa target
     isa=$1; target=$2
     mkdir -p "$OUT/$isa"
     common="-target $target -static -O2 -s -fno-pie -no-pie"
-    # CoreMark (POSIX port). FLAGS_STR is printed in the report.
+    # CoreMark (POSIX port). FLAGS_STR is printed in the report. The timer
+    # ticks in microseconds (TIMER_RES_DIVIDER=1000) and the report prints
+    # fractional seconds (HAS_FLOAT=1), so the short default run reports the
+    # simulated time and score of the configuration it ran on.
     $CC $common -Icoremark -Icoremark/posix -DPERFORMANCE_RUN=1 -DITERATIONS=$COREMARK_ITERATIONS \
-        -DHAS_FLOAT=0 -DSEED_METHOD=SEED_VOLATILE -DFLAGS_STR="\"-O2 static\"" -DUSE_CLOCK=0 \
+        -DHAS_FLOAT=1 -DTIMER_RES_DIVIDER=1000 -DSEED_METHOD=SEED_VOLATILE -DFLAGS_STR="\"-O2 static\"" -DUSE_CLOCK=0 \
         coremark/core_list_join.c coremark/core_main.c coremark/core_matrix.c coremark/core_state.c \
         coremark/core_util.c coremark/posix/core_portme.c -o "$OUT/$isa/coremark"
-    # Dhrystone 2.1
-    if [ "$isa" = riscv ]; then dhry="-DNUMBER_OF_RUNS_IGNORED"; else dhry="-DMSC_CLOCK -DCLK_TCK=1"; fi
-    $CC $common -Idhrystone $dhry -Wno-implicit-int -Wno-implicit-function-declaration -Wno-return-type \
+    # Dhrystone 2.1, timed with the simulated clock (SIMPIPE_CLOCK: clock_gettime
+    # in nanoseconds; prints fractional microseconds per run and DMIPS).
+    $CC $common -Idhrystone -DSIMPIPE_CLOCK -Wno-implicit-int -Wno-implicit-function-declaration -Wno-return-type \
         dhrystone/dhrystone.c dhrystone/dhrystone_main.c -o "$OUT/$isa/dhrystone"
     # Embench-IoT
     for b in $EMBENCH; do

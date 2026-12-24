@@ -14,7 +14,7 @@ import itertools
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from .config import Config
 from .sim import ProgramLike, Simulator
@@ -61,6 +61,7 @@ def sweep(
     stdin: Union[bytes, str, None] = None,
     env: Union[Dict[str, str], Sequence[str], None] = None,
     files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
+    out_dir: Union[str, Path, None] = None,
 ) -> List[Dict[str, Any]]:
     """Run ``program`` for every parameter point and collect metrics.
 
@@ -69,7 +70,9 @@ def sweep(
     parameters, the requested metrics (default: cycles, insts, IPC, branch
     MPKI, L1D/L2 miss rates), ``error`` (if the run failed) and optionally the
     full ``stats``. ``args``, ``stdin``, ``env`` and ``files`` are given to
-    every run, as in :func:`simpipe.run`.
+    every run, as in :func:`simpipe.run`. With ``out_dir``, the files each
+    run created or changed are written under ``out_dir/<i>``, ``i`` being the
+    point's index in the returned list.
     """
     points = grid(params) if isinstance(params, Mapping) else [dict(p) for p in params]
     base = config if isinstance(config, Config) else Config.preset(config) if isinstance(config, str) else Config.from_dict(config or {})
@@ -79,11 +82,15 @@ def sweep(
     if files is not None:
         files = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else Path(v).read_bytes() for g, v in files.items()}
 
-    def one(point: Dict[str, Any]) -> Dict[str, Any]:
+    def one(indexed: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
+        i, point = indexed
         row: Dict[str, Any] = dict(point)
         try:
             cfg = base.copy().update(point)
-            st = Simulator(program, cfg, args, stdin=stdin, env=env, files=files).run()
+            sim = Simulator(program, cfg, args, stdin=stdin, env=env, files=files)
+            st = sim.run()
+            if out_dir is not None:
+                sim.write_files(Path(out_dir) / str(i))
             for name, m in metrics.items():
                 row[name] = _metric(st, m)
             row["error"] = None
@@ -96,9 +103,9 @@ def sweep(
         return row
 
     if jobs <= 1:
-        return [one(p) for p in points]
+        return [one(p) for p in enumerate(points)]
     with ThreadPoolExecutor(max_workers=jobs) as ex:
-        return list(ex.map(one, points))
+        return list(ex.map(one, enumerate(points)))
 
 
 def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str]], jobs: Optional[int] = None, **kw: Any) -> List[Dict[str, Any]]:

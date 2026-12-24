@@ -79,7 +79,7 @@
     <div class="docs-sidebar__head"><span>Guides</span>
       <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
-    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html" aria-current="page">Citing and credits</a></li></ul></nav>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="multicore.html">Multithreaded programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li><li><a href="energy.html">Energy and power</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li><li><a href="heterogeneous.html">CPU + GPU simulation</a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html" aria-current="page">Citing and credits</a></li></ul><p class="docs-nav__section">Developing</p><ul><li><a href="extending.html">Extending simpipe</a></li><li><a href="architecture.html">Architecture guide</a></li><li><a href="api.html">API reference</a></li><li><a href="python-api.html">Python API reference</a></li></ul></nav>
   </aside>
   <div class="docs-scrim" data-sidebar-close hidden></div>
 
@@ -96,12 +96,12 @@
   author    = <span class="s">{Leon, David and Eni, Yossi}</span>,
   title     = <span class="s">{simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator}</span>,
   year      = <span class="s">{2026}</span>,
-  version   = <span class="s">{0.1.3}</span>,
+  version   = <span class="s">{0.1.4}</span>,
   url       = <span class="s">{https://github.com/leondavi/simpipe}</span>,
   license   = <span class="s">{GPL-3.0-or-later}</span>
 }</code></pre></div>
 <h2 id="apa">APA<a class="anchor" href="#apa" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.3) [Computer software]. https://github.com/leondavi/simpipe</p>
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe</p>
 <h2 id="citationcff">CITATION.cff<a class="anchor" href="#citationcff" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
 <p>The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff" rel="noopener"><code>CITATION.cff</code></a> file, so GitHub's <strong>Cite this repository</strong> button (in the sidebar of the repository page) produces APA and BibTeX entries, and reference managers such as Zotero can import it directly.</p>
 <div class="code"><div class="code__bar"><span class="code__lang">CITATION.cff</span><button class="copy-btn" type="button" aria-label="Copy CITATION.cff snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cff-version: 1.2.0
@@ -115,7 +115,7 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: &quot;https://www.linkedin.com/in/yossi-eni-b2aa96133/&quot;
-version: 0.1.3
+version: 0.1.4
 date-released: 2026-12-24
 license: GPL-3.0-or-later
 repository-code: &quot;https://github.com/leondavi/simpipe&quot;
@@ -135,7 +135,7 @@ url: &quot;https://leondavi.github.io/simpipe&quot;</code></pre></div>
         <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/cite.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
         <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Citing and credits"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
       </footer>
-      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="faq.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>FAQ and troubleshooting</span></a></nav>
+      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="faq.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>FAQ and troubleshooting</span></a><a class="pager__link pager__next" href="extending.html" rel="next"><small>Next</small><span>Extending simpipe<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></span></a></nav>
     </article>
   </main>
 

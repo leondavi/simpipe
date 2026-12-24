@@ -1,18 +1,31 @@
 ---
 title: Quick start
 description: Install simpipe with one command, run a first benchmark, open the GUI and write a first Python script.
-lede: From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS and on Debian, Ubuntu and other Debian-based Linux; no compiler or Rust needed.
+lede: From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS, Linux and Windows; no compiler or Rust needed.
 ---
 
 ## 1. Install simpipe
 
-Open a terminal and run:
+On macOS or Linux, open a terminal and run:
 
 ```shell
 curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh
 ```
 
-The script downloads the latest release for your system and installs it. On macOS (11 or newer, Apple silicon or Intel) you get `simpipe.app` in Applications and the `simpipe` command; on Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64), the `.deb` package installed through apt, with `simpipe`, `simpipe-ui` and a menu entry. It may ask for your password once. You can [read the script](../install.sh) before running it.
+On Windows (x86-64), open PowerShell and run:
+
+```powershell
+irm https://leondavi.github.io/simpipe/install.ps1 | iex
+```
+
+The script downloads the latest release for your system and installs it:
+
+- macOS (11 or newer, Apple silicon or Intel): `simpipe.app` in Applications and the `simpipe` command.
+- Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64): the `.deb` package, installed through apt, with `simpipe`, `simpipe-ui` and a menu entry.
+- Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch (x86-64 or ARM64): the portable tarball, unpacked into `~/.local`, or into `/usr/local` when the script runs as root or with sudo. `SIMPIPE_PREFIX=DIR` picks another folder.
+- Windows 10 or newer: `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, added to your user PATH and to the Start menu. No administrator rights are needed; `uninstall.ps1` in that folder removes it again.
+
+On macOS and Linux it may ask for your password once. You can read [install.sh](../install.sh) or [install.ps1](../install.ps1) before running them. Every package also installs the manual page (`man simpipe`) and completions for bash, zsh and fish; `simpipe completions <shell>` prints them, also for PowerShell.
 
 Check that it worked:
 
@@ -21,7 +34,7 @@ simpipe --version
 ```
 
 :::note Other ways to install
-Prefer to download yourself? Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS and a `.deb` for each Linux architecture. A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows or other Linux distributions, [build from source](#build-from-source).
+Prefer to download yourself? Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture (`tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`), and a `.zip` for Windows (unzip anywhere and run `simpipe.exe`). A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, SmartScreen may warn about the unsigned programs from a downloaded zip: click **More info**, then **Run anyway**. For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`). On other systems, [build from source](#build-from-source).
 :::
 
 ## 2. Meet the bundled benchmarks
@@ -41,8 +54,9 @@ The program's own output comes first (on stdout), then simpipe's report (on stde
 ```output title="output"
 2K performance run parameters for coremark.
 CoreMark Size    : 666
-Total ticks      : 3
-Total time (secs): 0
+Total ticks      : 469
+Total time (secs): 0.000469
+Iterations/Sec   : 21321.961620
 ERROR! Must execute for at least 10 secs for a valid result!
 Iterations       : 10
 Compiler version : Clang 22.1.8
@@ -59,20 +73,21 @@ Errors detected
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1423491
-instructions  : 3553784
-IPC           : 2.4965
-host time     : 0.366s (9698.7 KIPS)
+cycles        : 1463078
+instructions  : 3564162
+IPC           : 2.4361
+host time     : 0.367s (9698.7 KIPS)
 --- core 0 [ooo]
-  IPC 2.4965  CPI 0.4006  uops 3553784  squashed 2967
-  branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
-  top-down: retiring 62.4%  bad-spec 7.0%  frontend 16.6%  backend-mem 8.4%  backend-core 5.5%
-  avg ROB occ 57.7  IQ occ 31.3  avg load latency 4.0  store->load forwards 36295
-l1i   accesses     421514  miss rate   0.04%  MPKI    0.05  mshr-merge 111  prefetch 226/209 useful
-l1d   accesses     796043  miss rate   0.07%  MPKI    0.16  mshr-merge 475  prefetch 50/36 useful
-l2    accesses        142  miss rate  85.92%  MPKI    0.03  mshr-merge 17  prefetch 103/37 useful
-l3    accesses        105  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
-dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8
+  IPC 2.4361  CPI 0.4105  uops 3564162  squashed 2773
+  branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
+  top-down: retiring 60.9%  bad-spec 7.3%  frontend 18.3%  backend-mem 8.2%  backend-core 5.3%
+  avg ROB occ 56.5  IQ occ 30.4  avg load latency 4.0  store->load forwards 33627
+l1i   accesses     387972  miss rate   0.06%  MPKI    0.07  mshr-merge 172  prefetch 342/308 useful
+l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+l2    accesses        176  miss rate  86.36%  MPKI    0.04  mshr-merge 17  prefetch 135/41 useful
+l3    accesses        135  miss rate 100.00%  MPKI    0.04  mshr-merge 0  prefetch 0/0 useful
+dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
+energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
 :::warning "ERROR! Must execute for at least 10 secs" is expected
@@ -83,10 +98,11 @@ Here is how to read the most important lines. The [understanding results](result
 
 | Line | Meaning |
 |---|---|
-| `cycles`, `instructions`, `IPC` | 3.55 million instructions in 1.42 million cycles: 2.50 instructions per cycle |
-| `branches ... MPKI 1.52` | 1.52 branch mispredictions per thousand instructions; TAGE predicts 99.28% of branches correctly |
-| `top-down` | Where the issue slots went: 62% did useful work, 17% were lost waiting for the front end, 8% waiting for memory |
-| `l1d ... miss rate 0.07%` | CoreMark's data fits in the 32 KiB L1 data cache |
+| `cycles`, `instructions`, `IPC` | 3.56 million instructions in 1.46 million cycles: 2.44 instructions per cycle |
+| `branches ... MPKI 1.61` | 1.61 branch mispredictions per thousand instructions; TAGE predicts 99.24% of branches correctly |
+| `top-down` | Where the issue slots went: 61% did useful work, 18% were lost waiting for the front end, 8% waiting for memory |
+| `l1d ... miss rate 0.08%` | CoreMark's data fits in the 32 KiB L1 data cache |
+| `Total ticks`, `Iterations/Sec` | CoreMark's own timing, in microseconds of simulated time: 1.46 million cycles at 3 GHz. Programs see the simulated clock, so each configuration reports its own score |
 
 Now change one thing and run again. Try the scalar in-order core, or give the out-of-order core a smaller window:
 
@@ -143,7 +159,7 @@ The Python package wraps the same engine. Install it from the release (Python 3.
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4
 ```
 
 Then compare how much instruction-level parallelism each core extracts from the bundled `dep_chain.s` demo:
@@ -168,7 +184,7 @@ Half of `dep_chain.s` is one long chain of dependent adds that no machine can sp
 
 ## Build from source
 
-Use this for Windows, other Linux distributions, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with [rustup](https://rustup.rs), then:
+Use this for other systems, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with [rustup](https://rustup.rs), then:
 
 ```shell
 git clone https://github.com/leondavi/simpipe

@@ -100,7 +100,7 @@ impl App {
                     section_help(
                         ui,
                         "Top-down analysis",
-                        &format!("Where the dispatch slots of every cycle went (Intel TMA level 1/2){all}."),
+                        &format!("Where the dispatch slots of every cycle went (top-down method, level 1/2){all}."),
                     );
                     let td = &core.topdown;
                     if td.slots > 0 {
@@ -140,6 +140,7 @@ impl App {
                         ("Store queue full", s.sq_full),
                         ("Int registers full", s.int_regs_full),
                         ("FP registers full", s.fp_regs_full),
+                        ("Vector registers full", s.vec_regs_full),
                         ("Serialization", s.serialize),
                         ("Fetch empty", s.fetch_empty),
                         ("Mispredict recovery", s.mispredict_recovery),
@@ -195,15 +196,22 @@ impl App {
             let right = |ui: &mut egui::Ui, me: &mut App| {
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(colw - 30.0);
-                    section(ui, "IPC over time");
+                    let pick = crate::export::plot_header(ui, "IPC over time", "dash_ipc");
                     if st.samples.len() >= 2 {
                         let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, s.ipc]).collect();
                         let avg: Vec<[f64; 2]> =
                             st.samples.iter().map(|s| [s.cycle as f64, s.insts as f64 / s.cycle.max(1) as f64]).collect();
-                        time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0).legend(Legend::default().position(Corner::RightBottom).background_alpha(0.85)).show(ui, |p| {
+                        let chart = crate::svg::Chart::new("IPC over time", "cycles", "IPC")
+                            .with(crate::svg::Series::new("interval", crate::export::rgb(theme::SERIES[2]), pts.clone()))
+                            .with(crate::svg::Series::new("cumulative", crate::export::rgb(theme::SERIES[0]), avg.clone()));
+                        let r = time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0).legend(Legend::default().position(Corner::RightBottom).background_alpha(0.85)).show(ui, |p| {
                             p.line(Line::new("interval", pts).color(theme::ACCENT_2).width(1.25).fill(0.0));
                             p.line(Line::new("cumulative", avg).color(theme::ACCENT).width(2.0));
                         });
+                        me.export.note("dash_ipc", r.response.rect);
+                        if let Some(k) = pick {
+                            me.export_plot(k, "dash_ipc", chart);
+                        }
                     } else {
                         ui.label(theme::hint("Samples appear as the simulation runs."));
                     }
@@ -218,16 +226,28 @@ impl App {
                             ("Branch MPKI", "", theme::SERIES[5], |s| s.branch_mpki),
                             ("ROB occupancy", "", theme::SERIES[4], |s| s.rob_occupancy),
                         ] {
+                            let id = format!("dash_{name}");
+                            let mut pick = None;
                             ui.horizontal(|ui| {
                                 ui.label(theme::caption(name));
                                 if let Some(last) = st.samples.last() {
                                     ui.label(RichText::new(format!("{:.1}{unit}", f(last))).monospace().color(col));
                                 }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    pick = crate::export::plot_menu(ui, &id);
+                                });
                             });
                             let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, f(s)]).collect();
-                            time_plot(&format!("sm_{name}{}", me.plot_epoch), 70.0).show(ui, |p| {
+                            let label = if unit.is_empty() { name.to_string() } else { format!("{name} ({unit})") };
+                            let chart = crate::svg::Chart::new(format!("{name} over time"), "cycles", label)
+                                .with(crate::svg::Series::new(name, crate::export::rgb(col), pts.clone()));
+                            let r = time_plot(&format!("sm_{name}{}", me.plot_epoch), 70.0).show(ui, |p| {
                                 p.line(Line::new(name, pts).color(col).width(1.5));
                             });
+                            me.export.note(&id, r.response.rect);
+                            if let Some(k) = pick {
+                                me.export_plot(k, &id, chart);
+                            }
                         }
                     }
                 });
@@ -349,6 +369,8 @@ impl App {
         let prof: HashMap<u64, (u64, u64)> =
             snap.stats.profile.iter().map(|p| (p.pc, (p.count, p.stall_cycles))).collect();
         let max_stall = snap.stats.profile.iter().map(|p| p.stall_cycles).max().unwrap_or(1).max(1);
+        // Misses, mispredictions and the main stall cause, for the hot-spot list.
+        let detail: HashMap<u64, String> = snap.stats.profile.iter().map(|p| (p.pc, profile_detail(p))).collect();
         let total_cycles = snap.stats.cycles.max(1);
         let mut new_focus: Option<Option<u64>> = None;
         ui.horizontal(|ui| {
@@ -443,7 +465,8 @@ impl App {
                             p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { theme::HOVER } else { theme::CARD });
                             let loc = self.symbols.range(..=*pc).next_back().map(|(a, s)| format!("{s}+{:#x}", pc - a)).unwrap_or_default();
                             p.text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, dis, FontId::monospace(12.5), theme::TEXT);
-                            p.text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}"), FontId::proportional(11.0), theme::TEXT_3);
+                            let more = detail.get(pc).map(String::as_str).unwrap_or("");
+                            p.text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}{more}"), FontId::proportional(11.0), theme::TEXT_3);
                             p.text(rect.right_top() + vec2(-8.0, 5.0), Align2::RIGHT_TOP, format!("{:.1}%", frac * 100.0), FontId::monospace(12.0), theme::WARN);
                             let bar = Rect::from_min_size(pos2(rect.right() - 108.0, rect.bottom() - 11.0), vec2(100.0, 4.0));
                             p.rect_filled(bar, CornerRadius::same(2), theme::BG);
@@ -911,7 +934,13 @@ impl App {
                 ui.vertical(|ui| {
                     ui.set_width(w * 0.58 - 8.0);
                     theme::card_frame().show(ui, |ui| {
-                        section(ui, &format!("{} vs {}", crate::sweep::METRICS[m], self.sweep.path));
+                        let title = format!("{} vs {}", crate::sweep::METRICS[m], self.sweep.path);
+                        let pick = if numeric {
+                            crate::export::plot_header(ui, &title, "sweep_plot")
+                        } else {
+                            section(ui, &title);
+                            None
+                        };
                         if numeric {
                             let mut xy: Vec<[f64; 2]> =
                                 pts.iter().filter(|p| p.error.is_none()).map(|p| [p.x.unwrap(), p.metric(m)]).collect();
@@ -924,7 +953,33 @@ impl App {
                                 }
                             });
                             let m2 = self.sweep.metric2;
-                            Plot::new("sweep_plot")
+                            let mut chart = crate::svg::Chart::new(
+                                title.clone(),
+                                self.sweep.path.clone(),
+                                crate::sweep::METRICS[m],
+                            )
+                            .with(crate::svg::Series::new(
+                                crate::sweep::METRICS[m],
+                                crate::export::rgb(theme::SERIES[0]),
+                                xy.clone(),
+                            ));
+                            if let Some(m2) = m2 {
+                                let mut xy2: Vec<[f64; 2]> = pts
+                                    .iter()
+                                    .filter(|p| p.error.is_none())
+                                    .map(|p| [p.x.unwrap(), p.metric(m2)])
+                                    .collect();
+                                xy2.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                                chart.series.push(
+                                    crate::svg::Series::new(
+                                        crate::sweep::METRICS[m2],
+                                        crate::export::rgb(theme::SERIES[1]),
+                                        xy2,
+                                    )
+                                    .dashed(),
+                                );
+                            }
+                            let r = Plot::new("sweep_plot")
                                 .height(300.0)
                                 .show_background(true)
                                 .legend(Legend::default().position(Corner::LeftTop).background_alpha(0.0))
@@ -940,20 +995,18 @@ impl App {
                                     if let Some(b) = best {
                                         p.points(Points::new("best", vec![b]).radius(7.0).color(theme::WARN));
                                     }
-                                    if let Some(m2) = m2 {
-                                        let mut xy2: Vec<[f64; 2]> = pts
-                                            .iter()
-                                            .filter(|p| p.error.is_none())
-                                            .map(|p| [p.x.unwrap(), p.metric(m2)])
-                                            .collect();
-                                        xy2.sort_by(|a, b| a[0].total_cmp(&b[0]));
+                                    if let (Some(m2), Some(s2)) = (m2, chart.series.get(1)) {
                                         p.line(
-                                            Line::new(crate::sweep::METRICS[m2], xy2)
+                                            Line::new(crate::sweep::METRICS[m2], s2.points.clone())
                                                 .color(theme::SERIES[1])
                                                 .width(2.0),
                                         );
                                     }
                                 });
+                            self.export.note("sweep_plot", r.response.rect);
+                            if let Some(k) = pick {
+                                self.export_plot(k, "sweep_plot", chart);
+                            }
                         } else {
                             let items: Vec<(String, f64, Color32)> =
                                 pts.iter().map(|p| (p.value.clone(), p.metric(m), theme::ACCENT)).collect();
@@ -1330,6 +1383,33 @@ fn arrow(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, label: &str) {
         FontId::proportional(11.0),
         theme::TEXT_3,
     );
+}
+
+/// One line of per-PC detail: cache misses, mispredictions and the main
+/// cause of the head-of-window stalls.
+fn profile_detail(p: &simpipe_core::stats::PcProfile) -> String {
+    let mut s = String::new();
+    if p.l1d_misses > 0 {
+        s += &format!("  ·  L1D miss {}", fmt_count(p.l1d_misses));
+        if p.l2_misses > 0 {
+            s += &format!(" (L2 {})", fmt_count(p.l2_misses));
+        }
+    }
+    if p.mispredicts > 0 {
+        s += &format!("  ·  mispredicted {}", fmt_count(p.mispredicts));
+    }
+    let causes = [
+        (p.stall_l1, "L1"),
+        (p.stall_l2, "L2"),
+        (p.stall_l3, "L3"),
+        (p.stall_dram, "DRAM"),
+        (p.stall_store, "store buffer"),
+        (p.stall_core, "core"),
+    ];
+    if let Some(&(n, what)) = causes.iter().filter(|c| c.0 > 0).max_by_key(|c| c.0) {
+        s += &format!("  ·  waits on {what} {:.0}%", n as f64 * 100.0 / p.stall_cycles.max(1) as f64);
+    }
+    s
 }
 
 #[cfg(test)]

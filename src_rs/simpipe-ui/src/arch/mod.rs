@@ -10,6 +10,7 @@ pub mod layout_gpu;
 pub mod metrics;
 pub mod model;
 pub mod panel;
+pub mod power;
 
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -114,7 +115,8 @@ fn hash_value(v: &Value) -> u64 {
 
 impl ArchView {
     /// Apply `SIMPIPE_UI_ARCH_VIEW` (screenshots): `chip`, `core:N`,
-    /// `device`, `cu:N`, optionally followed by `,whole` or `,noflow`.
+    /// `device`, `cu:N`, optionally followed by `,whole`, `,noflow` or
+    /// `,power` (the Power colour mode).
     pub fn from_env() -> Self {
         let mut a = ArchView::default();
         if let Ok(v) = std::env::var("SIMPIPE_UI_ARCH_VIEW") {
@@ -127,6 +129,7 @@ impl ArchView {
                         "device" => a.gpu_view = GpuView::Device,
                         "whole" => a.whole = true,
                         "noflow" => a.flow = false,
+                        "power" => a.panel.power = true,
                         _ => {}
                     },
                 }
@@ -313,13 +316,23 @@ impl App {
                 self.arch.panel.whole = self.arch.whole;
                 self.arch.panel.dirty = true;
             }
+            let sel = if self.arch.panel.power { 1 } else { 0 };
+            if let Some(i) = widgets::segmented(ui, "arch_colour", &["Utilization", "Power"], sel, 28.0) {
+                self.arch.panel.power = i == 1;
+                self.arch.panel.dirty = true;
+            }
             if toggle(ui, "Flow", self.arch.flow, "Animate the traffic on the wires") {
                 self.arch.flow = !self.arch.flow;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let txt = if self.arch.panel.window_cycles > 0 {
                     let what = if self.arch.whole { "whole" } else { "last" };
-                    format!("{what} {} cycles", widgets::fmt_sep(self.arch.panel.window_cycles))
+                    let watts = if self.arch.panel.power {
+                        format!(" · {:.3} W", self.arch.panel.power_w)
+                    } else {
+                        String::new()
+                    };
+                    format!("{what} {} cycles{watts}", widgets::fmt_sep(self.arch.panel.window_cycles))
                 } else {
                     String::new()
                 };
@@ -446,7 +459,14 @@ impl App {
         match &a.finale {
             Some(f) => f.paint(&p, canvas, view, &a.panel, f.frame as f32 / 30.0, zoom),
             None => {
-                let o = Opts { zoom, hover: a.hover, hover_wire: a.hover_wire, pinned, ..Default::default() };
+                let o = Opts {
+                    zoom,
+                    hover: a.hover,
+                    hover_wire: a.hover_wire,
+                    pinned,
+                    frame_figures: !a.panel.power,
+                    ..Default::default()
+                };
                 a.panel.paint(&p, view.union(canvas), flow, o);
             }
         }
@@ -474,7 +494,7 @@ impl App {
             p.galley(r.min + vec2(14.0, 9.0), g, theme::TEXT);
         }
         let legend_r = Rect::from_min_max(pos2(avail.left() + 4.0, canvas.bottom() + 6.0), avail.max);
-        let (title, note) = legend_text(mode, a.whole);
+        let (title, note) = if a.panel.power { power_legend_text(mode, a.whole) } else { legend_text(mode, a.whole) };
         draw::legend(&p, legend_r, title, note);
         // ---------------------------------------------------- tooltip and card
         let tip = a
@@ -489,7 +509,10 @@ impl App {
                 })
             });
         if let Some((name, probe, nav, rect)) = tip.filter(|_| a.finale.is_none()) {
-            let rows = probe.filter(|p| *p != Probe::None).map(|p| a.detail_rows(p, mode)).unwrap_or_default();
+            let mut rows = probe.filter(|p| *p != Probe::None).map(|p| a.detail_rows(p, mode)).unwrap_or_default();
+            if let Some(i) = a.hover {
+                rows.splice(0..0, power_rows(&a.panel, i));
+            }
             let wire_traffic = a.hover_wire.map(|i| a.panel.heat.wire.get(i).copied().unwrap_or(0.0));
             let hint = if nav.is_some() {
                 Some("Click to open")
@@ -517,8 +540,21 @@ impl App {
         if let Some(pin) = &a.pin {
             if let Some(i) = pinned {
                 let b = &a.panel.scene.blocks[i];
-                let rows = a.detail_rows(pin.probe, mode);
-                let u = a.panel.heat.block.get(i).copied().unwrap_or(0.0);
+                let mut rows = a.detail_rows(pin.probe, mode);
+                rows.splice(0..0, power_rows(&a.panel, i));
+                // The exact value the block's colour stands for (the colour
+                // itself eases towards it).
+                let (u, caption, swatch) = match (a.panel.power, b.frame) {
+                    (true, true) => {
+                        let share = a.panel.block_energy.get(i).copied().unwrap_or(0.0)
+                            / a.panel.power_total_j.max(f64::MIN_POSITIVE);
+                        (share as f32, "share of the total power", false)
+                    }
+                    (true, false) => {
+                        (a.panel.targets.get(i).map_or(0.0, |t| t.util), "power, relative to the hottest block", true)
+                    }
+                    (false, _) => (a.panel.targets.get(i).map_or(0.0, |t| t.util), "utilization", true),
+                };
                 let card = Rect::from_min_size(pos2(canvas.right() - 262.0, canvas.top() + 10.0), vec2(250.0, 0.0));
                 let mut close = false;
                 egui::Area::new(egui::Id::unique("arch_pin")).fixed_pos(card.min).order(egui::Order::Foreground).show(
@@ -551,7 +587,9 @@ impl App {
                                     theme::TEXT,
                                 );
                                 let sw = Rect::from_min_size(pos2(r.left() + 100.0, r.top() + 7.0), vec2(20.0, 20.0));
-                                pp.rect_filled(sw, CornerRadius::same(4), heat::color(u));
+                                if swatch {
+                                    pp.rect_filled(sw, CornerRadius::same(4), heat::color(u));
+                                }
                                 let spark = Rect::from_min_max(
                                     pos2(sw.right() + 10.0, r.top() + 4.0),
                                     r.right_bottom() - vec2(0.0, 4.0),
@@ -560,6 +598,7 @@ impl App {
                                 if vals.len() > 1 {
                                     widgets::sparkline(pp, spark, &vals, theme::ACCENT_2);
                                 }
+                                ui.label(theme::hint(caption));
                                 detail_grid(ui, &rows, "arch_pin_grid");
                             });
                     },
@@ -604,10 +643,30 @@ fn detail_grid(ui: &mut egui::Ui, rows: &[(String, String)], id: &str) {
     });
 }
 
+/// Power mode: the block's average power and share of the total.
+fn power_rows(panel: &Panel, i: usize) -> Vec<(String, String)> {
+    let Some(&j) = panel.block_energy.get(i).filter(|_| panel.power) else {
+        return vec![];
+    };
+    let mw = if panel.power_secs > 0.0 { j / panel.power_secs * 1e3 } else { 0.0 };
+    let share = if panel.power_total_j > 0.0 { j / panel.power_total_j * 100.0 } else { 0.0 };
+    vec![("Power".into(), format!("{mw:.2} mW ({share:.1}% of the total)"))]
+}
+
+fn power_legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
+    let note = "Share of the energy in the window · 100% = the block with the most power · the clock and parts \
+                without a block are shared within each core · first-order model";
+    match (mode, whole) {
+        (_, false) => ("Power, last 0.3 s (wall clock)", note),
+        (Mode::Cpu, true) => ("Power, whole run", note),
+        (Mode::Gpu, true) => ("Power, whole launch", note),
+    }
+}
+
 fn legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
     match (mode, whole) {
         (Mode::Cpu, false) => (
-            "Utilization, last 0.3 s",
+            "Utilization, last 0.3 s (wall clock)",
             "Busy share of each unit · bars: MSHR occupancy (blue), mispredicts (red, full at 20%)",
         ),
         (Mode::Cpu, true) => (
@@ -615,7 +674,7 @@ fn legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
             "Averages since the start · bars: MSHR occupancy (blue), mispredicts (red, full at 20%)",
         ),
         (Mode::Gpu, false) => (
-            "Utilization, last 0.3 s",
+            "Utilization, last 0.3 s (wall clock)",
             "Compute Unit (CU): issue-slot use · units: busy cycles · memories: accesses per port",
         ),
         (Mode::Gpu, true) => ("Utilization, whole launch", "Averages over the launch · bars: MSHR occupancy (blue)"),

@@ -1,12 +1,12 @@
 ---
 title: Teaching with simpipe
-description: Nine ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence and GPU memory - with commands, expected observations and discussion questions.
-lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. All numbers were produced with simpipe 0.1.2, so students can check their own runs against them.
+description: Ten ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence, GPU memory, and cache coherence and false sharing - with commands, expected observations and discussion questions.
+lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. The numbers on this page come from a release build. Results are deterministic: the same version, program and preset give the same cycles on any machine, so students can check their runs against a reference run by their instructor. Timing models improve between releases, so rerun a lab to refresh its numbers.
 ---
 
 ## Before the first lab
 
-Students need only the `simpipe` binary (or the GUI) and a clone of the repository; no cross compiler is required because every lab program is RISC-V assembly or a bundled kernel.
+Students need only the `simpipe` binary (or the GUI) and a clone of the repository; no cross compiler is required because every lab program is RISC-V assembly, a bundled kernel or a bundled binary.
 
 ```shell
 git clone https://github.com/leondavi/simpipe && cd simpipe
@@ -333,11 +333,60 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 3. Tiling cuts transactions by 8x but cycles only by 14%. Why? Repeat on `-p edu-tiny` (8 KiB L1) and with a larger matrix.
 4. Compute the theoretical occupancy of `matmul_tiled` by hand from its registers and local memory, then check with `--listing` and the summary.
 
+## Lab 10: Cache coherence and false sharing
+
+<ul class="lab-meta"><li>Programs: <code>mt-pingpong</code>, <code>mt-falseshare</code>, <code>mt-counter</code></li><li>Cores: <code>ooo-medium</code>, 2 to 8 cores</li><li>About 45 minutes</li></ul>
+
+**Goals.** Measure what it costs to move a cache line between cores, see false sharing slow down threads that share no data, and compare the MESI and MOESI protocols. The programs are bundled pthreads binaries; `--multithreaded` runs each as one process on all cores (see [Multithreaded programs](multicore.html)).
+
+{.steps}
+1. **Ping-pong.** Two threads hand a token back and forth. Run 1,000 and 2,000 round trips and take the difference, which removes start-up costs:
+
+   ```shell
+   simpipe run mt-pingpong -s cores=2 --multithreaded -- 1000
+   simpipe run mt-pingpong -s cores=2 --multithreaded -- 2000
+   ```
+2. **False sharing.** Four threads increment their own counters, packed into one cache line or padded to a line each:
+
+   ```shell
+   simpipe run mt-falseshare -s cores=4 --multithreaded -- packed 4 5000
+   simpipe run mt-falseshare -s cores=4 --multithreaded -- padded 4 5000
+   ```
+
+   Repeat with 2 and 8 threads (and `-s cores=8`).
+3. **Protocols.** Run the mutex counter with each protocol: `simpipe run mt-counter -s cores=4 --multithreaded -s mem.coherence.protocol=mesi -- 4 1000`, then `moesi`.
+
+**What to observe.**
+
+The 1,000 extra round trips of the ping-pong add 265,754 cycles and 1,998 cache-to-cache transfers, 1,998 invalidations and 2,000 true-sharing coherence misses: two of each per round trip, one per hand-off. A hand-off costs about 133 cycles, close to the sum of a cache-to-cache read (L1 3 + L2 14 + directory 40 + the other core's L2 14 = 71 cycles) and an upgrade (L1 3 + directory 40 + the other core's probe 14 = 57 cycles).
+
+| Threads | `packed` cycles | `padded` cycles | Slowdown |
+|---|---|---|---|
+| 2 | 88,561 | 46,300 | 1.9x |
+| 4 | 159,208 | 48,282 | 3.3x |
+| 8 | 311,988 | 49,530 | 6.3x |
+
+With `packed`, the line moves about every second increment (9,954 invalidations for 20,000 increments with four threads), and the report classifies 9,890 coherence misses as false sharing on a single line, the counters' line. Padded, the counters never leave their cores.
+
+| Protocol | Cycles | Transfers | Write-backs on downgrade |
+|---|---|---|---|
+| MESI | 678,368 | 12,214 | 7,503 |
+| MOESI | 710,577 | 16,184 | 0 |
+
+MOESI never writes a dirty line back when another core reads it, but every later reader must then get the line from its owner instead of the L3.
+
+**Discussion questions.**
+
+1. Why does the false-sharing slowdown grow with the number of threads, while the padded runs take the same time?
+2. The threads never read each other's counters. Which words does the false-sharing classification compare, and why does it work at 8-byte granularity?
+3. Add an interconnect: `-s mem.noc.topology=crossbar -s mem.noc.hop_latency=8`. How much longer is a ping-pong round trip, and how many network traversals does that suggest per hand-off?
+4. Why is MOESI slower here? Which traffic does it save, and for which workloads would that matter more?
+
 ## Tips for instructors
 
 - **Start in the GUI, then move to the CLI.** The pipeline view builds intuition in minutes; the CLI and Python make experiments repeatable and gradable.
 - **Change one parameter at a time.** Every lab compares two or three configurations that differ in a single field. Configuration files (`-c`) make the baseline explicit; `simpipe config <preset> --toml` produces a starting file.
-- **Let students predict first.** Ask for a predicted cycle count or IPC before each run. Functional-first simulation makes the instruction count identical across configurations, so every difference is explained by the machine.
+- **Let students predict first.** Ask for a predicted cycle count or IPC before each run. Functional-first simulation makes the instruction count identical across configurations (for programs that do not act on the time they read), so every difference is explained by the machine.
 - **Results are deterministic.** The same binary and configuration give the same cycle count on every computer, so you can publish expected answers, as in the tables above.
 - **Write small programs.** RISC-V assembly runs without a toolchain, so students can write their own micro-benchmarks for homework. `simpipe asm` shows the encoding; `simpipe disasm` and the Code tab show what ran.
 - **Use sweeps for reports.** `simpipe sweep ... --csv` or `sp.sweep` with `sp.to_dataframe` give one row per configuration, ready for a plot.

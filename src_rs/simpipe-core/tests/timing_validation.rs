@@ -1315,7 +1315,7 @@ fn inorder_threads_do_not_alias_in_shared_caches() {
 }
 
 /// The out-of-order presets' load-to-use latency (AGU + L1D hit) matches
-/// their stated core classes: 4 cycles for ooo-medium (Cortex-A76 class) and
+/// their stated core classes: 4 cycles for ooo-medium (mobile performance class) and
 /// 5 for ooo-large (modern big-core class).
 #[test]
 fn ooo_preset_load_to_use_latency() {
@@ -1375,11 +1375,11 @@ fn level0_btb_capacity_and_main_btb_bubble() {
 /// 2 * P + 1 cycles per iteration, P being the cycles from fetching a
 /// mispredicted branch to fetching its correct successor (the `bnez` waits
 /// one cycle for the `addi`). P is pinned to each preset's core class:
-/// Silvermont 10 (LLVM scheduling model), Cortex-A76 11 (Arm), Golden Cove
-/// 17 (Intel, best case), and for in-order cores P - 1 lost fetch cycles:
-/// 2 for a classic 5-stage pipeline resolving in EX, 6 for the
-/// Cortex-A55 / SiFive U74 class (A55 8 in LLVM's model; U74 4 to 6 in its
-/// manual).
+/// efficiency class 10 (LLVM scheduling models), mobile performance class 11,
+/// modern big-core class 17 (published best case), and for in-order cores
+/// P - 1 lost fetch cycles: 2 for a classic 5-stage pipeline resolving in
+/// EX, 6 for the embedded application class (4 to 8 in core manuals and
+/// LLVM's models).
 #[test]
 fn mispredict_cost_matches_core_class() {
     let src = |iters| looped("  beq x0, x0, 1f\n1:\n", iters, "");
@@ -1403,7 +1403,7 @@ fn mispredict_cost_matches_core_class() {
 
 /// One iterative divider per core, separate from the multiplier: a loop of
 /// one independent divide and eight multiplies runs at the divider's issue
-/// interval (18 cycles on ooo-medium, 10 on ooo-large's Golden Cove-class
+/// interval (18 cycles on ooo-medium, 10 on ooo-large's modern big-core
 /// divider), not divide + multiplies back to back. The same holds for FP
 /// division next to FP adds.
 #[test]
@@ -1496,4 +1496,137 @@ fn x86_fused_branches_retire_no_topdown_slot() {
     let td = &c.topdown;
     let sum = td.retiring + td.bad_speculation + td.frontend_bound + td.backend_memory + td.backend_core;
     assert_eq!(sum, td.slots);
+}
+
+// ---------------------------------------------------------------------------
+// DRAM timings follow the core clock; DRAM technology presets.
+// ---------------------------------------------------------------------------
+
+/// A chain of dependent loads 4160 bytes apart (each address adds the
+/// value loaded, zero, to the previous one) without prefetchers: every
+/// load misses all caches and nothing is written. Its DRAM read latency
+/// stays the same in nanoseconds as the core clock rises from 1.5 to 6 GHz,
+/// so the cycles grow and the run time falls far less than the clock rises
+/// (the memory wall). With `clock_ghz = 0` (timings in core cycles, the
+/// behaviour before DRAM timings had a clock) the cycles do not change.
+#[test]
+fn dram_bound_time_stays_constant_as_the_core_clock_rises() {
+    let src =
+        &looped("  ld t0, 0(a0)\n  add a0, a0, t0\n  add a0, a0, s1\n", 20_000, "  li a0, 0x40000000\n  li s1, 4160");
+    let at = |ghz: f64, dram_clock: f64| {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.freq_ghz = ghz;
+        cfg.mem.dram.clock_ghz = dram_clock;
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+        cfg.mem.l2.as_mut().unwrap().prefetcher = simpipe_core::mem::Prefetcher::None;
+        run(cfg, src)
+    };
+    let clocks = [1.5, 3.0, 6.0];
+    let st: Vec<SimStats> = clocks.iter().map(|&g| at(g, 3.0)).collect();
+    let lat_ns: Vec<f64> =
+        st.iter().zip(clocks).map(|(s, g)| s.dram.total_latency as f64 / s.dram.reads.max(1) as f64 / g).collect();
+    for (l, g) in lat_ns.iter().zip(clocks) {
+        assert!(
+            (l / lat_ns[1] - 1.0).abs() < 0.03,
+            "DRAM latency {l:.1} ns at {g} GHz vs {:.1} ns at 3 GHz",
+            lat_ns[1]
+        );
+    }
+    assert!(lat_ns[1] > 35.0 && lat_ns[1] < 60.0, "DRAM latency {:.1} ns", lat_ns[1]);
+    let cyc: Vec<f64> = st.iter().map(|s| s.cycles as f64).collect();
+    assert!(cyc[1] > 1.3 * cyc[0] && cyc[2] > 1.4 * cyc[1], "cycles {cyc:?}");
+    let speedup = st[1].sim_seconds / st[2].sim_seconds;
+    assert!(speedup > 1.0 && speedup < 1.4, "doubling the clock sped the walk up {speedup:.2}x");
+    // Timings in core cycles: the cycles do not depend on the clock, and at
+    // the reference clock both conventions agree exactly.
+    let legacy: Vec<u64> = clocks.iter().map(|&g| at(g, 0.0).cycles).collect();
+    assert!(legacy.iter().all(|&c| c == legacy[0]), "{legacy:?}");
+    assert_eq!(legacy[1], st[1].cycles);
+}
+
+/// Every DRAM preset's idle row miss costs its controller overhead, tRCD,
+/// tCAS and one 64-byte transfer, each converted from nanoseconds (nCK at
+/// the preset's clock) to core cycles and rounded up, at any core clock.
+#[test]
+fn dram_presets_idle_row_miss_is_their_ns_at_the_core_clock() {
+    use simpipe_core::mem::{Dram, DramConfig, DRAM_PRESETS};
+    for &(name, _) in DRAM_PRESETS.iter().filter(|p| p.0 != "custom") {
+        let p = DramConfig { t_refi: 0, ..DramConfig::preset_named(name).unwrap() };
+        for ghz in [2.0, 3.0, 4.5] {
+            let r = ghz / p.clock_ghz;
+            let cyc = |n: u32| (n as f64 * r - 1e-9).ceil() as u64;
+            // The bus counts sixteenths of a byte per core cycle.
+            let burst = (64.0 * 16.0 / (p.bytes_per_cycle / r * 16.0).round()).ceil() as u64;
+            let expect = cyc(p.overhead) / 2 * 2 + cyc(p.t_rcd) + cyc(p.t_cas) + burst;
+            let got = Dram::new(p.at_clock(ghz)).access(0, 64, false, 0);
+            assert_eq!(got, expect, "{name} at {ghz} GHz");
+            let ns = (p.overhead + p.t_rcd + p.t_cas) as f64 / p.clock_ghz + 64.0 / (p.bytes_per_cycle * p.clock_ghz);
+            assert!((got as f64 / ghz - ns).abs() < 4.0 / ghz, "{name} at {ghz} GHz: {got} cycles vs {ns:.2} ns");
+        }
+    }
+    // DDR4-3200 behind a 3 GHz core: 16 + 22 + 22 nCK of 0.625 ns and a
+    // 4-clock burst: 30 + 42 + 42 + 8 core cycles.
+    let ddr4 = DramConfig { t_refi: 0, ..DramConfig::preset_named("ddr4-3200").unwrap() };
+    assert_eq!(Dram::new(ddr4.at_clock(3.0)).access(0, 64, false, 0), 122);
+}
+
+/// A bandwidth-bound stream (a wide core with deep prefetching and many
+/// MSHRs) runs faster on DRAM with more bandwidth; selecting a preset by key
+/// works for the CPU, and the GPU's DRAM follows its clock.
+#[test]
+fn dram_presets_and_gpu_clock_change_memory_bound_runs() {
+    let body = "  ld a1, 0(a0)\n  add a2, a2, a1\n  addi a0, a0, 64\n";
+    let src = looped(body, 20_000, "  li a0, 0x40000000");
+    let run_with = |dram: &str| {
+        let mut cfg = preset("ooo-large").unwrap();
+        for (k, v) in [
+            ("mem.dram.preset", dram),
+            ("mem.l1d.mshrs", "64"),
+            ("mem.l2.mshrs", "64"),
+            ("mem.l3.mshrs", "128"),
+            ("mem.l1d.prefetcher", r#"{"kind":"stride","degree":8,"table":64}"#),
+            ("mem.l2.prefetcher", r#"{"kind":"next_line","degree":4}"#),
+        ] {
+            cfg.set(k, v).unwrap();
+        }
+        run(cfg, &src)
+    };
+    let cycles: Vec<u64> = ["ddr4-3200", "ddr5-4800", "ddr5-6400"].iter().map(|p| run_with(p).cycles).collect();
+    // 1.28 MB at 25.6, 38.4 and 51.2 GB/s (8.5, 12.8 and 17.1 bytes per
+    // cycle at 3 GHz): each step at least 15% faster.
+    assert!(
+        cycles.windows(2).all(|w| (w[1] as f64) < 0.85 * w[0] as f64),
+        "DDR4-3200, DDR5-4800, DDR5-6400: {cycles:?}"
+    );
+    assert!(cycles[0] as f64 > 20_000.0 * 64.0 / (25.6 / 3.0), "faster than DDR4-3200's peak: {cycles:?}");
+
+    use simpipe_core::gpu::Gpu;
+    let k = Gpu::assemble(
+        "
+.kernel copy
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r4, %ctaid.x
+    mov r5, %ntid.x
+    mov r6, %tid.x
+    mad.lo.u32 r7, r4, r5, r6
+    shl r8, r7, 2
+    add r9, r0, r8
+    add r11, r1, r8
+    ld.global.u32 r12, [r9]
+    st.global.u32 [r11], r12
+    exit
+",
+    )
+    .unwrap();
+    let cycles = |clock: f64| {
+        let mut cfg = simpipe_core::gpu::preset("edu-small").unwrap();
+        cfg.clock_ghz = clock;
+        let mut g = Gpu::new(cfg).unwrap();
+        let n = 262_144u64;
+        let (a, b) = (g.alloc(4 * n), g.alloc(4 * n));
+        g.launch(&k, [(n / 256) as u32, 1, 1], [256, 1, 1], &[a as u32, b as u32]).unwrap().cycles as f64
+    };
+    let (base, fast) = (cycles(1.4), cycles(2.8));
+    assert!(fast > 1.6 * base && fast < 2.1 * base, "GPU at 2.8 GHz {fast} vs 1.4 GHz {base} cycles");
 }

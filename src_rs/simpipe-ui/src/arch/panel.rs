@@ -15,6 +15,7 @@ use super::layout_cpu::CpuView;
 use super::layout_gpu::GpuView;
 use super::metrics::{CpuCtr, CpuEval, GpuCtr, GpuEval, Reading};
 use super::model::{Probe, Scene};
+use super::power;
 
 /// Seconds of history the live window spans.
 pub const LIVE_SPAN: f64 = 0.3;
@@ -53,6 +54,15 @@ pub struct Panel {
     pub dirty: bool,
     /// Cumulative averages instead of the live window.
     pub whole: bool,
+    /// Colour blocks by their share of power instead of utilization.
+    pub power: bool,
+    /// Power mode: energy of every block in the window (J) and the
+    /// window's average power (W).
+    pub block_energy: Vec<f64>,
+    pub power_w: f64,
+    /// Power mode: the window's length (s) and total energy (J).
+    pub power_secs: f64,
+    pub power_total_j: f64,
     /// Animation clock (seconds).
     pub clock: f32,
 }
@@ -143,6 +153,11 @@ impl Panel {
         let e = CpuEval { cfg, w: &win };
         self.targets = self.scene.blocks.iter().map(|b| e.read(b.probe)).collect();
         self.wire_targets = self.scene.wires.iter().map(|w| e.read(w.probe).util).collect();
+        (self.power_w, self.power_secs, self.power_total_j) =
+            (win.energy.watts(), win.energy.seconds, win.energy.total());
+        if self.power {
+            (self.targets, self.block_energy) = power::cpu_targets(cfg, &win, &self.scene);
+        }
         self.cpu_win = win;
     }
 
@@ -188,6 +203,11 @@ impl Panel {
         let rpt = self.regs_per_thread;
         self.targets = self.scene.blocks.iter().map(|b| e.read(b.probe, rpt)).collect();
         self.wire_targets = self.scene.wires.iter().map(|w| e.read(w.probe, rpt).util).collect();
+        (self.power_w, self.power_secs, self.power_total_j) =
+            (win.energy.watts(), win.energy.seconds, win.energy.total());
+        if self.power {
+            (self.targets, self.block_energy) = power::gpu_targets(cfg, &win, &self.scene);
+        }
         self.gpu_win = win;
     }
 

@@ -14,12 +14,14 @@ provides the Python API::
     dev = sp.gpu.Device("edu-small")
 
 Modules: :mod:`simpipe.config`, :mod:`simpipe.sim`, :mod:`simpipe.sweep`,
-:mod:`simpipe.gpu`, :mod:`simpipe.stats`, :mod:`simpipe.legacy`.
+:mod:`simpipe.gpu`, :mod:`simpipe.stats`, :mod:`simpipe.legacy`,
+:mod:`simpipe.simpoint` (checkpoints and SimPoint).
 """
 
 from . import _core
 from . import gpu, legacy
-from .config import Config, GpuConfig, gpu_presets, presets
+from .simpoint import bbv, checkpoint, checkpoint_simpoints, run_simpoints
+from .config import Config, GpuConfig, dram_presets, gpu_presets, presets
 from .sim import Program, Simulator, assemble, disassemble, execute, run, run_trace
 from .stats import GpuStats, Record, Stats, table, to_dataframe
 from .sweep import compare, grid, sweep
@@ -36,8 +38,12 @@ __all__ = [
     "Simulator",
     "Stats",
     "assemble",
+    "bbv",
+    "checkpoint",
+    "checkpoint_simpoints",
     "compare",
     "disassemble",
+    "dram_presets",
     "execute",
     "gpu",
     "gpu_presets",
@@ -45,6 +51,7 @@ __all__ = [
     "legacy",
     "presets",
     "run",
+    "run_simpoints",
     "run_trace",
     "sweep",
     "table",

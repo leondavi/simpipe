@@ -51,7 +51,8 @@
       "kind": "none"
     },
     "write_miss": "no_allocate",
-    "prefetch_throttle": true
+    "prefetch_throttle": true,
+    "inclusion": "non_inclusive"
   },
   "l2": {
     "name": "l2",
@@ -66,21 +67,28 @@
       "kind": "none"
     },
     "write_miss": "validate",
-    "prefetch_throttle": true
+    "prefetch_throttle": true,
+    "inclusion": "non_inclusive"
   },
   "dram": {
+    "preset": "custom",
+    "clock_ghz": 1.4,
     "t_cas": 40,
     "t_rcd": 40,
     "t_rp": 40,
     "t_ras": 60,
     "t_rrd": 8,
+    "t_rrd_l": 0,
     "t_faw": 40,
     "t_ccd": 4,
+    "t_ccd_l": 0,
     "t_wtr": 8,
+    "t_wtr_l": 0,
     "t_rtw": 8,
     "t_refi": 5460,
     "t_rfc": 224,
     "banks": 16,
+    "bank_groups": 1,
     "row_bytes": 2048,
     "bytes_per_cycle": 16.0,
     "channels": 4,
@@ -93,6 +101,7 @@
     "page_policy": "timeout",
     "page_timeout": 224
   },
+  "clock_ghz": 1.4,
   "warm_caches": false,
   "timeline_interval": 0,
   "max_cycles": 0,
@@ -106,5 +115,30 @@
     "threads_per_core": 0,
     "thread_policy": "rr",
     "coalesce_window": 0
+  },
+  "matrix": {
+    "units": 2,
+    "macs_per_cycle": 128,
+    "int8_macs_per_cycle": 256,
+    "latency": 8
+  },
+  "memory_model": "coherent",
+  "energy": {
+    "vdd": 0.8,
+    "dynamic_scale": 1.0,
+    "static_scale": 1.0,
+    "overrides": {},
+    "table": ""
+  },
+  "l2_slices": 1,
+  "xbar": {
+    "latency": 0,
+    "port_bytes": 0,
+    "interleave_bytes": 256
+  },
+  "host_link": {
+    "latency": 1400,
+    "bytes_per_cycle": 11.4,
+    "full_duplex": true
   }
 }

@@ -209,7 +209,8 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 | Types | `int`, `uint`, `float`, and narrower integers in memory (`char`, `uchar`, `short`, `ushort`) |
 | Arithmetic | Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions |
 | Math builtins | `fabs`, `fmin`, `fmax`, `clamp`, `mix`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod`, `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
-| Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `popcount` |
+| Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `ctz`, `popcount`, `rotate` |
+| Sub-groups | The `cl_khr_subgroups`, `cl_khr_subgroup_shuffle` and `cl_khr_subgroup_shuffle_relative` functions on `int`, `uint` and `float` (see [Sub-groups](#sub-groups)) |
 | Control flow | `if`/`else`, loops, `break`, `continue` |
 | Memory | `__global` buffers and `__local` arrays declared inside the kernel; private scalar variables live in registers |
 | Synchronization | `barrier(CLK_LOCAL_MEM_FENCE)` and `barrier(CLK_GLOBAL_MEM_FENCE)` |
@@ -225,6 +226,67 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 
 When a kernel uses something outside the subset, the translator stops with an error that names the unsupported operation.
 
+### Bit operations
+
+`popcount`, `clz`, `ctz` and `rotate` work on `char`, `uchar`, `short`, `ushort`, `int` and `uint` and on their vectors. Each is one or a few SIMT instructions:
+
+| Built-in | SIMT | Notes |
+|---|---|---|
+| `popcount(x)` | `popc.b32` | On the zero-extended value |
+| `clz(x)` | `clz.b32` | Counted from the type's top bit: `clz((uchar)1)` is 7 |
+| `ctz(x)` | `brev.b32`, `clz.b32` | `ctz` of zero is the type's width (8, 16 or 32) |
+| `rotate(x, n)` | `shl`, `shr`, `or` | `n` is taken modulo the width, so a negative `n` rotates right |
+
+`ctz` is an OpenCL C 2.0 built-in. simpipe declares it for OpenCL C 1.2, so `ctz` works in any kernel.
+
+## Sub-groups
+
+The work-items of a WG run in **Sub-Groups (SGs)** of `warp_size` lanes (32 on the presets, any value from 1 to 64 through the configuration). SG functions exchange values between the lanes of an SG without local memory or a barrier. simpipe supports the functions of the Khronos extensions `cl_khr_subgroups`, `cl_khr_subgroup_shuffle` and `cl_khr_subgroup_shuffle_relative` in OpenCL C 1.2 kernels; no `#pragma` is needed, and the extension macros are defined so that `#ifdef cl_khr_subgroups` works.
+
+```opencl title="Sum of a WG with one local slot per SG"
+__kernel void wg_sum(__global const float *in, __global float *out) {
+    __local float part[64];
+    float s = sub_group_reduce_add(in[get_global_id(0)]);
+    if (get_sub_group_local_id() == 0)
+        part[get_sub_group_id()] = s;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_local_id(0) == 0) {
+        float t = 0.0f;
+        for (uint i = 0; i < get_num_sub_groups(); i++)
+            t += part[i];
+        out[get_group_id(0)] = t;
+    }
+}
+```
+
+clang turns the calls into SPIR-V group instructions, which simpipe translates as follows. `T` is `int`, `uint` or `float`.
+
+| Function | SIMT |
+|---|---|
+| `get_sub_group_local_id()` | `%laneid` |
+| `get_sub_group_id()` | Linear local id / `%warpsize` (computed once per kernel) |
+| `get_sub_group_size()` | `min(%warpsize, WG size - first linear id of the SG)` |
+| `get_max_sub_group_size()` | `min(%warpsize, WG size)` |
+| `get_num_sub_groups()` | `ceil(WG size / %warpsize)` |
+| `sub_group_reduce_{add,min,max}(T x)` | `sgreduce.{add,min,max}` |
+| `sub_group_scan_inclusive_{add,min,max}(T x)` | `sgscan.{add,min,max}` |
+| `sub_group_scan_exclusive_{add,min,max}(T x)` | `sgscan.excl.{add,min,max}` |
+| `sub_group_broadcast(T x, uint id)`, `sub_group_shuffle(T x, uint id)` | `shfl.idx` |
+| `sub_group_shuffle_xor(T x, uint mask)` | `shfl.bfly` |
+| `sub_group_shuffle_up(T x, uint delta)`, `sub_group_shuffle_down(T x, uint delta)` | `shfl.up`, `shfl.down` |
+| `sub_group_any(int p)`, `sub_group_all(int p)` | `vote.any`, `vote.all` (result 1 or 0) |
+| `sub_group_barrier(flags)` | `vote.any` on a dead predicate, plus `membar` for `CLK_GLOBAL_MEM_FENCE` |
+
+The details:
+
+* **Numbering.** Work-items are numbered linearly within the WG (`x` fastest, then `y`, then `z`), and SG `s` holds the work-items `s * warp_size` to `(s + 1) * warp_size - 1`. When the WG size is not a multiple of `warp_size`, the last SG is partial: `get_sub_group_size()` returns its real size and the collectives see only its work-items.
+* **Results.** Reductions and scans run in lane order, so a `float` sum is the same on every run. The exclusive scans start from the identity: 0 for `add`, the type's largest value for `min` (`+INFINITY` for `float`) and its smallest for `max` (`-INFINITY`).
+* **Shuffles.** A source lane outside the SG, or one that is not in the partial last SG, returns the caller's own value (the OpenCL result is undefined there).
+* **`sub_group_barrier`.** Under SIMT the lanes of an SG run in lockstep, but under the `its` and `mimd` [execution models](gpu-simt.html#divergence-and-automatic-reconvergence) they do not. The barrier is therefore a cheap SG collective, at which every thread of the SG waits under `mimd`. Local memory needs no fence: the SGs of a CU see its accesses in order.
+* **Types.** Values must be `int`, `uint` or `float`. A 64-bit value such as `get_local_id(0)` (a `size_t`) is rejected with an error: cast it to `uint` first. The work-group functions (`work_group_reduce_add` and so on) are not supported.
+
+The SG size is not fixed at compile time: one translated kernel runs with any `warp_size`, and `get_sub_group_size()` follows the configuration.
+
 ## The examples
 
 | File | What it shows |
@@ -237,6 +299,16 @@ When a kernel uses something outside the subset, the translator stops with an er
 | [`matmul_tiled.cl`](https://github.com/leondavi/simpipe/blob/master/examples/gpu/opencl/matmul_tiled.cl) | Tiled and naive matrix multiplication in one file; select with `--kernel` |
 
 For the 2-D matrix kernels, launch a 2-D grid, for example `--grid 4,4 --block 16,16` for 64 x 64 matrices.
+
+## The benchmark suite
+
+[`examples/gpu/opencl/suite`](https://github.com/leondavi/simpipe/tree/master/examples/gpu/opencl/suite) holds nine larger kernels written for simpipe: breadth-first search, a 2-D heat-diffusion stencil, the k-means assignment step, a histogram, a prefix sum, sparse matrix-vector multiplication (CSR), an n-body force step, a dense neural-network layer (forward and weight update) and a Needleman-Wunsch dynamic-programming wavefront. Each one has host code that builds its input, runs it and checks the result bit for bit against a CPU reference. Run them all on several GPU presets and get a table of cycles, IPC, L2 hit rate and DRAM traffic with
+
+```bash
+python3 examples/gpu/opencl/suite/run_suite.py edu-tiny edu-small research-medium
+```
+
+The same checks run in the Rust tests (`cargo test --release -p simpipe-core --test gpu_suite`). The suite's README lists every kernel's launch shape and the expected results.
 
 ## SIMT or OpenCL: when to use which
 

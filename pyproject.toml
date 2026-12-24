@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "simpipe"
-version = "0.1.3"
+version = "0.1.4"
 description = "Fast, flexible and accurate CPU/GPU micro-architecture simulator with a Rust engine"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -13,7 +13,13 @@ authors = [{ name = "David Leon" }]
 keywords = ["computer architecture", "simulator", "risc-v", "x86", "gpu", "out-of-order", "pipeline"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Rust",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Environment :: Console",
     "Topic :: Scientific/Engineering",
     "Topic :: System :: Hardware",
     "Intended Audience :: Science/Research",
@@ -28,7 +34,11 @@ test = ["pytest"]
 simpipe-py = "simpipe.cli:main"
 
 [project.urls]
+Homepage = "https://leondavi.github.io/simpipe/"
+Documentation = "https://leondavi.github.io/simpipe/guide/"
 Repository = "https://github.com/leondavi/simpipe"
+Issues = "https://github.com/leondavi/simpipe/issues"
+Changelog = "https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md"
 
 [tool.maturin]
 manifest-path = "src_rs/simpipe-py/Cargo.toml"
@@ -37,6 +47,19 @@ module-name = "simpipe._core"
 features = ["extension-module"]
 profile = "release-py"
 exclude = ["src_py/legacy/**"]
+# The license notices of the extension's Rust crates, written at package time
+# by scripts/third_party_licenses.py (not in git).
+include = [
+    { path = "src_py/simpipe/THIRD-PARTY-LICENSES.txt", format = "sdist" },
+    { path = "simpipe/THIRD-PARTY-LICENSES.txt", format = "wheel" },
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
+
+[tool.mypy]
+files = ["src_py/simpipe"]
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*", "matplotlib", "matplotlib.*", "numpy", "tomli"]
+ignore_missing_imports = true

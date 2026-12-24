@@ -1,6 +1,7 @@
 //! GPU launch statistics.
 
-use crate::mem::{CacheStats, DramStats};
+use super::profile::{FlopCounts, MemBytes, PcProfile, Roofline};
+use crate::mem::{CacheStats, DramStats, XbarStats};
 use serde::{Deserialize, Serialize};
 
 /// What each scheduler issue slot was spent on (one slot per scheduler per
@@ -99,6 +100,8 @@ pub struct SmActivity {
     pub alu_busy: Vec<u64>,
     pub sfu_busy: Vec<u64>,
     pub ldst_busy: Vec<u64>,
+    /// Busy cycles of every matrix unit.
+    pub matrix_busy: Vec<u64>,
     /// Cycles the shared-memory banks were occupied (one per
     /// conflict-serialized wavefront).
     pub smem_busy: u64,
@@ -109,6 +112,10 @@ pub struct SmActivity {
     pub l1_accesses: u64,
     pub l1_misses: u64,
     pub l1_mshr_busy: u64,
+    /// The part of `mem_requests` sent on to the L2: stores, atomics,
+    /// L2-only loads and L1 load misses that allocated an MSHR (L1 hits and
+    /// misses merged into an outstanding one stay in the SM).
+    pub l2_requests: u64,
 }
 
 /// Cumulative memory-side counters at a timeline boundary (the shared L2
@@ -130,6 +137,9 @@ pub struct UnitMix {
     pub sfu: u64,
     pub ldst: u64,
     pub ctrl: u64,
+    /// Matrix-unit instructions (`tmac`).
+    #[serde(default)]
+    pub matrix: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -178,8 +188,8 @@ pub struct LaunchStats {
     pub global_transferred_bytes: u64,
     /// requested / transferred bytes of global loads and stores (1.0 =
     /// perfectly coalesced). Lanes reading the same word each count their
-    /// bytes as requested, so broadcast loads can exceed 1.0 (as NVIDIA's
-    /// global load efficiency can exceed 100%).
+    /// bytes as requested, so broadcast loads can exceed 1.0 (as vendor
+    /// profilers' global load efficiency can exceed 100%).
     pub coalescing_efficiency: f64,
     pub shared_insts: u64,
     /// Extra serialized cycles caused by shared-memory bank conflicts.
@@ -228,6 +238,35 @@ pub struct LaunchStats {
     /// Cumulative L2 and DRAM counters at every timeline boundary (with a
     /// timeline only), the last at the end of the launch.
     pub mem_timeline: Vec<MemSample>,
+    /// Per-slice L2 activity when the L2 is sliced (`l2_slices > 1`; `l2`
+    /// above sums the slices). Empty for one L2.
+    pub l2_slices: Vec<super::noc::L2SliceStats>,
+    /// Crossbar counters between the L1s and the L2 slices (zero when the
+    /// crossbar is ideal and the L2 has one slice).
+    pub xbar: XbarStats,
+    /// Dirty L2 lines written back to DRAM when the launch ended (they are
+    /// included in `dram` and `l2.writebacks`).
+    pub l2_flush_lines: u64,
+    /// Cycles from the end of the launch (`cycles`) until the last of those
+    /// lines, and every write still queued at the DRAM, has been written.
+    /// Not included in `cycles`.
+    pub l2_flush_cycles: u64,
+    /// Per-instruction profile, one entry per instruction of the kernel in
+    /// program order.
+    pub pc_profile: Vec<PcProfile>,
+    /// Arithmetic operations by precision.
+    pub flops: FlopCounts,
+    /// Bytes moved at each memory level.
+    pub mem_bytes: MemBytes,
+    /// Achieved compute and DRAM bandwidth against the configured peaks.
+    pub roofline: Roofline,
+    /// Global memory model of the launch (`coherent` or `relaxed`).
+    pub memory_model: String,
+    /// relaxed: loaded elements whose value differed from global memory
+    /// (an L1 copy older than a store another CU made visible).
+    pub stale_loads: u64,
+    /// Energy and power estimate of the launch (first-order model).
+    pub energy: crate::energy::EnergyReport,
 }
 
 impl LaunchStats {
@@ -285,6 +324,22 @@ impl LaunchStats {
             self.dram.reads,
             self.dram.writes
         ));
+        if !self.l2_slices.is_empty() {
+            let acc: Vec<u64> = self.l2_slices.iter().map(|x| x.accesses).collect();
+            let (lo, hi) = (acc.iter().min().copied().unwrap_or(0), acc.iter().max().copied().unwrap_or(0));
+            let stall: u64 = self.l2_slices.iter().map(|x| x.port_stall_cycles).sum();
+            s.push_str(&format!(
+                "L2 slices {}  accesses per slice {lo}..{hi}  port stalls {stall}  crossbar contention {}\n",
+                self.l2_slices.len(),
+                self.xbar.contention_cycles
+            ));
+        }
+        if self.l2_flush_lines > 0 {
+            s.push_str(&format!(
+                "L2 write-back at end: {} lines in {} cycles (not in the cycle count)\n",
+                self.l2_flush_lines, self.l2_flush_cycles
+            ));
+        }
         s.push_str("issue slots:");
         for (n, f) in self.stalls.fractions() {
             s.push_str(&format!(" {n} {:.1}%", f * 100.0));

@@ -1,5 +1,5 @@
-//! Simpipe SIMT GPU: an open, NVIDIA-*like* (but not NVIDIA-exact) GPU
-//! model for research and teaching.
+//! Simpipe SIMT GPU: an open, vendor-neutral GPU model for research and
+//! teaching.
 //!
 //! * [`isa`]: the SIMT ISA (PTX-flavoured, 32-bit registers, predicates).
 //! * [`asm`]: assembler, CFG analysis (automatic reconvergence points) and
@@ -31,12 +31,20 @@
 
 pub mod asm;
 pub mod config;
+pub mod f16;
 pub mod isa;
+pub mod matrix;
+pub mod noc;
 pub mod opencl;
+pub mod plan;
+pub mod profile;
 pub mod sm;
 pub mod spirv;
 pub mod stats;
+pub mod stream;
 
+#[cfg(test)]
+mod compute_tests;
 #[cfg(test)]
 mod exec_model_tests;
 #[cfg(test)]
@@ -44,14 +52,21 @@ mod fuzz_tests;
 #[cfg(test)]
 mod opencl_tests;
 #[cfg(test)]
+mod stream_tests;
+#[cfg(test)]
+mod system_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod timing_tests;
 
 pub use asm::{assemble, assemble_all, Kernel};
 pub use config::{
-    preset, AtomicUnit, ExecModel, GpuConfig, ItsConfig, MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
+    preset, AtomicUnit, ExecModel, GpuConfig, HostLinkConfig, ItsConfig, MatrixConfig, MemoryModel, MimdConfig,
+    MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
 };
+pub use noc::L2SliceStats;
+pub use profile::{Ceiling, FlopCounts, MemBytes, PcProfile, PcStalls, Roofline};
 pub use stats::{LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSample, UnitMix};
 
 use crate::mem::{GuestMemory, MemSystem};
@@ -298,13 +313,39 @@ impl Gpu {
         let mut eng = sm::Engine::new(eff, k, params, grid, block, mem, allocations)?;
         eng.set_logical_warp(cfg.warp_size);
         if let Some((c, ms)) = warm.take() {
-            let same_memory = (c.num_sms, &c.l1, &c.l2, &c.dram) == (eff.num_sms, &eff.l1, &eff.l2, &eff.dram);
-            if cfg.warm_caches && same_memory {
+            if cfg.warm_caches && same_memory(&c, eff) {
                 eng = eng.with_memory(ms);
             }
         }
         Ok(LaunchRun { run: eng.start(), eff, warm_caches: cfg.warm_caches, warm, last_stats, error: None })
     }
+}
+
+impl Gpu {
+    /// The memory system kept from the last launch (see `warm_caches`),
+    /// with its timing state and statistics reset, if `eff` can use it.
+    pub(crate) fn take_warm_memory(&mut self, eff: &GpuConfig) -> Option<MemSystem> {
+        let (c, mut ms) = self.warm.take()?;
+        if !self.cfg.warm_caches || !same_memory(&c, eff) {
+            return None;
+        }
+        ms.reset_timing();
+        ms.reset_stats();
+        Some(ms)
+    }
+
+    /// Keep `ms` for the next launch when `warm_caches` is set.
+    pub(crate) fn keep_warm_memory(&mut self, eff: &GpuConfig, ms: MemSystem) {
+        if self.cfg.warm_caches {
+            self.warm = Some((eff.clone(), ms));
+        }
+    }
+}
+
+/// Two configurations build the same memory system.
+fn same_memory(a: &GpuConfig, b: &GpuConfig) -> bool {
+    (a.num_sms, &a.l1, &a.l2, &a.dram, a.l2_slices, &a.xbar, a.clock_ghz)
+        == (b.num_sms, &b.l1, &b.l2, &b.dram, b.l2_slices, &b.xbar, b.clock_ghz)
 }
 
 /// A launch in progress, started by [`Gpu::begin_launch`]. It borrows the

@@ -79,7 +79,7 @@
     <div class="docs-sidebar__head"><span>Guides</span>
       <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
     </div>
-    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html" aria-current="page">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul></nav>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html" aria-current="page">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="multicore.html">Multithreaded programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li><li><a href="energy.html">Energy and power</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li><li><a href="heterogeneous.html">CPU + GPU simulation</a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul><p class="docs-nav__section">Developing</p><ul><li><a href="extending.html">Extending simpipe</a></li><li><a href="architecture.html">Architecture guide</a></li><li><a href="api.html">API reference</a></li><li><a href="python-api.html">Python API reference</a></li></ul></nav>
   </aside>
   <div class="docs-scrim" data-sidebar-close hidden></div>
 
@@ -88,16 +88,20 @@
       <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Getting started</li><li><span aria-current="page">Quick start</span></li></ol></nav>
       <header class="prose__head">
         <h1>Quick start</h1>
-        <p class="lede">From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS and on Debian, Ubuntu and other Debian-based Linux; no compiler or Rust needed.</p>
+        <p class="lede">From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS, Linux and Windows; no compiler or Rust needed.</p>
       </header>
       <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#1-install-simpipe">1. Install simpipe</a></li><li class="toc__l2"><a href="#2-meet-the-bundled-benchmarks">2. Meet the bundled benchmarks</a></li><li class="toc__l2"><a href="#3-run-your-first-benchmark">3. Run your first benchmark</a></li><li class="toc__l2"><a href="#4-run-your-own-assembly">4. Run your own assembly</a></li><li class="toc__l2"><a href="#5-open-the-gui">5. Open the GUI</a></li><li class="toc__l2"><a href="#6-your-first-python-script">6. Your first Python script</a></li><li class="toc__l2"><a href="#build-from-source">Build from source</a></li><li class="toc__l2"><a href="#where-to-go-next">Where to go next</a></li></ul></nav>
 <h2 id="1-install-simpipe">1. Install simpipe<a class="anchor" href="#1-install-simpipe" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>Open a terminal and run:</p>
+<p>On macOS or Linux, open a terminal and run:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh</code></pre></div>
-<p>The script downloads the latest release for your system and installs it. On macOS (11 or newer, Apple silicon or Intel) you get <code>simpipe.app</code> in Applications and the <code>simpipe</code> command; on Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64), the <code>.deb</code> package installed through apt, with <code>simpipe</code>, <code>simpipe-ui</code> and a menu entry. It may ask for your password once. You can <a href="../install.sh">read the script</a> before running it.</p>
+<p>On Windows (x86-64), open PowerShell and run:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">powershell</span><button class="copy-btn" type="button" aria-label="Copy powershell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>irm https://leondavi.github.io/simpipe/install.ps1 | iex</code></pre></div>
+<p>The script downloads the latest release for your system and installs it:</p>
+<ul><li>macOS (11 or newer, Apple silicon or Intel): <code>simpipe.app</code> in Applications and the <code>simpipe</code> command.</li><li>Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64): the <code>.deb</code> package, installed through apt, with <code>simpipe</code>, <code>simpipe-ui</code> and a menu entry.</li><li>Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch (x86-64 or ARM64): the portable tarball, unpacked into <code>~/.local</code>, or into <code>/usr/local</code> when the script runs as root or with sudo. <code>SIMPIPE_PREFIX=DIR</code> picks another folder.</li><li>Windows 10 or newer: <code>simpipe.exe</code>, <code>simpipe-ui.exe</code> and the examples in <code>%LOCALAPPDATA%\simpipe</code>, added to your user PATH and to the Start menu. No administrator rights are needed; <code>uninstall.ps1</code> in that folder removes it again.</li></ul>
+<p>On macOS and Linux it may ask for your password once. You can read <a href="../install.sh">install.sh</a> or <a href="../install.ps1">install.ps1</a> before running them. Every package also installs the manual page (<code>man simpipe</code>) and completions for bash, zsh and fish; <code>simpipe completions &lt;shell&gt;</code> prints them, also for PowerShell.</p>
 <p>Check that it worked:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe --version</code></pre></div>
-<aside class="callout callout--note" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Other ways to install</p><p>Prefer to download yourself? Every <a href="https://github.com/leondavi/simpipe/releases/latest" rel="noopener">release</a> has a <code>.dmg</code> and a <code>.pkg</code> for macOS and a <code>.deb</code> for each Linux architecture. A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click <strong>Open Anyway</strong> in System Settings › Privacy &amp; Security. On Windows or other Linux distributions, <a href="#build-from-source">build from source</a>.</p></aside>
+<aside class="callout callout--note" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Other ways to install</p><p>Prefer to download yourself? Every <a href="https://github.com/leondavi/simpipe/releases/latest" rel="noopener">release</a> has a <code>.dmg</code> and a <code>.pkg</code> for macOS, a <code>.deb</code> and a portable <code>.tar.gz</code> for each Linux architecture (<code>tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1</code>), and a <code>.zip</code> for Windows (unzip anywhere and run <code>simpipe.exe</code>). A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click <strong>Open Anyway</strong> in System Settings › Privacy &amp; Security. On Windows, SmartScreen may warn about the unsigned programs from a downloaded zip: click <strong>More info</strong>, then <strong>Run anyway</strong>. For a container, <code>docker build -t simpipe .</code> in a checkout builds an image with the CLI and the examples (<code>docker run --rm simpipe simpipe run coremark</code>). On other systems, <a href="#build-from-source">build from source</a>.</p></aside>
 <h2 id="2-meet-the-bundled-benchmarks">2. Meet the bundled benchmarks<a class="anchor" href="#2-meet-the-bundled-benchmarks" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
 <p>simpipe ships prebuilt static Linux binaries of CoreMark, Dhrystone and 17 Embench-IoT programs, for RISC-V and x86-64, and <code>simpipe</code> finds them by name. <code>simpipe run nosuch</code> lists them all.</p>
 <h2 id="3-run-your-first-benchmark">3. Run your first benchmark<a class="anchor" href="#3-run-your-first-benchmark" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
@@ -106,8 +110,9 @@
 <p>The program's own output comes first (on stdout), then simpipe's report (on stderr). This is the complete output:</p>
 <div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>2K performance run parameters for coremark.
 CoreMark Size    : 666
-Total ticks      : 3
-Total time (secs): 0
+Total ticks      : 469
+Total time (secs): 0.000469
+Iterations/Sec   : 21321.961620
 ERROR! Must execute for at least 10 secs for a valid result!
 Iterations       : 10
 Compiler version : Clang 22.1.8
@@ -124,23 +129,24 @@ Errors detected
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1423491
-instructions  : 3553784
-IPC           : 2.4965
-host time     : 0.366s (9698.7 KIPS)
+cycles        : 1463078
+instructions  : 3564162
+IPC           : 2.4361
+host time     : 0.367s (9698.7 KIPS)
 --- core 0 [ooo]
-  IPC 2.4965  CPI 0.4006  uops 3553784  squashed 2967
-  branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
-  top-down: retiring 62.4%  bad-spec 7.0%  frontend 16.6%  backend-mem 8.4%  backend-core 5.5%
-  avg ROB occ 57.7  IQ occ 31.3  avg load latency 4.0  store-&gt;load forwards 36295
-l1i   accesses     421514  miss rate   0.04%  MPKI    0.05  mshr-merge 111  prefetch 226/209 useful
-l1d   accesses     796043  miss rate   0.07%  MPKI    0.16  mshr-merge 475  prefetch 50/36 useful
-l2    accesses        142  miss rate  85.92%  MPKI    0.03  mshr-merge 17  prefetch 103/37 useful
-l3    accesses        105  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
-dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8</code></pre></div>
+  IPC 2.4361  CPI 0.4105  uops 3564162  squashed 2773
+  branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
+  top-down: retiring 60.9%  bad-spec 7.3%  frontend 18.3%  backend-mem 8.2%  backend-core 5.3%
+  avg ROB occ 56.5  IQ occ 30.4  avg load latency 4.0  store-&gt;load forwards 33627
+l1i   accesses     387972  miss rate   0.06%  MPKI    0.07  mshr-merge 172  prefetch 342/308 useful
+l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+l2    accesses        176  miss rate  86.36%  MPKI    0.04  mshr-merge 17  prefetch 135/41 useful
+l3    accesses        135  miss rate 100.00%  MPKI    0.04  mshr-merge 0  prefetch 0/0 useful
+dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
+energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)</code></pre></div>
 <aside class="callout callout--warning" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>"ERROR! Must execute for at least 10 secs" is expected</p><p>CoreMark refuses to publish an official score for a run shorter than ten seconds. The bundled build runs only 10 iterations so that detailed simulation stays fast. The run is correct when the four CRCs read <code>0xe9f5</code>, <code>0xe714</code>, <code>0x1fd7</code> and <code>0x8e3a</code>, as above.</p></aside>
 <p>Here is how to read the most important lines. The <a href="results.html">understanding results</a> page explains all of them.</p>
-<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Line</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td data-label="Line"><code>cycles</code>, <code>instructions</code>, <code>IPC</code></td><td data-label="Meaning">3.55 million instructions in 1.42 million cycles: 2.50 instructions per cycle</td></tr><tr><td data-label="Line"><code>branches ... MPKI 1.52</code></td><td data-label="Meaning">1.52 branch mispredictions per thousand instructions; TAGE predicts 99.28% of branches correctly</td></tr><tr><td data-label="Line"><code>top-down</code></td><td data-label="Meaning">Where the issue slots went: 62% did useful work, 17% were lost waiting for the front end, 8% waiting for memory</td></tr><tr><td data-label="Line"><code>l1d ... miss rate 0.07%</code></td><td data-label="Meaning">CoreMark's data fits in the 32 KiB L1 data cache</td></tr></tbody></table></div>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Line</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td data-label="Line"><code>cycles</code>, <code>instructions</code>, <code>IPC</code></td><td data-label="Meaning">3.56 million instructions in 1.46 million cycles: 2.44 instructions per cycle</td></tr><tr><td data-label="Line"><code>branches ... MPKI 1.61</code></td><td data-label="Meaning">1.61 branch mispredictions per thousand instructions; TAGE predicts 99.24% of branches correctly</td></tr><tr><td data-label="Line"><code>top-down</code></td><td data-label="Meaning">Where the issue slots went: 61% did useful work, 18% were lost waiting for the front end, 8% waiting for memory</td></tr><tr><td data-label="Line"><code>l1d ... miss rate 0.08%</code></td><td data-label="Meaning">CoreMark's data fits in the 32 KiB L1 data cache</td></tr><tr><td data-label="Line"><code>Total ticks</code>, <code>Iterations/Sec</code></td><td data-label="Meaning">CoreMark's own timing, in microseconds of simulated time: 1.46 million cycles at 3 GHz. Programs see the simulated clock, so each configuration reports its own score</td></tr></tbody></table></div>
 <p>Now change one thing and run again. Try the scalar in-order core, or give the out-of-order core a smaller window:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run coremark -p inorder-scalar -q
 simpipe run coremark -p ooo-medium -s ooo.rob_size=32 -q
@@ -172,7 +178,7 @@ simpipe run x86/coremark -p ooo-medium -q      <span class="c"># the x86-64 buil
 <h2 id="6-your-first-python-script">6. Your first Python script<a class="anchor" href="#6-your-first-python-script" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
 <p>The Python package wraps the same engine. Install it from the release (Python 3.9 or newer, on Linux x86-64 or ARM64 and macOS):</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>python3 -m venv .venv &amp;&amp; source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3</code></pre></div>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4</code></pre></div>
 <p>Then compare how much instruction-level parallelism each core extracts from the bundled <code>dep_chain.s</code> demo:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">first.py</span><button class="copy-btn" type="button" aria-label="Copy first.py snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">import</span> simpipe <span class="k">as</span> sp
 
@@ -186,7 +192,7 @@ ooo-medium      IPC 1.80  cycles 22198
 ooo-large       IPC 1.98  cycles 20217</code></pre></div>
 <p>Half of <code>dep_chain.s</code> is one long chain of dependent adds that no machine can speed up; the other half has eight independent chains that a wider out-of-order core can overlap. The <a href="python.html">Python guide</a> covers configurations, sweeps and statistics in depth.</p>
 <h2 id="build-from-source">Build from source<a class="anchor" href="#build-from-source" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>Use this for Windows, other Linux distributions, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with <a href="https://rustup.rs" rel="noopener">rustup</a>, then:</p>
+<p>Use this for other systems, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with <a href="https://rustup.rs" rel="noopener">rustup</a>, then:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>git clone https://github.com/leondavi/simpipe
 cd simpipe
 cargo build --release                      <span class="c"># the CLI: target/release/simpipe</span>

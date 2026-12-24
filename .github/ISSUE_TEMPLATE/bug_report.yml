@@ -1,0 +1,62 @@
+name: Bug report
+description: Something does not work as documented, crashes, or gives wrong results.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem. simpipe is deterministic, so a
+        report with the exact command, configuration and program usually reproduces exactly.
+        For a security problem, do not open an issue: see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: |
+        The exact command or Python snippet, the preset and any `-s key=value` overrides
+        or config file, and the program (a bundled example name, or attach a small one).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: The error message or the relevant part of the report or statistics.
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: simpipe version
+      description: The output of `simpipe --version` (or `simpipe.__version__` in Python).
+      placeholder: simpipe 0.1.4
+    validations:
+      required: true
+  - type: dropdown
+    id: frontend
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - Command line (simpipe)
+        - Desktop app (simpipe-ui)
+        - Python package
+        - GPU / OpenCL
+        - Documentation or website
+        - Installation or packaging
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and installation method
+      placeholder: "Ubuntu 24.04, .deb package / macOS 15, built from source / Windows 11, wheel"
+    validations:
+      required: true

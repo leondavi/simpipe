@@ -47,10 +47,23 @@ pub enum OpClass {
     Jump,
     System,
     Fence,
+    /// Vector integer ALU, compare, mask and move operations (one micro-op
+    /// per datapath beat; see the RISC-V vector unit).
+    VecAlu,
+    /// Vector integer multiply and multiply-add.
+    VecMul,
+    /// Vector floating-point arithmetic, conversions and compares.
+    VecFp,
+    /// Vector integer and floating-point divide and square root.
+    VecDiv,
+    /// Vector permutations: slides, gathers, compress, scalar moves.
+    VecPerm,
+    /// Software prefetch: accesses the cache, nothing waits for the data.
+    Prefetch,
 }
 
 impl OpClass {
-    pub const COUNT: usize = 20;
+    pub const COUNT: usize = 26;
     pub const ALL: [OpClass; Self::COUNT] = [
         OpClass::Nop,
         OpClass::IntAlu,
@@ -72,6 +85,12 @@ impl OpClass {
         OpClass::Jump,
         OpClass::System,
         OpClass::Fence,
+        OpClass::VecAlu,
+        OpClass::VecMul,
+        OpClass::VecFp,
+        OpClass::VecDiv,
+        OpClass::VecPerm,
+        OpClass::Prefetch,
     ];
     #[inline]
     pub fn idx(self) -> usize {
@@ -99,6 +118,12 @@ impl OpClass {
             OpClass::Jump => "jump",
             OpClass::System => "system",
             OpClass::Fence => "fence",
+            OpClass::VecAlu => "vec_alu",
+            OpClass::VecMul => "vec_mul",
+            OpClass::VecFp => "vec_fp",
+            OpClass::VecDiv => "vec_div",
+            OpClass::VecPerm => "vec_perm",
+            OpClass::Prefetch => "prefetch",
         }
     }
     pub fn from_name(s: &str) -> Option<OpClass> {
@@ -106,7 +131,12 @@ impl OpClass {
     }
     #[inline]
     pub fn is_mem(self) -> bool {
-        matches!(self, OpClass::Load | OpClass::Store | OpClass::Atomic)
+        matches!(self, OpClass::Load | OpClass::Store | OpClass::Atomic | OpClass::Prefetch)
+    }
+    /// Executes in the vector unit.
+    #[inline]
+    pub fn is_vector(self) -> bool {
+        matches!(self, OpClass::VecAlu | OpClass::VecMul | OpClass::VecFp | OpClass::VecDiv | OpClass::VecPerm)
     }
     #[inline]
     pub fn is_ctrl(self) -> bool {
@@ -289,6 +319,23 @@ impl Isa {
             Isa::Simt => "simt",
             Isa::Trace => "trace",
         }
+    }
+
+    /// Architectural (integer, floating-point, vector) registers the
+    /// committed state holds, reserved out of the out-of-order core's
+    /// physical register files: RISC-V x1..x31, f0..f31 and v0..v31; x86-64
+    /// the 16 GPRs and RFLAGS, and 16 XMM registers.
+    pub fn arch_regs(self) -> (u32, u32, u32) {
+        match self {
+            Isa::X86 => (17, 16, 0),
+            Isa::Riscv => (31, 32, 32),
+            Isa::Simt | Isa::Trace => (31, 32, 0),
+        }
+    }
+
+    /// The ISA of a statistics `isa` name.
+    pub fn from_name(name: &str) -> Option<Isa> {
+        [Isa::Riscv, Isa::X86, Isa::Simt, Isa::Trace].into_iter().find(|i| i.name() == name)
     }
 }
 

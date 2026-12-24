@@ -78,6 +78,7 @@
     <nav class="nav__links" id="nav-links" aria-label="Primary">
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
+      <a href="#new">New</a>
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
@@ -107,7 +108,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.3 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.4 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
@@ -126,7 +127,7 @@
       <code class="install-chip__cmd">curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh</code>
       <button class="copy-btn" type="button" data-copy-text="curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button>
     </div>
-    <p class="install-chip__note">One command installs simpipe on macOS and Debian/Ubuntu. Then run <code>simpipe run coremark</code>. <a href="#start" data-open-tab="tab-install">More ways to install</a></p>
+    <p class="install-chip__note">One command installs simpipe on macOS and Linux. Then run <code>simpipe run coremark</code>. <a href="#start" data-open-tab="tab-install">Windows and more ways to install</a></p>
     <ul class="hero__tags" aria-label="Highlights">
       <li>Rust engine</li><li>Python API</li><li>Native GUI</li><li>RISC-V &middot; x86-64 &middot; SIMT</li><li>Deterministic</li>
     </ul>
@@ -214,7 +215,7 @@
 <section class="section" id="heatmap" aria-labelledby="heatmap-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.2</p>
+      <p class="eyebrow">Architecture view</p>
       <h2 id="heatmap-title">Watch the chip heat up</h2>
       <p class="section__lede">The Architecture view draws the simulated machine as a top view of the die, built from your configuration, and colours every block by how hard it is working: cool when idle, through amber and red, to brown at saturation. Data moves along the interconnect as pulses of light.</p>
     </header>
@@ -237,6 +238,43 @@
   </div>
 </section>
 
+<!-- ============================== NEW IN 0.1.4 ============================== -->
+<section class="section" id="new" aria-labelledby="new-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">New in 0.1.4</p>
+      <h2 id="new-title">Threads, vectors, energy and a fuller GPU</h2>
+      <p class="section__lede">Multithreaded programs on coherent multi-core systems, the RISC-V vector extension, a first-order energy model, wrong-path execution, checkpoints and SimPoint, and a GPU with 16-bit floats, a matrix unit, streams and a CPU that drives it.</p>
+    </header>
+    <div class="features">
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+        <h3>Multithreaded programs</h3>
+        <p>One pthreads program runs as a single process whose threads share its memory and run on every core, with deterministic scheduling.</p>
+        <ul class="feature__list"><li>MESI or MOESI directory coherence</li><li>Crossbar, ring or mesh interconnect with L3 slices</li><li>True and false sharing counted per core</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
+        <h3>RISC-V vectors and more</h3>
+        <p>The V extension 1.0 with configurable VLEN and a beat-based vector unit, checked against a reference emulator.</p>
+        <ul class="feature__list"><li>Zbs, Zbc, Zfh, Zvfh, Zicbo*, Zcb</li><li>Programs read simulated cycles and time</li><li>DDR5, LPDDR5 and HBM2E DRAM presets</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
+        <h3>Energy and deeper analysis</h3>
+        <p>Energy, power and energy-delay product for every run, a Power view of the chip, and top-down analysis to level 2.</p>
+        <ul class="feature__list"><li>Wrong-path execution on the out-of-order core</li><li>Per-PC cache misses, mispredictions, stall causes</li><li>Checkpoints and SimPoint</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
+        <h3>A fuller GPU</h3>
+        <p>FP16 and BF16 arithmetic, an original matrix unit, a kernel profile with a roofline, and a GPU that a simulated CPU program drives.</p>
+        <ul class="feature__list"><li>L2 slices behind a crossbar</li><li>Streams, timed copies, concurrent kernels</li><li>OpenCL sub-group functions and a benchmark suite</li></ul>
+      </article>
+    </div>
+  </div>
+</section>
+
 <!-- ============================== FEATURES ============================== -->
 <section class="section section--alt" id="features" aria-labelledby="features-title">
   <div class="container">
@@ -255,26 +293,26 @@
       <article class="feature">
         <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
         <h3>Memory and branch prediction</h3>
-        <p>Any number of set-associative cache levels with MSHRs, prefetchers and a banked open-page DRAM model.</p>
-        <ul class="feature__list"><li>LRU, tree-PLRU, SRRIP, random</li><li>Next-line and PC-indexed stride prefetch</li><li>TAGE, tournament, gshare, bimodal, perfect</li><li>BTB, return-address stack, indirect predictor</li></ul>
+        <p>Any number of set-associative cache levels with MSHRs, prefetchers and a banked FR-FCFS DRAM model with open, closed or timeout page policies.</p>
+        <ul class="feature__list"><li>LRU, tree-PLRU, SRRIP, DRRIP, SHiP, random</li><li>Next-line, stride, stream and best-offset prefetch</li><li>TAGE, TAGE-SC-L, perceptron, tournament, gshare, bimodal, perfect</li><li>BTB, return-address stack, ITTAGE indirect predictor</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
         <h3>Execution-driven, no traces</h3>
         <p>Static Linux ELF executables run directly, with deterministic syscall emulation that makes every run reproducible bit for bit.</p>
-        <ul class="feature__list"><li>RV64GC + Zba, Zbb, Zicond, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl libc, printf, qsort, libm run bit-exact</li><li>ROI markers, warm-up and fast-forward</li></ul>
+        <ul class="feature__list"><li>RV64GCV (vector 1.0) + Zba, Zbb, Zbs, Zbc, Zicond, Zfh, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl libc, printf, qsort, libm run bit-exact</li><li>ROI markers, warm-up and fast-forward</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
         <h3>Open SIMT GPU</h3>
         <p>A contemporary GPU-style device for teaching and research that models no vendor product, so every parameter is visible.</p>
-        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>Compute units (CUs) with LRR, GTO and two-level sub-group (SG) schedulers</li><li>Coalescing and local-memory bank conflicts</li><li>Occupancy limits, L1, L2 and DRAM</li></ul>
+        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>Compute units (CUs) with LRR, GTO and two-level sub-group (SG) schedulers</li><li>Coalescing and local-memory bank conflicts</li><li>Occupancy limits, L1, sliced L2 with a crossbar, DRAM</li><li>FP16/BF16, a matrix unit, streams and timed copies</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
         <h3>Analysis built in</h3>
         <p>Understand <em>why</em> a design performs the way it does, not only how fast it is.</p>
-        <ul class="feature__list"><li>Top-down slot accounting</li><li>Per-PC cycle profiles and time series</li><li>Konata pipeline logs</li><li>Dispatch stalls, op mix, JSON stats</li></ul>
+        <ul class="feature__list"><li>Top-down slot accounting, level 2</li><li>Per-PC profiles: stall causes, misses, mispredictions</li><li>Time series</li><li>Konata pipeline logs</li><li>Dispatch stalls, op mix, JSON stats</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
@@ -304,7 +342,7 @@
     <header class="section__head">
       <p class="eyebrow">Architecture</p>
       <h2 id="arch-title">Functional first, timing second</h2>
-      <p class="section__lede">Frontends execute the program and emit a correct-path micro-op stream. Cycle-level timing models consume it and talk to the branch units and the memory system. Wrong-path effects are charged in cycles, and memory-order violations are squashed and replayed exactly.</p>
+      <p class="section__lede">Frontends execute the program and emit a correct-path micro-op stream. Cycle-level timing models consume it and talk to the branch units and the memory system. Wrong-path effects are charged in cycles, or the wrong path is fetched and executed speculatively and then undone exactly, and memory-order violations are squashed and replayed exactly.</p>
     </header>
 
     <figure class="arch" aria-labelledby="arch-cap">
@@ -337,7 +375,7 @@
           <text x="591" y="106" class="a-pill-t" text-anchor="middle">exact</text>
           <rect x="16" y="120" width="194" height="52" rx="8" class="a-sub"/>
           <text x="113" y="142" class="a-t a-b" text-anchor="middle">RISC-V RV64GC</text>
-          <text x="113" y="160" class="a-m" text-anchor="middle">+ Zba  Zbb  Zicond</text>
+          <text x="113" y="160" class="a-m" text-anchor="middle">+ V  B  Zbc  Zfh  Zicond</text>
           <rect x="223" y="120" width="194" height="52" rx="8" class="a-sub"/>
           <text x="320" y="142" class="a-t a-b" text-anchor="middle">x86-64</text>
           <text x="320" y="160" class="a-m" text-anchor="middle">micro-op cracking</text>
@@ -392,15 +430,15 @@
           <path d="M465 483H495" class="a-line" marker-end="url(#ah)"/>
           <rect x="499" y="458" width="125" height="50" rx="8" class="a-sub a-sub--mem"/>
           <text x="561.5" y="480" class="a-t a-b" text-anchor="middle">DRAM</text>
-          <text x="561.5" y="498" class="a-m" text-anchor="middle">banked, open-page</text>
-          <text x="320" y="527" class="a-m" text-anchor="middle">MSHRs  &#183;  prefetchers  &#183;  LRU / PLRU / SRRIP / random</text>
+          <text x="561.5" y="498" class="a-m" text-anchor="middle">banked, FR-FCFS</text>
+          <text x="320" y="527" class="a-m" text-anchor="middle">MSHRs  &#183;  prefetchers  &#183;  LRU / PLRU / RRIP / SHiP</text>
         </svg>
         </div>
 
         <div class="arch__gpu">
         <svg class="archsvg" viewBox="0 0 300 540" role="img" aria-labelledby="arch-gpu-title arch-gpu-desc">
           <title id="arch-gpu-title">SIMT GPU device model</title>
-          <desc id="arch-gpu-desc">A separate GPU device model: a kernel written in the open SIMT ISA is assembled with CFG-based reconvergence analysis, then runs on compute units (CUs) with sub-group (SG) schedulers, ALU, SFU and load/store pipelines and per-SG scoreboards. Memory accesses are coalesced into 32-byte sectors and local memory models bank conflicts, backed by per-CU L1 caches, a shared L2 and DRAM.</desc>
+          <desc id="arch-gpu-desc">A separate GPU device model: a kernel written in the open SIMT ISA is assembled with CFG-based reconvergence analysis, then runs on compute units (CUs) with sub-group (SG) schedulers, ALU, SFU and load/store pipelines and per-SG scoreboards. Memory accesses are coalesced into 32-byte sectors and local memory models bank conflicts, backed by per-CU L1 caches, a shared L2 (optionally address-interleaved slices behind a crossbar) and DRAM.</desc>
           <defs>
             <marker id="ahg" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 0L10 5L0 10z" class="a-ahead-gpu"/></marker>
           </defs>
@@ -435,7 +473,7 @@
 
           <rect x="16" y="406" width="268" height="52" rx="8" class="a-sub a-sub--mem"/>
           <text x="150" y="428" class="a-t a-b" text-anchor="middle">L1 per CU  &#8594;  L2  &#8594;  DRAM</text>
-          <text x="150" y="446" class="a-m" text-anchor="middle">shared L2, banked DRAM</text>
+          <text x="150" y="446" class="a-m" text-anchor="middle">shared or sliced L2, crossbar</text>
 
           <text x="150" y="486" class="a-m" text-anchor="middle">occupancy and its limiter  &#183;  SIMD efficiency</text>
           <text x="150" y="506" class="a-m" text-anchor="middle">stall reasons for every issue slot</text>
@@ -444,7 +482,7 @@
         </div>
       </div>
       <p class="arch__hint">Scroll the diagram sideways to see all of it.</p>
-      <figcaption id="arch-cap" class="arch__cap">One engine, three interfaces. The GPU is a separate device model with its own assembler and memory hierarchy. Multi-core CPU runs (<code>cores = N</code>) give each core private L1 and L2 caches and a shared L3.</figcaption>
+      <figcaption id="arch-cap" class="arch__cap">One engine, three interfaces. The GPU is a separate device model with its own assembler and memory hierarchy. Multi-core CPU runs (<code>cores = N</code>) give each core private L1 and L2 caches and a shared L3, kept coherent for multithreaded programs.</figcaption>
     </figure>
   </div>
 </section>
@@ -486,6 +524,10 @@
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/11-gpu-buffers.png" data-alt="GPU buffer viewer showing device memory contents">
           <span class="tour__name">Buffers</span><span class="tour__desc">Inspect device memory after a launch</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/17-cpu-architecture.png" data-alt="Architecture tab: a top view of the out-of-order core, its caches and memory controller, each block coloured by utilization">
+          <span class="tour__name">Architecture</span><span class="tour__desc">The chip as a live heat map of utilization or power</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/19-cpu-compare.png" data-alt="Compare tab: the same program on two machines, with the speedup, a table of key statistics and their differences, and overlaid IPC over time">
+          <span class="tour__name">Compare</span><span class="tour__desc">Two runs side by side, with deltas and time series</span></button>
       </div>
       <div class="tour__stage" role="tabpanel" aria-live="polite">
         <div class="tour__frame">
@@ -494,7 +536,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg>
           </button>
         </div>
-        <p class="tour__caption"><span class="tour__count">1 / 12</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
+        <p class="tour__caption"><span class="tour__count">1 / 14</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
       </div>
     </div>
   </div>
@@ -516,7 +558,7 @@
     <header class="section__head">
       <p class="eyebrow">Get started</p>
       <h2 id="start-title">Running in a few minutes</h2>
-      <p class="section__lede">One command installs the simulator, the desktop app and the bundled benchmarks on macOS and on Debian, Ubuntu and other Debian-based Linux. No compiler, no Rust, no cloning.</p>
+      <p class="section__lede">One command installs the simulator, the desktop app and the bundled benchmarks on macOS, Linux and Windows. No compiler, no Rust, no cloning.</p>
     </header>
 
     <div class="tabs" data-tabs>
@@ -535,29 +577,46 @@
 <pre tabindex="0"><code>curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh</code></pre>
         </div>
         <div class="code">
+          <div class="code__bar"><span class="code__lang">Windows &middot; PowerShell</span><button class="copy-btn" type="button" data-copy-text="irm https://leondavi.github.io/simpipe/install.ps1 | iex" aria-label="Copy the Windows install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>irm https://leondavi.github.io/simpipe/install.ps1 | iex</code></pre>
+        </div>
+        <div class="code">
           <div class="code__bar"><span class="code__lang">then</span><button class="copy-btn" type="button" aria-label="Copy first commands"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code>simpipe run coremark        <span class="c"># CoreMark on a 4-wide out-of-order core</span>
 simpipe-ui                  <span class="c"># the desktop app (on macOS: open -a simpipe)</span></code></pre>
         </div>
-        <p class="tabs__note">The script finds the latest release for your system and installs it: on macOS, <code>simpipe.app</code> in Applications and the <code>simpipe</code> command; on Linux, the <code>.deb</code> package through apt. It may ask for your password once. <a href="install.sh">Read the script</a>.</p>
+        <p class="tabs__note">The script finds the latest release for your system and installs it: on macOS, <code>simpipe.app</code> in Applications and the <code>simpipe</code> command; on Debian and Ubuntu, the <code>.deb</code> package through apt; on other Linux distributions such as Fedora and Arch, the portable tarball into <code>~/.local</code> (or <code>/usr/local</code> as root); on Windows, the programs in <code>%LOCALAPPDATA%\simpipe</code>, on your PATH and in the Start menu, without administrator rights. On macOS and Linux it may ask for your password once. Read <a href="install.sh">install.sh</a> or <a href="install.ps1">install.ps1</a>.</p>
         <h3 class="dl-heading">Or download an installer</h3>
         <div class="dl-grid">
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.3/simpipe-0.1.3-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.3/simpipe-0.1.3-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.3/simpipe_0.1.3-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.3/simpipe_0.1.3-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.3-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe_0.1.4-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe_0.1.4-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.4-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+          </div>
+          <div class="dl-card" data-os="linux">
+            <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
+            <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.4-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+          </div>
+          <div class="dl-card" data-os="windows">
+            <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
+            <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.zip)</a>
+            <p class="dl-card__note">Unzip anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>; the examples are next to them. The programs are not signed, so SmartScreen may warn: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.3">release page</a>. For Python, see the Python tab. On Windows or other Linux distributions, build <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.4">release page</a>. For Python, see the Python tab. On other systems, build <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -582,8 +641,8 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
       <div role="tabpanel" id="panel-py" aria-labelledby="tab-py" class="tabs__panel" hidden>
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64) and macOS</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.3</code></pre>
+<pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -774,10 +833,10 @@ maturin develop &amp;&amp; pytest</code></pre>
         <p>Start from a well-known class of machine and change one parameter at a time.</p>
         <dl class="presets">
           <div><dt><code>inorder-scalar</code></dt><dd>Scalar, 4 execute stages, bimodal</dd></div>
-          <div><dt><code>inorder-dual</code></dt><dd>Dual-issue with gshare (Cortex-A55 / U74 class)</dd></div>
+          <div><dt><code>inorder-dual</code></dt><dd>Dual-issue with gshare (embedded application class)</dd></div>
           <div><dt><code>simpipe-mt</code></dt><dd>4-thread barrel, EVENT policy</dd></div>
           <div><dt><code>ooo-small</code></dt><dd>2-wide, 64-entry ROB</dd></div>
-          <div><dt><code>ooo-medium</code></dt><dd>4-wide, 192-entry ROB, TAGE (A76 / SonicBOOM class)</dd></div>
+          <div><dt><code>ooo-medium</code></dt><dd>4-wide, 192-entry ROB, TAGE (mobile performance class)</dd></div>
           <div><dt><code>ooo-large</code></dt><dd>8-wide fetch, 512-entry ROB</dd></div>
           <div><dt><code>ideal</code></dt><dd>Perfect caches and prediction, for limit studies</dd></div>
         </dl>
@@ -807,7 +866,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
         </div>
       </article>
     </div>
-    <p class="teach__more"><a class="btn btn--ghost" href="guide/teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Nine ready-to-use labs with commands and questions<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
+    <p class="teach__more"><a class="btn btn--ghost" href="guide/teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Ten ready-to-use labs with commands and questions<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
   </div>
 </section>
 
@@ -818,7 +877,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.3) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
     </div>
@@ -828,7 +887,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.3</span>},
+  version = {<span class="s">0.1.4</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -845,11 +904,10 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="section__lede">Stated plainly, so results are interpreted correctly.</p>
     </header>
     <ul class="limits">
-      <li><h3>Wrong path</h3><p>Wrong-path instructions are not executed. Their cost is fetch blocking until resolution plus the redirect penalty; they do not pollute caches or predictors.</p></li>
-      <li><h3>Multi-core</h3><p>Cores run independent programs. Caches are not coherent, and shared memory between cores is not modelled.</p></li>
-      <li><h3>RISC-V floating point</h3><p>Arithmetic uses round-to-nearest-even only; conversions honour every rounding mode. The inexact flag is set for conversions only.</p></li>
+      <li><h3>Wrong path</h3><p>Off by default: a misprediction costs fetch blocking until resolution plus the redirect penalty, and the wrong path does not touch the caches. With <code>ooo.wrong_path</code> the out-of-order core fetches and executes it (predictor tables are only read on the wrong path; it stops at system calls).</p></li>
+      <li><h3>Multi-core</h3><p>Multithreaded (pthreads) programs share memory with MESI or MOESI coherence and an optional crossbar, ring or mesh. Execution is sequentially consistent in fetch order (coherence decides timing only), and there is no operating-system cost for scheduling or system calls.</p></li>
       <li><h3>x86-64</h3><p>No AVX/VEX, SSE3+ or 0F38/0F3A opcodes, and no x87 transcendentals; the rest of the x87 FPU is exact. The decode front end (length, uop cache) is reduced to width parameters; macro-fusion is modelled at rename and commit.</p></li>
-      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and a single L2 with port contention but no interconnect model.</p></li>
+      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and one L2 by default; <code>l2_slices</code> splits it into address-interleaved slices behind a crossbar (<code>xbar</code>).</p></li>
     </ul>
   </div>
 </section>
@@ -887,6 +945,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <h2>On this page</h2>
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
+      <a href="#new">New</a>
       <a href="#start">Get started</a>
       <a href="#accuracy">Accuracy</a>
       <a href="#cite">Cite</a>

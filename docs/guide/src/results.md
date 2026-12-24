@@ -12,20 +12,21 @@ This is the report for CoreMark on `ooo-medium` from the [quick start](quick-sta
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1423491
-instructions  : 3553784
-IPC           : 2.4965
-host time     : 0.366s (9698.7 KIPS)
+cycles        : 1463078
+instructions  : 3564162
+IPC           : 2.4361
+host time     : 0.367s (9698.7 KIPS)
 --- core 0 [ooo]
-  IPC 2.4965  CPI 0.4006  uops 3553784  squashed 2967
-  branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
-  top-down: retiring 62.4%  bad-spec 7.0%  frontend 16.6%  backend-mem 8.4%  backend-core 5.5%
-  avg ROB occ 57.7  IQ occ 31.3  avg load latency 4.0  store->load forwards 36295
-l1i   accesses     421514  miss rate   0.04%  MPKI    0.05  mshr-merge 111  prefetch 226/209 useful
-l1d   accesses     796043  miss rate   0.07%  MPKI    0.16  mshr-merge 475  prefetch 50/36 useful
-l2    accesses        142  miss rate  85.92%  MPKI    0.03  mshr-merge 17  prefetch 103/37 useful
-l3    accesses        105  miss rate 100.00%  MPKI    0.03  mshr-merge 0  prefetch 0/0 useful
-dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8
+  IPC 2.4361  CPI 0.4105  uops 3564162  squashed 2773
+  branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
+  top-down: retiring 60.9%  bad-spec 7.3%  frontend 18.3%  backend-mem 8.2%  backend-core 5.3%
+  avg ROB occ 56.5  IQ occ 30.4  avg load latency 4.0  store->load forwards 33627
+l1i   accesses     387972  miss rate   0.06%  MPKI    0.07  mshr-merge 172  prefetch 342/308 useful
+l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+l2    accesses        176  miss rate  86.36%  MPKI    0.04  mshr-merge 17  prefetch 135/41 useful
+l3    accesses        135  miss rate 100.00%  MPKI    0.04  mshr-merge 0  prefetch 0/0 useful
+dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
+energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
 | Line | Meaning |
@@ -42,6 +43,7 @@ dram  reads 429  writes 0  row-hit 76.0%  avg latency 105.8
 | `avg load latency` | Average memory latency of loads in cycles: close to the L1D hit latency when loads hit, higher with misses |
 | `store->load forwards` | Loads that received their data directly from an older in-flight store |
 | `l1i` ... `dram` | One line per cache level and DRAM (below) |
+| `energy` | Estimated energy, average power and energy per instruction from the first-order energy model; `--energy` prints the per-structure breakdown (see [Energy and power](energy.html)) |
 | `warning: unimplemented syscalls` | Printed only when the program made system calls simpipe does not implement: they returned `-ENOSYS` to the program and are counted in `unknown_syscalls`; `-s sim.strict_syscalls=true` stops the run at the first one instead |
 
 `--json stats.json` (or `Stats` in Python) contains everything above plus dispatch-stall counts, the operation mix, functional-unit busy cycles and per-cache details.
@@ -106,6 +108,19 @@ Two examples from this documentation show the method at work:
 Categories are fractions of slots. With a 4-wide core, one cycle in which 3 micro-ops dispatch counts 3 retiring slots and 1 lost slot. The JSON statistics contain the raw slot counts under `cores[i].topdown` (for example `slots = 4 x cycles` on `ooo-medium`). When a run stops at `--max-cycles` (or the GUI shows a live snapshot), the micro-ops still in flight have not retired yet: their slots count as backend core until they commit, so `retiring` never exceeds the committed micro-ops.
 :::
 
+### Level 2: memory levels and front-end latency
+
+Two of the categories are split further (`cores[i].topdown` in the JSON):
+
+| Field | Part of | Counted when |
+|---|---|---|
+| `memory_l1`, `memory_l2`, `memory_l3`, `memory_dram` | Backend memory | The oldest instruction is a load served by the L1D (or forwarded from a store, or still waiting to issue), the L2, the L3 (or any deeper cache level), or memory |
+| `memory_store` | Backend memory | The store buffer is full, or the oldest instruction is a store |
+| `frontend_latency` | Frontend bound | The front end delivered nothing in the cycle (I-cache misses, redirects) |
+| `frontend_bandwidth` | Frontend bound | It delivered some micro-ops, but fewer than the rename width |
+
+The five memory fields add up to `backend_memory`, and the two front-end fields to `frontend_bound`. The level of a load is the deepest cache level its own access missed. On in-order cores, the instruction waited for is the next one to issue, waiting for a load's result (or for the store buffer).
+
 ### Dispatch stalls
 
 The dashboard's **Dispatch stalls** panel and `cores[i].stalls` in the JSON count *cycles* by the reason dispatch stopped: `rob_full`, `iq_full`, `lq_full`, `sq_full`, `int_regs_full`, `fp_regs_full`, `store_buffer_full`, `serialize` (fences and system calls), `fetch_empty`, `mispredict_recovery`, `icache_stall`, plus the count of `memory_order_violations`. They refine the top-down picture: *backend bound* tells you the back end is the problem, *ROB full* or *issue queue full* tells you which structure.
@@ -119,6 +134,37 @@ branches 750504  mispredicts 5399  MPKI 1.52  accuracy 99.28%
 - **accuracy** is the fraction of branches predicted correctly (direction and target).
 - **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.52 MPKI means a misprediction every 660 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
 - The JSON adds conditional, indirect and return mispredictions separately, BTB misses, and *decode redirects*: direct branches that missed in the BTB and were redirected cheaply at decode instead of at execute.
+
+### Wrong-path execution
+
+By default a misprediction blocks fetch until the branch resolves: the wrong path costs time but executes nothing. With `-s ooo.wrong_path=true`, the out-of-order core instead follows the predicted path, as hardware does:
+
+- Fetch continues at the predicted target (or the fall-through) and keeps following the predictor's direction, return-stack and indirect-target predictions along the wrong path.
+- The functional frontend executes the wrong-path instructions speculatively. It saves its registers at the branch, and wrong-path stores go to a store overlay instead of memory: wrong-path loads see them, nothing else does. In a multithreaded process (`sim.multithreaded`) the overlay belongs to the thread on the wrong path, so other threads never observe its stores, and they never break another thread's LR reservation.
+- The wrong-path micro-ops occupy the ROB, issue queue, load and store queues, physical registers and functional units like any other, and their loads and instruction fetches access the caches: they pollute them, and they prefetch lines the correct path may use.
+- When the branch resolves, the wrong path is squashed, the frontend's registers and memory are restored exactly, the predictor's histories and return stack are repaired, and fetch resumes on the correct path after `ooo.mispredict_penalty`.
+
+The wrong path stops early, and waits for the branch, at an instruction it must not execute: a system call, a fence or other serializing instruction, an illegal instruction, a memory fault, or a store to a page the program never allocated. The predictor tables and the BTB are only read on the wrong path: wrong-path branches neither train them nor reach the commit-time training queue. Stores never leave the store queue, so they never write the caches.
+
+The program's results and the committed instruction and micro-op counts are identical with and without it; only the timing changes. On the bundled benchmarks the cycle counts change by 0 to 3% (mostly fewer cycles, from wrong-path instruction and data prefetching). It stays off by default so that validated results do not change.
+
+The report then adds a line per core:
+
+```output
+  wrong path: 5392 episodes  uops fetched 171505  executed 43350  loads 5887 (L1D misses 157)
+```
+
+`cores[i].wrong_path` in the JSON counts:
+
+| Field | Meaning |
+|---|---|
+| `episodes` | Mispredictions whose wrong path was fetched |
+| `stopped` | Episodes in which the wrong path stopped before the branch resolved |
+| `fetched`, `renamed`, `executed` | Wrong-path micro-ops fetched, dispatched into the window and issued to a functional unit |
+| `loads`, `l1d_misses`, `l2_misses`, `l3_misses` | Wrong-path loads and software prefetches that accessed the L1D, and how many missed at each level |
+| `icache_accesses`, `icache_misses` | I-cache lines the wrong path fetched, and how many missed |
+
+Wrong-path loads are also counted in the caches' statistics (`accesses`, `misses`), as in hardware performance counters, while `cores[i].loads` counts only committed loads. Their dispatch slots count as *bad speculation* in the top-down breakdown.
 
 ## Caches
 
@@ -212,6 +258,23 @@ Each scheduler, each cycle, either issues an instruction or records why it could
 | **drained** | The scheduler's SGs have finished while others are still running |
 
 `vector_add` spends 60% of its slots waiting for memory and issues in fewer than 8%: it is a memory-bound kernel, as expected for one addition per 12 bytes moved. The [GPU guide](gpu-simt.html#profiling-with-the-gpu-dashboard) works through examples.
+
+## Per-instruction profile
+
+With `sim.profile = true` (the CLI's `--profile N`, the GUI's Code tab) the statistics include `profile`: one entry per instruction address that executed. The CLI prints the hottest ones, ranked by any column with `--profile-sort`; Python returns them with `st.profile_table(sort, n)`.
+
+| Field | Meaning |
+|---|---|
+| `pc`, `count` | Instruction address and how often it committed |
+| `stall_cycles` | Cycles the instruction sat at the head of the window (the ROB) while nothing committed. In-order cores: cycles its issue waited |
+| `stall_l1`, `stall_l2`, `stall_l3`, `stall_dram` | Out-of-order cores: the part of `stall_cycles` in which it was a load served by the L1D (or forwarded), the L2, the L3 (or deepest cache) or memory |
+| `stall_store`, `stall_core` | The part in which the store buffer was full, or it waited for operands, a functional unit or its own execution |
+| `l1d_misses`, `l2_misses`, `l3_misses` | Its committed loads and stores that missed in the L1D, and of those the ones that also missed in the L2 and the L3 |
+| `mispredicts` | How often it was a mispredicted branch |
+| `loads`, `avg_load_latency` | Its committed loads and their mean latency from issue to data, in cycles |
+| `bad_spec_cycles` | Out-of-order cores: cycles of bad speculation charged to it, as the mispredicted branch (or the load squashed by a memory-order violation) that caused them |
+
+The six stall causes add up to `stall_cycles`. A load with many `stall_dram` cycles is a candidate for prefetching or a better data layout; a branch with many `bad_spec_cycles` costs more than its `mispredicts` count suggests when it resolves late.
 
 ## Reproducing a result
 

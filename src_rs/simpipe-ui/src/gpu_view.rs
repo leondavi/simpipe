@@ -49,13 +49,13 @@ pub fn tokenize_line(line: &str) -> Vec<(usize, usize, Tok)> {
     let mut i = 0;
     while i < bytes.len() {
         let c = bytes[i] as char;
-        if c.is_whitespace() || ",[]()+".contains(c) {
+        if c.is_whitespace() || ",[]()+{}".contains(c) {
             out.push((i, i + 1, Tok::Plain));
             i += 1;
             continue;
         }
         let start = i;
-        while i < bytes.len() && !(bytes[i] as char).is_whitespace() && !",[]()+".contains(bytes[i] as char) {
+        while i < bytes.len() && !(bytes[i] as char).is_whitespace() && !",[]()+{}".contains(bytes[i] as char) {
             i += 1;
         }
         let w = &code[start..i];
@@ -348,7 +348,7 @@ impl App {
         );
         const MODELS: [(&str, &str); 3] = [
             ("simt", "SIMT: each Sub-Group (SG) issues in lockstep with one PC; divergent paths run one after the other on a reconvergence stack."),
-            ("its", "Independent thread scheduling (Volta-style): every thread has its own PC; lanes that share a PC issue together and reconverge at convergence barriers."),
+            ("its", "Independent thread scheduling: every thread has its own PC; lanes that share a PC issue together and reconverge at convergence barriers."),
             ("mimd", "MIMD: every thread is an independent scalar context on an array of in-order cores per CU; no SGs issue together and nothing is coalesced across threads."),
         ];
         let v = &mut self.gpu_cfg_value;
@@ -540,7 +540,9 @@ impl App {
                             ("SFU".to_string(), u.sfu as f64, theme::ACCENT),
                             ("Load / store".to_string(), u.ldst as f64, theme::ACCENT),
                             ("Control".to_string(), u.ctrl as f64, theme::ACCENT),
+                            ("Matrix".to_string(), u.matrix as f64, theme::ACCENT),
                         ];
+                        items.retain(|i| i.1 > 0.0 || i.0 != "Matrix");
                         items.sort_by(|a, b| b.1.total_cmp(&a.1));
                         bar_list(ui, &items, None, &|v| fmt_count(v as u64));
                     });
@@ -579,6 +581,11 @@ impl App {
                     theme::card_frame().show(ui, |ui| {
                         ui.set_width(colw - 30.0);
                         exec_model_panel(ui, &s);
+                    });
+                    ui.add_space(12.0);
+                    theme::card_frame().show(ui, |ui| {
+                        ui.set_width(colw - 30.0);
+                        crate::gpu_profile::roofline_card(ui, &s);
                     });
                     ui.add_space(12.0);
                     theme::card_frame().show(ui, |ui| {
@@ -652,8 +659,19 @@ impl App {
                             d.row_hits as f64 * 100.0 / rows as f64,
                             d.total_latency as f64 / d.reads.max(1) as f64
                         )));
+                        if s.memory_model == "relaxed" {
+                            ui.label(theme::hint(format!(
+                                "Relaxed memory model: {} loads returned stale L1 data.",
+                                fmt_count(s.stale_loads)
+                            )));
+                        }
                     });
                 });
+            });
+            ui.add_space(12.0);
+            theme::card_frame().show(ui, |ui| {
+                ui.set_width(w - 30.0);
+                crate::gpu_profile::pc_profile_card(ui, &s);
             });
         });
     }

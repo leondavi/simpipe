@@ -355,7 +355,24 @@
 
 /* variables for time measurement: */
 
-#ifdef TIME
+#if defined(SIMPIPE_CLOCK)
+
+/* simpipe: nanoseconds of the monotonic clock, which is the simulated time
+   of the configuration a program runs on (any ISA). */
+#include <time.h>
+#undef HZ
+#define HZ 1000000000L
+#define Too_Small_Time 1
+#define CLOCK_TYPE "clock_gettime(CLOCK_MONOTONIC)"
+static inline long simpipe_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+#define Start_Timer() Begin_Time = simpipe_ns()
+#define Stop_Timer()  End_Time   = simpipe_ns()
+
+#elif defined(TIME)
 
 #define CLOCK_TYPE "time()"
 #undef HZ

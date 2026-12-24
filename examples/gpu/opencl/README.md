@@ -88,6 +88,10 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 | `histogram.cl` | `uchar` input and global atomics |
 | `divergence.cl` | divergent if/else with loops; SIMD efficiency and reconvergence |
 
+The [`suite/`](suite/README.md) directory holds a benchmark suite of nine
+larger kernels (BFS, stencil, k-means, histogram, scan, SpMV, n-body, a
+dense layer, Needleman-Wunsch), each verified against a CPU reference.
+
 ## Supported OpenCL C subset
 
 | Feature | Support |
@@ -97,7 +101,8 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 | Arithmetic | integer and float operators, ordered and unordered comparisons (`isnan`, `isordered`, `isunordered`, `islessgreater`), `?:`, bitwise operators, shifts, conversions, `as_T` reinterpretation |
 | Conversions | implicit and `convert_T`, including `_sat` and `_rte/_rtz/_rtp/_rtn` from float to integer |
 | Math | `sqrt`, `rsqrt`, `fabs`, `fmin`, `fmax`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, `floor`, `ceil`, `trunc`, `rint`, `round`, `clamp`, `mix`, `copysign`, `fmod`, plus their `native_` and `half_` variants |
-| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff`, `clz`, `popcount` (also on `char` and `short`); `ctz` is an OpenCL 2.0 built-in that clang does not declare for OpenCL C 1.2, so write `__builtin_ctz` (precompiled SPIR-V may call `ctz` directly) |
+| Integer built-ins | `abs`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `abs_diff`, `clz`, `ctz`, `popcount`, `rotate` (also on `char` and `short`, each one or two SIMT instructions) |
+| Sub-groups | `get_sub_group_size`, `get_max_sub_group_size`, `get_num_sub_groups`, `get_sub_group_id`, `get_sub_group_local_id`, `sub_group_barrier`, `sub_group_broadcast`, `sub_group_any`, `sub_group_all`, `sub_group_reduce_*`, `sub_group_scan_inclusive_*` and `sub_group_scan_exclusive_*` (`add`, `min`, `max`), `sub_group_shuffle`, `_xor`, `_up`, `_down` on `int`, `uint` and `float` (cl_khr_subgroups and the shuffle extensions) |
 | Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
 | Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
 | Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `mem_fence` |
@@ -114,7 +119,7 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
   `__local` memory, or arrays that the compiler can keep in registers.
 - `__constant` program-scope arrays and `__local` pointer kernel arguments.
 - Images, samplers, `printf`, generic address-space pointers (OpenCL 2.0),
-  calls that cannot be inlined, and `rotate`, `add_sat`.
+  calls that cannot be inlined, and `add_sat`.
 
 Approximations to keep in mind:
 

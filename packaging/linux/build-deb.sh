@@ -5,10 +5,12 @@
 #
 # It installs the `simpipe` CLI and the `simpipe-ui` desktop app into
 # /usr/bin, the examples into /usr/share/simpipe/examples, and a desktop
-# entry with icons, so the app appears in the application menu.
+# entry with icons, so the app appears in the application menu, the manual
+# page, shell completions (bash, zsh, fish) and the license notices of the
+# Rust crates the programs are built from.
 #
 # Usage: packaging/linux/build-deb.sh   (from anywhere in the checkout)
-# Needs: cargo, dpkg-dev, pkg-config, libxkbcommon-dev (build only).
+# Needs: cargo, python3, dpkg-dev, pkg-config, libxkbcommon-dev (build only).
 # To build for other systems from any machine with Docker, use
 # packaging/linux/docker-build.sh, which runs this in an Ubuntu 22.04
 # container so the package also installs on older releases.
@@ -48,7 +50,18 @@ for s in 48 128 256 512; do
 done
 install -D -m 0644 packaging/assets/simpipe.svg "$PKG/usr/share/icons/hicolor/scalable/apps/simpipe.svg"
 
+# Completions, manual page and license notices, from the binary just built.
+packaging/extras.sh "$TARGET_DIR/release/simpipe" "$WORK/extras"
+install -D -m 0644 "$WORK/extras/completions/simpipe.bash" "$PKG/usr/share/bash-completion/completions/simpipe"
+install -D -m 0644 "$WORK/extras/completions/_simpipe" "$PKG/usr/share/zsh/vendor-completions/_simpipe"
+install -D -m 0644 "$WORK/extras/completions/simpipe.fish" "$PKG/usr/share/fish/vendor_completions.d/simpipe.fish"
+mkdir -p "$PKG/usr/share/man/man1"
+gzip -9n -c "$WORK/extras/man/simpipe.1" > "$PKG/usr/share/man/man1/simpipe.1.gz"
+chmod 0644 "$PKG/usr/share/man/man1/simpipe.1.gz"
+
 install -m 0644 README.md "$PKG/usr/share/doc/simpipe/README.md"
+gzip -9n -c "$WORK/extras/THIRD-PARTY-LICENSES.txt" > "$PKG/usr/share/doc/simpipe/THIRD-PARTY-LICENSES.txt.gz"
+chmod 0644 "$PKG/usr/share/doc/simpipe/THIRD-PARTY-LICENSES.txt.gz"
 gzip -9n -c CHANGELOG.md > "$PKG/usr/share/doc/simpipe/changelog.gz"
 chmod 0644 "$PKG/usr/share/doc/simpipe/changelog.gz"
 cat > "$PKG/usr/share/doc/simpipe/copyright" <<EOF
@@ -69,6 +82,13 @@ License: various
  The bundled benchmarks (CoreMark, Dhrystone, Embench) keep their own
  licenses; see the license files under
  /usr/share/simpipe/examples/third_party/.
+
+Files: usr/bin/*
+Copyright: their respective authors
+License: various
+ The programs are built from open-source Rust crates (MIT, Apache-2.0 and
+ other permissive licenses). Their license texts are in
+ /usr/share/doc/simpipe/THIRD-PARTY-LICENSES.txt.gz.
 EOF
 
 # Shared-library dependencies of the binaries, plus what the GUI loads at
@@ -110,4 +130,4 @@ EOF
 DEB="$OUT/simpipe_${VERSION}-1_${ARCH}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$PKG" "$DEB" >/dev/null
 echo "built:"
-ls -lh "$DEB" | awk '{print "  " $5 "  " $NF}'
+du -h "$DEB" | sed 's/^/  /'

@@ -20,6 +20,7 @@
     "store_drain_width": 1,
     "int_phys_regs": 180,
     "fp_phys_regs": 160,
+    "vec_phys_regs": 64,
     "mispredict_penalty": 4,
     "decode_redirect_penalty": 2,
     "mem_dep": "store_sets",
@@ -131,6 +132,12 @@
             "latency": 1,
             "pipelined": true,
             "interval": 0
+          },
+          {
+            "class": "prefetch",
+            "latency": 1,
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -193,8 +200,51 @@
             "interval": 0
           }
         ]
+      },
+      {
+        "name": "vec",
+        "count": 1,
+        "ops": [
+          {
+            "class": "vec_alu",
+            "latency": 2,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_mul",
+            "latency": 4,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_fp",
+            "latency": 4,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_perm",
+            "latency": 3,
+            "pipelined": true,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "vecdiv",
+        "count": 1,
+        "ops": [
+          {
+            "class": "vec_div",
+            "latency": 12,
+            "pipelined": false,
+            "interval": 0
+          }
+        ]
       }
-    ]
+    ],
+    "wrong_path": false
   },
   "inorder": {
     "threads": 4,
@@ -318,6 +368,12 @@
             "latency": 1,
             "pipelined": true,
             "interval": 0
+          },
+          {
+            "class": "prefetch",
+            "latency": 1,
+            "pipelined": true,
+            "interval": 0
           }
         ]
       },
@@ -380,6 +436,48 @@
             "interval": 0
           }
         ]
+      },
+      {
+        "name": "vec",
+        "count": 1,
+        "ops": [
+          {
+            "class": "vec_alu",
+            "latency": 2,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_mul",
+            "latency": 4,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_fp",
+            "latency": 4,
+            "pipelined": true,
+            "interval": 0
+          },
+          {
+            "class": "vec_perm",
+            "latency": 3,
+            "pipelined": true,
+            "interval": 0
+          }
+        ]
+      },
+      {
+        "name": "vecdiv",
+        "count": 1,
+        "ops": [
+          {
+            "class": "vec_div",
+            "latency": 12,
+            "pipelined": false,
+            "interval": 0
+          }
+        ]
       }
     ]
   },
@@ -397,7 +495,18 @@
     "tage_table_bits": 10,
     "tage_tag_bits": 10,
     "tage_max_history": 200,
-    "update_at": "commit"
+    "update_at": "commit",
+    "perceptron_tables": 24,
+    "perceptron_table_bits": 11,
+    "perceptron_history": 96,
+    "loop_bits": 6,
+    "sc_tables": 5,
+    "sc_table_bits": 10,
+    "indirect_kind": "table",
+    "ittage_tables": 6,
+    "ittage_table_bits": 9,
+    "ittage_tag_bits": 11,
+    "ittage_max_history": 128
   },
   "mem": {
     "perfect": true,
@@ -415,7 +524,8 @@
         "degree": 1
       },
       "write_miss": "fetch",
-      "prefetch_throttle": true
+      "prefetch_throttle": true,
+      "inclusion": "non_inclusive"
     },
     "l1d": {
       "name": "l1d",
@@ -432,7 +542,8 @@
         "table": 64
       },
       "write_miss": "fetch",
-      "prefetch_throttle": true
+      "prefetch_throttle": true,
+      "inclusion": "non_inclusive"
     },
     "l2": {
       "name": "l2",
@@ -448,7 +559,8 @@
         "degree": 1
       },
       "write_miss": "fetch",
-      "prefetch_throttle": true
+      "prefetch_throttle": true,
+      "inclusion": "non_inclusive"
     },
     "l3": {
       "name": "l3",
@@ -463,21 +575,28 @@
         "kind": "none"
       },
       "write_miss": "fetch",
-      "prefetch_throttle": true
+      "prefetch_throttle": true,
+      "inclusion": "non_inclusive"
     },
     "dram": {
+      "preset": "custom",
+      "clock_ghz": 3.0,
       "t_cas": 42,
       "t_rcd": 42,
       "t_rp": 42,
       "t_ras": 96,
       "t_rrd": 15,
+      "t_rrd_l": 0,
       "t_faw": 90,
       "t_ccd": 8,
+      "t_ccd_l": 0,
       "t_wtr": 22,
+      "t_wtr_l": 0,
       "t_rtw": 22,
       "t_refi": 23400,
       "t_rfc": 1050,
       "banks": 16,
+      "bank_groups": 1,
       "row_bytes": 8192,
       "bytes_per_cycle": 8.0,
       "channels": 1,
@@ -490,7 +609,18 @@
       "page_policy": "timeout",
       "page_timeout": 480
     },
-    "phys_alloc": "identity"
+    "phys_alloc": "identity",
+    "coherence": {
+      "protocol": "mesi",
+      "dir_latency": 20
+    },
+    "noc": {
+      "topology": "none",
+      "l3_slices": 0,
+      "hop_latency": 2,
+      "link_bytes": 32,
+      "mesh_columns": 0
+    }
   },
   "sim": {
     "max_insts": 0,
@@ -510,6 +640,23 @@
       "unit_insts": 10000,
       "detail_warmup_insts": 5000,
       "interval_insts": 1000000
-    }
+    },
+    "multithreaded": false,
+    "thread_quantum": 100000
+  },
+  "gpu": {
+    "preset": "",
+    "set": []
+  },
+  "energy": {
+    "vdd": 0.8,
+    "dynamic_scale": 1.0,
+    "static_scale": 1.0,
+    "overrides": {},
+    "table": ""
+  },
+  "vector": {
+    "vlen": 128,
+    "datapath_bits": 128
   }
 }

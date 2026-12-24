@@ -21,31 +21,32 @@ pub use super::dram::{Dram, DramConfig, DramMapping, DramScheduler, DramStats, P
 use super::guest::FastMap;
 use crate::types::{Addr, Cycle};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Replacement {
-    Lru,
-    /// Tree pseudo-LRU (assoc must be a power of two; falls back to LRU otherwise).
-    Plru,
-    /// Static re-reference interval prediction (2-bit RRPV).
-    Srrip,
-    Random,
-}
+pub use super::prefetch::Prefetcher;
+use super::prefetch::{self, PrefetchPolicy, Throttle};
+pub use super::replacement::Replacement;
+use super::replacement::{self as policy, Geometry, LineAccess, ReplacementPolicy};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum Prefetcher {
-    None,
-    /// Tagged next-line prefetcher: prefetch the next `degree` lines on a
-    /// demand miss or on the first demand hit to a prefetched line.
-    NextLine {
-        degree: u32,
-    },
-    /// PC-indexed stride prefetcher.
-    Stride {
-        degree: u32,
-        table: u32,
-    },
+/// How a cache level relates to the levels above it (the caches whose
+/// misses it serves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Inclusion {
+    /// Neither inclusive nor exclusive: lines are filled at every level on
+    /// the way up and each level replaces its own lines independently.
+    #[default]
+    NonInclusive,
+    /// Every line of the levels above is also here: replacing a line here
+    /// invalidates it above (back-invalidation; a dirty copy above is
+    /// written back with it).
+    Inclusive,
+    /// No line of the levels above is here: a miss above that hits here
+    /// moves the line up, a miss above that misses here is filled above
+    /// only, and lines replaced above (clean or dirty) are put here, so the
+    /// levels hold distinct lines (a victim cache). The level's prefetcher
+    /// trains on the misses from above and fills this level; its
+    /// replacement policy learns from those misses and inserts the victims
+    /// (PC-based policies see the PC that first brought each line in).
+    Exclusive,
 }
 
 /// What a cache does on a write miss.
@@ -83,6 +84,8 @@ pub struct CacheConfig {
     /// 25% useful it issues on every 4th, then every 16th trigger, and above
     /// 50% it steps back up.
     pub prefetch_throttle: bool,
+    /// Relation to the levels above (L2 and L3 only).
+    pub inclusion: Inclusion,
 }
 
 impl Default for CacheConfig {
@@ -99,6 +102,7 @@ impl Default for CacheConfig {
             prefetcher: Prefetcher::None,
             write_miss: WriteMiss::Fetch,
             prefetch_throttle: true,
+            inclusion: Inclusion::NonInclusive,
         }
     }
 }
@@ -145,6 +149,14 @@ pub struct CacheStats {
     /// by `cycles x mshrs` it is the mean MSHR utilization.
     #[serde(default)]
     pub mshr_busy_cycles: u64,
+    /// Lines of upper levels invalidated because this inclusive level
+    /// replaced them.
+    #[serde(default)]
+    pub back_invalidations: u64,
+    /// Clean lines replaced by an upper level and put here (exclusive
+    /// levels; dirty ones arrive as write-backs and are counted in `writes`).
+    #[serde(default)]
+    pub victim_fills: u64,
 }
 
 impl CacheStats {
@@ -162,13 +174,24 @@ const INVALID: u64 = u64::MAX;
 #[derive(Clone, Copy)]
 struct Line {
     tag: u64,
-    stamp: u32,
-    rrpv: u8,
+    /// Low bits of the PC of the request that brought the line into the
+    /// hierarchy (0: unknown), handed on with the line when it moves to an
+    /// exclusive level so PC-based policies can learn there.
+    pc: u32,
     dirty: bool,
     prefetched: bool,
 }
 
-const EMPTY_LINE: Line = Line { tag: INVALID, stamp: 0, rrpv: 3, dirty: false, prefetched: false };
+const EMPTY_LINE: Line = Line { tag: INVALID, pc: 0, dirty: false, prefetched: false };
+
+/// A valid line a fill replaced.
+#[derive(Clone, Copy)]
+struct Victim {
+    line: u64,
+    dirty: bool,
+    /// The PC that brought it in ([`Line::pc`]).
+    pc: Addr,
+}
 
 #[derive(Clone, Copy)]
 struct MshrEntry {
@@ -181,9 +204,6 @@ struct MshrEntry {
     prefetch: bool,
 }
 
-/// Prefetches per throttle window.
-const PF_WINDOW: u32 = 256;
-
 /// Prefetches that may wait for a free MSHR at once (the prefetch queue);
 /// further prefetches are dropped while it is full.
 const PREFETCH_QUEUE: usize = 8;
@@ -195,9 +215,8 @@ pub struct Cache {
     ways: usize,
     line_shift: u32,
     lines: Vec<Line>,
-    plru: Vec<u64>,
-    clock: u32,
-    rng: u64,
+    /// Replacement policy (owns its per-line state).
+    policy: Box<dyn ReplacementPolicy>,
     /// In-flight misses, indexed by line; each line's entries in allocation
     /// order. Entries live until their data arrives.
     mshr: FastMap<u64, Vec<MshrEntry>>,
@@ -211,17 +230,17 @@ pub struct Cache {
     mshr_seq: u64,
     /// Port reservations per cycle.
     ports: Calendar,
-    stride_table: Vec<(u64, u64, i64, u8)>, // (pc tag, last addr, stride, confidence)
-    /// Prefetch throttle: prefetches issued and used in the current window,
-    /// the aggressiveness level (2 = every trigger, 1 = every 4th, 0 = every
-    /// 16th) and a trigger counter.
-    pf_issued: u32,
-    pf_used: u32,
-    pf_level: u8,
-    pf_tick: u32,
+    /// Prefetcher (None: no prefetching), its accuracy feedback and a
+    /// buffer for the addresses it proposes.
+    prefetcher: Option<Box<dyn PrefetchPolicy>>,
+    throttle: Throttle,
+    pf_out: Vec<Addr>,
     pub stats: CacheStats,
     /// Index of the next level in the hierarchy (None => DRAM).
     pub next: Option<usize>,
+    /// Slice of a sliced level (see `mem::xbar`): `(slices, interleave in
+    /// lines)`; the set index skips the slice-select digits.
+    slicing: Option<(u64, u64)>,
 }
 
 impl Cache {
@@ -231,33 +250,41 @@ impl Cache {
         let ways = cfg.assoc.max(1) as usize;
         // Exact set count (non-power-of-two sizes are indexed by modulo).
         let sets = (total / line / ways).max(1);
-        let stride_entries = match cfg.prefetcher {
-            Prefetcher::Stride { table, .. } => table.max(1) as usize,
-            _ => 0,
-        };
+        let g = Geometry { sets, ways, line_bytes: line as u32 };
+        let prefetcher = prefetch::build(&cfg.prefetcher, &g)
+            .unwrap_or_else(|e| panic!("{}: {e} (validate the configuration first)", cfg.name));
         Cache {
             sets,
             ways,
             line_shift: line.trailing_zeros(),
             lines: vec![EMPTY_LINE; sets * ways],
-            plru: vec![0; sets],
-            clock: 0,
-            rng: 0x2545_F491_4F6C_DD1D,
+            policy: policy::build(cfg.replacement.name(), &g),
             mshr: FastMap::default(),
             mshr_n: 0,
             mshr_by_ready: BTreeSet::new(),
             mshr_allocs: BTreeMap::new(),
             mshr_seq: 0,
             ports: Calendar::new(cfg.ports),
-            stride_table: vec![(INVALID, 0, 0, 0); stride_entries],
-            pf_issued: 0,
-            pf_used: 0,
-            pf_level: 2,
-            pf_tick: 0,
+            prefetcher,
+            throttle: Throttle::new(cfg.prefetch_throttle),
+            pf_out: Vec::new(),
             stats: CacheStats::default(),
             next,
+            slicing: None,
             cfg,
         }
+    }
+
+    /// Index sets by `line / d`: for a slice of a cache interleaved over `d`
+    /// slices by line address, so that the slice uses all of its sets.
+    pub fn set_index_divisor(&mut self, d: u64) {
+        self.set_slicing(d, 1);
+    }
+
+    /// Make this cache one of `slices` address-interleaved slices of a
+    /// level, `interleave` lines per slice in turn (see `mem::xbar`).
+    pub(crate) fn set_slicing(&mut self, slices: u64, interleave: u64) {
+        self.slicing = (slices > 1).then_some((slices, interleave.max(1)));
     }
 
     #[inline]
@@ -273,6 +300,10 @@ impl Cache {
 
     #[inline]
     fn set_of(&self, line: u64) -> usize {
+        let line = match self.slicing {
+            Some((n, il)) => line / (il * n) * il + line % il,
+            None => line,
+        };
         if self.sets.is_power_of_two() {
             (line as usize) & (self.sets - 1)
         } else {
@@ -286,93 +317,39 @@ impl Cache {
         (base..base + self.ways).find(|&i| self.lines[i].tag == line)
     }
 
-    fn touch(&mut self, idx: usize) {
-        self.clock = self.clock.wrapping_add(1);
-        let set = idx / self.ways;
-        let way = idx % self.ways;
-        let l = &mut self.lines[idx];
-        l.stamp = self.clock;
-        l.rrpv = 0;
-        if self.ways.is_power_of_two() && self.ways <= 64 {
-            // Tree-PLRU: set bits along the path to point away from `way`.
-            let mut node = 1usize;
-            let levels = self.ways.trailing_zeros();
-            let bits = &mut self.plru[set];
-            for lvl in (0..levels).rev() {
-                let dir = (way >> lvl) & 1;
-                if dir == 0 {
-                    *bits |= 1 << node;
-                } else {
-                    *bits &= !(1 << node);
-                }
-                node = node * 2 + dir;
-            }
-        }
+    /// A demand hit on line `idx`: promote it.
+    #[inline]
+    fn touch(&mut self, idx: usize, pc: Addr) {
+        let a = LineAccess { line: self.lines[idx].tag, pc, prefetch: false, writeback: false };
+        self.policy.on_hit(idx / self.ways, idx % self.ways, &a);
     }
 
-    fn victim(&mut self, set: usize) -> usize {
+    /// Install a line, returning the line it replaced (address and dirty
+    /// bit), if a valid one.
+    fn install(&mut self, a: &LineAccess, dirty: bool) -> Option<Victim> {
+        let set = self.set_of(a.line);
         let base = set * self.ways;
-        if let Some(i) = (base..base + self.ways).find(|&i| self.lines[i].tag == INVALID) {
-            return i;
-        }
-        match self.cfg.replacement {
-            Replacement::Lru => {
-                (base..base + self.ways).max_by_key(|&i| self.clock.wrapping_sub(self.lines[i].stamp)).unwrap()
+        let way = match (0..self.ways).find(|&w| self.lines[base + w].tag == INVALID) {
+            Some(w) => w,
+            None => {
+                let w = self.policy.victim(set, a);
+                self.policy.on_evict(set, w);
+                w
             }
-            Replacement::Plru if self.ways.is_power_of_two() && self.ways <= 64 => {
-                let bits = self.plru[set];
-                let mut node = 1usize;
-                let mut way = 0usize;
-                for _ in 0..self.ways.trailing_zeros() {
-                    let dir = ((bits >> node) & 1) as usize;
-                    way = way * 2 + dir;
-                    node = node * 2 + dir;
-                }
-                base + way
-            }
-            Replacement::Plru => {
-                (base..base + self.ways).max_by_key(|&i| self.clock.wrapping_sub(self.lines[i].stamp)).unwrap()
-            }
-            Replacement::Srrip => loop {
-                if let Some(i) = (base..base + self.ways).find(|&i| self.lines[i].rrpv >= 3) {
-                    break i;
-                }
-                for i in base..base + self.ways {
-                    self.lines[i].rrpv += 1;
-                }
-            },
-            Replacement::Random => {
-                self.rng ^= self.rng << 13;
-                self.rng ^= self.rng >> 7;
-                self.rng ^= self.rng << 17;
-                base + (self.rng as usize) % self.ways
-            }
-        }
+        };
+        let old = self.lines[base + way];
+        self.lines[base + way] = Line { tag: a.line, pc: a.pc as u32, dirty, prefetched: a.prefetch };
+        self.policy.on_fill(set, way, a);
+        (old.tag != INVALID).then_some(Victim { line: old.tag, dirty: old.dirty, pc: old.pc as Addr })
     }
 
-    /// Install a line, returning the evicted dirty line address (if any).
-    fn install(&mut self, line: u64, dirty: bool, prefetched: bool) -> Option<u64> {
-        let set = self.set_of(line);
-        let v = self.victim(set);
-        let old = self.lines[v];
-        self.lines[v] = Line { tag: line, stamp: 0, rrpv: 2, dirty, prefetched };
-        if prefetched {
-            // Prefetched lines are inserted with low priority.
-            self.clock = self.clock.wrapping_add(1);
-            self.lines[v].stamp = self.clock.wrapping_sub(1 << 20);
-            self.lines[v].rrpv = 3;
-            if self.ways.is_power_of_two() && self.ways <= 64 {
-                // Leave the PLRU tree pointing at this way.
-            }
-        } else {
-            self.touch(v);
-            self.lines[v].rrpv = 2;
-        }
-        if old.tag != INVALID && old.dirty {
-            Some(old.tag)
-        } else {
-            None
-        }
+    /// Remove `line` if present; returns whether it was there and dirty.
+    fn invalidate(&mut self, line: u64) -> Option<bool> {
+        let i = self.find(line)?;
+        let dirty = self.lines[i].dirty;
+        self.policy.on_evict(i / self.ways, i % self.ways);
+        self.lines[i] = EMPTY_LINE;
+        Some(dirty)
     }
 
     /// Reserve a port at or after `now`; returns the cycle the access starts.
@@ -468,32 +445,8 @@ impl Cache {
             if self.lines[i].prefetched {
                 self.lines[i].prefetched = false;
                 self.stats.upper_prefetch_hits += 1;
-                self.pf_used += 1;
+                self.throttle.used();
             }
-        }
-    }
-
-    /// End of a throttle window: adjust the aggressiveness by the accuracy.
-    fn throttle_update(&mut self) {
-        let acc = self.pf_used as f64 / self.pf_issued.max(1) as f64;
-        if acc < 0.25 {
-            self.pf_level = self.pf_level.saturating_sub(1);
-        } else if acc > 0.5 {
-            self.pf_level = (self.pf_level + 1).min(2);
-        }
-        (self.pf_issued, self.pf_used) = (0, 0);
-    }
-
-    /// Whether a prefetch trigger issues under the throttle.
-    fn throttle_allows(&mut self) -> bool {
-        if !self.cfg.prefetch_throttle {
-            return true;
-        }
-        self.pf_tick = self.pf_tick.wrapping_add(1);
-        match self.pf_level {
-            2 => true,
-            1 => self.pf_tick.is_multiple_of(4),
-            _ => self.pf_tick.is_multiple_of(16),
         }
     }
 
@@ -508,13 +461,47 @@ impl Cache {
         self.find(self.line_addr(a)).is_some()
     }
 
+    /// Whether the line holding `a` is dirty (`None`: not present).
+    pub fn is_dirty(&self, a: Addr) -> Option<bool> {
+        self.find(self.line_addr(a)).map(|i| self.lines[i].dirty)
+    }
+
+    /// Drop the line holding `a` (a coherence invalidation). Returns whether
+    /// it was dirty (`None`: not present). A miss on the line still in
+    /// flight keeps its MSHR until its data arrives, but later accesses no
+    /// longer merge into it: they miss and request the line again.
+    pub fn invalidate_addr(&mut self, a: Addr) -> Option<bool> {
+        let line = self.line_addr(a);
+        self.mshr.remove(&line);
+        self.invalidate(line)
+    }
+
+    /// Mark the line holding `a` clean (its data was written back).
+    pub fn clean(&mut self, a: Addr) {
+        if let Some(i) = self.find(self.line_addr(a)) {
+            self.lines[i].dirty = false;
+        }
+    }
+
     pub fn reset_stats(&mut self) {
         self.stats = CacheStats::default();
     }
 
     pub fn flush(&mut self) {
-        self.lines.fill(EMPTY_LINE);
+        self.drop_all_lines();
         self.mshr_clear();
+    }
+
+    /// Empty every line, telling the replacement policy about each valid
+    /// one that leaves (policies that learn from evictions, such as SHiP,
+    /// train on them as on any other eviction).
+    fn drop_all_lines(&mut self) {
+        for (i, l) in self.lines.iter().enumerate() {
+            if l.tag != INVALID {
+                self.policy.on_evict(i / self.ways, i % self.ways);
+            }
+        }
+        self.lines.fill(EMPTY_LINE);
     }
 }
 
@@ -556,8 +543,25 @@ pub struct MemSystem {
     pub caches: Vec<Cache>,
     pub dram: Dram,
     /// No request will arrive before this cycle (see [`MemSystem::advance`]).
-    floor: Cycle,
+    pub(super) floor: Cycle,
     phys: PhysAlloc,
+    /// Coherence, L3 slices and interconnect of a multi-core system (see
+    /// [`super::coherence`]); `None`: a plain tree of caches.
+    pub uncore: Option<Box<super::coherence::Uncore>>,
+    /// Crossbar in front of a sliced level, if any (see [`MemSystem::set_crossbar`]).
+    pub xbar: Option<Box<super::xbar::Crossbar>>,
+    /// Demand misses of every cache level together (each demand access
+    /// misses at most once per level): the difference across one access is
+    /// how many levels it missed, whichever slice or path served it.
+    pub demand_misses: u64,
+    /// The caches whose misses each cache serves (its upper levels).
+    pub(super) uppers: Vec<Vec<usize>>,
+    /// Set when an exclusive level hands a dirty line up to the requester
+    /// (read by the requester right after the request returns).
+    moved_dirty: bool,
+    /// The slices of a sliced L3 (interleaved by line address; see
+    /// [`super::coherence`]): a slice's prefetches go to their home slice.
+    pub(super) l3_slices: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -569,7 +573,18 @@ pub enum AccessKind {
 
 impl MemSystem {
     pub fn new(dram: DramConfig) -> Self {
-        MemSystem { caches: Vec::new(), dram: Dram::new(dram), floor: 0, phys: PhysAlloc::Identity }
+        MemSystem {
+            caches: Vec::new(),
+            dram: Dram::new(dram),
+            floor: 0,
+            phys: PhysAlloc::Identity,
+            uppers: Vec::new(),
+            moved_dirty: false,
+            l3_slices: Vec::new(),
+            uncore: None,
+            xbar: None,
+            demand_misses: 0,
+        }
     }
 
     /// Choose how [`MemSystem::access`] places addresses in physical memory.
@@ -597,17 +612,46 @@ impl MemSystem {
         self.dram.floor = self.floor;
     }
 
+    /// The cycle no request arrives before (see [`MemSystem::advance`]).
+    pub(crate) fn floor(&self) -> Cycle {
+        self.floor
+    }
+
     /// Add a cache whose misses go to `next` (None => DRAM). Returns its index.
     pub fn add_cache(&mut self, cfg: CacheConfig, next: Option<usize>) -> usize {
         self.caches.push(Cache::new(cfg, next));
-        self.caches.len() - 1
+        self.uppers.push(Vec::new());
+        let n = self.caches.len() - 1;
+        if let Some(up) = next.and_then(|x| self.uppers.get_mut(x)) {
+            up.push(n);
+        }
+        n
     }
 
     /// Perform a timed access starting at cache `node`. Returns the cycle at
     /// which the requested data is available to the requester.
     pub fn access(&mut self, node: usize, addr: Addr, kind: AccessKind, pc: Addr, now: Cycle) -> Cycle {
         let addr = self.phys_addr(addr);
-        self.access_inner(node, addr, kind, pc, now, false, false)
+        let t = if self.uncore.is_some() {
+            self.access_coherent(node, addr, kind, pc, now, false)
+        } else {
+            self.access_inner(node, addr, kind, pc, now, false, false)
+        };
+        self.moved_dirty = false;
+        t
+    }
+
+    /// A read that also obtains ownership of the line (the read of an
+    /// atomic read-modify-write). Without coherence it is a plain read.
+    pub fn access_exclusive(&mut self, node: usize, addr: Addr, pc: Addr, now: Cycle) -> Cycle {
+        let addr = self.phys_addr(addr);
+        let t = if self.uncore.is_some() {
+            self.access_coherent(node, addr, AccessKind::Read, pc, now, true)
+        } else {
+            self.access_inner(node, addr, AccessKind::Read, pc, now, false, false)
+        };
+        self.moved_dirty = false;
+        t
     }
 
     /// One access at one level. `is_prefetch` marks this level's own
@@ -616,7 +660,7 @@ impl MemSystem {
     /// uses a port but is not a demand access: it is counted separately, does
     /// not promote the line and does not train this level's prefetcher.
     #[allow(clippy::too_many_arguments)]
-    fn access_inner(
+    pub(super) fn access_inner(
         &mut self,
         node: usize,
         addr: Addr,
@@ -628,6 +672,9 @@ impl MemSystem {
     ) -> Cycle {
         let write = kind == AccessKind::Write;
         let demand = !is_prefetch && !upper_prefetch;
+        // An exclusive level serving an upper level: the line moves up.
+        let moves_up =
+            !is_prefetch && self.caches[node].cfg.inclusion == Inclusion::Exclusive && !self.uppers[node].is_empty();
         let floor = self.floor;
         let c = &mut self.caches[node];
         let line = c.line_addr(addr);
@@ -650,12 +697,13 @@ impl MemSystem {
             if demand {
                 c.stats.misses += 1;
                 c.stats.mshr_merges += 1;
+                self.demand_misses += 1;
                 if let Some(i) = c.find(line) {
                     if c.lines[i].prefetched {
                         c.stats.useful_prefetches += 1;
                         c.stats.late_prefetches += 1;
                         c.lines[i].prefetched = false;
-                        c.pf_used += 1;
+                        c.throttle.used();
                         trigger = true;
                     }
                     if write {
@@ -665,10 +713,15 @@ impl MemSystem {
             } else if upper_prefetch {
                 c.upper_prefetch_hit(line);
             }
+            // The line moves up; its dirty bit travels with the reply (kept
+            // apart from this level's own prefetches, which use the same
+            // channel).
+            let handed = moves_up && self.caches[node].invalidate(line).unwrap_or(false);
             let done = ready.max(start + hit_lat);
             if trigger {
                 self.maybe_prefetch(node, addr, pc, now, true);
             }
+            self.moved_dirty = handed;
             return done;
         }
         if let Some(i) = c.find(line) {
@@ -681,17 +734,19 @@ impl MemSystem {
                 if c.lines[i].prefetched {
                     c.stats.useful_prefetches += 1;
                     c.lines[i].prefetched = false;
-                    c.pf_used += 1;
+                    c.throttle.used();
                     trigger = true;
                 }
-                c.touch(i);
+                c.touch(i, pc);
                 if write {
                     c.lines[i].dirty = true;
                 }
             }
+            let handed = moves_up && self.caches[node].invalidate(line).unwrap_or(false);
             if demand {
                 self.maybe_prefetch(node, addr, pc, now, trigger);
             }
+            self.moved_dirty = handed;
             return start + hit_lat;
         }
         // ---------------- miss
@@ -706,26 +761,27 @@ impl MemSystem {
                 return start;
             }
             c.stats.prefetches += 1;
-            c.pf_issued += 1;
-            if c.pf_issued >= PF_WINDOW {
-                c.throttle_update();
-            }
+            c.throttle.issued();
         } else if demand {
             c.stats.misses += 1;
+            self.demand_misses += 1;
         } else {
             c.stats.prefetch_request_misses += 1;
+        }
+        let fill = LineAccess { line, pc, prefetch: is_prefetch, writeback: false };
+        if demand {
+            let set = c.set_of(line);
+            c.policy.on_miss(set, &fill);
         }
         if write && !is_prefetch && c.cfg.write_miss != WriteMiss::Fetch {
             // No fetch: either allocate dirty (write-validate) or forward.
             let done = start + hit_lat;
             if c.cfg.write_miss == WriteMiss::Validate {
-                if let Some(v) = c.install(line, true, false) {
-                    c.stats.writebacks += 1;
-                    let vaddr = v << c.line_shift;
-                    self.writeback_to(next, vaddr, line_bytes, done);
+                if let Some(v) = c.install(&fill, true) {
+                    self.evicted(node, v, done);
                 }
             } else {
-                self.writeback_to(next, line_base, line_bytes, done);
+                self.writeback_to(node, next, line_base, line_bytes, done);
             }
             self.maybe_prefetch(node, addr, pc, now, false);
             return done;
@@ -735,18 +791,27 @@ impl MemSystem {
             c.stats.mshr_stall_cycles += slot - start;
         }
         let req_time = slot + hit_lat;
-        let ready = match next {
-            Some(n) => {
-                self.access_inner(n, line_base, AccessKind::Read, pc, req_time, false, is_prefetch || upper_prefetch)
-            }
-            None => self.dram.access(line_base, line_bytes, false, req_time),
-        };
+        let ready = self.fetch_line(node, next, line_base, line_bytes, pc, req_time, is_prefetch || upper_prefetch);
+        // A dirty line handed up by an exclusive level below.
+        let dirty_below = std::mem::take(&mut self.moved_dirty);
         let c = &mut self.caches[node];
         c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch });
-        if let Some(v) = c.install(line, write, is_prefetch) {
-            c.stats.writebacks += 1;
-            let vaddr = v << c.line_shift;
-            self.writeback_to(next, vaddr, line_bytes, req_time);
+        if let Some(pf) = c.prefetcher.as_mut() {
+            pf.on_fill(line, ready, is_prefetch);
+        }
+        if moves_up {
+            // Filled above only; the dirty data travels on to the requester.
+            // The miss still trains this level's prefetcher, whose
+            // prefetches fill this level, where the next upper miss finds
+            // them and takes them up.
+            if demand {
+                self.maybe_prefetch(node, addr, pc, now, true);
+            }
+            self.moved_dirty = dirty_below;
+            return ready;
+        }
+        if let Some(v) = c.install(&fill, write || dirty_below) {
+            self.evicted(node, v, req_time);
         }
         if demand {
             self.maybe_prefetch(node, addr, pc, now, true);
@@ -754,16 +819,79 @@ impl MemSystem {
         ready
     }
 
-    fn writeback_to(&mut self, next: Option<usize>, addr: Addr, bytes: u32, now: Cycle) {
+    /// Cache `node` replaced line `victim` (`dirty` if modified) at `now`:
+    /// an inclusive cache invalidates its copies above, then the line goes
+    /// down: to an exclusive next level always, else only when dirty.
+    fn evicted(&mut self, node: usize, v: Victim, now: Cycle) {
+        let mut dirty = v.dirty;
+        let c = &self.caches[node];
+        let (next, shift, lb) = (c.next, c.line_shift, c.line_bytes());
+        let addr = v.line << shift;
+        if c.cfg.inclusion == Inclusion::Inclusive {
+            dirty |= self.back_invalidate(node, addr, lb);
+        }
+        if dirty {
+            self.caches[node].stats.writebacks += 1;
+            self.writeback_to(node, next, addr, lb, now);
+        } else if let Some(n) = next.filter(|&n| self.caches[n].cfg.inclusion == Inclusion::Exclusive) {
+            if self.uncore.is_none() || !self.victim_fill_shared(node, n, addr, v.pc, now) {
+                self.victim_fill(n, addr, v.pc, now);
+            }
+        }
+    }
+
+    /// Invalidate the bytes `[addr, addr + bytes)` in every cache above
+    /// `node`, counting each line removed; returns whether one was dirty.
+    fn back_invalidate(&mut self, node: usize, addr: Addr, bytes: u32) -> bool {
+        let (mut dirty, mut removed) = (false, 0);
+        let mut stack = self.uppers[node].clone();
+        while let Some(u) = stack.pop() {
+            stack.extend_from_slice(&self.uppers[u]);
+            let c = &mut self.caches[u];
+            let step = c.line_bytes() as u64;
+            let mut a = addr & !(step - 1);
+            while a < addr + bytes as u64 {
+                if let Some(d) = c.invalidate(c.line_addr(a)) {
+                    dirty |= d;
+                    removed += 1;
+                }
+                a += step;
+            }
+        }
+        self.caches[node].stats.back_invalidations += removed;
+        dirty
+    }
+
+    /// A clean line replaced by an upper level is put into the exclusive
+    /// cache `node` (uses a port, off the critical path). `pc` is the PC
+    /// that first brought the line in (0 if unknown).
+    pub(super) fn victim_fill(&mut self, node: usize, addr: Addr, pc: Addr, now: Cycle) {
+        let c = &mut self.caches[node];
+        let start = c.reserve_port(now, self.floor);
+        let line = c.line_addr(addr);
+        if c.find(line).is_some() {
+            return;
+        }
+        c.stats.victim_fills += 1;
+        if let Some(v) = c.install(&LineAccess { line, pc, prefetch: false, writeback: true }, false) {
+            self.evicted(node, v, start);
+        }
+    }
+
+    /// Write a dirty line evicted from `from` back to `next` (None: DRAM).
+    fn writeback_to(&mut self, from: usize, next: Option<usize>, addr: Addr, bytes: u32, now: Cycle) {
+        if self.uncore.is_some() && self.writeback_shared(from, next, addr, bytes, now) {
+            return;
+        }
         match next {
-            Some(n) => self.writeback(n, addr, now),
+            Some(n) => self.writeback_via(from, n, addr, bytes, now),
             None => self.dram.write(addr, bytes, now),
         }
     }
 
     /// Write back a dirty line into `node` (posted; uses a port, off the
     /// critical path).
-    fn writeback(&mut self, node: usize, addr: Addr, now: Cycle) {
+    pub(super) fn writeback(&mut self, node: usize, addr: Addr, now: Cycle) {
         let c = &mut self.caches[node];
         let start = c.reserve_port(now, self.floor);
         c.stats.writes += 1;
@@ -780,70 +908,77 @@ impl MemSystem {
         c.stats.misses += 1;
         c.stats.writeback_misses += 1;
         // Write-backs of whole lines never need a fetch.
-        let next = c.next;
-        let lb = c.line_bytes();
-        if let Some(v) = c.install(line, true, false) {
-            c.stats.writebacks += 1;
-            let vaddr = v << c.line_shift;
-            self.writeback_to(next, vaddr, lb, start);
+        if let Some(v) = c.install(&LineAccess { line, pc: 0, prefetch: false, writeback: true }, true) {
+            self.evicted(node, v, start);
         }
     }
 
     /// Train the prefetcher of `node` on a demand access and issue prefetches.
     /// `miss_or_tag` is true on a demand miss or a first hit to a prefetched line.
     fn maybe_prefetch(&mut self, node: usize, addr: Addr, pc: Addr, now: Cycle, miss_or_tag: bool) {
-        let pf = self.caches[node].cfg.prefetcher;
-        match pf {
-            Prefetcher::None => {}
-            Prefetcher::NextLine { degree } => {
-                if !miss_or_tag || !self.caches[node].throttle_allows() {
-                    return;
-                }
-                let c = &self.caches[node];
-                let line = c.line_addr(addr);
-                let lb = c.line_bytes() as u64;
-                for d in 1..=degree as u64 {
-                    let pa = (line + d) * lb;
-                    if !self.caches[node].contains(pa) {
-                        self.access_inner(node, pa, AccessKind::Read, pc, now, true, false);
-                    }
-                }
-            }
-            Prefetcher::Stride { degree, .. } => {
-                let c = &mut self.caches[node];
-                let n = c.stride_table.len();
-                if n == 0 {
-                    return;
-                }
-                let idx = ((pc >> 2) as usize) % n;
-                let e = &mut c.stride_table[idx];
-                let mut targets = [0u64; 8];
-                let mut nt = 0;
-                if e.0 == pc {
-                    let stride = addr as i64 - e.1 as i64;
-                    if stride != 0 && stride == e.2 {
-                        e.3 = (e.3 + 1).min(3);
-                    } else {
-                        e.3 = e.3.saturating_sub(1);
-                        e.2 = stride;
-                    }
-                    e.1 = addr;
-                    if e.3 >= 2 {
-                        for d in 1..=(degree.min(8) as i64) {
-                            targets[nt] = (addr as i64 + e.2 * d) as u64;
-                            nt += 1;
-                        }
-                    }
-                } else {
-                    *e = (pc, addr, 0, 0);
-                }
-                for &t in &targets[..nt] {
-                    if !self.caches[node].contains(t) {
-                        self.access_inner(node, t, AccessKind::Read, pc, now, true, false);
-                    }
-                }
+        let c = &mut self.caches[node];
+        let Some(pf) = c.prefetcher.as_mut() else {
+            return;
+        };
+        let mut out = std::mem::take(&mut c.pf_out);
+        out.clear();
+        let a =
+            prefetch::Access { addr, line: addr >> c.line_shift, pc, now, miss_or_tag, line_bytes: 1 << c.line_shift };
+        pf.on_access(&a, &mut c.throttle, &mut out);
+        let shift = c.line_shift;
+        for &t in &out {
+            // A slice of a sliced L3 prefetches into the line's home slice.
+            let home = match self.l3_slices.len() {
+                n if n > 1 && self.l3_slices.contains(&node) => self.l3_slices[((t >> shift) % n as u64) as usize],
+                _ => node,
+            };
+            if !self.caches[home].contains(t) {
+                self.access_inner(home, t, AccessKind::Read, pc, now, true, false);
             }
         }
+        self.caches[node].pf_out = out;
+    }
+
+    /// Write every dirty line of cache `node` back to its next level (or to
+    /// DRAM) at `now`. The lines stay valid and become clean. Returns the
+    /// number of lines written back.
+    pub fn write_back_dirty(&mut self, node: usize, now: Cycle) -> u64 {
+        let c = &mut self.caches[node];
+        let (next, lb, shift) = (c.next, c.line_bytes(), c.line_shift);
+        let mut addrs: Vec<Addr> = Vec::new();
+        for l in c.lines.iter_mut().filter(|l| l.tag != INVALID && l.dirty) {
+            l.dirty = false;
+            addrs.push(l.tag << shift);
+        }
+        c.stats.writebacks += addrs.len() as u64;
+        // Address order: the DRAM sees the lines of a row together.
+        addrs.sort_unstable();
+        for &a in &addrs {
+            self.writeback_to(node, next, a, lb, now);
+        }
+        addrs.len() as u64
+    }
+
+    /// Mark the line of cache `node` holding `addr` dirty, if it is
+    /// present (the write half of a read-modify-write performed in that
+    /// cache, such as a GPU atomic at the L2). Returns whether it was.
+    pub fn mark_dirty(&mut self, node: usize, addr: Addr) -> bool {
+        let addr = self.phys_addr(addr);
+        let c = &mut self.caches[node];
+        match c.find(c.line_addr(addr)) {
+            Some(i) => {
+                c.lines[i].dirty = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Invalidate every line of cache `node` (its contents only: misses in
+    /// flight keep their MSHRs). Dirty lines are dropped, so this is meant
+    /// for write-through caches.
+    pub fn invalidate_all(&mut self, node: usize) {
+        self.caches[node].drop_all_lines();
     }
 
     pub fn reset_stats(&mut self) {
@@ -851,6 +986,12 @@ impl MemSystem {
             c.reset_stats();
         }
         self.dram.stats = DramStats::default();
+        if let Some(u) = self.uncore.as_mut() {
+            u.reset_stats();
+        }
+        if let Some(x) = &mut self.xbar {
+            x.reset_stats();
+        }
     }
 
     /// Clear all timing state (MSHRs, ports, DRAM banks) but keep contents.
@@ -861,8 +1002,14 @@ impl MemSystem {
             c.ports = Calendar::new(c.cfg.ports);
         }
         self.dram.reset_timing();
+        if let Some(x) = &mut self.xbar {
+            x.reset_timing();
+        }
         self.floor = 0;
         self.dram.floor = 0;
+        if let Some(u) = self.uncore.as_mut() {
+            u.reset_timing();
+        }
     }
 }
 
@@ -1028,7 +1175,14 @@ mod tests {
         let mut m = MemSystem::new(DramConfig::default());
         let pf = Prefetcher::NextLine { degree: 1 };
         let l3 = m.add_cache(
-            CacheConfig { name: "l3".into(), size_kb: 512, assoc: 16, mshrs: 64, prefetcher: pf, ..Default::default() },
+            CacheConfig {
+                name: "l3".into(),
+                size_kb: 512,
+                assoc: 16,
+                mshrs: 64,
+                prefetcher: pf.clone(),
+                ..Default::default()
+            },
             None,
         );
         let l2 = m.add_cache(
@@ -1229,6 +1383,421 @@ mod tests {
         let s2 = &m.caches[l2].stats;
         assert!(s2.upper_prefetch_hits > 0, "{s2:?}");
         assert!(s2.useful_prefetches + s2.upper_prefetch_hits <= s2.prefetches);
+    }
+
+    /// A loop over 1.5x the capacity of a cache: LRU misses on every
+    /// access, DRRIP keeps part of the loop resident.
+    #[test]
+    fn drrip_beats_lru_on_a_loop_larger_than_the_cache() {
+        let run = |replacement: Replacement| {
+            let mut m = MemSystem::new(DramConfig::default());
+            let c =
+                m.add_cache(CacheConfig { size_kb: 64, assoc: 16, replacement, mshrs: 64, ..Default::default() }, None);
+            let lines = 64 * 1024 / 64 * 3 / 2;
+            let mut t = 0;
+            for _ in 0..30 {
+                for l in 0..lines {
+                    t = m.access(c, l * 64, AccessKind::Read, 0x400, t) + 1;
+                }
+            }
+            m.caches[c].stats.clone()
+        };
+        let (lru, drrip) = (run(Replacement::Lru), run(Replacement::Drrip));
+        assert_eq!(lru.hits, 0);
+        assert!(drrip.hits * 3 > drrip.accesses, "drrip hit rate {:.3}", 1.0 - drrip.miss_rate());
+    }
+
+    fn one_cache(prefetcher: Prefetcher) -> (MemSystem, usize) {
+        let mut m = MemSystem::new(DramConfig::default());
+        let c =
+            m.add_cache(CacheConfig { mshrs: 32, prefetcher, prefetch_throttle: false, ..Default::default() }, None);
+        (m, c)
+    }
+
+    /// The stream prefetcher covers ascending and descending sequential
+    /// scans after three training misses, with every prefetch used.
+    #[test]
+    fn stream_prefetcher_covers_sequential_scans() {
+        for descending in [false, true] {
+            let (mut m, c) = one_cache(Prefetcher::Stream { degree: 4, distance: 16, streams: 8 });
+            let n = 2000u64;
+            for i in 0..n {
+                let line = if descending { 1_000_000 - i } else { 1_000_000 + i };
+                m.access(c, line * 64 + 8, AccessKind::Read, 0x80, i * 100);
+            }
+            let s = &m.caches[c].stats;
+            // Late prefetches merge into their MSHR; only the training
+            // misses fetch.
+            assert_eq!(s.misses - s.mshr_merges, 3, "descending {descending}: {s:?}");
+            assert_eq!(s.useful_prefetches, n - 3);
+            // Prefetches past the end of the scan are the only unused ones.
+            assert!(s.prefetches <= n - 3 + 16, "{s:?}");
+        }
+        // Two interleaved streams, 32 sets apart, are tracked separately and
+        // both covered. (Streams that cross in the same set evict each
+        // other's unused prefetches, which enter at the LRU position.)
+        let (mut m, c) = one_cache(Prefetcher::Stream { degree: 2, distance: 8, streams: 4 });
+        for i in 0..1000u64 {
+            m.access(c, (5_000_000 + i) * 64, AccessKind::Read, 0x80, i * 200);
+            m.access(c, (9_000_032 + i) * 64, AccessKind::Read, 0x84, i * 200 + 100);
+        }
+        let s = &m.caches[c].stats;
+        assert_eq!(s.misses - s.mshr_merges, 6, "{s:?}");
+    }
+
+    /// The best-offset prefetcher learns a fixed stride of three lines (a
+    /// next-line prefetcher would fetch only useless lines) and then
+    /// prefetches every line of the stream.
+    #[test]
+    fn best_offset_prefetcher_finds_a_fixed_stride() {
+        let (mut m, c) = one_cache(Prefetcher::BestOffset { degree: 1 });
+        let stride = 3 * 64;
+        let mut t = 0;
+        for i in 0..3000u64 {
+            t = m.access(c, 0x4000_0000 + i * stride, AccessKind::Read, 0x80, t) + 50;
+        }
+        m.reset_stats();
+        for i in 3000..5000u64 {
+            t = m.access(c, 0x4000_0000 + i * stride, AccessKind::Read, 0x80, t) + 50;
+        }
+        let s = &m.caches[c].stats;
+        assert!(s.useful_prefetches >= 1990, "{s:?}");
+        assert!(s.useful_prefetches * 100 >= s.prefetches * 98, "{s:?}");
+        assert!(s.misses - s.mshr_merges <= 10, "{s:?}");
+    }
+
+    /// Two levels sharing one set each (fully associative, LRU): 1 KiB
+    /// upper and 2 KiB lower.
+    fn pair(inclusion: Inclusion) -> (MemSystem, usize, usize) {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(
+            CacheConfig { name: "l2".into(), size_kb: 2, assoc: 32, mshrs: 32, inclusion, ..Default::default() },
+            None,
+        );
+        let l1 = m.add_cache(
+            CacheConfig { name: "l1".into(), size_kb: 1, assoc: 16, mshrs: 16, ..Default::default() },
+            Some(l2),
+        );
+        (m, l1, l2)
+    }
+
+    /// The pair of [`pair`] with a prefetcher and a replacement policy at
+    /// the lower level.
+    fn pair_with(inclusion: Inclusion, prefetcher: Prefetcher, replacement: Replacement) -> (MemSystem, usize, usize) {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(
+            CacheConfig {
+                name: "l2".into(),
+                size_kb: 2,
+                assoc: 32,
+                mshrs: 32,
+                inclusion,
+                prefetcher,
+                replacement,
+                prefetch_throttle: false,
+                ..Default::default()
+            },
+            None,
+        );
+        let l1 = m.add_cache(
+            CacheConfig { name: "l1".into(), size_kb: 1, assoc: 16, mshrs: 16, ..Default::default() },
+            Some(l2),
+        );
+        (m, l1, l2)
+    }
+
+    /// An exclusive level hands a dirty line up to the requester even when
+    /// the hit makes its own prefetcher issue a prefetch that misses: the
+    /// prefetched line must not take the dirty bit, and the requested line
+    /// must stay dirty above, so its data reaches DRAM exactly once.
+    #[test]
+    fn exclusive_level_prefetches_do_not_take_the_dirty_bit() {
+        let pf = Prefetcher::Stride { degree: 2, table: 16 };
+        let (mut m, l1, l2) = pair_with(Inclusion::Exclusive, pf, Replacement::Lru);
+        let a = 100 * 64;
+        let mut t = m.access(l1, a, AccessKind::Write, 0x200, 0);
+        // Push the dirty line out of the L1 (16 lines) into the L2.
+        for k in 1..=16u64 {
+            t = m.access(l1, 0x10_0000 + k * 64, AccessKind::Read, 0x204, t);
+        }
+        assert_eq!(m.caches[l1].stats.writebacks, 1);
+        assert!(m.caches[l2].contains(a) && !m.caches[l1].contains(a));
+        // A constant-stride stream from one PC reaching the line: the
+        // stride prefetcher at the L2 is confident by the hit on it, and its
+        // prefetches miss.
+        for l in 97..=100u64 {
+            t = m.access(l1, l * 64, AccessKind::Read, 0x80, t);
+        }
+        assert!(m.caches[l2].stats.prefetches >= 2, "{:?}", m.caches[l2].stats);
+        assert!(m.caches[l1].contains(a) && !m.caches[l2].contains(a));
+        // The line is still dirty in the L1: evicting it writes it back.
+        for k in 1..=16u64 {
+            t = m.access(l1, 0x20_0000 + k * 64, AccessKind::Read, 0x204, t);
+        }
+        assert_eq!(m.caches[l1].stats.writebacks, 2, "the dirty line went up clean");
+        // Thrash both levels: exactly one line (this one) was ever dirty.
+        for k in 0..64u64 {
+            t = m.access(l1, 0x30_0000 + k * 64, AccessKind::Read, 0x204, t);
+        }
+        assert_eq!(m.dram.stats.writes, 1);
+    }
+
+    /// Miss-triggered prefetchers work at an exclusive level: they train on
+    /// the misses from above and fill the exclusive level, where the next
+    /// upper misses find their lines and take them up.
+    #[test]
+    fn exclusive_levels_prefetch_on_upper_misses() {
+        for pf in [
+            Prefetcher::NextLine { degree: 2 },
+            Prefetcher::Stream { degree: 4, distance: 16, streams: 4 },
+            Prefetcher::BestOffset { degree: 1 },
+        ] {
+            // 64 sets: a victim from above reaches a prefetched line's set
+            // only long after the line is used. (In a single fully
+            // associative set every victim would replace the newest
+            // prefetch, which enters at the LRU position.)
+            let mut m = MemSystem::new(DramConfig::default());
+            let l2 = m.add_cache(
+                CacheConfig {
+                    name: "l2".into(),
+                    size_kb: 64,
+                    assoc: 16,
+                    mshrs: 32,
+                    inclusion: Inclusion::Exclusive,
+                    prefetcher: pf.clone(),
+                    prefetch_throttle: false,
+                    ..Default::default()
+                },
+                None,
+            );
+            let l1 = m.add_cache(
+                CacheConfig { name: "l1".into(), size_kb: 4, assoc: 4, mshrs: 16, ..Default::default() },
+                Some(l2),
+            );
+            let n = 4000u64;
+            for i in 0..n {
+                m.access(l1, 0x100_0000 + i * 64, AccessKind::Read, 0x80, i * 300);
+            }
+            let s = &m.caches[l2].stats;
+            assert!(s.prefetches > n / 2, "{pf:?}: {s:?}");
+            assert!(s.useful_prefetches > n / 2 && s.hits > n / 2, "{pf:?}: {s:?}");
+            assert!(m.dram.stats.reads <= s.prefetches + s.misses, "{pf:?}");
+        }
+    }
+
+    /// A clean victim already present in the exclusive level (its own
+    /// prefetch brought it in meanwhile) is not counted as a victim fill.
+    #[test]
+    fn victim_fills_count_only_lines_put_in() {
+        let (mut m, l1, l2) = pair_with(Inclusion::Exclusive, Prefetcher::NextLine { degree: 1 }, Replacement::Lru);
+        let mut t = m.access(l1, 10 * 64, AccessKind::Read, 0, 0);
+        // The miss on line 9 prefetches line 10 into the L2 while the L1
+        // holds it too.
+        t = m.access(l1, 9 * 64, AccessKind::Read, 0, t);
+        assert!(m.caches[l1].contains(10 * 64) && m.caches[l2].contains(10 * 64));
+        // 16 more lines evict lines 10 and 9 from the L1.
+        for k in 0..16u64 {
+            t = m.access(l1, 0x10_0000 + k * 128, AccessKind::Read, 0, t);
+        }
+        assert!(!m.caches[l1].contains(10 * 64) && !m.caches[l1].contains(9 * 64));
+        assert_eq!(m.caches[l2].stats.victim_fills, 1, "{:?}", m.caches[l2].stats);
+        assert!(m.caches[l2].contains(9 * 64));
+    }
+
+    /// An exclusive L2 under a loop larger than both levels: with LRU every
+    /// victim is replaced before its reuse, while DRRIP, whose selector
+    /// learns from the misses from above, switches to bimodal insertion and
+    /// keeps part of the loop.
+    #[test]
+    fn drrip_learns_at_an_exclusive_level() {
+        let run = |replacement: Replacement| {
+            let mut m = MemSystem::new(DramConfig::default());
+            let l2 = m.add_cache(
+                CacheConfig {
+                    name: "l2".into(),
+                    size_kb: 64,
+                    assoc: 16,
+                    mshrs: 64,
+                    inclusion: Inclusion::Exclusive,
+                    replacement,
+                    ..Default::default()
+                },
+                None,
+            );
+            let l1 = m.add_cache(
+                CacheConfig { name: "l1".into(), size_kb: 4, assoc: 4, mshrs: 16, ..Default::default() },
+                Some(l2),
+            );
+            let lines = (64 + 4) * 1024 / 64 * 3 / 2;
+            let mut t = 0;
+            for _ in 0..20 {
+                for l in 0..lines {
+                    t = m.access(l1, l * 64, AccessKind::Read, 0x400, t) + 1;
+                }
+            }
+            m.caches[l2].stats.clone()
+        };
+        let (lru, drrip) = (run(Replacement::Lru), run(Replacement::Drrip));
+        assert_eq!(lru.hits, 0, "{lru:?}");
+        assert!(drrip.hits * 5 > drrip.accesses, "{drrip:?}");
+    }
+
+    /// SHiP learns at an exclusive level from the PCs the victims carry: a
+    /// working set reused by one PC survives a stream of another PC's lines
+    /// that are never reused, unlike under SRRIP.
+    #[test]
+    fn ship_learns_at_an_exclusive_level() {
+        let run = |replacement: Replacement| {
+            let (mut m, l1, l2) = pair_with(Inclusion::Exclusive, Prefetcher::None, replacement);
+            let (ws, mut stream, mut t, mut hits) = (30u64, 1u64 << 24, 0, 0);
+            for round in 0..300 {
+                let before = m.caches[l2].stats.hits;
+                for l in 0..ws {
+                    t = m.access(l1, (1000 + l) * 64, AccessKind::Read, 0x1000, t);
+                }
+                if round >= 100 {
+                    hits += m.caches[l2].stats.hits - before;
+                }
+                for _ in 0..ws {
+                    stream += 1;
+                    t = m.access(l1, stream * 64, AccessKind::Read, 0x2000, t);
+                }
+            }
+            hits
+        };
+        let (srrip, ship) = (run(Replacement::Srrip), run(Replacement::Ship));
+        // 30 working-set lines and 30 streamed ones per round through 16 +
+        // 32 lines: SRRIP (insertion blind to the PC) lets the stream push
+        // the working set out before it returns; SHiP keeps it.
+        assert!(srrip < 200 * 5, "srrip {srrip}");
+        assert!(ship > 200 * 25, "ship {ship}");
+    }
+
+    /// The replacement policy hears about demand misses only: not about the
+    /// misses of an upper level's prefetch requests (DRRIP's selector must
+    /// not learn from them).
+    #[test]
+    fn replacement_policies_learn_from_demand_misses_only() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        #[derive(Clone)]
+        struct Counting(Box<dyn ReplacementPolicy>, Arc<AtomicU64>);
+        impl ReplacementPolicy for Counting {
+            fn on_hit(&mut self, s: usize, w: usize, a: &LineAccess) {
+                self.0.on_hit(s, w, a)
+            }
+            fn on_fill(&mut self, s: usize, w: usize, a: &LineAccess) {
+                self.0.on_fill(s, w, a)
+            }
+            fn victim(&mut self, s: usize, a: &LineAccess) -> usize {
+                self.0.victim(s, a)
+            }
+            fn on_miss(&mut self, _: usize, _: &LineAccess) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(CacheConfig { name: "l2".into(), size_kb: 64, mshrs: 32, ..Default::default() }, None);
+        let l1 = m.add_cache(
+            CacheConfig { mshrs: 16, prefetcher: Prefetcher::NextLine { degree: 2 }, ..Default::default() },
+            Some(l2),
+        );
+        let n = Arc::new(AtomicU64::new(0));
+        let g = Geometry { sets: m.caches[l2].sets, ways: m.caches[l2].ways, line_bytes: 64 };
+        m.caches[l2].policy = Box::new(Counting(policy::build("lru", &g), n.clone()));
+        for i in 0..2000u64 {
+            m.access(l1, 0x40_0000 + i * 64, AccessKind::Read, 0x80, i * 40);
+        }
+        let s = &m.caches[l2].stats;
+        assert!(s.prefetch_request_misses > 1000, "{s:?}");
+        assert_eq!(n.load(Ordering::Relaxed), s.misses - s.mshr_merges - s.writeback_misses);
+    }
+
+    /// An inclusive level that replaces a line invalidates it above; a
+    /// dirty copy above is written back with it.
+    #[test]
+    fn inclusive_levels_back_invalidate_upper_lines() {
+        let (mut m, l1, l2) = pair(Inclusion::Inclusive);
+        let mut t = m.access(l1, 0x40, AccessKind::Write, 0, 0);
+        t = m.access(l1, 0x80, AccessKind::Read, 0, t);
+        // Fill the L2 directly until both lines leave it.
+        for k in 0..32u64 {
+            t = m.access(l2, 0x10_0000 + k * 64, AccessKind::Read, 0, t);
+        }
+        assert!(!m.caches[l2].contains(0x40) && !m.caches[l2].contains(0x80));
+        assert!(!m.caches[l1].contains(0x40), "inclusive L2 left the line in L1");
+        assert!(!m.caches[l1].contains(0x80));
+        assert_eq!(m.caches[l2].stats.back_invalidations, 2);
+        // The L1's dirty copy reached DRAM; the clean one did not.
+        assert_eq!(m.dram.stats.writes, 1);
+        assert_eq!(m.caches[l2].stats.writebacks, 1);
+        // Non-inclusive levels keep the lines above.
+        let (mut m, l1, l2) = pair(Inclusion::NonInclusive);
+        let mut t = m.access(l1, 0x40, AccessKind::Write, 0, 0);
+        for k in 0..32u64 {
+            t = m.access(l2, 0x10_0000 + k * 64, AccessKind::Read, 0, t);
+        }
+        assert!(m.caches[l1].contains(0x40));
+        assert_eq!(m.caches[l2].stats.back_invalidations, 0);
+    }
+
+    /// With an exclusive lower level the two levels hold distinct lines: a
+    /// loop over 40 lines fits the 16 + 32 lines of both and stops reaching
+    /// DRAM, while with a non-inclusive lower level (which duplicates the
+    /// upper level's lines) it keeps missing.
+    #[test]
+    fn exclusive_levels_give_the_combined_capacity() {
+        let run = |inclusion: Inclusion| {
+            let (mut m, l1, l2) = pair(inclusion);
+            let mut t = 0;
+            for _ in 0..5 {
+                for l in 0..40u64 {
+                    t = m.access(l1, l * 64, AccessKind::Read, 0, t);
+                }
+            }
+            let reads = m.dram.stats.reads;
+            for _ in 0..20 {
+                for l in 0..40u64 {
+                    t = m.access(l1, l * 64, AccessKind::Read, 0, t);
+                }
+            }
+            for l in 0..40u64 {
+                let (a, b) = (m.caches[l1].contains(l * 64), m.caches[l2].contains(l * 64));
+                if inclusion == Inclusion::Exclusive {
+                    assert!(a ^ b, "line {l}: in l1 {a}, in l2 {b}");
+                }
+            }
+            (m.dram.stats.reads - reads, m.caches[l2].stats.clone())
+        };
+        let (excl, s) = run(Inclusion::Exclusive);
+        assert_eq!(excl, 0, "{s:?}");
+        // Every pass after the first hits the lower level for each line,
+        // and every upper miss once the upper level is full sends a victim.
+        assert_eq!(s.hits, 24 * 40);
+        assert_eq!(s.victim_fills, 24 + 24 * 40);
+        let (non, _) = run(Inclusion::NonInclusive);
+        assert_eq!(non, 20 * 40);
+    }
+
+    /// A dirty line moved up by an exclusive level stays dirty: it is
+    /// written back when the upper level replaces it, and never lost.
+    #[test]
+    fn exclusive_levels_hand_dirty_lines_up() {
+        let (mut m, l1, l2) = pair(Inclusion::Exclusive);
+        let mut t = m.access(l1, 0x40, AccessKind::Write, 0, 0);
+        // Push it out of the L1 (16 lines) into the L2, dirty.
+        for k in 1..=16u64 {
+            t = m.access(l1, 0x10_0000 + k * 64, AccessKind::Read, 0, t);
+        }
+        assert!(!m.caches[l1].contains(0x40) && m.caches[l2].contains(0x40));
+        // Read it back: it moves up and leaves the L2.
+        t = m.access(l1, 0x40, AccessKind::Read, 0, t);
+        assert!(m.caches[l1].contains(0x40) && !m.caches[l2].contains(0x40));
+        // Thrash both levels: the line must reach DRAM exactly once.
+        for k in 0..64u64 {
+            t = m.access(l1, 0x20_0000 + k * 64, AccessKind::Read, 0, t);
+        }
+        assert_eq!(m.dram.stats.writes, 1);
     }
 
     #[test]

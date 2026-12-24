@@ -5,15 +5,41 @@ Configurations and statistics cross the boundary as JSON strings; the
 :class:`simpipe.Stats`. Methods that simulate release the GIL.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, final
 
-Dim3 = Tuple[int, int, int]
+_Dim3 = Tuple[int, int, int]
 
+__all__ = [
+    "Gpu",
+    "GpuLaunch",
+    "Kernel",
+    "Simulation",
+    "apply_dram_preset",
+    "assemble_riscv",
+    "bbv",
+    "checkpoint",
+    "checkpoint_simpoints",
+    "config_to_toml",
+    "disasm_riscv",
+    "dram_presets",
+    "gpu_config_to_toml",
+    "gpu_preset_config",
+    "gpu_presets",
+    "normalize_config",
+    "opencl_available",
+    "preset_config",
+    "presets",
+    "run_functional",
+    "run_simpoints",
+    "version",
+]
+
+@final
 class Simulation:
     """A CPU simulation (one or more cores running a program)."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         config_json: str,
         path: Optional[str] = None,
         asm: Optional[str] = None,
@@ -26,12 +52,14 @@ class Simulation:
         stdin: Optional[bytes] = None,
         env: Optional[Sequence[str]] = None,
         files: Optional[Dict[str, bytes]] = None,
-    ) -> None:
+        checkpoint: Optional[bytes] = None,
+    ) -> "Simulation":
         """Give exactly one of ``path``, ``asm``, ``elf``, ``x86_code``,
-        ``csv`` or ``trace_path``. ``args`` is the full guest argv; it
+        ``csv``, ``trace_path`` or ``checkpoint`` (a checkpoint file's
+        contents; ``path`` may also name a checkpoint file). ``args`` is the full guest argv; it
         defaults to the program's file name. ``env`` holds ``KEY=VALUE``
         entries extending the default environment. ``files`` maps guest paths
-        to file contents for the read-only guest file system."""
+        to the initial contents of the guest's in-memory file system."""
     def step(self, cycles: int) -> bool:
         """Advance at most ``cycles`` cycles; ``True`` while not finished."""
     def run(self) -> str:
@@ -44,64 +72,145 @@ class Simulation:
         """Human-readable report."""
     def output(self) -> str:
         """Program output of thread 0 of core 0."""
-    def regs(self, core: int = 0, thread: int = 0) -> List[Tuple[str, int]]: ...
-    def pc(self, core: int = 0, thread: int = 0) -> int: ...
-    def disasm(self, pc: int, n: int = 16) -> List[Tuple[int, str]]: ...
+    def regs(self, core: int = 0, thread: int = 0) -> List[Tuple[str, int]]:
+        """Architectural registers of a hardware thread as (name, value) pairs."""
+    def pc(self, core: int = 0, thread: int = 0) -> int:
+        """Current PC of a hardware thread."""
+    def disasm(self, pc: int, n: int = 16) -> List[Tuple[int, str]]:
+        """Disassemble ``n`` instructions from ``pc`` as (address, text) pairs."""
     def pipeview(self, core: int = 0) -> str:
         """Recorded pipeline window as a JSON list of records."""
     def kanata(self, core: int = 0) -> str:
         """Kanata (Konata) log of the recorded pipeline window."""
-    def symbols(self) -> Dict[str, int]: ...
-    def config_json(self) -> str: ...
+    def symbols(self) -> Dict[str, int]:
+        """Program symbols as ``{name: address}``."""
+    def config_json(self) -> str:
+        """The complete configuration (JSON)."""
+    def read_mem(self, addr: int, n: int, core: int = 0, thread: int = 0) -> bytes:
+        """``n`` bytes of a hardware thread's guest memory at ``addr``."""
+    def write_mem(self, addr: int, data: bytes, core: int = 0, thread: int = 0) -> None:
+        """Write ``data`` into a hardware thread's guest memory at ``addr``."""
+    def written_files(self, core: int = 0, thread: int = 0) -> Dict[str, bytes]:
+        """Files the program of a hardware thread created or changed:
+        guest path -> contents."""
+    def write_files(self, out_dir: str, core: int = 0, thread: int = 0) -> int:
+        """Write those files under ``out_dir`` at their guest paths; returns
+        how many were written."""
     @property
-    def cycle(self) -> int: ...
+    def cycle(self) -> int:
+        """Cycles simulated so far."""
     @property
-    def done(self) -> bool: ...
+    def done(self) -> bool:
+        """The simulation finished (or stopped)."""
     @property
     def committed(self) -> int:
         """Committed instructions over all hardware threads."""
+    @property
+    def num_cores(self) -> int:
+        """Number of simulated cores."""
 
+@final
 class Kernel:
     """An assembled SIMT kernel."""
 
-    def __init__(self, src: str) -> None: ...
+    def __new__(cls, src: str) -> "Kernel":
+        """Assemble a kernel from SIMT assembly source."""
     @staticmethod
-    def from_opencl(src: str, name: Optional[str] = None) -> "Kernel": ...
+    def from_opencl(src: str, name: Optional[str] = None) -> "Kernel":
+        """Compile an OpenCL C kernel (via SPIR-V) to SIMT."""
     @staticmethod
-    def from_spirv(data: bytes, name: Optional[str] = None) -> "Kernel": ...
+    def from_spirv(data: bytes, name: Optional[str] = None) -> "Kernel":
+        """Translate a SPIR-V module (OpenCL kernel) to SIMT."""
     @staticmethod
-    def from_file(path: str, name: Optional[str] = None) -> "Kernel": ...
+    def from_file(path: str, name: Optional[str] = None) -> "Kernel":
+        """Load ``.simt``, ``.cl`` or ``.spv`` from a file."""
     @property
-    def simt_source(self) -> str: ...
+    def simt_source(self) -> str:
+        """The SIMT assembly source (translated, for OpenCL/SPIR-V)."""
     @property
-    def name(self) -> str: ...
+    def name(self) -> str:
+        """The kernel's name."""
     @property
-    def regs_used(self) -> int: ...
+    def regs_used(self) -> int:
+        """Registers per thread."""
     @property
-    def shared_bytes(self) -> int: ...
+    def shared_bytes(self) -> int:
+        """Local memory per WG in bytes."""
     @property
-    def num_instructions(self) -> int: ...
-    def disasm(self) -> str: ...
+    def num_instructions(self) -> int:
+        """Number of SIMT instructions."""
+    def disasm(self) -> str:
+        """Listing with the automatically computed reconvergence points."""
 
+@final
 class Gpu:
-    """A simulated SIMT GPU device."""
+    """A simulated SIMT GPU device. While a stepped launch holds it, the
+    other methods raise ``RuntimeError``."""
 
-    def __init__(self, config_json: str) -> None: ...
-    def alloc(self, bytes: int) -> int: ...
-    def free_all(self) -> None: ...
-    def write(self, addr: int, data: bytes) -> None: ...
-    def read(self, addr: int, n: int) -> bytes: ...
-    def write_f32(self, addr: int, v: Sequence[float]) -> None: ...
-    def write_u32(self, addr: int, v: Sequence[int]) -> None: ...
-    def write_i32(self, addr: int, v: Sequence[int]) -> None: ...
-    def read_f32(self, addr: int, n: int) -> List[float]: ...
-    def read_u32(self, addr: int, n: int) -> List[int]: ...
-    def read_i32(self, addr: int, n: int) -> List[int]: ...
-    def occupancy(self, kernel: Kernel, block: Dim3) -> Tuple[int, str, float]:
+    def __new__(cls, config_json: str) -> "Gpu":
+        """A device with the given complete GPU configuration (JSON)."""
+    def alloc(self, bytes: int) -> int:
+        """Allocate ``bytes`` of global memory; returns the device address."""
+    def free_all(self) -> None:
+        """Free every allocation."""
+    def write(self, addr: int, data: bytes) -> None:
+        """Write raw bytes at ``addr``."""
+    def read(self, addr: int, n: int) -> bytes:
+        """Read ``n`` raw bytes at ``addr``."""
+    def write_f32(self, addr: int, v: Sequence[float]) -> None:
+        """Write 32-bit floats at ``addr``."""
+    def write_u32(self, addr: int, v: Sequence[int]) -> None:
+        """Write unsigned 32-bit integers at ``addr``."""
+    def write_i32(self, addr: int, v: Sequence[int]) -> None:
+        """Write signed 32-bit integers at ``addr``."""
+    def read_f32(self, addr: int, n: int) -> List[float]:
+        """Read ``n`` 32-bit floats at ``addr``."""
+    def read_u32(self, addr: int, n: int) -> List[int]:
+        """Read ``n`` unsigned 32-bit integers at ``addr``."""
+    def read_i32(self, addr: int, n: int) -> List[int]:
+        """Read ``n`` signed 32-bit integers at ``addr``."""
+    def occupancy(self, kernel: Kernel, block: _Dim3) -> Tuple[int, str, float]:
         """``(WGs per CU, limiter, fraction)`` for WG size ``block``."""
-    def launch(self, kernel: Kernel, grid: Dim3, block: Dim3, params: Sequence[int]) -> str:
+    def launch(self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int]) -> str:
         """Launch a kernel; statistics as JSON."""
-    def config_json(self) -> str: ...
+    def begin_launch(self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int]) -> "GpuLaunch":
+        """Start a launch that advances in steps; the device belongs to it
+        until it is finished or abandoned."""
+    def last_stats(self) -> Optional[str]:
+        """Statistics of the last finished launch (JSON), if any."""
+    @property
+    def busy(self) -> bool:
+        """Whether a stepped launch holds the device."""
+    def config_json(self) -> str:
+        """The device configuration (JSON)."""
+    def copy_cycles(self, bytes: int) -> int:
+        """Cycles of a copy of ``bytes`` on the idle host link."""
+    def run_plan(self, commands: str, blobs: Sequence[bytes], kernels: Sequence[Kernel]) -> Tuple[str, List[bytes]]:
+        """Run a plan (JSON commands); result JSON and downloads."""
+    def run_plan_file(self, path: str) -> Tuple[str, List[bytes], str]:
+        """Run a TOML plan file; result JSON, downloads and buffers JSON."""
+
+@final
+class GpuLaunch:
+    """A GPU launch in progress. Running it to the end in steps of any size
+    gives exactly the results of ``Gpu.launch``."""
+
+    def step(self, cycles: int) -> bool:
+        """Advance at most ``cycles`` cycles; ``True`` while unfinished."""
+    @property
+    def cycle(self) -> int:
+        """Cycles simulated so far."""
+    @property
+    def done(self) -> bool:
+        """The launch ended, or is over (finished or abandoned)."""
+    def stats(self) -> str:
+        """Statistics of the cycles simulated so far (JSON)."""
+    def read_u32(self, addr: int, n: int) -> List[int]:
+        """``n`` 32-bit words of global memory at ``addr``, as written so far."""
+    def finish(self) -> str:
+        """Run to the end; the final statistics (JSON). Gives the device back."""
+    def abandon(self) -> None:
+        """Stop here and give the device back (no-op once over)."""
 
 def run_functional(
     path: Optional[str] = None,
@@ -113,15 +222,80 @@ def run_functional(
     stdin: Optional[bytes] = None,
     env: Optional[Sequence[str]] = None,
     files: Optional[Dict[str, bytes]] = None,
+    out_dir: Optional[str] = None,
 ) -> Tuple[int, Optional[int], str]:
-    """``(instructions, exit_code, output)`` of a functional (untimed) run."""
+    """``(instructions, exit_code, output)`` of a functional (untimed) run.
+    With ``out_dir``, the files the program created or changed are written
+    there at their guest paths."""
+
+def checkpoint(
+    at: Sequence[str],
+    path: Optional[str] = None,
+    asm: Optional[str] = None,
+    elf: Optional[bytes] = None,
+    x86_code: Optional[bytes] = None,
+    args: Optional[Sequence[str]] = None,
+    stdin: Optional[bytes] = None,
+    env: Optional[Sequence[str]] = None,
+    files: Optional[Dict[str, bytes]] = None,
+    vlen: int = 128,
+    line_bytes: int = 64,
+) -> List[bytes]:
+    """Checkpoint files' contents at each position of ``at`` (instruction
+    counts or ``"roi"``) of a functional run with RISC-V VLEN ``vlen`` and
+    cache-block size ``line_bytes``."""
+
+def bbv(
+    interval: int,
+    path: Optional[str] = None,
+    asm: Optional[str] = None,
+    elf: Optional[bytes] = None,
+    x86_code: Optional[bytes] = None,
+    max_insts: int = ...,
+    args: Optional[Sequence[str]] = None,
+    stdin: Optional[bytes] = None,
+    env: Optional[Sequence[str]] = None,
+    files: Optional[Dict[str, bytes]] = None,
+) -> Tuple[str, int, int, int]:
+    """``(bb_text, instructions, intervals, blocks)``: SimPoint basic-block
+    vectors of a functional run."""
+
+def checkpoint_simpoints(
+    simpoints: str,
+    weights: str,
+    interval: int,
+    out_dir: str,
+    warmup: int = 0,
+    path: Optional[str] = None,
+    asm: Optional[str] = None,
+    elf: Optional[bytes] = None,
+    x86_code: Optional[bytes] = None,
+    args: Optional[Sequence[str]] = None,
+    stdin: Optional[bytes] = None,
+    env: Optional[Sequence[str]] = None,
+    files: Optional[Dict[str, bytes]] = None,
+    vlen: int = 128,
+    line_bytes: int = 64,
+) -> str:
+    """Save one checkpoint per simulation point (SimPoint files' text) and
+    the plan into ``out_dir``; returns the plan as JSON."""
+
+def run_simpoints(out_dir: str, config_json: str, jobs: int = 0) -> str:
+    """Weighted CPI/IPC of a simulation-point directory, as JSON."""
 
 def assemble_riscv(src: str) -> Dict[str, object]:
     """``{"sections": [(addr, bytes, exec)], "symbols": {...}, "entry": int}``."""
 
-def disasm_riscv(word: int, pc: int = 0) -> str: ...
-def presets() -> List[Tuple[str, str]]: ...
-def preset_config(name: str) -> str: ...
+def disasm_riscv(word: int, pc: int = 0) -> str:
+    """Disassemble one RISC-V instruction word."""
+def presets() -> List[Tuple[str, str]]:
+    """The CPU presets as (name, description) pairs."""
+def preset_config(name: str) -> str:
+    """The complete configuration of a CPU preset (JSON)."""
+def dram_presets() -> List[Tuple[str, str]]:
+    """The DRAM technology presets as (name, description) pairs."""
+def apply_dram_preset(dram_json: str, name: str, core_ghz: float) -> str:
+    """Load a DRAM preset into a DRAM configuration object (JSON)."""
 def normalize_config(json: str) -> str:
     """Validate a (partial) configuration; the complete configuration as JSON."""
 def config_to_toml(json: str) -> str:
@@ -129,7 +303,11 @@ def config_to_toml(json: str) -> str:
 def gpu_config_to_toml(json: str) -> str:
     """A GPU configuration as TOML."""
 
-def gpu_presets() -> List[str]: ...
-def gpu_preset_config(name: str) -> str: ...
-def version() -> str: ...
-def opencl_available() -> bool: ...
+def gpu_presets() -> List[str]:
+    """The GPU preset names."""
+def gpu_preset_config(name: str) -> str:
+    """The complete configuration of a GPU preset (JSON)."""
+def version() -> str:
+    """The simpipe version."""
+def opencl_available() -> bool:
+    """Whether a SPIR-V capable clang for OpenCL C was found."""

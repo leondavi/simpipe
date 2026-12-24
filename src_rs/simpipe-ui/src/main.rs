@@ -1,13 +1,23 @@
 //! simpipe desktop GUI.
 
+// A Windows GUI program: started from Explorer or the Start menu, it opens no
+// console window (debug builds keep the console for their messages).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod arch;
 mod catalog;
+mod compare;
+mod compare_view;
 mod config_editor;
 mod demos;
+mod export;
+mod gpu_profile;
 mod gpu_view;
 mod pipeline;
+mod session;
 mod shots;
+mod svg;
 mod sweep;
 mod theme;
 mod views;
@@ -27,6 +37,12 @@ fn main() -> eframe::Result {
             size = [w.max(1100.0), h.max(680.0)];
         }
     }
+    // Screenshot and video modes start from the defaults: the saved session
+    // (its window size, scale and panel widths included) is neither read
+    // nor written. eframe gets an empty folder of its own to use instead.
+    let capture_store =
+        capture.then(|| std::env::temp_dir().join(format!("simpipe-ui-capture-{}", std::process::id())));
+    let sized = std::env::var_os("SIMPIPE_UI_SIZE").is_some();
     let opts = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("simpipe")
@@ -37,11 +53,14 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default(),
             )),
+        persistence_path: capture_store.clone(),
+        // An explicit SIMPIPE_UI_SIZE wins over the remembered window size.
+        persist_window: !capture && !sized,
         ..Default::default()
     };
     // A file passed on the command line is opened at start-up.
     let initial = std::env::args().nth(1).map(std::path::PathBuf::from);
-    eframe::run_native(
+    let r = eframe::run_native(
         "simpipe",
         opts,
         Box::new(move |cc| {
@@ -51,5 +70,9 @@ fn main() -> eframe::Result {
             }
             Ok(Box::new(a))
         }),
-    )
+    );
+    if let Some(d) = capture_store {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    r
 }

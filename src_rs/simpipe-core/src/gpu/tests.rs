@@ -617,7 +617,7 @@ fn barrier_semantics() {
     assert_eq!(s.barriers, 1);
     let out = g.read_u32s(d, 40);
     assert!((0..40).all(|i| out[i] == 39 - i as u32), "{out:?}");
-    // A barrier in divergent code counts warps, not threads (pre-Volta
+    // A barrier in divergent code counts warps, not threads (classic SIMT
     // semantics): the warp arrives when its first path reaches a `bar.sync`.
     // if/else with a barrier on each side: two barrier phases, no deadlock.
     let both =
@@ -1458,7 +1458,7 @@ pub(super) fn scalar_run(
                 Sreg::Ctaid(0) => ctaid,
                 _ => panic!("sreg {s}"),
             },
-            Operand::Mem { .. } | Operand::None => 0,
+            Operand::Mem { .. } | Operand::Vec { .. } | Operand::None => 0,
         }
     };
     for _ in 0..1_000_000 {

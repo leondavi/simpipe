@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bpred::{BpredConfig, DirKind, UpdateAt};
-use crate::mem::{CacheConfig, DramConfig, PhysAlloc, Prefetcher, Replacement};
+use crate::energy::EnergyConfig;
+use crate::mem::{CacheConfig, DramConfig, Inclusion, PhysAlloc, Prefetcher, Replacement};
 use crate::types::{OpClass, SimError, SimResult};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,9 +55,8 @@ fn fu_np(class: OpClass, latency: u32) -> FuOp {
 ///
 /// Integer and floating-point division (and square root) run on one
 /// iterative divider each, separate from the pipelined multipliers and FP
-/// units, as on Cortex-A76 (a divide blocks only later divides: Arm's
-/// Software Optimization Guide) and Golden Cove (one divider per port 1 /
-/// port 0). The dividers are listed last so the indices of the other pools
+/// units, as in published mobile and desktop cores (a divide blocks only
+/// later divides; one divider per issue port). The dividers are listed last so the indices of the other pools
 /// (`ooo.fus.N`) stay stable.
 pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> Vec<FuPool> {
     use OpClass::*;
@@ -76,12 +76,35 @@ pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> 
                 fu(SimdMul, 4),
             ],
         },
-        FuPool { name: "load".into(), count: loads, ops: vec![fu(Load, 1), fu(Atomic, 1)] },
+        FuPool { name: "load".into(), count: loads, ops: vec![fu(Load, 1), fu(Atomic, 1), fu(Prefetch, 1)] },
         FuPool { name: "store".into(), count: stores, ops: vec![fu(Store, 1)] },
         FuPool { name: "system".into(), count: 1, ops: vec![fu(System, 1), fu(Fence, 1)] },
         FuPool { name: "div".into(), count: 1, ops: vec![fu_np(IntDiv, 18)] },
         FuPool { name: "fpdiv".into(), count: 1, ops: vec![fu_np(FpDiv, 12), fu_np(FpSqrt, 16)] },
+        // RISC-V vector unit: one pipelined pipe processing one datapath
+        // beat per cycle (`vector.datapath_bits`), and an iterative divider.
+        FuPool { name: "vec".into(), count: 1, ops: vec![fu(VecAlu, 2), fu(VecMul, 4), fu(VecFp, 4), fu(VecPerm, 3)] },
+        FuPool { name: "vecdiv".into(), count: 1, ops: vec![fu_np(VecDiv, 12)] },
     ]
+}
+
+/// The RISC-V vector unit (the "V" extension).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VectorConfig {
+    /// VLEN: bits per vector register (a power of two, 128 to 1024).
+    /// Programs see it through `vlenb` and the vl that vsetvli returns.
+    pub vlen: u32,
+    /// Bits of a vector register the vector unit processes per beat (per
+    /// cycle per pipe): `datapath_bits / SEW` elements per cycle. A power of
+    /// two from 64 to `vlen`.
+    pub datapath_bits: u32,
+}
+
+impl Default for VectorConfig {
+    fn default() -> Self {
+        VectorConfig { vlen: 128, datapath_bits: 128 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +143,8 @@ pub struct OooConfig {
     pub store_drain_width: u32,
     pub int_phys_regs: u32,
     pub fp_phys_regs: u32,
+    /// Physical vector registers (RISC-V V reserves 32 architectural ones).
+    pub vec_phys_regs: u32,
     /// Extra cycles to redirect fetch after a branch resolves as mispredicted.
     pub mispredict_penalty: u32,
     /// Bubble when a direct branch misses in the BTB (redirect at decode).
@@ -130,6 +155,11 @@ pub struct OooConfig {
     /// that follows it into one rename and commit slot.
     pub macro_fusion: bool,
     pub fus: Vec<FuPool>,
+    /// After a misprediction, fetch and execute the predicted (wrong) path
+    /// until the branch resolves: its micro-ops occupy the window and the
+    /// functional units and its loads access the caches. Off: fetch stalls
+    /// until the branch resolves.
+    pub wrong_path: bool,
 }
 
 impl Default for OooConfig {
@@ -151,9 +181,10 @@ impl Default for OooConfig {
             store_drain_width: 1,
             int_phys_regs: 180,
             fp_phys_regs: 160,
+            vec_phys_regs: 64,
             // With the 5-stage frontend, a mispredicted branch's successor
-            // is fetched 11 cycles after the branch (Cortex-A76: 11 cycles,
-            // Arm; LLVM's Neoverse N1 model, copied from the A76, uses 11).
+            // is fetched 11 cycles after the branch, as published for mobile
+            // performance-class cores (and used by LLVM's models of them).
             mispredict_penalty: 4,
             decode_redirect_penalty: 2,
             mem_dep: MemDepPolicy::StoreSets,
@@ -162,6 +193,7 @@ impl Default for OooConfig {
             store_forward_latency: 4,
             macro_fusion: true,
             fus: default_fus(4, 1, 2, 2, 1),
+            wrong_path: false,
         }
     }
 }
@@ -257,6 +289,10 @@ pub struct MemConfig {
     /// Placement of the cores' addresses in physical memory: `identity` or
     /// `random_4k` (pseudo-random 4 KiB frames, deterministic).
     pub phys_alloc: PhysAlloc,
+    /// Cache coherence of a multithreaded run on several cores.
+    pub coherence: crate::mem::coherence::CoherenceConfig,
+    /// On-chip interconnect and L3 slices.
+    pub noc: crate::mem::noc::NocConfig,
 }
 
 impl Default for MemConfig {
@@ -307,6 +343,8 @@ impl Default for MemConfig {
             }),
             dram: DramConfig::default(),
             phys_alloc: PhysAlloc::Identity,
+            coherence: Default::default(),
+            noc: Default::default(),
         }
     }
 }
@@ -365,6 +403,15 @@ pub struct SimControl {
     /// exhausting the host's memory.
     pub max_guest_mem_mb: u64,
     pub sampling: SamplingConfig,
+    /// Run the (single) program as one multithreaded process: the threads it
+    /// creates with `clone` (pthreads) share its memory and are scheduled
+    /// onto every hardware context (`cores` x `inorder.threads`). Off: every
+    /// hardware context runs its own copy of a program.
+    pub multithreaded: bool,
+    /// Multithreaded processes: instructions a thread may run before it is
+    /// preempted in favour of a ready thread (round robin, when there are
+    /// more runnable threads than hardware contexts). 0 = never preempt.
+    pub thread_quantum: u64,
 }
 
 impl Default for SimControl {
@@ -384,6 +431,8 @@ impl Default for SimControl {
             strict_memory: false,
             max_guest_mem_mb: 8192,
             sampling: SamplingConfig::default(),
+            multithreaded: false,
+            thread_quantum: crate::threads::DEFAULT_QUANTUM,
         }
     }
 }
@@ -395,13 +444,20 @@ pub struct SimConfig {
     pub model: CoreModel,
     /// Independent cores (each runs its own copy of the program).
     pub cores: u32,
-    /// Core clock in GHz (only used to convert cycles to time in reports).
+    /// Core clock in GHz: converts cycles to time in reports and in the time
+    /// programs read (`crate::guest_time`), and the DRAM timings (counted at
+    /// `mem.dram.clock_ghz`) to core cycles.
     pub freq_ghz: f64,
     pub ooo: OooConfig,
     pub inorder: InOrderConfig,
     pub bpred: BpredConfig,
     pub mem: MemConfig,
     pub sim: SimControl,
+    /// A GPU driven by the program (heterogeneous mode, see `hetero`).
+    pub gpu: crate::hetero::HeteroConfig,
+    /// Energy and power model (`energy.*`).
+    pub energy: EnergyConfig,
+    pub vector: VectorConfig,
 }
 
 impl Default for SimConfig {
@@ -412,10 +468,10 @@ impl Default for SimConfig {
 
 pub const PRESETS: &[(&str, &str)] = &[
     ("inorder-scalar", "Scalar in-order pipeline, 4 execute stages, bimodal predictor (classic 5-stage RISC)"),
-    ("inorder-dual", "Dual-issue in-order core with gshare (Cortex-A55 / SiFive U74 class)"),
+    ("inorder-dual", "Dual-issue in-order core with gshare (embedded application class)"),
     ("simpipe-mt", "Original simpipe: 4-thread fine-grained MT in-order barrel, EVENT policy, no prediction"),
     ("ooo-small", "2-wide out-of-order, 64-entry ROB (efficiency core class)"),
-    ("ooo-medium", "4-wide out-of-order, 192-entry ROB, TAGE (Cortex-A76 / SonicBOOM class)"),
+    ("ooo-medium", "4-wide out-of-order, 192-entry ROB, TAGE (mobile performance class)"),
     ("ooo-large", "8-wide fetch, 6-wide rename, 512-entry ROB (modern big-core class)"),
     ("ideal", "Very wide OoO with perfect caches and predictor (limit studies)"),
 ];
@@ -432,17 +488,21 @@ pub fn preset(name: &str) -> Option<SimConfig> {
         bpred: BpredConfig::default(),
         mem: MemConfig::default(),
         sim: SimControl::default(),
+        gpu: Default::default(),
+        energy: EnergyConfig::default(),
+        vector: VectorConfig::default(),
     };
     let mut c = base;
     match name {
         "ooo-medium" => {
-            // Cortex-A76 class: 4-cycle load-to-use (1 AGU cycle + 3-cycle L1D);
+            // Mobile performance class: 4-cycle load-to-use (1 AGU cycle +
+            // 3-cycle L1D);
             // store-to-load forwarding is no slower than an L1D hit.
             c.mem.l1d.hit_latency = 3;
             c.ooo.store_forward_latency = 3;
-            // Cortex-A76 BTBs: a 16-entry nanoBTB redirects with no bubble;
-            // the 64-entry microBTB and 6K-entry main BTB are slower (AnandTech,
-            // "Arm's Cortex-A76 CPU Unveiled", 2018). One bubble models both.
+            // Mobile performance-class BTBs: a 16-entry first level redirects
+            // with no bubble; the larger second and main levels are slower
+            // (published core disclosures). One bubble models both.
             c.bpred.btb_l0_entries = 16;
             c.bpred.btb_bubble = 1;
         }
@@ -451,7 +511,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_width: 2,
                 fetch_block_bytes: 16,
                 fetch_buffer: 16,
-                // 4 + 4 + 2 = 10-cycle mispredict loop (Silvermont: 10, LLVM).
+                // 4 + 4 + 2 = 10-cycle mispredict loop (efficiency-class cores:
+                // 10 in LLVM's scheduling models).
                 frontend_latency: 4,
                 rename_width: 2,
                 issue_width: 3,
@@ -468,9 +529,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             };
             c.bpred.kind = DirKind::Gshare;
             // Efficiency-class BTBs: 32 entries with zero-bubble taken
-            // branches, then one taken branch every three cycles (SiFive P550,
-            // Chips and Cheese 2025; Cortex-A55 behaves alike beyond its
-            // 48-entry micro-BTB).
+            // branches, then one taken branch every three cycles (published
+            // microbenchmark measurements of efficiency-class cores).
             c.bpred.btb_l0_entries = 32;
             c.bpred.btb_bubble = 2;
             c.mem.l2.as_mut().unwrap().size_kb = 256;
@@ -484,8 +544,8 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_buffer: 64,
                 // Deep x86-class frontend (fetch, predecode, decode, micro-op
                 // queue, allocate): with a 5-cycle redirect the successor of a
-                // mispredicted branch is fetched 17 cycles later (Golden Cove
-                // best case per Intel, AnandTech 2021).
+                // mispredicted branch is fetched 17 cycles later (the published
+                // best case of modern big cores).
                 frontend_latency: 10,
                 mispredict_penalty: 5,
                 rename_width: 6,
@@ -502,9 +562,10 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fus: default_fus(5, 2, 4, 3, 2),
                 ..OooConfig::default()
             };
-            // Golden Cove-class dividers (uops.info, Alder Lake-P): 64-bit
-            // DIV latency 14 to 18, one every 10 cycles; DIVSD latency 13, one
-            // every 4 cycles; SQRTSD latency 13, one every 4.5 cycles.
+            // Modern big-core dividers (published instruction tables): 64-bit
+            // integer divide latency 14 to 18, one every 10 cycles; FP64
+            // divide latency 13, one every 4 cycles; FP64 square root latency
+            // 13, one every 4.5 cycles.
             for p in c.ooo.fus.iter_mut() {
                 for op in p.ops.iter_mut() {
                     (op.latency, op.interval) = match op.class {
@@ -521,9 +582,9 @@ pub fn preset(name: &str) -> Option<SimConfig> {
             c.bpred.tage_table_bits = 11;
             c.bpred.tage_max_history = 640;
             c.bpred.btb_entries = 8192;
-            // Golden Cove handles about 128 taken branches back to back; a
+            // Modern big cores handle about 128 taken branches back to back; a
             // miss there that hits the next BTB level costs one cycle
-            // (Chips and Cheese, "Popping the Hood on Golden Cove", 2021).
+            // (published microbenchmark measurements).
             c.bpred.btb_l0_entries = 128;
             c.bpred.btb_bubble = 1;
             c.mem.l1d.size_kb = 48;
@@ -589,20 +650,20 @@ pub fn preset(name: &str) -> Option<SimConfig> {
                 fetch_queue: 16,
                 issue_width: 2,
                 execute_stages: 5,
-                // 6 lost fetch cycles per misprediction: SiFive U74 4 to 6
-                // (U74 manual, 3.2.6), Cortex-A55 8 (LLVM's A55 model).
+                // 6 lost fetch cycles per misprediction: embedded
+                // application-class cores lose 4 to 8 (core manuals, LLVM).
                 branch_resolve_stage: 3,
                 mispredict_penalty: 3,
                 fus: default_fus(2, 1, 1, 1, 1),
                 ..InOrderConfig::default()
             };
-            // Cortex-A55 / SiFive U74 class: 3-cycle load-to-use
+            // Embedded application class: 3-cycle load-to-use
             // (1 AGU cycle + 2-cycle L1D).
             c.mem.l1d.hit_latency = 2;
             c.bpred.kind = DirKind::Gshare;
-            // Cortex-A55: a 48-entry micro-BTB gives zero-bubble taken
-            // branches, others take 3 cycles (Chips and Cheese, "Arm's
-            // Cortex A55", 2024). The fetch queue hides most of these bubbles.
+            // A 48-entry first-level BTB gives zero-bubble taken branches,
+            // others take 3 cycles (published microbenchmark measurements).
+            // The fetch queue hides most of these bubbles.
             c.bpred.btb_l0_entries = 48;
             c.bpred.btb_bubble = 2;
             c.mem.l3 = None;
@@ -697,6 +758,15 @@ impl SimConfig {
         let base = preset(&base_name).ok_or_else(|| SimError::Config(format!("unknown preset `{base_name}`")))?;
         let mut tree = serde_json::to_value(&base).unwrap();
         reject_unknown_keys(&v, &tree)?;
+        // A DRAM preset in the tree is loaded first; the keys given with it
+        // override its values.
+        if let Some(name) = v.pointer("/mem/dram/preset").cloned() {
+            if let Some(f) = v.get("freq_ghz").cloned() {
+                tree["freq_ghz"] = f;
+            }
+            tree["mem"]["dram"]["preset"] = name;
+            crate::mem::dram_presets::after_set(&mut tree, "mem.dram.preset")?;
+        }
         merge(&mut tree, &v);
         if let Some(o) = tree.as_object_mut() {
             o.remove("preset");
@@ -706,7 +776,8 @@ impl SimConfig {
 
     /// Set a value by dotted path, e.g. `ooo.rob_size` = `256`,
     /// `mem.l2` = `null`, `bpred.kind` = `gshare`. The value is parsed as JSON
-    /// and falls back to a string.
+    /// and falls back to a string. Setting `mem.dram.preset` loads that DRAM
+    /// technology into the DRAM keys.
     pub fn set(&mut self, path: &str, value: &str) -> SimResult<()> {
         let parsed: Value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
         self.set_value(path, parsed)
@@ -750,6 +821,7 @@ impl SimConfig {
                 _ => return Err(SimError::Config(format!("`{path}`: cannot index into a scalar"))),
             };
         }
+        crate::mem::dram_presets::after_set(&mut tree, path)?;
         *self = serde_json::from_value(tree).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
         Ok(())
     }
@@ -822,6 +894,17 @@ impl SimConfig {
              RISC-V reserves 31/32, x86 17/16)"
                 .into(),
         );
+        // RISC-V reserves 32 architectural vector registers, and one micro-op
+        // can write as many vector registers as it has destinations (a vector
+        // load piece writes two): fewer free registers could never rename it.
+        let min_vec = 32 + crate::types::MicroOp::default().dsts.len() as u32;
+        need(
+            o.vec_phys_regs >= min_vec,
+            format!(
+                "ooo.vec_phys_regs must be >= {min_vec} (32 architectural + 2 per micro-op; got {})",
+                o.vec_phys_regs
+            ),
+        );
         check_fus("ooo.fus", &o.fus, &mut errs);
         let i = &self.inorder;
         for (k, v) in [
@@ -871,9 +954,37 @@ impl SimConfig {
         if b.btb_entries < b.btb_assoc.max(1) {
             errs.push(format!("bpred.btb_entries must be >= bpred.btb_assoc (got {})", b.btb_entries));
         }
+        for (k, v, lo, hi) in [
+            ("perceptron_tables", b.perceptron_tables, 1, 32),
+            ("perceptron_table_bits", b.perceptron_table_bits, 4, 16),
+            ("perceptron_history", b.perceptron_history, 1, 256),
+            ("loop_bits", b.loop_bits, 1, 12),
+            ("sc_tables", b.sc_tables, 1, 8),
+            ("sc_table_bits", b.sc_table_bits, 4, 16),
+            ("ittage_tables", b.ittage_tables, 1, 16),
+            ("ittage_table_bits", b.ittage_table_bits, 4, 20),
+            ("ittage_tag_bits", b.ittage_tag_bits, 4, 16),
+            ("ittage_max_history", b.ittage_max_history, 8, 4096),
+        ] {
+            if !(lo..=hi).contains(&v) {
+                errs.push(format!("bpred.{k} must be in {lo}..={hi} (got {v})"));
+            }
+        }
+        if b.perceptron_history < b.perceptron_tables || b.perceptron_history > 16 * b.perceptron_tables {
+            errs.push(format!(
+                "bpred.perceptron_history must be between bpred.perceptron_tables and 16 x bpred.perceptron_tables \
+                 (history segments are 1 to 32 bits; got {} bits for {} tables)",
+                b.perceptron_history, b.perceptron_tables
+            ));
+        }
         let m = &self.mem;
         check_cache("mem.l1i", &m.l1i, &mut errs);
         check_cache("mem.l1d", &m.l1d, &mut errs);
+        for (k, c) in [("mem.l1i", &m.l1i), ("mem.l1d", &m.l1d)] {
+            if c.inclusion != Inclusion::NonInclusive {
+                errs.push(format!("{k}.inclusion must be non_inclusive (an L1 has no level above it)"));
+            }
+        }
         if let Some(c) = &m.l2 {
             check_cache("mem.l2", c, &mut errs);
         }
@@ -881,9 +992,38 @@ impl SimConfig {
             check_cache("mem.l3", c, &mut errs);
         }
         check_dram("mem.dram", &m.dram, &mut errs);
+        check_dram_clock("mem.dram", &m.dram, "freq_ghz", self.freq_ghz, &mut errs);
+        crate::mem::coherence::check(self, &mut errs);
+        crate::energy::check("energy", &self.energy, &crate::energy::cpu_params(self), &mut errs);
+        let v = &self.vector;
+        let vlen_ok = (128..=1024).contains(&v.vlen) && v.vlen.is_power_of_two();
+        if !vlen_ok {
+            errs.push(format!("vector.vlen must be a power of two from 128 to 1024 (got {})", v.vlen));
+        }
+        let dp_max = if vlen_ok { v.vlen } else { 1024 };
+        if !(64..=dp_max).contains(&v.datapath_bits) || !v.datapath_bits.is_power_of_two() {
+            errs.push(format!(
+                "vector.datapath_bits must be a power of two from 64 to vector.vlen (got {})",
+                v.datapath_bits
+            ));
+        }
         let sp = &self.sim.sampling;
         if sp.unit_insts == 0 {
             errs.push("sim.sampling.unit_insts must be >= 1".into());
+        }
+        if self.sim.multithreaded {
+            for (k, set) in [
+                ("sim.warmup_insts", self.sim.warmup_insts > 0),
+                ("sim.fast_forward_insts", self.sim.fast_forward_insts > 0),
+                ("sim.roi_only", self.sim.roi_only),
+            ] {
+                if set {
+                    errs.push(format!("{k} is not supported with sim.multithreaded"));
+                }
+            }
+        }
+        if let Err(e) = self.gpu.gpu_config() {
+            errs.push(format!("gpu: {e}"));
         }
         if errs.is_empty() {
             Ok(())
@@ -935,22 +1075,20 @@ pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
     if c.ports == 0 {
         errs.push(format!("{path}.ports must be >= 1"));
     }
-    match c.prefetcher {
-        Prefetcher::None => {}
-        Prefetcher::NextLine { degree: 0 } => {
-            errs.push(format!("{path}.prefetcher.degree must be >= 1"));
-        }
-        Prefetcher::Stride { degree, table } => {
-            if !(1..=8).contains(&degree) {
-                errs.push(format!(
-                    "{path}.prefetcher.degree must be in 1..=8 for the stride prefetcher (got {degree})"
-                ));
-            }
-            if table == 0 {
-                errs.push(format!("{path}.prefetcher.table must be >= 1"));
-            }
-        }
-        _ => {}
+    if crate::mem::replacement::find(c.replacement.name()).is_none() {
+        errs.push(format!(
+            "{path}.replacement: unknown policy `{}` (valid: {})",
+            c.replacement.name(),
+            crate::mem::replacement::names().join(", ")
+        ));
+    }
+    let line = c.line_bytes.max(4).next_power_of_two();
+    let ways = c.assoc.max(1) as usize;
+    let sets = (c.size_kb.max(1) as usize * 1024 / line as usize / ways).max(1);
+    let g = crate::mem::replacement::Geometry { sets, ways, line_bytes: line };
+    if let Err(e) = crate::mem::prefetch::build(&c.prefetcher, &g) {
+        let sep = if e.starts_with("unknown") { ": " } else { "." };
+        errs.push(format!("{path}.prefetcher{sep}{e}"));
     }
 }
 
@@ -976,6 +1114,61 @@ pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
             "{path}.t_refi must be 0 (no refresh) or > t_rfc + t_ras + t_rp + t_rcd = {row_cycle} (got {})",
             d.t_refi
         ));
+    }
+    if !crate::mem::DRAM_PRESET_NAMES.contains(&d.preset.as_str()) {
+        errs.push(format!(
+            "{path}.preset must be one of {} (got `{}`)",
+            crate::mem::DRAM_PRESET_NAMES.join(", "),
+            d.preset
+        ));
+    }
+    if !(d.clock_ghz.is_finite() && (0.0..=100.0).contains(&d.clock_ghz)) {
+        errs.push(format!(
+            "{path}.clock_ghz must be 0 (timings in core cycles) or in (0, 100] GHz (got {})",
+            d.clock_ghz
+        ));
+    }
+    if d.bank_groups == 0 || d.bank_groups > d.banks.max(1) || !d.banks.is_multiple_of(d.bank_groups.max(1)) {
+        errs.push(format!("{path}.bank_groups must be >= 1 and divide banks = {} (got {})", d.banks, d.bank_groups));
+    }
+    for (k, long, short, sk) in [
+        ("t_ccd_l", d.t_ccd_l, d.t_ccd, "t_ccd"),
+        ("t_rrd_l", d.t_rrd_l, d.t_rrd, "t_rrd"),
+        ("t_wtr_l", d.t_wtr_l, d.t_wtr, "t_wtr"),
+    ] {
+        if long != 0 && long < short {
+            errs.push(format!("{path}.{k} must be 0 (same as {sk}) or >= {sk} = {short} (got {long})"));
+        }
+    }
+}
+
+/// Validate the DRAM data rate at the core clock `core_ghz` (the root key
+/// `clock_key`): the bus must move at least 1/16 byte per core cycle.
+pub fn check_dram_clock(path: &str, d: &DramConfig, clock_key: &str, core_ghz: f64, errs: &mut Vec<String>) {
+    if !(core_ghz > 0.0 && core_ghz.is_finite()) || d.clock_ghz <= 0.0 {
+        return;
+    }
+    let per_core_cycle = d.bytes_per_cycle * d.clock_ghz / core_ghz;
+    if per_core_cycle < 1.0 / 16.0 {
+        errs.push(format!(
+            "{path}: bytes_per_cycle x clock_ghz / {clock_key} = {per_core_cycle:.4} bytes per core cycle; it must be \
+             at least 1/16"
+        ));
+    }
+    // Rounding each timing up to whole core cycles can break the invariants
+    // checked in DRAM clocks (at a very low core clock): check them again on
+    // the values the controller will use.
+    let c = d.at_clock(core_ghz);
+    let row = c.t_rfc as u64 + c.t_ras as u64 + c.t_rp as u64 + c.t_rcd as u64;
+    if c.t_refi != 0 && (c.t_refi as u64) <= row {
+        errs.push(format!(
+            "{path}: at {clock_key} = {core_ghz} the refresh interval is {} core cycles, not more than t_rfc + t_ras + \
+             t_rp + t_rcd = {row} core cycles after rounding up; raise {clock_key} or {path}.t_refi",
+            c.t_refi
+        ));
+    }
+    if c.t_ccd == 0 {
+        errs.push(format!("{path}: at {clock_key} = {core_ghz}, t_ccd rounds to 0 core cycles; raise {clock_key}"));
     }
 }
 
@@ -1013,8 +1206,10 @@ fn check_keys(partial: &Value, base: &Value, path: &str, errs: &mut Vec<String>)
         }
         return;
     };
-    // Internally tagged enums (`kind`) have per-variant fields.
-    if p.contains_key("kind") || b.contains_key("kind") {
+    // Internally tagged enums (`kind`) have per-variant fields. An empty
+    // object in the base is a free-form map (for example
+    // `energy.overrides`), whose keys are validated by its own check.
+    if p.contains_key("kind") || b.contains_key("kind") || b.is_empty() {
         return;
     }
     for (k, v) in p {
@@ -1034,7 +1229,7 @@ fn check_keys(partial: &Value, base: &Value, path: &str, errs: &mut Vec<String>)
     }
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {
@@ -1129,6 +1324,18 @@ mod tests {
     }
 
     #[test]
+    fn energy_overrides_load_from_a_file_and_bad_names_are_rejected() {
+        let c = SimConfig::from_toml("[energy.overrides]\n\"l2.access_pj\" = 30\n").unwrap();
+        assert_eq!(c.energy.overrides.get("l2.access_pj").copied(), Some(30.0));
+        c.validate().unwrap();
+        let bad = SimConfig::from_toml("[energy.overrides]\n\"l2.acess_pj\" = 30\n")
+            .and_then(|c| c.validate().map(|_| c))
+            .unwrap_err()
+            .to_string();
+        assert!(bad.contains("l2.acess_pj"), "{bad}");
+    }
+
+    #[test]
     fn unknown_keys_are_rejected_with_a_suggestion() {
         let e = SimConfig::from_partial(serde_json::json!({"ooo": {"rob_sise": 999}})).unwrap_err().to_string();
         assert!(e.contains("unknown key `rob_sise` in `ooo`, did you mean `rob_size`?"), "{e}");
@@ -1144,6 +1351,21 @@ mod tests {
             serde_json::json!({"mem": {"l1d": {"prefetcher": {"kind": "stride", "degree": 4, "table": 32}}}}),
         )
         .unwrap();
+    }
+
+    /// The refresh invariant holds in DRAM clocks but breaks once every
+    /// timing is rounded up to whole cycles of a very slow core.
+    #[test]
+    fn dram_invariants_are_checked_after_the_conversion() {
+        let mut c = preset("ooo-small").unwrap();
+        let d = &mut c.mem.dram;
+        d.t_refi = d.t_rfc + d.t_ras + d.t_rp + d.t_rcd + 1;
+        c.validate().unwrap();
+        c.freq_ghz = 0.05;
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("mem.dram: at freq_ghz = 0.05 the refresh interval is 21 core cycles"), "{e}");
+        c.mem.dram.t_refi *= 2;
+        c.validate().unwrap();
     }
 
     #[test]
@@ -1178,6 +1400,67 @@ mod tests {
         ] {
             assert!(e.contains(want), "missing `{want}` in: {e}");
         }
+    }
+
+    #[test]
+    fn dram_presets_load_and_later_keys_override_them() {
+        // `-s mem.dram.preset=NAME` loads the device keys; keys set after
+        // it change them (in nCK of the preset's clock).
+        let mut c = SimConfig::default();
+        c.set("mem.dram.preset", "ddr5-4800").unwrap();
+        assert_eq!(c.mem.dram, crate::mem::DramConfig::preset_named("ddr5-4800").unwrap());
+        assert_eq!((c.mem.dram.clock_ghz, c.mem.dram.t_cas, c.mem.dram.bank_groups), (2.4, 40, 8));
+        c.set("mem.dram.t_cas", "44").unwrap();
+        assert_eq!((c.mem.dram.t_cas, c.mem.dram.preset.as_str()), (44, "ddr5-4800"));
+        c.validate().unwrap();
+        let e = SimConfig::default().set("mem.dram.preset", "ddr9").unwrap_err().to_string();
+        assert!(e.contains("unknown DRAM preset `ddr9`") && e.contains("lpddr5-6400"), "{e}");
+        // In a file the preset is loaded first and the keys beside it win,
+        // whatever their order.
+        let p =
+            SimConfig::from_partial(serde_json::json!({"mem": {"dram": {"t_rcd": 50, "preset": "hbm2e"}}})).unwrap();
+        assert_eq!((p.mem.dram.t_rcd, p.mem.dram.channels, p.mem.dram.preset.as_str()), (50, 16, "hbm2e"));
+        let t = SimConfig::from_toml(&p.to_toml()).unwrap();
+        assert_eq!(t, p);
+        // A complete configuration (as Python passes it) keeps its keys.
+        assert_eq!(SimConfig::from_partial(serde_json::to_value(&p).unwrap()).unwrap(), p);
+        // A file written before DRAM timings had a clock counts them in
+        // cycles of 3 GHz (the clock of every CPU preset).
+        let mut old = serde_json::to_value(SimConfig::default()).unwrap();
+        let dram = old["mem"]["dram"].as_object_mut().unwrap();
+        for k in ["preset", "clock_ghz", "bank_groups", "t_ccd_l", "t_rrd_l", "t_wtr_l"] {
+            dram.remove(k);
+        }
+        assert_eq!(SimConfig::from_json(&old.to_string()).unwrap(), SimConfig::default());
+        assert_eq!(SimConfig::from_partial(old).unwrap(), SimConfig::default());
+    }
+
+    #[test]
+    fn dram_keys_are_validated() {
+        let mut c = SimConfig::default();
+        for (k, v) in [
+            ("mem.dram.bank_groups", "3"),
+            ("mem.dram.t_ccd_l", "2"),
+            ("mem.dram.clock_ghz", "-1"),
+            ("mem.dram.preset", "\"custom\""),
+        ] {
+            c.set(k, v).unwrap();
+        }
+        c.mem.dram.preset = "ddr2".into();
+        let e = c.validate().unwrap_err().to_string();
+        for want in [
+            "mem.dram.bank_groups must be >= 1 and divide banks = 16 (got 3)",
+            "mem.dram.t_ccd_l must be 0 (same as t_ccd) or >= t_ccd = 8 (got 2)",
+            "mem.dram.clock_ghz must be 0",
+            "mem.dram.preset must be one of",
+        ] {
+            assert!(e.contains(want), "missing `{want}` in: {e}");
+        }
+        let mut c = SimConfig::default();
+        c.set("mem.dram.preset", "lpddr5-6400").unwrap();
+        c.freq_ghz = 300.0;
+        let e = c.validate().unwrap_err().to_string();
+        assert!(e.contains("bytes per core cycle"), "{e}");
     }
 
     #[test]
@@ -1219,5 +1502,42 @@ mod tests {
         for p in PRESETS {
             preset(p.0).unwrap().validate().unwrap();
         }
+    }
+    #[test]
+    fn predictor_names_and_sizes_are_validated() {
+        let mut c = SimConfig::default();
+        let e = c.set("bpred.kind", "gshrae").unwrap_err().to_string();
+        assert!(e.contains("unknown branch direction predictor `gshrae`") && e.contains("tage_sc_l"), "{e}");
+        let e = c.set("bpred.indirect_kind", "btb").unwrap_err().to_string();
+        assert!(e.contains("unknown indirect target predictor `btb` (registered: table, ittage)"), "{e}");
+        for (k, v) in [("bpred.kind", "perceptron"), ("bpred.indirect_kind", "ittage")] {
+            c.set(k, v).unwrap();
+        }
+        assert_eq!((c.bpred.kind, c.bpred.indirect_kind), (DirKind::Perceptron, crate::bpred::IndirectKind::Ittage));
+        c.validate().unwrap();
+        for (k, v) in [
+            ("bpred.perceptron_tables", "8"),
+            ("bpred.perceptron_history", "300"),
+            ("bpred.loop_bits", "0"),
+            ("bpred.sc_tables", "9"),
+            ("bpred.ittage_tag_bits", "17"),
+            ("bpred.ittage_max_history", "4"),
+        ] {
+            c.set(k, v).unwrap();
+        }
+        let e = c.validate().unwrap_err().to_string();
+        for want in [
+            "bpred.perceptron_history must be in 1..=256",
+            "bpred.perceptron_history must be between bpred.perceptron_tables and 16 x",
+            "bpred.loop_bits must be in 1..=12",
+            "bpred.sc_tables must be in 1..=8",
+            "bpred.ittage_tag_bits must be in 4..=16",
+            "bpred.ittage_max_history must be in 8..=4096",
+        ] {
+            assert!(e.contains(want), "missing `{want}` in: {e}");
+        }
+        // Older configurations without the new keys still load, with defaults.
+        let c = SimConfig::from_partial(serde_json::json!({"bpred": {"kind": "tournament"}})).unwrap();
+        assert_eq!(c.bpred.indirect_kind, crate::bpred::IndirectKind::Table);
     }
 }

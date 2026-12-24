@@ -1,6 +1,6 @@
 ---
 title: GUI tour
-description: A guided tour of the simpipe desktop app - home screen, pipeline view, dashboard, code hot spots, memory, sweeps, GPU mode and keyboard shortcuts.
+description: A guided tour of the simpipe desktop app - home screen, pipeline view, dashboard, code hot spots, memory, sweeps, A/B comparison, exports, GPU mode, settings and keyboard shortcuts.
 lede: The simpipe desktop app shows the machine at work. The simulation runs on a background thread, so the interface stays responsive even at full speed. This page walks through every view and explains how to read it.
 ---
 
@@ -24,9 +24,9 @@ From a source checkout, `cargo run --release -p simpipe-ui` builds and starts it
 
 | Area | What it holds |
 |---|---|
-| **Top bar** | The **CPU / GPU** mode switch, the **Program** picker, the **Machine** (preset) picker, the run controls (**Run**, **Step**, reset), the speed control, live cycle and IPC counters, and the **More** menu |
+| **Top bar** | The **CPU / GPU** mode switch, the **Program** picker, the **Machine** (preset) picker, the run controls (**Run**, **Step**, reset), the speed control, live cycle and IPC counters, and the **More** menu (files, recent files, exports, Compare, Settings) |
 | **Left panel** | The machine configuration: every parameter of the current preset, grouped and searchable |
-| **Tabs** | The views described below. In CPU mode: Home, Dashboard, Architecture, Pipeline, Code, Registers, Memory, Console, Sweep. In GPU mode: Home, Kernel, Launch, GPU Dashboard, Architecture, Buffers, Console |
+| **Tabs** | The views described below. In CPU mode: Home, Dashboard, Architecture, Pipeline, Code, Registers, Memory, Console, Sweep, Compare. In GPU mode: Home, Kernel, Launch, GPU Dashboard, Architecture, Buffers, Console |
 | **Metrics strip** | The key numbers of the current run, always visible: IPC, CPI, cycles, instructions, branch MPKI, prediction accuracy, miss rates, load latency |
 | **Status bar** | Run state, program, ISA and preset, and the host simulation speed |
 
@@ -120,7 +120,7 @@ The Pipeline tab is a Konata-style diagram of the most recent micro-ops. Each ro
 - **Long orange execute segments** are *long-latency loads*: execute took 20 or more cycles, which almost always means a cache miss. Rows below them that sit in **Q** are waiting for the loaded value.
 - **Long C segments** are instructions that finished early but must wait for an older, slower instruction to retire. On an out-of-order core this is normal and harmless: it is the window doing its job.
 - **A red triangle** marks a *mispredicted branch*. A dashed line drops from the point where it resolved. Fetch was blocked until then, so the next row starts after the line: the gap is the misprediction cost.
-- **Hatched red rows** were *squashed* by a memory-order violation and re-fetched. Enable the **Squashed** checkbox to see them.
+- **Hatched red rows** were *squashed*: by a memory-order violation (and re-fetched), or because they were on the wrong path of a misprediction (with `ooo.wrong_path` on). Enable the **Squashed** checkbox to see them.
 
 Hover over any row for the details: PC, disassembly, the cycle each stage started, execute latency and memory latency. Click a row to pin the tooltip. **Follow** keeps the newest micro-ops in view, **Fit** zooms to the whole window, **Compact / Default / Large** change the row height, and <kbd>Ctrl</kbd> + mouse wheel zooms the time axis. **Export Kanata** saves the window as a log for the [Konata](https://github.com/shioyadan/Konata) viewer.
 
@@ -147,7 +147,7 @@ The Dashboard summarizes the run. The tiles at the top show IPC, CPI, instructio
 
 **Dispatch stalls** count the cycles in which rename could not dispatch, by reason: fetch empty, issue queue full, ROB full, load or store queue full, physical registers exhausted, mispredict recovery, I-cache stall, serializing instructions. A large *ROB full* share on a memory-bound program, for example, says a bigger window would help.
 
-The time series on the right plot **IPC over time** (per interval and cumulative), the L1D miss rate and branch MPKI. Program phases show up as plateaus and steps.
+The time series on the right plot **IPC over time** (per interval and cumulative), the L1D miss rate and branch MPKI. Program phases show up as plateaus and steps. The small export button at the top right of each plot saves it as a PNG image or an SVG figure (see [Exporting results and figures](#exporting-results-and-figures)).
 
 ## Architecture view
 
@@ -164,20 +164,28 @@ The Architecture tab draws the simulated machine as a die seen from above: every
 | Fetch | cycles in which fetch delivered micro-ops / cycles |
 | Decoder, rename and issue lanes | cycles in which at least that many micro-ops passed / cycles (lane 1 is busiest) |
 | ROB, scheduler, load and store queues, store buffer, fetch buffer | mean occupancy / capacity |
-| Physical register files | mean renamed registers in use / rename pool |
+| Physical register files (integer, FP, and vector when the core has a vector unit) | mean renamed registers in use / registers left for renaming (the physical registers less the ISA's architectural ones: RISC-V 31 integer, 32 FP and 32 vector; x86-64 17 integer with RFLAGS and 16 XMM) |
 | Issue ports (one column per functional unit) | busy cycles / cycles |
 | Commit | committed micro-ops / (cycles x commit width) |
 | Direction predictor, BTB, return stack | predictions / (cycles x fetch blocks per cycle) |
-| Caches | accesses / (cycles x ports) |
-| Memory controller | DRAM data-bus busy cycles / (cycles x channels) |
+| In-order hardware threads | the thread's issued micro-ops / (cycles x issue width): the threads' figures add up to the issue slots used |
+| In-order execute stages | issued micro-ops / (cycles x issue width): every micro-op passes each stage in turn, so the stages read alike |
+| Caches | accesses / (cycles x ports); a sliced L3 counts all its slices (ports x slices) |
+| L3 slices (chip view) | the slice's accesses / (cycles x its ports) |
+| Interconnect (ring, mesh or crossbar, chip view) | flits / (cycles x links): a link carries one flit per cycle |
+| Memory controller | DRAM data-bus busy cycles / (cycles x channels); a controller of the chip view is one channel: its busy cycles / cycles |
 
-A thin bar along the bottom of a cache shows its MSHR occupancy (blue); on the branch predictor it shows the mispredict rate (red, full at 20%). Hover any block for its exact numbers, or click it to pin a card with a sparkline of its recent utilization. Wires carry moving light pulses whose speed and density follow the traffic on that link: fetched micro-ops, the issue bus, loads and stores, misses from one cache level to the next.
+A thin bar along the bottom of a cache shows its MSHR occupancy (blue); on the branch predictor it shows the mispredict rate (red, full at 20%). Hover any block for its exact numbers, or click it to pin a card: its large figure is the exact value the colour stands for (the utilization, or in Power mode the power relative to the hottest block), with a sparkline of its recent history. Wires carry moving light pulses whose speed and density follow the traffic on that link: fetched micro-ops, the issue bus, loads and stores, and the requests one cache level sends to the next (misses that fetch a line, prefetches and write-backs) over the next level's ports, or, into DRAM, the lines they move over the DRAM's bandwidth.
 
-**Live or whole run.** *Live* shows the last 0.3 seconds of simulation, so you see program phases come and go: a memory-bound phase lights up the caches and the memory controller while the core cools, a compute phase heats the issue ports. *Whole run* shows averages since the start. When the run is paused or finished, the picture holds still.
+**Busy time booked ahead.** The memory system books a DRAM transfer when it schedules it, which can be ahead of the simulated time (writes drained after a GPU kernel ends, for example). The DRAM blocks count only the busy cycles that have elapsed at each snapshot. Functional units, the in-order store buffer and the GPU's local memory book their whole occupancy when an operation issues; what that moves between windows is at most one operation's latency per unit, which a window of millions of cycles does not show, and a reading never exceeds 100%.
 
-**Several cores.** With more than one core, the **Chip** view shows every core as a tile with a miniature of its floorplan, around the shared L3 and the memory controllers; click a tile (or pick **Core**) to open that core. Double-click the background to return to the chip.
+**Live or whole run.** *Live* shows what the simulation did during the last 0.3 seconds of wall-clock time (between the newest statistics snapshot and one taken 0.3 s earlier), so you see program phases come and go: a memory-bound phase lights up the caches and the memory controller while the core cools, a compute phase heats the issue ports. Just after a start, when there is less history than that, it covers the run since the first snapshot. How many simulated cycles 0.3 s holds depends on the host's speed, so Live screenshots differ from machine to machine; *Whole run* (`,whole` in screenshot mode) is reproducible. *Whole run* shows averages since the start. When the run is paused or finished, the picture holds still.
 
-**GPU.** In GPU mode the **Device** view shows the compute units (CUs) in clusters on both sides of the L2, with the memory controllers along the top and bottom edges. A CU tile's colour is its issue-slot use; the strip along its bottom shows its ALU, SFU and LD/ST pipelines. Click a tile (or pick **CU**) to open one compute unit: its Sub-Group (SG) schedulers, register file, ALU, SFU and LD/ST pipelines (one column per unit, with its SIMD lanes), local memory banks, L1 data cache and barrier unit. Under MIMD the schedulers become an array of scalar cores and every SIMD lane a scalar unit.
+**Power.** The **Utilization / Power** switch recolours the blocks by power instead: each block's share of the energy spent in the window (live or whole run), from the [first-order energy model](energy.html), with the same palette. The block with the most power is drawn hottest and the others in proportion; the hover card gives a block's average power in milliwatts and its share of the total, and the corner shows the chip's average power. Every energy component is counted exactly once: a structure drawn as several blocks (decoder lanes, issue ports, the two crossbar halves) shares its energy among them, the energy of a sliced L2 or L3 is the slices' own (the GPU's L2 is split by the slices' accesses), and the DRAM's is split among the channels by their busy cycles. Components without a block of their own, the clock above all, are shared among the blocks of their core (or CU, or the memory side) in proportion to the blocks' own energy, so the blocks of a view add up to the energy of what it shows. A core tile drawn around a miniature carries no power of its own (its blocks do; its hover card gives the core's total), and the in-order execute stages and the interconnect, which the energy model does not price, stay cool.
+
+**Several cores.** With more than one core, the **Chip** view shows every core as a tile with a miniature of its floorplan, around the shared L3 and the memory controllers (one per DRAM channel); click a tile (or pick **Core**) to open that core. When the L3 is sliced (`mem.noc`), the chip view draws each slice, between two bands of the ring, mesh or crossbar that links them to the cores. With many cores the tiles become too small for a miniature and are drawn as one block each, coloured by the core's issue-slot use, with the core's L2 as a strip. Double-click the background to return to the chip.
+
+**GPU.** In GPU mode the **Device** view shows the compute units (CUs) in clusters on both sides of the L2, with the memory controllers (one per DRAM channel) along the top and bottom edges. A CU tile's colour is its issue-slot use; the strip along its bottom shows its ALU, SFU and LD/ST pipelines, and its matrix units when the configuration has any. Click a tile (or pick **CU**) to open one compute unit: its Sub-Group (SG) schedulers, register file, ALU, SFU and LD/ST pipelines (one column per unit, with its SIMD lanes), matrix units, local memory banks, L1 data cache and barrier unit. Under MIMD the schedulers become an array of scalar cores and every SIMD lane a scalar unit. The wire from the LD/ST pipelines to the L1 carries every global memory sector request; the wire from the L1 to the crossbar port, and the cluster links, carry only what goes on to the L2 (L1 misses, stores and atomics). Both are measured against what the LD/ST units can send (one 128-byte segment per unit per cycle), or, with a bandwidth-limited crossbar (`xbar.port_bytes`), as bytes through the CUs' ports over the port bandwidth.
 
 <figure class="shot"><a href="../assets/screenshots/18-gpu-architecture.png"><img src="../assets/screenshots/18-gpu-architecture.png" width="1600" height="900" loading="lazy" alt="Architecture tab in GPU mode: compute-unit tiles around a central L2, memory controllers along the edges"></a><figcaption>A GPU device: compute units around the L2, memory controllers along the edges.</figcaption></figure>
 
@@ -185,7 +193,7 @@ A thin bar along the bottom of a cache shows its MSHR occupancy (blue); on the b
 
 <figure class="shot"><a href="../assets/screenshots/03-cpu-code.png"><img src="../assets/screenshots/03-cpu-code.png" width="1600" height="900" loading="lazy" alt="Code tab with disassembly, execution counts and stall cycles, and a hot-spot list on the right"></a><figcaption>Disassembly with per-instruction execution counts and stall cycles, and the hot-spot ranking.</figcaption></figure>
 
-The Code tab shows the disassembly around the current PC with symbol names. Two columns are filled in as the program runs: **EXEC**, how many times each instruction committed, and **STALL CYC**, how many cycles it spent blocking retirement at the head of the ROB. **Hot spots** ranks the instructions by their share of stall cycles: these are the instructions that cost time. In CoreMark they are byte and word loads in the list-processing code. **Follow PC** keeps the view on the instruction being executed.
+The Code tab shows the disassembly around the current PC with symbol names. Two columns are filled in as the program runs: **EXEC**, how many times each instruction committed, and **STALL CYC**, how many cycles it spent blocking retirement at the head of the ROB. **Hot spots** ranks the instructions by their share of stall cycles: these are the instructions that cost time. Each hot spot also shows its L1D (and L2) misses, how often it was mispredicted and what its stall cycles mostly waited for (L1, L2, L3, DRAM, the store buffer or the core); the [per-instruction profile](results.html#per-instruction-profile) section explains the fields. In CoreMark they are byte and word loads in the list-processing code. **Follow PC** keeps the view on the instruction being executed.
 
 ## Registers
 
@@ -210,6 +218,44 @@ The Console shows the program's output (stdout and stderr) and an event log: pro
 <figure class="shot"><a href="../assets/screenshots/07-cpu-sweep.png"><img src="../assets/screenshots/07-cpu-sweep.png" width="1600" height="900" loading="lazy" alt="Sweep tab with parameter, values, instruction limit and metric fields"></a><figcaption>Sweep any parameter and plot the result.</figcaption></figure>
 
 The Sweep tab runs the loaded program once per value of a parameter, in parallel, and plots the chosen metric. Pick a **Parameter** (any dotted path, for example `ooo.rob_size`), enter **Values** separated by commas (or use the *Powers of two* helper), set an **Instruction limit** to keep runs short (0 runs to completion), choose one or two **Metrics**, and press **Run sweep**. Results can be exported to CSV.
+
+## Comparing two runs (A/B)
+
+<figure class="shot"><a href="../assets/screenshots/19-cpu-compare.png"><img src="../assets/screenshots/19-cpu-compare.png" width="1600" height="900" loading="lazy" alt="Compare tab: CoreMark on ooo-medium (A) and ooo-small (B), a speedup banner, a table of key statistics with differences, top-down bars for both runs and their IPC over time"></a><figcaption>Compare: the same program on two machines, side by side.</figcaption></figure>
+
+The Compare tab puts two CPU runs side by side, **A** and **B**. Each side can come from:
+
+- **Run A and B**: the loaded program, run on two configurations in parallel. For each side, pick the **Current configuration** (the left panel), a preset or a configuration file, and optionally type **overrides** such as `ooo.rob_size=64, mem.l1d.size_kb=16` (the same `key=value` paths as the CLI's `-s`). The **Instruction limit** keeps the runs short (0 runs the whole program).
+- **Load JSON**: a statistics file written by `simpipe run --json` (also `--sample` results) or by the app's **Export statistics**.
+- **Use current run**: the statistics of the run on screen (finished or not).
+
+The banner sums up the result, for example *B is 1.956x slower than A (95.6% more cycles)*. When the runs committed different numbers of instructions it says so instead, since only IPC and rates then compare like for like.
+
+The **Key statistics** table lists IPC, CPI, cycles and instructions; the top-down breakdown (as shares of the dispatch slots); branch MPKI and prediction accuracy; the miss rate and MPKI of every cache level; the average load latency; and DRAM reads, read latency and row-hit rate. Each row shows A, B, the difference **B - A** (in percentage points for percentages) and the relative change. Green marks an improvement, red a regression; counts that only describe the run (instructions, ROB occupancy) are not rated. The export button at the top of the table saves it as CSV.
+
+On the right, **Over time** overlays the two runs' IPC, L1D miss rate, branch MPKI or ROB occupancy (A solid, B dashed), against committed instructions (so the same program phase lines up in both runs) or cycles. **Smooth** plots a moving average over about 5% of the run; the raw samples are short intervals and noisy. Below it, two stacked bars compare the top-down breakdowns. **Swap A and B** exchanges the sides. Recently loaded statistics files are also in **More &gt; Recent files**.
+
+## Exporting results and figures
+
+| What | How | Format |
+|---|---|---|
+| The run's statistics | **More &gt; Export statistics (JSON)**, or <kbd>Ctrl/Cmd</kbd>+<kbd>E</kbd> | The JSON of `simpipe run --json` (in GPU mode, of `simpipe gpu --json`). The Compare tab loads it back. Exporting before the run ends saves the statistics so far |
+| A plot | The export button at the top right of a plot (Dashboard, Sweep, Compare): **Save as PNG image** or **Save as SVG figure** | PNG: the plot as on screen. SVG: a vector figure redrawn from the same data in a light, print-friendly style, ready for papers and slides |
+| The window | **More &gt; Export window as PNG**, or <kbd>Ctrl/Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | PNG of the whole window, at the screen's resolution |
+| The comparison table | The export button of **Key statistics** in the Compare tab | CSV: one row per metric with A, B, the difference and the relative change |
+| A sweep | **Export CSV** in the Sweep tab | CSV: one row per value |
+
+## Settings, scale and session
+
+<figure class="shot"><a href="../assets/screenshots/20-settings.png"><img src="../assets/screenshots/20-settings.png" width="1600" height="900" loading="lazy" alt="Settings window with interface scale buttons from 75% to 200%, session options and the list of keyboard shortcuts"></a><figcaption>Settings: interface scale, session options and every keyboard shortcut.</figcaption></figure>
+
+Open **More &gt; Settings and all shortcuts** (<kbd>Ctrl/Cmd</kbd>+<kbd>,</kbd>).
+
+- **Interface scale** enlarges or shrinks everything, text included, from 75% to 200%. <kbd>Ctrl/Cmd</kbd>+<kbd>Plus</kbd>, <kbd>Ctrl/Cmd</kbd>+<kbd>Minus</kbd> and <kbd>Ctrl/Cmd</kbd>+<kbd>0</kbd> change it from anywhere.
+- **The session is kept between runs**: the machine configuration (preset and edits, CPU and GPU), the last program, the speed, the interface scale, the window size and the panel widths, and up to 12 recent files (programs, configurations and statistics files) in **More &gt; Recent files**. With **Reopen the last program at start** (on by default) the app loads it again, paused, ready to run. A program given on the command line takes its place.
+- **Restore default settings** resets the scale and the session options; **Clear recent files** empties the list.
+
+The session is stored in the app-data folder of the operating system (`~/Library/Application Support/simpipe` on macOS, `~/.local/share/simpipe` on Linux, `%APPDATA%\simpipe\data` on Windows). Deleting that folder starts the app afresh.
 
 ## The configuration panel
 
@@ -238,7 +284,7 @@ The [GPU programming guide](gpu-simt.html) explains how to read these numbers an
 
 Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd>, or drag a file onto the window. The import wizard recognizes the file type and guides you through the remaining choices before the program loads. You can import:
 
-- static Linux ELF executables for RISC-V (RV64GC) or x86-64;
+- static Linux ELF executables for RISC-V (RV64GCV) or x86-64;
 - RISC-V assembly (`.s`), assembled by the built-in assembler;
 - self-contained x86-64 object files (`.o`);
 - SIMT kernels (`.simt`), which switch the app to GPU mode;
@@ -254,12 +300,22 @@ Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kb
 | <kbd>S</kbd> | Step one cycle (or one instruction, if the step unit is set to Instr); in GPU mode, advance the launch by one step |
 | <kbd>Shift</kbd>+<kbd>S</kbd> | Step one instruction |
 | <kbd>R</kbd> | Reset, applying pending configuration changes; in GPU mode, restart the launch with fresh buffers |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>R</kbd> | Run or pause (launch, pause or resume in GPU mode), also while a button has the keyboard focus |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd> | Import a program |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>E</kbd> | Export the run's statistics (JSON) |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | Export the window as a PNG image |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> | Filter the pipeline diagram (Pipeline tab) |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>Enter</kbd> | Launch the kernel (GPU mode) |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>1</kbd> .. <kbd>8</kbd> | Go to the first .. eighth tab |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>9</kbd> | Go to the last tab (Compare in CPU mode) |
+| <kbd>Ctrl</kbd>+<kbd>Tab</kbd> | Next tab (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd>: previous) |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>,</kbd> | Settings |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>Plus</kbd> / <kbd>Minus</kbd> / <kbd>0</kbd> | Interface scale up, down, back to 100% |
+| <kbd>Tab</kbd> / <kbd>Shift</kbd>+<kbd>Tab</kbd> | Move the keyboard focus between controls (buttons, pickers, tabs); the focused one has a blue ring |
+| <kbd>Enter</kbd> or <kbd>Space</kbd> | Press the focused control |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the pipeline diagram |
 
-Shortcuts are ignored while a text field has keyboard focus, so typing a parameter value never starts a run. The **More** menu lists them too, together with **Save configuration**, **Load configuration** and **About, credits and citation**.
+Shortcuts are ignored while a text field has keyboard focus, so typing a parameter value never starts a run. Tooltips and menus show the shortcut of each control, and **Settings** lists them all. The **More** menu also has **Save configuration**, **Load configuration**, **Recent files**, the exports and **About, credits and citation**.
 
 ## Screenshots for papers and slides
 
@@ -269,4 +325,4 @@ Set `SIMPIPE_UI_SHOTS` to a directory and the app renders a screenshot of every 
 SIMPIPE_UI_SHOTS=shots cargo run --release -p simpipe-ui
 ```
 
-`SIMPIPE_UI_SHOTS_ONLY=architecture` limits the run to the tabs named (comma-separated), and `SIMPIPE_UI_ARCH_VIEW` picks the Architecture tab's view (`chip`, `core:2`, `device`, `cu:5`). `SIMPIPE_UI_VIDEO_ARCH=tour.mp4` records a one-minute tour of the Architecture tab (it needs `ffmpeg`); the simulations advance by scripted steps, so the recording looks the same on any machine.
+Screenshot mode always starts from the defaults: it neither reads nor writes the saved session, so the shots look the same on every machine. Besides every tab it captures the import wizard, a single-step pipeline view, the Compare tab (the showcase program on its machine and on `ooo-small`, 2 million instructions each) and the Settings window. `SIMPIPE_UI_SHOTS_ONLY=architecture` limits the run to the tabs named (comma-separated; also `wizard`, `step`, `compare` and `settings`), and `SIMPIPE_UI_ARCH_VIEW` picks the Architecture tab's view (`chip`, `core:2`, `device`, `cu:5`, optionally followed by `,whole`, `,noflow` or `,power`). The GPU shots run the built-in vector add unless `SIMPIPE_UI_GPU_KERNEL` names a `.simt` file, launched as `SIMPIPE_UI_GPU_LAUNCH` says (for example `grid=4,4,1;block=32,1,1;scalars=64;buffers=u32:2048:ones,u32:2048:ones,f32:4096:zero`). `SIMPIPE_UI_VIDEO_ARCH=tour.mp4` records a one-minute tour of the Architecture tab (it needs `ffmpeg`); the simulations advance by scripted steps, so the recording looks the same on any machine.

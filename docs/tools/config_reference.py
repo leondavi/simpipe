@@ -20,8 +20,8 @@ GPU_PRESETS = ["edu-tiny", "edu-small", "research-medium", "research-large"]
 CPU: dict[str, tuple[str, str, str]] = {
     "name": ("string", "Name shown in reports. Free text.", "any"),
     "model": ("enum", "Core model used for every core: `inorder` (multithreaded in-order pipeline) or `ooo` (out-of-order superscalar).", "`inorder`, `ooo`"),
-    "cores": ("int", "Independent cores. Each core runs its own copy of the program with private L1 and L2 caches; L3 and DRAM are shared.", "1 to 16"),
-    "freq_ghz": ("float", "Core clock. Used only to convert cycles to seconds in reports; DRAM timings are already in core cycles.", "1.0 to 5.0"),
+    "cores": ("int", "Cores, each with private L1 and L2 caches; L3 and DRAM are shared. Each core runs its own copy of the program, or, with `sim.multithreaded`, the threads of one process.", "1 to 16"),
+    "freq_ghz": ("float", "Core clock. Converts cycles to seconds in reports and in the time programs read (`clock_gettime`, the RISC-V `time` CSR), and the DRAM timings (counted in cycles of `mem.dram.clock_ghz`) to core cycles, so a higher clock makes a DRAM access cost more cycles and the same time.", "1.0 to 6.0"),
     # ooo
     "ooo.fetch_width": ("int", "Instructions fetched per cycle.", "2 to 16"),
     "ooo.fetch_block_bytes": ("int", "Bytes per fetch block. Fetch stops at a block boundary, so this also caps fetch bandwidth.", "16 to 64"),
@@ -39,12 +39,14 @@ CPU: dict[str, tuple[str, str, str]] = {
     "ooo.store_drain_width": ("int", "Stores the store buffer can write to the L1D per cycle.", "1 to 4"),
     "ooo.int_phys_regs": ("int", "Integer physical registers. Must exceed the architectural registers (more than 32).", "64 to 400"),
     "ooo.fp_phys_regs": ("int", "Floating-point and SIMD physical registers (more than 32).", "64 to 400"),
+    "ooo.vec_phys_regs": ("int", "RISC-V vector physical registers: at least 34 (the 32 architectural ones are reserved, and a vector load micro-op can write two). Each destination register of a vector instruction takes one, so LMUL 8 takes eight. Ignored for x86-64.", "48 to 256"),
     "ooo.mispredict_penalty": ("int", "Extra cycles to redirect fetch after a branch resolves as mispredicted.", "0 to 10"),
     "ooo.decode_redirect_penalty": ("int", "Bubble when a direct branch misses in the BTB and is redirected at decode.", "0 to 4"),
     "ooo.mem_dep": ("enum", "Memory-dependence policy. `store_sets`: loads speculate and a store-set predictor learns violating pairs. `conservative`: loads wait for every older store address. `oracle`: loads wait only for truly aliasing stores.", "`store_sets`, `conservative`, `oracle`"),
     "ooo.store_forward_latency": ("int", "Store-to-load forwarding latency after address generation.", "1 to 6"),
     "ooo.macro_fusion": ("bool", "x86: a single-micro-op flag-setting ALU instruction (cmp, test, add, sub, and, inc, dec) followed by a conditional branch on the flags uses one rename slot and one commit slot, as on Intel and AMD cores. No effect on RISC-V.", "`true`, `false`"),
     "ooo.fus": ("list", "Functional-unit pools; see the table below.", "see below"),
+    "ooo.wrong_path": ("bool", "Wrong-path execution. After a misprediction, fetch follows the predicted path and its instructions are executed speculatively until the branch resolves: they occupy the ROB, issue queue, load/store queues and functional units, and their loads access the caches (pollution and prefetching). The architectural state is restored exactly when the branch resolves, so results and committed instruction counts do not change. `false`: fetch stalls until the branch resolves. See [wrong-path execution](results.html#wrong-path-execution).", "`true`, `false`"),
     # inorder
     "inorder.threads": ("int", "Hardware threads (fine-grained multithreading). Each thread runs a copy of the program.", "1 to 8"),
     "inorder.store_buffer": ("int", "Stores waiting to write the L1D; loads fully covered by a buffered store forward from it.", "1 to 32"),
@@ -63,7 +65,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "inorder.mispredict_penalty": ("int", "Extra cycles after a misprediction resolves.", "0 to 4"),
     "inorder.fus": ("list", "Functional-unit pools (same format as `ooo.fus`).", "see below"),
     # bpred
-    "bpred.kind": ("enum", "Direction predictor.", "`static_not_taken`, `static_btfn`, `bimodal`, `gshare`, `tournament`, `tage`, `perfect`"),
+    "bpred.kind": ("enum", "Direction predictor, by registered name: static, bimodal, gshare, tournament, TAGE, `tage_sc_l` (TAGE with a loop predictor and a statistical corrector), `perceptron` (hashed perceptron) or `perfect` (oracle). Predictors added through the extension point are selected the same way; an unknown name is an error that lists the registered ones.", "`static_not_taken`, `static_btfn`, `bimodal`, `gshare`, `tournament`, `tage`, `perfect`, `tage_sc_l`, `perceptron`"),
     "bpred.table_bits": ("int", "log2 of pattern-history-table entries (bimodal, gshare, tournament, TAGE base table).", "10 to 16"),
     "bpred.history_bits": ("int", "Global history length in bits (gshare, tournament).", "8 to 20"),
     "bpred.btb_entries": ("int", "Branch-target-buffer entries.", "512 to 16384"),
@@ -71,11 +73,22 @@ CPU: dict[str, tuple[str, str, str]] = {
     "bpred.btb_l0_entries": ("int", "Entries of a small fully associative level-0 BTB caching the most recent taken branches; its hits redirect fetch with no bubble. 0 = no level 0.", "0 to 128"),
     "bpred.btb_bubble": ("int", "Fetch bubble cycles after a correctly predicted taken branch whose target comes from the main BTB (a level-0 miss). 0 = every BTB hit is bubble-free.", "0 to 3"),
     "bpred.ras_entries": ("int", "Return-address-stack entries.", "8 to 64"),
-    "bpred.indirect_bits": ("int", "log2 of indirect-target predictor entries (path history).", "8 to 12"),
+    "bpred.indirect_bits": ("int", "log2 of indirect-target predictor entries: the path-history table (`indirect_kind = table`) or the PC-indexed base table of ITTAGE.", "8 to 12"),
     "bpred.tage_tables": ("int", "TAGE: number of tagged tables.", "4 to 12"),
     "bpred.tage_table_bits": ("int", "TAGE: log2 entries per tagged table.", "9 to 12"),
     "bpred.tage_tag_bits": ("int", "TAGE: tag width in bits.", "8 to 12"),
     "bpred.tage_max_history": ("int", "TAGE: longest global history length (geometric series up to this).", "100 to 1000"),
+    "bpred.perceptron_tables": ("int", "Perceptron: weight tables besides the PC-indexed bias table. A third of them hash the PC with the newest 2 to 64 history bits (geometric lengths); the others each hash the PC with one equal segment of the history.", "8 to 32"),
+    "bpred.perceptron_table_bits": ("int", "Perceptron: log2 weights per table.", "9 to 13"),
+    "bpred.perceptron_history": ("int", "Perceptron: global history bits split into the segments; at most 16 times `perceptron_tables`.", "64 to 256"),
+    "bpred.loop_bits": ("int", "TAGE-SC-L: log2 entries of the loop predictor, which learns counted loops (a branch that repeats one direction a fixed number of times, then flips).", "4 to 8"),
+    "bpred.sc_tables": ("int", "TAGE-SC-L: statistical-corrector tables, the bias table included. The others are indexed with global histories of 3 to 40 bits.", "1 to 8"),
+    "bpred.sc_table_bits": ("int", "TAGE-SC-L: log2 counters per statistical-corrector table.", "8 to 12"),
+    "bpred.indirect_kind": ("enum", "Indirect-target predictor for indirect jumps and calls (returns use the return stack): `table` (one table indexed by the PC and a path history of recent taken targets) or `ittage` (tagged tables with geometric history lengths over branch directions and indirect targets).", "`table`, `ittage`"),
+    "bpred.ittage_tables": ("int", "ITTAGE: number of tagged tables.", "4 to 8"),
+    "bpred.ittage_table_bits": ("int", "ITTAGE: log2 entries per tagged table.", "8 to 11"),
+    "bpred.ittage_tag_bits": ("int", "ITTAGE: tag width in bits.", "9 to 13"),
+    "bpred.ittage_max_history": ("int", "ITTAGE: longest history length in bits (one bit per conditional branch, four per indirect target).", "64 to 640"),
     "bpred.update_at": ("enum", "When the direction and indirect-target tables learn a branch's outcome: `commit` (when the branch commits, using the history its prediction saw; in-order cores train when the branch resolves) or `fetch` (at once, an idealisation). The return stack, BTB and histories are always updated at prediction.", "`fetch`, `commit`"),
     # mem
     "mem.perfect": ("bool", "Every access hits with L1 latency. Isolates the core from the memory system.", "`true`, `false`"),
@@ -83,9 +96,16 @@ CPU: dict[str, tuple[str, str, str]] = {
     "mem.l1d": ("cache", "Level-1 data cache.", "see cache table"),
     "mem.l2": ("cache or null", "Private level-2 cache. Set to `null` to remove the level.", "see cache table"),
     "mem.l3": ("cache or null", "Shared last-level cache. Set to `null` to remove the level.", "see cache table"),
+    "mem.coherence.protocol": ("enum", "Coherence protocol of the private caches in a multithreaded run on several cores: `mesi`, `moesi` (dirty lines are shared from the owner without a write-back) or `none` (no invalidations; timing only, values stay correct). A directory at the L3 tracks the sharers; see [Multithreaded programs](multicore.html).", "`mesi`, `moesi`, `none`"),
+    "mem.coherence.dir_latency": ("int", "Directory lookup latency when there is no L3 (with an L3, the lookup takes the L3 slice's hit latency).", "10 to 40"),
+    "mem.noc.topology": ("enum", "On-chip interconnect between the cores and the L3 slices. `none`: a monolithic L3 whose hit latency includes the trip there (as before). `crossbar`: one traversal of `hop_latency` per message, contention at each destination port. `ring`: bidirectional, shortest direction. `mesh`: 2-D grid, X-then-Y routing. Needs an L3.", "`none`, `crossbar`, `ring`, `mesh`"),
+    "mem.noc.l3_slices": ("int", "L3 slices, interleaved by cache-line address; the L3's size (in whole KiB, rounded down) and MSHRs are divided among them and each has `mem.l3.ports`. 0 = one per core when a topology is set, else a monolithic L3.", "0, or 1 to 64"),
+    "mem.noc.hop_latency": ("int", "Cycles per hop (router and link) on a ring or mesh, or for the crossbar traversal.", "1 to 4"),
+    "mem.noc.link_bytes": ("int", "Bytes a link carries per cycle; a message of b bytes occupies each link of its path for ceil(b / link_bytes) cycles (a cache line plus an 8-byte header with data, 8 bytes without).", "16 to 64"),
+    "mem.noc.mesh_columns": ("int", "Mesh columns (0 = the smallest near-square grid that holds the cores and slices).", "0, 2 to 8"),
     "mem.phys_alloc": ("enum", "Placement of the cores' addresses in physical memory: `identity`, or `random_4k` (each 4 KiB page on a pseudo-random, deterministic frame, as an OS allocator scatters pages; physically indexed L2/L3 sets and DRAM banks then see page-random placement, and prefetchers do not cross pages).", "`identity`, `random_4k`"),
     # sim
-    "sim.max_insts": ("int", "Stop after this many committed instructions per thread (0 = run to completion).", "0 or more"),
+    "sim.max_insts": ("int", "Stop after this many committed instructions per thread (0 = run to completion). With `sim.multithreaded`, over all threads together.", "0 or more"),
     "sim.max_cycles": ("int", "Stop after this many cycles (0 = no limit).", "0 or more"),
     "sim.warmup_insts": ("int", "Instructions executed functionally first, warming caches and predictors.", "0 to 10^8"),
     "sim.fast_forward_insts": ("int", "Instructions skipped purely functionally, without warming.", "0 or more"),
@@ -101,6 +121,20 @@ CPU: dict[str, tuple[str, str, str]] = {
     "sim.sampling.unit_insts": ("int", "SMARTS: instructions measured in detail per sampling unit.", "1000 to 100000"),
     "sim.sampling.detail_warmup_insts": ("int", "SMARTS: detailed but unmeasured warm-up before each unit; below 2000 the IPC estimate is biased low.", "2000 to 10000"),
     "sim.sampling.interval_insts": ("int", "SMARTS: distance between unit starts; the gap is functionally warmed.", "10^5 to 10^7"),
+    "sim.multithreaded": ("bool", "Run the program as one multithreaded process: the threads it creates (pthreads, `clone`) share its memory and are scheduled onto every hardware context (`cores` x `inorder.threads`), with coherent caches. `sim.max_insts` then counts the instructions of all threads together. Off: every hardware context runs its own copy of the program. See [Multithreaded programs](multicore.html).", "`true`, `false`"),
+    "sim.thread_quantum": ("int", "Multithreaded runs: instructions a thread may run before it is preempted in favour of a ready thread, when there are more runnable threads than hardware contexts (round robin). 0 = a thread keeps its context until it blocks, yields or exits.", "10^4 to 10^6"),
+    # gpu (heterogeneous mode)
+    "gpu.preset": ("string", "GPU preset attached to the CPU for heterogeneous runs: the program drives it through the device system calls of `examples/hetero/simpipe_gpu.h`, on the CPU's clock and DRAM. Empty = no GPU. `simpipe run --gpu-preset` sets it.", "empty, `edu-tiny`, `edu-small`, `research-medium`, `research-large`"),
+    "gpu.set": ("list", "Overrides of the attached GPU's configuration as `KEY=VALUE` strings with dotted paths, for example `[\"l2_slices=4\"]` (`simpipe run --gpu-set`).", "any GPU parameter"),
+    # energy
+    "energy.vdd": ("float", "Supply voltage of the energy model, in volts. The default parameter table is for 0.8 V; dynamic energies scale with (vdd / 0.8)^2 and static powers with vdd / 0.8.", "0.6 to 1.1"),
+    "energy.dynamic_scale": ("float", "Factor applied to every per-event energy (for calibration or what-if studies).", "0.1 to 10"),
+    "energy.static_scale": ("float", "Factor applied to every static (leakage) power; 0 removes static energy.", "0 to 10"),
+    "energy.overrides": ("table", "Energy parameters that replace the defaults, by name, for example `{\"l1d.access_pj\" = 25, \"core.static_mw\" = 40}`. `simpipe config --energy-table` lists the names, units and defaults.", "names from the table"),
+    "energy.table": ("string", "File (TOML or JSON) with a flat table of energy parameters (name = value) that replace the defaults; `energy.overrides` win over it. Empty: none.", "a path, or empty"),
+    # vector
+    "vector.vlen": ("int", "RISC-V VLEN: bits per vector register, a power of two. Programs read it from `vlenb` and through the `vl` that `vsetvli` returns, so compiled vector code adapts to it. ELEN is 64.", "128 to 1024"),
+    "vector.datapath_bits": ("int", "Bits of a vector register the vector unit processes per cycle (one beat): `datapath_bits / SEW` elements per cycle. An instruction over a full register takes `vlen / datapath_bits` beats per register of its group.", "64 to vlen"),
 }
 
 CACHE: dict[str, tuple[str, str, str]] = {
@@ -111,36 +145,43 @@ CACHE: dict[str, tuple[str, str, str]] = {
     "hit_latency": ("int", "Tag and data access latency in cycles.", "1 to 60"),
     "mshrs": ("int", "Miss-status holding registers: outstanding misses. Limits memory-level parallelism.", "1 to 128"),
     "ports": ("int", "Accesses accepted per cycle.", "1 to 4"),
-    "replacement": ("enum", "Replacement policy.", "`lru`, `plru`, `srrip`, `random`"),
+    "replacement": ("enum", "Replacement policy: `lru`, `plru` (tree pseudo-LRU), `srrip` (2-bit RRIP), `random`, `drrip` (set dueling between SRRIP and bimodal RRIP insertion), `ship` (PC-signature-based insertion over RRIP), or a policy registered in `mem/replacement/` (see the guide's Extending page).", "`lru`, `plru`, `srrip`, `random`, `drrip`, `ship`"),
     "write_miss": ("enum", "Write-miss policy: `fetch` (write-allocate), `validate` (allocate without fetching), `no_allocate`.", "`fetch`, `validate`, `no_allocate`"),
-    "prefetcher": ("object", "Prefetcher: `{kind = \"none\"}`, `{kind = \"next_line\", degree = N}` or `{kind = \"stride\", degree = N, table = M}` (PC-indexed).", "degree 1 to 8"),
+    "prefetcher": ("object", "Prefetcher: `{kind = \"none\"}`, `{kind = \"next_line\", degree = N}`, `{kind = \"stride\", degree = N, table = M}` (PC-indexed), `{kind = \"stream\", degree = N, distance = D, streams = S}` (ascending and descending streams, up to D lines ahead) or `{kind = \"best_offset\", degree = N}` (learns the most timely line offset).", "degree 1 to 8"),
     "prefetch_throttle": ("bool", "Throttle the next-line prefetcher by its accuracy: every 256 prefetches, below 25% useful it issues on every 4th, then every 16th trigger; above 50% it steps back up.", "`true`, `false`"),
+    "inclusion": ("enum", "Relation to the levels above (L2 and L3; L1s must be `non_inclusive`): `non_inclusive` (lines filled at every level, replaced independently), `inclusive` (replacing a line here invalidates it above, writing back a dirty copy) or `exclusive` (a hit moves the line up, misses fill only the level above, and lines replaced above move here: a victim cache with the combined capacity; its prefetcher trains on the misses from above and fills this level, and its replacement policy learns from those misses).", "`non_inclusive`, `inclusive`, `exclusive`"),
 }
 
 DRAM: dict[str, tuple[str, str, str]] = {
-    "t_cas": ("int", "Column access latency (row hit), in core cycles.", "30 to 60"),
-    "t_rcd": ("int", "Row activate to column command, in core cycles.", "30 to 60"),
-    "t_rp": ("int", "Precharge latency, in core cycles.", "30 to 60"),
-    "t_ras": ("int", "Minimum time a row stays open after activation.", "60 to 120"),
-    "t_rrd": ("int", "Minimum spacing of activates to different banks of a channel.", "4 to 20"),
-    "t_faw": ("int", "Window in which at most four activates may be issued per channel.", "30 to 120"),
-    "t_ccd": ("int", "Minimum spacing of column commands to the same bank.", "4 to 12"),
-    "t_wtr": ("int", "Write-to-read turnaround: a read column waits this long after the end of write data on its channel.", "5 to 30"),
-    "t_rtw": ("int", "Read-to-write turnaround: a write column waits this long after a read column on its channel.", "5 to 30"),
-    "t_refi": ("int", "Refresh interval: every channel is refreshed (all banks) this often; 0 disables refresh. DDR4: 7.8 us.", "0, 2000 to 30000"),
-    "t_rfc": ("int", "Refresh cycle time: the banks of a channel are unavailable this long per refresh. DDR4 8 Gb: 350 ns.", "100 to 1500"),
+    "preset": ("enum", "DRAM technology. Setting it loads the preset into the device keys (`clock_ghz`, every `t_*`, `banks`, `bank_groups`, `row_bytes`, `bytes_per_cycle`, `channels`) and rescales `overhead` and `page_timeout` to the new clock; keys set after it, or beside it in a file, override single values. `custom` keeps the keys as written. See the DRAM technologies section above.", "`custom`, `ddr4-3200`, `ddr5-4800`, `ddr5-6400`, `lpddr5-6400`, `hbm2e`"),
+    "clock_ghz": ("float", "Clock whose cycles the timing keys, `overhead`, `page_timeout` and `bytes_per_cycle` count. Each value `n` costs `ceil(n x freq_ghz / clock_ghz)` core cycles. A preset sets the device's command clock (the keys are then JEDEC nCK values); the default 3.0 is a reference clock equal to the CPU presets' clock. 0 = the keys are core cycles and do not follow `freq_ghz` (the behaviour before 0.1.4).", "0, 0.8 to 3.2"),
+    "t_cas": ("int", "Column access latency (row hit, tCL), in `clock_ghz` cycles.", "14 to 52"),
+    "t_rcd": ("int", "Row activate to column command, in `clock_ghz` cycles.", "14 to 52"),
+    "t_rp": ("int", "Precharge latency, in `clock_ghz` cycles.", "14 to 52"),
+    "t_ras": ("int", "Minimum time a row stays open after activation.", "34 to 110"),
+    "t_rrd": ("int", "Minimum spacing of activates to different banks of a channel (tRRD_S: different bank groups, or every activate without groups).", "2 to 16"),
+    "t_rrd_l": ("int", "Activate spacing within one bank group (tRRD_L). 0 = `t_rrd`. Used when `bank_groups > 1`.", "0, 6 to 16"),
+    "t_faw": ("int", "Window in which at most four activates may be issued per channel.", "16 to 90"),
+    "t_ccd": ("int", "Minimum spacing of column commands to the same bank (tCCD_S; usually the burst length).", "2 to 8"),
+    "t_ccd_l": ("int", "Column command spacing within one bank group (tCCD_L), enforced across the banks of the group. 0 = `t_ccd`. Used when `bank_groups > 1`.", "0, 4 to 16"),
+    "t_wtr": ("int", "Write-to-read turnaround: a read column waits this long after the end of write data on its channel (tWTR_S).", "4 to 22"),
+    "t_wtr_l": ("int", "Write-to-read turnaround after write data of the same bank group (tWTR_L). 0 = `t_wtr`. Used when `bank_groups > 1`.", "0, 10 to 32"),
+    "t_rtw": ("int", "Read-to-write turnaround: a write column waits this long after a read column on its channel.", "8 to 22"),
+    "t_refi": ("int", "Refresh interval: every channel is refreshed (all banks) this often; 0 disables refresh. DDR4: 7.8 us.", "0, 3000 to 25000"),
+    "t_rfc": ("int", "Refresh cycle time: the banks of a channel are unavailable this long per refresh. DDR4 8 Gb: 350 ns.", "200 to 1100"),
     "banks": ("int", "Banks per channel.", "8 to 32"),
+    "bank_groups": ("int", "Bank groups per channel; must divide `banks`. Consecutive `interleave_bytes` chunks of a channel rotate through the groups. 1 = no bank groups (the `_l` keys are not used).", "1, 4, 8"),
     "row_bytes": ("int", "Row (page) size in bytes.", "1024 to 8192"),
-    "bytes_per_cycle": ("float", "Data bandwidth of each channel, in bytes per core cycle.", "4 to 32"),
-    "channels": ("int", "Independent channels.", "1 to 8"),
+    "bytes_per_cycle": ("float", "Data bandwidth of each channel, in bytes per `clock_ghz` cycle (bus width x transfers per clock).", "4 to 32"),
+    "channels": ("int", "Independent channels (DDR5 subchannels, LPDDR5 channels, HBM pseudo-channels).", "1 to 32"),
     "interleave_bytes": ("int", "Address interleaving granularity across channels.", "64 to 4096"),
     "mapping": ("enum", "Address mapping: `linear` (channel from the bits above `interleave_bytes`, row groups rotate through banks), `bank_hash` (bank offset by a hash of the row), `wide` (also the channel offset by a hash of all upper bits, so power-of-two strides use every channel).", "`linear`, `bank_hash`, `wide`"),
-    "overhead": ("int", "Fixed controller and interconnect overhead in cycles.", "10 to 100"),
+    "overhead": ("int", "Fixed controller and interconnect overhead, in `clock_ghz` cycles.", "10 to 200"),
     "write_queue": ("int", "Write-queue high watermark per channel. Writes are served in write mode, entered at this watermark or when no read waits, and left below half of it once reads wait.", "16 to 64"),
     "scheduler": ("enum", "Bank scheduling: `fr_fcfs` (row hits first, capped by `frfcfs_cap`) or `fcfs` (arrival order).", "`fr_fcfs`, `fcfs`"),
     "frfcfs_cap": ("int", "FR-FCFS-Cap: after this many accesses to an open row, requests stop overtaking an older request to another row of the bank (0 = no cap).", "0, 4 to 32"),
     "page_policy": ("enum", "Row-buffer policy: `open` (close on a conflict), `closed` (precharge after the last queued access), `timeout` (precharge after `page_timeout` idle cycles).", "`open`, `closed`, `timeout`"),
-    "page_timeout": ("int", "Idle cycles before a row is closed under the `timeout` policy.", "50 to 2000"),
+    "page_timeout": ("int", "Idle `clock_ghz` cycles before a row is closed under the `timeout` policy.", "50 to 2000"),
 }
 
 GPU: dict[str, tuple[str, str, str]] = {
@@ -178,9 +219,16 @@ GPU: dict[str, tuple[str, str, str]] = {
     "mimd": ("table", "MIMD settings: `cores_per_sm` (scalar cores per CU; 0 = ALU units x lanes), `threads_per_core` (0 = SIMT thread capacity / cores), `thread_policy` (`rr` or `gto`), `coalesce_window` (cycles; 0 = no merging of requests from different threads).", "see the GPU README"),
     "l1": ("cache", "Per-CU L1 data cache (write-through, no-write-allocate).", "see cache fields"),
     "l2": ("cache", "L2 shared by all CUs (write-back, write-validate).", "see cache fields"),
-    "dram": ("dram", "Device DRAM, same fields as the CPU DRAM model.", "see DRAM fields"),
+    "dram": ("dram", "Device DRAM, same fields as the CPU DRAM model; its timings count cycles of `dram.clock_ghz` (1.4 in the presets, so they are GPU cycles at the default clock). `dram.preset` loads a DRAM technology as for the CPU.", "see DRAM fields"),
+    "clock_ghz": ("float", "GPU core clock, the only GPU clock. Converts cycles to seconds (energy and power, the roofline's GOP/s and GB/s) and the DRAM timings to GPU cycles: at a higher clock a DRAM access costs more cycles and the same time.", "1.0 to 2.5"),
     "timeline_interval": ("int", "Per-CU timeline sample interval in cycles (0 = off).", "0, 50 to 1000"),
     "max_cycles": ("int", "Abort the launch after this many cycles (0 = no limit).", "0 or more"),
+    "l2_slices": ("int", "Address-interleaved L2 slices. `l2.size_kb`, `l2.ports` and `l2.mshrs` are totals divided among the slices; each slice has its own sets, ports and MSHRs. 1 = one L2.", "1, or the DRAM channel count"),
+    "xbar": ("table", "Crossbar between the CUs' L1s and the L2 slices: `latency` (cycles between ports), `port_bytes` (bytes per cycle per port and direction; 0 = unlimited), `interleave_bytes` (bytes per slice before the next; a power of two). The default, latency 0 and unlimited bandwidth, has no timing effect.", "latency 0 to 40, port_bytes 0 or 16 to 128"),
+    "host_link": ("table", "Host-device link of timed copies (streams, launch plans, heterogeneous mode): `latency` (cycles per copy), `bytes_per_cycle` (per direction), `full_duplex` (uploads and downloads overlap). A copy of b bytes takes latency + ceil(b / bytes_per_cycle) cycles.", "latency 500 to 5000, bytes_per_cycle 4 to 64"),
+    "matrix": ("table", "Matrix unit (`tmac`): `units` per CU split among the schedulers (0 = none), `macs_per_cycle` (f16/bf16 multiply-accumulates per cycle per unit), `int8_macs_per_cycle` (8-bit), `latency` (cycles from the end of a tile's occupancy of `ceil(M*N*K / rate)` cycles to its result).", "units 1 to 4, 64 to 1024 MAC/cycle"),
+    "memory_model": ("enum", "Global memory model: `coherent` (every access takes effect at issue) or `relaxed` (stores reach other CUs via the L2, L1 hits can be stale until a fence or acquire).", "`coherent`, `relaxed`"),
+    "energy": ("table", "Energy model: the same `vdd`, `dynamic_scale`, `static_scale`, `overrides` and `table` as the CPU `energy` keys; `simpipe config --gpu --energy-table` lists the parameters. Seconds come from the GPU `clock_ghz`.", "see the Energy page"),
 }
 
 
@@ -244,6 +292,9 @@ def config_tables(data: Path) -> str:
         ("bpred: branch prediction", "ref-bpred", "Shared by both core models.", [k for k in CPU if k.startswith("bpred.")]),
         ("mem: memory system", "ref-mem", "Cache levels are objects with the fields listed in the next table.", [k for k in CPU if k.startswith("mem.")]),
         ("sim: simulation control", "ref-sim", "Stop conditions, warm-up, instrumentation and sampling.", [k for k in CPU if k.startswith("sim.")]),
+        ("gpu: heterogeneous mode", "ref-gpu-attach", "A GPU driven by the CPU program (see the CPU + GPU simulation page).", [k for k in CPU if k.startswith("gpu.")]),
+        ("energy: energy and power model", "ref-energy", "Settings of the first-order energy model (see <a href=\"energy.html\">Energy and power</a>).", [k for k in CPU if k.startswith("energy.")]),
+        ("vector: RISC-V vector unit", "ref-vector", "The V extension: register length and the width of the vector datapath. The vector functional units are the <code>vec</code> and <code>vecdiv</code> pools in <code>ooo.fus</code> and <code>inorder.fus</code>.", [k for k in CPU if k.startswith("vector.")]),
     ]
     missing = set()
     seen = set(CPU)
@@ -283,9 +334,12 @@ def config_tables(data: Path) -> str:
     out.append(_table("Cache fields (defaults from ooo-medium)", rows,
                       ["Field", "Type", "l1i", "l1d", "l2", "l3", "Meaning"], "dtable dtable--params dtable--cache"))
     # dram
+    undocumented = sorted(set(tree["mem"]["dram"]) - set(DRAM))
+    if undocumented:
+        raise SystemExit(f"config_reference.py: undocumented DRAM parameters: {undocumented}")
     rows = [[f"<code>mem.dram.{f}</code>", typ, _fmt(tree["mem"]["dram"][f]), _md_code(m), _md_code(r)] for f, (typ, m, r) in DRAM.items()]
     out.append(_section("mem.dram: DRAM", "ref-dram",
-                        "A banked open-page model. The defaults approximate single-channel DDR4-3200 behind a 3 GHz core."))
+                        "A banked DRAM controller model. The defaults model single-channel DDR4-3200 without bank groups, in cycles of a 3 GHz reference clock; <code>preset</code> loads other technologies."))
     out.append(_table("DRAM fields (defaults from ooo-medium)", rows, head))
     # functional units
     rows = []
@@ -358,12 +412,12 @@ def gpu_tables(data: Path) -> str:
     rows = []
     for k, (typ, meaning, rng) in GPU.items():
         v = t[k]
-        if isinstance(v, dict) and "units" in v:
+        if isinstance(v, dict) and "units" in v and "lanes" in v:
             d = f"<code>{v['units']}</code> units, <code>{v['lanes']}</code> lanes, latency <code>{v['latency']}</code>"
         elif isinstance(v, dict) and "size_kb" in v:
             d = f"<code>{v['size_kb']}</code> KiB, {v['assoc']}-way, {v['line_bytes']} B lines, hit <code>{v['hit_latency']}</code>"
         elif isinstance(v, dict) and "t_cas" in v:
-            d = f"tCAS <code>{v['t_cas']}</code>, {v['channels']} channels, {v['bytes_per_cycle']:g} B/cycle each"
+            d = f"tCAS <code>{v['t_cas']}</code>, {v['channels']} channels, {v['bytes_per_cycle']:g} B/cycle each at {v['clock_ghz']:g} GHz"
         elif isinstance(v, dict):
             d = ", ".join(f"{kk} <code>{html.escape(str(vv))}</code>" for kk, vv in v.items())
         else:
@@ -372,7 +426,7 @@ def gpu_tables(data: Path) -> str:
     out = [_table("GPU parameters (defaults from edu-small)", rows, ["Parameter", "Type", "Default", "Meaning", "Typical range"])]
     keys = [("num_sms", "CUs"), ("warp_size", "SG size"), ("max_warps_per_sm", "Max SGs / CU"), ("max_blocks_per_sm", "Max WGs / CU"),
             ("regs_per_sm", "Registers / CU"), ("shared_mem_per_sm", "Local memory / CU (bytes)"), ("schedulers_per_sm", "Schedulers / CU"),
-            ("scheduler", "Scheduler"), ("l1.size_kb", "L1 (KiB)"), ("l2.size_kb", "L2 (KiB)"), ("dram.channels", "DRAM channels")]
+            ("scheduler", "Scheduler"), ("matrix.units", "Matrix units / CU"), ("matrix.macs_per_cycle", "Matrix MACs / cycle / unit (16-bit)"), ("l1.size_kb", "L1 (KiB)"), ("l2.size_kb", "L2 (KiB)"), ("dram.channels", "DRAM channels")]
     head = ["Parameter"] + [f"<code>{p}</code>" for p in GPU_PRESETS]
     th = "".join(f'<th scope="col">{h}</th>' for h in head)
     body = "".join("<tr>" + f'<th scope="row">{lab}</th>' + "".join(f"<td>{html.escape(str(_get(trees[p], k)))}</td>" for p in GPU_PRESETS) + "</tr>" for k, lab in keys)

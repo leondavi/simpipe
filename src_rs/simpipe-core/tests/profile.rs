@@ -1,0 +1,170 @@
+//! Per-PC profiles and top-down level 2: closed-form counts on small
+//! programs, and conservation laws (the per-PC counters add up to the core
+//! totals) on the bundled benchmarks.
+
+use simpipe_core::config::{preset, SimConfig};
+use simpipe_core::mem::Prefetcher;
+use simpipe_core::sim::{Program, Simulation};
+use simpipe_core::stats::{PcProfile, SimStats};
+
+fn run(cfg: SimConfig, prog: &Program) -> SimStats {
+    Simulation::new(cfg, prog, &["prog".to_string()]).unwrap().run().unwrap()
+}
+
+fn profiled(model: &str) -> SimConfig {
+    let mut cfg = preset(model).unwrap();
+    cfg.sim.profile = true;
+    cfg
+}
+
+fn no_prefetch(cfg: &mut SimConfig) {
+    cfg.mem.l1d.prefetcher = Prefetcher::None;
+    for c in [cfg.mem.l2.as_mut(), cfg.mem.l3.as_mut()].into_iter().flatten() {
+        c.prefetcher = Prefetcher::None;
+    }
+}
+
+/// 2000 independent loads, each to a new 4 KiB page: with no prefetcher,
+/// every one misses in every cache level, and nothing else touches the L1D.
+const STRIDED_LOADS: &str = "
+    .text
+_start:
+    li   s0, 0x40000000
+    li   s1, 4096
+    li   t6, 2000
+loop:
+    ld   t0, 0(s0)
+    add  s0, s0, s1
+    addi t6, t6, -1
+    bnez t6, loop
+    li   a0, 0
+    li   a7, 93
+    ecall
+";
+
+fn entry(st: &SimStats, pc: u64) -> &PcProfile {
+    st.profile.iter().find(|p| p.pc == pc).unwrap_or_else(|| panic!("no profile entry for {pc:#x}"))
+}
+
+#[test]
+fn every_load_miss_is_charged_to_its_pc() {
+    let prog = Program::RiscvAsm(STRIDED_LOADS.into());
+    for model in ["ooo-medium", "inorder-dual"] {
+        let mut cfg = profiled(model);
+        no_prefetch(&mut cfg);
+        let st = run(cfg, &prog);
+        // `li s0, 0x40000000` is one lui; `li s1, 4096` and `li t6, 2000` one
+        // instruction each: the load is the fourth instruction.
+        let ld = entry(&st, 0x1000c);
+        assert_eq!((ld.count, ld.loads), (2000, 2000), "{model}");
+        let l3 = if preset(model).unwrap().mem.l3.is_some() { 2000 } else { 0 };
+        assert_eq!((ld.l1d_misses, ld.l2_misses, ld.l3_misses), (2000, 2000, l3), "{model}");
+        let l1d = st.caches.iter().find(|c| c.name == "l1d").unwrap();
+        assert_eq!(l1d.stats.misses, 2000, "{model}: the only L1D misses");
+        let dram_lat = st.cores[0].avg_load_latency;
+        assert!((ld.avg_load_latency - dram_lat).abs() < 1e-9, "{model}: the only load");
+        assert!(ld.avg_load_latency > 50.0, "{model}: {}", ld.avg_load_latency);
+        let bnez = entry(&st, 0x10018);
+        assert_eq!(bnez.mispredicts, st.cores[0].bpred.mispredicts, "{model}");
+        if model == "ooo-medium" {
+            // Its head-of-window stalls, and the memory-bound slots, are
+            // waits for memory.
+            assert!(ld.stall_dram * 10 > ld.stall_cycles * 9, "{ld:?}");
+            let td = &st.cores[0].topdown;
+            assert!(td.memory_dram * 10 > td.backend_memory * 9, "{td:?}");
+        }
+    }
+}
+
+/// The per-PC counters add up to the core's totals.
+fn check_conservation(st: &SimStats, what: &str, ooo: bool) {
+    let c = &st.cores[0];
+    let sum = |f: &dyn Fn(&PcProfile) -> u64| st.profile.iter().map(f).sum::<u64>();
+    assert_eq!(sum(&|p| p.count), st.insts, "{what}: commits");
+    assert_eq!(sum(&|p| p.loads), c.loads, "{what}: loads");
+    assert_eq!(sum(&|p| p.mispredicts), c.bpred.mispredicts, "{what}: mispredictions");
+    for p in &st.profile {
+        assert!(p.l1d_misses >= p.l2_misses && p.l2_misses >= p.l3_misses, "{what}: {p:?}");
+        if ooo {
+            let parts = p.stall_l1 + p.stall_l2 + p.stall_l3 + p.stall_dram + p.stall_store + p.stall_core;
+            assert_eq!(parts, p.stall_cycles, "{what}: {p:?}");
+        }
+    }
+    let td = &c.topdown;
+    assert_eq!(
+        td.memory_l1 + td.memory_l2 + td.memory_l3 + td.memory_dram + td.memory_store,
+        td.backend_memory,
+        "{what}"
+    );
+    assert_eq!(td.frontend_latency + td.frontend_bandwidth, td.frontend_bound, "{what}");
+    if ooo {
+        // Recovery cycles are charged to the instruction that caused them.
+        assert_eq!(sum(&|p| p.bad_spec_cycles), c.stalls.mispredict_recovery, "{what}: bad speculation");
+        // L1D misses of committed loads and stores never exceed the cache's.
+        let l1d: u64 = st.caches.iter().filter(|x| x.name == "l1d").map(|x| x.stats.misses).sum();
+        assert!(sum(&|p| p.l1d_misses) <= l1d, "{what}");
+    }
+}
+
+#[test]
+fn profiles_add_up_to_the_core_totals() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    for prog in ["bin/riscv/dhrystone", "bin/x86/dhrystone", "riscv/branchy.s", "riscv/store_forward.s"] {
+        let path = format!("{root}/{prog}");
+        let p = Program::from_file(&path).unwrap();
+        for wrong_path in [false, true] {
+            let mut cfg = profiled("ooo-medium");
+            cfg.ooo.wrong_path = wrong_path;
+            check_conservation(&run(cfg, &p), &format!("{prog} wrong_path={wrong_path}"), true);
+        }
+        check_conservation(&run(profiled("inorder-dual"), &p), &format!("{prog} in-order"), false);
+    }
+}
+
+#[test]
+fn profiling_does_not_change_timing() {
+    let p = Program::from_file(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bin/riscv/dhrystone")).unwrap();
+    for model in ["ooo-medium", "inorder-dual"] {
+        let a = run(preset(model).unwrap(), &p);
+        let b = run(profiled(model), &p);
+        assert_eq!((a.cycles, &a.cores[0].topdown), (b.cycles, &b.cores[0].topdown), "{model}");
+    }
+}
+
+#[test]
+fn profile_sorts_by_any_column() {
+    let mut cfg = profiled("ooo-medium");
+    no_prefetch(&mut cfg);
+    let mut prof = run(cfg, &Program::RiscvAsm(STRIDED_LOADS.into())).profile;
+    for key in PcProfile::SORT_KEYS {
+        PcProfile::sort_by(&mut prof, key).unwrap();
+        let k: Vec<f64> = prof.iter().map(|p| p.sort_key(key).unwrap()).collect();
+        assert!(k.windows(2).all(|w| w[0] >= w[1]), "{key}");
+    }
+    PcProfile::sort_by(&mut prof, "misses").unwrap();
+    assert_eq!(prof[0].pc, 0x1000c);
+    PcProfile::sort_by(&mut prof, "mispredicts").unwrap();
+    assert_eq!(prof[0].pc, 0x10018);
+    let e = PcProfile::sort_by(&mut prof, "nope").unwrap_err();
+    assert!(e.contains("misses") && e.contains("nope"), "{e}");
+}
+
+/// With coherent caches and an L3 sliced over a ring, a miss is served by
+/// the line's home slice, not by a fixed next level: every strided load
+/// still counts as an L1D, L2 and L3 miss, and the memory-bound slots are
+/// still charged to DRAM.
+#[test]
+fn misses_are_attributed_through_l3_slices() {
+    let mut cfg = profiled("ooo-medium");
+    no_prefetch(&mut cfg);
+    cfg.cores = 2;
+    cfg.sim.multithreaded = true;
+    cfg.mem.noc.topology = simpipe_core::mem::noc::Topology::Ring;
+    let st = run(cfg, &Program::RiscvAsm(STRIDED_LOADS.into()));
+    let slices = st.caches.iter().filter(|c| c.name.starts_with("l3.")).count();
+    assert!(slices >= 2, "{:?}", st.caches.iter().map(|c| &c.name).collect::<Vec<_>>());
+    let ld = entry(&st, 0x1000c);
+    assert_eq!((ld.loads, ld.l1d_misses, ld.l2_misses, ld.l3_misses), (2000, 2000, 2000, 2000));
+    let td = &st.cores[0].topdown;
+    assert!(td.memory_dram * 10 > td.backend_memory * 9, "{td:?}");
+}

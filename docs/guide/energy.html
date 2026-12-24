@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Energy and power | simpipe docs</title>
+<meta name="description" content="simpipe&#x27;s first-order energy and power model - how it turns activity counts into joules and watts, the default per-event energies and static powers, how to change them, and what the numbers can and cannot tell you.">
+<meta name="author" content="David Leon">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0d13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f7f8fa" media="(prefers-color-scheme: light)">
+<link rel="canonical" href="https://leondavi.github.io/simpipe/guide/energy.html">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Energy and power | simpipe docs">
+<meta property="og:description" content="simpipe&#x27;s first-order energy and power model - how it turns activity counts into joules and watts, the default per-event energies and static powers, how to change them, and what the numbers can and cannot tell you.">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="../assets/css/site.css">
+<link rel="stylesheet" href="../assets/css/docs.css">
+<script>
+  (function () {
+    try {
+      var t = localStorage.getItem("simpipe-theme");
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    } catch (e) {}
+    document.documentElement.classList.add("js");
+  })();
+</script>
+<script src="../assets/js/site.js" defer></script>
+<script src="../assets/js/docs.js" defer></script>
+</head>
+<body class="docs-body">
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg"><symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></symbol><symbol id="i-arrow" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14M13 6l6 6-6 6"/></symbol><symbol id="i-copy" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="8.5" y="8.5" width="12" height="12" rx="2.2"/><path d="M15.5 8.5V5.7a2.2 2.2 0 00-2.2-2.2H5.7a2.2 2.2 0 00-2.2 2.2v7.6a2.2 2.2 0 002.2 2.2h2.8"/></g></symbol><symbol id="i-check" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" d="M5 12.5l4.5 4.5L19 7.5"/></symbol><symbol id="i-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></symbol><symbol id="i-moon" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20 14.5A8.5 8.5 0 019.5 4a8.5 8.5 0 1010.5 10.5z"/></symbol><symbol id="i-menu" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M4 7h16M4 12h16M4 17h16"/></symbol><symbol id="i-close" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></symbol><symbol id="i-left" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 5l-7 7 7 7"/></symbol><symbol id="i-right" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></symbol><symbol id="i-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></g></symbol><symbol id="i-edit" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/></g></symbol><symbol id="i-tip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 21h4"/><path d="M12 3a6 6 0 00-3.6 10.8c.7.6 1.1 1.4 1.1 2.2h5c0-.8.4-1.6 1.1-2.2A6 6 0 0012 3z"/></g></symbol><symbol id="i-note" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.6v.01"/></g></symbol><symbol id="i-warning" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4.2L2.6 18a2 2 0 001.7 3h15.4a2 2 0 001.7-3L13.7 4.2a2 2 0 00-3.4 0z"/><path d="M12 9.5v4.5M12 17.5v.01"/></g></symbol><symbol id="i-new" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 3l2.3 5.3L20 9l-4.3 3.9L17 19l-5-3-5 3 1.3-6.1L4 9l5.7-.7z"/></g></symbol><symbol id="i-link" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 14a4.5 4.5 0 006.4 0l3-3a4.5 4.5 0 00-6.4-6.4l-1 1"/><path d="M14 10a4.5 4.5 0 00-6.4 0l-3 3a4.5 4.5 0 006.4 6.4l1-1"/></g></symbol><symbol id="i-book" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M3 5.5C5.5 4 8.5 4 12 6c3.5-2 6.5-2 9-.5V19c-2.5-1.5-5.5-1.5-9 .5-3.5-2-6.5-2-9-.5z"/><path d="M12 6v13.5"/></g></symbol><symbol id="i-cpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="13" height="13" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2.5v3M15 2.5v3M9 18.5v3M15 18.5v3M2.5 9h3M2.5 15h3M18.5 9h3M18.5 15h3"/></g></symbol><symbol id="i-gpu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.5"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.5"/></g></symbol><symbol id="i-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M2.5 8.5h19M9 8.5V20"/><path d="M12 12.5h6M12 16h4" stroke-linecap="round"/></g></symbol><symbol id="i-code" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 4.5C6 4.5 6 6 6 8s-.5 4-2.5 4C5.5 12 6 14 6 16s0 3.5 2.5 3.5M15.5 4.5C18 4.5 18 6 18 8s.5 4 2.5 4c-2 0-2.5 2-2.5 4s0 3.5-2.5 3.5"/></g></symbol><symbol id="i-terminal" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></g></symbol><symbol id="i-chart" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 3.5v17h17"/><path d="M8 16v-4M12 16V8M16 16v-6M20 16V6"/></g></symbol><symbol id="i-sliders" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></g></symbol><symbol id="i-school" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 9L12 4.5 21.5 9 12 13.5z"/><path d="M6.5 11v5c1.5 1.5 3.5 2.3 5.5 2.3s4-.8 5.5-2.3v-5M21.5 9v5"/></g></symbol><symbol id="i-quote" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M4 18h5l1-6V6H4v6h3zM14 18h5l1-6V6h-6v6h3z"/></g></symbol></svg>
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="nav nav--docs" id="top">
+  <div class="nav__inner nav__inner--wide">
+    <a class="brand" href="../index.html" aria-label="simpipe home"><svg class="brand__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="8" class="brand__bg"/><rect x="5" y="8" width="13.5" height="4.5" rx="2.25" fill="#4C8DFF"/><rect x="9.5" y="14.75" width="13.5" height="4.5" rx="2.25" fill="#A07CFF"/><rect x="14" y="21.5" width="13.5" height="4.5" rx="2.25" fill="#FFB23E"/></svg><span class="brand__name">simpipe</span><span class="brand__tag">docs</span></a>
+    <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="../index.html">Overview</a>
+      <a href="index.html" aria-current="true" class="is-active">Docs</a>
+      <a href="gpu-simt.html">GPU</a>
+      <a href="python.html">Python</a>
+      <a href="cite.html">Cite</a>
+    </nav>
+    <div class="search" data-search role="search">
+      <label class="sr-only" for="search-input">Search the docs</label>
+      <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="search-input" class="search__input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false"
+        role="combobox" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list">
+      <kbd class="search__key" aria-hidden="true">/</kbd>
+      <div class="search__panel" id="search-results" role="listbox" aria-label="Search results" hidden></div>
+    </div>
+    <div class="nav__actions">
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch to light theme" title="Toggle color theme">
+        <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"/></svg>
+        <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"/></svg>
+      </button>
+      <a class="icon-btn" href="https://github.com/leondavi/simpipe" aria-label="simpipe on GitHub" title="GitHub"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg></a>
+      <button class="icon-btn nav__menu" type="button" aria-expanded="false" aria-controls="nav-links" aria-label="Open menu">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<div class="docs-bar">
+  <button class="docs-bar__btn" type="button" aria-expanded="false" aria-controls="docs-sidebar" data-sidebar-toggle>
+    <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg><span>Guides</span>
+  </button>
+  <span class="docs-bar__here">Analysis <span aria-hidden="true">/</span> Energy and power</span>
+</div>
+
+<div class="docs">
+  <aside class="docs-sidebar" id="docs-sidebar" aria-label="Guides navigation">
+    <div class="docs-sidebar__head"><span>Guides</span>
+      <button class="icon-btn" type="button" aria-label="Close guides menu" data-sidebar-close><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <nav class="docs-nav" aria-label="Guides"><p class="docs-nav__section">Getting started</p><ul><li><a href="index.html">Introduction</a></li><li><a href="quick-start.html">Quick start</a></li></ul><p class="docs-nav__section">Using simpipe</p><ul><li><a href="gui.html">GUI tour</a></li><li><a href="running-programs.html">Running programs</a></li><li><a href="multicore.html">Multithreaded programs</a></li><li><a href="cli.html">CLI reference</a></li><li><a href="configuration.html">Configuration reference</a></li><li><a href="python.html">Python guide</a></li></ul><p class="docs-nav__section">Analysis</p><ul><li><a href="results.html">Understanding results</a></li><li><a href="energy.html" aria-current="page">Energy and power</a></li></ul><p class="docs-nav__section">GPU</p><ul><li><a href="gpu-simt.html">GPU programming with SIMT</a></li><li><a href="opencl.html">OpenCL kernels <span class="badge">New</span></a></li><li><a href="heterogeneous.html">CPU + GPU simulation</a></li></ul><p class="docs-nav__section">Teaching</p><ul><li><a href="teaching.html">Teaching with simpipe</a></li></ul><p class="docs-nav__section">Reference</p><ul><li><a href="accuracy.html">Accuracy and validation</a></li><li><a href="faq.html">FAQ and troubleshooting</a></li><li><a href="cite.html">Citing and credits</a></li></ul><p class="docs-nav__section">Developing</p><ul><li><a href="extending.html">Extending simpipe</a></li><li><a href="architecture.html">Architecture guide</a></li><li><a href="api.html">API reference</a></li><li><a href="python-api.html">Python API reference</a></li></ul></nav>
+  </aside>
+  <div class="docs-scrim" data-sidebar-close hidden></div>
+
+  <main id="main" class="docs-main">
+    <article class="prose">
+      <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Analysis</li><li><span aria-current="page">Energy and power</span></li></ol></nav>
+      <header class="prose__head">
+        <h1>Energy and power</h1>
+        <p class="lede">Every CPU run and GPU launch comes with an estimate of the energy it used, its average power, its energy per instruction and its energy-delay product, broken down by structure. This page explains the model behind those numbers and how far to trust them.</p>
+      </header>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#what-you-get">What you get</a></li><li class="toc__l2"><a href="#the-model">The model</a></li><li class="toc__l2"><a href="#default-values">Default values</a></li><li class="toc__l2"><a href="#changing-the-parameters">Changing the parameters</a></li><li class="toc__l2"><a href="#what-the-numbers-mean-and-what-they-do-not">What the numbers mean, and what they do not</a></li></ul></nav>
+<h2 id="what-you-get">What you get<a class="anchor" href="#what-you-get" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Every run reports the energy estimate in its statistics, and the text report has a one-line summary:</p>
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)</code></pre></div>
+<p><code>simpipe run --energy</code> (and <code>simpipe gpu --energy</code>) prints the breakdown, largest component first:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">bash</span><button class="copy-btn" type="button" aria-label="Copy bash snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run coremark --energy</code></pre></div>
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>energy        : 632.445 uJ total (383.605 uJ dynamic, 248.840 uJ static) over 487.693 us
+power         : 1.297 W average  0.177 nJ/inst  EDP 3.084e-7 J*s
+  dram             106.695 uJ   16.9%  (dynamic 33.541 uJ, static 73.154 uJ)
+  l3                90.222 uJ   14.3%  (dynamic 330.152 nJ, static 89.892 uJ)
+  clock             87.785 uJ   13.9%  (dynamic 87.785 uJ, static 0.000 nJ)
+  iq                78.641 uJ   12.4%  (dynamic 71.326 uJ, static 7.315 uJ)
+  regfile           46.629 uJ    7.4%  (dynamic 35.656 uJ, static 10.973 uJ)
+  rob               44.434 uJ    7.0%  (dynamic 35.655 uJ, static 8.778 uJ)
+  rename            35.851 uJ    5.7%  (dynamic 28.535 uJ, static 7.315 uJ)
+  decode            28.723 uJ    4.5%  (dynamic 21.407 uJ, static 7.315 uJ)
+  ...</code></pre></div>
+<p>The same numbers are in the JSON statistics under <code>energy</code> (and in the Python statistics as <code>stats.energy</code>):</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead><tbody><tr><td data-label="Field"><code>total_j</code>, <code>dynamic_j</code>, <code>static_j</code></td><td data-label="Meaning">Energy in joules: switching activity, leakage, and their sum</td></tr><tr><td data-label="Field"><code>seconds</code></td><td data-label="Meaning">Simulated time: cycles divided by the core clock (<code>freq_ghz</code>; for the GPU <code>clock_ghz</code>, over the launch and its end-of-kernel L2 write-back)</td></tr><tr><td data-label="Field"><code>avg_power_w</code></td><td data-label="Meaning"><code>total_j / seconds</code></td></tr><tr><td data-label="Field"><code>energy_per_inst_nj</code></td><td data-label="Meaning">Energy per committed instruction (CPU) or per SG instruction (GPU), in nanojoules</td></tr><tr><td data-label="Field"><code>edp_js</code></td><td data-label="Meaning">Energy-delay product, <code>total_j x seconds</code></td></tr><tr><td data-label="Field"><code>components</code></td><td data-label="Meaning">Per-structure <code>dynamic_j</code> and <code>static_j</code>: <code>fetch</code>, <code>decode</code>, <code>rename</code>, <code>rob</code>, <code>iq</code>, <code>lsq</code>, <code>regfile</code>, <code>commit</code>, <code>bpred</code>, <code>fu.&lt;pool&gt;</code>, <code>clock</code>, each cache by name, <code>dram</code>; on the GPU <code>cu.issue</code>, <code>cu.alu</code>, <code>cu.sfu</code>, <code>cu.ldst</code>, <code>cu.regfile</code>, <code>cu.local</code>, <code>cu.matrix</code> (with matrix units), <code>cu.clock</code>, <code>l1</code>, <code>l2</code>, <code>xbar</code> (with a crossbar), <code>dram</code>. With several cores, core structures carry a <code>.N</code> suffix, like the private caches.</td></tr></tbody></table></div>
+<p>In Python, <code>stats.energy_breakdown()</code> returns the components largest first and <code>stats.energy_share(&quot;l1d&quot;)</code> the fraction of the total spent in one of them.</p>
+<p>In the GUI, the Architecture tab's <strong>Power</strong> colour mode (next to <strong>Utilization</strong>) colours every block by its share of the energy spent in the window, live or over the whole run: the block with the most power is drawn hottest, and the hover card gives its average power in milliwatts and its share of the total.</p>
+<h2 id="the-model">The model<a class="anchor" href="#the-model" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>The energy of a run is</p>
+<div class="code"><div class="code__bar"><span class="code__lang">text</span><button class="copy-btn" type="button" aria-label="Copy text snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>E = sum over events (count x energy per event) + sum over structures (static power x simulated time)</code></pre></div>
+<p>The counts come from the activity counters the simulator already keeps for its statistics and utilization views; nothing is added to the cycle loop, so the estimate costs no simulation speed and never changes the timing.</p>
+<div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Component</th><th scope="col">Events counted</th><th scope="col">Energy parameter</th></tr></thead><tbody><tr><td data-label="Component"><code>fetch</code>, <code>decode</code></td><td data-label="Events counted">micro-ops delivered by fetch (including wrong-path ones)</td><td data-label="Energy parameter"><code>fetch_pj</code>, <code>decode_pj</code></td></tr><tr><td data-label="Component"><code>rename</code></td><td data-label="Events counted">micro-ops renamed (out-of-order)</td><td data-label="Energy parameter"><code>rename_pj</code></td></tr><tr><td data-label="Component"><code>rob</code></td><td data-label="Events counted">ROB writes at rename and reads at commit</td><td data-label="Energy parameter"><code>rob_pj</code></td></tr><tr><td data-label="Component"><code>iq</code></td><td data-label="Events counted">issue-queue inserts and issues (in-order: issues, the scoreboard)</td><td data-label="Energy parameter"><code>iq_pj</code></td></tr><tr><td data-label="Component"><code>lsq</code></td><td data-label="Events counted">loads twice (insert, store-queue search), stores once</td><td data-label="Energy parameter"><code>lsq_pj</code></td></tr><tr><td data-label="Component"><code>regfile</code></td><td data-label="Events counted">two reads and one write per issued micro-op</td><td data-label="Energy parameter"><code>regfile_read_pj</code>, <code>regfile_write_pj</code></td></tr><tr><td data-label="Component"><code>commit</code></td><td data-label="Events counted">committed micro-ops</td><td data-label="Energy parameter"><code>commit_pj</code></td></tr><tr><td data-label="Component"><code>bpred</code></td><td data-label="Events counted">one predictor and BTB lookup per cycle that fetches</td><td data-label="Energy parameter"><code>bpred_pj</code></td></tr><tr><td data-label="Component"><code>fu.&lt;pool&gt;</code></td><td data-label="Events counted">committed operations by class, in the pool that executes the class; micro-ops that executed but did not commit (wrong-path ones with <code>ooo.wrong_path</code>, and correct-path ones squashed after they issued) as simple integer operations; squashed micro-ops that never issued cost nothing here</td><td data-label="Energy parameter"><code>op.&lt;class&gt;_pj</code></td></tr><tr><td data-label="Component"><code>clock</code></td><td data-label="Events counted">core cycles</td><td data-label="Energy parameter"><code>clock_pj</code></td></tr><tr><td data-label="Component">each cache</td><td data-label="Events counted">lookups (demand, upper-level prefetch, victim) and line transfers (fills, prefetch fills, dirty evictions)</td><td data-label="Energy parameter"><code>&lt;level&gt;.access_pj</code>, <code>&lt;level&gt;.fill_pj</code></td></tr><tr><td data-label="Component"><code>dram</code></td><td data-label="Events counted">reads, writes, activates (row misses and conflicts) and refreshes (one per channel every <code>t_refi</code>)</td><td data-label="Energy parameter"><code>dram.read_pj</code>, <code>dram.write_pj</code>, <code>dram.activate_pj</code>, <code>dram.refresh_pj</code></td></tr><tr><td data-label="Component">static</td><td data-label="Events counted">core leakage (spread over the core's structures), each cache instance, each DRAM channel</td><td data-label="Energy parameter"><code>core.static_mw</code>, <code>&lt;level&gt;.static_mw</code>, <code>dram.static_mw</code></td></tr></tbody></table></div>
+<p>On the GPU the events are SG instructions issued (<code>cu.issue_pj</code>), active-thread operations per pipeline (<code>cu.alu_pj</code>, <code>cu.sfu_pj</code>, <code>cu.ldst_pj</code>, <code>cu.ctrl_pj</code>), register-file operands per thread instruction (<code>cu.regfile_pj</code>), local-memory wavefronts including bank-conflict replays (<code>cu.local_pj</code>), matrix-unit multiply-accumulates (<code>cu.matrix_fp16_pj</code> for f16 and bf16, <code>cu.matrix_int8_pj</code> for 8-bit inputs; the <code>tmac</code> instructions themselves are not also charged as ALU work), CU cycles (<code>cu.clock_pj</code>), the L1 and L2 caches, bytes through the crossbar to sliced L2s (<code>xbar.byte_pj</code>), and DRAM; static power is per CU (<code>cu.static_mw</code>, shared among its structures; matrix units take 5% of it per unit, at most 30%, whether or not a kernel uses them), per L1, per L2 slice and per DRAM channel. A sliced L2's access energy is that of one slice. In a <a href="heterogeneous.html">CPU + GPU run</a> the GPU's energy (<code>gpu.energy</code> in the results) sums its kernels without DRAM, because the shared DRAM's energy, GPU traffic included, is in the CPU's report.</p>
+<h2 id="default-values">Default values<a class="anchor" href="#default-values" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>The defaults are simpipe's own round-number estimates for a <strong>generic 16 nm-class FinFET process at 0.8 V</strong>, chosen to sit in the range reported for such processes in the open literature; they are not taken from any vendor's or tool's tables. Most of them scale with the configuration:</p>
+<ul><li><strong>Caches.</strong> A lookup costs 18 pJ for 32 KiB, 8 ways and 64-byte lines, growing with the square root of the capacity (longer wires), with the associativity (<code>0.6 + 0.05 x ways</code>: ways read in parallel) and with the line size (<code>0.4 + 0.6 x line / 64</code>). A line transfer costs the same as a lookup. Leakage is 0.045 mW per KiB.</li><li><strong>Core structures.</strong> Each grows with the square root of its size and of its port count, relative to <code>ooo-medium</code>: for example <code>rob_pj = 5 x sqrt(rob_size / 192) x sqrt(rename_width / 4)</code> and <code>iq_pj = 10 x sqrt(iq_size / 96) x sqrt(issue_width / 6)</code>. For <code>ooo-medium</code>: fetch 4 pJ and decode 6 pJ per micro-op, rename 8 pJ, ROB 5 pJ and issue queue 10 pJ per access, load/store queue 8 pJ, register file 3 pJ per read and 4 pJ per write, commit 2 pJ, branch predictor about 7 pJ per lookup.</li><li><strong>Clock and core leakage.</strong> Proportional to an area estimate of the core (widths, window and queue sizes, physical registers): 60 pJ per cycle and 150 mW for <code>ooo-medium</code>.</li><li><strong>Functional units</strong>, per 64-bit operation, operand bypass included: integer ALU 1.5 pJ, multiply 6 pJ, divide 20 pJ, FP add 6 pJ, FP multiply 8 pJ, FMA 11 pJ, FP divide 25 pJ, square root 30 pJ, 128-bit SIMD 6 to 15 pJ, address generation 1.5 pJ.</li><li><strong>DRAM</strong>: 62.5 pJ per byte read and 68.75 pJ per byte written (4.0 and 4.4 nJ for a 64-byte line), 1.8 nJ per activate, 0.5 uJ per channel refresh and 150 mW of background power per channel.</li></ul>
+<p><code>simpipe config --energy-table</code> prints the complete table for a configuration, with every value after your replacements (<code>energy.table</code> and <code>energy.overrides</code>); the <code>vdd</code>, <code>dynamic_scale</code> and <code>static_scale</code> factors are not folded into the listed values, they multiply the dynamic and static totals (<code>simpipe config --gpu --energy-table</code> for a GPU). For <code>ooo-medium</code>:</p>
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code># energy parameters (generic 16 nm-class FinFET, 0.8 V)
+fetch_pj                    4.000 pJ  fetch of one micro-op (fetch buffer, alignment; the L1I access is counted at l1i)
+decode_pj                   6.000 pJ  decode of one fetched micro-op
+rename_pj                   8.000 pJ  rename of one micro-op (map table, free list)
+rob_pj                      5.000 pJ  ROB access (write at rename, read at commit)
+iq_pj                      10.000 pJ  issue-queue or scoreboard access (insert, wake-up and select)
+lsq_pj                      8.000 pJ  load/store queue or store buffer access (insert, search)
+regfile_read_pj             3.000 pJ  register-file read (two per issued micro-op)
+regfile_write_pj            4.000 pJ  register-file write (one per issued micro-op)
+commit_pj                   2.000 pJ  retirement of one micro-op
+bpred_pj                    7.410 pJ  branch predictor and BTB lookup (one per fetch cycle)
+op.nop_pj                   0.300 pJ  functional unit, one nop operation
+op.int_alu_pj               1.500 pJ  functional unit, one int_alu operation
+op.int_mul_pj               6.000 pJ  functional unit, one int_mul operation
+op.int_div_pj              20.000 pJ  functional unit, one int_div operation
+op.fp_add_pj                6.000 pJ  functional unit, one fp_add operation
+op.fp_mul_pj                8.000 pJ  functional unit, one fp_mul operation
+op.fp_fma_pj               11.000 pJ  functional unit, one fp_fma operation
+op.fp_div_pj               25.000 pJ  functional unit, one fp_div operation
+op.fp_sqrt_pj              30.000 pJ  functional unit, one fp_sqrt operation
+op.fp_cvt_pj                4.000 pJ  functional unit, one fp_cvt operation
+op.fp_misc_pj               2.500 pJ  functional unit, one fp_misc operation
+op.simd_alu_pj              6.000 pJ  functional unit, one simd_alu operation
+op.simd_mul_pj             15.000 pJ  functional unit, one simd_mul operation
+op.load_pj                  1.500 pJ  functional unit, one load operation
+op.store_pj                 1.500 pJ  functional unit, one store operation
+op.atomic_pj                3.000 pJ  functional unit, one atomic operation
+op.branch_pj                1.500 pJ  functional unit, one branch operation
+op.jump_pj                  1.500 pJ  functional unit, one jump operation
+op.system_pj                1.500 pJ  functional unit, one system operation
+op.fence_pj                 1.000 pJ  functional unit, one fence operation
+clock_pj                   60.000 pJ  clock tree and pipeline latches, per core cycle
+core.static_mw            150.000 mW  core leakage (shared among its structures), per core
+l1i.access_pj              18.000 pJ  l1i tag and data lookup (demand, upper-level prefetch, victim)
+l1i.fill_pj                18.000 pJ  l1i line written in (fill) or read out (dirty eviction)
+l1i.static_mw               1.440 mW  l1i leakage, per instance
+l1d.access_pj              18.000 pJ  l1d tag and data lookup (demand, upper-level prefetch, victim)
+l1d.fill_pj                18.000 pJ  l1d line written in (fill) or read out (dirty eviction)
+l1d.static_mw               1.440 mW  l1d leakage, per instance
+l2.access_pj               72.000 pJ  l2 tag and data lookup (demand, upper-level prefetch, victim)
+l2.fill_pj                 72.000 pJ  l2 line written in (fill) or read out (dirty eviction)
+l2.static_mw               23.040 mW  l2 leakage, per instance
+l3.access_pj              285.105 pJ  l3 tag and data lookup (demand, upper-level prefetch, victim)
+l3.fill_pj                285.105 pJ  l3 line written in (fill) or read out (dirty eviction)
+l3.static_mw              184.320 mW  l3 leakage, per instance
+dram.read_pj             4000.000 pJ  DRAM read of one 64-byte request (62.5 pJ/byte)
+dram.write_pj            4400.000 pJ  DRAM write of one 64-byte request (68.75 pJ/byte)
+dram.activate_pj         1800.000 pJ  DRAM row activate and precharge
+dram.refresh_pj        500000.000 pJ  refresh of one channel (all banks)
+dram.static_mw            150.000 mW  DRAM background power per channel</code></pre></div>
+<h2 id="changing-the-parameters">Changing the parameters<a class="anchor" href="#changing-the-parameters" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Replace any value by name with <code>energy.overrides</code>, or put many in a file named by <code>energy.table</code> (TOML or JSON, a flat table of <code>name = value</code>); <code>energy.overrides</code> win over the file:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">toml</span><button class="copy-btn" type="button" aria-label="Copy toml snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">[energy]</span>
+vdd = 0.9
+overrides = { <span class="s">&quot;l2.access_pj&quot;</span> = 60.0, <span class="s">&quot;core.static_mw&quot;</span> = 45.0 }
+table = <span class="s">&quot;my-process.toml&quot;</span></code></pre></div>
+<div class="code"><div class="code__bar"><span class="code__lang">bash</span><button class="copy-btn" type="button" aria-label="Copy bash snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run coremark -s <span class="s">&#x27;energy.overrides={&quot;dram.static_mw&quot;: 80}&#x27;</span> --energy</code></pre></div>
+<p><code>energy.vdd</code> scales every dynamic energy by <code>(vdd / 0.8)^2</code> and every static power by <code>vdd / 0.8</code>; <code>energy.dynamic_scale</code> and <code>energy.static_scale</code> multiply them further. Unknown names and negative values are configuration errors, reported with the closest valid name.</p>
+<h2 id="what-the-numbers-mean-and-what-they-do-not">What the numbers mean, and what they do not<a class="anchor" href="#what-the-numbers-mean-and-what-they-do-not" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>This is a <strong>first-order model</strong>. Use it to compare configurations, programs and code changes on one simulator, and to see which structures dominate; do not read its absolute values as the power of a real chip.</p>
+<ul><li>The per-event energies are generic estimates, not calibrated against a circuit model, a process design kit or silicon. Expect absolute errors of a factor of two or more; ratios between similar configurations are much more reliable than absolute values.</li><li>Every event of a kind costs the same: data-dependent switching, partial-line accesses, bank and way prediction, and clock gating beyond "idle structures leak but do not switch" are not modelled. The clock tree is charged every cycle.</li><li>There is no wire, network-on-chip or I/O model beyond what is folded into the per-access energies of the caches and DRAM, and no temperature dependence of leakage.</li><li>Wrong-path and squashed work is charged for fetch, decode, rename and the window, and the micro-ops among it that issued are charged as simple integer operations; their exact operation classes are not known. With <code>ooo.wrong_path</code>, the wrong path's loads, prefetches and instruction fetches are also counted in the caches' accesses.</li><li>The DRAM energy is per request; it does not follow the detailed command timing (power-down modes, the read/write turnaround or the exact refresh schedule).</li><li>The supply-voltage scaling is the classic first-order rule. It does not change the timing: a different voltage would normally come with a different clock, which you set separately with <code>freq_ghz</code>.</li></ul>
+      <footer class="prose__foot">
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/energy.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
+        <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Energy and power"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
+      </footer>
+      <nav class="pager" aria-label="Previous and next page"><a class="pager__link pager__prev" href="results.html" rel="prev"><small>Previous</small><span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>Understanding results</span></a><a class="pager__link pager__next" href="gpu-simt.html" rel="next"><small>Next</small><span>GPU programming with SIMT<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></span></a></nav>
+    </article>
+  </main>
+
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#what-you-get">What you get</a></li><li class="toc__l2"><a href="#the-model">The model</a></li><li class="toc__l2"><a href="#default-values">Default values</a></li><li class="toc__l2"><a href="#changing-the-parameters">Changing the parameters</a></li><li class="toc__l2"><a href="#what-the-numbers-mean-and-what-they-do-not">What the numbers mean, and what they do not</a></li></ul></nav></aside>
+</div>
+
+<footer class="docs-footer">
+  <div class="docs-footer__inner">
+    <p>simpipe is created, developed and maintained by <a href="https://github.com/leondavi">David Leon</a>.
+    Co-author: <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model.
+    Released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE">GPL-3.0-or-later</a> license. <a href="cite.html">Cite simpipe</a>.</p>
+  </div>
+</footer>
+</body>
+</html>

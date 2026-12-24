@@ -8,9 +8,10 @@ use crate::config::{CoreModel, SimConfig};
 use crate::cpu::inorder::InOrderCore;
 use crate::cpu::ooo::OooCore;
 use crate::cpu::{CoreMemPorts, ThreadCtx};
+use crate::guest_time::SimClock;
 use crate::isa::riscv::RiscvFrontend;
 use crate::isa::x86::X86Frontend;
-use crate::isa::{run_functional, Frontend, RegValue};
+use crate::isa::{run_functional, set_clock_timed, Frontend, RegValue};
 use crate::loader::{elf_isa, is_elf, load_elf, LoadedImage};
 use crate::mem::{GuestMemory, MemSystem};
 use crate::meta::{sha256_hex, ProgramMeta, RunMeta};
@@ -30,6 +31,8 @@ pub enum Program {
     X86Code(Vec<u8>),
     /// Legacy gem5 CSV trace text.
     Gem5Csv(String),
+    /// A program continued from a saved state ([`crate::checkpoint`]).
+    Checkpoint(crate::checkpoint::Checkpoint),
 }
 
 /// Environment every guest program starts with, identical on every host so
@@ -57,7 +60,9 @@ pub struct RunIo {
     pub env: Vec<String>,
     /// Bytes the program reads from standard input.
     pub stdin: Vec<u8>,
-    /// Read-only files the program can open: (guest path, contents).
+    /// Files the program can open: (guest path, contents). They are the
+    /// initial contents of its in-memory file system: what it writes is
+    /// never written back (see [`Simulation::written_files`]).
     pub files: Vec<(String, Vec<u8>)>,
 }
 
@@ -73,6 +78,11 @@ impl Program {
         let data = std::fs::read(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         if is_elf(&data) {
             return Ok(Program::Elf(data));
+        }
+        if crate::checkpoint::Checkpoint::is_checkpoint(&data) {
+            return crate::checkpoint::Checkpoint::from_bytes(&data)
+                .map(Program::Checkpoint)
+                .map_err(|e| SimError::Load(format!("{path}: {}", e.to_string().trim_start_matches("load error: "))));
         }
         let lower = path.to_lowercase();
         let text =
@@ -94,6 +104,7 @@ impl Program {
             Program::RiscvAsm(s) => ("riscv-asm", sha256_hex(s.as_bytes())),
             Program::X86Code(d) => ("x86-code", sha256_hex(d)),
             Program::Gem5Csv(s) => ("gem5-trace", sha256_hex(s.as_bytes())),
+            Program::Checkpoint(c) => ("checkpoint", c.digest()),
         };
         ProgramMeta { name: String::new(), kind: kind.into(), sha256 }
     }
@@ -104,6 +115,7 @@ impl Program {
             Program::RiscvAsm(_) => Isa::Riscv,
             Program::X86Code(_) => Isa::X86,
             Program::Gem5Csv(_) => Isa::Trace,
+            Program::Checkpoint(c) => c.isa()?,
         })
     }
 
@@ -152,11 +164,31 @@ impl Program {
                 Ok((Box::new(fe), BTreeMap::new()))
             }
             Program::Gem5Csv(text) => Ok((Box::new(Gem5CsvTrace::from_csv(text)?), BTreeMap::new())),
+            Program::Checkpoint(c) => {
+                // The saved process keeps its own arguments, environment,
+                // standard input and files.
+                if !io.env.is_empty() || !io.stdin.is_empty() || !io.files.is_empty() {
+                    return Err(SimError::Config(
+                        "a checkpoint carries its own environment, standard input and files: none can be given \
+                         when restoring one"
+                            .into(),
+                    ));
+                }
+                // argv[0] (the file name a front end passes) is allowed.
+                if args.len() > 1 {
+                    return Err(SimError::Config(
+                        "a checkpoint keeps the arguments the program was started with: none can be given when \
+                         restoring one"
+                            .into(),
+                    ));
+                }
+                c.restore(echo)
+            }
         }
     }
 }
 
-/// Give the guest the run's read-only files.
+/// Give the guest the run's input files.
 fn add_files(env: &mut crate::syscall::LinuxEnv, io: &RunIo) -> SimResult<()> {
     for (path, data) in &io.files {
         env.add_file(path, data.clone()).map_err(SimError::Config)?;
@@ -300,6 +332,13 @@ pub struct Simulation {
     /// Skip the idle cycles of each core (`next_event`); off ticks every
     /// core every cycle, the reference the skipping must match exactly.
     idle_skip: bool,
+    /// The core clock the programs' guest clocks follow (`crate::guest_time`).
+    clock: SimClock,
+    /// The process whose threads run on every hardware context
+    /// (`sim.multithreaded`).
+    process: Option<crate::threads::ProcessHandle>,
+    /// GPU driven by the program (heterogeneous mode, see `hetero`).
+    gpu: Option<crate::hetero::DeviceHandle>,
 }
 
 impl Simulation {
@@ -323,7 +362,26 @@ impl Simulation {
             return Err(SimError::Config("no program given".into()));
         }
         let isa = programs[0].isa()?;
-        let mut mem = MemSystem::new(cfg.mem.dram.clone());
+        for p in programs {
+            if let Program::Checkpoint(c) = p {
+                let lb = cfg.mem.l1d.line_bytes;
+                if c.meta.line_bytes != 0 && c.meta.line_bytes != lb {
+                    return Err(SimError::Config(format!(
+                        "the checkpoint was taken with {}-byte cache blocks but mem.l1d.line_bytes is {lb}: restore \
+                         it with -s mem.l1d.line_bytes={} (the program may have read the block size)",
+                        c.meta.line_bytes, c.meta.line_bytes
+                    )));
+                }
+                if c.meta.vlen != 0 && c.meta.vlen != cfg.vector.vlen {
+                    return Err(SimError::Config(format!(
+                        "the checkpoint was taken with VLEN {} bits but vector.vlen is {}: restore it with -s \
+                         vector.vlen={} (a vector register file cannot change size)",
+                        c.meta.vlen, cfg.vector.vlen, c.meta.vlen
+                    )));
+                }
+            }
+        }
+        let mut mem = MemSystem::new(cfg.mem.dram.at_clock(cfg.freq_ghz));
         mem.set_phys_alloc(cfg.mem.phys_alloc);
         let mut shared_next = None;
         if let Some(l3) = &cfg.mem.l3 {
@@ -331,11 +389,32 @@ impl Simulation {
         }
         // L2 is private per core; L3 (if any) is shared.
         let threads_per_core = if cfg.model == CoreModel::InOrder { cfg.inorder.threads as usize } else { 1 };
+        let gpu = match cfg.gpu.gpu_config()? {
+            Some(mut g) => {
+                // The GPU runs on the CPU's clock (see `hetero`): its one
+                // clock, for energy seconds and roofline rates, is freq_ghz.
+                g.clock_ghz = cfg.freq_ghz;
+                // Its misses go to the CPU's DRAM: describe that one, so its
+                // roofline and energy see the DRAM it really uses.
+                g.dram = cfg.mem.dram.clone();
+                Some(crate::hetero::DeviceHandle::new(&g)?)
+            }
+            None => None,
+        };
         let mut cores = Vec::new();
         let mut symbols = BTreeMap::new();
         let mut l1d_nodes = Vec::new();
         let mut cache_core = vec![None; mem.caches.len()];
         let mut prog_idx = 0;
+        let clock = SimClock::new();
+        let process = match cfg.sim.multithreaded {
+            true => {
+                let (p, syms) = crate::threads::process_for(&cfg, programs, args, io)?;
+                symbols = syms;
+                Some(p)
+            }
+            false => None,
+        };
         for core_id in 0..cfg.cores {
             let l2 = cfg.mem.l2.as_ref().map(|l2| {
                 let mut c = l2.clone();
@@ -358,17 +437,33 @@ impl Simulation {
                 perfect: cfg.mem.perfect,
                 l1i_latency: cfg.mem.l1i.hit_latency,
                 l1d_latency: cfg.mem.l1d.hit_latency,
-                addr_offset: (core_id as u64) << 48,
+                // Threads of one process share their addresses.
+                addr_offset: if process.is_some() { 0 } else { (core_id as u64) << 48 },
             };
             let mut threads = Vec::new();
             for t in 0..threads_per_core {
                 let prog = &programs[prog_idx % programs.len()];
                 prog_idx += 1;
                 let tid = (core_id as usize * threads_per_core + t) as u32;
-                let (mut fe, syms) = prog.frontend_io(args, io, cfg.sim.echo_stdout && tid == 0)?;
+                let (mut fe, syms) = match &process {
+                    Some(p) => {
+                        let ctx = t * cfg.cores as usize + core_id as usize;
+                        (crate::threads::Process::context(p, ctx), BTreeMap::new())
+                    }
+                    None => prog.frontend_io(args, io, cfg.sim.echo_stdout && tid == 0)?,
+                };
                 fe.set_hart_id(tid as u64);
                 fe.set_strict_syscalls(cfg.sim.strict_syscalls);
                 fe.set_memory_protection(cfg.sim.strict_memory, cfg.sim.max_guest_mem_mb);
+                if let Some(g) = &gpu {
+                    fe.attach_gpu(g.clone());
+                }
+                fe.set_uarch(&crate::isa::UarchParams {
+                    vlen: cfg.vector.vlen,
+                    vec_datapath_bits: cfg.vector.datapath_bits,
+                    line_bytes: cfg.mem.l1d.line_bytes,
+                });
+                fe.attach_clock(&clock, cfg.freq_ghz);
                 if symbols.is_empty() {
                     symbols = syms;
                 }
@@ -392,6 +487,8 @@ impl Simulation {
                         )));
                     }
                 }
+                // From here on the program's clock follows the core clock.
+                set_clock_timed(fe.as_mut(), true);
                 let mut ctx = ThreadCtx::new(tid, fe);
                 ctx.stop_at_roi_end = cfg.sim.roi_only;
                 threads.push(ctx);
@@ -415,6 +512,14 @@ impl Simulation {
             };
             cores.push(core);
         }
+        if process.is_some() {
+            for c in cores.iter_mut() {
+                for th in c.threads() {
+                    th.addr_space = 0;
+                }
+            }
+        }
+        crate::mem::coherence::attach(&mut mem, &cfg, &mut cache_core);
         let cfg_cores = cores.len();
         let meta = RunMeta::new(&cfg, programs.iter().map(Program::meta).collect());
         let mut sim = Simulation {
@@ -436,6 +541,9 @@ impl Simulation {
             wake: vec![0; cfg_cores],
             acct: vec![0; cfg_cores],
             idle_skip: true,
+            clock,
+            process: process.map(crate::threads::ProcessHandle::new),
+            gpu,
         };
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
@@ -474,7 +582,9 @@ impl Simulation {
     /// or runs ahead of the others (multithreading).
     fn limit_streams(&mut self) {
         let limit = self.cfg.sim.max_insts;
-        if limit > 0 {
+        // A multithreaded process stops at `max_insts` over all its threads
+        // (see `step`) instead of per hardware context.
+        if limit > 0 && self.process.is_none() {
             for c in self.cores.iter_mut() {
                 for th in c.threads() {
                     let p = th.pulled();
@@ -542,6 +652,17 @@ impl Simulation {
                 break;
             }
             let now = self.now;
+            self.clock.set(now);
+            // The GPU's cycles before `now` (heterogeneous mode), then the
+            // cores' cycle `now`, on one clock and one DRAM.
+            if let Some(g) = &self.gpu {
+                if let Err(e) = g.advance(now, &mut self.mem.dram) {
+                    self.stop_reason = Some(format!("error: GPU: {e}"));
+                    self.error = Some(e.clone());
+                    self.host_elapsed += t0.elapsed().as_secs_f64();
+                    return Err(e);
+                }
+            }
             self.mem.advance(now);
             // Each core is ticked only when it can make progress. Cores are
             // independent between their own memory accesses, so an idle core
@@ -559,6 +680,14 @@ impl Simulation {
                 self.acct[i] = now + 1;
                 let busy = c.tick(now, &mut self.mem);
                 self.wake[i] = if busy || !self.idle_skip { now + 1 } else { c.next_event(now).max(now + 1) };
+                // Threads put on hardware contexts of other cores (or the
+                // end of the process): tick those cores now.
+                if let Some(ctxs) = self.process.as_mut().and_then(|p| p.wakeups()) {
+                    let n = self.wake.len();
+                    for k in ctxs {
+                        self.wake[k % n] = self.wake[k % n].min(now);
+                    }
+                }
             }
             // Thread errors (illegal instruction, unsupported feature...).
             for c in self.cores.iter_mut() {
@@ -594,6 +723,9 @@ impl Simulation {
             // Jump to the next cycle at which some core has work.
             let next = self.cores.iter().zip(&self.wake).filter(|(c, _)| !c.done()).map(|(_, &w)| w).min();
             let mut next = next.unwrap_or(now + 1).min(limit);
+            if let Some(e) = self.gpu.as_ref().and_then(|g| g.next_event()) {
+                next = next.min(e.max(now + 1));
+            }
             if let Some(q) = now.checked_div(interval) {
                 next = next.min((q + 1) * interval);
             }
@@ -620,6 +752,7 @@ impl Simulation {
         }
         for c in self.cores.iter_mut() {
             for th in c.threads() {
+                set_clock_timed(th.fe.as_mut(), false);
                 if let Err(e) = th.finish_untimed() {
                     let msg = thread_error(&e, th);
                     self.error = Some(e);
@@ -649,6 +782,9 @@ impl Simulation {
     }
 
     fn total_threads(&self) -> usize {
+        if self.process.is_some() {
+            return 1;
+        }
         match self.cfg.model {
             CoreModel::Ooo => self.cores.len(),
             CoreModel::InOrder => self.cores.len() * self.cfg.inorder.threads as usize,
@@ -692,6 +828,9 @@ impl Simulation {
     /// (`detail_warmup_insts` unmeasured + `unit_insts` measured) every
     /// `interval_insts`, and estimate CPI with a 95% confidence interval.
     pub fn run_sampled(&mut self) -> SimResult<crate::stats::SampledStats> {
+        if self.process.is_some() {
+            return Err(SimError::Config("sampled simulation is not supported with sim.multithreaded".into()));
+        }
         let sc = self.cfg.sim.sampling.clone();
         let unit = sc.unit_insts.max(100);
         let wu = sc.detail_warmup_insts;
@@ -868,7 +1007,7 @@ impl Simulation {
                 }
             }
         }
-        SimStats {
+        let mut st = SimStats {
             config_name: self.cfg.name.clone(),
             isa: self.isa.name().into(),
             cycles,
@@ -879,22 +1018,50 @@ impl Simulation {
             kips: if host > 0.0 { insts as f64 / host / 1000.0 } else { 0.0 },
             cores,
             caches,
-            dram: self.mem.dram.stats.clone(),
+            dram: self.mem.dram.snapshot(cycles),
             samples: self.samples.clone(),
             profile,
             exit_code,
             stop_reason: self.stop_reason.clone().unwrap_or_else(|| "running".into()),
             unknown_syscalls,
             meta: self.meta.clone(),
-        }
+            coherence: self.mem.uncore.as_ref().and_then(|u| u.coherence_stats()),
+            noc: self.mem.uncore.as_ref().and_then(|u| u.noc_stats()),
+            threading: self.process.as_ref().map(|p| crate::threads::locked(&p.proc).stats()),
+            energy: Default::default(),
+            gpu: self.gpu.as_ref().map(|g| g.stats()),
+        };
+        st.energy = crate::energy::cpu_report(&self.cfg, &st);
+        st
     }
 
-    /// Program output of thread 0 of core 0.
+    /// Program output of thread 0 of core 0 (of the process, with
+    /// `sim.multithreaded`).
     pub fn output(&mut self) -> String {
+        if let Some(p) = &self.process {
+            return String::from_utf8_lossy(crate::threads::locked(&p.proc).output()).into_owned();
+        }
         self.cores
             .first_mut()
             .and_then(|c| c.threads().next().map(|t| String::from_utf8_lossy(t.fe.output()).into_owned()))
             .unwrap_or_default()
+    }
+
+    /// Regular files the program of thread 0 of core 0 created or changed
+    /// in its guest file system: (guest path, contents), in path order.
+    /// Every hardware thread runs its own copy of a program with its own
+    /// file system; see [`Simulation::written_files_of`] for the others.
+    pub fn written_files(&mut self) -> Vec<(String, Vec<u8>)> {
+        self.written_files_of(0, 0)
+    }
+
+    /// Like [`Simulation::written_files`], for a given hardware thread. The
+    /// threads of a multithreaded process share one file system.
+    pub fn written_files_of(&mut self, core: usize, thread: usize) -> Vec<(String, Vec<u8>)> {
+        if let Some(p) = &self.process {
+            return crate::threads::locked(&p.proc).written_files();
+        }
+        self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.written_files())).unwrap_or_default()
     }
 
     /// Architectural registers of a hardware thread.
@@ -957,6 +1124,34 @@ impl Simulation {
     pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
         self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
     }
+
+    /// Read `out.len()` bytes of a hardware thread's guest memory at `addr`,
+    /// for inspection: it changes no state and costs no simulated time, and
+    /// memory never written reads as zero. The memory is the functional
+    /// state, which runs ahead of commit by the instructions in flight
+    /// (at most the window of the core).
+    pub fn read_mem(&mut self, core: usize, thread: usize, addr: Addr, out: &mut [u8]) -> SimResult<()> {
+        let th = self.thread_mut(core, thread)?;
+        th.fe.memory().peek_bytes(addr, out);
+        Ok(())
+    }
+
+    /// Write `data` into a hardware thread's guest memory at `addr` (pages
+    /// are mapped as needed), costing no simulated time. Instructions that
+    /// the frontend has already executed do not see the change; write before
+    /// the first step for results that do not depend on the step sizes.
+    pub fn write_mem(&mut self, core: usize, thread: usize, addr: Addr, data: &[u8]) -> SimResult<()> {
+        let th = self.thread_mut(core, thread)?;
+        th.fe.memory().write_bytes(addr, data);
+        Ok(())
+    }
+
+    /// Hardware thread `thread` of core `core`.
+    fn thread_mut(&mut self, core: usize, thread: usize) -> SimResult<&mut ThreadCtx> {
+        let n = self.cores.len();
+        let c = self.cores.get_mut(core).ok_or_else(|| SimError::Config(format!("no core {core} (there are {n})")))?;
+        c.threads().nth(thread).ok_or_else(|| SimError::Config(format!("core {core} has no hardware thread {thread}")))
+    }
 }
 
 /// A thread's error with where it happened. Errors that name their own pc
@@ -1001,6 +1196,8 @@ fn warm_thread(
     n: u64,
     clock: &mut Cycle,
 ) -> SimResult<()> {
+    // Functional warming is untimed: the program's clock counts instructions.
+    set_clock_timed(th.fe.as_mut(), false);
     let mut done = 0;
     let mut last_line = u64::MAX;
     while done < n {
@@ -1030,6 +1227,7 @@ fn warm_thread(
             done += 1;
         }
     }
+    set_clock_timed(th.fe.as_mut(), true);
     match th.error.take() {
         Some(e) => Err(e),
         None => Ok(()),

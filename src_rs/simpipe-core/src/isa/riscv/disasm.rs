@@ -24,6 +24,14 @@ fn csr_name(c: u16) -> String {
         0xc01 => "time".into(),
         0xc02 => "instret".into(),
         0xf14 => "mhartid".into(),
+        0x301 => "misa".into(),
+        0x008 => "vstart".into(),
+        0x009 => "vxsat".into(),
+        0x00a => "vxrm".into(),
+        0x00f => "vcsr".into(),
+        0xc20 => "vl".into(),
+        0xc21 => "vtype".into(),
+        0xc22 => "vlenb".into(),
         _ => format!("0x{c:x}"),
     }
 }
@@ -53,6 +61,10 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
     match i.op {
         Illegal if i.len == 2 => format!(".half 0x{:04x}", i.raw),
         Illegal => format!(".word 0x{:08x}", i.raw),
+        op if op.is_vector() => super::vasm::disasm(i),
+        PAUSE => m,
+        CBO_INVAL | CBO_CLEAN | CBO_FLUSH | CBO_ZERO => format!("{m} ({})", x(i.rs1)),
+        PREFETCH_I | PREFETCH_R | PREFETCH_W => format!("{m} {}({})", i.imm, x(i.rs1)),
         LUI | AUIPC => format!("{m} {}, 0x{:x}", x(i.rd), (i.imm as u64 >> 12) & 0xfffff),
         JAL if i.rd == 0 => format!("j 0x{tgt:x}"),
         JAL if i.rd == 1 => format!("jal 0x{tgt:x}"),
@@ -75,8 +87,8 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
             }
         }
         SB | SH | SW | SD => format!("{m} {}, {}({})", x(i.rs2), i.imm, x(i.rs1)),
-        FLW | FLD => format!("{m} {}, {}({})", f(i.rd), i.imm, x(i.rs1)),
-        FSW | FSD => format!("{m} {}, {}({})", f(i.rs2), i.imm, x(i.rs1)),
+        FLW | FLD | FLH => format!("{m} {}, {}({})", f(i.rd), i.imm, x(i.rs1)),
+        FSW | FSD | FSH => format!("{m} {}, {}({})", f(i.rs2), i.imm, x(i.rs1)),
         ADDI if i.rd == 0 && i.rs1 == 0 && i.imm == 0 => "nop".into(),
         ADDI if i.rs1 == 0 => format!("li {}, {}", x(i.rd), i.imm),
         ADDI if i.imm == 0 => format!("mv {}, {}", x(i.rd), x(i.rs1)),
@@ -139,6 +151,10 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
                         | SLLI_UW
                         | RORI
                         | RORIW
+                        | BCLRI
+                        | BEXTI
+                        | BINVI
+                        | BSETI
                 );
             if has_imm {
                 parts.push(i.imm.to_string());

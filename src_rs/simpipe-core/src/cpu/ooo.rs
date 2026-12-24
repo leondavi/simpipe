@@ -10,13 +10,18 @@
 //! forwarding, cache hierarchy) → commit (in order, store buffer drain).
 //!
 //! The model is functional-first: it consumes the correct-path micro-op
-//! stream. Branch mispredictions block fetch until the branch resolves
-//! (wrong-path instructions occupy no resources but their cycles are fully
-//! charged). Memory-order violations squash the offending load and every
-//! younger micro-op, which are then re-fetched exactly.
+//! stream. By default a branch misprediction blocks fetch until the branch
+//! resolves (wrong-path instructions occupy no resources but their cycles
+//! are fully charged). With `wrong_path`, fetch instead follows the
+//! predicted path: the frontend executes it speculatively (see
+//! [`crate::isa::Frontend::spec_enter`]), its micro-ops flow through the
+//! window and the caches like any other, and they are squashed, and the
+//! frontend and predictor state restored, when the branch resolves.
+//! Memory-order violations squash the offending load and every younger
+//! micro-op, which are then re-fetched exactly.
 //!
 //! Simplifications (each makes the core somewhat optimistic): no wrong-path
-//! execution; consumers of a load wake exactly when its data arrives (no
+//! execution unless `wrong_path` is set; consumers of a load wake exactly when its data arrives (no
 //! load-hit speculation or replay); a store issues once both its address and
 //! its data are ready (no split store-address / store-data micro-ops); the
 //! branch predictor and the fetch unit are coupled (no fetch target queue
@@ -35,7 +40,7 @@ use std::collections::{BinaryHeap, VecDeque};
 
 use crate::bpred::{BranchUnit, Outcome};
 use crate::config::{MemDepPolicy, OooConfig};
-use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
+use crate::cpu::{covers, mem_level, overlaps, CoreMemPorts, FuTable, MissProbe, PcAcc, ThreadCtx};
 use crate::mem::guest::FastMap;
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
@@ -52,6 +57,8 @@ struct FetchEntry {
     fetch_cycle: Cycle,
     ready: Cycle,
     mispredicted: bool,
+    /// On the wrong path of an unresolved misprediction.
+    wp: bool,
 }
 
 #[derive(Clone)]
@@ -64,6 +71,7 @@ struct Entry {
     mispredicted: bool,
     int_dsts: u8,
     fp_dsts: u8,
+    vec_dsts: u8,
     /// Store id that forwarded to this load (NONE otherwise).
     fwd_from: u64,
     mem_lat: u32,
@@ -76,6 +84,10 @@ struct Entry {
     /// Conditional branch macro-fused with the flag-setting instruction
     /// before it: the pair uses one rename and one commit slot.
     fused: bool,
+    /// On the wrong path (never commits).
+    wp: bool,
+    /// Cache levels the load (or atomic) missed: 0 = L1 hit or forwarded.
+    mem_depth: u8,
 }
 
 impl Entry {
@@ -89,6 +101,7 @@ impl Entry {
             mispredicted: false,
             int_dsts: 0,
             fp_dsts: 0,
+            vec_dsts: 0,
             fwd_from: NONE,
             mem_lat: 0,
             pending: 0,
@@ -96,6 +109,8 @@ impl Entry {
             waiters: [0; NWAIT],
             nwait: 0,
             fused: false,
+            wp: false,
+            mem_depth: 0,
         }
     }
 }
@@ -152,6 +167,12 @@ impl AddrIndex {
 #[inline]
 fn is_fp(r: ArchReg) -> bool {
     (32..64).contains(&r)
+}
+
+/// RISC-V vector registers v0..v31.
+#[inline]
+fn is_vec(r: ArchReg) -> bool {
+    (64..96).contains(&r)
 }
 
 /// Memory instructions between cyclic clears of the store-set table, so
@@ -242,6 +263,10 @@ pub struct OooCore {
     fp_inflight: u32,
     int_free: u32,
     fp_free: u32,
+    vec_inflight: u32,
+    vec_free: u32,
+    /// The frontend has vector registers (64..96 are x86 temporaries otherwise).
+    has_vregs: bool,
     /// Flags register sharing the physical entry of an integer result (x86).
     flags_reg: ArchReg,
     fetch_stall_until: Cycle,
@@ -268,13 +293,26 @@ pub struct OooCore {
     /// Structure activity counters (occupancies, lane histograms).
     act: CoreActivity,
     load_lat_acc: u64,
-    profile: Option<FastMap<Addr, (u64, u64)>>,
+    profile: Option<FastMap<Addr, PcAcc>>,
     scratch: Vec<u64>,
     pub last_commit: Cycle,
     pub done: bool,
     /// Committed branches that were renamed fused with the instruction
     /// before them: they used no rename slot (top-down `retiring`).
     fused_retired: u64,
+    /// Fetching the wrong path of a misprediction (`cfg.wrong_path`).
+    wp_active: bool,
+    /// ROB id of that mispredicted branch once renamed (NONE before).
+    wp_branch: u64,
+    /// The wrong path's stop was counted.
+    wp_stop_counted: bool,
+    /// Cache levels on the L1D's path (for top-down memory levels).
+    mem_levels: u8,
+    /// The L1D's path through the hierarchy, built at the first load.
+    probe: Option<MissProbe>,
+    /// PC of the last mispredicted branch or squashed load (profile:
+    /// bad-speculation cycles).
+    last_badspec_pc: Addr,
 }
 
 impl OooCore {
@@ -290,6 +328,7 @@ impl OooCore {
         // Architectural registers reserved out of the physical files.
         let int_free = cfg.int_phys_regs.saturating_sub(thread.fe.arch_int_regs()).max(1);
         let fp_free = cfg.fp_phys_regs.saturating_sub(thread.fe.arch_fp_regs()).max(1);
+        let vec_free = cfg.vec_phys_regs.saturating_sub(thread.fe.arch_vec_regs()).max(1);
         let flags_reg = thread.fe.flags_reg().unwrap_or(REG_NONE);
         let cap = (cfg.rob_size.max(2) as usize).next_power_of_two().max(64);
         let idx_buckets = ((cfg.lq_size.max(cfg.sq_size) as usize) * 8).clamp(256, 1 << 16);
@@ -319,6 +358,9 @@ impl OooCore {
             fp_inflight: 0,
             int_free,
             fp_free,
+            vec_inflight: 0,
+            vec_free,
+            has_vregs: thread.fe.arch_vec_regs() > 0,
             flags_reg,
             fetch_stall_until: 0,
             fetch_waiting_mispredict: false,
@@ -350,6 +392,12 @@ impl OooCore {
             last_commit: 0,
             done: false,
             fused_retired: 0,
+            wp_active: false,
+            wp_branch: NONE,
+            wp_stop_counted: false,
+            mem_levels: 1,
+            probe: None,
+            last_badspec_pc: 0,
             core_id,
             cfg,
             thread,
@@ -473,11 +521,19 @@ impl OooCore {
                     self.sb_last = now.max(self.sb_last + 1);
                     self.sb_last
                 };
-                let done = self.ports.store(mem, m.addr, pc, start);
+                let done = match self.profile.as_mut() {
+                    Some(p) => {
+                        let (done, depth) = self.ports.store_depth(mem, m.addr, pc, start);
+                        p.entry(pc).or_default().miss(depth);
+                        done
+                    }
+                    None => self.ports.store(mem, m.addr, pc, start),
+                };
                 self.store_buf.push_back((done, m));
             }
             self.head_id += 1;
             let e = &self.rob[(id & self.mask) as usize];
+            debug_assert!(!e.wp, "a wrong-path micro-op reached commit");
             let uop = e.uop;
             if uop.is_load() {
                 self.lq.pop_front();
@@ -503,6 +559,7 @@ impl OooCore {
             }
             self.int_inflight -= e.int_dsts as u32;
             self.fp_inflight -= e.fp_dsts as u32;
+            self.vec_inflight -= e.vec_dsts as u32;
             if uop.serialize {
                 self.serialize_inflight -= 1;
             }
@@ -515,8 +572,17 @@ impl OooCore {
             }
             self.op_mix[uop.class.idx()] += 1;
             if let Some(p) = self.profile.as_mut() {
+                let a = p.entry(uop.pc).or_default();
                 if uop.first_uop() {
-                    p.entry(uop.pc).or_default().0 += 1;
+                    a.count += 1;
+                }
+                if uop.is_load() {
+                    a.loads += 1;
+                    a.load_lat += e.mem_lat as u64;
+                    a.miss(e.mem_depth);
+                }
+                if e.mispredicted {
+                    a.mispredicts += 1;
                 }
             }
             if self.pipeview.enabled() {
@@ -535,12 +601,31 @@ impl OooCore {
         if n > 0 {
             self.last_commit = now;
         } else if self.head_id < self.next_id {
-            if let Some(p) = self.profile.as_mut() {
-                let pc = self.rob[(self.head_id & self.mask) as usize].uop.pc;
-                p.entry(pc).or_default().1 += 1;
-            }
+            self.profile_head_stall(sb_full, 1);
         }
         (n, sb_full)
+    }
+
+    /// Charge `k` cycles in which nothing committed to the PC at the head of
+    /// the window, by cause (per-PC profile).
+    fn profile_head_stall(&mut self, sb_full: bool, k: u64) {
+        if self.profile.is_none() {
+            return;
+        }
+        let e = &self.rob[(self.head_id & self.mask) as usize];
+        let cause = if sb_full {
+            4
+        } else if e.uop.is_load() && e.issued && e.fwd_from == NONE {
+            mem_level(e.mem_depth, self.mem_levels)
+        } else {
+            5
+        };
+        let pc = e.uop.pc;
+        if let Some(p) = self.profile.as_mut() {
+            let a = p.entry(pc).or_default();
+            a.stall += k;
+            a.stall_by[cause] += k;
+        }
     }
 
     // -------------------------------------------------------------- issue
@@ -647,7 +732,13 @@ impl OooCore {
                     } else if sb_fwd {
                         now + lat as u64 + self.cfg.store_forward_latency as u64
                     } else {
-                        self.ports.load(mem, m.addr, uop.pc, now + lat as u64)
+                        let (t, depth) = self.load_depth(mem, m.addr, uop.pc, now + lat as u64);
+                        let e = self.entry_mut(id);
+                        e.mem_depth = depth;
+                        if e.wp {
+                            self.count_wrong_path_load(depth);
+                        }
+                        t
                     }
                 }
                 OpClass::Atomic => {
@@ -659,11 +750,24 @@ impl OooCore {
                         }
                     }
                     let m = uop.mem.unwrap();
-                    let data = self.ports.load(mem, m.addr, uop.pc, now + lat as u64);
+                    let (data, depth) = self.load_depth_x(mem, m.addr, uop.pc, now + lat as u64, true);
+                    self.entry_mut(id).mem_depth = depth;
                     // The write hits the line just obtained and completes the
                     // read-modify-write in the cache, not via the store buffer.
                     self.ports.store(mem, m.addr, uop.pc, data);
                     data + 1
+                }
+                OpClass::Prefetch => {
+                    // A software prefetch starts the line fill; nothing waits for it.
+                    if let Some(m) = uop.mem {
+                        if self.entry(id).wp {
+                            let (_, depth) = self.load_depth(mem, m.addr, uop.pc, now + lat as u64);
+                            self.count_wrong_path_load(depth);
+                        } else {
+                            self.ports.load(mem, m.addr, uop.pc, now + lat as u64);
+                        }
+                    }
+                    now + lat as u64
                 }
                 OpClass::Store => {
                     // Address now known: detect younger loads that already
@@ -678,6 +782,9 @@ impl OooCore {
                 _ => now + lat as u64,
             };
             let head = self.head_id;
+            if self.entry(id).wp {
+                self.stats.wrong_path.executed += 1;
+            }
             let e = self.entry_mut(id);
             e.issued = true;
             e.complete = complete;
@@ -706,6 +813,40 @@ impl OooCore {
             self.stats.stalls.memory_order_violations += 1;
         }
         issued
+    }
+
+    /// A load from the L1D, and the number of cache levels it missed.
+    #[inline]
+    fn load_depth(&mut self, mem: &mut MemSystem, addr: Addr, pc: Addr, at: Cycle) -> (Cycle, u8) {
+        self.load_depth_x(mem, addr, pc, at, false)
+    }
+
+    /// [`OooCore::load_depth`]; `exclusive` also takes ownership of the line
+    /// (the read of an atomic read-modify-write).
+    #[inline]
+    fn load_depth_x(&mut self, mem: &mut MemSystem, addr: Addr, pc: Addr, at: Cycle, exclusive: bool) -> (Cycle, u8) {
+        let load = |ports: &CoreMemPorts, mem: &mut MemSystem| {
+            if exclusive {
+                ports.load_exclusive(mem, addr, pc, at)
+            } else {
+                ports.load(mem, addr, pc, at)
+            }
+        };
+        if self.ports.perfect {
+            return (load(&self.ports, mem), 0);
+        }
+        let probe = match self.probe {
+            Some(p) => p,
+            None => {
+                let p = MissProbe::new(mem, self.ports.l1d);
+                self.mem_levels = p.levels();
+                self.probe = Some(p);
+                p
+            }
+        };
+        let before = probe.snapshot(mem);
+        let t = load(&self.ports, mem);
+        (t, probe.depth_since(mem, before))
     }
 
     /// Decide whether a load may issue. `Some(store)` forwards from that
@@ -784,6 +925,11 @@ impl OooCore {
             return None;
         }
         let s = self.entry(store_id);
+        // The wrong path is squashed anyway: its stores and loads neither
+        // cause violations nor train the store sets.
+        if s.wp {
+            return None;
+        }
         let sm = s.uop.mem.unwrap();
         let spc = s.uop.pc;
         let mut oldest = NONE;
@@ -792,6 +938,7 @@ impl OooCore {
                 let l = self.entry(lid);
                 let lm = l.uop.mem.unwrap();
                 if l.issued
+                    && !l.wp
                     && overlaps(sm.addr, sm.size, lm.addr, lm.size)
                     && (l.fwd_from == NONE || l.fwd_from < store_id)
                 {
@@ -808,12 +955,55 @@ impl OooCore {
     }
 
     /// Squash `from_id` and everything younger; re-fetch them at `resume`.
+    /// A wrong path in flight is dropped (not re-fetched) and the frontend
+    /// and predictor state restored first.
     fn squash_from(&mut self, from_id: u64, resume: Cycle) {
+        let had_wp = self.wp_active;
+        if had_wp {
+            self.leave_wrong_path();
+        }
+        if self.in_rob(from_id) {
+            self.last_badspec_pc = self.entry(from_id).uop.pc;
+        }
+        self.flush(from_id, resume, true);
+        if had_wp {
+            // A wrong-path I-cache stall does not delay the correct path.
+            self.fetch_stall_until = resume;
+            self.pending_line = (u64::MAX, 0);
+        }
+    }
+
+    /// The mispredicted branch whose wrong path is being fetched resolved
+    /// at `at`: squash the wrong path, restore the frontend and predictor,
+    /// and resume fetch on the correct path a redirect penalty later.
+    #[cold]
+    #[inline(never)]
+    fn squash_wrong_path(&mut self, at: Cycle) {
+        let from = self.wp_branch + 1;
+        self.leave_wrong_path();
+        let resume = at + self.cfg.mispredict_penalty as u64;
+        self.flush(from, resume, false);
+        self.fetch_stall_until = resume;
+        self.pending_line = (u64::MAX, 0);
+    }
+
+    fn leave_wrong_path(&mut self) {
+        self.thread.end_wrong_path();
+        self.bpred.restore();
+        self.wp_active = false;
+        self.wp_branch = NONE;
+    }
+
+    /// Remove `from_id` and every younger micro-op from the window and the
+    /// fetch queue; with `replay`, the correct-path ones are re-fetched at
+    /// `resume` (wrong-path ones never are).
+    fn flush(&mut self, from_id: u64, resume: Cycle, replay_uops: bool) {
         let mut replay: Vec<MicroOp> = Vec::with_capacity((self.next_id - from_id) as usize + self.fetch_q.len());
         let mut flags: Vec<bool> = Vec::with_capacity(replay.capacity());
         let n = self.next_id - from_id;
         // Rename slots of the squashed micro-ops (a fused branch used none).
         let mut slots = n;
+        let mut correct = 0;
         for id in from_id..self.next_id {
             let e = self.rob[(id & self.mask) as usize].clone();
             if let Some(m) = e.uop.mem {
@@ -833,6 +1023,7 @@ impl OooCore {
             self.clear_ready(id);
             self.int_inflight -= e.int_dsts as u32;
             self.fp_inflight -= e.fp_dsts as u32;
+            self.vec_inflight -= e.vec_dsts as u32;
             if e.uop.serialize {
                 self.serialize_inflight -= 1;
             }
@@ -861,19 +1052,28 @@ impl OooCore {
             if e.fused {
                 slots -= 1;
             }
-            replay.push(e.uop);
-            flags.push(e.mispredicted);
+            if !e.wp {
+                correct += 1;
+                if replay_uops {
+                    replay.push(e.uop);
+                    flags.push(e.mispredicted);
+                }
+            }
         }
         for f in self.fetch_q.drain(..) {
-            replay.push(f.uop);
-            flags.push(f.mispredicted);
+            if replay_uops && !f.wp {
+                replay.push(f.uop);
+                flags.push(f.mispredicted);
+            }
         }
         // Replayed uops keep their original prediction outcome: the predictor
         // already saw them and must not be trained (or the RAS updated) twice.
-        let mut rf: std::collections::VecDeque<bool> = flags.into();
-        rf.append(&mut self.replay_flags);
-        self.replay_flags = rf;
-        self.stats.squashed_uops += n;
+        if replay_uops {
+            let mut rf: std::collections::VecDeque<bool> = flags.into();
+            rf.append(&mut self.replay_flags);
+            self.replay_flags = rf;
+        }
+        self.stats.squashed_uops += correct;
         self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(slots);
         self.stats.topdown.bad_speculation += slots;
         let heap = std::mem::take(&mut self.wake_heap);
@@ -903,7 +1103,9 @@ impl OooCore {
             self.fetch_block_on = NONE;
         }
         self.fetch_waiting_mispredict = false;
-        self.thread.replay(replay.into_iter());
+        if replay_uops {
+            self.thread.replay(replay.into_iter());
+        }
         self.fetch_stall_until = self.fetch_stall_until.max(resume);
         self.badspec_until = self.badspec_until.max(resume + self.cfg.frontend_latency as u64);
         self.last_line = u64::MAX;
@@ -960,11 +1162,13 @@ impl OooCore {
                 backend_block = true;
                 break;
             }
-            let (mut ni, mut nf) = (0u8, 0u8);
+            let (mut ni, mut nf, mut nv) = (0u8, 0u8, 0u8);
             let mut flags_only = false;
             for d in u.dst_iter() {
                 if is_fp(d) {
                     nf += 1
+                } else if is_vec(d) && self.has_vregs {
+                    nv += 1
                 } else if d == self.flags_reg {
                     flags_only = true;
                 } else {
@@ -985,6 +1189,12 @@ impl OooCore {
             if self.fp_inflight + nf as u32 > self.fp_free {
                 st.fp_regs_full += 1;
                 self.last_stall = 7;
+                backend_block = true;
+                break;
+            }
+            if self.vec_inflight + nv as u32 > self.vec_free {
+                st.vec_regs_full += 1;
+                self.last_stall = 8;
                 backend_block = true;
                 break;
             }
@@ -1022,6 +1232,7 @@ impl OooCore {
             }
             self.int_inflight += ni as u32;
             self.fp_inflight += nf as u32;
+            self.vec_inflight += nv as u32;
             if u.serialize {
                 self.serialize_inflight += 1;
             }
@@ -1038,12 +1249,18 @@ impl OooCore {
                 e.mispredicted = f.mispredicted;
                 e.int_dsts = ni;
                 e.fp_dsts = nf;
+                e.vec_dsts = nv;
                 e.fwd_from = NONE;
                 e.mem_lat = 0;
                 e.pending = pending;
                 e.ready_at = ready_at;
                 e.nwait = 0;
                 e.fused = fuse_next;
+                e.wp = f.wp;
+                e.mem_depth = 0;
+            }
+            if f.wp {
+                self.stats.wrong_path.renamed += 1;
             }
             if is_nop {
                 self.completions.push(Reverse(now + 1));
@@ -1067,7 +1284,12 @@ impl OooCore {
                 self.unissued_stores += 1;
             }
             if f.mispredicted {
-                self.fetch_block_on = id;
+                if self.wp_active {
+                    // Its wrong path is being fetched: squash it when it resolves.
+                    self.wp_branch = id;
+                } else {
+                    self.fetch_block_on = id;
+                }
             }
             if fuse_next {
                 fuse_next = false;
@@ -1144,7 +1366,13 @@ impl OooCore {
             if buffered >= self.cfg.fetch_buffer as usize {
                 break;
             }
-            let Some(u) = self.thread.peek() else { break };
+            let Some(u) = self.thread.peek() else {
+                if self.wp_active && !self.wp_stop_counted {
+                    self.wp_stop_counted = true;
+                    self.stats.wrong_path.stopped += 1;
+                }
+                break;
+            };
             let pc = u.pc;
             if u.first_uop() {
                 let blk = pc / block_bytes;
@@ -1161,7 +1389,11 @@ impl OooCore {
                         // The line we stalled on has arrived.
                         self.pending_line = (u64::MAX, 0);
                     } else {
-                        let t = self.ports.fetch(mem, pc, now);
+                        let t = if self.wp_active {
+                            self.wrong_path_fetch(mem, pc, now)
+                        } else {
+                            self.ports.fetch(mem, pc, now)
+                        };
                         let hit_t = now + self.ports.l1i_latency as u64;
                         if t > hit_t {
                             let resume = t - self.ports.l1i_latency as u64;
@@ -1179,25 +1411,44 @@ impl OooCore {
             loop {
                 let u = self.thread.pop().unwrap();
                 let mut mispredicted = false;
-                let replayed = self.replay_flags.pop_front();
-                if let Some(b) = u.branch {
+                let wp = self.wp_active;
+                let replayed = if wp { None } else { self.replay_flags.pop_front() };
+                if let (Some(b), true) = (u.branch, wp) {
+                    if u.class.is_ctrl() && self.wrong_path_branch(&u, &b) {
+                        cur_block = u64::MAX;
+                    }
+                } else if let Some(b) = u.branch {
                     if u.class.is_ctrl() {
                         // A replayed branch keeps its outcome; its BTB bubble
                         // is not charged again.
-                        let (o, bubble) = match replayed {
-                            Some(true) => (Outcome::Mispredict, 0),
-                            Some(false) => (Outcome::Correct, 0),
+                        let (o, bubble, next_pc) = match replayed {
+                            Some(true) => (Outcome::Mispredict, 0, None),
+                            Some(false) => (Outcome::Correct, 0, None),
                             None => {
                                 let ret = u.pc + u.inst_bytes as u64;
                                 let p = self.bpred.predict(0, u.pc, ret, &b);
-                                (p.outcome, p.bubble)
+                                (p.outcome, p.bubble, Some(p.next_pc))
                             }
                         };
                         match o {
                             Outcome::Mispredict => {
                                 mispredicted = true;
-                                self.fetch_waiting_mispredict = true;
-                                stop = true;
+                                self.last_badspec_pc = u.pc;
+                                match next_pc {
+                                    // Follow the predicted path. A replayed
+                                    // branch (its prediction is gone) and a
+                                    // frontend without wrong-path support
+                                    // stall fetch instead.
+                                    Some(npc) if self.cfg.wrong_path && u.last_uop && self.enter_wrong_path(npc) => {
+                                        if npc != u.pc + u.inst_bytes as u64 {
+                                            cur_block = u64::MAX;
+                                        }
+                                    }
+                                    _ => {
+                                        self.fetch_waiting_mispredict = true;
+                                        stop = true;
+                                    }
+                                }
                             }
                             Outcome::DecodeRedirect => {
                                 self.fetch_stall_until = now + 1 + self.cfg.decode_redirect_penalty as u64;
@@ -1217,7 +1468,10 @@ impl OooCore {
                     }
                 }
                 let last = u.last_uop;
-                self.fetch_q.push_back(FetchEntry { uop: u, fetch_cycle: now, ready, mispredicted });
+                self.fetch_q.push_back(FetchEntry { uop: u, fetch_cycle: now, ready, mispredicted, wp });
+                if wp {
+                    self.stats.wrong_path.fetched += 1;
+                }
                 uops += 1;
                 if last {
                     break;
@@ -1235,6 +1489,56 @@ impl OooCore {
         uops
     }
 
+    /// Start fetching the wrong path of the misprediction just fetched at
+    /// `pc`; false if the thread cannot (fetch then stalls).
+    #[cold]
+    #[inline(never)]
+    fn enter_wrong_path(&mut self, pc: Addr) -> bool {
+        if !self.thread.begin_wrong_path(pc) {
+            return false;
+        }
+        self.bpred.checkpoint(0);
+        self.wp_active = true;
+        self.wp_branch = NONE;
+        self.wp_stop_counted = false;
+        self.stats.wrong_path.episodes += 1;
+        true
+    }
+
+    /// A control micro-op on the wrong path: follow the predictor, which
+    /// only reads its tables here. True if fetch leaves the fall-through.
+    #[cold]
+    #[inline(never)]
+    fn wrong_path_branch(&mut self, u: &MicroOp, b: &BranchInfo) -> bool {
+        let fall = u.pc + u.inst_bytes as u64;
+        let next = self.bpred.predict_wrong_path(0, u.pc, fall, b);
+        if next != u.next_pc() {
+            self.thread.redirect_wrong_path(next);
+        }
+        next != fall
+    }
+
+    /// A wrong-path load or software prefetch that missed `depth` levels.
+    #[cold]
+    #[inline(never)]
+    fn count_wrong_path_load(&mut self, depth: u8) {
+        let w = &mut self.stats.wrong_path;
+        w.loads += 1;
+        w.l1d_misses += (depth >= 1) as u64;
+        w.l2_misses += (depth >= 2) as u64;
+        w.l3_misses += (depth >= 3) as u64;
+    }
+
+    /// An I-cache line fetch on the wrong path.
+    #[cold]
+    #[inline(never)]
+    fn wrong_path_fetch(&mut self, mem: &mut MemSystem, pc: Addr, now: Cycle) -> Cycle {
+        let (t, depth) = self.ports.fetch_depth(mem, pc, now);
+        self.stats.wrong_path.icache_accesses += 1;
+        self.stats.wrong_path.icache_misses += (depth > 0) as u64;
+        t
+    }
+
     /// Re-activate a core that drained because its stream hit a limit.
     pub fn resume(&mut self) {
         self.done = false;
@@ -1247,6 +1551,13 @@ impl OooCore {
             return false;
         }
         self.last_stall = 0;
+        if self.wp_active && self.wp_branch != NONE {
+            let e = self.entry(self.wp_branch);
+            if e.issued && e.complete <= now {
+                let at = e.complete;
+                self.squash_wrong_path(at);
+            }
+        }
         let (committed, sb_full) = self.commit(now, mem);
         let mut scratch = std::mem::take(&mut self.scratch);
         let issued = self.issue(now, mem, &mut scratch);
@@ -1282,23 +1593,58 @@ impl OooCore {
             let e = self.entry(self.head_id);
             e.uop.class.is_mem() && e.complete > now
         };
+        // Slots the wrong path occupies or starves are bad speculation.
+        let wrong_path = self.wp_active && self.fetch_q.front().is_none_or(|f| f.wp);
         let td = &mut self.stats.topdown;
         td.slots += w * k;
         td.retiring += renamed as u64 * k;
         let lost = (w - renamed as u64) * k;
+        let mut bad_spec = false;
         if lost > 0 {
-            if backend_block || sb_full {
+            if wrong_path {
+                td.bad_speculation += lost;
+                self.stats.stalls.mispredict_recovery += k;
+                bad_spec = true;
+            } else if backend_block || sb_full {
                 if head_mem || sb_full {
                     td.backend_memory += lost;
+                    // Memory level the oldest micro-op waits for (level 2).
+                    let e = &self.rob[(self.head_id & self.mask) as usize];
+                    let lvl = if !head_mem || e.uop.is_store() {
+                        4
+                    } else if e.uop.is_load() && e.issued && e.fwd_from == NONE {
+                        mem_level(e.mem_depth, self.mem_levels)
+                    } else {
+                        0
+                    };
+                    match lvl {
+                        0 => td.memory_l1 += lost,
+                        1 => td.memory_l2 += lost,
+                        2 => td.memory_l3 += lost,
+                        3 => td.memory_dram += lost,
+                        _ => td.memory_store += lost,
+                    }
                 } else {
                     td.backend_core += lost;
                 }
             } else if self.fetch_waiting_mispredict || self.fetch_block_on != NONE || now < self.badspec_until {
                 td.bad_speculation += lost;
                 self.stats.stalls.mispredict_recovery += k;
+                bad_spec = true;
             } else {
                 td.frontend_bound += lost;
+                if renamed == 0 {
+                    td.frontend_latency += lost;
+                } else {
+                    td.frontend_bandwidth += lost;
+                }
                 self.stats.stalls.fetch_empty += k;
+            }
+        }
+        if bad_spec {
+            let pc = self.last_badspec_pc;
+            if let Some(p) = self.profile.as_mut() {
+                p.entry(pc).or_default().bad_spec += k;
             }
         }
         self.rob_occ_acc += rob_len * k;
@@ -1311,6 +1657,7 @@ impl OooCore {
         a.store_buffer_occ += self.store_buf.len() as u64 * k;
         a.int_regs_occ += self.int_inflight as u64 * k;
         a.fp_regs_occ += self.fp_inflight as u64 * k;
+        a.vec_regs_occ += self.vec_inflight as u64 * k;
     }
 
     /// Earliest future cycle at which something can change (for idle skipping).
@@ -1362,9 +1709,11 @@ impl OooCore {
                 t = t.min(f);
             }
         }
-        if t == Cycle::MAX {
+        if t == Cycle::MAX && !self.thread.waiting() {
             now + 1
         } else {
+            // (Cycle::MAX with a waiting context: idle until the scheduler
+            // gives it a thread, which ticks the core.)
             t
         }
     }
@@ -1393,13 +1742,11 @@ impl OooCore {
             5 => st.sq_full += k,
             6 => st.int_regs_full += k,
             7 => st.fp_regs_full += k,
+            8 => st.vec_regs_full += k,
             _ => {}
         }
         if self.head_id < self.next_id {
-            if let Some(p) = self.profile.as_mut() {
-                let pc = self.rob[(self.head_id & self.mask) as usize].uop.pc;
-                p.entry(pc).or_default().1 += k;
-            }
+            self.profile_head_stall(self.last_sb_full, k);
         }
     }
 
@@ -1444,7 +1791,7 @@ impl OooCore {
 
     pub fn profile(&self) -> Vec<PcProfile> {
         match &self.profile {
-            Some(p) => p.iter().map(|(&pc, &(count, stall))| PcProfile { pc, count, stall_cycles: stall }).collect(),
+            Some(p) => p.iter().map(|(&pc, &a)| a.to_profile(pc)).collect(),
             None => vec![],
         }
     }

@@ -155,7 +155,22 @@ mod op {
     pub const UNREACHABLE: u16 = 255;
     pub const LIFETIME_START: u16 = 256;
     pub const LIFETIME_STOP: u16 = 257;
+    pub const GROUP_ALL: u16 = 261;
+    pub const GROUP_ANY: u16 = 262;
+    pub const GROUP_BROADCAST: u16 = 263;
+    pub const GROUP_I_ADD: u16 = 264;
+    pub const GROUP_F_ADD: u16 = 265;
+    pub const GROUP_F_MIN: u16 = 266;
+    pub const GROUP_U_MIN: u16 = 267;
+    pub const GROUP_S_MIN: u16 = 268;
+    pub const GROUP_F_MAX: u16 = 269;
+    pub const GROUP_U_MAX: u16 = 270;
+    pub const GROUP_S_MAX: u16 = 271;
     pub const NO_LINE: u16 = 317;
+    pub const GROUP_NON_UNIFORM_SHUFFLE: u16 = 345;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_XOR: u16 = 346;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_UP: u16 = 347;
+    pub const GROUP_NON_UNIFORM_SHUFFLE_DOWN: u16 = 348;
     pub const ATOMIC_F_ADD_EXT: u16 = 6035;
 }
 
@@ -241,11 +256,27 @@ const BI_WORKGROUP_SIZE: u32 = 25;
 const BI_WORKGROUP_ID: u32 = 26;
 const BI_LOCAL_INVOCATION_ID: u32 = 27;
 const BI_GLOBAL_INVOCATION_ID: u32 = 28;
+const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
 const BI_GLOBAL_SIZE: u32 = 31;
 const BI_ENQUEUED_WORKGROUP_SIZE: u32 = 32;
 const BI_GLOBAL_OFFSET: u32 = 33;
 const BI_SUBGROUP_SIZE: u32 = 36;
+const BI_SUBGROUP_MAX_SIZE: u32 = 37;
+const BI_NUM_SUBGROUPS: u32 = 38;
+const BI_NUM_ENQUEUED_SUBGROUPS: u32 = 39;
+const BI_SUBGROUP_ID: u32 = 40;
 const BI_SUBGROUP_LOCAL_INVOCATION_ID: u32 = 41;
+/// Not a SPIR-V built-in: the work-group's linear size, cached with them.
+const BI_LOCAL_LINEAR_SIZE: u32 = u32::MAX;
+
+/// SPIR-V execution / memory scope of a sub-group.
+const SCOPE_SUBGROUP: u64 = 3;
+/// SPIR-V execution scope of a work-group.
+const SCOPE_WORKGROUP: u64 = 2;
+/// Memory semantics bit: order global (cross-work-group) memory.
+const SEM_CROSS_WORKGROUP_MEMORY: u64 = 0x200;
+/// OpenCL `CLK_GLOBAL_MEM_FENCE`.
+const CLK_GLOBAL_MEM_FENCE: u64 = 0x02;
 
 #[derive(Clone, Debug)]
 enum Const {
@@ -1125,7 +1156,14 @@ impl<'m> Tr<'m> {
             }
             op::LOAD => {
                 if let Some(&b) = self.m.builtins.get(&w[2]) {
-                    self.set(w[1], Val::Builtin(b));
+                    // Vector built-ins (ids, sizes) are read per component;
+                    // scalar ones (sub-group values) at once.
+                    let v = if matches!(self.ty(w[0])?, Type::Vector(..)) {
+                        Val::Builtin(b)
+                    } else {
+                        Val::C(vec![self.builtin(b, 0)?])
+                    };
+                    self.set(w[1], v);
                     return Ok(());
                 }
                 let (b, off, sp) = self.addr(w[2])?;
@@ -1416,7 +1454,19 @@ impl<'m> Tr<'m> {
                 None => return Err(self.e("dynamic vector component indexing is not supported")),
             },
             op::EXT_INST => self.ext_inst(i)?,
-            op::CONTROL_BARRIER => self.emit(ins("bar.sync", vec![])),
+            op::CONTROL_BARRIER => {
+                // Execution scope sub-group: sub_group_barrier as other SPIR-V
+                // producers write it.
+                if self.const_u64(w[0]) == Some(SCOPE_SUBGROUP) {
+                    let global = self.const_u64(w[2]).is_none_or(|m| m & SEM_CROSS_WORKGROUP_MEMORY != 0);
+                    self.subgroup_barrier(global);
+                } else {
+                    self.emit(ins("bar.sync", vec![]));
+                }
+            }
+            op::GROUP_ALL..=op::GROUP_S_MAX | op::GROUP_NON_UNIFORM_SHUFFLE..=op::GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
+                self.group(i)?
+            }
             op::MEMORY_BARRIER => self.emit(ins("membar", vec![])),
             op::ATOMIC_LOAD => {
                 let (b, off, sp) = self.addr(w[2])?;
@@ -1500,7 +1550,12 @@ impl<'m> Tr<'m> {
             BI_NUM_WORKGROUPS => Opnd::S(sreg("nctaid")),
             BI_GLOBAL_OFFSET => Opnd::Imm(0),
             BI_SUBGROUP_LOCAL_INVOCATION_ID => Opnd::S("%laneid"),
-            BI_SUBGROUP_SIZE => Opnd::S("%warpsize"),
+            BI_SUBGROUP_SIZE
+            | BI_SUBGROUP_MAX_SIZE
+            | BI_NUM_SUBGROUPS
+            | BI_NUM_ENQUEUED_SUBGROUPS
+            | BI_SUBGROUP_ID
+            | BI_LOCAL_INVOCATION_INDEX => self.subgroup_value(b),
             BI_GLOBAL_INVOCATION_ID | BI_GLOBAL_SIZE => {
                 if let Some(v) = self.builtin_cache.get(&(b, dim)) {
                     return Ok(Opnd::V(*v));
@@ -1526,6 +1581,69 @@ impl<'m> Tr<'m> {
             }
             other => return Err(self.e(format!("unsupported work-item built-in (SPIR-V BuiltIn {other})"))),
         })
+    }
+
+    /// `op d, srcs...` appended to the entry block (it dominates every use).
+    fn entry_op(&mut self, op: &str, srcs: Vec<Opnd>) -> Opnd {
+        let d = self.nv();
+        let mut args = vec![Arg::D(d)];
+        args.extend(srcs.into_iter().map(Arg::U));
+        self.entry_extra.push(ins(op, args));
+        Opnd::V(d)
+    }
+
+    /// Work-group and sub-group values derived from the work-item id, each
+    /// computed once in the entry block. Work-items are numbered linearly
+    /// (x fastest) and sub-group `s` holds work-items `s * SG size` up to
+    /// `(s + 1) * SG size - 1`, so the last sub-group of a work-group whose
+    /// size is not a multiple of the SG size is partial.
+    fn subgroup_value(&mut self, b: u32) -> Opnd {
+        // Work-groups are uniform: as many enqueued sub-groups as sub-groups.
+        let b = if b == BI_NUM_ENQUEUED_SUBGROUPS { BI_NUM_SUBGROUPS } else { b };
+        if let Some(v) = self.builtin_cache.get(&(b, 0)) {
+            return Opnd::V(*v);
+        }
+        let ws = Opnd::S("%warpsize");
+        let r = match b {
+            BI_LOCAL_INVOCATION_INDEX => {
+                // tid.x + ntid.x * (tid.y + ntid.y * tid.z)
+                let t = self.entry_op("mad.lo.u32", vec![Opnd::S("%ntid.y"), Opnd::S("%tid.z"), Opnd::S("%tid.y")]);
+                self.entry_op("mad.lo.u32", vec![Opnd::S("%ntid.x"), t, Opnd::S("%tid.x")])
+            }
+            BI_LOCAL_LINEAR_SIZE => {
+                let t = self.entry_op("mul.u32", vec![Opnd::S("%ntid.x"), Opnd::S("%ntid.y")]);
+                self.entry_op("mul.u32", vec![t, Opnd::S("%ntid.z")])
+            }
+            BI_SUBGROUP_ID => {
+                let lin = self.subgroup_value(BI_LOCAL_INVOCATION_INDEX);
+                self.entry_op("div.u32", vec![lin, ws])
+            }
+            BI_NUM_SUBGROUPS => {
+                // ceil(work-group size / SG size)
+                let n = self.subgroup_value(BI_LOCAL_LINEAR_SIZE);
+                let t = self.entry_op("add.u32", vec![n, ws.clone()]);
+                let t = self.entry_op("sub.u32", vec![t, Opnd::Imm(1)]);
+                self.entry_op("div.u32", vec![t, ws])
+            }
+            BI_SUBGROUP_SIZE => {
+                // min(SG size, work-items from this sub-group's first one to
+                // the end of the work-group); the first is linear id - lane.
+                let lin = self.subgroup_value(BI_LOCAL_INVOCATION_INDEX);
+                let n = self.subgroup_value(BI_LOCAL_LINEAR_SIZE);
+                let first = self.entry_op("sub.u32", vec![lin, Opnd::S("%laneid")]);
+                let left = self.entry_op("sub.u32", vec![n, first]);
+                self.entry_op("min.u32", vec![left, ws])
+            }
+            _ => {
+                // BI_SUBGROUP_MAX_SIZE: the size of sub-group 0.
+                let n = self.subgroup_value(BI_LOCAL_LINEAR_SIZE);
+                self.entry_op("min.u32", vec![n, ws])
+            }
+        };
+        if let Opnd::V(v) = r {
+            self.builtin_cache.insert((b, 0), v);
+        }
+        r
     }
 
     fn access_chain(&mut self, i: &Inst) -> SimResult<()> {
@@ -2021,22 +2139,6 @@ impl<'m> Tr<'m> {
         Opnd::V(r4)
     }
 
-    /// Number of set bits (SWAR; the ISA has no popc instruction).
-    fn popcount(&mut self, x: Opnd) -> Opnd {
-        let t = self.bin("shr.u32", x.clone(), Opnd::Imm(1));
-        let t = self.bin("and.u32", t, Opnd::Imm(0x5555_5555));
-        let v = self.bin("sub.u32", x, t);
-        let lo = self.bin("and.u32", v.clone(), Opnd::Imm(0x3333_3333));
-        let hi = self.bin("shr.u32", v, Opnd::Imm(2));
-        let hi = self.bin("and.u32", hi, Opnd::Imm(0x3333_3333));
-        let v = self.bin("add.u32", lo, hi);
-        let t = self.bin("shr.u32", v.clone(), Opnd::Imm(4));
-        let v = self.bin("add.u32", v, t);
-        let v = self.bin("and.u32", v, Opnd::Imm(0x0f0f_0f0f));
-        let v = self.bin("mul.u32", v, Opnd::Imm(0x0101_0101));
-        self.bin("shr.u32", v, Opnd::Imm(24))
-    }
-
     /// Floating-point remainder with the sign of `x` (OpenCL `fmod`, OpFRem).
     /// The residual x - trunc(x / y) * y is computed with one fma and then
     /// corrected by one |y| if the quotient was rounded up; the result is
@@ -2078,7 +2180,7 @@ impl<'m> Tr<'m> {
         // 32 bits: sign-extended for the signed forms, zero-extended otherwise.
         let int_sign = match num {
             141 | 142 | 149 | 156 | 158 | 160 => Some(true),
-            150 | 151 | 152 | 157 | 159 | 166 | 202 | 203 => Some(false),
+            150 | 151 | 152 | 157 | 159 | 161 | 166 | 202 | 203 => Some(false),
             _ => None,
         };
         let iw = match w.get(4) {
@@ -2088,7 +2190,7 @@ impl<'m> Tr<'m> {
             },
             None => 32,
         };
-        if iw > 32 && matches!(num, 160 | 203 | 151 | 152 | 166) {
+        if iw > 32 && matches!(num, 160 | 203 | 151 | 152 | 161 | 166) {
             return Err(self.e(format!("{} on 64-bit integers is not supported", ocl_name(num))));
         }
         let mut args: Vec<Vec<Opnd>> = vec![];
@@ -2212,29 +2314,48 @@ impl<'m> Tr<'m> {
                     let t = self.bin("max.u32", a(0), a(1));
                     self.bin("min.u32", t, a(2))
                 }
-                166 => self.popcount(a(0)),
+                166 => self.un("popc.b32", a(0)),
                 151 => {
-                    // Smear the leading one to the right, then count the zeros
-                    // above it (on the zero-extended value, minus the bits the
-                    // narrow type does not have).
-                    let mut x = a(0);
-                    for sh in [1, 2, 4, 8, 16] {
-                        let t = self.bin("shr.u32", x.clone(), Opnd::Imm(sh));
-                        x = self.bin("or.u32", x, t);
+                    // On the zero-extended value: minus the bits the narrow
+                    // type does not have.
+                    let z = self.un("clz.b32", a(0));
+                    if iw < 32 {
+                        self.bin("sub.u32", z, Opnd::Imm(32 - iw))
+                    } else {
+                        z
                     }
-                    let ones = self.popcount(x);
-                    self.bin("sub.u32", Opnd::Imm(iw.min(32)), ones)
                 }
                 152 => {
-                    // popcount((x & -x) - 1); a narrow zero gives its width.
+                    // clz of the bit-reversed value; a narrow zero gives its
+                    // width (the bit just above the type stops the count).
                     let mut x = a(0);
                     if iw < 32 {
                         x = self.bin("or.u32", x, Opnd::Imm(1 << iw));
                     }
-                    let n = self.bin("sub.u32", Opnd::Imm(0), x.clone());
-                    let low = self.bin("and.u32", x, n);
-                    let m = self.bin("sub.u32", low, Opnd::Imm(1));
-                    self.popcount(m)
+                    let r = self.un("brev.b32", x);
+                    self.un("clz.b32", r)
+                }
+                161 => {
+                    // (x << n) | (x >> (width - n)) with n = amount mod width,
+                    // on the zero-extended value; the right shift count is
+                    // taken mod width too, so n == 0 gives x | x.
+                    let m = Opnd::Imm(iw - 1);
+                    match a(1) {
+                        Opnd::Imm(k) if k & (iw - 1) == 0 => a(0),
+                        Opnd::Imm(k) => {
+                            let hi = self.bin("shl.u32", a(0), Opnd::Imm(k & (iw - 1)));
+                            let lo = self.bin("shr.u32", a(0), Opnd::Imm(iw - (k & (iw - 1))));
+                            self.bin("or.u32", hi, lo)
+                        }
+                        k => {
+                            let n = self.bin("and.u32", k, m.clone());
+                            let hi = self.bin("shl.u32", a(0), n.clone());
+                            let neg = self.bin("sub.u32", Opnd::Imm(0), n);
+                            let rn = self.bin("and.u32", neg, m);
+                            let lo = self.bin("shr.u32", a(0), rn);
+                            self.bin("or.u32", hi, lo)
+                        }
+                    }
                 }
                 160 | 203 if iw < 32 => {
                     // The full product of normalized narrow operands fits in
@@ -2321,8 +2442,115 @@ impl<'m> Tr<'m> {
         Ok(())
     }
 
+    /// A register operand (shuffle sources must be registers).
+    fn in_reg(&mut self, o: Opnd) -> Opnd {
+        match o {
+            Opnd::V(_) => o,
+            other => self.un("mov.u32", other),
+        }
+    }
+
+    /// `sub_group_barrier`. The lanes of a sub-group run in lockstep under
+    /// SIMT, but not under the ITS and MIMD execution models, so the barrier
+    /// is a sub-group collective (a vote whose result is unused): under MIMD
+    /// a thread waits there for the other threads of its sub-group. Local
+    /// memory needs no fence (a CU's sub-groups see its accesses in order);
+    /// a global fence adds `membar`.
+    fn subgroup_barrier(&mut self, global: bool) {
+        if global {
+            self.emit(ins("membar", vec![]));
+        }
+        self.emit(ins("vote.any.pred", vec![Arg::R(P7.into()), Arg::R(P7.into())]));
+    }
+
+    /// The value type of a sub-group function: a scalar 32-bit int or float.
+    fn group_type(&self, t: u32) -> SimResult<Sk> {
+        let sk = self.sk(t)?;
+        if !matches!(sk, Sk::F | Sk::I(32)) || self.ncomp(t)? != 1 {
+            return Err(self.e(format!(
+                "sub-group functions on `{}` are not supported; they work on int, uint and float \
+                 (cast 64-bit values such as size_t to int or uint)",
+                self.type_name(t)
+            )));
+        }
+        Ok(sk)
+    }
+
+    /// SPIR-V group instructions (clang's lowering of the cl_khr_subgroups,
+    /// cl_khr_subgroup_shuffle and cl_khr_subgroup_shuffle_relative
+    /// functions) at sub-group scope.
+    fn group(&mut self, i: &Inst) -> SimResult<()> {
+        let w = &i.w;
+        match self.const_u64(w[2]) {
+            Some(SCOPE_SUBGROUP) => {}
+            Some(SCOPE_WORKGROUP) => {
+                return Err(self
+                    .e("work-group collective functions (work_group_broadcast, work_group_reduce_*, ...) are not \
+                     supported; use the sub-group functions with __local memory and barrier()"))
+            }
+            _ => return Err(self.e("group instructions are only supported at sub-group scope")),
+        }
+        let r = match i.op {
+            op::GROUP_ALL | op::GROUP_ANY => {
+                let c = self.get(w[3])?;
+                let p = self.set_p7(c)?;
+                let mode = if i.op == op::GROUP_ANY { "vote.any.pred" } else { "vote.all.pred" };
+                self.emit(ins(mode, vec![Arg::R(P7.into()), Arg::R(p.into())]));
+                let d = self.nv();
+                self.emit(ins(
+                    "selp.u32",
+                    vec![Arg::D(d), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), Arg::R(P7.into())],
+                ));
+                Opnd::V(d)
+            }
+            op::GROUP_BROADCAST | op::GROUP_NON_UNIFORM_SHUFFLE..=op::GROUP_NON_UNIFORM_SHUFFLE_DOWN => {
+                self.group_type(w[0])?;
+                let mode = match i.op {
+                    op::GROUP_BROADCAST | op::GROUP_NON_UNIFORM_SHUFFLE => "idx",
+                    op::GROUP_NON_UNIFORM_SHUFFLE_XOR => "bfly",
+                    op::GROUP_NON_UNIFORM_SHUFFLE_UP => "up",
+                    _ => "down",
+                };
+                let lane = self.comps(w[4])?;
+                if lane.len() != 1 {
+                    return Err(self.e("sub-group broadcast takes a scalar sub-group local id"));
+                }
+                let v = self.opnd(w[3])?;
+                let v = self.in_reg(v);
+                self.bin(&format!("shfl.{mode}.b32"), v, lane[0].clone())
+            }
+            _ => {
+                let sk = self.group_type(w[0])?;
+                let (aop, ty) = match i.op {
+                    op::GROUP_I_ADD => ("add", "u32"),
+                    op::GROUP_F_ADD => ("add", "f32"),
+                    op::GROUP_F_MIN => ("min", "f32"),
+                    op::GROUP_U_MIN => ("min", "u32"),
+                    op::GROUP_S_MIN => ("min", "s32"),
+                    op::GROUP_F_MAX => ("max", "f32"),
+                    op::GROUP_U_MAX => ("max", "u32"),
+                    _ => ("max", "s32"),
+                };
+                if (ty == "f32") != (sk == Sk::F) {
+                    return Err(self.e("group operation type mismatch"));
+                }
+                let base = match w[3] {
+                    0 => "sgreduce",
+                    1 => "sgscan",
+                    2 => "sgscan.excl",
+                    g => return Err(self.e(format!("group operation {g} (clustered or partitioned) is not supported"))),
+                };
+                let v = self.opnd(w[4])?;
+                self.un(&format!("{base}.{aop}.{ty}"), v)
+            }
+        };
+        self.set(w[1], Val::C(vec![r]));
+        Ok(())
+    }
+
     /// Calls to built-in functions that clang did not lower to SPIR-V
-    /// instructions (some atomics). User functions must be inlined.
+    /// instructions (some atomics, `sub_group_barrier`). User functions must
+    /// be inlined.
     fn call(&mut self, i: &Inst) -> SimResult<()> {
         let w = &i.w;
         let callee = w[2];
@@ -2333,6 +2561,13 @@ impl<'m> Tr<'m> {
             return Err(self.e(format!(
                 "call to `{base}` was not inlined; kernels must not call other kernels or non-inlinable functions"
             )));
+        }
+        if base == "sub_group_barrier" {
+            // sub_group_barrier(flags [, scope]): a global fence orders global
+            // memory too (an unknown flags value counts as one).
+            let global = self.const_u64(w[3]).is_none_or(|f| f & CLK_GLOBAL_MEM_FENCE != 0);
+            self.subgroup_barrier(global);
+            return Ok(());
         }
         let suffix = name.chars().last().unwrap_or('i');
         let ty = match suffix {

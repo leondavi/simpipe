@@ -1,0 +1,10 @@
+# Check text files out with LF line endings on every platform (also on
+# Windows, where Git would otherwise convert them to CRLF), so the assembly
+# programs, configs, scripts and expected outputs are byte-for-byte the same
+# as on Linux and macOS. Git detects binary files (the prebuilt guest programs
+# in examples/bin, images, fonts) by their content and never converts them.
+* text=auto eol=lf
+*.png binary
+*.icns binary
+*.ttf binary
+*.whl binary

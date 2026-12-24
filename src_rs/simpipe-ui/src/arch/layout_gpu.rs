@@ -2,12 +2,14 @@
 //! central L2 spine, memory controllers along the top and bottom edges) and
 //! one compute unit (CU) in detail, derived from simpipe's own CU model:
 //! SG schedulers (or MIMD cores), register file, ALU / SFU / LD-ST
-//! pipelines, local-memory banks, L1 data cache and the barrier unit.
+//! pipelines (and the matrix units, when configured), local-memory banks,
+//! L1 data cache and the barrier unit.
 
 use eframe::egui::{pos2, Rect, Vec2};
 use simpipe_core::gpu::{ExecModel, GpuConfig, SchedPolicy};
 
 use super::layout_cpu::{frame, grid_cells};
+use super::metrics::PIPE_NAMES;
 use super::model::{kib, r, split, Block, Kind, Label, Nav, Probe, Scene};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,6 +67,9 @@ fn strip(rect: Rect, n: usize, gap: f32, horizontal: bool) -> Vec<Rect> {
         .collect()
 }
 
+/// Most L2 slices drawn one by one (more are drawn as one L2 block).
+const MAX_DRAWN_SLICES: u32 = 64;
+
 /// CUs per cluster for `n` compute units.
 pub fn cluster_size(n: u32) -> u32 {
     match n {
@@ -96,7 +101,7 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
             let lbl = if c.width() >= 44.0 { Label::Title } else { Label::None };
             mcs.push(
                 s.add(
-                    Block::new(c, format!("MC{idx}"), Kind::Io, Probe::GpuDram)
+                    Block::new(c, format!("MC{idx}"), Kind::Io, Probe::DramChannel(idx as u16))
                         .name(format!("Memory controller and PHY, channel {idx}"))
                         .label(lbl)
                         .grid((c.width() / 8.0).clamp(2.0, 8.0) as u16, 1),
@@ -108,18 +113,74 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
     // L2 spine in the middle.
     let spine_w = (mid.width() * 0.13).clamp(56.0, 120.0);
     let spine = r(mid.center().x - spine_w * 0.5, mid.top(), spine_w, mid.height());
-    let slices = ch.clamp(1, 16) as u16;
-    let l2 = s.add(
-        Block::new(spine, "L2", Kind::Cache, Probe::L2)
-            .sub(format!("{} · {} slices", kib(cfg.l2.size_kb), slices))
-            .name("L2 cache (shared by all CUs)")
-            .grid(1, slices),
-    );
+    // A sliced L2 is drawn slice by slice (up to MAX_DRAWN_SLICES), behind
+    // an explicit crossbar; one L2 behind an ideal crossbar is one block.
+    let nslices = cfg.l2_slices.max(1);
+    let sliced = (2..=MAX_DRAWN_SLICES).contains(&nslices) || (nslices == 1 && !cfg.xbar.is_ideal());
+    let mut slice_blocks = Vec::new();
+    let l2 = if sliced && nslices > 1 {
+        let cells = strip(spine, nslices as usize, (gap * 0.5).min(3.0), false);
+        let lbl = if cells[0].height() >= 26.0 {
+            Label::Full
+        } else if cells[0].height() >= 13.0 {
+            Label::Title
+        } else {
+            Label::None
+        };
+        for (i, c) in cells.into_iter().enumerate() {
+            let sz = cfg.l2.size_kb / nslices + u32::from((i as u32) < cfg.l2.size_kb % nslices);
+            slice_blocks.push(
+                s.add(
+                    Block::new(c, format!("L2.{i}"), Kind::Cache, Probe::L2Slice(i as u16))
+                        .sub(kib(sz))
+                        .name(format!("L2 slice {i} of {nslices}"))
+                        .label(lbl),
+                ),
+            );
+        }
+        slice_blocks[0]
+    } else {
+        let sub = if nslices > 1 {
+            format!("{} · {nslices} slices", kib(cfg.l2.size_kb))
+        } else {
+            format!("{} · {} ports", kib(cfg.l2.size_kb), cfg.l2.ports)
+        };
+        s.add(
+            Block::new(spine, "L2", Kind::Cache, Probe::L2)
+                .sub(sub)
+                .name("L2 cache (shared by all CUs)")
+                .grid(1, nslices.clamp(1, 16) as u16),
+        )
+    };
     // Clusters on both sides.
     let cs = cluster_size(n);
     let nclusters = n.div_ceil(cs);
     let left_n = nclusters.div_ceil(2);
-    let xbar = gap * 3.0; // crossbar channel between the clusters and the spine
+    // Crossbar channel between the clusters and the spine (an explicit
+    // crossbar block on each side when the L2 is sliced).
+    let xbar = if sliced { gap * 6.0 } else { gap * 3.0 };
+    let xbar_blocks: Vec<usize> = if sliced {
+        let w = (xbar - 2.0 * gap).max(6.0);
+        [spine.left() - gap - w, spine.right() + gap]
+            .into_iter()
+            .map(|x| {
+                let rect = r(x, mid.top(), w, mid.height());
+                let lbl = if w >= 12.0 { Label::Title } else { Label::None };
+                let bw = match cfg.xbar.port_bytes {
+                    0 => "unlimited bandwidth".to_string(),
+                    b => format!("{b} B/cycle per port"),
+                };
+                s.add(
+                    Block::new(rect, "Crossbar", Kind::Port, Probe::Xbar)
+                        .name(format!("Crossbar to the L2 slices: {bw}, latency {} cycles", cfg.xbar.latency))
+                        .label(lbl)
+                        .vertical(),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let sides = [
         (r(mid.left(), mid.top(), spine.left() - xbar - mid.left(), mid.height()), left_n, 0u32, true),
         (
@@ -170,7 +231,10 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
             // Crossbar link from the cluster's spine-facing edge.
             let from = first_tile.unwrap_or(l2);
             let fx = if left { crect.right() } else { crect.left() };
-            let tx = if left { spine.left() } else { spine.right() };
+            let (to, tx) = match xbar_blocks.get(usize::from(!left)) {
+                Some(&xb) => (xb, if left { s.blocks[xb].rect.left() } else { s.blocks[xb].rect.right() }),
+                None => (l2, if left { spine.left() } else { spine.right() }),
+            };
             let cy = crect.center().y;
             let probe = Probe::FlowCluster(first_cu as u16, ncu as u16);
             let name = if cs > 1 {
@@ -179,31 +243,48 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
                 format!("Crossbar link, CU {first_cu}")
             };
             if col == 0 {
-                s.wire(from, l2, vec![pos2(fx, cy), pos2(tx, cy)], 2, probe, &name);
+                s.wire(from, to, vec![pos2(fx, cy), pos2(tx, cy)], 2, probe, &name);
             } else {
                 // Outer column: through the gap between columns, then the row gap.
                 let gx = if left { crect.right() + col_gap * 0.5 } else { crect.left() - col_gap * 0.5 };
                 let gy = if row + 1 < rows_n { crect.bottom() + row_gap * 0.5 } else { crect.top() - row_gap * 0.5 };
-                s.wire(from, l2, vec![pos2(fx, cy), pos2(gx, cy), pos2(gx, gy), pos2(tx, gy)], 2, probe, &name);
+                s.wire(from, to, vec![pos2(fx, cy), pos2(gx, cy), pos2(gx, gy), pos2(tx, gy)], 2, probe, &name);
             }
             let _ = frame_i;
         }
     }
+    // Crossbar -> L2 slices: one link per slice from each side.
+    for &xb in &xbar_blocks {
+        let xr = s.blocks[xb].rect;
+        let targets: Vec<(usize, Rect)> = if slice_blocks.is_empty() {
+            vec![(l2, spine)]
+        } else {
+            slice_blocks.iter().map(|&b| (b, s.blocks[b].rect)).collect()
+        };
+        for (i, (b, br)) in targets.into_iter().enumerate() {
+            let left = xr.center().x < spine.center().x;
+            let (x0, x1) = if left { (xr.right(), br.left()) } else { (xr.left(), br.right()) };
+            let y = br.center().y;
+            let probe = if slice_blocks.is_empty() { Probe::Xbar } else { Probe::L2Slice(i as u16) };
+            s.wire(xb, b, vec![pos2(x0, y), pos2(x1, y)], 1, probe, &format!("Crossbar port of L2 slice {i}"));
+        }
+    }
     // L2 -> memory controllers: a distribution bus along each MC row.
-    for &mc in &mcs {
+    for (c, &mc) in mcs.iter().enumerate() {
         let mr = s.blocks[mc].rect;
         let top = mr.center().y < spine.center().y;
         let bus_y = if top { mr.bottom() + gap * 1.25 } else { mr.top() - gap * 1.25 };
         let sy = if top { spine.top() } else { spine.bottom() };
         let sx = spine.center().x + (mr.center().x - spine.center().x).clamp(-spine_w * 0.35, spine_w * 0.35);
         let my = if top { mr.bottom() } else { mr.top() };
+        let from = if top { l2 } else { slice_blocks.last().copied().unwrap_or(l2) };
         s.wire(
-            l2,
+            from,
             mc,
             vec![pos2(sx, sy), pos2(sx, bus_y), pos2(mr.center().x, bus_y), pos2(mr.center().x, my)],
             2,
-            Probe::GpuDram,
-            "DRAM channel",
+            Probe::DramChannel(c as u16),
+            &format!("DRAM channel {c}"),
         );
     }
     s
@@ -222,12 +303,12 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
                 .label(label)
                 .nav(Nav::Cu(i)),
         );
-        // Pipe strip along the bottom: ALU, SFU, LD/ST.
+        // Pipe strip along the bottom: ALU, SFU, LD/ST (and matrix).
         let sh = (tr.height() * 0.2).clamp(3.0, 7.0);
         let st = r(tr.left() + 3.0, tr.bottom() - sh - 3.0, tr.width() - 6.0, sh);
         if tr.height() >= 16.0 {
-            for (k, c) in strip(st, 3, 2.0, true).into_iter().enumerate() {
-                let mut b = Block::new(c, ["ALU", "SFU", "LD/ST"][k], Kind::Port, Probe::PipeKind(i, k as u8));
+            for (k, c) in strip(st, pipe_kinds(cfg), 2.0, true).into_iter().enumerate() {
+                let mut b = Block::new(c, PIPE_NAMES[k], Kind::Port, Probe::PipeKind(i, k as u8));
                 b.mini = true;
                 b.label = Label::None;
                 s.add(b);
@@ -267,17 +348,18 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
         );
     }
     // Pipelines, one block per kind.
-    let pw = split(mid_r.width() - 6.0, &[0.46, 0.24, 0.30]);
+    let nk = pipe_kinds(cfg);
+    let pw = split(mid_r.width() - 3.0 * (nk - 1) as f32, &[0.46, 0.24, 0.30, 0.22][..nk]);
     let mut x = mid_r.left();
-    for (k, name) in ["ALU", "SFU", "LD/ST"].iter().enumerate() {
+    for (k, name) in PIPE_NAMES.iter().take(nk).enumerate() {
         let c = r(x, mid_r.top(), pw[k], mid_r.height());
         x += pw[k] + 3.0;
-        let p = [cfg.alu, cfg.sfu, cfg.ldst][k];
+        let units = pipe_units(cfg, k);
         s.add(
             Block::new(c, *name, Kind::Port, Probe::PipeKind(i, k as u8))
-                .name(format!("CU {i}, {name} pipelines ({} units)", pipe_units(cfg, k)))
+                .name(format!("CU {i}, {name} {} ({units} units)", if k == 3 { "units" } else { "pipelines" }))
                 .label(lbl(c, name))
-                .stripes(if mimd { pipe_units(cfg, k).min(16) as u16 } else { p.units.clamp(1, 16) as u16 }),
+                .stripes(units.clamp(1, 16) as u16),
         );
     }
     // Memories.
@@ -308,8 +390,22 @@ pub fn issue_units(cfg: &GpuConfig) -> u32 {
     }
 }
 
-/// Pipeline units per CU as simulated (MIMD: one scalar unit per lane).
+/// Pipeline kinds drawn: ALU, SFU and LD/ST, and the matrix units when the
+/// configuration has any.
+pub fn pipe_kinds(cfg: &GpuConfig) -> usize {
+    if cfg.matrix.units > 0 {
+        4
+    } else {
+        3
+    }
+}
+
+/// Pipeline units per CU as simulated (MIMD: one scalar unit per lane);
+/// kind 3 is the matrix units.
 pub fn pipe_units(cfg: &GpuConfig, k: usize) -> u32 {
+    if k >= 3 {
+        return cfg.matrix.units;
+    }
     let p = [cfg.alu, cfg.sfu, cfg.ldst][k];
     if cfg.exec_model == ExecModel::Mimd {
         p.units * p.lanes
@@ -401,7 +497,12 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
             .stripes(12),
     );
     // ---- register file and pipelines
-    let cols = split(rb.width() - 3.0 * gap, &[0.17, 0.39, 0.2, 0.24]);
+    let nk = pipe_kinds(cfg);
+    let cols = if nk > 3 {
+        split(rb.width() - 4.0 * gap, &[0.15, 0.33, 0.16, 0.2, 0.16])
+    } else {
+        split(rb.width() - 3.0 * gap, &[0.17, 0.39, 0.2, 0.24])
+    };
     let mut x = rb.left();
     let mut col = |w: f32| {
         let c = r(x, rb.top(), w, rb.height());
@@ -416,23 +517,26 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
             .grid(2, 8),
     );
     let mut pipe_groups = Vec::new();
-    for (k, name) in ["ALU", "SFU", "LD/ST"].iter().enumerate() {
+    for (k, name) in PIPE_NAMES.iter().take(nk).enumerate() {
         let gr = col(cols[k + 1]);
-        let p = [cfg.alu, cfg.sfu, cfg.ldst][k];
         let units = pipe_units(cfg, k);
-        let sub = if mimd { format!("{units} scalar") } else { format!("{} × {} lanes", p.units, p.lanes) };
+        let (sub, what, lanes) = if k == 3 {
+            (format!("{units} × {} MAC/cycle", cfg.matrix.macs_per_cycle), "units", 0)
+        } else {
+            let p = [cfg.alu, cfg.sfu, cfg.ldst][k];
+            let sub = if mimd { format!("{units} scalar") } else { format!("{} × {} lanes", p.units, p.lanes) };
+            (sub, "pipelines", if mimd { 0 } else { p.lanes })
+        };
         let g_i = s.add(
-            Block::new(gr, *name, Kind::Logic, Probe::None)
-                .sub(sub)
-                .name(format!("{name} pipelines"))
-                .label(Label::Title),
+            Block::new(gr, *name, Kind::Logic, Probe::None).sub(sub).name(format!("{name} {what}")).label(Label::Title),
         );
         let inner = r(gr.left() + 3.0, gr.top() + 20.0, gr.width() - 6.0, gr.height() - 23.0);
         let shown = units.min(256) as usize;
         let cells = if mimd || shown > 8 { grid_cells(inner, shown, 2.0) } else { strip(inner, shown, 3.0, true) };
         let mut first = None;
         for (u, c) in cells.into_iter().enumerate() {
-            let lbl = if c.width() >= 22.0 && c.height() >= 30.0 && !mimd { Label::Title } else { Label::None };
+            let lbl =
+                if c.width() >= 22.0 && c.height() >= 30.0 && (!mimd || k == 3) { Label::Title } else { Label::None };
             let b = s.add(
                 Block::new(
                     c,
@@ -442,7 +546,7 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
                 )
                 .name(format!("{name} unit {u}"))
                 .label(lbl)
-                .stripes(if mimd { 0 } else { p.lanes.clamp(1, 32) as u16 }),
+                .stripes(lanes.min(32) as u16),
             );
             first.get_or_insert(b);
         }
@@ -474,7 +578,7 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
     // Interface to the L2 crossbar at the die edge.
     let port_r = r(floor.right() - port_w, rb.top(), port_w, rc.bottom() - rb.top());
     let port = s.add(
-        Block::new(port_r, "To L2", Kind::Io, Probe::FlowCuMem(i))
+        Block::new(port_r, "To L2", Kind::Io, Probe::FlowCuL2(i))
             .sub("crossbar")
             .name("Interface to the L2 crossbar")
             .vertical(),
@@ -552,7 +656,7 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
             pos2(port_r.left(), port_r.bottom() - 8.0),
         ],
         2,
-        Probe::FlowCuMem(i),
+        Probe::FlowCuL2(i),
         "L1 misses, stores and atomics",
     );
     // Barrier -> schedulers (release; feedback along the right edge).
@@ -598,13 +702,16 @@ mod tests {
                     let tiles =
                         s.blocks.iter().filter(|b| matches!(b.probe, Probe::Cu(_)) && b.kind == Kind::Tile).count();
                     assert_eq!(tiles, cfg.num_sms as usize, "{what}: every CU has a tile");
-                    let mcs = s.blocks.iter().filter(|b| b.probe == Probe::GpuDram).count();
-                    assert_eq!(mcs, cfg.dram.channels as usize, "{what}: one controller per channel");
+                    for c in 0..cfg.dram.channels as u16 {
+                        let mcs = s.blocks.iter().filter(|b| b.probe == Probe::DramChannel(c)).count();
+                        assert_eq!(mcs, 1, "{what}: one controller per channel");
+                    }
                     let last = cfg.num_sms as u16 - 1;
                     let s = build(&cfg, GpuView::Cu(last), size);
                     check_scene(&s, &format!("{what} CU"));
-                    for k in 0..3 {
-                        let n = pipe_units(&cfg, k).min(256);
+                    assert_eq!(pipe_kinds(&cfg), if cfg.matrix.units > 0 { 4 } else { 3 }, "{what}");
+                    for k in 0..4 {
+                        let n = if k < pipe_kinds(&cfg) { pipe_units(&cfg, k).min(256) } else { 0 };
                         let have = s
                             .blocks
                             .iter()
@@ -612,6 +719,25 @@ mod tests {
                             .count();
                         assert_eq!(have as u32, n, "{what}: pipeline {k} units");
                     }
+                    let mut no_matrix = cfg.clone();
+                    no_matrix.matrix.units = 0;
+                    for v in [GpuView::Device, GpuView::Cu(0)] {
+                        let m = build(&no_matrix, v, size);
+                        check_scene(&m, &format!("{what} {v:?} without matrix units"));
+                        let drawn =
+                            m.blocks.iter().any(|b| matches!(b.probe, Probe::Pipe(_, 3, _) | Probe::PipeKind(_, 3)));
+                        assert!(!drawn, "{what}: no matrix units configured, none drawn");
+                    }
+                    let mut sliced = cfg.clone();
+                    sliced.l2_slices = cfg.dram.channels;
+                    sliced.l2.ports = sliced.l2.ports.max(sliced.l2_slices);
+                    sliced.l2.mshrs = sliced.l2.mshrs.max(sliced.l2_slices);
+                    sliced.xbar.port_bytes = 32;
+                    let d = build(&sliced, GpuView::Device, size);
+                    check_scene(&d, &format!("{what} sliced device"));
+                    let nsl = d.blocks.iter().filter(|b| matches!(b.probe, Probe::L2Slice(_))).count();
+                    assert_eq!(nsl, if sliced.l2_slices > 1 { sliced.l2_slices as usize } else { 0 }, "{what}");
+                    assert_eq!(d.blocks.iter().filter(|b| b.probe == Probe::Xbar).count(), 2, "{what}: crossbar");
                     let issue = s.blocks.iter().filter(|b| matches!(b.probe, Probe::Sched(..))).count();
                     assert_eq!(
                         issue as u32,

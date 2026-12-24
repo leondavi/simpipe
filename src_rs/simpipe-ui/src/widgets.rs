@@ -430,6 +430,9 @@ pub fn icon_button(ui: &mut egui::Ui, i: Icon, tooltip: &str) -> Response {
     }
     let c = if hovered { theme::TEXT } else { theme::TEXT_2 };
     paint_icon(p, rect.shrink(6.5), i, c);
+    if resp.has_focus() {
+        p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+    }
     resp.on_hover_text(tooltip)
 }
 
@@ -469,6 +472,9 @@ pub fn segmented_ex(
             p.rect_filled(r, CornerRadius::same(5), theme::HOVER);
         }
         p.text(r.center(), Align2::CENTER_CENTER, *t, font.clone(), if sel { theme::ON_FILL } else { theme::TEXT_2 });
+        if resp.has_focus() {
+            p.rect_stroke(r, CornerRadius::same(5), Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+        }
         if resp.clicked() && !sel {
             out = Some(i);
         }

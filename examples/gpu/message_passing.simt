@@ -1,0 +1,56 @@
+// message_passing.simt -- why a consumer needs a fence under the relaxed
+// memory model.
+//
+// WG 0 (the producer, on CU 0) writes a message and then a flag. WG 1 (the
+// consumer, on CU 1) waits for the flag and reads the message. The consumer
+// read the message once before (as code often does, for example a stale
+// first poll), so its L1 holds the old value.
+//
+// Run with `memory_model = "relaxed"`:
+//   * without a consumer fence (param [3] = 0) the final read hits the stale
+//     L1 line and returns 0, although the flag said the message was there;
+//   * with the fence (param [3] = 1) `membar.gl` invalidates CU 1's L1, the
+//     read misses, and returns 42.
+// Under the default `coherent` model both return 42.
+//
+// The producer's `membar.gl` makes the message reach the L2 before the flag;
+// the consumer polls the flag with `ld.global.cg`, which reads at the L2.
+// Parameters: [0] message word  [1] flag word  [2] out (2 words)
+//             [3] consumer fences (0 or 1)
+// Launch: grid = (2, 1, 1), block = (32, 1, 1).
+// Results: out[0] = the message the consumer read, out[1] = its early read.
+
+.kernel message_passing
+    ld.param r0, [0]            // message
+    ld.param r1, [1]            // flag
+    ld.param r2, [2]            // out
+    ld.param r3, [3]            // consumer fences?
+    mov r4, %tid.x
+    setp.ne.u32 p0, r4, 0
+    @p0 exit                    // one thread per WG
+    mov r5, %ctaid.x
+    setp.ne.u32 p0, r5, 0
+    @p0 bra CONSUMER
+
+    mov r6, 0                   // producer: let the consumer read first
+WAIT:
+    add r6, r6, 1
+    setp.lt.u32 p1, r6, 200
+    @p1 bra WAIT
+    st.global.u32 [r0], 42      // the message
+    membar.gl                   // ... reaches the L2 before the flag
+    st.global.u32 [r1], 1       // the flag
+    exit
+
+CONSUMER:
+    ld.global.u32 r7, [r0]      // early read: CU 1's L1 now holds 0
+    st.global.u32 [r2+4], r7
+SPIN:
+    ld.global.cg.u32 r8, [r1]   // poll the flag at the L2
+    setp.eq.u32 p2, r8, 0
+    @p2 bra SPIN
+    setp.ne.u32 p3, r3, 0
+    @p3 membar.gl               // acquire: invalidate this CU's L1
+    ld.global.u32 r9, [r0]      // the message
+    st.global.u32 [r2], r9
+    exit

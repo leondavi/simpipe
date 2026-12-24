@@ -45,11 +45,14 @@ pub struct Opts {
     pub hover: Option<usize>,
     pub hover_wire: Option<usize>,
     pub pinned: Option<usize>,
+    /// Frames (tiles around a miniature) print their own figure: off in the
+    /// Power mode, where a frame has no power of its own.
+    pub frame_figures: bool,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { zoom: 1.0, time: 0.0, hover: None, hover_wire: None, pinned: None }
+        Opts { zoom: 1.0, time: 0.0, hover: None, hover_wire: None, pinned: None, frame_figures: true }
     }
 }
 
@@ -562,7 +565,8 @@ pub fn blocks(p: &Painter, s: &Scene, h: &Heat, o: &Opts) {
     // Pass 1: frames of tiles (their miniatures are drawn on top).
     for (i, b) in s.blocks.iter().enumerate() {
         if b.frame {
-            container(p, b, h.block.get(i).copied(), hover == Some(i), pinned == Some(i), zoom);
+            let u = h.block.get(i).copied().filter(|_| o.frame_figures);
+            container(p, b, u, hover == Some(i), pinned == Some(i), zoom);
         }
     }
     // Pass 2: bloom around hot blocks; saturated ones breathe slowly.

@@ -4,20 +4,41 @@ Scripts that build the simpipe installers. Output goes to `dist/`.
 
 | Installer | Script | Contents |
 |---|---|---|
-| `simpipe-<version>-macos-universal.dmg` | `macos/build.sh` | `simpipe.app` (Apple silicon and Intel), to drag into Applications. The `simpipe` CLI and the examples are inside the bundle. |
-| `simpipe-<version>-macos-universal.pkg` | `macos/build.sh` | The same app installed into `/Applications`, plus `/usr/local/bin/simpipe`. |
-| `simpipe_<version>-1_<arch>.deb` | `linux/build-deb.sh` (on Debian/Ubuntu) or `linux/docker-build.sh` (anywhere with Docker) | `/usr/bin/simpipe`, `/usr/bin/simpipe-ui`, the examples in `/usr/share/simpipe/examples`, a desktop entry and icons. |
+| `simpipe-<version>-macos-universal.dmg` | `macos/build.sh` | `simpipe.app` (Apple silicon and Intel), to drag into Applications. The `simpipe` CLI, the examples, the manual page, shell completions and the third-party license notices are inside the bundle. |
+| `simpipe-<version>-macos-universal.pkg` | `macos/build.sh` | The same app installed into `/Applications`, plus `/usr/local/bin/simpipe`, the manual page and the completions linked into `/usr/local/share`. |
+| `simpipe-<version>-macos-universal.tar.gz` | `macos/build.sh` | `bin/simpipe`, `bin/simpipe-ui` and `share/` (examples, manual page, completions, documents) for the Homebrew formula. |
+| `simpipe_<version>-1_<arch>.deb` | `linux/build-deb.sh` (on Debian/Ubuntu) or `linux/docker-build.sh` (anywhere with Docker) | `/usr/bin/simpipe`, `/usr/bin/simpipe-ui`, the examples in `/usr/share/simpipe/examples`, a desktop entry and icons, the manual page, bash/zsh/fish completions and the license notices in `/usr/share/doc/simpipe`. |
+| `simpipe-<version>-linux-<x86_64\|aarch64>.tar.gz` | `linux/build-tarball.sh` or `linux/docker-build.sh` | The same files in a prefix layout (`bin/`, `share/`), for any distribution with glibc 2.35 or newer: `tar -xzf ... -C ~/.local --strip-components=1`. |
+| `simpipe-<version>-windows-x86_64.zip` | `windows/build-zip.ps1` (on Windows) | `simpipe.exe`, `simpipe-ui.exe`, the examples, the PowerShell completion script, the icon and the license notices, in one folder. |
+| container image | `../Dockerfile` | The CLI in `/usr/bin` and the examples in `/usr/share/simpipe/examples`, on Debian slim. |
 
 ```shell
-packaging/macos/build.sh                 # on a Mac: .dmg and .pkg
-packaging/linux/docker-build.sh          # .deb for amd64 and arm64 (Ubuntu 22.04 base)
-packaging/linux/docker-build.sh arm64    # one architecture
+packaging/macos/build.sh                         # on a Mac: .dmg, .pkg and the Homebrew tarball
+packaging/linux/docker-build.sh                  # .deb and tarball for amd64 and arm64 (Ubuntu 22.04 base)
+packaging/linux/docker-build.sh tarball arm64    # one kind, one architecture
+pwsh packaging/windows/build-zip.ps1             # on Windows: the .zip
+docker build -t simpipe .                        # the container image
 ```
 
-The `.deb` packages are built on Ubuntu 22.04 and install on Ubuntu 22.04 or newer and on Debian 12 or newer. The macOS app needs macOS 11 or newer. By default it is signed ad hoc and the `.pkg` is unsigned, so macOS asks users to approve them once (System Settings › Privacy & Security › Open Anyway). For signed releases, set `SIMPIPE_SIGN_ID` to a "Developer ID Application" identity and `SIMPIPE_INSTALLER_ID` to a "Developer ID Installer" identity, then notarize the files with `xcrun notarytool`.
+The `.deb` packages and the tarballs are built on Ubuntu 22.04, so the `.deb` installs on Ubuntu 22.04 or newer and on Debian 12 or newer, and the tarball runs on any distribution with glibc 2.35 or newer (Fedora, Arch, openSUSE, RHEL 10, ...). The macOS app needs macOS 11 or newer. By default it is signed ad hoc and the `.pkg` is unsigned, so macOS asks users to approve them once (System Settings › Privacy & Security › Open Anyway). For signed releases, set `SIMPIPE_SIGN_ID` to a "Developer ID Application" identity and `SIMPIPE_INSTALLER_ID` to a "Developer ID Installer" identity, then notarize the files with `xcrun notarytool`. The Windows programs are not signed either; SmartScreen may warn about them when the zip comes from a browser (`install.ps1` downloads without that mark).
 
-The desktop app looks for the examples (a folder with `examples/bin`) upward from its executable, then from the current directory. That covers a checkout, `simpipe.app/Contents/Resources` and `<prefix>/share/simpipe`. `SIMPIPE_HOME` overrides the location.
+The desktop app and the CLI look for the examples (a folder with `examples/bin`) upward from their executable, then from the current directory, then in the installers' locations (`/usr/share/simpipe`, `/usr/local/share/simpipe`, the macOS app, `%LOCALAPPDATA%\simpipe`). That covers a checkout, `simpipe.app/Contents/Resources`, `<prefix>/share/simpipe` and the unpacked Windows zip. `SIMPIPE_HOME` overrides the location.
 
-The [Packages workflow](../.github/workflows/packages.yml) runs the same scripts on every version tag and attaches the files to the release.
+`extras.sh` writes what every package ships next to the binaries: the shell completions and the manual page, generated by the freshly built CLI (`simpipe completions <shell>`, `simpipe manpage`), and the license notices of the Rust crates the programs are built from, by `scripts/third_party_licenses.py`. The notices are generated at package time for the target platform and are not kept in git. The Python wheels carry the notices of the extension's crates as `simpipe/THIRD-PARTY-LICENSES.txt`.
 
-The icons in `assets/` are rendered from `docs/assets/img/app-icon.svg`, which `docs/tools/logo.py` generates.
+The installer scripts `docs/install.sh` (macOS, Linux) and `docs/install.ps1` (Windows) download from the GitHub release; `SIMPIPE_DOWNLOAD_BASE=URL` makes them download from `URL/v<version>/` instead, for testing against locally built files (`python3 -m http.server` in a folder holding `v<version>/<files>`).
+
+The [Packages workflow](../.github/workflows/packages.yml) runs the same scripts on every version tag and attaches the files to the release. The Homebrew formula and cask are in [`homebrew/`](homebrew/README.md).
+
+The icons in `assets/` are rendered from `docs/assets/img/app-icon.svg`, which `docs/tools/logo.py` generates; `windows/make-ico.py` packs the PNGs into `simpipe.ico`.
+
+## Publishing
+
+The workflow builds and attaches files to the GitHub release on a tag, and does nothing else until the owner turns the rest on:
+
+| Channel | Switch | Steps |
+|---|---|---|
+| PyPI (`pip install simpipe`) | repository variable `PYPI_PUBLISH` = `true`, environment `pypi` | On pypi.org, add a pending trusted publisher for the project `simpipe`: owner `leondavi`, repository `simpipe`, workflow `packages.yml`, environment `pypi`. On GitHub, create the environment `pypi` (Settings › Environments; add yourself as a required reviewer to approve each upload) and the repository variable `PYPI_PUBLISH` with the value `true` (Settings › Secrets and variables › Actions › Variables). The next version tag uploads the wheels and the source distribution. |
+| Container image (`ghcr.io/leondavi/simpipe`) | repository variable `DOCKER_PUBLISH` = `true` | Create the variable as above. The next version tag pushes `vX.Y.Z`, `X.Y.Z` and `latest` (amd64 and arm64). After the first push, make the package public under the repository's Packages settings if it should be pullable without logging in. |
+| Homebrew | the tap repository `leondavi/homebrew-simpipe` | See [`homebrew/README.md`](homebrew/README.md). |
+| crates.io (`cargo install simpipe-cli`) | `cargo publish` by hand | `cargo login`, then `cargo publish -p simpipe-core` and, once it is on the index, `cargo publish -p simpipe-cli` (or `cargo publish -p simpipe-core -p simpipe-cli` with cargo 1.90 or newer). The `version` next to `path` in `src_rs/simpipe-cli/Cargo.toml` must equal the workspace version. |

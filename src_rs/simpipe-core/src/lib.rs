@@ -2,7 +2,7 @@
 //!
 //! A fast, flexible and accurate CPU/GPU micro-architecture simulation engine.
 //!
-//! * **Functional-first** ISA frontends ([`isa`]) execute real programs
+//! * **Functional-first** ISA frontends ([`isa`]) execute unmodified programs
 //!   (RISC-V RV64GC, x86-64, legacy gem5 traces) and emit a stream of
 //!   correct-path [`types::MicroOp`]s.
 //! * **Timing models** ([`cpu`]) — a multithreaded in-order pipeline (the
@@ -13,11 +13,17 @@
 //! * [`sim`] ties everything together behind a small facade used by the CLI,
 //!   the Python bindings and the GUI.
 
+pub mod bbv;
 pub mod bpred;
+pub mod checkpoint;
 pub mod config;
 pub mod cpu;
+pub mod energy;
 pub mod examples;
 pub mod gpu;
+pub mod guest_time;
+pub mod guestfs;
+pub mod hetero;
 pub mod isa;
 pub mod loader;
 pub mod mem;
@@ -25,8 +31,10 @@ pub mod meta;
 pub mod par;
 pub mod pipeview;
 pub mod sim;
+pub mod simpoint;
 pub mod stats;
 pub mod syscall;
+pub mod threads;
 pub mod trace;
 pub mod types;
 

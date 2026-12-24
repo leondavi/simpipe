@@ -36,6 +36,11 @@ enum Fmt {
     Fr,
     Fr4,
     F1,
+    /// Zicbom/Zicboz: `cbo.x (rs1)`; the operation is in `f7`.
+    Cbo,
+    /// Zicbop: `prefetch.x off(rs1)` (offset a multiple of 32); the
+    /// selector is in `rs2`.
+    Pref,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +156,38 @@ const TABLE: &[Enc] = {
         e(FMV_X_W, F1, 0x53, 0, 0x70, 0, false), e(FCLASS_S, F1, 0x53, 1, 0x70, 0, false),
         e(FMV_X_D, F1, 0x53, 0, 0x71, 0, false), e(FCLASS_D, F1, 0x53, 1, 0x71, 0, false),
         e(FMV_W_X, F1, 0x53, 0, 0x78, 0, false), e(FMV_D_X, F1, 0x53, 0, 0x79, 0, false),
+        // Zbs, Zbc
+        e(BCLR, R, 0x33, 1, 0x24, 0, false), e(BEXT, R, 0x33, 5, 0x24, 0, false),
+        e(BINV, R, 0x33, 1, 0x34, 0, false), e(BSET, R, 0x33, 1, 0x14, 0, false),
+        e(BCLRI, Is6, 0x13, 1, 0x12, 0, false), e(BEXTI, Is6, 0x13, 5, 0x12, 0, false),
+        e(BINVI, Is6, 0x13, 1, 0x1a, 0, false), e(BSETI, Is6, 0x13, 1, 0x0a, 0, false),
+        e(CLMUL, R, 0x33, 1, 5, 0, false), e(CLMULR, R, 0x33, 2, 5, 0, false), e(CLMULH, R, 0x33, 3, 5, 0, false),
+        // Zfh
+        e(FLH, L, 0x07, 1, 0, 0, false), e(FSH, S, 0x27, 1, 0, 0, false),
+        e(FMADD_H, Fr4, 0x43, 7, 2, 0, true), e(FMSUB_H, Fr4, 0x47, 7, 2, 0, true),
+        e(FNMSUB_H, Fr4, 0x4b, 7, 2, 0, true), e(FNMADD_H, Fr4, 0x4f, 7, 2, 0, true),
+        e(FADD_H, Fr, 0x53, 7, 0x02, 0, true), e(FSUB_H, Fr, 0x53, 7, 0x06, 0, true),
+        e(FMUL_H, Fr, 0x53, 7, 0x0a, 0, true), e(FDIV_H, Fr, 0x53, 7, 0x0e, 0, true),
+        e(FSGNJ_H, Fr, 0x53, 0, 0x12, 0, false), e(FSGNJN_H, Fr, 0x53, 1, 0x12, 0, false),
+        e(FSGNJX_H, Fr, 0x53, 2, 0x12, 0, false),
+        e(FMIN_H, Fr, 0x53, 0, 0x16, 0, false), e(FMAX_H, Fr, 0x53, 1, 0x16, 0, false),
+        e(FEQ_H, Fr, 0x53, 2, 0x52, 0, false), e(FLT_H, Fr, 0x53, 1, 0x52, 0, false),
+        e(FLE_H, Fr, 0x53, 0, 0x52, 0, false),
+        e(FSQRT_H, F1, 0x53, 7, 0x2e, 0, true),
+        e(FCVT_W_H, F1, 0x53, 7, 0x62, 0, true), e(FCVT_WU_H, F1, 0x53, 7, 0x62, 1, true),
+        e(FCVT_L_H, F1, 0x53, 7, 0x62, 2, true), e(FCVT_LU_H, F1, 0x53, 7, 0x62, 3, true),
+        e(FCVT_H_W, F1, 0x53, 7, 0x6a, 0, true), e(FCVT_H_WU, F1, 0x53, 7, 0x6a, 1, true),
+        e(FCVT_H_L, F1, 0x53, 7, 0x6a, 2, true), e(FCVT_H_LU, F1, 0x53, 7, 0x6a, 3, true),
+        // Widening conversions are exact: rne by default, as GNU as encodes them.
+        e(FCVT_S_H, F1, 0x53, 0, 0x20, 2, true), e(FCVT_H_S, F1, 0x53, 7, 0x22, 0, true),
+        e(FCVT_D_H, F1, 0x53, 0, 0x21, 2, true), e(FCVT_H_D, F1, 0x53, 7, 0x22, 1, true),
+        e(FMV_X_H, F1, 0x53, 0, 0x72, 0, false), e(FCLASS_H, F1, 0x53, 1, 0x72, 0, false),
+        e(FMV_H_X, F1, 0x53, 0, 0x7a, 0, false),
+        // Zicbom, Zicboz, Zicbop
+        e(CBO_INVAL, Cbo, 0x0f, 2, 0, 0, false), e(CBO_CLEAN, Cbo, 0x0f, 2, 1, 0, false),
+        e(CBO_FLUSH, Cbo, 0x0f, 2, 2, 0, false), e(CBO_ZERO, Cbo, 0x0f, 2, 4, 0, false),
+        e(PREFETCH_I, Pref, 0x13, 6, 0, 0, false), e(PREFETCH_R, Pref, 0x13, 6, 0, 1, false),
+        e(PREFETCH_W, Pref, 0x13, 6, 0, 3, false),
     ]
 };
 
@@ -162,6 +199,7 @@ fn enc_map() -> HashMap<String, Enc> {
     // Common aliases.
     m.insert("fmv.x.s".into(), *TABLE.iter().find(|e| e.op == Op::FMV_X_W).unwrap());
     m.insert("fmv.s.x".into(), *TABLE.iter().find(|e| e.op == Op::FMV_W_X).unwrap());
+    m.insert("fmv.x.h".into(), *TABLE.iter().find(|e| e.op == Op::FMV_X_H).unwrap());
     m.insert("zext.w".into(), Enc { fmt: Fmt::R, ..*TABLE.iter().find(|e| e.op == Op::ADD_UW).unwrap() });
     m
 }
@@ -238,6 +276,13 @@ fn csr_num(s: &str) -> Option<u32> {
         "instret" => 0xc02,
         "mhartid" => 0xf14,
         "misa" => 0x301,
+        "vstart" => 0x008,
+        "vxsat" => 0x009,
+        "vxrm" => 0x00a,
+        "vcsr" => 0x00f,
+        "vl" => 0xc20,
+        "vtype" => 0xc21,
+        "vlenb" => 0xc22,
         other => return parse_int(other).filter(|v| (0..=0xfff).contains(v)).map(|v| v as u32),
     })
 }
@@ -591,6 +636,7 @@ fn inst_size(asm: &Asm, mnem: &str, ops: &[String], line: usize) -> SimResult<u6
             4 * li_seq(1, v).len() as u64
         }
         "la" | "lla" | "call" | "tail" => 8,
+        "vmsge.vx" | "vmsgeu.vx" => 4 * super::vasm::multi_len(mnem, ops) as u64,
         _ => 4,
     })
 }
@@ -1039,6 +1085,20 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             };
             return Ok(vec![(c << 20) | ((reg_x(&ops[1], line)? as u32) << 15) | (f3 << 12) | 0x73]);
         }
+        "csrwi" | "csrsi" | "csrci" => {
+            need(2)?;
+            let c = csr_num(&ops[0]).ok_or_else(|| err(line, "bad CSR"))?;
+            let v = ev(&ops[1])?;
+            if !(0..32).contains(&v) {
+                return Err(err(line, format!("CSR immediate {v} out of range [0, 31]")));
+            }
+            let f3 = match mnem {
+                "csrwi" => 5,
+                "csrsi" => 6,
+                _ => 7,
+            };
+            return Ok(vec![(c << 20) | ((v as u32) << 15) | (f3 << 12) | 0x73]);
+        }
         "rdcycle" | "rdinstret" | "rdtime" => {
             need(1)?;
             let c = match mnem {
@@ -1060,6 +1120,12 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
     } else {
         (mnem, 0)
     };
+    if let Some(ws) = super::vasm::encode_multi(mnem, ops, line, &ev) {
+        return ws;
+    }
+    if let Some(w) = super::vasm::encode(mnem, ops, line, &ev) {
+        return Ok(vec![w?]);
+    }
     let en = *asm.enc.get(base).ok_or_else(|| err(line, format!("unknown instruction `{mnem}`")))?;
     let (fd, f1, f2, _f3) = en.op.reg_files();
     let w = match en.fmt {
@@ -1206,6 +1272,23 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
                 | ((reg_f(&ops[0], line)? as u32) << 7)
                 | en.opcode
         }
+        Fmt::Cbo => {
+            need(1)?;
+            let (off, rs1) = mem_operand(&ops[0], line)?;
+            if !off.is_empty() && ev(off)? != 0 {
+                return Err(err(line, "cache-block operations take no offset"));
+            }
+            (en.f7 << 20) | ((rs1 as u32) << 15) | (en.f3 << 12) | en.opcode
+        }
+        Fmt::Pref => {
+            need(1)?;
+            let (off, rs1) = mem_operand(&ops[0], line)?;
+            let off = if off.is_empty() { 0 } else { ev(off)? };
+            if !fits_signed(off, 12) || off & 31 != 0 {
+                return Err(err(line, format!("prefetch offset {off} must be a multiple of 32 in [-2048, 2016]")));
+            }
+            (((off as u32) & 0xfe0) << 20) | (en.rs2 << 20) | ((rs1 as u32) << 15) | (en.f3 << 12) | en.opcode
+        }
         Fmt::F1 => {
             if ops.len() != 2 && !(en.rm && ops.len() == 3) {
                 return Err(err(line, format!("`{mnem}` expects 2 operands")));
@@ -1245,6 +1328,8 @@ mod tests {
                         | en.opcode
                 }
                 Fmt::R1 | Fmt::F1 => (en.f7 << 25) | (en.rs2 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
+                Fmt::Cbo => (en.f7 << 20) | (1 << 15) | (en.f3 << 12) | en.opcode,
+                Fmt::Pref => (2 << 25) | (en.rs2 << 20) | (1 << 15) | (en.f3 << 12) | en.opcode,
                 _ => (en.f7 << 25) | (2 << 20) | (1 << 15) | (en.f3 << 12) | (5 << 7) | en.opcode,
             };
             let d = decode32(w);

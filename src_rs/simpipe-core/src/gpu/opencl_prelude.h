@@ -1,6 +1,6 @@
 /* simpipe OpenCL C prelude: the types and constants of opencl-c-base.h that
  * simpipe supports. Builtin functions are declared by clang itself
- * (-fdeclare-opencl-builtins). */
+ * (-fdeclare-opencl-builtins), plus the few declared at the end. */
 #ifndef SIMPIPE_OPENCL_PRELUDE
 #define SIMPIPE_OPENCL_PRELUDE
 typedef unsigned char uchar;
@@ -118,4 +118,39 @@ typedef float float16 __attribute__((ext_vector_type(16)));
 #define as_float4(x) __builtin_astype((x), float4)
 #define as_float8(x) __builtin_astype((x), float8)
 #define as_float16(x) __builtin_astype((x), float16)
+/* Sub-groups: cl_khr_subgroups, cl_khr_subgroup_shuffle and
+ * cl_khr_subgroup_shuffle_relative. clang declares their functions once
+ * __opencl_subgroup_builtins is defined, as opencl-c-base.h does for OpenCL
+ * C 2.0 and later; its SPIR-V backend lowers them to group instructions. */
+#ifndef cl_khr_subgroups
+#define cl_khr_subgroups 1
+#endif
+#ifndef cl_khr_subgroup_shuffle
+#define cl_khr_subgroup_shuffle 1
+#endif
+#ifndef cl_khr_subgroup_shuffle_relative
+#define cl_khr_subgroup_shuffle_relative 1
+#endif
+#ifndef __opencl_subgroup_builtins
+#define __opencl_subgroup_builtins 1
+#endif
+/* ctz is an OpenCL C 2.0 built-in that clang only declares from 2.0 on. */
+#if __OPENCL_C_VERSION__ < 200
+#define __SIMPIPE_CTZ(T) \
+  T __attribute__((overloadable, const)) ctz(T); \
+  T##2 __attribute__((overloadable, const)) ctz(T##2); \
+  T##3 __attribute__((overloadable, const)) ctz(T##3); \
+  T##4 __attribute__((overloadable, const)) ctz(T##4); \
+  T##8 __attribute__((overloadable, const)) ctz(T##8); \
+  T##16 __attribute__((overloadable, const)) ctz(T##16);
+__SIMPIPE_CTZ(char)
+__SIMPIPE_CTZ(uchar)
+__SIMPIPE_CTZ(short)
+__SIMPIPE_CTZ(ushort)
+__SIMPIPE_CTZ(int)
+__SIMPIPE_CTZ(uint)
+__SIMPIPE_CTZ(long)
+__SIMPIPE_CTZ(ulong)
+#undef __SIMPIPE_CTZ
+#endif
 #endif

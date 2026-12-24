@@ -1,0 +1,43 @@
+# overlap.toml: two independent pipelines (upload, kernel, download) on two
+# streams. Their copies and kernels overlap; compare with serial.toml.
+#   simpipe gpu --plan examples/gpu/plans/overlap.toml
+preset = "edu-small"
+
+[buffers]
+a = { type = "f32", count = 4096, init = "iota" }
+b = { type = "f32", count = 4096, init = "ones" }
+c = { type = "f32", count = 4096 }
+x = { type = "f32", count = 4096, init = "rand" }
+y = { type = "f32", count = 4096, init = "ones" }
+
+[kernels]
+vadd = { file = "vector_add.simt" }
+saxpy = { file = "saxpy.simt" }
+
+[[command]]
+upload = "a"
+[[command]]
+upload = "b"
+[[command]]
+launch = "vadd"
+grid = 16
+block = 256
+args = ["a", "b", "c", 4096]
+[[command]]
+download = "c"
+
+[[command]]
+stream = 1
+upload = "x"
+[[command]]
+stream = 1
+upload = "y"
+[[command]]
+stream = 1
+launch = "saxpy"
+grid = 16
+block = 256
+args = [4096, 2.0, "x", "y"]
+[[command]]
+stream = 1
+download = "y"

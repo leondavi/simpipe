@@ -18,13 +18,22 @@ pub enum Ty {
     S8,
     U16,
     S16,
+    /// IEEE binary16, one value in the low half of a register (16-bit in
+    /// memory).
+    F16,
+    /// bfloat16, one value in the low half of a register.
+    Bf16,
+    /// Two binary16 values packed in a register (element 0 in bits 0..15).
+    F16x2,
+    /// Two bfloat16 values packed in a register.
+    Bf16x2,
 }
 
 impl Ty {
     pub fn bytes(self) -> u32 {
         match self {
             Ty::U8 | Ty::S8 => 1,
-            Ty::U16 | Ty::S16 => 2,
+            Ty::U16 | Ty::S16 | Ty::F16 | Ty::Bf16 => 2,
             _ => 4,
         }
     }
@@ -38,6 +47,10 @@ impl Ty {
             Ty::S8 => "s8",
             Ty::U16 => "u16",
             Ty::S16 => "s16",
+            Ty::F16 => "f16",
+            Ty::Bf16 => "bf16",
+            Ty::F16x2 => "f16x2",
+            Ty::Bf16x2 => "bf16x2",
         }
     }
     pub fn parse(s: &str) -> Option<Ty> {
@@ -50,6 +63,10 @@ impl Ty {
             "s8" => Ty::S8,
             "u16" => Ty::U16,
             "s16" => Ty::S16,
+            "f16" => Ty::F16,
+            "bf16" => Ty::Bf16,
+            "f16x2" => Ty::F16x2,
+            "bf16x2" => Ty::Bf16x2,
             _ => return None,
         })
     }
@@ -57,9 +74,54 @@ impl Ty {
     pub fn is_signed(self) -> bool {
         matches!(self, Ty::S32 | Ty::S8 | Ty::S16)
     }
+    /// The f32 type (the 16-bit float types are reported by [`Ty::half`]).
     #[inline]
     pub fn is_float(self) -> bool {
         self == Ty::F32
+    }
+    /// The 16-bit float format of a scalar or packed 16-bit float type.
+    #[inline]
+    pub fn half(self) -> Option<super::f16::Half> {
+        use super::f16::Half;
+        match self {
+            Ty::F16 | Ty::F16x2 => Some(Half::F16),
+            Ty::Bf16 | Ty::Bf16x2 => Some(Half::Bf16),
+            _ => None,
+        }
+    }
+    #[inline]
+    pub fn is_packed(self) -> bool {
+        matches!(self, Ty::F16x2 | Ty::Bf16x2)
+    }
+}
+
+/// Tile shape of a matrix multiply-accumulate (`tmac`): M x N x K.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tile {
+    M8n8k8,
+    M16n16k16,
+}
+
+impl Tile {
+    /// (M, N, K).
+    pub fn dims(self) -> (usize, usize, usize) {
+        match self {
+            Tile::M8n8k8 => (8, 8, 8),
+            Tile::M16n16k16 => (16, 16, 16),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Tile::M8n8k8 => "m8n8k8",
+            Tile::M16n16k16 => "m16n16k16",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Tile> {
+        match s {
+            "m8n8k8" => Some(Tile::M8n8k8),
+            "m16n16k16" => Some(Tile::M16n16k16),
+            _ => None,
+        }
     }
 }
 
@@ -264,6 +326,33 @@ pub enum Opcode {
     Vote(VoteMode),
     Shfl(ShflMode),
     Nop,
+    /// Population count.
+    Popc,
+    /// Count leading zeros.
+    Clz,
+    /// Bit reverse.
+    Brev,
+    /// Bit-field extract: `bfe d, a, pos, len`.
+    Bfe,
+    /// Bit-field insert: `bfi d, a, b, pos, len` (the low `len` bits of `a`
+    /// into `b` at `pos`).
+    Bfi,
+    /// Byte permute: `perm d, a, b, sel`.
+    Perm,
+    /// Four-way 8-bit dot product with 32-bit accumulate: `dot4 d, a, b, c`.
+    Dot4,
+    /// SG-wide tile multiply-accumulate on the matrix unit.
+    Tmac(Tile),
+    /// Reduction to memory: an atomic without a result.
+    Red(Space, AtomOp),
+    /// Arrive at a WG barrier without waiting for it.
+    BarArrive,
+    /// SG-wide reduction (add, min or max) over the active lanes; every
+    /// active lane receives the result.
+    SgReduce(AtomOp),
+    /// SG-wide prefix scan (add, min or max) over the active lanes in lane
+    /// order; `true` for the exclusive form.
+    SgScan(AtomOp, bool),
 }
 
 /// Execution resource an instruction is issued to.
@@ -277,6 +366,8 @@ pub enum Unit {
     Ldst,
     /// Control: branches, barriers, exit (no datapath).
     Ctrl,
+    /// Matrix unit (tile multiply-accumulate).
+    Matrix,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +385,13 @@ pub enum Operand {
         base: Option<u8>,
         off: i32,
     },
+    /// `n` consecutive registers from `base`: the elements of a vector
+    /// load or store, or a matrix fragment. Written `{r4, r5, r6, r7}` or
+    /// `{r4..r7}`.
+    Vec {
+        base: u8,
+        n: u8,
+    },
 }
 
 impl Operand {
@@ -303,6 +401,15 @@ impl Operand {
             Operand::Mem { base: Some(r), .. } => Some(*r),
             _ => None,
         }
+    }
+    /// Every register the operand names (a vector's elements included).
+    pub fn regs(&self) -> impl Iterator<Item = u8> {
+        let (b, n) = match *self {
+            Operand::Reg(r) | Operand::Mem { base: Some(r), .. } => (r as u16, 1u16),
+            Operand::Vec { base, n } => (base as u16, n as u16),
+            _ => (0, 0),
+        };
+        (b..b + n).map(|r| r as u8)
     }
     pub fn pred(&self) -> Option<u8> {
         match self {
@@ -334,9 +441,21 @@ impl fmt::Display for Operand {
                 (Some(b), o) => write!(f, "[r{b}+{o}]"),
                 (None, o) => write!(f, "[{o}]"),
             },
+            Operand::Vec { base, n } if *n <= 4 => {
+                let regs: Vec<String> = (*base as u16..*base as u16 + *n as u16).map(|r| format!("r{r}")).collect();
+                write!(f, "{{{}}}", regs.join(", "))
+            }
+            Operand::Vec { base, n } => write!(f, "{{r{base}..r{}}}", *base as u16 + *n as u16 - 1),
         }
     }
 }
+
+/// `Instr::flags`: a load with acquire semantics (`ld.acquire`).
+pub const MEM_ACQUIRE: u8 = 1;
+/// `Instr::flags`: a store with release semantics (`st.release`).
+pub const MEM_RELEASE: u8 = 2;
+/// `Instr::flags`: a load cached at the L2 only (`.cg`).
+pub const MEM_L2_ONLY: u8 = 4;
 
 pub const NO_PC: u32 = u32::MAX;
 
@@ -353,7 +472,7 @@ pub struct Instr {
     /// Guard predicate `@p` / `@!p`: (index, negated).
     pub guard: Option<(u8, bool)>,
     pub dst: Operand,
-    pub srcs: [Operand; 3],
+    pub srcs: [Operand; 4],
     /// Branch target (instruction index).
     pub target: u32,
     /// Reconvergence point (immediate post-dominator) of a conditional
@@ -361,6 +480,9 @@ pub struct Instr {
     pub reconv: u32,
     /// Source line number (1-based).
     pub line: u32,
+    /// Memory-ordering and caching modifiers (`MEM_*`).
+    #[serde(default)]
+    pub flags: u8,
 }
 
 impl Instr {
@@ -373,10 +495,11 @@ impl Instr {
             rnd: Rnd::None,
             guard: None,
             dst: Operand::None,
-            srcs: [Operand::None; 3],
+            srcs: [Operand::None; 4],
             target: NO_PC,
             reconv: NO_PC,
             line,
+            flags: 0,
         }
     }
 
@@ -386,8 +509,9 @@ impl Instr {
             Rcp | Sqrt | Rsqrt | Sin | Cos | Ex2 | Lg2 => Unit::Sfu,
             Div | Rem => Unit::Sfu,
             Ld(Space::Param) => Unit::Alu,
-            Ld(_) | St(_) | Atom(..) => Unit::Ldst,
-            Bra | Bar | Membar | Exit | Nop => Unit::Ctrl,
+            Ld(_) | St(_) | Atom(..) | Red(..) => Unit::Ldst,
+            Bra | Bar | BarArrive | Membar | Exit | Nop => Unit::Ctrl,
+            Tmac(_) => Unit::Matrix,
             _ => Unit::Alu,
         }
     }
@@ -397,9 +521,14 @@ impl Instr {
         self.op == Opcode::Bra && self.guard.is_some()
     }
 
-    /// Registers read (including address bases).
+    /// Registers read (including address bases and vector elements).
     pub fn src_regs(&self) -> impl Iterator<Item = u8> + '_ {
-        self.srcs.iter().filter_map(|o| o.reg())
+        self.srcs.iter().flat_map(|o| o.regs())
+    }
+
+    /// Registers written (a vector destination's elements included).
+    pub fn dst_regs(&self) -> impl Iterator<Item = u8> {
+        self.dst.regs()
     }
 
     /// Predicates read (guard and predicate sources).

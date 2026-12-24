@@ -1,0 +1,16 @@
+# Only what the Dockerfile copies: the workspace sources, the license script
+# and the examples (no build output, git data or documentation site).
+*
+!Cargo.toml
+!Cargo.lock
+!rustfmt.toml
+!src_rs/
+!scripts/
+!examples/
+!README.md
+!LICENSE
+!CHANGELOG.md
+src_rs/**/target/
+examples/*/build/
+**/__pycache__/
+**/.DS_Store
