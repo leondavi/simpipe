@@ -631,6 +631,7 @@ impl X86Frontend {
             12 => nr::BRK,
             13 => nr::RT_SIGACTION,
             14 => nr::RT_SIGPROCMASK,
+            127 => nr::RT_SIGPENDING,
             16 => nr::IOCTL,
             19 => nr::READV,
             20 => nr::WRITEV,
@@ -716,7 +717,7 @@ impl X86Frontend {
                     let r = self.env.syscall(nr::UNAME, a, &mut self.mem, self.instret);
                     let mut b = [0u8; 65];
                     b[..6].copy_from_slice(b"x86_64");
-                    self.mem.write_bytes(a[0] + 4 * 65, &b);
+                    self.mem.write_bytes(a[0].wrapping_add(4 * 65), &b);
                     match r {
                         SysOutcome::Ret(v) => v,
                         SysOutcome::Exit(_) => 0,

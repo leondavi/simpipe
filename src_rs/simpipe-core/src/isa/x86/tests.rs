@@ -272,6 +272,22 @@ fn syscall_write_exit() {
 }
 
 #[test]
+fn rt_sigpending_is_mapped() {
+    // x86-64 numbers rt_sigpending 127 (the generic table 136).
+    let buf = 0x7000_0000u64;
+    let mut fe = x86(&[0x0f, 0x05], |fe| {
+        fe.mem.write_u64(buf, 1 << 9); // SIGUSR1
+        let block = [0, buf, 0, 8, 0, 0];
+        fe.env.syscall(crate::syscall::nr::RT_SIGPROCMASK, block, &mut fe.mem, 0);
+        fe.env.syscall(crate::syscall::nr::KILL, [crate::syscall::PID, 10, 0, 0, 0, 0], &mut fe.mem, 0);
+        fe.mem.write_u64(buf, 0);
+        (fe.gpr[0], fe.gpr[7], fe.gpr[6]) = (127, buf, 8);
+    });
+    assert_eq!(fe.gpr[0], 0);
+    assert_eq!(fe.mem.read_u64(buf), 1 << 9);
+}
+
+#[test]
 fn sse_scalar_double() {
     let code = [
         0xb8, 0x03, 0, 0, 0, // mov eax,3
