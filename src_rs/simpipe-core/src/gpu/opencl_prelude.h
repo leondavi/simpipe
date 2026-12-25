@@ -188,4 +188,120 @@ void __attribute__((overloadable)) work_group_barrier(cl_mem_fence_flags);
 void __attribute__((overloadable)) work_group_barrier(cl_mem_fence_flags, memory_scope);
 void __attribute__((overloadable)) atomic_work_item_fence(cl_mem_fence_flags, memory_order, memory_scope);
 #endif
+/* Saturating conversions between integer types (convert_T_sat). clang's
+ * SPIR-V backend picks OpSatConvertSToU or OpSatConvertUToS by the
+ * destination's signedness alone, losing the source's, so they are defined
+ * here with clamp, min or max and a plain conversion. simpipe defines
+ * __SIMPIPE_INT_SAT for kernels that mention `_sat`, sparing the others the
+ * time to parse these definitions. */
+#ifdef __SIMPIPE_INT_SAT
+#define __SIMPIPE_SAT_F(D, S, E) \
+  static inline __attribute__((overloadable, always_inline)) D convert_##D##_sat(S x) { return (D)(E); }
+#define __SIMPIPE_SAT_V(D, S, N, E) \
+  static inline __attribute__((overloadable, always_inline)) D##N convert_##D##N##_sat(S##N x) { \
+    return convert_##D##N(E); \
+  }
+#define __SIMPIPE_SAT_ALL(D, S, E) \
+  __SIMPIPE_SAT_F(D, S, E) \
+  __SIMPIPE_SAT_V(D, S, 2, E) \
+  __SIMPIPE_SAT_V(D, S, 3, E) \
+  __SIMPIPE_SAT_V(D, S, 4, E) \
+  __SIMPIPE_SAT_V(D, S, 8, E) \
+  __SIMPIPE_SAT_V(D, S, 16, E)
+#define __SIMPIPE_SAT_ID(D, S) __SIMPIPE_SAT_ALL(D, S, x)
+/* Declaring these names hides clang's own declarations of them, so the
+ * conversions from float (lowered by the backend) are declared again. */
+#define __SIMPIPE_SAT_FLOAT(D) \
+  D __attribute__((overloadable, const)) convert_##D##_sat(float); \
+  D##2 __attribute__((overloadable, const)) convert_##D##2_sat(float2); \
+  D##3 __attribute__((overloadable, const)) convert_##D##3_sat(float3); \
+  D##4 __attribute__((overloadable, const)) convert_##D##4_sat(float4); \
+  D##8 __attribute__((overloadable, const)) convert_##D##8_sat(float8); \
+  D##16 __attribute__((overloadable, const)) convert_##D##16_sat(float16);
+__SIMPIPE_SAT_FLOAT(char)
+__SIMPIPE_SAT_FLOAT(uchar)
+__SIMPIPE_SAT_FLOAT(short)
+__SIMPIPE_SAT_FLOAT(ushort)
+__SIMPIPE_SAT_FLOAT(int)
+__SIMPIPE_SAT_FLOAT(uint)
+__SIMPIPE_SAT_FLOAT(long)
+__SIMPIPE_SAT_FLOAT(ulong)
+#define __SIMPIPE_SAT_clamp(S, LO, HI) clamp(x, (S)(LO), (S)(HI))
+#define __SIMPIPE_SAT_max(S, LO, HI) max(x, (S)(LO))
+#define __SIMPIPE_SAT_min(S, LO, HI) min(x, (S)(LO))
+#define __SIMPIPE_SAT(F, D, S, LO, HI) __SIMPIPE_SAT_ALL(D, S, __SIMPIPE_SAT_##F(S, LO, HI))
+__SIMPIPE_SAT_ID(char, char)
+__SIMPIPE_SAT(min, char, uchar, 127,)
+__SIMPIPE_SAT(clamp, char, short, -128, 127)
+__SIMPIPE_SAT(min, char, ushort, 127,)
+__SIMPIPE_SAT(clamp, char, int, -128, 127)
+__SIMPIPE_SAT(min, char, uint, 127U,)
+__SIMPIPE_SAT(clamp, char, long, -128L, 127L)
+__SIMPIPE_SAT(min, char, ulong, 127UL,)
+__SIMPIPE_SAT(max, uchar, char, 0,)
+__SIMPIPE_SAT_ID(uchar, uchar)
+__SIMPIPE_SAT(clamp, uchar, short, 0, 255)
+__SIMPIPE_SAT(min, uchar, ushort, 255,)
+__SIMPIPE_SAT(clamp, uchar, int, 0, 255)
+__SIMPIPE_SAT(min, uchar, uint, 255U,)
+__SIMPIPE_SAT(clamp, uchar, long, 0L, 255L)
+__SIMPIPE_SAT(min, uchar, ulong, 255UL,)
+__SIMPIPE_SAT_ID(short, char)
+__SIMPIPE_SAT_ID(short, uchar)
+__SIMPIPE_SAT_ID(short, short)
+__SIMPIPE_SAT(min, short, ushort, 32767,)
+__SIMPIPE_SAT(clamp, short, int, -32768, 32767)
+__SIMPIPE_SAT(min, short, uint, 32767U,)
+__SIMPIPE_SAT(clamp, short, long, -32768L, 32767L)
+__SIMPIPE_SAT(min, short, ulong, 32767UL,)
+__SIMPIPE_SAT(max, ushort, char, 0,)
+__SIMPIPE_SAT_ID(ushort, uchar)
+__SIMPIPE_SAT(max, ushort, short, 0,)
+__SIMPIPE_SAT_ID(ushort, ushort)
+__SIMPIPE_SAT(clamp, ushort, int, 0, 65535)
+__SIMPIPE_SAT(min, ushort, uint, 65535U,)
+__SIMPIPE_SAT(clamp, ushort, long, 0L, 65535L)
+__SIMPIPE_SAT(min, ushort, ulong, 65535UL,)
+__SIMPIPE_SAT_ID(int, char)
+__SIMPIPE_SAT_ID(int, uchar)
+__SIMPIPE_SAT_ID(int, short)
+__SIMPIPE_SAT_ID(int, ushort)
+__SIMPIPE_SAT_ID(int, int)
+__SIMPIPE_SAT(min, int, uint, 2147483647U,)
+__SIMPIPE_SAT(clamp, int, long, (-2147483647 - 1), 2147483647L)
+__SIMPIPE_SAT(min, int, ulong, 2147483647UL,)
+__SIMPIPE_SAT(max, uint, char, 0,)
+__SIMPIPE_SAT_ID(uint, uchar)
+__SIMPIPE_SAT(max, uint, short, 0,)
+__SIMPIPE_SAT_ID(uint, ushort)
+__SIMPIPE_SAT(max, uint, int, 0,)
+__SIMPIPE_SAT_ID(uint, uint)
+__SIMPIPE_SAT(clamp, uint, long, 0L, 4294967295L)
+__SIMPIPE_SAT(min, uint, ulong, 4294967295UL,)
+__SIMPIPE_SAT_ID(long, char)
+__SIMPIPE_SAT_ID(long, uchar)
+__SIMPIPE_SAT_ID(long, short)
+__SIMPIPE_SAT_ID(long, ushort)
+__SIMPIPE_SAT_ID(long, int)
+__SIMPIPE_SAT_ID(long, uint)
+__SIMPIPE_SAT_ID(long, long)
+__SIMPIPE_SAT(min, long, ulong, 9223372036854775807UL,)
+__SIMPIPE_SAT(max, ulong, char, 0,)
+__SIMPIPE_SAT_ID(ulong, uchar)
+__SIMPIPE_SAT(max, ulong, short, 0,)
+__SIMPIPE_SAT_ID(ulong, ushort)
+__SIMPIPE_SAT(max, ulong, int, 0,)
+__SIMPIPE_SAT_ID(ulong, uint)
+__SIMPIPE_SAT(max, ulong, long, 0L,)
+__SIMPIPE_SAT_ID(ulong, ulong)
+#undef __SIMPIPE_SAT
+#undef __SIMPIPE_SAT_min
+#undef __SIMPIPE_SAT_max
+#undef __SIMPIPE_SAT_clamp
+#undef __SIMPIPE_SAT_FLOAT
+#undef __SIMPIPE_SAT_ID
+#undef __SIMPIPE_SAT_ALL
+#undef __SIMPIPE_SAT_V
+#undef __SIMPIPE_SAT_F
+#endif
 #endif

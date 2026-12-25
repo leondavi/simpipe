@@ -325,3 +325,76 @@ fn plan_errors() {
     g.run_plan(&plan).unwrap();
     assert_eq!(g.read_u32s(a, 1), [u32::from_le_bytes([1, 2, 3, 4])]);
 }
+
+/// A plan whose launch the device can never run (a `grid.sync` kernel:
+/// streams have no cooperative launch; a WG that does not fit on a CU) is
+/// refused before anything runs: the upload queued ahead of it never
+/// happens. (Such a launch used to fail only when it started.)
+#[test]
+fn plans_with_launches_that_can_never_run_are_refused_up_front() {
+    for (src, want) in [
+        (".kernel gs\nld.param r0, [0]\ngrid.sync\nst.global.u32 [r0], r0\n", "grid.sync"),
+        (".kernel big\n.shared 1000000\nld.param r0, [0]\nst.global.u32 [r0], r0\n", "does not fit on a CU"),
+    ] {
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let k = Gpu::assemble(src).unwrap();
+        let a = g.alloc(64);
+        let mut plan = Plan::new();
+        plan.upload(0, a, &[7u8; 64]);
+        plan.launch(0, &k, [1, 1, 1], [32, 1, 1], &[a as u32]);
+        let e = g.run_plan(&plan).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+        assert_eq!(g.read_u32s(a, 16), vec![0; 16], "nothing ran: {e}");
+    }
+}
+
+/// An older kernel holds three of the four CUs for a long time; a younger
+/// one with 16 WGs gets the fourth. Its share is computed over the CUs it
+/// may use, so it fills that CU up to the occupancy limit and runs as fast
+/// as alone on a one-CU GPU. (Shares counted the CUs the older kernel held,
+/// so the free CU took at most 16 / 4 WGs at a time: 1.2x as long.)
+#[test]
+fn a_younger_kernel_fills_the_cus_older_kernels_leave_free() {
+    let src = ".kernel work
+        ld.param r0, [0]
+        ld.param r1, [1]
+        mov r2, %ctaid.x
+        mov r3, %ntid.x
+        mov r4, %tid.x
+        mad.lo.u32 r5, r2, r3, r4
+        mov r6, 0
+        mov r7, r5
+    L:
+        setp.ge.u32 p0, r6, r1
+        @p0 bra D
+        mad.lo.u32 r7, r7, 3, 1
+        add r6, r6, 1
+        bra L
+    D:
+        shl r8, r5, 2
+        add r8, r8, r0
+        st.global.u32 [r8], r7";
+    let k = Gpu::assemble(src).unwrap();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    assert_eq!(g.cfg.num_sms, 4);
+    let (a, b) = (g.alloc(4 * 4096), g.alloc(4 * 4096));
+    let mut plan = Plan::new();
+    plan.launch(0, &k, [3, 1, 1], [64, 1, 1], &[a as u32, 3000]);
+    plan.launch(1, &k, [16, 1, 1], [64, 1, 1], &[b as u32, 200]);
+    let r = g.run_plan(&plan).unwrap();
+    let (old, young) = (&r.kernels[0], &r.kernels[1]);
+    assert!(young.cycles < old.cycles, "the younger kernel ends first");
+    assert_eq!(young.sm_warp_insts.iter().filter(|&&n| n > 0).count(), 1, "{:?}", young.sm_warp_insts);
+    let mut c = config::preset("edu-small").unwrap();
+    c.num_sms = 1;
+    let mut one = Gpu::new(c).unwrap();
+    let b1 = one.alloc(4 * 4096);
+    let alone = one.launch(&k, [16, 1, 1], [64, 1, 1], &[b1 as u32, 200]).unwrap();
+    assert!(young.blocks_per_sm >= 8);
+    assert!(
+        (young.cycles as f64) < 1.02 * alone.cycles as f64,
+        "younger kernel {} cycles, alone on one CU {}",
+        young.cycles,
+        alone.cycles
+    );
+}
