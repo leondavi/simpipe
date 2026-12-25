@@ -504,8 +504,7 @@ impl Simulation {
                     // Fast-forward to the first ROI-begin marker.
                     let mut buf = Vec::new();
                     while fe.roi_events().iter().all(|e| !e.1) {
-                        buf.clear();
-                        if !fe.step(&mut buf)? {
+                        if !fe.step_untimed(&mut buf)? {
                             break;
                         }
                     }

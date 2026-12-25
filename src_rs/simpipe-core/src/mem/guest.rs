@@ -35,6 +35,11 @@ pub const PAGE_BITS: u32 = 12;
 pub const PAGE_SIZE: usize = 1 << PAGE_BITS;
 const PAGE_MASK: u64 = (PAGE_SIZE as u64) - 1;
 const TLB_ENTRIES: usize = 64;
+/// Set on every valid TLB tag while the memory is in speculative mode, so
+/// that the fast paths of the plain accessors (which compare the tag with
+/// the bare page number) miss and the accesses take the path that applies
+/// the store overlay. Page numbers are below 2^52, so the bit is free.
+const SPEC_TAG: u64 = 1 << 63;
 
 /// Fast multiplicative hasher for page numbers (keys are already well spread).
 #[derive(Default, Clone, Copy)]
@@ -174,7 +179,32 @@ impl GuestMemory {
     /// not allocated faults ([`MemFault::Speculative`]) instead.
     pub fn spec_begin(&mut self) {
         debug_assert!(self.spec.is_none(), "nested speculation");
-        self.spec = Some(Box::default());
+        self.set_spec(Some(Box::default()));
+    }
+
+    /// Enter (`Some`) or leave (`None`) speculative mode, keeping the TLB
+    /// tags in step: in speculative mode every valid tag carries
+    /// [`SPEC_TAG`], outside it none does.
+    #[inline]
+    fn set_spec(&mut self, sp: Option<Box<SpecStores>>) {
+        if sp.is_some() != self.spec.is_some() {
+            for t in self.tlb_tag.iter_mut() {
+                if *t != u64::MAX {
+                    *t ^= SPEC_TAG;
+                }
+            }
+        }
+        self.spec = sp;
+    }
+
+    /// The tag a TLB entry for `vpn` carries in the current mode.
+    #[inline(always)]
+    fn tlb_key(&self, vpn: u64) -> u64 {
+        if self.spec.is_some() {
+            vpn | SPEC_TAG
+        } else {
+            vpn
+        }
     }
 
     /// Leave speculative mode and drop the overlay. Calls `written` with the
@@ -182,7 +212,7 @@ impl GuestMemory {
     /// may hold instructions decoded from them), and drops any fault the
     /// speculative accesses recorded.
     pub fn spec_end(&mut self, mut written: impl FnMut(u64, u64)) {
-        let Some(sp) = self.spec.take() else { return };
+        let Some(sp) = self.spec_take() else { return };
         for &(addr, _, len) in &sp.stores {
             written(addr, len as u64);
         }
@@ -199,13 +229,21 @@ impl GuestMemory {
     /// without dropping it), so that it can follow its thread while other
     /// threads use the memory; [`GuestMemory::spec_put`] puts it back.
     pub fn spec_take(&mut self) -> Option<Box<SpecStores>> {
-        self.spec.take()
+        let sp = self.spec.take();
+        if sp.is_some() {
+            for t in self.tlb_tag.iter_mut() {
+                if *t != u64::MAX {
+                    *t ^= SPEC_TAG;
+                }
+            }
+        }
+        sp
     }
 
     /// Re-enter speculative mode with an overlay from
     /// [`GuestMemory::spec_take`] (`None`: leave it).
     pub fn spec_put(&mut self, sp: Option<Box<SpecStores>>) {
-        self.spec = sp;
+        self.set_spec(sp);
     }
 
     /// A speculative write: recorded in the overlay if every page it touches
@@ -419,7 +457,7 @@ impl GuestMemory {
                 self.store[i].fill(0);
                 self.free.push(i);
                 let slot = (vpn as usize) & (TLB_ENTRIES - 1);
-                if self.tlb_tag[slot] == vpn {
+                if self.tlb_tag[slot] & !SPEC_TAG == vpn {
                     self.tlb_tag[slot] = u64::MAX;
                 }
             }
@@ -429,13 +467,28 @@ impl GuestMemory {
     #[inline(always)]
     fn lookup(&mut self, vpn: u64) -> Option<usize> {
         let slot = (vpn as usize) & (TLB_ENTRIES - 1);
-        if self.tlb_tag[slot] == vpn {
+        let key = self.tlb_key(vpn);
+        if self.tlb_tag[slot] == key {
             return Some(self.tlb_idx[slot]);
         }
         let idx = *self.pages.get(&vpn)?;
-        self.tlb_tag[slot] = vpn;
+        self.tlb_tag[slot] = key;
         self.tlb_idx[slot] = idx;
         Some(idx)
+    }
+
+    /// The page of `addr` when an `n`-byte access there stays inside the page
+    /// and hits the TLB outside speculative mode: the fast path of the
+    /// accessors. `None` sends the access down the general path.
+    #[inline(always)]
+    fn tlb_hit(&self, addr: u64, n: usize) -> Option<usize> {
+        let vpn = addr >> PAGE_BITS;
+        let slot = (vpn as usize) & (TLB_ENTRIES - 1);
+        if (addr & PAGE_MASK) as usize + n <= PAGE_SIZE && self.tlb_tag[slot] == vpn {
+            Some(self.tlb_idx[slot])
+        } else {
+            None
+        }
     }
 
     /// The page holding `addr`, allocated for a write if needed.
@@ -469,7 +522,7 @@ impl GuestMemory {
         };
         self.pages.insert(vpn, idx);
         let slot = (vpn as usize) & (TLB_ENTRIES - 1);
-        self.tlb_tag[slot] = vpn;
+        self.tlb_tag[slot] = self.tlb_key(vpn);
         self.tlb_idx[slot] = idx;
         idx
     }
@@ -556,6 +609,19 @@ impl GuestMemory {
 
     #[inline(always)]
     fn read_n<const N: usize>(&mut self, addr: u64) -> [u8; N] {
+        let mut buf = [0u8; N];
+        if let Some(i) = self.tlb_hit(addr, N) {
+            let off = (addr & PAGE_MASK) as usize;
+            buf.copy_from_slice(&self.store[i][off..off + N]);
+            return buf;
+        }
+        self.read_n_slow(addr)
+    }
+
+    /// [`GuestMemory::read_n`] off its fast path: a TLB miss, an access
+    /// crossing a page, or speculative mode.
+    #[inline(never)]
+    fn read_n_slow<const N: usize>(&mut self, addr: u64) -> [u8; N] {
         let off = (addr & PAGE_MASK) as usize;
         let mut buf = [0u8; N];
         if off + N <= PAGE_SIZE {
@@ -576,6 +642,17 @@ impl GuestMemory {
 
     #[inline(always)]
     fn write_n<const N: usize>(&mut self, addr: u64, v: [u8; N]) {
+        if let Some(i) = self.tlb_hit(addr, N) {
+            let off = (addr & PAGE_MASK) as usize;
+            self.store[i][off..off + N].copy_from_slice(&v);
+            return;
+        }
+        self.write_n_slow(addr, v)
+    }
+
+    /// [`GuestMemory::write_n`] off its fast path.
+    #[inline(never)]
+    fn write_n_slow<const N: usize>(&mut self, addr: u64, v: [u8; N]) {
         let off = (addr & PAGE_MASK) as usize;
         if self.spec.is_some() {
             return self.spec_write(addr, &v);
@@ -807,5 +884,47 @@ mod tests {
         m.unmap_range(0, 1 << 47);
         assert_eq!(m.num_pages(), 0);
         assert_eq!(m.read_u8(0x10_3800), 0);
+    }
+    /// The accessors' fast path compares TLB tags with bare page numbers;
+    /// speculative mode marks every tag so that it misses and the store
+    /// overlay applies, and leaving it (or taking the overlay out) clears
+    /// the marks so the fast path hits again.
+    #[test]
+    fn speculative_mode_bypasses_the_tlb_fast_path() {
+        let mut m = GuestMemory::new();
+        m.write_u64(0x4000, 0x1111);
+        m.write_u64(0x5000, 0x2222);
+        assert_eq!(m.read_u64(0x4000), 0x1111); // TLB filled
+        let tags = |m: &GuestMemory| m.tlb_tag.iter().copied().filter(|&t| t != u64::MAX).collect::<Vec<_>>();
+        assert_eq!(tags(&m), vec![4, 5]);
+        m.spec_begin();
+        assert_eq!(tags(&m), vec![4 | SPEC_TAG, 5 | SPEC_TAG]);
+        m.write_u64(0x4000, 0x3333);
+        m.write_u32(0x5004, 0x4444);
+        assert_eq!(m.read_u64(0x4000), 0x3333, "the overlay wins over a cached page");
+        assert_eq!(m.read_u64(0x5000), 0x4444_0000_2222);
+        assert_eq!(m.peek_u8(0x4000), 0x11, "the memory itself is unchanged");
+        // A page first touched on the wrong path is cached in speculative form.
+        m.write_u8(0x6000, 9);
+        assert!(m.has_fault(), "a wrong-path write to a new page faults");
+        m.take_fault();
+        assert_eq!(m.read_u8(0x6000), 0);
+        // The overlay follows its thread out and back in.
+        let sp = m.spec_take();
+        assert!(!m.in_spec() && tags(&m).iter().all(|&t| t & SPEC_TAG == 0));
+        assert_eq!(m.read_u64(0x4000), 0x1111);
+        m.write_u64(0x5008, 0x5555); // another thread's real store
+        m.spec_put(sp);
+        assert!(tags(&m).iter().all(|&t| t & SPEC_TAG != 0));
+        assert_eq!(m.read_u64(0x4000), 0x3333);
+        assert_eq!(m.read_u64(0x5008), 0x5555);
+        // Unmapping drops a speculative-form entry too.
+        m.unmap_range(0x5000, PAGE_SIZE as u64);
+        assert!(!tags(&m).contains(&(5 | SPEC_TAG)));
+        m.spec_end(|_, _| {});
+        assert!(tags(&m).iter().all(|&t| t & SPEC_TAG == 0));
+        assert_eq!((m.read_u64(0x4000), m.read_u64(0x5000)), (0x1111, 0));
+        m.write_u64(0x4000, 0x6666);
+        assert_eq!(m.peek_u8(0x4000), 0x66, "writes reach the memory again");
     }
 }

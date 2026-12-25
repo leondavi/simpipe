@@ -325,8 +325,7 @@ pub fn take_checkpoints(
         let target = target.unwrap_or(u64::MAX);
         let mut ended = false;
         while fe.instret() < target {
-            buf.clear();
-            if !fe.step(&mut buf)? {
+            if !fe.step_untimed(&mut buf)? {
                 ended = true;
                 break;
             }

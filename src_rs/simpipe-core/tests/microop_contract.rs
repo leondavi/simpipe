@@ -365,3 +365,49 @@ fn gem5_trace_replay_honours_the_microop_contract() {
         assert!(rep.first.is_empty(), "{file}");
     }
 }
+
+/// `step_untimed` (the micro-op-free step of untimed runs) executes exactly
+/// what `step` does: two copies of each program, one stepped each way, stay
+/// in lockstep (PC, retired count, exit, errors) and end with the same
+/// registers and output.
+#[test]
+fn untimed_steps_execute_exactly_as_timed_steps() {
+    let data = |names: &[&str]| -> Vec<(String, Program)> {
+        names
+            .iter()
+            .map(|n| (n.to_string(), Program::from_file(&format!("{ROOT}src_rs/simpipe-core/tests/data/{n}")).unwrap()))
+            .collect()
+    };
+    let mut progs = programs("riscv");
+    progs.extend(programs("x86"));
+    progs.extend(asm_programs());
+    progs.extend(data(&[
+        "rvv_kernels.riscv64",
+        "rvv_half.riscv64",
+        "bitmanip.riscv64",
+        "x87_libc.x86_64",
+        "vfs.x86_64",
+    ]));
+    let mut checked = 0u64;
+    for (name, prog) in progs {
+        let args = ["bench".to_string()];
+        let (mut a, _) = prog.frontend(&args, &[], false).unwrap();
+        let (mut b, _) = prog.frontend(&args, &[], false).unwrap();
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        for _ in 0..BUDGET {
+            out.clear();
+            let ra = a.step(&mut out).map_err(|e| e.to_string());
+            let rb = b.step_untimed(&mut scratch).map_err(|e| e.to_string());
+            assert_eq!(ra, rb, "{name}: step results differ at pc {:#x}", a.pc());
+            assert_eq!((a.pc(), a.instret(), a.exit_code()), (b.pc(), b.instret(), b.exit_code()), "{name}");
+            checked += 1;
+            if ra != Ok(true) {
+                break;
+            }
+        }
+        let regs = |fe: &dyn Frontend| fe.regs().into_iter().map(|r| (r.name, r.value)).collect::<Vec<_>>();
+        assert_eq!(regs(a.as_ref()), regs(b.as_ref()), "{name}: registers");
+        assert_eq!(a.output(), b.output(), "{name}: output");
+    }
+    eprintln!("{checked} instructions compared");
+}
