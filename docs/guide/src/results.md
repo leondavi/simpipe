@@ -190,6 +190,13 @@ An MSHR (miss-status holding register) tracks one outstanding miss. When another
 
 The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 7.8 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
 
+A miss takes its MSHR at the first cycle, from the cycle it reaches the cache on, at which fewer than `mshrs` entries are live. An entry is live from its allocation until its data arrives. When every MSHR is held, the miss waits until enough of them free (`mshr_stall_cycles` counts the wait of demand misses), however many misses are queued ahead of it. The timing models do not simulate requests in time order, so an entry can be booked ahead of the cycle being simulated. A miss is resolved at its allocation cycle: one that reaches the cache earlier but is simulated after such bookings takes an MSHR that is free at its own cycle, and its fetch may still be in flight when the later bookings allocate. Two statistics in the JSON cache statistics show how often that happens:
+
+- `mshr_peak_live` is the most entries live at once.
+- `mshr_overruns` counts the misses that made more than `mshrs` entries live at some cycle.
+
+With requests in time order the peak never exceeds `mshrs`.
+
 ### Prefetch accuracy and timeliness
 
 ```output
@@ -298,7 +305,7 @@ cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
 occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 ```
 

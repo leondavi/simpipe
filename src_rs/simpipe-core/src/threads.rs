@@ -1653,55 +1653,63 @@ impl Process {
             tt.take_woken();
             tt.threads[t].ret.take()
         };
-        let mut fe = self.fes[t].take().expect("thread frontend");
+        let sys0 = self.env.syscall_count;
+        let start = out.len();
+        // The thread's frontend stays in its slot (the other threads'
+        // frontends are not touched while it executes).
+        let Process { fes, mem, env, .. } = self;
+        let fe = fes[t].as_mut().expect("thread frontend");
         if let Some(v) = ret {
             fe.set_syscall_return(v);
         }
         let n0 = fe.instret();
-        let sys0 = self.env.syscall_count;
-        self.swap(&mut fe);
-        let start = out.len();
-        let r = fe.step(out);
-        self.swap(&mut fe);
-        self.clock_insts += fe.instret().saturating_sub(n0);
-        let more = match r {
-            Ok(more) => more,
-            Err(e) => {
-                self.fes[t] = Some(fe);
-                return Err(e);
-            }
+        let r = {
+            let parts = fe.thread_parts().expect("thread frontend");
+            std::mem::swap(parts.mem, mem);
+            std::mem::swap(parts.env, env);
+            let r = fe.step(out);
+            let parts = fe.thread_parts().expect("thread frontend");
+            std::mem::swap(parts.mem, mem);
+            std::mem::swap(parts.env, env);
+            r
         };
-        if !more || fe.exit_code().is_some() {
+        let n1 = fe.instret();
+        self.clock_insts += n1.saturating_sub(n0);
+        let more = r?;
+        let fe = self.fes[t].as_mut().expect("thread frontend");
+        let exit = fe.exit_code();
+        if !more || exit.is_some() {
             // exit_group, a fatal signal, ebreak or tohost: the process ends.
-            self.exit = Some(fe.exit_code().unwrap_or(0));
-            self.fes[t] = Some(fe);
+            self.exit = Some(exit.unwrap_or(0));
             if out.len() > start {
                 self.table().count(c, t);
                 return Ok(StepResult::Executed);
             }
             return Ok(StepResult::Ended);
         }
+        let (suppressed, resv) = (fe.store_suppressed(), fe.reservation());
         // Stores break the other threads' reservations (a failed
         // store-conditional writes nothing).
-        if !fe.store_suppressed() {
+        if !suppressed {
             for u in &out[start..] {
                 if let (true, Some(m)) = (u.is_store(), u.mem) {
                     self.break_reservations(t, m.addr, m.size);
                 }
             }
         }
-        self.set_resv(t, fe.reservation());
+        self.set_resv(t, resv);
         if let Some(s) = self.table().spawn.take() {
+            let isa = self.isa;
+            let fe = self.fes[t].as_mut().expect("thread frontend");
             let child = fe
                 .spawn_thread(s.stack, s.tls)
-                .ok_or_else(|| SimError::Other(format!("{} frontends cannot create threads", self.isa.name())))?;
+                .ok_or_else(|| SimError::Other(format!("{} frontends cannot create threads", isa.name())))?;
             if self.fes.len() <= s.thread {
                 self.fes.resize_with(s.thread + 1, || None);
                 self.resv.resize(s.thread + 1, None);
             }
             self.fes[s.thread] = Some(child);
         }
-        self.fes[t] = Some(fe);
         // Operating-system time of the system call (timing runs).
         if self.env.syscall_count != sys0 {
             let tt = self.table();

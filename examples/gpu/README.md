@@ -564,19 +564,26 @@ Waiting at a convergence barrier must not block an SG forever. In an
 intra-SG spin lock, the lane holding the lock waits at the barrier while
 the other lanes spin, waiting for the lock. Under SIMT that kernel never
 finishes: the spinning lanes are on top of the stack, so the holder never
-runs again (set `max_cycles` to stop such a launch). Under ITS, when the running lanes take
-`its.yield_backedges` backward branches (default 2) while other lanes wait,
-with no lane arriving at a convergence barrier in between, the waiting
-lanes are released to continue on their own (a *yield*, counted in
-`its_yields`). The lock holder then leaves the critical section and the
-lock passes on: it waits for at most `yield_backedges` iterations of the
-spinning lanes, whatever their loop costs. A loop whose lanes leave at
-different iterations is not a spin: each lane that leaves arrives at the
-barrier and starts the count again, so the loop reconverges at its exit as
-long as some lane leaves at least every `yield_backedges` iterations. The
-price of a yield is that the lanes released no longer reconverge at that
-barrier; a lower setting makes spin locks faster and loops with sparse,
-divergent trip counts less efficient.
+runs again (set `max_cycles` to stop such a launch). Under ITS, the
+waiting lanes are released to continue on their own (a *yield*, counted in
+`its_yields`) when the running lanes spin: they take
+`its.yield_backedges` backward branches (default 2) of a loop that reads
+memory (`ld.global`, `ld.shared` or an atomic) with their registers and
+predicates unchanged from one iteration to the next, while other lanes wait
+and no lane arrives at a convergence barrier in between. The lock holder
+then leaves the critical section and the lock passes on: it waits for at
+most `yield_backedges` iterations of the spinning lanes, whatever their
+loop costs. A spin whose registers change (one that counts its attempts)
+is released after 32 times as many back edges.
+
+Ordinary loops never yield. Running lanes can only wait for the waiting
+ones through memory, so a loop that computes in registers ends on its own;
+a loop that reads memory and whose lanes leave at different iterations
+changes its registers every iteration, and each lane that leaves arrives at
+the barrier and starts the count again. Such loops reconverge at their exit
+as under SIMT, issuing the same SG instructions, unless lanes leave more
+than `32 x yield_backedges` iterations apart. The price of a yield is that
+the lanes released no longer reconverge at that barrier.
 
 SG collectives (`shfl`, `vote`, `sgreduce`, `sgscan`) wait for the SG
 under ITS as they do under MIMD: lanes that reach one issue it only once

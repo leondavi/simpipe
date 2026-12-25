@@ -160,7 +160,7 @@ cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
 occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
@@ -232,7 +232,7 @@ cycles 2470  SG-insts 10928  IPC 4.424  SIMD eff 96.0%
 occupancy achieved 69.8% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 128/0  transactions 512/0  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 1
-L2 write-back at end: 1 lines in 122 cycles (not in the cycle count)
+L2 write-back at end: 1 lines in 98 cycles (not in the cycle count)
 barriers 144  arrival skew mean 68.8 max 462  SG wait 42573 cycles  release latency 0  fence drain 0
 issue slots: issued 55.3% scoreboard 14.2% memory 8.3% pipeline 4.5% mem_throttle 0.0% barrier 4.9% idle 11.0% drained 1.8%
 
@@ -275,7 +275,7 @@ cycles 2935  SG-insts 1990  IPC 0.678  SIMD eff 98.1%
 occupancy achieved 24.4% / theoretical 100.0% (limited by SGs, 8 WGs/CU)
 global ld/st 158/9  transactions 626/9  coalescing 98.8%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 1.3%  DRAM reads 625 writes 2
-L2 write-back at end: 2 lines in 122 cycles (not in the cycle count)
+L2 write-back at end: 2 lines in 98 cycles (not in the cycle count)
 issue slots: issued 8.5% scoreboard 9.2% memory 47.6% pipeline 2.2% mem_throttle 0.0% barrier 15.2% idle 7.4% drained 10.0%
 
 buffer 0 (u32[5000]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -343,7 +343,7 @@ cycles 423  SG-insts 120  IPC 0.284  SIMD eff 71.7%
 occupancy achieved 6.2% / theoretical 50.0% (limited by WGs, 8 WGs/CU)
 global ld/st 0/4  transactions 0/16  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 0 writes 16
-L2 write-back at end: 16 lines in 150 cycles (not in the cycle count)
+L2 write-back at end: 16 lines in 126 cycles (not in the cycle count)
 issue slots: issued 3.5% scoreboard 7.0% memory 14.1% pipeline 1.7% mem_throttle 0.0% barrier 0.0% idle 47.5% drained 26.2%
 
 buffer 0 (u32[128]): [40, 24, 40, 24, 40, 24, 40, 24, ...]</code></pre></div>
@@ -444,7 +444,7 @@ cycles 2031  SG-insts 1088  IPC 0.536  SIMD eff 100.0%
 occupancy achieved 12.4% / theoretical 25.0% (limited by WGs, 8 WGs/CU)
 global ld/st 128/32  transactions 2048/1024  coalescing 83.3%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 22.2%  DRAM reads 512 writes 512
-L2 write-back at end: 512 lines in 396 cycles (not in the cycle count)
+L2 write-back at end: 512 lines in 372 cycles (not in the cycle count)
 issue slots: issued 6.7% scoreboard 4.3% memory 68.3% pipeline 9.6% mem_throttle 0.0% barrier 0.0% idle 9.9% drained 1.3%
 
 buffer 0 (u32[2048]): [1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, ...]
@@ -461,7 +461,7 @@ buffer 2 (f32[4096]): [64, 64, 64, 64, 64, 64, 64, 64, ...]</code></pre></div>
     --buffer u32:2048:1006648320 --buffer u32:2048:1006648320 --buffer f32:4096:zero --scalar 64 --profile 4</code></pre></div>
 <div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>operations: fp32 0  fp16 0  bf16 0  int8 0  matrix fp16 524288  matrix int8 0  (sfu 0)
 bytes: local 0  L1 65536  L2 73728  DRAM 32768
-roofline: matrix_fp16 302.4 GOP/s of 2867.2 peak (216.02 op/cycle of 2048); DRAM 18.9 GB/s of 89.6; intensity 16.000 op/B (ridge 32.00): memory bound, 21.1% of attainable
+roofline: matrix_fp16 305.5 GOP/s of 2867.2 peak (218.18 op/cycle of 2048); DRAM 19.1 GB/s of 89.6; intensity 16.000 op/B (ridge 32.00): memory bound, 21.3% of attainable
   pc  line instruction                            slots% SG-insts  lanes   scorebd    memory  pipeline  throttle   barrier sectors  bankc
   32    52 tmac.m16n16k16.f32.f16 {r16..r23}, {r~  69.1%       64   32.0         0      9912         0         0         0       0      0
   43    64 exit                                     8.3%       16   32.0         0      1184         0         0         0       0      0
@@ -502,10 +502,10 @@ occupancy achieved 87.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 1024/512  transactions 4096/2048  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 4096 writes 2048
 L2 slices 4  accesses per slice 1536..1536  port stalls 0  crossbar contention 13265
-L2 write-back at end: 2048 lines in 1164 cycles (not in the cycle count)
+L2 write-back at end: 2048 lines in 1140 cycles (not in the cycle count)
 issue slots: issued 35.8% scoreboard 9.1% memory 27.4% pipeline 14.2% mem_throttle 5.5% barrier 0.0% idle 6.1% drained 1.8%</code></pre></div>
 <p>The <code>L2 slices</code> line shows the accesses spread evenly (1,536 per slice) and 13,265 cycles in which packets waited for a busy crossbar port. The kernel takes 3,392 cycles, against 3,258 with the default ideal L2.</p>
-<ul><li><code>l2_slices = N</code> makes N address-interleaved slices. Consecutive <code>xbar.interleave_bytes</code> (256) bytes belong to one slice, the next 256 to the next slice, and so on. <code>l2.size_kb</code>, <code>l2.ports</code> and <code>l2.mshrs</code> stay totals: each slice gets a share and has its own ports and miss registers.</li><li><code>xbar</code> is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves <code>port_bytes</code> per cycle (0 = unlimited), and a packet takes <code>latency</code> cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network; an atomic sends the control word plus its lanes' operands and gets their old values back (<code>red</code>, which returns nothing, gets an 8-byte acknowledgement).</li></ul>
+<ul><li>The L1s and the L2 (each slice) cap their outstanding misses at <code>l1.mshrs</code> and <code>l2.mshrs</code>: a miss allocates at the first cycle at which fewer entries are live and otherwise waits, however many requests of a burst are queued ahead of it (<code>mshr_stall_cycles</code>). <code>LaunchStats.l1</code> and <code>LaunchStats.l2</code> report <code>mshr_peak_live</code>, the most entries live at once (the largest over the CUs or slices), and <code>mshr_overruns</code>, the misses that exceeded the limit because they were resolved after misses booked ahead of their cycle (<a href="results.html#mshr-merges">MSHR merges</a> explains the rule).</li><li><code>l2_slices = N</code> makes N address-interleaved slices. Consecutive <code>xbar.interleave_bytes</code> (256) bytes belong to one slice, the next 256 to the next slice, and so on. <code>l2.size_kb</code>, <code>l2.ports</code> and <code>l2.mshrs</code> stay totals: each slice gets a share and has its own ports and miss registers.</li><li><code>xbar</code> is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves <code>port_bytes</code> per cycle (0 = unlimited), and a packet takes <code>latency</code> cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network; an atomic sends the control word plus its lanes' operands and gets their old values back (<code>red</code>, which returns nothing, gets an 8-byte acknowledgement).</li></ul>
 <p><code>LaunchStats.l2_slices</code> and <code>LaunchStats.xbar</code> hold the details. Three experiments to try:</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Experiment</th><th scope="col">What you see</th></tr></thead><tbody><tr><td data-label="Experiment">Spread accesses: consecutive SGs touch consecutive 256-byte chunks</td><td data-label="What you see">Every slice does a quarter of the work; bandwidth grows with the number of slices</td></tr><tr><td data-label="Experiment">A hot spot: a stride of <code>slices x 256</code> bytes between SGs</td><td data-label="What you see">Every access lands in slice 0: its ports are the bottleneck and the kernel slows down by up to the number of slices</td></tr><tr><td data-label="Experiment">A narrow crossbar: <code>port_bytes = 16</code></td><td data-label="What you see">A CU needs two cycles per 32-byte sector; streaming kernels become crossbar-bound (<code>xbar.contention_cycles</code>)</td></tr></tbody></table></div>
 <p>The presets keep one slice and an ideal crossbar, so their results do not change unless you ask for slices.</p>
@@ -568,22 +568,22 @@ args = [4096, 2.0, <span class="s">&quot;x&quot;</span>, <span class="s">&quot;y
 stream = 1
 download = <span class="s">&quot;y&quot;</span></code></pre></div>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe gpu --plan overlap.toml</code></pre></div>
-<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>plan: 8 commands, 11604 cycles
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>plan: 8 commands, 11612 cycles
   [  0] stream 0  upload   0x10000000 (16384 B)              0 .. 2838       (2838 cycles, 16384 bytes)
   [  1] stream 0  upload   0x10004100 (16384 B)           2838 .. 5714       (2876 cycles, 16384 bytes)
-  [  2] stream 0  launch   vector_add                     5714 .. 7328       (1614 cycles)
-  [  3] stream 0  download 0x10008200 (16384 B)           7328 .. 10166      (2838 cycles, 16384 bytes)
+  [  2] stream 0  launch   vector_add                     5714 .. 7336       (1622 cycles)
+  [  3] stream 0  download 0x10008200 (16384 B)           7336 .. 10174      (2838 cycles, 16384 bytes)
   [  4] stream 1  upload   0x1000c300 (16384 B)              0 .. 4276       (4276 cycles, 16384 bytes)
   [  5] stream 1  upload   0x10010400 (16384 B)           4276 .. 7152       (2876 cycles, 16384 bytes)
-  [  6] stream 1  launch   saxpy                          7152 .. 8731       (1579 cycles)
-  [  7] stream 1  download 0x10010400 (16384 B)           8731 .. 11604      (2873 cycles, 16384 bytes)
+  [  6] stream 1  launch   saxpy                          7152 .. 8739       (1587 cycles)
+  [  7] stream 1  download 0x10010400 (16384 B)           8739 .. 11612      (2873 cycles, 16384 bytes)
 host link: 4 uploads (65536 B), 2 downloads (32768 B)
-kernel vector_add: 1614 cycles, IPC 1.507, L2 hit 0.0%
-kernel saxpy: 1579 cycles, IPC 1.459, L2 hit 33.1%
+kernel vector_add: 1622 cycles, IPC 1.499, L2 hit 0.0%
+kernel saxpy: 1587 cycles, IPC 1.452, L2 hit 33.1%
 c (f32[4096]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 y (f32[4096]): [2.7674, 1.9382, 2.8727999, 2.1984, 1.2416, 1.7674, 2.4234, 1.5234001, ...]</code></pre></div>
-<p>Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but <code>vadd</code> runs while stream 1 is still uploading, and <code>saxpy</code> while stream 0 downloads. <code>--json FILE</code> writes the whole result, with the statistics of every kernel. A buffer's <code>init</code> is its host data (<code>zero</code>, <code>iota</code>, <code>ones</code>, <code>rand</code> with an optional <code>seed</code>, a number, or a list); device buffers start at zero until an <code>upload</code>. Launch arguments are buffer names, integers or floats.</p>
-<p>How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most <code>ceil(WGs / CUs)</code> of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.</p>
+<p>Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but <code>vadd</code> runs while stream 1 is still uploading, and <code>saxpy</code> while stream 0 downloads. <code>--json FILE</code> writes the whole result, with the statistics of every kernel. A buffer's <code>init</code> is its host data (<code>zero</code>, <code>iota</code>, <code>ones</code>, <code>rand</code> with an optional <code>seed</code>, a number, or a list); device buffers start at zero until an <code>upload</code>. Launch arguments are buffer names, integers or floats. A launch the GPU can never run (a WG that does not fit on a CU, too few arguments, or a kernel that uses <code>grid.sync</code>: streams have no cooperative launch) is refused before the plan starts.</p>
+<p>How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most <code>ceil(WGs / CUs)</code> of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Once one of its WGs has finished while older kernels still hold CUs, those CUs are taken to be held for good, and the shares go over the CUs left: a younger kernel that has only one free CU for a long time fills it up to the occupancy limit. Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.</p>
 <p>From Python:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy python snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> gpu
 

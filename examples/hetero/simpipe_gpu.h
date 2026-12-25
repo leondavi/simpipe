@@ -101,15 +101,21 @@ static inline int simpipe_gpu_launch1d(int stream, int k, uint32_t groups, uint3
 }
 
 /* 1 when everything queued on `stream` (-1: on every stream) has finished
- * (its downloads are then in host memory), 0 while work is pending. */
+ * (its downloads are then in host memory), 0 while work is pending. If a
+ * kernel on the stream failed while it ran (an out-of-bounds access, a
+ * deadlock), the query that finds the stream finished returns -EIO (-5)
+ * instead of 1, once; the stream then goes on with its next command. */
 static inline int simpipe_gpu_query(int stream) {
     return (int)simpipe_gpu_call(SIMPIPE_GPU_QUERY, stream, 0, 0, 0, 0);
 }
 
-/* Wait for `stream` (-1: every stream). The CPU polls while it waits. */
-static inline void simpipe_gpu_sync(int stream) {
-    while (simpipe_gpu_query(stream) == 0) {
+/* Wait for `stream` (-1: every stream). The CPU polls while it waits.
+ * Returns 0, or a negative errno: -EIO if a kernel on the stream failed. */
+static inline int simpipe_gpu_sync(int stream) {
+    int r;
+    while ((r = simpipe_gpu_query(stream)) == 0) {
     }
+    return r < 0 ? r : 0;
 }
 
 /* The current cycle of the clock the CPU and the GPU share. */

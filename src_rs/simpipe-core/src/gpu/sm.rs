@@ -475,6 +475,9 @@ struct Deps {
     unit: u8,
     /// 0 = none, 1 = membar (outstanding memory), 2 = exit (all registers too).
     drain: u8,
+    /// ITS: a backward branch whose loop reads memory, so its lanes may be
+    /// spinning on a value other lanes write (see `its::spin_loops`).
+    spin: bool,
 }
 
 const NO_UNIT: u8 = u8::MAX;
@@ -490,6 +493,7 @@ impl Deps {
             npreds: 0,
             unit: NO_UNIT,
             drain: 0,
+            spin: false,
         };
         for o in ins.srcs.iter().chain(std::iter::once(&ins.dst)) {
             if let Operand::Vec { base, n } = *o {
@@ -587,6 +591,49 @@ pub(crate) struct Engine<'a> {
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
+/// Check that the device of configuration `cfg` (the simulated one) can run
+/// kernel `k` with `nparams` parameters on `grid` x `block`, as a launch
+/// that is not cooperative (no `grid.sync`). Returns the occupancy (see
+/// [`occupancy`]).
+pub(crate) fn check_launch(
+    cfg: &GpuConfig,
+    k: &Kernel,
+    nparams: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+) -> SimResult<(u32, &'static str, u32)> {
+    if grid.contains(&0) || block.contains(&0) {
+        return Err(SimError::Config("grid and work-group (WG) dimensions must be >= 1".into()));
+    }
+    if (nparams as u32) < k.params_used || nparams > u32::MAX as usize {
+        return Err(SimError::Config(format!(
+            "kernel `{}` reads {} parameter(s) but {} were passed",
+            k.name, k.params_used, nparams
+        )));
+    }
+    // Three u32 factors can overflow a u64: saturate (anything that big is
+    // rejected below).
+    let prod = |d: [u32; 3]| (d[0] as u64).saturating_mul(d[1] as u64).saturating_mul(d[2] as u64);
+    let (tpb64, total64) = (prod(block), prod(grid));
+    if tpb64 > 4096 || total64 > u32::MAX as u64 {
+        return Err(SimError::Config("work-group (WG) too large (max 4096 threads) or grid too large".into()));
+    }
+    ext::check_kernel(cfg, k)?;
+    occupancy(cfg, k, tpb64 as u32)
+}
+
+/// The error of a launch of `k` that is not cooperative, if `k` uses
+/// `grid.sync`.
+pub(crate) fn needs_cooperative(k: &Kernel, how: &str) -> SimResult<()> {
+    match k.instrs.iter().find(|i| i.op == Opcode::GridSync) {
+        Some(ins) => Err(SimError::Config(format!(
+            "kernel `{}` uses grid.sync (line {}): launch it cooperatively ({how})",
+            k.name, ins.line
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> SimResult<(u32, &'static str, u32)> {
     let ws = cfg.warp_size;
     let wpb = threads_per_block.div_ceil(ws);
@@ -1043,27 +1090,8 @@ impl<'a> Engine<'a> {
             cfg.exec_model != ExecModel::Mimd || cfg.warp_size == 1,
             "a MIMD launch simulates `GpuConfig::effective()`"
         );
-        if grid.contains(&0) || block.contains(&0) {
-            return Err(SimError::Config("grid and work-group (WG) dimensions must be >= 1".into()));
-        }
-        if (params.len() as u32) < k.params_used {
-            return Err(SimError::Config(format!(
-                "kernel `{}` reads {} parameter(s) but {} were passed",
-                k.name,
-                k.params_used,
-                params.len()
-            )));
-        }
-        // Three u32 factors can overflow a u64: saturate (anything that big
-        // is rejected below).
-        let prod = |d: [u32; 3]| (d[0] as u64).saturating_mul(d[1] as u64).saturating_mul(d[2] as u64);
-        let (tpb64, total64) = (prod(block), prod(grid));
-        if tpb64 > 4096 || total64 > u32::MAX as u64 {
-            return Err(SimError::Config("work-group (WG) too large (max 4096 threads) or grid too large".into()));
-        }
-        let tpb = tpb64 as u32;
-        ext::check_kernel(cfg, k)?;
-        let (bps, limiter, regs_alloc) = occupancy(cfg, k, tpb)?;
+        let (bps, limiter, regs_alloc) = check_launch(cfg, k, params.len(), grid, block)?;
+        let tpb = block.iter().product::<u32>();
         let ws = cfg.warp_size as usize;
         let wpb = tpb.div_ceil(cfg.warp_size);
 
@@ -1135,7 +1163,12 @@ impl<'a> Engine<'a> {
             .to_string(),
             ..Default::default()
         };
-        let deps = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        let mut deps: Vec<Deps> = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        if cfg.exec_model == ExecModel::Its {
+            for (d, s) in deps.iter_mut().zip(its::spin_loops(&k.instrs)) {
+                d.spin = s;
+            }
+        }
         let (nregs, lws, mem_next, mm) =
             (k.regs_used.max(1) as usize, cfg.warp_size, cfg.timeline_interval, memory::Relaxed::new(cfg));
         Ok(Engine {
@@ -1153,7 +1186,7 @@ impl<'a> Engine<'a> {
             l2s,
             sms,
             next_block: 0,
-            total_blocks: total64 as u32,
+            total_blocks: grid.iter().product::<u32>(),
             ws,
             nregs,
             threads_per_block: tpb,
@@ -1216,18 +1249,31 @@ impl<'a> Engine<'a> {
         let mut any = false;
         self.masked_out = false;
         // Fair share (sharing the GPU with older kernels): a CU takes at
-        // most an even share of the grid over all CUs, and, while some CUs
-        // hold none of this launch's WGs yet (those the older kernels hold
-        // included), at most an even share of the WGs still to start over
-        // them. The WGs then spread over the CUs as they free up, as they
-        // would on an idle GPU, instead of filling the first ones. Never
-        // more than `blocks_per_sm`.
+        // most an even share of the grid over the CUs, and, while some CUs
+        // hold none of this launch's WGs yet, at most an even share of the
+        // WGs still to start over them. The WGs then spread over the CUs as
+        // they free up, as they would on an idle GPU, instead of filling the
+        // first ones. The CUs older kernels hold count as CUs that will free
+        // up until one of this launch's WGs has finished: kernels that hold
+        // CUs for longer than that are taken to hold them for good, and the
+        // shares go over the CUs left. Never more than `blocks_per_sm`.
         let bps = self.blocks_per_sm.max(1);
-        let even = self.total_blocks.div_ceil(sms.len().max(1) as u32).clamp(1, bps);
-        let mut spread = match self.cu_fair {
-            true => sms.all().iter().filter(|c| c.lock().unwrap().nblocks == 0).count() as u32,
-            false => 0,
-        };
+        let mut even = 1;
+        let mut spread = 0;
+        if self.cu_fair {
+            let usable = |i: usize| self.cu_mask.get(i) != Some(&false);
+            let held = (0..sms.len()).any(|i| !usable(i));
+            let for_good = held
+                && sms.all().iter().any(|c| {
+                    let c = c.lock().unwrap();
+                    c.cnt.wgs > c.nblocks as u64
+                });
+            let counts = |i: usize| !for_good || usable(i);
+            let n = (0..sms.len()).filter(|&i| counts(i)).count();
+            even = self.total_blocks.div_ceil(n.max(1) as u32).clamp(1, bps);
+            let all = sms.all().iter().enumerate();
+            spread = all.filter(|(i, c)| counts(*i) && c.lock().unwrap().nblocks == 0).count() as u32;
+        }
         for _ in 0..rounds {
             let mut this_round = false;
             for i in 0..sms.len() {
@@ -2116,6 +2162,8 @@ impl<'a> Engine<'a> {
             l1.prefetches += c.prefetches;
             l1.useful_prefetches += c.useful_prefetches;
             l1.mshr_busy_cycles += c.mshr_busy_cycles;
+            l1.mshr_peak_live = l1.mshr_peak_live.max(c.mshr_peak_live);
+            l1.mshr_overruns += c.mshr_overruns;
         }
         st.sm_activity = sms
             .iter()
