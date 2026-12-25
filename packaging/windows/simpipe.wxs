@@ -1,0 +1,238 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The Windows installer for simpipe (WiX Toolset 6). build-msi.ps1 builds it:
+
+    pwsh packaging/windows/build-msi.ps1
+
+  Variables passed by build-msi.ps1:
+    Version    the package version (major.minor.patch)
+    StageDir   the unpacked release folder made by build-zip.ps1
+    AssetsDir  the dialog artwork and license text made by make-msi-assets.py
+
+  Installation scope: by default simpipe is installed for the current user,
+  without administrator rights, into %LOCALAPPDATA%\Programs\simpipe (a
+  per-user install of a dual-purpose package redirects the Program Files
+  folder there). From an elevated prompt, ALLUSERS=1 installs it for every
+  user into C:\Program Files\simpipe.
+
+  Properties for msiexec:
+    INSTALLFOLDER=DIR   install into DIR
+    DESKTOPSHORTCUT=1   add a desktop shortcut (remembered on upgrades)
+    ADDTOPATH=0         leave PATH alone
+    ALLUSERS=1          install for all users (needs an elevated prompt)
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <!-- Whether this is the per-machine flavour of the dual-purpose package. -->
+  <?define PerMachine = (ALLUSERS = 1 OR (ALLUSERS = 2 AND NOT MSIINSTALLPERUSER)) ?>
+  <?define Homepage = https://leondavi.github.io/simpipe ?>
+
+  <!-- The UpgradeCode never changes: every version replaces the one before. -->
+  <Package Name="simpipe"
+           Manufacturer="David Leon"
+           Version="$(var.Version)"
+           UpgradeCode="E39279A6-2FBD-496C-A488-1762025AA2D8"
+           Scope="perUserOrMachine"
+           Language="1033"
+           Compressed="yes">
+
+    <SummaryInformation Description="simpipe $(var.Version): cycle-level CPU and GPU micro-architecture simulator"
+                        Manufacturer="David Leon"
+                        Keywords="simpipe, simulator, micro-architecture, CPU, GPU, RISC-V" />
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of simpipe is already installed. Uninstall it first to install this one." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Add/Remove Programs (Settings > Apps). -->
+    <Icon Id="simpipe.ico" SourceFile="$(var.StageDir)\simpipe.ico" />
+    <Property Id="ARPPRODUCTICON" Value="simpipe.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="$(var.Homepage)" />
+    <Property Id="ARPHELPLINK" Value="$(var.Homepage)/guide/" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/leondavi/simpipe/releases" />
+    <Property Id="ARPCOMMENTS" Value="Cycle-level CPU and GPU micro-architecture simulator" />
+    <Property Id="ARPCONTACT" Value="https://github.com/leondavi/simpipe/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" After="CostFinalize" />
+
+    <!-- Options. -->
+    <Property Id="ADDTOPATH" Value="1" Secure="yes" />
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
+    <Property Id="DESKTOPCHOICEMADE" Secure="yes" />
+
+    <!-- What an earlier install chose (folder, desktop shortcut), so that an
+         upgrade keeps it. A value on the command line takes precedence. -->
+    <Property Id="SAVEDDIRUSER" Secure="yes">
+      <RegistrySearch Id="SavedDirUser" Root="HKCU" Key="Software\simpipe" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="SAVEDDIRMACHINE" Secure="yes">
+      <RegistrySearch Id="SavedDirMachine" Root="HKLM" Key="Software\simpipe" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="SAVEDDESKTOPUSER" Secure="yes">
+      <RegistrySearch Id="SavedDesktopUser" Root="HKCU" Key="Software\simpipe" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="SAVEDDESKTOPMACHINE" Secure="yes">
+      <RegistrySearch Id="SavedDesktopMachine" Root="HKLM" Key="Software\simpipe" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <SetProperty Action="SetInstallDirUser" Id="INSTALLFOLDER" Value="[SAVEDDIRUSER]" Before="CostFinalize" Sequence="both"
+                 Condition="NOT INSTALLFOLDER AND SAVEDDIRUSER AND NOT $(var.PerMachine)" />
+    <SetProperty Action="SetInstallDirMachine" Id="INSTALLFOLDER" Value="[SAVEDDIRMACHINE]" Before="CostFinalize" Sequence="both"
+                 Condition="NOT INSTALLFOLDER AND SAVEDDIRMACHINE AND $(var.PerMachine)" />
+    <!-- DESKTOPCHOICEMADE is set when the options dialog was shown, so that
+         unticking the box there is not undone by the saved value. -->
+    <SetProperty Action="SetDesktopShortcutUser" Id="DESKTOPSHORTCUT" Value="1" Before="CostFinalize" Sequence="both"
+                 Condition="NOT DESKTOPSHORTCUT AND NOT DESKTOPCHOICEMADE AND SAVEDDESKTOPUSER AND NOT $(var.PerMachine)" />
+    <SetProperty Action="SetDesktopShortcutMachine" Id="DESKTOPSHORTCUT" Value="1" Before="CostFinalize" Sequence="both"
+                 Condition="NOT DESKTOPSHORTCUT AND NOT DESKTOPCHOICEMADE AND SAVEDDESKTOPMACHINE AND $(var.PerMachine)" />
+
+    <Feature Id="Main" Title="simpipe" AllowAbsent="no">
+      <ComponentGroupRef Id="Programs" />
+      <ComponentGroupRef Id="Integration" />
+    </Feature>
+
+    <!-- The dialogs: welcome, license, options, ready, progress, finish. -->
+    <UIRef Id="SimpipeUI" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.AssetsDir)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.AssetsDir)\dialog.bmp" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.AssetsDir)\license.rtf" />
+
+    <!-- "Open simpipe" on the last page. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Open simpipe" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT" Value="The simpipe command is ready in any new terminal. Try: simpipe run coremark" />
+    <Property Id="WixShellExecTarget" Value="[#SimpipeUiExe]" />
+    <CustomAction Id="LaunchApplication" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec" Impersonate="yes" />
+  </Package>
+
+  <Fragment>
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="simpipe" />
+    </StandardDirectory>
+
+    <!-- The release folder: the two programs, the examples, the PowerShell
+         completion script, the icon, the documents and license notices. -->
+    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+      <Component Id="SimpipeExe">
+        <File Id="SimpipeExe" Source="$(var.StageDir)\simpipe.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="SimpipeUiExe">
+        <File Id="SimpipeUiExe" Source="$(var.StageDir)\simpipe-ui.exe" KeyPath="yes" />
+      </Component>
+      <Files Include="$(var.StageDir)\**">
+        <Exclude Files="$(var.StageDir)\simpipe.exe" />
+        <Exclude Files="$(var.StageDir)\simpipe-ui.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <!-- HKMU is HKCU for a per-user install and HKLM for a per-machine one. -->
+    <ComponentGroup Id="Integration">
+      <Component Id="Settings" Directory="INSTALLFOLDER" Guid="7232B4A9-E21E-4210-8A16-BB9057DCCEBF">
+        <RegistryValue Root="HKMU" Key="Software\simpipe" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <RegistryValue Root="HKMU" Key="Software\simpipe" Name="Version" Type="string" Value="$(var.Version)" />
+        <RemoveRegistryKey Root="HKMU" Key="Software\simpipe" Action="removeOnUninstall" />
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="C62338B1-2175-4C63-9FFC-3CB7C86F4F6A">
+        <Shortcut Id="StartMenuShortcut" Name="simpipe" Description="Cycle-level CPU and GPU micro-architecture simulator"
+                  Target="[#SimpipeUiExe]" WorkingDirectory="INSTALLFOLDER" Icon="simpipe.ico" />
+        <RegistryValue Root="HKMU" Key="Software\simpipe" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="0D5E9A70-F7CE-4CD0-82EF-9618B0BD604B"
+                 Condition="DESKTOPSHORTCUT = 1">
+        <Shortcut Id="DesktopShortcut" Name="simpipe" Description="Cycle-level CPU and GPU micro-architecture simulator"
+                  Target="[#SimpipeUiExe]" WorkingDirectory="INSTALLFOLDER" Icon="simpipe.ico" />
+        <RegistryValue Root="HKMU" Key="Software\simpipe" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+
+      <!-- The install folder at the end of PATH: the user's PATH for a
+           per-user install, the system PATH for a per-machine one. Windows
+           Installer takes it out again on uninstall. -->
+      <Component Id="PathUser" Directory="INSTALLFOLDER" Guid="3E73064C-4EAB-4BC7-B9B0-C4F6A3E313EE"
+                 Condition="ADDTOPATH = 1 AND NOT $(var.PerMachine)">
+        <Environment Id="PathUser" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" Permanent="no" System="no" />
+        <RegistryValue Root="HKCU" Key="Software\simpipe" Name="OnPath" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="PathMachine" Directory="INSTALLFOLDER" Guid="F96FFF09-10B0-4157-B5B9-F1839E040075"
+                 Condition="ADDTOPATH = 1 AND $(var.PerMachine)">
+        <Environment Id="PathMachine" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" Permanent="no" System="yes" />
+        <RegistryValue Root="HKLM" Key="Software\simpipe" Name="OnPath" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+  <Fragment>
+    <UI Id="SimpipeUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Segoe UI" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Segoe UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Segoe UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="SimpipeOptionsDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="373" Height="0" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="373" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Title}Installation options" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15" Transparent="yes" NoPrefix="yes"
+                 Text="Where simpipe goes and how you start it." />
+
+        <Control Id="FolderLabelUser" Type="Text" X="20" Y="58" Width="330" Height="12" NoPrefix="yes"
+                 Text="simpipe will be installed for you, without administrator rights, in:"
+                 Hidden="yes" ShowCondition="NOT $(var.PerMachine)" />
+        <Control Id="FolderLabelMachine" Type="Text" X="20" Y="58" Width="330" Height="12" NoPrefix="yes"
+                 Text="simpipe will be installed for all users of this computer in:"
+                 Hidden="yes" ShowCondition="$(var.PerMachine)" />
+        <Control Id="Folder" Type="Text" X="30" Y="74" Width="320" Height="24" NoPrefix="yes" Text="[INSTALLFOLDER]" />
+        <Control Id="Integration" Type="Text" X="20" Y="104" Width="330" Height="40" NoPrefix="yes"
+                 Text="It adds simpipe to the Start menu and its folder to PATH, so the simpipe command works in every new terminal. The bundled benchmarks and examples are installed with it." />
+        <Control Id="DesktopCheckBox" Type="CheckBox" X="20" Y="152" Width="330" Height="17" Property="DESKTOPSHORTCUT" CheckBoxValue="1"
+                 Text="Create a shortcut on the desktop" />
+
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="LicenseAgreementDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="&amp;Next">
+          <Publish Property="DESKTOPCHOICEMADE" Value="1" Order="1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="LicenseAgreementDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="LicenseAgreementDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="LicenseAgreementDlg" Control="Next" Event="NewDialog" Value="SimpipeOptionsDlg" Condition="LicenseAccepted = &quot;1&quot;" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="SimpipeOptionsDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+</Wix>

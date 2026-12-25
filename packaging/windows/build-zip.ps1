@@ -6,7 +6,8 @@
 # desktop app), the bundled benchmarks and examples, the PowerShell
 # completion script, the icon, README, LICENSE, CHANGELOG and the license
 # notices of the Rust crates the programs are built from. scripts/install.ps1
-# installs it into %LOCALAPPDATA%\simpipe.
+# installs it into %LOCALAPPDATA%\simpipe; build-msi.ps1 packs the same
+# folder into the .msi installer.
 #
 # Usage (PowerShell 7, from anywhere in the checkout):
 #   pwsh packaging/windows/build-zip.ps1
@@ -18,6 +19,15 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+# Any error stops the build with its line and the call stack.
+trap {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage
+    Write-Host "Call stack:"
+    Write-Host $_.ScriptStackTrace
+    exit 1
+}
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 Set-Location $Root
@@ -48,6 +58,10 @@ New-Item -ItemType Directory -Force -Path $Stage, $Out | Out-Null
 foreach ($b in "simpipe.exe", "simpipe-ui.exe") {
     Copy-Item (Join-Path $Release $b) (Join-Path $Stage $b)
 }
+# Signed only when a certificate is configured (see sign.ps1); the .msi
+# built from this folder by build-msi.ps1 then carries the signed programs.
+. (Join-Path $PSScriptRoot "sign.ps1")
+Invoke-SimpipeSign @((Join-Path $Stage "simpipe.exe"), (Join-Path $Stage "simpipe-ui.exe"))
 
 # The examples (bundled benchmarks, assembly, kernels, configs) as committed.
 $examplesZip = Join-Path $Work "examples.zip"

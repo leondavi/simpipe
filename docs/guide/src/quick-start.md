@@ -20,6 +20,8 @@ On **Windows** (x86-64), in PowerShell:
 irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
+If you'd rather use a regular Windows installer, download `simpipe-<version>-windows-x86_64.msi` from the [latest release](https://github.com/leondavi/simpipe/releases/latest) and double-click it; [the Windows installer](#the-windows-installer-msi) below walks through it.
+
 That's it. Check that it worked:
 
 ```shell
@@ -33,7 +35,7 @@ The script downloads the latest release for your system and installs the `simpip
 | macOS 11 or newer, Apple silicon or Intel | `simpipe.app` in Applications and the `simpipe` command |
 | Debian 12+, Ubuntu 22.04+ and their derivatives, x86-64 or ARM64 | the `.deb` package, installed through apt, with `simpipe`, `simpipe-ui` and a menu entry |
 | Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch, x86-64 or ARM64 | the portable tarball, unpacked into `~/.local`, or into `/usr/local` when the script runs as root or with sudo; `SIMPIPE_PREFIX=DIR` picks another folder |
-| Windows 10 or newer | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your user PATH and in the Start menu, with no administrator rights; `uninstall.ps1` in that folder removes it again |
+| Windows 10 or newer | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your user PATH and in the Start menu, with no administrator rights; `uninstall.ps1` in that folder removes it again. With `$env:SIMPIPE_USE_MSI=1` set first, the script runs the `.msi` installer instead |
 
 On macOS and Linux it may ask for your password once. You're welcome to read [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) or [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1) before running them. Every package also installs the manual page (`man simpipe`) and completions for bash, zsh and fish; `simpipe completions <shell>` prints them, PowerShell included.
 
@@ -50,9 +52,33 @@ Step 7 below writes a first script with it.
 
 ### Download an installer yourself
 
-Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture, and a `.zip` for Windows. Unpack the tarball with `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`, and unzip the Windows archive anywhere and run `simpipe.exe`.
+Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture, and an `.msi` installer and a portable `.zip` for Windows. Unpack the tarball with `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`, and unzip the Windows archive anywhere and run `simpipe.exe`.
 
-Downloaded files take one extra step that the one-line installers avoid. On macOS, the app is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, SmartScreen may warn about the unsigned programs: click **More info**, then **Run anyway**.
+Downloaded files take one extra step that the one-line installers avoid. On macOS, the app is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, the installer and the programs are not signed yet; see below.
+
+### The Windows installer (.msi)
+
+Double-click `simpipe-<version>-windows-x86_64.msi`. Because it isn't signed yet, Microsoft Defender SmartScreen may stop it first with "Windows protected your PC": click **More info**, then **Run anyway**. (If your browser holds the download back, choose **Keep** in its downloads list.) Then it's a few short pages:
+
+1. **Welcome**, then the **license**: simpipe is free software under the GPL 3.0 or later. Tick the box and click **Next**.
+2. **Installation options**: simpipe goes into `%LOCALAPPDATA%\Programs\simpipe`, for your account only, so no administrator password is needed. Tick **Create a shortcut on the desktop** if you want one.
+3. **Install**. It takes a few seconds.
+4. **Finish**, with **Open simpipe** ticked to start the desktop app right away.
+
+You then have **simpipe** in the Start menu, and the `simpipe` command in every new terminal (the installer adds its folder to your PATH; terminals that were already open don't see it until you reopen them). The bundled benchmarks come along, so `simpipe run coremark` works straight away.
+
+To update, run a newer `.msi`: it replaces the old version and keeps your folder and desktop-shortcut choice. To uninstall, open **Settings › Apps › Installed apps**, find **simpipe** and choose **Uninstall**; that removes the files, the shortcuts and the PATH entry.
+
+For scripts and lab machines, the `.msi` installs without any dialogs:
+
+```powershell
+msiexec /i simpipe-0.1.5-windows-x86_64.msi /qn                     # for the current user
+msiexec /i simpipe-0.1.5-windows-x86_64.msi /qn DESKTOPSHORTCUT=1   # with a desktop shortcut
+msiexec /i simpipe-0.1.5-windows-x86_64.msi /qn ALLUSERS=1          # for every user (administrator prompt)
+msiexec /x simpipe-0.1.5-windows-x86_64.msi /qn                     # uninstall
+```
+
+`INSTALLFOLDER=D:\Tools\simpipe` picks another folder, and `ADDTOPATH=0` leaves PATH alone. An install for every user goes into `C:\Program Files\simpipe` and onto the system PATH; update it with `ALLUSERS=1` too.
 
 For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
 
