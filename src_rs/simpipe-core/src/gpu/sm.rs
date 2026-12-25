@@ -1249,18 +1249,31 @@ impl<'a> Engine<'a> {
         let mut any = false;
         self.masked_out = false;
         // Fair share (sharing the GPU with older kernels): a CU takes at
-        // most an even share of the grid over all CUs, and, while some CUs
-        // hold none of this launch's WGs yet (those the older kernels hold
-        // included), at most an even share of the WGs still to start over
-        // them. The WGs then spread over the CUs as they free up, as they
-        // would on an idle GPU, instead of filling the first ones. Never
-        // more than `blocks_per_sm`.
+        // most an even share of the grid over the CUs, and, while some CUs
+        // hold none of this launch's WGs yet, at most an even share of the
+        // WGs still to start over them. The WGs then spread over the CUs as
+        // they free up, as they would on an idle GPU, instead of filling the
+        // first ones. The CUs older kernels hold count as CUs that will free
+        // up until one of this launch's WGs has finished: kernels that hold
+        // CUs for longer than that are taken to hold them for good, and the
+        // shares go over the CUs left. Never more than `blocks_per_sm`.
         let bps = self.blocks_per_sm.max(1);
-        let even = self.total_blocks.div_ceil(sms.len().max(1) as u32).clamp(1, bps);
-        let mut spread = match self.cu_fair {
-            true => sms.all().iter().filter(|c| c.lock().unwrap().nblocks == 0).count() as u32,
-            false => 0,
-        };
+        let mut even = 1;
+        let mut spread = 0;
+        if self.cu_fair {
+            let usable = |i: usize| self.cu_mask.get(i) != Some(&false);
+            let held = (0..sms.len()).any(|i| !usable(i));
+            let for_good = held
+                && sms.all().iter().any(|c| {
+                    let c = c.lock().unwrap();
+                    c.cnt.wgs > c.nblocks as u64
+                });
+            let counts = |i: usize| !for_good || usable(i);
+            let n = (0..sms.len()).filter(|&i| counts(i)).count();
+            even = self.total_blocks.div_ceil(n.max(1) as u32).clamp(1, bps);
+            let all = sms.all().iter().enumerate();
+            spread = all.filter(|(i, c)| counts(*i) && c.lock().unwrap().nblocks == 0).count() as u32;
+        }
         for _ in 0..rounds {
             let mut this_round = false;
             for i in 0..sms.len() {
