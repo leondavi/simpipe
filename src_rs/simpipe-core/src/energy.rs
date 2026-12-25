@@ -431,7 +431,7 @@ pub fn gpu_params(cfg: &GpuConfig) -> Vec<Param> {
 /// Parse a table file: a flat TOML or JSON table of name = number.
 pub fn load_table(path: &str) -> Result<BTreeMap<String, f64>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("energy table {path}: {e}"))?;
-    let v: serde_json::Value = if path.ends_with(".json") {
+    let v: serde_json::Value = if crate::hostpath::has_extension(path, "json") {
         serde_json::from_str(&text).map_err(|e| format!("energy table {path}: {e}"))?
     } else {
         let t: toml::Value = toml::from_str(&text).map_err(|e| format!("energy table {path}: {e}"))?;

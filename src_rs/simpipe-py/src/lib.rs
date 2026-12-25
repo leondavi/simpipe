@@ -394,12 +394,25 @@ impl Simulation_ {
     #[pyo3(signature = (out_dir, core=0, thread=0))]
     fn write_files(&self, py: Python<'_>, out_dir: &str, core: usize, thread: usize) -> PyResult<usize> {
         let out_dir = out_dir.to_string();
-        self.with(py, |s| {
+        let w = self.with(py, |s| {
             s.check_thread(core, thread).map_err(err)?;
             let files = s.written_files_of(core, thread);
-            simpipe_core::guestfs::write_tree(std::path::Path::new(&out_dir), &files).map_err(err)
-        })?
+            simpipe_core::guestfs::write_tree_report(std::path::Path::new(&out_dir), &files).map_err(err)
+        })??;
+        warn_renamed(py, &w)
     }
+}
+
+/// A `UserWarning` for each guest file written under another name than its
+/// guest path (one the host does not allow, such as `CON` or `a:b` on
+/// Windows); returns how many files were written.
+fn warn_renamed(py: Python<'_>, w: &simpipe_core::guestfs::WrittenTree) -> PyResult<usize> {
+    for (guest, host) in &w.renamed {
+        let msg = format!("guest file {guest} written as {} (its name is not usable on this host)", host.display());
+        let msg = std::ffi::CString::new(msg.replace('\0', "")).unwrap_or_default();
+        PyErr::warn(py, &py.get_type::<pyo3::exceptions::PyUserWarning>(), &msg, 2)?;
+    }
+    Ok(w.count)
 }
 
 impl Simulation_ {
@@ -439,17 +452,25 @@ fn run_functional_(
 ) -> PyResult<(u64, Option<i64>, String)> {
     let prog = make_program(path, asm, elf, x86_code, None)?;
     let argv = guest_argv(args, path);
-    py.detach(move || {
-        let files = files.unwrap_or_default().into_iter().collect();
-        let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
-        let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;
-        let n = run_functional(fe.as_mut(), max_insts)?;
-        if let Some(dir) = out_dir {
-            simpipe_core::guestfs::write_tree(std::path::Path::new(&dir), &fe.written_files())?;
-        }
-        Ok((n, fe.exit_code(), String::from_utf8_lossy(fe.output()).into_owned()))
-    })
-    .map_err(err)
+    let (n, code, out, written) = py
+        .detach(move || {
+            let files = files.unwrap_or_default().into_iter().collect();
+            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+            let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;
+            let n = run_functional(fe.as_mut(), max_insts)?;
+            let written = match out_dir {
+                Some(dir) => {
+                    Some(simpipe_core::guestfs::write_tree_report(std::path::Path::new(&dir), &fe.written_files())?)
+                }
+                None => None,
+            };
+            Ok::<_, SimError>((n, fe.exit_code(), String::from_utf8_lossy(fe.output()).into_owned(), written))
+        })
+        .map_err(err)?;
+    if let Some(w) = &written {
+        warn_renamed(py, w)?;
+    }
+    Ok((n, code, out))
 }
 
 /// Run a program functionally and save its architectural state at each

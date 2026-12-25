@@ -852,7 +852,7 @@ impl SimConfig {
     /// file names no `preset` of its own.
     pub fn from_file_over(path: &str, base: &str) -> SimResult<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
-        let v: Value = if path.ends_with(".toml") {
+        let v: Value = if crate::hostpath::has_extension(path, "toml") {
             toml_tree(&text).map_err(|e| {
                 SimError::Config(format!("{path}: {}", e.to_string().trim_start_matches("config error: ")))
             })?
