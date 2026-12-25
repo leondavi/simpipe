@@ -568,7 +568,9 @@ pub fn inspect_trace(path: &Path) -> Inspection {
             if path.is_dir() {
                 let files = std::fs::read_dir(path)
                     .map(|rd| {
-                        rd.filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().ends_with(".csv")).count()
+                        rd.filter_map(|e| e.ok())
+                            .filter(|e| simpipe_core::hostpath::has_extension(e.file_name(), "csv"))
+                            .count()
                     })
                     .unwrap_or(0);
                 ins.fact("CSV files", files.to_string());

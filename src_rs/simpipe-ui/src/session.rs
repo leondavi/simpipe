@@ -61,15 +61,31 @@ pub struct Recent(pub Vec<RecentFile>);
 
 impl Recent {
     /// Put a file at the top (moving it there if it is already listed).
+    /// The path is stored absolute (without Windows' `\\?\` prefix), and
+    /// an entry naming the same file is replaced, ignoring case on Windows.
     pub fn push(&mut self, path: &Path, kind: RecentKind) {
-        let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned();
-        self.0.retain(|r| r.path != p);
+        let p = simpipe_core::hostpath::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        self.0.retain(|r| !same_path(&r.path, &p, cfg!(windows)));
         self.0.insert(0, RecentFile { path: p, kind });
         self.0.truncate(RECENT_MAX);
     }
 
     pub fn remove(&mut self, path: &str) {
         self.0.retain(|r| r.path != path);
+    }
+}
+
+/// Whether two stored paths name the same file: Windows paths ignore case
+/// and accept either separator.
+fn same_path(a: &str, b: &str, windows: bool) -> bool {
+    if windows {
+        let norm = |s: &str| s.replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a == b
     }
 }
 
@@ -628,10 +644,19 @@ mod tests {
     }
 
     #[test]
+    fn windows_paths_match_ignoring_case_and_separator() {
+        assert!(same_path(r"C:\Users\José\a.elf", r"c:\users\JOSÉ\A.ELF", true));
+        assert!(same_path(r"C:\work\a.elf", "C:/work/a.elf", true));
+        assert!(!same_path(r"C:\work\a.elf", r"C:\work\b.elf", true));
+        assert!(!same_path("/work/A.elf", "/work/a.elf", false), "case matters elsewhere");
+    }
+
+    #[test]
     fn existing_paths_are_made_absolute() {
         let mut r = Recent::default();
         r.push(Path::new("."), RecentKind::Program);
         assert!(Path::new(&r.0[0].path).is_absolute());
+        assert!(!r.0[0].path.starts_with(r"\\?\"), "no verbatim prefix: {}", r.0[0].path);
     }
 
     #[test]

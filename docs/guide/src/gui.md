@@ -15,14 +15,27 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 On Windows, `irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex` in PowerShell does the same. You then find **simpipe** in Applications on macOS, in the application menu on Linux and in the Start menu on Windows. From a terminal:
 
 ```shell
-simpipe-ui                  # Linux
+simpipe-ui                  # Linux and Windows
 open -a simpipe             # macOS
-# or open a program or kernel straight away (Linux)
+# or open a program or kernel straight away (Linux and Windows)
 simpipe-ui prog.elf
 simpipe-ui kernel.simt
 ```
 
 Working from a source checkout instead? `cargo run --release -p simpipe-ui` builds and starts the app, and `cargo run --release -p simpipe-ui -- examples/gpu/vector_add.simt` opens it on a kernel.
+
+### Graphics drivers, virtual machines and remote desktops
+
+The app draws with the GPU through wgpu: Direct3D 12 on Windows, Metal on macOS and Vulkan on Linux, with OpenGL as wgpu's last choice. A machine without a usable graphics driver still gets a picture, drawn in software: Windows' Basic Render Driver, or Mesa's llvmpipe or lavapipe on Linux. If wgpu cannot start at all, the app tries again with its own OpenGL renderer, and if that fails too it explains what happened (in a message box on Windows, in the terminal elsewhere). These environment variables choose for you:
+
+| Variable | Effect |
+|---|---|
+| `SIMPIPE_UI_SOFTWARE=1` | Draw in software even when a GPU is present (also sets `LIBGL_ALWAYS_SOFTWARE=1` for Mesa's OpenGL) |
+| `SIMPIPE_UI_RENDERER=glow` | Use the OpenGL renderer only; `wgpu` uses wgpu only, without the fallback |
+| `WGPU_BACKEND=dx12`, `vulkan`, `metal` or `gl` | The graphics API wgpu uses |
+| `WGPU_POWER_PREF=high` or `low` | On a machine with two GPUs, prefer the discrete or the integrated one |
+
+In PowerShell, set them with `$env:SIMPIPE_UI_SOFTWARE = "1"` before running `simpipe-ui`. The app follows each monitor's scale, also when you move it between monitors with different scales, and the interface scale in [Settings](#settings-scale-and-session) applies on top.
 
 ## The window at a glance
 
@@ -415,7 +428,13 @@ Need a figure of a view for a paper, a slide deck or a lab handout? Screenshot m
 SIMPIPE_UI_SHOTS=shots cargo run --release -p simpipe-ui
 ```
 
-Screenshot mode always starts from the defaults: it neither reads nor writes the saved session, so the shots look the same on every machine. Besides every tab, it captures the import wizard, a single-step pipeline view, the Compare tab (the showcase program on its machine and on `ooo-small`, 2 million instructions each), the Settings window, the Cores tab with pthreads programs on 4 and 16 cores (`mt-prodcons` and `mt-stencil`), and the GPU Cores tab twice: after the launch and in the middle of one, started paused and stepped part way. The files are named `<nn>-<mode>-<view>.png`, for example `21-cpu-cores.png` and `25-gpu-cores-live.png`.
+On Windows, in PowerShell, start the app and wait for it to finish (`simpipe-ui.exe` is a windowed program, so PowerShell does not wait by itself):
+
+```powershell
+$env:SIMPIPE_UI_SHOTS = "shots"; Start-Process -Wait .\target\release\simpipe-ui.exe
+```
+
+Next to the images, `renderer.txt` names the renderer and device that drew them, such as a software device on a build server. Screenshot mode always starts from the defaults: it neither reads nor writes the saved session, so the shots look the same on every machine. Besides every tab, it captures the import wizard, a single-step pipeline view, the Compare tab (the showcase program on its machine and on `ooo-small`, 2 million instructions each), the Settings window, the Cores tab with pthreads programs on 4 and 16 cores (`mt-prodcons` and `mt-stencil`), and the GPU Cores tab twice: after the launch and in the middle of one, started paused and stepped part way. The files are named `<nn>-<mode>-<view>.png`, for example `21-cpu-cores.png` and `25-gpu-cores-live.png`.
 
 These variables shape the run:
 

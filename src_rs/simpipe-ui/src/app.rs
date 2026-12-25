@@ -1591,7 +1591,7 @@ impl App {
         };
         let res = match self.cpu_cfg() {
             Ok(c) => {
-                let text = if p.extension().map(|e| e == "toml").unwrap_or(false) { c.to_toml() } else { c.to_json() };
+                let text = if simpipe_core::hostpath::has_extension(&p, "toml") { c.to_toml() } else { c.to_json() };
                 std::fs::write(&p, text).map_err(|e| e.to_string())
             }
             Err(e) => Err(e),

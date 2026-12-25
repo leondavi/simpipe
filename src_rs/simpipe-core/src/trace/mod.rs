@@ -91,7 +91,7 @@ impl Gem5CsvTrace {
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|f| {
                 let n = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                n.ends_with(".csv") && n.starts_with(prefix)
+                crate::hostpath::has_extension(n, "csv") && n.starts_with(prefix)
             })
             .map(|f| (trace_file_key(f.file_stem().and_then(|s| s.to_str()).unwrap_or("")), f))
             .collect();

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Tuple, TypeVar, Union
 
 from . import _core
+from ._text import read_text, write_text
 
 PathLike = Union[str, Path]
 _C = TypeVar("_C", bound="Config")
@@ -74,8 +75,8 @@ class Config:
     def from_file(cls, path: PathLike) -> "Config":
         """Load a JSON or TOML file (TOML needs Python 3.11+ or ``tomli``)."""
         p = Path(path)
-        text = p.read_text()
-        if p.suffix == ".toml":
+        text = read_text(p)
+        if p.suffix.lower() == ".toml":
             try:
                 import tomllib  # type: ignore[import-not-found]
             except ModuleNotFoundError:  # pragma: no cover
@@ -174,7 +175,7 @@ class Config:
         """Write the configuration to ``path``: TOML for a ``.toml`` file,
         JSON otherwise. :meth:`from_file` and ``simpipe -c`` read both."""
         p = Path(path)
-        p.write_text(self.to_toml() if p.suffix == ".toml" else self.to_json() + "\n")
+        write_text(p, self.to_toml() if p.suffix.lower() == ".toml" else self.to_json() + "\n")
 
     def keys(self, prefix: str = "") -> Iterator[str]:
         """Iterate all leaf paths (optionally under ``prefix``)."""
