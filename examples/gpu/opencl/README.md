@@ -1,8 +1,10 @@
 # OpenCL C kernels on the simpipe GPU
 
 simpipe's GPU runs its own open SIMT ISA (see [`../README.md`](../README.md)).
-You can also write kernels in **OpenCL C**, the open, vendor-neutral
-standard. simpipe compiles them through **SPIR-V**:
+Assembly is the best way to see what the GPU does, but for writing parallel
+algorithms you will usually want a C-like language. So simpipe also accepts
+kernels in **OpenCL C**, the open, vendor-neutral standard, and compiles them
+through **SPIR-V**:
 
 ```text
 kernel.cl  --clang (open source)-->  kernel.spv  --simpipe-->  SIMT assembly  -->  simulated GPU
@@ -19,7 +21,10 @@ kernel.cl  --clang (open source)-->  kernel.spv  --simpipe-->  SIMT assembly  --
    every divergent branch, and the kernel then runs with every timing
    feature of hand-written `.simt` kernels.
 
-You can always look at step 2's output: it is ordinary SIMT assembly.
+You can always look at step 2's output: it is ordinary SIMT assembly, which
+you can read, edit and run. The
+[OpenCL guide](https://leondavi.github.io/simpipe/guide/opencl.html) walks
+through all of this with examples.
 
 ## Quick start
 
@@ -105,13 +110,17 @@ dense layer, Needleman-Wunsch), each verified against a CPU reference.
 | Sub-groups | `get_sub_group_size`, `get_max_sub_group_size`, `get_num_sub_groups`, `get_sub_group_id`, `get_sub_group_local_id`, `sub_group_barrier`, `sub_group_broadcast`, `sub_group_any`, `sub_group_all`, `sub_group_reduce_*`, `sub_group_scan_inclusive_*` and `sub_group_scan_exclusive_*` (`add`, `min`, `max`), `sub_group_shuffle`, `_xor`, `_up`, `_down` on `int`, `uint` and `float` (cl_khr_subgroups and the shuffle extensions) |
 | Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
 | Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
-| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `mem_fence` |
-| Atomics | `atomic_add`, `sub`, `inc`, `dec`, `min`, `max`, `xchg`, `cmpxchg`, `and`, `or`, `xor` on `int`/`uint` (global and local) |
+| Work-groups | `work_group_reduce_*`, `work_group_scan_inclusive_*` and `work_group_scan_exclusive_*` (`add`, `min`, `max`), `work_group_broadcast` (1 to 3 ids), `work_group_any`, `work_group_all` on `int`, `uint` and `float`, for any WG size and shape (each one becomes a single `wgreduce`, `wgscan` or `wgbcast`) |
+| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `work_group_barrier(flags[, scope])`, `mem_fence`, `read_mem_fence`, `write_mem_fence`, `atomic_work_item_fence`; each keeps its memory scope (`barrier(CLK_GLOBAL_MEM_FENCE)` becomes `bar.sync.wg`, a device-scope `work_group_barrier` `bar.sync.dev`) |
+| Atomics | `atomic_add`, `sub`, `inc`, `dec`, `min`, `max`, `xchg`, `cmpxchg`, `and`, `or`, `xor` on `int`/`uint` (global and local); SPIR-V atomics from other compilers keep their ordering and scope |
 
 ## Not supported (rejected with a clear message)
 
 - `double`, `half`, and 64-bit integers in memory (`long` buffers) or in
-  atomics.
+  atomics; 64-bit division and remainder of values that may exceed 32 bits.
+- OpenCL C 2.0 source (`-cl-std=CL2.0`), so no explicit atomics such as
+  `atomic_load_explicit`; the work-group functions, `work_group_barrier` and
+  `atomic_work_item_fence` are declared for OpenCL C 1.2 kernels instead.
 - `convert_T_sat` from one integer type to another (clang's SPIR-V does not
   record the source signedness), and int-to-float conversions with a
   directed rounding mode (`convert_float_rtz` ...).
@@ -123,14 +132,19 @@ dense layer, Needleman-Wunsch), each verified against a CPU reference.
 
 Approximations to keep in mind:
 
-- The device address space is 32-bit, so 64-bit integer values (`size_t`
-  indices) are computed on their low 32 bits: comparisons, divisions and
-  right shifts of a 64-bit value assume it is the sign or zero extension of
-  its low half. One exception is exact: a right shift by a constant of the
-  product of two 32-bit values (`(ulong)a * b >> 32`, the usual `mul_hi`
-  idiom).
+- 64-bit integers (`long`, `ulong`, `size_t`) are exact in registers: a
+  value is its low 32-bit half plus, where it can matter, a high half
+  (products, shifts, 64-bit constants and sums that leave the 32-bit range).
+  Index arithmetic keeps its 32-bit code. Sums with a sign-extended `int`
+  operand and signed 64-bit loop counters are assumed to stay within 32
+  bits, as `int` arithmetic does (so `(long)x - (long)y` of two `int` values
+  is computed in 32 bits). See the guide's "64-bit integers" section.
 - Transcendental functions use the GPU's SFU operations (`ex2`, `lg2`,
-  `sin`, `cos`), as `native_` functions do on real GPUs. `pow` handles a
-  negative base (odd integer exponents keep the sign, other exponents give
+  `sin`, `cos`). `exp`, `exp10`, `pow`, `pown` and `powr` add argument
+  reduction and extra-precision steps around them to stay within OpenCL
+  1.2's accuracy (3 ulp for `exp` and `exp10`, 16 for the `pow` functions);
+  their `native_` and `half_` forms are the bare SFU sequence. `pow` handles
+  a negative base (odd integer exponents keep the sign, other exponents give
   NaN) and `pow(x, 0) = pow(1, y) = 1`.
-- `fmod` is exact while `|x / y| < 2^24`; beyond that it loses precision.
+- `fmod` is exact for all operands (a short loop for large exponent
+  differences).

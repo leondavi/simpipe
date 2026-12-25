@@ -219,8 +219,8 @@ fn matmul_naive_vs_tiled() {
 }
 
 #[test]
-fn warp_shuffle_reduce() {
-    let k = Gpu::assemble(example!("warp_shuffle_reduce.simt")).unwrap();
+fn sg_shuffle_reduce() {
+    let k = Gpu::assemble(example!("sg_shuffle_reduce.simt")).unwrap();
     for p in ["edu-tiny", "edu-small"] {
         let mut g = gpu(p);
         let n = 3000u32;
@@ -462,7 +462,7 @@ fn all_examples_assemble_and_print() {
         example!("matmul_tiled.simt"),
         example!("histogram_atomic.simt"),
         example!("divergence_demo.simt"),
-        example!("warp_shuffle_reduce.simt"),
+        example!("sg_shuffle_reduce.simt"),
     ] {
         let k = Gpu::assemble(src).unwrap();
         let d = k.disasm();

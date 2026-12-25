@@ -55,6 +55,9 @@ struct Device {
     t_wtr: u32,
     t_wtr_l: u32,
     t_rtw: u32,
+    t_cwl: u32,
+    t_wr: u32,
+    t_rtp: u32,
     t_refi: u32,
     t_rfc: u32,
     banks: u32,
@@ -71,6 +74,7 @@ fn device(name: &str) -> Option<Device> {
         // 2.5 ns), tRRD_L max(4 nCK, 4.9 ns), tFAW max(20 nCK, 21 ns),
         // tCCD_L max(5 nCK, 5 ns), tWTR_S max(2 nCK, 2.5 ns), tWTR_L
         // max(4 nCK, 7.5 ns). tRTW = CL - CWL + BL/2 + 2 = 22 - 16 + 4 + 2.
+        // CWL 16 nCK (the first CWL set), tWR 15 ns, tRTP max(4 nCK, 7.5 ns).
         // 8 Gb: tREFI 7.8 us, tRFC1 350 ns. Eight x8 devices make a 64-bit
         // channel with an 8 KB row; BL8 moves 64 bytes in 4 clocks.
         "ddr4-3200" => Device {
@@ -87,6 +91,9 @@ fn device(name: &str) -> Option<Device> {
             t_wtr: 4,
             t_wtr_l: 12,
             t_rtw: 12,
+            t_cwl: 16,
+            t_wr: 24,
+            t_rtp: 12,
             t_refi: 12_480,
             t_rfc: 560,
             banks: 16,
@@ -100,6 +107,7 @@ fn device(name: &str) -> Option<Device> {
         // 5 ns), tFAW (x8) max(32 nCK, 13.333 ns), tCCD_S 8 nCK (BL16),
         // tCCD_L max(8 nCK, 5 ns), tWTR_S max(4 nCK, 2.5 ns), tWTR_L
         // max(16 nCK, 10 ns). tRTW = CL - CWL + BL/2 + 2 = 40 - 38 + 8 + 2.
+        // CWL = CL - 2, tWR 30 ns, tRTP max(12 nCK, 7.5 ns).
         // 16 Gb: tREFI1 3.9 us, tRFC1 295 ns. Four x8 devices (1 KB page)
         // make a 32-bit subchannel with a 4 KB row; BL16 moves 64 bytes in
         // 8 clocks. A module has two subchannels.
@@ -117,6 +125,9 @@ fn device(name: &str) -> Option<Device> {
             t_wtr: 6,
             t_wtr_l: 24,
             t_rtw: 12,
+            t_cwl: 38,
+            t_wr: 72,
+            t_rtp: 18,
             t_refi: 9360,
             t_rfc: 708,
             banks: 32,
@@ -129,7 +140,7 @@ fn device(name: &str) -> Option<Device> {
         // (16.25 ns), tRAS 32 ns; the other minimums as for DDR5-4800 at
         // this clock (tRRD_L, tCCD_L 5 ns = 16 nCK; tFAW 10 ns = 32 nCK;
         // tWTR_S 2.5 ns = 8 nCK; tWTR_L 10 ns = 32 nCK). tRTW = 52 - 50 +
-        // 8 + 2.
+        // 8 + 2. CWL = CL - 2, tWR 30 ns, tRTP 7.5 ns.
         "ddr5-6400" => Device {
             clock_ghz: 3.2,
             t_cas: 52,
@@ -144,6 +155,9 @@ fn device(name: &str) -> Option<Device> {
             t_wtr: 8,
             t_wtr_l: 32,
             t_rtw: 12,
+            t_cwl: 50,
+            t_wr: 96,
+            t_rtp: 24,
             t_refi: 12_480,
             t_rfc: 944,
             banks: 32,
@@ -157,7 +171,8 @@ fn device(name: &str) -> Option<Device> {
         // 17 nCK, tRCD 18 ns, tRPpb 18 ns, tRAS 42 ns, tRRD 5 ns (no
         // bank-group split), tFAW 20 ns, tCCD_S 2 nCK and tCCD_L 4 nCK for
         // BL16, tWTR_S 6.25 ns, tWTR_L 12 ns; read-to-write about RL + BL/n
-        // - WL + 2 = 17 + 2 - 9 + 2. All-bank refresh: tREFIab 3.906 us,
+        // - WL + 2 = 17 + 2 - 9 + 2; write latency 9 nCK, tWR 34 ns, read
+        // to precharge 7.5 ns. All-bank refresh: tREFIab 3.906 us,
         // tRFCab 280 ns. A 16-bit channel has a 2 KB row; BL16 moves 32
         // bytes in 2 clocks. A 64-bit package has four channels.
         "lpddr5-6400" => Device {
@@ -174,6 +189,9 @@ fn device(name: &str) -> Option<Device> {
             t_wtr: 5,
             t_wtr_l: 10,
             t_rtw: 12,
+            t_cwl: 9,
+            t_wr: 28,
+            t_rtp: 6,
             t_refi: 3125,
             t_rfc: 224,
             banks: 16,
@@ -187,7 +205,8 @@ fn device(name: &str) -> Option<Device> {
         // 14 ns, tRAS 33 ns, tRRD_S 4 nCK, tRRD_L 6 nCK, tFAW 20 ns,
         // tCCD_S 2 nCK and tCCD_L 4 nCK (BL4), tWTR_S 2.5 ns, tWTR_L
         // 7.5 ns; read-to-write about RL - WL + BL/2 + 2 with an 8 nCK write
-        // latency. 8 Gb dies: tREFI 3.9 us, tRFC 350 ns. A 64-bit
+        // latency; tWR 16 ns, read to precharge about 4 ns. 8 Gb dies:
+        // tREFI 3.9 us, tRFC 350 ns. A 64-bit
         // pseudo-channel has a 1 KB row; BL4 moves 32 bytes in 2 clocks.
         // A stack of eight 128-bit channels has 16 pseudo-channels
         // (409.6 GB/s).
@@ -205,6 +224,9 @@ fn device(name: &str) -> Option<Device> {
             t_wtr: 4,
             t_wtr_l: 12,
             t_rtw: 19,
+            t_cwl: 8,
+            t_wr: 26,
+            t_rtp: 6,
             t_refi: 6240,
             t_rfc: 560,
             banks: 16,
@@ -262,6 +284,9 @@ impl DramConfig {
             t_wtr: d.t_wtr,
             t_wtr_l: d.t_wtr_l,
             t_rtw: d.t_rtw,
+            t_cwl: d.t_cwl,
+            t_wr: d.t_wr,
+            t_rtp: d.t_rtp,
             t_refi: d.t_refi,
             t_rfc: d.t_rfc,
             banks: d.banks,

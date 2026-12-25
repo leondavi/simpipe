@@ -1,10 +1,18 @@
 # Bundled open-source benchmarks
 
-These well-known open-source programs are included so simpipe can be used
-right away, without a cross compiler. Prebuilt static Linux executables for
-RISC-V (RV64GC) and x86-64 live in [`../bin/riscv`](../bin/riscv) and
-[`../bin/x86`](../bin/x86). `build.sh` in this directory rebuilds them from the
-sources here (`pip install ziglang`, then `CC="python -m ziglang cc" ./build.sh`).
+These well-known open-source benchmarks ship with simpipe so you can start
+simulating right away, without a cross compiler, and compare your numbers
+with programs everyone knows. Prebuilt static Linux executables for RISC-V
+(RV64GC) and x86-64 live in [`../bin/riscv`](../bin/riscv) and
+[`../bin/x86`](../bin/x86), and simpipe finds them by name:
+
+```shell
+simpipe run coremark                  # RISC-V
+simpipe run x86/embench-crc32 -q      # x86-64, one summary line
+```
+
+`build.sh` in this directory rebuilds them from the sources here
+(`pip install ziglang`, then `CC="python -m ziglang cc" ./build.sh`).
 
 Every program checks its own result. For Dhrystone and the Embench programs,
 exit code 0 means the answer was correct. CoreMark prints CRCs instead (see
@@ -38,6 +46,23 @@ The Embench-IoT programs are:
 | `ud` | LU decomposition with integer arithmetic |
 | `wikisort` | Stable in-place merge sort |
 
+## C libraries and runtimes inside the bundled executables
+
+The executables in `../bin` are static: each one contains the C library and
+compiler runtime it was linked with, and these keep their own licenses. Every
+bundled executable links only MIT-licensed runtimes. Their license texts are
+in [`runtime-licenses/`](runtime-licenses).
+
+| Executables | Linked with | License | Source |
+|---|---|---|---|
+| every program in `../bin` (the benchmarks above, `mt-*`, `par-*`, the `loop-*` and `mem-*` kernels, `hetero_demo`) | musl libc and the Zig compiler runtime (built with `zig cc`) | MIT ([`musl-COPYRIGHT.txt`](runtime-licenses/musl-COPYRIGHT.txt), [`zig-LICENSE.txt`](runtime-licenses/zig-LICENSE.txt)) | [musl.libc.org](https://musl.libc.org), [ziglang/zig](https://github.com/ziglang/zig) |
+
+OpenMP programs, and programs linked with glibc, are not bundled: their
+runtimes (libgomp, libomp, glibc) are not MIT-licensed.
+`../multicore/build_openmp.sh` builds the OpenMP example kernels and a glibc
+build of `mt-pthreads` on your machine (see
+[`../multicore/README.md`](../multicore/README.md)).
+
 ## Changes for simpipe
 
 The upstream sources are unmodified except for Dhrystone's timer: with
@@ -48,18 +73,23 @@ time, and `dhrystone_main.c` prints fractional microseconds per run and DMIPS
 upstream. The glue that adapts them to Linux user mode on simpipe is
 separate:
 
-- `simpipe_roi.h` defines a region-of-interest marker (a simpipe syscall). Use
-  `-s sim.roi_only=true` to simulate only the measured region.
+- `simpipe_roi.h` defines a region-of-interest marker (a simpipe syscall,
+  emitted on RISC-V and x86-64; on other targets it compiles to nothing).
+  The bundled x86-64 benchmarks were built before the header emitted it on
+  x86-64 and carry no markers; rebuilt ones do. Use
+  `-s sim.roi_only=true` to simulate only the measured region. Copy it next
+  to your own programs to mark their kernels the same way.
 - `embench/simpipe/` holds the Embench board support. The triggers mark the
   ROI, and `CPU_MHZ=1` keeps the runs short enough for detailed simulation.
 - `dhrystone/util.h` replaces the riscv-tests utility header.
 
 CoreMark is built with its POSIX port and a fixed iteration count
-(`SEED_METHOD=SEED_VOLATILE`, 10 iterations, about 3.5 M instructions). Because
-such a short run is below CoreMark's 10-second rule for official scores, it
-prints `ERROR! Must execute for at least 10 secs` and `Errors detected`. That
-refers only to the run length. Correct execution is confirmed by the CRCs,
-which must read:
+(`SEED_METHOD=SEED_VOLATILE`, 10 iterations, about 3.5 M instructions), short
+enough for detailed simulation. Because such a run is below CoreMark's
+10-second rule for official scores, it prints
+`ERROR! Must execute for at least 10 secs` and `Errors detected`. Both
+messages refer only to the run length. The CRCs confirm correct
+execution, and must read:
 
 ```text
 seedcrc          : 0xe9f5

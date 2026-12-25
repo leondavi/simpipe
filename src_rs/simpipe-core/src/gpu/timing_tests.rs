@@ -391,6 +391,91 @@ fn atomic_results_reach_the_dram() {
     }
 }
 
+/// Write-validate keeps track of the bytes a store wrote. Every thread
+/// stores one word into its own 32-byte sector, then the SG reads whole
+/// sectors back: each sector read was only partly written, so the L2 must
+/// fetch it from DRAM (one DRAM read per sector read). When the stores
+/// write whole sectors, the loads hit and the DRAM reads nothing. The L2
+/// used to report the partly written sectors as hits without a fetch.
+#[test]
+fn partial_stores_do_not_validate_a_whole_sector() {
+    let src = |stride: u32| {
+        format!(
+            "
+            .kernel wv
+            ld.param r0, [0]
+            mov r1, %tid.x
+            shl r2, r1, {stride}
+            add r2, r2, r0
+            st.global.u32 [r2], r1
+            bar.sync
+            shl r3, r1, 2
+            add r3, r3, r0
+            ld.global.u32 r4, [r3]
+            add r4, r4, 1
+            st.global.u32 [r3], r4
+            "
+        )
+    };
+    for p in ["edu-tiny", "research-medium"] {
+        // Stride 32 bytes: 256 sectors with 4 bytes written; the loads read
+        // the first 32 of them. Stride 4 bytes: 32 sectors fully written.
+        for (shift, reads) in [(5u32, 32u64), (2, 0)] {
+            let k = Gpu::assemble(&src(shift)).unwrap();
+            let mut g = Gpu::new(preset(p).unwrap()).unwrap();
+            let d = g.alloc(32 * 256);
+            let s = g.launch(&k, [1, 1, 1], [256, 1, 1], &[d as u32]).unwrap();
+            assert_eq!(s.dram.reads, reads, "{p} stride {}", 1 << shift);
+            assert_eq!(s.l2.reads, 32, "{p}");
+            // Hits: the second store (32 sectors) and the loads that found
+            // their sector complete.
+            assert_eq!(s.l2.hits, 32 + (32 - reads), "{p}");
+            // Every sector a store touched is written back once.
+            assert_eq!(s.dram.writes, if shift == 5 { 256 } else { 32 }, "{p}");
+            let v = g.read_u32s(d, 8);
+            assert_eq!(v[0], 1, "{p}");
+        }
+    }
+}
+
+/// Atomic requests carry their operands over the crossbar: 32 lanes adding
+/// to 32 consecutive words make 4 sector requests of 8 + 8 x 4 bytes, and
+/// the old values come back (8 x 4 bytes per sector); `cas` sends two
+/// operands per lane, and `red` gets an 8-byte acknowledgement.
+#[test]
+fn atomics_carry_their_operands_over_the_crossbar() {
+    let src = |op: &str| {
+        format!(
+            "
+            .kernel at
+            ld.param r0, [0]
+            mov r1, %tid.x
+            shl r2, r1, 2
+            add r2, r2, r0
+            {op}
+            "
+        )
+    };
+    let cases = [
+        ("atom.global.add.u32 r3, [r2], 1", 8 + 32, 32),
+        ("atom.global.cas.b32 r3, [r2], 0, 1", 8 + 64, 32),
+        ("red.global.add.u32 [r2], 1", 8 + 32, 8),
+    ];
+    for (op, req, resp) in cases {
+        let mut c = preset("edu-small").unwrap();
+        c.l2_slices = 2;
+        let k = Gpu::assemble(&src(op)).unwrap();
+        let mut g = Gpu::new(c).unwrap();
+        let d = g.alloc(4 * 32);
+        let s = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
+        let x = &s.xbar;
+        assert_eq!((x.requests, x.responses), (4, 4), "{op}");
+        assert_eq!(x.request_bytes, 4 * req, "{op}");
+        assert_eq!(x.response_bytes, 4 * resp, "{op}");
+        assert_eq!(g.read_u32s(d, 32), vec![1; 32], "{op}");
+    }
+}
+
 /// `warm_caches`: a second launch of the same kernel hits in the caches it
 /// left; by default every launch starts cold and is identical.
 #[test]
@@ -467,4 +552,91 @@ fn streaming_bandwidth_is_flat_in_the_problem_size() {
         .collect();
     let max = bw.iter().cloned().fold(0.0, f64::max);
     assert!(bw.iter().all(|&b| b > 0.85 * max && b > 0.55 * peak), "B/cycle vs N = 2^19..2^21: {bw:?} (peak {peak})");
+}
+
+/// CUs that sleep while full (more WGs waiting to be dispatched) are not
+/// visited and schedulers that issued nothing repeat their last outcome:
+/// with event skipping off, in steps of a few hundred cycles and with host
+/// threads the statistics are the same.
+#[test]
+fn sleeping_cus_and_idle_schedulers_do_not_change_results() {
+    let n = 16384u32;
+    let data: Vec<u32> = (0..n).map(|i| i.wrapping_mul(2654435761)).collect();
+    type Params = fn(u64, u64, u64) -> Vec<u32>;
+    let cases: [(&str, [u32; 3], [u32; 3], Params); 3] = [
+        (example!("matmul_tiled.simt"), [8, 8, 1], [16, 16, 1], |d, b, c| vec![d as u32, b as u32, c as u32, 128]),
+        (example!("reduce_shared.simt"), [64, 1, 1], [256, 1, 1], |d, b, _| vec![d as u32, b as u32, 16384]),
+        (example!("histogram_atomic.simt"), [64, 1, 1], [256, 1, 1], |d, b, _| vec![d as u32, b as u32, 16384, 64]),
+    ];
+    for (src, grid, block, params) in cases {
+        let k = Gpu::assemble(src).unwrap();
+        for p in ["edu-tiny", "edu-small"] {
+            for pol in [SchedPolicy::Gto, SchedPolicy::Lrr, SchedPolicy::TwoLevel] {
+                let mut cfg = preset(p).unwrap();
+                cfg.scheduler = pol;
+                let fresh = || {
+                    let mut g = Gpu::new(cfg.clone()).unwrap();
+                    let bufs = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+                    g.write_u32s(bufs.0, &data);
+                    (g, bufs)
+                };
+                let (mut g, (d, b, c)) = fresh();
+                let reference = launch_with(&mut g, &k, grid, block, &params(d, b, c), true, 1);
+                for threads in [1, 3] {
+                    let (mut g, (d, b, c)) = fresh();
+                    let s = launch_with(&mut g, &k, grid, block, &params(d, b, c), false, threads);
+                    assert!(reference == s, "{p} {pol:?} threads={threads}: {}", diff(&reference, &s));
+                }
+                // Stepped: every step ends inside sleeping stretches.
+                let (mut g, (d, b, c)) = fresh();
+                let mut c2 = g.cfg.clone();
+                c2.host_threads = 1;
+                let mut e =
+                    sm::Engine::new(&c2, &k, &params(d, b, c), grid, block, &mut g.mem, &g.allocations).unwrap();
+                e.set_logical_warp(c2.warp_size);
+                let mut run = e.start();
+                let mut limit = 0;
+                while !run.advance(limit, false).unwrap() {
+                    // Statistics between steps see every cycle simulated.
+                    assert_eq!(run.stats().cycles, run.cycle());
+                    limit += 331;
+                }
+                let (s, _) = run.finish().unwrap();
+                assert!(reference == s, "{p} {pol:?} stepped: {}", diff(&reference, &s));
+            }
+        }
+    }
+}
+
+/// A unit narrower than the SG takes ceil(SG size / lanes) passes: a
+/// dependent instruction cannot start on a second unit before the first
+/// one's results are complete, even when `latency` is shorter than the
+/// passes.
+#[test]
+fn results_wait_for_every_pass_of_a_narrow_unit() {
+    let chain = |n: u32| {
+        let mut src = String::from(".kernel chain\n    ld.param r1, [0]\n    mov r0, 1\n");
+        for _ in 0..n {
+            src.push_str("    add.u32 r0, r0, 1\n");
+        }
+        src.push_str("    st.global.u32 [r1], r0\n");
+        Gpu::assemble(&src).unwrap()
+    };
+    let run = |lanes: u32, n: u32| {
+        let mut cfg = preset("edu-tiny").unwrap();
+        cfg.schedulers_per_sm = 1;
+        cfg.alu = config::PipeConfig { units: 2, lanes, latency: 4 };
+        let mut g = Gpu::new(cfg).unwrap();
+        let out = g.alloc(4);
+        let st = g.launch(&chain(n), [1, 1, 1], [8, 1, 1], &[out as u32]).unwrap();
+        assert_eq!(g.read_u32s(out, 1), [1 + n]);
+        st.cycles
+    };
+    // Cycles per dependent add, from the difference of two chain lengths.
+    let per = |lanes: u32| (run(lanes, 128) - run(lanes, 64)) as f64 / 64.0;
+    // SG size 8. One lane: 8 passes, so 8 cycles per dependent add (the
+    // second unit is free after 4, the result is not).
+    assert_eq!(per(1), 8.0);
+    // Eight lanes: one pass, the latency of 4 cycles.
+    assert_eq!(per(8), 4.0);
 }

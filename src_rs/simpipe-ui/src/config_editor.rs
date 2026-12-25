@@ -23,9 +23,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "name" => ("Name", "", "Configuration name shown in reports."),
         "ooo.fetch_width" => ("Fetch width", " inst", "Instructions fetched per cycle."),
         "ooo.fetch_block_bytes" => ("Fetch block", " B", "Bytes per fetch block; fetch stops at block boundaries."),
-        "ooo.max_taken_per_cycle" => {
-            ("Taken branches / cycle", "", "Taken branches the fetch unit can follow per cycle.")
-        }
+        "ooo.max_taken_per_cycle" => (
+            "Fetch blocks / cycle",
+            "",
+            "Fetch blocks started per cycle: each taken branch, and each sequential crossing of a fetch-block boundary, starts a new block.",
+        ),
         "ooo.fetch_buffer" => ("Fetch buffer", " uops", "Capacity of the buffer between fetch and rename."),
         "ooo.frontend_latency" => ("Front-end depth", " cyc", "Cycles from fetch to rename (decode pipeline)."),
         "ooo.rename_width" => ("Rename width", " uops", "Micro-ops renamed and dispatched per cycle."),
@@ -38,6 +40,23 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "",
             "Fetch and execute the predicted path after a misprediction until it resolves.",
         ),
+        "ooo.threads" => (
+            "SMT threads",
+            "",
+            "Simultaneous hardware threads per core; each keeps its own registers, rename map and queues.",
+        ),
+        "ooo.smt.fetch_policy" => {
+            ("SMT fetch policy", "", "icount: the thread with the fewest micro-ops queued; rr: round robin.")
+        }
+        "ooo.smt.bpred_history" => {
+            ("SMT branch history", "", "per_thread: private histories over shared tables; shared: one history.")
+        }
+        "ooo.smt.rob" => ("SMT ROB", "", "shared: one pool; partitioned: an equal share per thread."),
+        "ooo.smt.iq" => ("SMT issue queue", "", "shared: one pool; partitioned: an equal share per thread."),
+        "ooo.smt.lq" => ("SMT load queue", "", "shared: one pool; partitioned: an equal share per thread."),
+        "ooo.smt.sq" => ("SMT store queue", "", "shared: one pool; partitioned: an equal share per thread."),
+        "ooo.smt.regs" => ("SMT rename registers", "", "shared: one pool; partitioned: an equal share per thread."),
+        "ooo.smt.store_buffer" => ("SMT store buffer", "", "shared: one pool; partitioned: an equal share per thread."),
         "ooo.store_drain_width" => {
             ("Store drain width", "/cyc", "Stores written from the store buffer to the L1D per cycle.")
         }
@@ -69,11 +88,34 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "mem.noc.hop_latency" => ("Hop latency", " cyc", "Cycles per ring or mesh hop, or per crossbar traversal."),
         "mem.noc.link_bytes" => ("Link width", " B/cyc", "Bytes a link carries per cycle."),
         "mem.noc.mesh_columns" => ("Mesh columns", "", "Columns of the mesh (0 = near-square)."),
+        "mem.noc.mc_placement" => (
+            "Memory controllers",
+            "",
+            "none (behind the L3, no hops), corners or edges: one controller per DRAM channel on the network.",
+        ),
+        "mem.coherence.directory_entries" => {
+            ("Directory entries", "", "Bounded directory size (0 = unbounded); evictions invalidate the copies.")
+        }
+        "mem.coherence.directory_assoc" => ("Directory ways", "", "Ways of each set of a bounded directory."),
         "sim.multithreaded" => {
             ("Multithreaded", "", "Run the program's threads (pthreads) on all hardware contexts, sharing memory.")
         }
         "sim.thread_quantum" => {
             ("Thread quantum", " inst", "Instructions before a thread yields to a ready one (0 = never preempt).")
+        }
+        "sim.thread_placement" => (
+            "Thread placement",
+            "",
+            "spread: one thread per core first; compact: fill a core's hardware threads first.",
+        ),
+        "sim.os.syscall_cycles" => {
+            ("System call cost", " cyc", "Multithreaded timing runs: cycles every system call spends in the kernel.")
+        }
+        "sim.os.context_switch_cycles" => {
+            ("Context switch cost", " cyc", "Cycles to put a thread on a hardware context before it runs.")
+        }
+        "sim.os.futex_wake_cycles" => {
+            ("Futex wake cost", " cyc", "Extra cycles per thread a futex wake (or a thread exit) wakes.")
         }
         "mem.phys_alloc" => {
             ("Physical frames", "", "identity, or random_4k: a deterministic scattering of 4 KiB pages per core.")
@@ -92,6 +134,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "sim.deadlock_cycles" => ("Deadlock timeout", " cyc", "Stop with an error if nothing commits for this long."),
         "sim.echo_stdout" => ("Echo output", "", "Print the program's output while it runs."),
         "sim.sample_interval" => ("Sample interval", " cyc", "Cycles between time-series samples."),
+        "sim.max_samples" => (
+            "Max samples",
+            "",
+            "Most time-series samples kept (0 = no limit); beyond it adjacent samples merge in pairs and the interval doubles.",
+        ),
         "sim.strict_syscalls" => ("Strict system calls", "", "Stop at the first unimplemented system call."),
         "vector.vlen" => ("VLEN", " bits", "Bits per vector register (RISC-V V); compiled vector code adapts to it."),
         "vector.datapath_bits" => {
@@ -208,7 +255,8 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Yield after back-edges",
             "",
             "ITS: threads waiting at a convergence barrier are released when the running threads of their SG \
-             take this many backward branches (forward progress for spin locks).",
+             take this many backward branches with no thread arriving at the barrier in between (forward \
+             progress for spin locks).",
         ),
         "mimd.cores_per_sm" => ("Cores / CU", "", "MIMD: scalar in-order cores per CU (0 = alu.units x alu.lanes)."),
         "mimd.threads_per_core" => {
@@ -237,6 +285,12 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "MIMD: merge a global request into one to the same sector made by a core of the CU within this many \
              cycles (0 = no coalescing across threads).",
         ),
+        "barrier.release_latency" => (
+            "Barrier release",
+            " cyc",
+            "Cycles from the completion of a WG barrier (last arrival, and the fence of a scoped barrier) until its \
+             waiting SGs issue again; added once per barrier instance.",
+        ),
         "l2_slices" => ("L2 slices", "", "Address-interleaved L2 slices; size, ports and MSHRs are split among them."),
         "xbar.latency" => ("Crossbar latency", " cyc", "Cycles a packet takes between a CU port and an L2 slice port."),
         "xbar.port_bytes" => {
@@ -249,7 +303,11 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
         "gpu.preset" => ("Attached GPU", "", "GPU preset the program drives (heterogeneous mode; empty = none)."),
         "gpu.set" => ("GPU overrides", "", "KEY=VALUE overrides of the attached GPU's configuration."),
         "ooo.vec_phys_regs" => {
-            ("Vector phys regs", "", "Physical vector registers for renaming (RISC-V V reserves 32 architectural ones).")
+            (
+                "Vector phys regs",
+                "",
+                "Physical vector registers (RISC-V V reserves 32 per thread); 0 = automatic, 32 x threads + 32.",
+            )
         }
         "sim.strict_memory" => (
             "Strict memory",
@@ -338,6 +396,9 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
                 "t_wtr" => Some(("tWTR_S", " clk", "Write-to-read turnaround (different bank groups).")),
                 "t_wtr_l" => Some(("tWTR_L", " clk", "Write-to-read turnaround within a bank group (0 = tWTR_S).")),
                 "t_rtw" => Some(("tRTW", " clk", "Read-to-write turnaround.")),
+                "t_cwl" => Some(("CWL", " clk", "Write latency: write data starts this long after its column.")),
+                "t_wr" => Some(("tWR", " clk", "Write recovery: end of write data to precharge.")),
+                "t_rtp" => Some(("tRTP", " clk", "Read column to precharge.")),
                 "page_policy" => Some(("Page policy", "", "open, closed, or timeout (close idle rows).")),
                 "page_timeout" => {
                     Some(("Page timeout", " clk", "Idle DRAM clocks before a row closes (timeout policy)."))
@@ -394,6 +455,9 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
         (_, "thread_policy") => &["rr", "event", "coarse", "icount"],
         (_, "exec_model") => &["simt", "its", "mimd"],
         (_, "mem_dep") => &["conservative", "store_sets", "oracle"],
+        ("smt", "fetch_policy") => &["icount", "rr"],
+        ("smt", "bpred_history") => &["per_thread", "shared"],
+        ("smt", "rob" | "iq" | "lq" | "sq" | "regs" | "store_buffer") => &["shared", "partitioned"],
         (_, "replacement") => replacement_names(),
         (_, "inclusion") => &["non_inclusive", "inclusive", "exclusive"],
         (_, "write_miss") => &["fetch", "validate", "no_allocate"],
@@ -408,6 +472,8 @@ fn enum_variants(path: &[String]) -> Option<&'static [&'static str]> {
         ("dram", "preset") => simpipe_core::mem::DRAM_PRESET_NAMES,
         ("coherence", "protocol") => &["mesi", "moesi", "none"],
         ("noc", "topology") => &["none", "crossbar", "ring", "mesh"],
+        ("sim", "thread_placement") => &["spread", "compact"],
+        ("noc", "mc_placement") => &["none", "corners", "edges"],
         (_, "class") => &[
             "nop", "int_alu", "int_mul", "int_div", "fp_add", "fp_mul", "fp_fma", "fp_div", "fp_sqrt", "fp_cvt",
             "fp_misc", "simd_alu", "simd_mul", "load", "store", "atomic", "branch", "jump", "system", "fence",
@@ -1225,6 +1291,9 @@ mod tests {
         }
         let missing: Vec<&String> = keys.iter().filter(|k| meta(k).is_none_or(|m| m.2.is_empty())).collect();
         assert!(missing.is_empty(), "no label: {missing:?}");
+        // The engine counts fetch blocks, sequential block crossings included.
+        let (label, _, tip) = meta("ooo.max_taken_per_cycle").unwrap();
+        assert!(label.contains("Fetch blocks") && tip.contains("fetch-block boundary"), "{label}: {tip}");
     }
 
     #[test]

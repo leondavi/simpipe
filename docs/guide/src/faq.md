@@ -1,8 +1,60 @@
 ---
 title: FAQ and troubleshooting
-description: Answers to common simpipe questions and fixes for common errors - dynamically linked binaries, unsupported instructions, macOS clang, GUI build dependencies on Linux, building the Python package with maturin, slow runs and more.
+description: Answers to common simpipe questions and fixes for common errors - installing and updating, dynamically linked binaries, unsupported instructions, multithreaded and OpenMP programs, GPU barriers, macOS clang, building from source, slow runs and more.
 lede: Short answers to the questions that come up most often, and fixes for the errors you are most likely to meet. If your problem is not here, please open an issue on GitHub with the command you ran and its output.
 ---
+
+## Installing and updating
+
+### How do I install simpipe?
+
+One command. On macOS or Linux:
+
+```shell
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh
+```
+
+On Windows (x86-64), in PowerShell:
+
+```powershell
+irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
+```
+
+The script picks the right package for your system: `simpipe.app` and the `simpipe` command on macOS, the `.deb` through apt on Debian and Ubuntu, the portable tarball on other Linux distributions, and a per-user install with a Start menu entry on Windows (no administrator rights needed). Then check it with `simpipe --version`. The [quick start](quick-start.html#1-install-simpipe) lists what goes where, and the scripts are short enough to read first: [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) and [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1).
+
+### Do I need Python?
+
+No. The command line and the desktop app are self-contained programs, and the bundled benchmarks are prebuilt, so `simpipe run coremark` works on a machine without Python. You need Python only for the Python package (`pip install simpipe`, see the [Python guide](python.html#installing)) and, if you want it, for the easiest way to get a cross compiler (`pip install ziglang`, see [Toolchains](#toolchains)).
+
+### Can I install a particular version, or into another folder?
+
+Yes, with environment variables read by the script. Set them for `sh` (or in the PowerShell session), not for `curl`:
+
+```shell
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | SIMPIPE_VERSION=0.1.4 sh
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | SIMPIPE_PREFIX=$HOME/tools sh
+```
+
+| Variable | Where | Effect |
+|---|---|---|
+| `SIMPIPE_VERSION` | all | Install this version instead of the latest |
+| `SIMPIPE_PREFIX` | Linux | Unpack the portable tarball into this folder (also on Debian and Ubuntu, instead of the `.deb`) |
+| `SIMPIPE_APP_DIR`, `SIMPIPE_BIN_DIR` | macOS | Where to put `simpipe.app`, and where to link the `simpipe` command |
+| `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` |
+| `SIMPIPE_NO_MODIFY_PATH` | Windows | Set to 1 to leave your user PATH alone |
+
+### "simpipe: command not found" after installing
+
+The command went into a folder that is not on your PATH yet, usually `~/.local/bin` (Linux without root, or macOS when `/usr/local/bin` was not writable and no password was given). The installer prints the exact line to add to your shell's startup file when this happens; run it, or open a new terminal. On Windows, the installer adds its folder to your user PATH and to the PowerShell window it ran in; terminals that were already open elsewhere need to be reopened.
+
+### How do I update or uninstall simpipe?
+
+To update, run the same one-line command again: it installs the latest release over the old one. To uninstall:
+
+- **Debian and Ubuntu:** `sudo apt remove simpipe`.
+- **Other Linux:** the installer prints the `rm` command for its prefix at the end of the install.
+- **macOS:** delete `simpipe.app` from Applications and the `simpipe` link (`/usr/local/bin/simpipe` or `~/.local/bin/simpipe`).
+- **Windows:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
 
 ## Programs that will not run
 
@@ -50,9 +102,78 @@ The timing model stopped making progress, which should not happen with a valid c
 
 Yes, the files you list. `--file GUEST=HOST` makes one host file visible at a guest path and `--mount GUEST=HOST` a whole directory (Python: `files=`). simpipe reads them once, before the run, so every run stays bit-for-bit reproducible; the time a program reads is simulated (see [determinism](accuracy.html#determinism)). `/dev/null`, `/dev/zero` and a deterministic `/dev/urandom` are always available, and `--stdin FILE` supplies standard input. Programs can also create, change and delete files, in memory only; `--out-dir DIR` (Python: `sim.written_files()`, `out_dir=`) saves what they wrote after the run. See [guest files](running-programs.html#guest-files).
 
+## Multithreaded programs
+
 ### Does simpipe run multithreaded (pthreads) programs?
 
-Yes. Add `--multithreaded` (`sim.multithreaded`): a statically linked pthreads program then runs as one process whose `clone` threads share its memory and run on every core and hardware thread, with coherent caches (MESI or MOESI) and an optional on-chip interconnect, for example `simpipe run mt-psum -s cores=4 --multithreaded`. Creating processes (`fork`) is not supported. Without the switch, each core and each hardware thread runs its own copy of the program and nothing is shared, which suits multi-programmed workloads. See [Multithreaded programs](multicore.html).
+Yes. Add `--multithreaded` (`sim.multithreaded`) and a statically linked pthreads program runs as one process: its threads share memory and run on every core and hardware thread, with coherent caches (MESI or MOESI) and an optional on-chip interconnect.
+
+```shell
+simpipe run mt-psum -s cores=4 --multithreaded
+```
+
+Without the switch, each core and each hardware thread runs its own copy of the program and nothing is shared, which suits multi-programmed workloads. Creating processes (`fork`) is not supported. See [Multithreaded programs](multicore.html).
+
+### And OpenMP?
+
+Yes, with either runtime, GCC's libgomp or LLVM's libomp, as long as the program is statically linked. The team size follows the number of simulated hardware contexts, and `--env OMP_NUM_THREADS=N` (or `OMP_PROC_BIND`, `OMP_PLACES`) works as usual. simpipe does not bundle OpenMP programs, because their runtimes are not MIT-licensed; `examples/multicore/build_openmp.sh` (Docker) builds the example kernels `omp-kernels` (libgomp) and `omp-kernels-llvm` (libomp) into `examples/multicore/build/`:
+
+```shell
+examples/multicore/build_openmp.sh
+simpipe run examples/multicore/build/riscv/omp-kernels -s cores=4 --multithreaded -- parfor
+```
+
+```output
+parfor     threads 4 elements 32768 team 4 workers 4 ok
+```
+
+Both runtimes spin for a while before they put a waiting thread to sleep, and those spins count as simulated instructions. See [OpenMP](multicore.html#openmp).
+
+### My program sleeps or uses timed waits, and now takes many more cycles
+
+That is the simulated clock doing its job. Timed waits (`pthread_cond_timedwait`, `pthread_mutex_timedlock`, `sem_timedwait`, futex timeouts) and sleeps (`nanosleep`, `usleep`) last as long as they would on a real machine: a 1 ms sleep at 3 GHz is 3,000,000 cycles, during which the other threads keep running. Earlier versions let a timed wait expire only when every thread was blocked, so such programs looked faster than they were. If a sleep is not part of what you want to measure, shorten it in the program, or measure a [region of interest](running-programs.html#region-of-interest).
+
+### "deadlock: every live thread is blocked"
+
+Every thread of the process is waiting and none of them can ever wake up: no other thread is left to wake it, and no timeout is pending. The message lists each thread and what it waits for, a futex address or the thread it joins:
+
+```output
+simpipe: deadlock: every live thread is blocked (thread 1000 on futex 0x11000) (thread 0, after 6 instructions, pc 0x0)
+```
+
+This is almost always a bug in the program (a lost wake-up, a lock taken twice). The same program would hang on a real machine, where simpipe stops at once.
+
+### How do I see what each core and thread did?
+
+`--cores-report` lists every core and every thread in the report's multicore section, even on large machines, and then prints a table of the cores and threads at the end of the run (the same data as the GUI's **Cores** tab):
+
+```shell
+simpipe run mt-psum -s cores=2 --multithreaded -q --cores-report
+```
+
+```output
+ooo-medium: cycles=1175687 insts=4203922 ipc=3.5757 kips=3317
+--- multicore: 2 cores x 1 hardware thread, 3 software threads (2 created) on 2 contexts
+  scheduling: switches 7  preemptions 2  migrations 1  futex waits 3  wakeups 3
+  core     IPC         insts   share  L1D miss  coh. misses
+     0   1.791       2105591   50.1%    60.80%           10
+     1   1.785       2098331   49.9%    61.25%            6
+  2 busy cores: IPC min 1.785 mean 1.788 max 1.791  load imbalance (max/mean insts) 1.00
+  thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
+    1000          8003    0.2%   0.342  0                3      0       2    2.0%    0.0%    0.0%   98.0%    0.0%    0.0%    0.0%
+    1001       2097527   49.9%   1.817  1                2      0       0   99.9%    0.0%    0.1%    0.0%    0.0%    0.0%    0.0%
+    1002       2098392   49.9%   1.819  0,1              3      1       1   99.9%    0.1%    0.0%    0.0%    0.0%    0.0%    0.0%
+Cores at cycle 1175687 (riscv ooo, 2 cores, multithreaded)
+  core         insts     ipc   br mpki   l1d mr     energy  stall            hardware threads
+     0       2105591   1.791      0.15   60.80%   0.295 mJ  Done             exited
+     1       2098331   1.785      0.02   61.25%   0.294 mJ  Done             exited
+Threads: 3 (0 running, 0 ready, 0 blocked, 3 exited); 7 context switches, 1 migrations, 3 futex waits
+  tid   1000  exited    last core 0           8003 insts  pc 0x1004376
+  tid   1001  exited    last core 1        2097527 insts  pc 0x0
+  tid   1002  exited    last core 1        2098392 insts  pc 0x0
+```
+
+To watch it live, open the program in the desktop app and use the [Cores tab](gui.html#cores-and-threads). From Python, `Simulator.cores()` and `Simulator.thread_snapshot()` read the same state between steps, and `Stats.threads_table()` gives the per-thread statistics afterwards.
 
 ## Toolchains
 
@@ -107,16 +228,18 @@ simpipe needs Rust 1.87 or newer, and the desktop app 1.96 or newer: `rustup upd
 
 ### Why does CoreMark print "ERROR! Must execute for at least 10 secs"?
 
-CoreMark refuses to report an official score for short runs. The bundled build runs 10 iterations to keep detailed simulation fast. The run is correct when the CRCs match the reference values; see the [quick start](quick-start.html#3-run-your-first-benchmark).
+CoreMark refuses to report an official score for short runs, and the bundled build runs only 10 iterations to keep detailed simulation fast. The message is expected: the run is correct when the CRCs match the reference values. See the [quick start](quick-start.html#3-run-your-first-benchmark).
 
 ### Why does my simulation take so long?
 
-Detailed simulation of programs that miss in the caches most of the time is much slower than compute-bound code, because every miss is modelled cycle by cycle. Options:
+Programs that miss in the caches most of the time simulate much more slowly than compute-bound code, because every miss is modelled cycle by cycle, and a machine with many cores costs host time for every core it simulates. A few ways to spend less time:
 
-- `--max-insts N` to stop early, `--fast-forward` and `--warmup` to pick a region;
-- region-of-interest markers with `-s sim.roi_only=true`;
-- `--sample UNIT:INTERVAL` for statistical sampling of long runs;
-- `simpipe exec` to check functional behaviour first (tens of MIPS or more).
+- `--max-insts N` stops early, and `--fast-forward` with `--warmup` picks a region;
+- region-of-interest markers with `-s sim.roi_only=true` simulate only the part you care about (single-process runs; in a multithreaded run the markers still measure the region, but the whole program is simulated);
+- `--sample UNIT:INTERVAL` estimates long runs by statistical sampling;
+- `simpipe exec` checks functional behaviour first, at tens of MIPS or more.
+
+The [speed figures](accuracy.html#speed) tell you what to expect.
 
 ### Why is the L2 or L3 miss rate so high when performance is fine?
 
@@ -124,11 +247,11 @@ Lower cache levels only see the misses of the levels above them. Look at MPKI (m
 
 ### Are simpipe's numbers the same as on real hardware?
 
-The presets resemble classes of real cores (for example `ooo-medium` is a 4-wide out-of-order machine of the mobile performance class), but they are not models of specific products, and a few effects are simplified (see the [limitations](accuracy.html#limitations)). simpipe is designed for *relative* comparisons: change one parameter and measure the effect. For absolute calibration against a particular chip, tune the configuration against measurements.
+Not exactly, and they are not meant to be. The presets resemble classes of cores (for example `ooo-medium` is a 4-wide out-of-order machine of the mobile performance class), but they do not model specific products, and a few effects are simplified (see the [limitations](accuracy.html#limitations)). simpipe is built for *relative* comparisons: change one parameter and measure the effect. For absolute numbers on a particular chip, tune the configuration against measurements of it.
 
 ### Why do two configurations commit exactly the same number of instructions?
 
-Because simpipe is functional-first: the program executes exactly, independent of the timing model. This is a feature: every difference in cycles is caused by the machine.
+Because simpipe is functional-first: the program executes exactly, independent of the timing model. That is a feature, since every difference in cycles is then caused by the machine. The exceptions are programs whose control flow depends on timing: one that reads the time and loops until some has passed, or a multithreaded program on several cores, where the timing decides how the threads interleave and so how long a spin loop or a lock attempt runs.
 
 ## GPU
 
@@ -144,15 +267,39 @@ On the command line, all `--buffer` parameters come first, then all `--scalar` p
 
 `--scalar 2` is a `u32`; write `--scalar 2.0` for an `f32`.
 
+### "kernel ... deadlocked: SGs wait at synchronization points that can never complete"
+
+Some SGs of a WG wait at a barrier that the others never reach, typically because the barrier sits inside a branch that not every SG takes. The message names the WG, each barrier with its line, how many SGs it waits for and which ones arrived, so you can see which path skipped it. Move the barrier to where every SG passes. [When a barrier never completes](gpu-simt.html#when-a-barrier-never-completes) walks through an example.
+
+### "`bar.sync` cannot be guarded"
+
+A barrier with a predicate (`@p0 bar.sync 0`) would be ambiguous: every SG that reaches a barrier takes part in it, whatever its predicate. The assembler rejects it:
+
+```output
+simpipe: assembler error: line 4: `bar.sync` cannot be guarded: every SG that reaches a barrier takes part in it whatever its predicate; branch around the barrier instead
+```
+
+Branch around the barrier instead (`@p0 bra SKIP`), and make sure the SGs that skip it do not leave the others waiting.
+
+### "uses grid.sync ... launch it cooperatively"
+
+`grid.sync` waits for every WG of the grid, which only works if they are all resident at once. Launch the kernel cooperatively: `simpipe gpu --cooperative` on the command line, or `Device.launch(..., cooperative=True)` in Python. If the grid is larger than the device can hold, simpipe tells you how many WGs fit:
+
+```output
+simpipe: config error: a cooperative launch needs every WG resident at once, but the grid has 100000 WGs and at most 4 fit (1 per CU on 4 CUs, limited by SGs); use fewer WGs (or smaller ones) and loop over the work
+```
+
+See [Synchronizing the whole grid](gpu-simt.html#synchronizing-the-whole-grid).
+
 ## Everything else
 
 ### Which platforms are supported?
 
-Linux, macOS and Windows: anywhere a current Rust runs (1.87 or newer; 1.96 for the desktop app), and CI tests every change on all three. Each release has installers for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`) and Windows on x86-64 (a `.zip`, which `install.ps1` installs), and Python wheels for Linux, macOS and Windows. On other systems, build from source. The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+Linux, macOS and Windows, and CI tests every change on all three. Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`), other Linux distributions (a portable `.tar.gz`) and Windows on x86-64 (a `.zip`), which the [one-line installers](#how-do-i-install-simpipe) pick for you, plus Python wheels for Linux, macOS and Windows. Anywhere else a current Rust runs (1.87 or newer; 1.96 for the desktop app), you can [build from source](quick-start.html#build-from-source). The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
 
 ### Which version am I running?
 
-`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.4` is the release, `simpipe 0.1.4 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
+`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.5` is the release, `simpipe 0.1.5 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
 
 ### How do I cite simpipe?
 
@@ -160,4 +307,4 @@ See [citing and credits](cite.html).
 
 ### How can I contribute?
 
-Issues and pull requests are welcome: new predictors, prefetchers, ISA extensions, GPU features, validation tests and teaching material. Please run `cargo fmt`, `cargo clippy --workspace -- -D warnings` and the test suites before submitting. Every page of these docs has an "Edit this page on GitHub" link at the bottom.
+Issues and pull requests are welcome: new predictors, prefetchers, ISA extensions, GPU features, validation tests and teaching material. [Extending simpipe](extending.html) shows how to add a predictor, a replacement policy or a prefetcher in one file, and the [architecture guide](architecture.html) maps the rest of the code. Please run `cargo fmt`, `cargo clippy --workspace -- -D warnings` and the test suites before submitting. Every page of these docs has an "Edit this page on GitHub" link at the bottom.

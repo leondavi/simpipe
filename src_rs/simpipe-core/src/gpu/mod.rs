@@ -39,10 +39,13 @@ pub mod opencl;
 pub mod plan;
 pub mod profile;
 pub mod sm;
+pub mod snapshot;
 pub mod spirv;
 pub mod stats;
 pub mod stream;
 
+#[cfg(test)]
+mod barrier_tests;
 #[cfg(test)]
 mod compute_tests;
 #[cfg(test)]
@@ -52,7 +55,11 @@ mod fuzz_tests;
 #[cfg(test)]
 mod opencl_tests;
 #[cfg(test)]
+mod snapshot_tests;
+#[cfg(test)]
 mod stream_tests;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod system_tests;
 #[cfg(test)]
@@ -62,12 +69,19 @@ mod timing_tests;
 
 pub use asm::{assemble, assemble_all, Kernel};
 pub use config::{
-    preset, AtomicUnit, ExecModel, GpuConfig, HostLinkConfig, ItsConfig, MatrixConfig, MemoryModel, MimdConfig,
-    MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
+    preset, AtomicUnit, BarrierConfig, ExecModel, GpuConfig, HostLinkConfig, ItsConfig, MatrixConfig, MemoryModel,
+    MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
 };
 pub use noc::L2SliceStats;
 pub use profile::{Ceiling, FlopCounts, MemBytes, PcProfile, PcStalls, Roofline};
-pub use stats::{LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSample, UnitMix};
+pub use snapshot::{
+    BarrierSnapshot, ConvergenceBarrier, CuL1, CuSnapshot, GpuCoresSnapshot, InstrText, PipeSnapshot, SchedSnapshot,
+    SgPath, SgSnapshot, SgStall, SgState, SgWait, StateCounts, SyncKind, WgSnapshot,
+};
+pub use stats::{
+    BarrierIdStats, BarrierStats, BarrierWait, LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSample,
+    UnitMix,
+};
 
 use crate::mem::{GuestMemory, MemSystem};
 use crate::types::{SimError, SimResult};
@@ -268,6 +282,33 @@ impl Gpu {
         self.begin_launch(k, grid, block, params)?.finish()
     }
 
+    /// Launch `k` cooperatively: every WG of the grid is resident at once,
+    /// so the kernel may synchronize the whole grid with `grid.sync`. The
+    /// launch is rejected when the grid does not fit on the device at once
+    /// (see [`Gpu::occupancy`]). Otherwise it runs exactly like
+    /// [`Gpu::launch`].
+    pub fn launch_cooperative(
+        &mut self,
+        k: &Kernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        params: &[u32],
+    ) -> SimResult<LaunchStats> {
+        self.begin_launch_cooperative(k, grid, block, params)?.finish()
+    }
+
+    /// [`Gpu::begin_launch`] for a cooperative launch (see
+    /// [`Gpu::launch_cooperative`]).
+    pub fn begin_launch_cooperative<'a>(
+        &'a mut self,
+        k: &'a Kernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        params: &'a [u32],
+    ) -> SimResult<LaunchRun<'a>> {
+        self.begin_launch_with(k, grid, block, params, true)
+    }
+
     /// Start a launch that can be advanced step by step (see [`LaunchRun`]),
     /// for example to watch its statistics while it runs. Running it to the
     /// end, in steps of any size, gives exactly the results of
@@ -302,6 +343,26 @@ impl Gpu {
         block: [u32; 3],
         params: &'a [u32],
     ) -> SimResult<LaunchRun<'a>> {
+        self.begin_launch_with(k, grid, block, params, false)
+    }
+
+    fn begin_launch_with<'a>(
+        &'a mut self,
+        k: &'a Kernel,
+        grid: [u32; 3],
+        block: [u32; 3],
+        params: &'a [u32],
+        cooperative: bool,
+    ) -> SimResult<LaunchRun<'a>> {
+        if !cooperative {
+            if let Some(ins) = k.instrs.iter().find(|i| i.op == isa::Opcode::GridSync) {
+                return Err(SimError::Config(format!(
+                    "kernel `{}` uses grid.sync (line {}): launch it cooperatively (Gpu::launch_cooperative, \
+                     `simpipe gpu --cooperative`, Device.launch(..., cooperative=True))",
+                    k.name, ins.line
+                )));
+            }
+        }
         let Gpu { cfg, mem, allocations, last_stats, warm, derived, .. } = self;
         let cfg: &'a GpuConfig = cfg;
         // MIMD simulates a derived configuration (see `GpuConfig::effective`);
@@ -312,6 +373,9 @@ impl Gpu {
         };
         let mut eng = sm::Engine::new(eff, k, params, grid, block, mem, allocations)?;
         eng.set_logical_warp(cfg.warp_size);
+        if cooperative {
+            eng.set_cooperative()?;
+        }
         if let Some((c, ms)) = warm.take() {
             if cfg.warm_caches && same_memory(&c, eff) {
                 eng = eng.with_memory(ms);
@@ -412,6 +476,13 @@ impl LaunchRun<'_> {
     /// launch. Once the launch ended they equal [`LaunchRun::finish`]'s.
     pub fn stats(&self) -> LaunchStats {
         self.run.stats()
+    }
+
+    /// Every SG that waits at a work-group barrier now (for the other SGs
+    /// to arrive, for a fence to drain or for the release latency), CU by CU
+    /// in SG-slot order. Taking it does not change the launch.
+    pub fn barrier_waits(&self) -> Vec<BarrierWait> {
+        self.run.barrier_waits()
     }
 
     /// Global memory as the launch has written it so far.

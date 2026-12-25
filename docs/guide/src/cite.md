@@ -1,17 +1,19 @@
 ---
 title: Citing and credits
 description: How to cite simpipe (BibTeX, APA and CITATION.cff), who develops it, and the licenses of simpipe and the bundled benchmarks.
-lede: If simpipe helps your research or teaching, please cite it. A citation helps others find the tool and supports its continued development.
+lede: If simpipe helps your research or teaching, please cite it. A citation is how other people find the tool, and it keeps the work going.
 ---
 
 ## BibTeX
+
+Paste this into your `.bib` file:
 
 ```bibtex title="BibTeX"
 @software{leon_simpipe_2026,
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.4},
+  version   = {0.1.5},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }
@@ -19,11 +21,13 @@ lede: If simpipe helps your research or teaching, please cite it. A citation hel
 
 ## APA
 
-<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe</p>
+For reference lists in APA style:
+
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe</p>
 
 ## CITATION.cff
 
-The repository ships a [`CITATION.cff`](https://github.com/leondavi/simpipe/blob/master/CITATION.cff) file, so GitHub's **Cite this repository** button (in the sidebar of the repository page) produces APA and BibTeX entries, and reference managers such as Zotero can import it directly.
+You may not need to copy anything at all. The repository ships a [`CITATION.cff`](https://github.com/leondavi/simpipe/blob/master/CITATION.cff) file, so the **Cite this repository** button in the sidebar of the GitHub page gives you APA and BibTeX entries, and reference managers such as Zotero import it directly.
 
 ```yaml title="CITATION.cff"
 cff-version: 1.2.0
@@ -37,7 +41,7 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.4
+version: 0.1.5
 date-released: 2026-12-24
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"
@@ -45,23 +49,38 @@ url: "https://leondavi.github.io/simpipe"
 ```
 
 :::tip Cite the version you used
-Results can change between releases as models improve. Cite the version you used (the `version` field, or `simpipe --version`) and keep the configuration files of your experiments alongside your paper or course materials; `simpipe config <preset> --toml` dumps a complete configuration.
+Models improve from release to release, so results can change. Cite the version you used (the `version` field, or what `simpipe --version` prints), and keep the configuration of every experiment next to your paper or course materials: `simpipe config <preset> --toml` writes out a complete one, and every JSON result already carries its configuration in `meta`.
 :::
+
+## Related software
+
+simpipe grew out of the original simpipe (v1), a cycle-level multithreaded in-order pipeline model in Python by David Leon and Yossi Eni, which replays instruction traces sampled from gem5. When your work reproduces or compares with its experiments, cite it as well; `CITATION.cff` lists it under `references`.
+
+```bibtex title="BibTeX (simpipe v1)"
+@software{leon_simpipe_v1_2020,
+  author    = {Leon, David and Eni, Yossi},
+  title     = {simpipe (original Python model)},
+  year      = {2020},
+  url       = {https://github.com/leondavi/legacy_simpipe}
+}
+```
 
 ## Credits
 
-- **Author, main developer and maintainer:** [David Leon](https://github.com/leondavi), who created simpipe and develops and maintains it.
-- **Co-author:** [Yossi Eni](https://www.linkedin.com/in/yossi-eni-b2aa96133/), who co-developed the original simpipe (v1) pipeline model that this version grew out of.
+simpipe is the work of two people:
 
-The original Python model is preserved in `src_py/legacy`, and its gem5 traces and parameters still run on the new engine through `simpipe.legacy`.
+- **Author, main developer and maintainer:** [David Leon](https://github.com/leondavi) created simpipe, and develops and maintains it.
+- **Co-author:** [Yossi Eni](https://www.linkedin.com/in/yossi-eni-b2aa96133/) co-developed the original simpipe (v1) pipeline model that this version grew out of.
+
+That original model was written in Python. It lives on, with its full history, at [leondavi/legacy_simpipe](https://github.com/leondavi/legacy_simpipe), and its gem5 traces and parameters still run on today's engine through [`simpipe legacy`](running-programs.html#legacy-simpipe-v1) and `simpipe.legacy`, so experiments from the v1 days can be reproduced.
 
 ## License
 
-simpipe is free software, released under the [GNU General Public License v3.0 or later](https://github.com/leondavi/simpipe/blob/master/LICENSE).
+simpipe is free software, released under the [GNU General Public License v3.0 or later](https://github.com/leondavi/simpipe/blob/master/LICENSE). You are free to use, study, change and share it under the terms of that license.
 
 ## Third-party software
 
-The bundled benchmarks are third-party open-source programs under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe is kept separately in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
+The bundled benchmarks are open-source programs by other authors, under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe lives separately in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
 
 | Program | Source | License |
 |---|---|---|
@@ -71,4 +90,4 @@ The bundled benchmarks are third-party open-source programs under their own lice
 
 Simulated performance numbers are for research and teaching. They are not official CoreMark scores.
 
-The pipeline log format follows [Konata](https://github.com/shioyadan/Konata)'s Kanata format, so simpipe's logs open in that viewer.
+simpipe's pipeline logs use the Kanata format of [Konata](https://github.com/shioyadan/Konata), so they open in that viewer.

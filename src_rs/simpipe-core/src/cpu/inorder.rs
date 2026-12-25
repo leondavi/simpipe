@@ -13,11 +13,13 @@ use std::collections::VecDeque;
 
 use crate::bpred::{BranchUnit, Outcome};
 use crate::config::{InOrderConfig, ThreadPolicy};
-use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, ThreadCtx};
+use crate::cpu::{covers, overlaps, CoreMemPorts, FuTable, HwThreadRun, HwThreadState, ThreadCtx};
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
 use crate::stats::{CoreActivity, CoreStats, PcProfile, ThreadStats};
 use crate::types::*;
+
+mod inspect;
 
 #[derive(Clone)]
 struct FEntry {
@@ -40,6 +42,9 @@ struct HwThread {
     fetch_busy_until: Cycle,
     fetch_stall_until: Cycle,
     waiting_branch: bool,
+    /// PC of the last mispredicted branch (charged its recovery cycles in
+    /// the per-PC profile).
+    badspec_pc: Addr,
     last_commit: Cycle,
     last_line: u64,
     /// Commit cycles of this thread's in-flight ops (monotonic per thread).
@@ -123,6 +128,7 @@ impl InOrderCore {
                 fetch_busy_until: 0,
                 fetch_stall_until: 0,
                 waiting_branch: false,
+                badspec_pc: 0,
                 last_commit: 0,
                 last_line: u64::MAX,
                 commits: VecDeque::new(),
@@ -178,6 +184,9 @@ impl InOrderCore {
         if f.uop.src_iter().any(|r| th.sb[r as usize] > now) {
             return false;
         }
+        if self.waw_until(t, &f.uop, now) > now {
+            return false;
+        }
         if f.uop.serialize && !th.commits.is_empty() {
             return false;
         }
@@ -185,6 +194,47 @@ impl InOrderCore {
             return false;
         }
         self.fus.next_free(f.uop.class) <= now
+    }
+
+    /// Earliest cycle at which `u` may issue without its result being
+    /// overwritten by an older, still pending write of the same register
+    /// (a write-after-write hazard: a slow load followed by a fast writer
+    /// of its destination). The writer waits until its earliest possible
+    /// result time is no earlier than the pending one.
+    #[inline(always)]
+    fn waw_until(&self, t: usize, u: &MicroOp, now: Cycle) -> Cycle {
+        let th = &self.threads[t];
+        // Every destination written by now: nothing pending (the common case).
+        if u.dst_iter().all(|d| th.sb[d as usize] <= now) {
+            return 0;
+        }
+        self.waw_pending(t, u, now)
+    }
+
+    #[inline(never)]
+    fn waw_pending(&self, t: usize, u: &MicroOp, now: Cycle) -> Cycle {
+        let th = &self.threads[t];
+        let mut until = 0;
+        let mut min_lat = None;
+        for d in u.dst_iter() {
+            let pending = th.sb[d as usize];
+            // Written by now: nothing pending (the common case).
+            if pending <= now {
+                continue;
+            }
+            let lat = *min_lat.get_or_insert_with(|| {
+                let mut l = self.fus.latency(u.class) as u64;
+                if u.is_load() {
+                    l += self.ports.l1d_latency as u64;
+                }
+                if !self.cfg.forwarding {
+                    l = l.max(self.cfg.execute_stages.max(1) as u64);
+                }
+                l
+            });
+            until = until.max(pending.saturating_sub(lat));
+        }
+        until
     }
 
     /// A store cannot issue while every store-buffer entry still waits for
@@ -351,6 +401,11 @@ impl InOrderCore {
             } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
                 // Trace input without addresses: assume an L1 hit.
                 complete = now + lat as u64 + self.ports.l1d_latency as u64;
+                mem_lat = (complete - now) as u32;
+                self.load_lat_acc += complete - now;
+                self.stats.loads += 1;
+            } else if u.class == OpClass::Store {
+                self.stats.stores += 1;
             }
             let avail = if self.cfg.forwarding { complete } else { complete.max(now + stages) };
             let th = &mut self.threads[t];
@@ -385,7 +440,6 @@ impl InOrderCore {
                 let e = p.entry(u.pc).or_default();
                 if u.first_uop() {
                     e.count += 1;
-                    e.stall += now.saturating_sub(f.ready);
                 }
                 if f.mispredicted {
                     e.mispredicts += 1;
@@ -491,6 +545,7 @@ impl InOrderCore {
                             Outcome::Mispredict => {
                                 mispredicted = true;
                                 th.waiting_branch = true;
+                                th.badspec_pc = u.pc;
                                 stop = true;
                             }
                             Outcome::DecodeRedirect => {
@@ -573,6 +628,9 @@ impl InOrderCore {
     }
 
     fn account(&mut self, now: Cycle, issued: usize, k: u64) {
+        if self.profile.is_some() {
+            self.profile_stalls(now, issued, k);
+        }
         let w = self.cfg.issue_width as u64;
         let td = &mut self.stats.topdown;
         td.slots += w * k;
@@ -589,19 +647,16 @@ impl InOrderCore {
         let mut sb_full = false;
         let mut serialize = false;
         let mut badspec = false;
-        for th in &self.threads {
+        for (t, th) in self.threads.iter().enumerate() {
             if th.waiting_branch || (now < th.fetch_stall_until && th.fq.is_empty()) {
                 badspec = true;
             }
             if let Some(f) = th.fq.front() {
                 if f.ready <= now {
                     have_inst = true;
-                    for r in f.uop.src_iter() {
-                        let r = r as usize;
-                        if th.sb[r] > now && th.sb_load[r] {
-                            mem_wait = true;
-                            lvl = if lvl == 4 { th.sb_lvl[r] } else { lvl.max(th.sb_lvl[r]) };
-                        }
+                    if let Some(l) = self.load_wait(t, &f.uop, now) {
+                        mem_wait = true;
+                        lvl = if lvl == 4 { l } else { lvl.max(l) };
                     }
                     // Waiting for the store buffer (a free entry, or a drain
                     // before a fence, atomic or partially overlapping load).
@@ -648,12 +703,70 @@ impl InOrderCore {
         }
     }
 
+    /// Deepest top-down memory level among the in-flight loads `u` waits
+    /// for at `now`: those producing its sources, and those whose pending
+    /// write of one of its destinations holds it (see `waw_until`).
+    fn load_wait(&self, t: usize, u: &MicroOp, now: Cycle) -> Option<u8> {
+        let th = &self.threads[t];
+        let pending_load = u.dst_iter().any(|r| th.sb[r as usize] > now && th.sb_load[r as usize]);
+        let waw = pending_load && self.waw_until(t, u, now) > now;
+        let dsts = u.dst_iter().filter(|_| waw);
+        let mut lvl = None;
+        for r in u.src_iter().chain(dsts) {
+            let r = r as usize;
+            if th.sb[r] > now && th.sb_load[r] {
+                lvl = Some(lvl.map_or(th.sb_lvl[r], |l: u8| l.max(th.sb_lvl[r])));
+            }
+        }
+        lvl
+    }
+
+    /// Per-PC profile: charge `k` cycles to the head of every thread that
+    /// is fetched but cannot issue (by cause: a load at the L1, L2, L3 or
+    /// memory, the store buffer, or the core: operands, functional units,
+    /// serialization), and the cycles a thread sits drained after a
+    /// mispredicted branch resolved, until fetch restarts, to that branch. A head that is ready but loses
+    /// the issue slot to another thread is not stalled, and neither is the
+    /// thread that issued this cycle.
+    fn profile_stalls(&mut self, now: Cycle, issued: usize, k: u64) {
+        let mut charges: Vec<(Addr, usize, bool)> = Vec::new();
+        for (t, th) in self.threads.iter().enumerate() {
+            // Drained behind a resolved misprediction, until fetch restarts.
+            if now < th.fetch_stall_until && th.fq.is_empty() {
+                charges.push((th.badspec_pc, 0, true));
+                continue;
+            }
+            let Some(f) = th.fq.front() else { continue };
+            if f.ready > now || (issued > 0 && t == self.cur) || self.head_ready(t, now) {
+                continue;
+            }
+            let cause = if let Some(l) = self.load_wait(t, &f.uop, now) {
+                l as usize
+            } else if self.mem_blocked(&f.uop, th.ctx.addr_space, now) {
+                4
+            } else {
+                5
+            };
+            charges.push((f.uop.pc, cause, false));
+        }
+        let Some(p) = self.profile.as_mut() else { return };
+        for &(pc, cause, badspec) in &charges {
+            let a = p.entry(pc).or_default();
+            if badspec {
+                a.bad_spec += k;
+            } else {
+                a.stall += k;
+                a.stall_by[cause] += k;
+            }
+        }
+    }
+
     pub fn next_event(&self, now: Cycle) -> Cycle {
         let mut t = Cycle::MAX;
         if self.switch_until > now {
             t = self.switch_until;
         }
-        for th in &self.threads {
+        for (i, th) in self.threads.iter().enumerate() {
             for c in [th.fetch_busy_until, th.fetch_stall_until] {
                 if c > now {
                     t = t.min(c);
@@ -668,6 +781,10 @@ impl InOrderCore {
                     if c > now {
                         t = t.min(c);
                     }
+                }
+                let w = self.waw_until(i, &f.uop, now);
+                if w > now {
+                    t = t.min(w);
                 }
                 let fu = self.fus.next_free(f.uop.class);
                 if fu > now {
@@ -740,6 +857,32 @@ impl InOrderCore {
 
     pub fn threads_mut(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {
         self.threads.iter_mut().map(|t| &mut t.ctx)
+    }
+
+    /// What each hardware thread is doing now (see [`HwThreadState`]).
+    pub fn hw_threads(&self) -> Vec<HwThreadState> {
+        self.threads
+            .iter()
+            .enumerate()
+            .map(|(t, h)| HwThreadState {
+                core: self.core_id,
+                thread: t as u32,
+                tid: h.ctx.tid,
+                pc: h.ctx.fe.pc(),
+                state: if h.done {
+                    HwThreadRun::Done
+                } else if h.ctx.waiting() && h.fq.is_empty() && h.commits.is_empty() {
+                    HwThreadRun::Waiting
+                } else if h.waiting_branch {
+                    HwThreadRun::Recovering
+                } else {
+                    HwThreadRun::Active
+                },
+                insts: h.insts,
+                fetch_queue: h.fq.len() as u32,
+                ..Default::default()
+            })
+            .collect()
     }
 
     /// Disjoint borrows used by functional warm-up.

@@ -57,6 +57,23 @@ typedef float float3 __attribute__((ext_vector_type(3)));
 typedef float float4 __attribute__((ext_vector_type(4)));
 typedef float float8 __attribute__((ext_vector_type(8)));
 typedef float float16 __attribute__((ext_vector_type(16)));
+/* Memory scopes and orders (OpenCL C 2.0; used by atomic_work_item_fence
+ * and work_group_barrier, which simpipe also declares for OpenCL C 1.2). */
+typedef enum memory_scope {
+  memory_scope_work_item = __OPENCL_MEMORY_SCOPE_WORK_ITEM,
+  memory_scope_work_group = __OPENCL_MEMORY_SCOPE_WORK_GROUP,
+  memory_scope_device = __OPENCL_MEMORY_SCOPE_DEVICE,
+  memory_scope_all_svm_devices = __OPENCL_MEMORY_SCOPE_ALL_SVM_DEVICES,
+  memory_scope_sub_group = __OPENCL_MEMORY_SCOPE_SUB_GROUP
+} memory_scope;
+#define memory_scope_all_devices memory_scope_all_svm_devices
+typedef enum memory_order {
+  memory_order_relaxed = __ATOMIC_RELAXED,
+  memory_order_acquire = __ATOMIC_ACQUIRE,
+  memory_order_release = __ATOMIC_RELEASE,
+  memory_order_acq_rel = __ATOMIC_ACQ_REL,
+  memory_order_seq_cst = __ATOMIC_SEQ_CST
+} memory_order;
 #define CLK_LOCAL_MEM_FENCE 0x01
 #define CLK_GLOBAL_MEM_FENCE 0x02
 #define CLK_IMAGE_MEM_FENCE 0x04
@@ -152,5 +169,23 @@ __SIMPIPE_CTZ(uint)
 __SIMPIPE_CTZ(long)
 __SIMPIPE_CTZ(ulong)
 #undef __SIMPIPE_CTZ
+#endif
+/* Address-space overloads (__global, __local, __private) of the built-ins
+ * that take a pointer, such as vloadn and vstoren: opencl-c-base.h defines
+ * this internal feature macro when there is no generic address space. */
+#if !defined(__opencl_c_generic_address_space) && !defined(__opencl_c_named_address_space_builtins)
+#define __opencl_c_named_address_space_builtins 1
+#endif
+/* Work-group functions (OpenCL C 2.0): clang declares them once this
+ * feature macro is defined, and its SPIR-V backend lowers them to group
+ * instructions at work-group scope. */
+#ifndef __opencl_c_work_group_collective_functions
+#define __opencl_c_work_group_collective_functions 1
+#endif
+/* OpenCL C 2.0 fences and barriers, declared for OpenCL C 1.2 kernels. */
+#if __OPENCL_C_VERSION__ < 200
+void __attribute__((overloadable)) work_group_barrier(cl_mem_fence_flags);
+void __attribute__((overloadable)) work_group_barrier(cl_mem_fence_flags, memory_scope);
+void __attribute__((overloadable)) atomic_work_item_fence(cl_mem_fence_flags, memory_order, memory_scope);
 #endif
 #endif

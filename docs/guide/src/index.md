@@ -1,25 +1,25 @@
 ---
 title: Introduction
 description: What simpipe is, the concepts behind it, and where to start in the simpipe documentation.
-lede: simpipe is a cycle-level CPU and GPU micro-architecture simulator. It runs unmodified RISC-V and x86-64 Linux binaries on in-order and out-of-order cores with caches, DRAM and branch predictors, and it includes an open SIMT GPU. You can drive it from the command line, from Python, or from a desktop app.
+lede: simpipe tells you how fast a program would run on a given machine, and why. It is a cycle-level CPU and GPU micro-architecture simulator that runs unmodified RISC-V and x86-64 Linux binaries, single-threaded or multithreaded, on in-order and out-of-order cores with caches, coherence, DRAM and branch predictors, and it includes an open SIMT GPU. You can drive it from the command line, from Python, or from a desktop app.
 ---
 
 <div class="cards">
-<a class="card" href="quick-start.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Quick start</strong><span>Build simpipe and run a first benchmark in about five minutes.</span></span></a>
+<a class="card" href="quick-start.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Quick start</strong><span>Install simpipe with one line and run a first benchmark in about five minutes.</span></span></a>
 <a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Watch instructions move through the pipeline and read the dashboards.</span></span></a>
 <a class="card" href="python.html"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Python guide</strong><span>Configurations, sweeps, statistics and GPU launches from a script or notebook.</span></span></a>
 <a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned local-memory code.</span></span></a>
-<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Ten ready-to-use labs with commands, observations and questions.</span></span></a>
+<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Twelve ready-to-use labs with commands, observations and questions.</span></span></a>
 <a class="card" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span><strong>Configuration reference</strong><span>Every parameter, its default and what it does.</span></span></a>
 </div>
 
 ## What simpipe is
 
-A micro-architecture simulator answers the question *"how fast would this program run on that machine, and why?"*. simpipe does this at the level of individual clock cycles: it models how instructions are fetched, decoded, scheduled, executed and retired, how loads travel through the caches to DRAM, and how branch predictors guess the path ahead.
+A micro-architecture simulator answers the question *"how fast would this program run on that machine, and why?"*. simpipe answers it one clock cycle at a time: it models how instructions are fetched, decoded, scheduled, executed and retired, how loads travel through the caches to DRAM, how branch predictors guess the path ahead, how threads on different cores fight over cache lines, and how GPU sub-groups wait for each other at a barrier.
 
 simpipe is built to be:
 
-- **Easy to start with.** One `cargo build`, no full-system images, no trace generation. Prebuilt CoreMark, Dhrystone and Embench-IoT binaries are included, and you can write small experiments in RISC-V assembly without a cross compiler.
+- **Easy to start with.** One line installs it, with no full-system images and no trace generation. Prebuilt CoreMark, Dhrystone, Embench-IoT and multithreaded programs are included, and you can write small experiments in RISC-V assembly without a cross compiler.
 - **Accurate by construction.** Programs execute exactly. Their output, exit code and instruction count are identical under every timing configuration (unless they depend on the simulated time they read), and the timing models are checked against throughput derived by hand from each configuration.
 - **Fast.** The Rust engine simulates a detailed 4-wide out-of-order core at millions of instructions per second on compute-bound code, and statistical sampling estimates long runs in a fraction of the time.
 - **Transparent.** Every parameter is visible and editable, and the results explain themselves: top-down breakdowns, per-instruction stall profiles, a pipeline diagram and cache statistics.
@@ -74,9 +74,9 @@ Every instruction is turned into one or more **micro-ops** (uops): small operati
 simpipe has two CPU core models:
 
 - The **in-order pipeline** issues instructions in program order. It supports fine-grained multithreading with four thread-selection policies, configurable depth, optional forwarding and branch prediction. It is the descendant of the original simpipe model.
-- The **out-of-order core** renames registers, keeps up to hundreds of instructions in a reorder buffer (ROB), issues them as soon as their operands are ready, and retires them in order. It models fetch blocks, a unified scheduler, load and store queues with memory-dependence prediction, store-to-load forwarding and functional-unit pools.
+- The **out-of-order core** renames registers, keeps up to hundreds of instructions in a reorder buffer (ROB), issues them as soon as their operands are ready, and retires them in order. It models fetch blocks, a unified scheduler, load and store queues with memory-dependence prediction, store-to-load forwarding and functional-unit pools. With `ooo.threads` it becomes a simultaneous multithreading (SMT) core whose hardware threads issue in the same cycles.
 
-You can run several cores (`cores = N`), each with private L1 and L2 caches and a shared L3. By default each core runs its own copy of the program; with `--multithreaded` the cores run the threads of one pthreads program, which share its memory, and a coherence directory keeps their caches coherent (see [Multithreaded programs](multicore.html)).
+You can run several cores (`cores = N`), each with private L1 and L2 caches and a shared L3. By default each core runs its own copy of the program. With `--multithreaded` the cores run the threads of one pthreads or OpenMP program, which share its memory, and a coherence directory keeps their caches coherent, optionally over a ring, mesh or crossbar (see [Multithreaded programs](multicore.html)).
 
 ### Caches, DRAM and branch predictors
 
@@ -100,7 +100,7 @@ You can override any field: `-s ooo.rob_size=256` on the command line, `cfg["ooo
 
 ### The SIMT GPU
 
-The GPU is a separate device model: a contemporary GPU-style SIMT machine with Compute Units (CUs), Sub-Groups (SGs) of threads, SG schedulers, Work-Groups (WGs) sharing a local memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V. The same kernel can also run with independent thread scheduling (per-thread PCs, as on recent GPUs) or on an array of scalar MIMD cores per CU (`exec_model`), to compare the cost of each design.
+The GPU is a separate device model: a contemporary GPU-style SIMT machine with Compute Units (CUs), Sub-Groups (SGs) of threads, SG schedulers, Work-Groups (WGs) sharing a local memory, coalescing and a cache hierarchy. It models no vendor product, so every parameter is documented. You program it in an open assembly language (`.simt` files), or in [OpenCL C](opencl.html) compiled through SPIR-V. Work-groups synchronize with barriers, scoped fences, collectives and, in cooperative launches, a grid-wide barrier, all of them timed. The same kernel can also run with independent thread scheduling (per-thread PCs, as on recent GPUs) or on an array of scalar MIMD cores per CU (`exec_model`), to compare the cost of each design.
 
 ## Three ways to use simpipe
 

@@ -195,6 +195,37 @@ fn the_last_overlapping_kernel_writes_back_the_l2() {
     assert_eq!(writes(&conc), c[last], "no DRAM write is charged twice");
 }
 
+/// Two equal, independent kernels with `wgs` WGs each (more than the 4
+/// CUs hold in one round) on one stream or on two: the cycles of the plan.
+fn filling_kernels(wgs: u32, streams: [u32; 2]) -> u64 {
+    let k = work_kernel();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let n = wgs * 128;
+    let mut plan = Plan::new();
+    for (j, &s) in streams.iter().enumerate() {
+        let (i, o) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+        let data: Vec<u32> = (0..n).map(|x| x * 3 + j as u32).collect();
+        g.write_u32s(i, &data);
+        plan.launch(s, &k, [wgs, 1, 1], [128, 1, 1], &[i as u32, o as u32, n, 200]);
+    }
+    g.run_plan(&plan).unwrap().cycles
+}
+
+/// A younger kernel spreads its WGs over the CUs as the older kernel frees
+/// them, as on an idle GPU, so two kernels that each fill the GPU are no
+/// slower on two streams than on one (faster when the older one leaves CUs
+/// idle in its last round). The younger kernel used to put all its WGs on
+/// the first CUs that drained, up to the occupancy limit: 1.4x as long.
+#[test]
+fn concurrent_kernels_that_fill_the_gpu_are_no_slower_than_serial() {
+    for wgs in [6, 8, 10, 12, 16, 24] {
+        let serial = filling_kernels(wgs, [0, 0]);
+        let conc = filling_kernels(wgs, [0, 1]);
+        eprintln!("{wgs} WGs: serial {serial}, concurrent {conc}");
+        assert!(conc <= serial, "{wgs} WGs: {conc} cycles on two streams vs {serial} on one");
+    }
+}
+
 #[test]
 fn concurrent_plans_are_deterministic_across_host_threads() {
     let a = two_kernels([0, 1], 1).0;

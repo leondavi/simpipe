@@ -1,0 +1,38 @@
+// sg_shuffle_reduce.simt -- sum of n u32 values with Sub-Group (SG) shuffles.
+//
+// Each SG reduces its values entirely in registers with shfl.down
+// (log2(SG size) steps, no local memory, no barriers); lane 0 of every
+// SG then atomically adds the SG's sum to *out. Works for any SG size
+// thanks to %warpsize.
+// Parameters: [0] in (u32)  [1] out (u32, zeroed)  [2] n
+// Launch: grid = ceil(n / 256), block = 256.
+
+.kernel sg_shuffle_reduce
+    ld.param r0, [0]
+    ld.param r1, [1]
+    ld.param r2, [2]
+    mov r3, %ctaid.x
+    mov r4, %ntid.x
+    mov r5, %tid.x
+    mad.lo.u32 r6, r3, r4, r5   // global index
+    mov r7, 0
+    setp.lt.u32 p0, r6, r2
+    @p0 shl r8, r6, 2
+    @p0 add r8, r8, r0
+    @p0 ld.global.u32 r7, [r8]
+
+    mov r9, %warpsize
+    shr r9, r9, 1               // offset = warpsize / 2
+SHUFFLE:
+    setp.eq.u32 p1, r9, 0
+    @p1 bra REDUCED
+    shfl.down.b32 r10, r7, r9   // value from lane + offset
+    add r7, r7, r10
+    shr r9, r9, 1
+    bra SHUFFLE
+REDUCED:
+    mov r11, %laneid
+    setp.ne.u32 p2, r11, 0
+    @p2 exit
+    atom.global.add.u32 r12, [r1], r7
+    exit

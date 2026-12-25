@@ -17,6 +17,14 @@
 //! crossbar every core and every slice has its own port and every message
 //! makes exactly one traversal. Mesh routing is dimension-ordered (X then
 //! Y); ring messages take the shorter direction (clockwise on a tie).
+//!
+//! Memory controllers: by default they sit behind the L3 slices and a DRAM
+//! request takes no network hops (the model of earlier versions). With
+//! `mc_placement`, there is one controller per DRAM channel on the network:
+//! on a mesh at its corners or spread along its edges, on a ring spread
+//! evenly around it, on a crossbar each on a port of its own. A slice's
+//! miss then crosses the network to the controller of the line's channel
+//! and the data comes back, and write-backs to memory travel the same way.
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +55,32 @@ impl Topology {
     }
 }
 
+/// Where the memory controllers sit on the interconnect (`mem.noc.mc_placement`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum McPlacement {
+    /// Behind the L3 slices: DRAM requests take no network hops.
+    #[default]
+    None,
+    /// Mesh: the four corners (first two diagonally opposite); ring: spread
+    /// evenly from tile 0; crossbar: a port each.
+    Corners,
+    /// Mesh: the middles of the top, bottom, left and right edges (more
+    /// than four spread evenly along the perimeter); ring: spread evenly,
+    /// half a spacing from tile 0; crossbar: a port each.
+    Edges,
+}
+
+impl McPlacement {
+    pub fn name(self) -> &'static str {
+        match self {
+            McPlacement::None => "none",
+            McPlacement::Corners => "corners",
+            McPlacement::Edges => "edges",
+        }
+    }
+}
+
 /// `mem.noc`: the interconnect and the slicing of the L3.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -64,11 +98,21 @@ pub struct NocConfig {
     pub link_bytes: u32,
     /// Mesh columns; 0 = the smallest near-square grid that holds the tiles.
     pub mesh_columns: u32,
+    /// Memory controllers (one per DRAM channel) on the network: `none`
+    /// (behind the slices, no hops), `corners` or `edges`.
+    pub mc_placement: McPlacement,
 }
 
 impl Default for NocConfig {
     fn default() -> Self {
-        NocConfig { topology: Topology::None, l3_slices: 0, hop_latency: 2, link_bytes: 32, mesh_columns: 0 }
+        NocConfig {
+            topology: Topology::None,
+            l3_slices: 0,
+            hop_latency: 2,
+            link_bytes: 32,
+            mesh_columns: 0,
+            mc_placement: McPlacement::None,
+        }
     }
 }
 
@@ -94,6 +138,20 @@ pub struct NocStats {
     /// clockwise links, then the counter-clockwise ones; mesh: four per
     /// router, east, west, north, south).
     pub link_flits: Vec<u64>,
+    /// Routers (tiles) of the network: a ring's or mesh's tiles, or the
+    /// crossbar's ports (cores, then slices, then memory controllers).
+    pub tiles: u32,
+    /// Mesh columns (1 for a ring or crossbar).
+    pub columns: u32,
+    /// Router of each L3 slice and of each core (for drawing and reports).
+    pub slice_tiles: Vec<u32>,
+    pub core_tiles: Vec<u32>,
+    /// Router of each memory controller on the network (empty: the
+    /// controllers sit behind the slices).
+    pub mc_tiles: Vec<u32>,
+    /// Messages to and from the memory controllers, and their hops.
+    pub mc_messages: u64,
+    pub mc_hops: u64,
 }
 
 impl NocStats {
@@ -103,6 +161,65 @@ impl NocStats {
     pub fn avg_latency(&self) -> f64 {
         self.latency_cycles as f64 / self.messages.max(1) as f64
     }
+
+    /// A short name for link `l` (see `link_flits`): `c3`, `s2` or `m0` for
+    /// the crossbar port of core 3, slice 2 or controller 0; `4>5` for the
+    /// ring link from tile 4 to tile 5; `(1,2)E` for the east link of the
+    /// mesh router in column 1, row 2.
+    pub fn link_name(&self, l: usize) -> String {
+        let tiles = self.tiles as usize;
+        match self.topology.as_str() {
+            "crossbar" => {
+                let (c, s) = (self.core_tiles.len(), self.slice_tiles.len());
+                match l {
+                    l if l < c => format!("c{l}"),
+                    l if l < c + s => format!("s{}", l - c),
+                    l => format!("m{}", l - c - s),
+                }
+            }
+            "ring" if tiles > 0 => {
+                let t = l % tiles;
+                if l < tiles {
+                    format!("{t}>{}", (t + 1) % tiles)
+                } else {
+                    format!("{t}>{}", (t + tiles - 1) % tiles)
+                }
+            }
+            "mesh" => {
+                let c = self.columns.max(1) as usize;
+                let t = l / 4;
+                format!("({},{}){}", t % c, t / c, ["E", "W", "N", "S"][l % 4])
+            }
+            _ => format!("{l}"),
+        }
+    }
+
+    /// Fraction of `cycles` link `l` carried a flit.
+    pub fn link_utilization(&self, l: usize, cycles: u64) -> f64 {
+        self.link_flits.get(l).copied().unwrap_or(0) as f64 / cycles.max(1) as f64
+    }
+
+    /// Links that exist (a mesh's edge routers have no outward links; the
+    /// counters of those stay at zero).
+    pub fn real_links(&self) -> usize {
+        match self.topology.as_str() {
+            "mesh" => {
+                let c = self.columns.max(1) as usize;
+                let r = (self.tiles as usize).div_ceil(c);
+                2 * (c.saturating_sub(1) * r + r.saturating_sub(1) * c)
+            }
+            _ => self.link_flits.len(),
+        }
+    }
+
+    /// The `n` busiest links, busiest first: (link, flits). Idle links are
+    /// left out.
+    pub fn busiest_links(&self, n: usize) -> Vec<(usize, u64)> {
+        let mut v: Vec<(usize, u64)> = self.link_flits.iter().copied().enumerate().filter(|&(_, f)| f > 0).collect();
+        v.sort_by_key(|&(l, f)| (std::cmp::Reverse(f), l));
+        v.truncate(n);
+        v
+    }
 }
 
 /// Where a message starts or ends.
@@ -110,6 +227,8 @@ impl NocStats {
 pub enum Endpoint {
     Core(usize),
     Slice(usize),
+    /// A memory controller (one per DRAM channel) placed on the network.
+    Mc(usize),
 }
 
 #[derive(Clone)]
@@ -121,15 +240,79 @@ pub struct Noc {
     cols: usize,
     links: Vec<Calendar>,
     path: Vec<usize>,
+    /// Router of each memory controller on the network (crossbar: its port).
+    mcs: Vec<usize>,
+    /// The memory-system node of each L3 slice (for DRAM requests).
+    slice_nodes: Vec<usize>,
     pub stats: NocStats,
+}
+
+/// Routers of `mcs` memory controllers placed by `p` on a network of
+/// `tiles` routers in `cols` columns (a ring has one column).
+pub fn mc_tiles(topology: Topology, p: McPlacement, tiles: usize, cols: usize, mcs: usize) -> Vec<usize> {
+    if p == McPlacement::None || mcs == 0 || tiles == 0 {
+        return Vec::new();
+    }
+    // Evenly spread over `n` positions, offset by `half` a spacing.
+    let spread = |n: usize, half: bool| -> Vec<usize> {
+        (0..mcs).map(|i| if half { (2 * i + 1) * n / (2 * mcs) } else { i * n / mcs } % n).collect()
+    };
+    match topology {
+        Topology::Ring => spread(tiles, p == McPlacement::Edges),
+        Topology::Mesh => {
+            let c = cols.max(1);
+            let r = tiles.div_ceil(c);
+            if r == 1 || c == 1 {
+                // A one-row (or one-column) mesh is a line: its ends, or
+                // spread along it.
+                return match p {
+                    McPlacement::Corners => (0..mcs).map(|i| if i % 2 == 0 { 0 } else { tiles - 1 }).collect(),
+                    _ => spread(tiles, true),
+                };
+            }
+            let at = |x: usize, y: usize| y * c + x;
+            match p {
+                McPlacement::Corners => {
+                    let corners = [at(0, 0), at(c - 1, r - 1), at(c - 1, 0), at(0, r - 1)];
+                    (0..mcs).map(|i| corners[i % 4]).collect()
+                }
+                _ if mcs <= 4 => {
+                    // The middles of the edges: top, bottom, left, right
+                    // (each pair symmetric about the centre).
+                    let mids = [at((c - 1) / 2, 0), at(c / 2, r - 1), at(0, r / 2), at(c - 1, (r - 1) / 2)];
+                    mids[..mcs].to_vec()
+                }
+                _ => {
+                    // Spread along the perimeter, clockwise from the
+                    // top-left corner.
+                    let mut ring = Vec::new();
+                    ring.extend((0..c).map(|x| at(x, 0)));
+                    ring.extend((1..r).map(|y| at(c - 1, y)));
+                    ring.extend((0..c - 1).rev().map(|x| at(x, r - 1)));
+                    ring.extend((1..r - 1).rev().map(|y| at(0, y)));
+                    spread(ring.len(), true).into_iter().map(|i| ring[i]).collect()
+                }
+            }
+        }
+        // A crossbar port each (numbered after the cores and slices).
+        Topology::Crossbar => (0..mcs).collect(),
+        Topology::None => Vec::new(),
+    }
 }
 
 impl Noc {
     pub fn new(cfg: &NocConfig, cores: usize, slices: usize) -> Self {
+        Self::with_mcs(cfg, cores, slices, 0)
+    }
+
+    /// A network with `mcs` memory controllers placed by `cfg.mc_placement`
+    /// (none with `McPlacement::None`).
+    pub fn with_mcs(cfg: &NocConfig, cores: usize, slices: usize, mcs: usize) -> Self {
         let (cores, slices) = (cores.max(1), slices.max(1));
+        let mcs = if cfg.mc_placement == McPlacement::None { 0 } else { mcs };
         let ends = cores.max(slices);
         let (tiles, cols, nlinks) = match cfg.topology {
-            Topology::Crossbar => (cores + slices, 1, cores + slices),
+            Topology::Crossbar => (cores + slices + mcs, 1, cores + slices + mcs),
             Topology::Ring => (ends, 1, 2 * ends),
             Topology::Mesh => {
                 let cols = match cfg.mesh_columns {
@@ -141,7 +324,13 @@ impl Noc {
             }
             Topology::None => (ends, 1, 0),
         };
-        Noc {
+        let mut mcs = mc_tiles(cfg.topology, cfg.mc_placement, tiles, cols, mcs);
+        if cfg.topology == Topology::Crossbar {
+            for m in mcs.iter_mut() {
+                *m += cores + slices;
+            }
+        }
+        let mut n = Noc {
             cfg: cfg.clone(),
             cores,
             slices,
@@ -149,8 +338,32 @@ impl Noc {
             cols,
             links: (0..nlinks).map(|_| Calendar::new(1)).collect(),
             path: Vec::new(),
-            stats: NocStats { topology: cfg.topology.name().into(), link_flits: vec![0; nlinks], ..Default::default() },
-        }
+            mcs,
+            slice_nodes: Vec::new(),
+            stats: NocStats::default(),
+        };
+        n.reset_stats();
+        n
+    }
+
+    /// Whether memory controllers sit on the network.
+    pub fn has_mcs(&self) -> bool {
+        !self.mcs.is_empty()
+    }
+
+    /// The controller of DRAM channel `ch`.
+    pub fn mc_of(&self, ch: usize) -> usize {
+        ch % self.mcs.len().max(1)
+    }
+
+    /// Tell the network which memory-system nodes are the L3 slices.
+    pub(super) fn set_slice_nodes(&mut self, nodes: Vec<usize>) {
+        self.slice_nodes = nodes;
+    }
+
+    /// The slice that memory-system node `node` is, if any.
+    pub(super) fn slice_of(&self, node: usize) -> Option<usize> {
+        self.slice_nodes.iter().position(|&n| n == node)
     }
 
     /// The router (crossbar: port) of an endpoint.
@@ -159,6 +372,7 @@ impl Noc {
         match (self.cfg.topology, e) {
             (Topology::Crossbar, Endpoint::Core(c)) => c,
             (Topology::Crossbar, Endpoint::Slice(s)) => self.cores + s,
+            (_, Endpoint::Mc(m)) => self.mcs[m],
             (_, Endpoint::Core(c)) => c * ends / self.cores,
             (_, Endpoint::Slice(s)) => s * ends / self.slices,
         }
@@ -236,6 +450,10 @@ impl Noc {
         if bytes > CTRL_BYTES {
             s.data_messages += 1;
         }
+        if matches!(a, Endpoint::Mc(_)) || matches!(b, Endpoint::Mc(_)) {
+            s.mc_messages += 1;
+            s.mc_hops += self.path.len() as u64;
+        }
         if self.path.is_empty() {
             return t;
         }
@@ -264,9 +482,17 @@ impl Noc {
     }
 
     pub fn reset_stats(&mut self) {
-        let n = self.stats.link_flits.len();
-        self.stats =
-            NocStats { topology: self.cfg.topology.name().into(), link_flits: vec![0; n], ..Default::default() };
+        let tile = |e| self.tile(e) as u32;
+        self.stats = NocStats {
+            topology: self.cfg.topology.name().into(),
+            link_flits: vec![0; self.links.len()],
+            tiles: self.tiles as u32,
+            columns: self.cols as u32,
+            core_tiles: (0..self.cores).map(|c| tile(Endpoint::Core(c))).collect(),
+            slice_tiles: (0..self.slices).map(|s| tile(Endpoint::Slice(s))).collect(),
+            mc_tiles: (0..self.mcs.len()).map(|m| tile(Endpoint::Mc(m))).collect(),
+            ..Default::default()
+        };
     }
 }
 
@@ -331,5 +557,35 @@ mod tests {
         let b = r.send(Endpoint::Core(1), Endpoint::Slice(0), 72, 0, 0);
         assert_eq!(a, b);
         assert_eq!(r.stats.contention_cycles, 0);
+    }
+
+    #[test]
+    fn link_names_utilization_and_the_busiest_links() {
+        let mut m = noc(Topology::Mesh, 16, 16);
+        // 0 -> 15: east along row 0, then south down column 3.
+        m.send(Endpoint::Core(0), Endpoint::Slice(15), 72, 0, 0);
+        m.send(Endpoint::Core(1), Endpoint::Slice(2), CTRL_BYTES, 0, 0);
+        let s = &m.stats;
+        assert_eq!((s.tiles, s.columns), (16, 4));
+        // A 4x4 mesh has 2 x (3 x 4 + 3 x 4) = 48 links.
+        assert_eq!(s.real_links(), 48);
+        let top = s.busiest_links(2);
+        assert_eq!(s.link_name(top[0].0), "(1,0)E");
+        assert_eq!(top[0].1, 3 + 1);
+        assert!((s.link_utilization(top[0].0, 8) - 0.5).abs() < 1e-9);
+        assert_eq!(s.link_name(4 * 7 + 3), "(3,1)S");
+        let r = noc(Topology::Ring, 4, 4);
+        assert_eq!((r.stats.link_name(3), r.stats.link_name(4)), ("3>0".to_string(), "0>3".to_string()));
+        let x = Noc::with_mcs(
+            &NocConfig { topology: Topology::Crossbar, mc_placement: McPlacement::Edges, ..Default::default() },
+            2,
+            2,
+            2,
+        );
+        assert_eq!(x.stats.mc_tiles, vec![4, 5]);
+        assert_eq!(
+            (x.stats.link_name(1), x.stats.link_name(2), x.stats.link_name(5)),
+            ("c1".into(), "s0".into(), "m1".into())
+        );
     }
 }

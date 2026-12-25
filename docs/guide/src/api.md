@@ -1,12 +1,24 @@
 ---
 title: API reference
 description: Where to find the reference documentation of the simpipe Rust crate (rustdoc), the Python package and the command line, and how to build it locally.
-lede: simpipe has three programming interfaces - the Rust engine, the Python package and the command line. Each has a complete reference generated from the code itself.
+lede: simpipe has three programming interfaces, the Rust engine, the Python package and the command line, and each has a complete reference generated from the code itself. This page tells you where each one lives and which to start with.
 ---
+
+## Which one do I need?
+
+Most people never need more than the command line and the Python package. Pick by what you want to do:
+
+| You want to | Use | Start with |
+|---|---|---|
+| Run programs and kernels, script sweeps in the shell | The command line | [CLI reference](cli.html) |
+| Script experiments, sweep parameters into pandas, plot, step a simulation from a notebook | The Python package | [Python guide](python.html), then the [Python API reference](python-api.html) |
+| Change a model, add a component, or embed the engine in your own Rust program | The Rust crate `simpipe-core` | [Architecture guide](architecture.html), then the rustdoc reference below |
+
+All three drive the same engine with the same configuration tree, so a result from one is reproducible from the others.
 
 ## Python package
 
-The [Python API reference](python-api.html) lists every public module, class, function and property of the `simpipe` package with its signature and documentation. It is generated from the package's docstrings by `docs/tools/python_api.py`. Start with the [Python guide](python.html) for a tour with examples.
+The [Python API reference](python-api.html) lists every public module, class, function and property of the `simpipe` package with its signature and documentation. It is generated from the package's docstrings by `docs/tools/python_api.py`, so it always matches the code. For a guided tour with examples, start with the [Python guide](python.html).
 
 In an interactive session, the same documentation is one call away:
 
@@ -18,11 +30,11 @@ help(sp.Config)
 
 ## Rust crate simpipe-core
 
-The engine is the Rust library `simpipe-core`. Its rustdoc reference covers the simulation facade (`sim::Simulation`), the configuration (`config::SimConfig`, `gpu::GpuConfig`), the statistics, the GPU (`gpu::Gpu`) and the building blocks of the models. Read the [architecture guide](architecture.html) first for the big picture.
+The engine is the Rust library `simpipe-core`. Its rustdoc reference covers the simulation facade (`sim::Simulation`), the configuration (`config::SimConfig`, `gpu::GpuConfig`), the statistics, the GPU (`gpu::Gpu`) and the building blocks of the models. Read the [architecture guide](architecture.html) first for the big picture: it tells you which module does what.
 
 <p><a class="btn btn--ghost btn--sm" href="../api/index.html">Open the simpipe-core API reference</a></p>
 
-The reference is built by the documentation workflow and published with the website. To build and read it locally:
+The documentation workflow builds the reference and publishes it with the website. To build and read it locally:
 
 ```shell
 python3 docs/tools/build_api.py      # cargo doc, copied to docs/api/
@@ -51,6 +63,8 @@ fn main() -> Result<(), simpipe_core::SimError> {
 }
 ```
 
+`run` goes to the end in one call. To watch a simulation as it goes, call `step(max_cycles)` in a loop instead and look at the machine between steps: `cores_snapshot()` gives every core and thread (the data behind the GUI's Cores tab), `thread_snapshot()` the threads of a multithreaded process, and `stats()` the statistics so far. A GPU launch works the same way: `Gpu::begin_launch` returns a `LaunchRun` that you `step`, with `cores_snapshot()` and `barrier_waits()` in between; `Gpu::launch` and `Gpu::launch_cooperative` run a whole launch at once.
+
 ## Command line
 
-The [CLI reference](cli.html) documents every subcommand and option. The installed command also documents itself: `simpipe --help`, `simpipe <command> --help`, and `simpipe manpage` for a man page.
+The [CLI reference](cli.html) documents every subcommand and option. The installed command also documents itself: `simpipe --help`, `simpipe <command> --help`, and `simpipe manpage` for a man page (on macOS and Linux the packages install it, so `man simpipe` works too).

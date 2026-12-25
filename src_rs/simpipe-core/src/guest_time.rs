@@ -23,9 +23,9 @@
 //!   instruction, at 1 GHz: 1 instruction = 1 ns, as before.
 //! * The threads of a multithreaded process ([`crate::threads`]) share the
 //!   process's clock: the global cycle at each reading's fetch when timed,
-//!   the instructions of all threads when untimed. Futex timeouts are not
-//!   measured against it (a timed wait expires only when every live thread
-//!   is blocked).
+//!   the instructions of all threads when untimed (plus the time that passes
+//!   while every thread waits for a timer). Futex timeouts and sleeps are
+//!   measured against it.
 //!
 //! Wall-clock and CPU-time values are cycles divided by the core frequency
 //! (`freq_ghz`), computed in integer arithmetic, so every run is
@@ -139,6 +139,21 @@ impl GuestClock {
     /// process before each instruction, instead of the reading thread's.
     pub fn set_process_insts(&mut self, n: Option<u64>) {
         self.process_insts = n;
+    }
+
+    /// Core frequency in kHz (the clock converts cycles to nanoseconds as
+    /// `cycles * 10^6 / khz`).
+    pub fn khz(&self) -> u64 {
+        self.khz
+    }
+
+    /// The simulation cycle at which this clock reads `cycles`, while it
+    /// follows the simulation clock (`None` when untimed).
+    pub fn sim_cycle_of(&self, cycles: u64) -> Option<u64> {
+        match (&self.sim, self.timed) {
+            (Some(_), true) => Some(self.start.saturating_add(cycles.saturating_sub(self.base))),
+            _ => None,
+        }
     }
 
     /// Core frequency in GHz.
@@ -258,6 +273,22 @@ mod tests {
         d.set_timed(true, 6003);
         assert!(!d.is_timed());
         assert_eq!(d.cycles(6010), 6010);
+    }
+
+    #[test]
+    fn timed_cycles_map_back_to_simulation_cycles() {
+        let sim = SimClock::new();
+        let mut c = GuestClock::default();
+        c.attach(sim.clone(), 0);
+        assert_eq!(c.sim_cycle_of(10), None, "untimed");
+        // 500 untimed instructions, then timed from simulation cycle 200.
+        sim.set(200);
+        c.set_timed(true, 500);
+        sim.set(260);
+        assert_eq!(c.cycles(0), 560);
+        assert_eq!(c.sim_cycle_of(560), Some(260));
+        assert_eq!(c.sim_cycle_of(1000), Some(700));
+        assert_eq!(c.khz(), 1_000_000);
     }
 
     #[test]

@@ -118,6 +118,12 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style_of(Theme::Light, s);
 }
 
+/// The frame of dialog windows (Settings, About): the window look with
+/// room around the content.
+pub fn dialog_frame() -> egui::Frame {
+    egui::Frame::window(&style()).inner_margin(Margin::symmetric(20, 16))
+}
+
 pub fn style() -> Style {
     let mut s = Style {
         text_styles: [

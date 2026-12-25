@@ -59,11 +59,32 @@ const SF: u64 = 1 << 7;
 const DF: u64 = 1 << 10;
 const OF: u64 = 1 << 11;
 const ARITH_FLAGS: u64 = CF | PF | AF | ZF | SF | OF;
+/// Alignment check and ID: user-writable through popf (toggling ID is how
+/// programs detect cpuid).
+const AC: u64 = 1 << 18;
+const ID: u64 = 1 << 21;
 
 const DCACHE_SIZE: usize = 4096;
 const MXCSR_RESET: u32 = 0x1f80;
 /// CPUID leaf 1 EDX (also AT_HWCAP): FPU TSC CX8 CMOV MMX FXSR SSE SSE2.
 pub const CPUID1_EDX: u32 = 0x0780_8111 | (1 << 25) | (1 << 26);
+/// CPUID leaf 4 (deterministic cache parameters), subleaf `i`: a fixed
+/// description of the default caches (64-byte lines; 32 KiB 8-way L1 data
+/// and instruction caches, a 512 KiB 8-way L2 and a 4 MiB 16-way L3, as in
+/// the `ooo-medium` preset), each private to one logical processor.
+fn cpuid_cache(i: u32) -> (u32, u32, u32, u32) {
+    // (type: 1 data, 2 instruction, 3 unified; level; KiB; ways)
+    const CACHES: [(u32, u32, u32, u32); 4] = [(1, 1, 32, 8), (2, 1, 32, 8), (3, 2, 512, 8), (3, 3, 4096, 16)];
+    match CACHES.get(i as usize) {
+        Some(&(ty, level, kib, ways)) => {
+            let line = 64;
+            let sets = kib * 1024 / (ways * line);
+            (ty | level << 5 | 1 << 8, (ways - 1) << 22 | (line - 1), sets - 1, 0)
+        }
+        None => (0, 0, 0, 0),
+    }
+}
+
 /// Writable MXCSR bits (DAZ included).
 const MXCSR_MASK: u32 = 0xffff;
 
@@ -228,6 +249,8 @@ pub struct X86Frontend {
     cur_ea: u64,
     /// Architectural state saved while a wrong path executes (see `spec.rs`).
     spec_saved: Option<Box<X86Frontend>>,
+    /// CPU number reported by `getcpu` (the global hardware thread index).
+    hart_id: u64,
 }
 
 impl X86Frontend {
@@ -268,6 +291,7 @@ impl X86Frontend {
             fpu: x87::X87::default(),
             cur_ea: 0,
             spec_saved: None,
+            hart_id: 0,
         }
     }
 
@@ -487,9 +511,13 @@ impl X86Frontend {
         let pc = self.rip;
         let slot = (pc as usize ^ (pc >> 12) as usize) & (DCACHE_SIZE - 1);
         let raw = self.mem.read_u64(pc);
-        if self.dc_tag[slot] == pc && self.dc_raw[slot] == raw {
+        // A thread's cache is allocated at its first miss (see `spawn_thread`).
+        if self.dc_tag.get(slot) == Some(&pc) && self.dc_raw[slot] == raw {
             let inst = self.dc_inst[slot];
             if inst.len <= 8 || self.dc_raw2[slot] == self.mem.read_u64(pc + 8) & tail_mask(inst.len) {
+                if self.mem.has_fault() {
+                    self.forgive_fetch_window(pc, inst.len);
+                }
                 return Ok(inst);
             }
         }
@@ -499,11 +527,33 @@ impl X86Frontend {
         let mut buf = [0u8; 16];
         self.mem.read_bytes(pc, &mut buf);
         let inst = decode(&buf, pc)?;
+        if self.mem.has_fault() {
+            self.forgive_fetch_window(pc, inst.len);
+        }
+        if self.dc_tag.is_empty() {
+            self.dc_tag = vec![u64::MAX; DCACHE_SIZE];
+            self.dc_raw = vec![0; DCACHE_SIZE];
+            self.dc_raw2 = vec![0; DCACHE_SIZE];
+            self.dc_inst = vec![inst; DCACHE_SIZE];
+        }
         self.dc_tag[slot] = pc;
         self.dc_raw[slot] = raw;
         self.dc_raw2[slot] = u64::from_le_bytes(buf[8..].try_into().unwrap()) & tail_mask(inst.len);
         self.dc_inst[slot] = inst;
         Ok(inst)
+    }
+
+    /// The fetch window (16 bytes) reaches past the last mapped page when an
+    /// instruction ends a segment. With strict memory that read records a
+    /// fault although the instruction's own bytes are all mapped: drop it
+    /// then (no fault is pending when an instruction is fetched).
+    #[cold]
+    #[inline(never)]
+    fn forgive_fetch_window(&mut self, pc: u64, len: u8) {
+        let last = pc.wrapping_add(len.max(1) as u64 - 1);
+        if self.mem.is_mapped(last) || self.mem.in_region(last) {
+            self.mem.take_fault();
+        }
     }
 
     // ----- uop cracking ---------------------------------------------------
@@ -665,6 +715,16 @@ impl X86Frontend {
             200 => nr::TKILL,
             202 => nr::FUTEX,
             204 => nr::SCHED_GETAFFINITY,
+            203 => nr::SCHED_SETAFFINITY,
+            142 => nr::SCHED_SETPARAM,
+            143 => nr::SCHED_GETPARAM,
+            144 => nr::SCHED_SETSCHEDULER,
+            145 => nr::SCHED_GETSCHEDULER,
+            146 => nr::SCHED_GET_PRIORITY_MAX,
+            147 => nr::SCHED_GET_PRIORITY_MIN,
+            309 => nr::GETCPU,
+            324 => nr::MEMBARRIER,
+            334 => nr::RSEQ,
             218 => nr::SET_TID_ADDRESS,
             228 => nr::CLOCK_GETTIME,
             229 => nr::CLOCK_GETRES,
@@ -679,6 +739,10 @@ impl X86Frontend {
             318 => nr::GETRANDOM,
             332 => nr::STATX,
             nr::SIMPIPE_ROI => nr::SIMPIPE_ROI,
+            // The device interface of heterogeneous mode: the same numbers
+            // and arguments on both ISAs.
+            crate::hetero::nr::FIRST..=crate::hetero::nr::LAST => n,
+            267 | 89 => nr::READLINKAT,
             17 => nr::PREAD64,
             56 => nr::CLONE,
             435 => nr::CLONE3,
@@ -708,12 +772,12 @@ impl X86Frontend {
             296 => nr::PWRITEV,
             85 => nr::OPENAT,
             // Handled locally below.
-            89 | 158 | 63 | 201 => u64::MAX,
+            158 | 63 | 201 => u64::MAX,
             _ => u64::MAX - 1,
         };
         const AT_FDCWD: u64 = -100i64 as u64;
         let a = match n {
-            2 | 4 | 6 | 21 => [AT_FDCWD, a[0], a[1], a[2], 0, 0],
+            2 | 4 | 6 | 21 | 89 => [AT_FDCWD, a[0], a[1], a[2], 0, 0],
             33 => [a[0], a[1], u64::MAX, 0, 0, 0],
             // mkdir(path, mode), chmod(path, mode), unlink(path), rmdir(path)
             // (unlinkat with AT_REMOVEDIR), creat(path, mode) (open with
@@ -729,7 +793,6 @@ impl X86Frontend {
         };
         let ret: i64 = if generic == u64::MAX {
             match n {
-                89 => -2, // readlink: ENOENT
                 158 => match a[0] {
                     0x1001 => {
                         self.gs_base = a[1];
@@ -772,13 +835,17 @@ impl X86Frontend {
             self.env.note_unknown(n);
             -38 // ENOSYS
         } else {
-            match self.env.syscall(generic, a, &mut self.mem, self.instret) {
+            let r = match self.env.syscall(generic, a, &mut self.mem, self.instret) {
                 SysOutcome::Ret(v) => v,
                 SysOutcome::Exit(code) => {
                     self.exit = Some(code);
                     0
                 }
+            };
+            if generic == nr::GETCPU {
+                crate::isa::report_cpu(&self.env, &mut self.mem, a[0], self.hart_id);
             }
+            r
         };
         self.gpr[0] = ret as u64;
         if let Some(what) = self.env.take_strict_error() {
@@ -814,6 +881,12 @@ impl X86Frontend {
         self.rip = next;
         if let Some(m) = i.dst.mem().or(i.src.mem()).or(i.src2.mem()) {
             self.cur_ea = self.ea(m);
+            if self.cur_ea & 15 != 0 && decode::needs_m128_alignment(i.op) {
+                return Err(SimError::Other(format!(
+                    "x86 #GP: misaligned 16-byte SSE operand 0x{:x} at pc 0x{pc:x}",
+                    self.cur_ea
+                )));
+            }
         }
         let sz = i.size;
         use OpClass::*;
@@ -1220,6 +1293,13 @@ impl X86Frontend {
                 match i.op {
                     Op::Bsf | Op::Bsr => {
                         if v == 0 {
+                            // The destination keeps its value, but a 32-bit
+                            // write still clears the upper half (as on
+                            // hardware and in the Linux kernel's ffs()).
+                            if sz == 4 {
+                                let old = self.read(&i.dst, 4);
+                                self.write(&i.dst, 4, old);
+                            }
                             self.set_flags(ZF, ZF);
                         } else {
                             let r = if i.op == Op::Bsf { v.trailing_zeros() } else { 63 - v.leading_zeros() };
@@ -1363,6 +1443,8 @@ impl X86Frontend {
                 let target = next.wrapping_add(self.read(&i.src, 8));
                 let taken = match i.op {
                     Op::Jcc(cc2) => cond(self.rflags, cc2),
+                    // jecxz (0x67) tests ECX only.
+                    _ if i.size2 == 4 => self.gpr[1] as u32 == 0,
                     _ => self.gpr[1] == 0,
                 };
                 if taken {
@@ -1493,13 +1575,27 @@ impl X86Frontend {
                 // stays set because it is architectural in x86-64 and runtimes
                 // assume it; executing an MMX instruction fails with a clear error.
                 let (a, b, c, d) = match leaf {
-                    0 => (1u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32), // "GenuineIntel"-style
+                    // The vendor string is a compatibility identifier that the
+                    // C library requires, not a modelled design: glibc reads
+                    // the cache leaves (2 and 4) and sizes memcpy and malloc
+                    // from them only for the vendors it knows. With any other
+                    // identifier the bundled OpenMP programs exhaust guest
+                    // memory and the pthreads programs take other paths.
+                    0 => (4u32, 0x756e_6547u32, 0x6c65_746eu32, 0x4965_6e69u32),
                     // family 6: FPU TSC CX8 CMOV MMX FXSR SSE SSE2 (edx), CX16 POPCNT (ecx); no SSE3+.
                     1 => (0x0006_06a0, 0, (1 << 13) | (1 << 23), CPUID1_EDX),
+                    // Cache descriptors: one descriptor, 0xff = "see leaf 4".
+                    2 => (0x0000_ff01, 0, 0, 0),
+                    // Deterministic cache parameters (subleaf in ecx). C
+                    // libraries size their copy strategies from them (glibc's
+                    // memcpy picks its non-temporal threshold from the L3).
+                    4 => cpuid_cache(self.gpr[1] as u32),
                     0x8000_0000 => (0x8000_0001, 0, 0, 0),
                     // LAHF/SAHF and LZCNT (ecx); SYSCALL, NX and long mode (edx).
                     0x8000_0001 => (0, 0, 1 | (1 << 5), (1 << 11) | (1 << 20) | (1 << 29)),
-                    _ => (0, 0, 0, 0),
+                    // A leaf above the maximum basic or extended leaf returns
+                    // the highest basic leaf (as on hardware).
+                    _ => cpuid_cache(self.gpr[1] as u32),
                 };
                 self.gpr[0] = a as u64;
                 self.gpr[3] = b as u64;
@@ -1577,7 +1673,7 @@ impl X86Frontend {
                 let sp = self.gpr[4];
                 let v = self.mem.read_u64(sp);
                 self.gpr[4] = sp.wrapping_add(8);
-                self.rflags = (v & (ARITH_FLAGS | DF)) | 0x202;
+                self.rflags = (v & (ARITH_FLAGS | DF | AC | ID)) | 0x202;
                 let u = e.uop(Load, &[], &[REG_RFLAGS]);
                 u.mem = Some(MemInfo { addr: sp, size: 8 });
             }
@@ -2032,7 +2128,7 @@ impl X86Frontend {
         let d = op_reg(&i.dst);
         let s = op_reg(&i.src);
         match kind {
-            SseMov::Vec128 => {
+            SseMov::Vec128(_) => {
                 let v = self.read128(&i.src);
                 self.write128(&i.dst, v);
                 if let Some((m, a, sz)) = self.mem_of(&i.src, 16) {
@@ -2141,39 +2237,52 @@ impl X86Frontend {
         }
     }
 
+    /// The string instructions. Each (rep) iteration is one dynamic
+    /// instruction: the access, the pointer updates (ALU micro-ops: stores
+    /// write no register), and with a rep prefix the count update and a
+    /// conditional branch back to the instruction while it repeats.
     fn exec_string(&mut self, i: &Inst, pc: u64, next: u64, e: &mut Emit) {
         use OpClass::*;
         let sz = i.size;
         let rep = i.rep != 0;
-        if rep && self.gpr[1] == 0 {
-            e.uop(IntAlu, &[1], &[]);
+        let cmp = matches!(i.op, Op::Cmps | Op::Scas);
+        // A 0x67 prefix: ECX, ESI and EDI, updated as 32-bit registers.
+        let a32 = i.size2 == 4;
+        let amask = if a32 { u32::MAX as u64 } else { u64::MAX };
+        if rep && self.gpr[1] & amask == 0 {
+            // Nothing to do: the loop exits at once.
+            let u = e.uop(Branch, &[1], &[]);
+            u.branch = Some(BranchInfo { kind: BranchKind::Cond, taken: false, target: pc });
             return;
         }
         let step: u64 = if self.rflags & DF != 0 { (sz as u64).wrapping_neg() } else { sz as u64 };
-        let (rsi, rdi) = (self.gpr[6], self.gpr[7]);
+        let (rsi, rdi) = (self.gpr[6] & amask, self.gpr[7] & amask);
+        let adv = |r: u64| r.wrapping_add(step) & amask;
         let mut cmp_eq = true;
         match i.op {
             Op::Movs => {
                 let v = self.mem.read_sized(rsi, sz);
                 self.mem.write_sized(rdi, sz, v);
-                self.gpr[6] = rsi.wrapping_add(step);
-                self.gpr[7] = rdi.wrapping_add(step);
+                self.gpr[6] = adv(rsi);
+                self.gpr[7] = adv(rdi);
                 let u = e.uop(Load, &[6], &[REG_TMP0, 6]);
                 u.mem = Some(MemInfo { addr: rsi, size: sz });
-                let u = e.uop(Store, &[7, REG_TMP0], &[7]);
+                let u = e.uop(Store, &[7, REG_TMP0], &[]);
                 u.mem = Some(MemInfo { addr: rdi, size: sz });
+                e.uop(IntAlu, &[7], &[7]);
             }
             Op::Stos => {
                 let v = self.get_reg(0, sz);
                 self.mem.write_sized(rdi, sz, v);
-                self.gpr[7] = rdi.wrapping_add(step);
-                let u = e.uop(Store, &[7, 0], &[7]);
+                self.gpr[7] = adv(rdi);
+                let u = e.uop(Store, &[7, 0], &[]);
                 u.mem = Some(MemInfo { addr: rdi, size: sz });
+                e.uop(IntAlu, &[7], &[7]);
             }
             Op::Lods => {
                 let v = self.mem.read_sized(rsi, sz);
                 self.set_reg(0, sz, v);
-                self.gpr[6] = rsi.wrapping_add(step);
+                self.gpr[6] = adv(rsi);
                 let merge = if sz < 4 { 0 } else { REG_NONE };
                 let u = e.uop(Load, &[6, merge], &[0, 6]);
                 u.mem = Some(MemInfo { addr: rsi, size: sz });
@@ -2184,8 +2293,8 @@ impl X86Frontend {
                 let (_, f) = Self::sub_flags(a, b, 0, sz);
                 self.set_flags(ARITH_FLAGS, f);
                 cmp_eq = a & mask(sz) == b & mask(sz);
-                self.gpr[6] = rsi.wrapping_add(step);
-                self.gpr[7] = rdi.wrapping_add(step);
+                self.gpr[6] = adv(rsi);
+                self.gpr[7] = adv(rdi);
                 let u = e.uop(Load, &[6], &[REG_TMP0, 6]);
                 u.mem = Some(MemInfo { addr: rsi, size: sz });
                 let u = e.uop(Load, &[7], &[REG_TMP1, 7]);
@@ -2199,23 +2308,28 @@ impl X86Frontend {
                 let (_, f) = Self::sub_flags(a, b, 0, sz);
                 self.set_flags(ARITH_FLAGS, f);
                 cmp_eq = a == b & mask(sz);
-                self.gpr[7] = rdi.wrapping_add(step);
+                self.gpr[7] = adv(rdi);
                 let u = e.uop(Load, &[7], &[REG_TMP0, 7]);
                 u.mem = Some(MemInfo { addr: rdi, size: sz });
                 e.uop(IntAlu, &[0, REG_TMP0], &[REG_RFLAGS]);
             }
         }
         if rep {
-            self.gpr[1] = self.gpr[1].wrapping_sub(1);
+            self.gpr[1] = self.gpr[1].wrapping_sub(1) & amask;
             e.uop(IntAlu, &[1], &[1]);
-            let cmp = matches!(i.op, Op::Cmps | Op::Scas);
             let cont = self.gpr[1] != 0 && (!cmp || (if i.rep == 1 { cmp_eq } else { !cmp_eq }));
             self.rip = if cont { pc } else { next };
+            let srcs: &[ArchReg] = if cmp { &[1, REG_RFLAGS] } else { &[1] };
+            let u = e.uop(Branch, srcs, &[]);
+            u.branch = Some(BranchInfo { kind: BranchKind::Cond, taken: cont, target: pc });
         }
     }
 }
 
 impl Frontend for X86Frontend {
+    fn set_hart_id(&mut self, id: u64) {
+        self.hart_id = id;
+    }
     fn unknown_syscalls(&self) -> std::collections::BTreeMap<u64, u64> {
         self.env.unknown_syscalls().clone()
     }
@@ -2288,6 +2402,9 @@ impl Frontend for X86Frontend {
 
     fn output(&self) -> &[u8] {
         &self.env.stdout
+    }
+    fn output_capture(&self) -> Option<&crate::syscall::capture::OutputCapture> {
+        Some(&self.env.stdout)
     }
 
     fn regs(&self) -> Vec<RegValue> {
@@ -2366,13 +2483,23 @@ impl Frontend for X86Frontend {
     }
 
     fn spawn_thread(&mut self, stack: u64, tls: Option<u64>) -> Option<Box<dyn Frontend>> {
-        // Copy everything but the shared state (left empty in the copy).
+        // Copy everything but the shared state (left empty in the copy) and
+        // the decode cache: the child allocates its own at its first fetch,
+        // so creating a thread does not copy the parent's.
         let mem = std::mem::take(&mut self.mem);
         let env = std::mem::replace(&mut self.env, Box::new(LinuxEnv::new(0)));
+        let dc = (
+            std::mem::take(&mut self.dc_tag),
+            std::mem::take(&mut self.dc_raw),
+            std::mem::take(&mut self.dc_raw2),
+            std::mem::take(&mut self.dc_inst),
+        );
+        let spec = self.spec_saved.take();
         let mut child = Box::new(self.clone());
-        child.spec_saved = None;
         self.mem = mem;
         self.env = env;
+        (self.dc_tag, self.dc_raw, self.dc_raw2, self.dc_inst) = dc;
+        self.spec_saved = spec;
         child.gpr[0] = 0;
         if stack != 0 {
             child.gpr[4] = stack;

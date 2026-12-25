@@ -117,8 +117,8 @@ fn cases() -> Vec<Case> {
     });
     let n = 3000u32;
     v.push(Case {
-        name: "warp_shuffle_reduce",
-        kernel: simt("warp_shuffle_reduce.simt"),
+        name: "sg_shuffle_reduce",
+        kernel: simt("sg_shuffle_reduce.simt"),
         buffers: vec![(0..n).map(|i| i % 17).collect(), vec![0]],
         params: vec![P::Buf(0), P::Buf(1), P::Val(n)],
         grid: [n.div_ceil(256), 1, 1],

@@ -7,7 +7,7 @@
 class Simpipe < Formula
   desc "Cycle-level CPU and GPU micro-architecture simulator"
   homepage "https://leondavi.github.io/simpipe/"
-  version "0.1.4"
+  version "0.1.5"
   license "GPL-3.0-or-later"
 
   livecheck do

@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use eframe::egui::{
-    self, emath::TSTransform, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind,
+    self, emath::TSTransform, pos2, vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 use serde_json::Value;
 use simpipe_core::config::SimConfig;
@@ -345,6 +345,11 @@ impl App {
         let legend_h = 36.0;
         let canvas = Rect::from_min_max(avail.min, pos2(avail.right(), avail.bottom() - legend_h));
         self.arch.canvas = canvas;
+        // A small canvas (a short window, a large interface scale) shows the
+        // scene laid out at the smallest size its labels fit, scaled down.
+        let fit = fit_scale(canvas.size());
+        let lcanvas = Rect::from_min_size(canvas.min, canvas.size() / fit);
+        let fit_t = TSTransform::new(canvas.min.to_vec2() * (1.0 - fit), fit);
         let resp = ui.allocate_rect(avail, Sense::click());
         let now = self.arch.now();
         let (running, empty_hint) = match mode {
@@ -359,7 +364,7 @@ impl App {
                     }
                 }
                 let view = self.arch.cpu_view;
-                if self.arch.panel.ensure_scene(View::Cpu(view), h, canvas, |size| layout_cpu::build(&cfg, view, size))
+                if self.arch.panel.ensure_scene(View::Cpu(view), h, lcanvas, |size| layout_cpu::build(&cfg, view, size))
                 {
                     self.arch.hover = None;
                     self.arch.hover_wire = None;
@@ -383,12 +388,12 @@ impl App {
                     }
                 }
                 let view = self.arch.gpu_view;
-                if self.arch.panel.ensure_scene(View::Gpu(view), h, canvas, |size| layout_gpu::build(&cfg, view, size))
+                if self.arch.panel.ensure_scene(View::Gpu(view), h, lcanvas, |size| layout_gpu::build(&cfg, view, size))
                 {
                     self.arch.hover = None;
                     self.arch.hover_wire = None;
                 }
-                let stats = self.gpu_result.as_ref().map(|r| &r.stats);
+                let stats = self.gpu_result.as_ref().map(|r| &*r.stats);
                 self.arch.panel.ingest_gpu(now, &cfg, stats, self.gpu_epoch);
                 let hint = (stats.is_none() && !self.gpu_busy)
                     .then_some("Launch a kernel: the compute units heat up as they work.");
@@ -411,7 +416,7 @@ impl App {
         // ---------------------------------------------------- interaction
         let a = &mut self.arch;
         let interactive = a.video_time.is_none();
-        let hover_pos = resp.hover_pos().filter(|p| canvas.contains(*p) && interactive);
+        let hover_pos = resp.hover_pos().filter(|p| canvas.contains(*p) && interactive).map(|p| fit_t.inverse() * p);
         a.hover = hover_pos.and_then(|p| a.panel.scene.block_at(p));
         a.hover_wire = if a.hover.is_none() { hover_pos.and_then(|p| a.panel.scene.wire_at(p, 4.0)) } else { None };
         if let Some(name) = &a.demo_hover {
@@ -447,7 +452,7 @@ impl App {
                 (TSTransform::new(tr, s), s)
             }
             None => {
-                let t = a.transform(canvas);
+                let t = a.transform(canvas) * fit_t;
                 (t, t.scaling)
             }
         };
@@ -459,8 +464,11 @@ impl App {
         match &a.finale {
             Some(f) => f.paint(&p, canvas, view, &a.panel, f.frame as f32 / 30.0, zoom),
             None => {
+                // Labels hide when too small to read: what counts is their
+                // size on screen, so a large interface scale keeps the
+                // labels of a scene scaled down to fit.
                 let o = Opts {
-                    zoom,
+                    zoom: zoom * ui.ctx().zoom_factor().max(1.0),
                     hover: a.hover,
                     hover_wire: a.hover_wire,
                     pinned,
@@ -483,7 +491,7 @@ impl App {
         }
         if let Some(h) = empty_hint {
             let g = p.layout_no_wrap(h.to_string(), FontId::proportional(13.0), theme::TEXT);
-            let r = Rect::from_center_size(a.panel.scene.die.center(), g.size() + vec2(28.0, 18.0));
+            let r = Rect::from_center_size(fit_t * a.panel.scene.die.center(), g.size() + vec2(28.0, 18.0));
             p.rect(
                 r,
                 CornerRadius::same(8),
@@ -611,6 +619,16 @@ impl App {
     }
 }
 
+/// The smallest canvas the architecture scenes are laid out for (points):
+/// below it the labels of a core's blocks would crowd.
+const LAYOUT_MIN: Vec2 = vec2(820.0, 250.0);
+
+/// The scale at which a canvas of `size` shows a scene laid out at least
+/// [`LAYOUT_MIN`] (1 when the canvas is large enough), keeping its shape.
+fn fit_scale(size: Vec2) -> f32 {
+    (size.x / LAYOUT_MIN.x).min(size.y / LAYOUT_MIN.y).clamp(0.25, 1.0)
+}
+
 /// A tooltip styled as a compact telemetry panel.
 fn telemetry(ui: &mut egui::Ui, name: &str, traffic: Option<f32>, rows: &[(String, String)], hint: Option<&str>) {
     ui.set_max_width(320.0);
@@ -678,5 +696,20 @@ fn legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
             "Compute Unit (CU): issue-slot use · units: busy cycles · memories: accesses per port",
         ),
         (Mode::Gpu, true) => ("Utilization, whole launch", "Averages over the launch · bars: MSHR occupancy (blue)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_canvases_show_a_scaled_layout() {
+        assert_eq!(fit_scale(vec2(1400.0, 600.0)), 1.0);
+        let f = fit_scale(vec2(720.0, 125.0));
+        assert!((f - 0.5).abs() < 1e-6, "{f}");
+        // The layout is then at least the minimum in both directions.
+        let l = vec2(720.0, 125.0) / f;
+        assert!(l.x >= LAYOUT_MIN.x && l.y >= LAYOUT_MIN.y - 1e-3);
     }
 }

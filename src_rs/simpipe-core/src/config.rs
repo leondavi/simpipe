@@ -143,7 +143,10 @@ pub struct OooConfig {
     pub store_drain_width: u32,
     pub int_phys_regs: u32,
     pub fp_phys_regs: u32,
-    /// Physical vector registers (RISC-V V reserves 32 architectural ones).
+    /// Physical vector registers (RISC-V V reserves 32 architectural ones
+    /// per hardware thread). 0 (the default) sizes the file for the thread
+    /// count: 32 x `threads` + 32, which is 64 with one thread (see
+    /// [`OooConfig::vec_regs`]).
     pub vec_phys_regs: u32,
     /// Extra cycles to redirect fetch after a branch resolves as mispredicted.
     pub mispredict_penalty: u32,
@@ -160,6 +163,24 @@ pub struct OooConfig {
     /// functional units and its loads access the caches. Off: fetch stalls
     /// until the branch resolves.
     pub wrong_path: bool,
+    /// Hardware threads sharing the core (simultaneous multithreading,
+    /// 1 to 8). Each has its own architectural state, rename map and return
+    /// stack; `smt` says how they share the rest.
+    pub threads: u32,
+    /// How simultaneous threads share the core (with `threads` > 1).
+    pub smt: SmtConfig,
+}
+
+impl OooConfig {
+    /// Physical vector registers: `vec_phys_regs`, or with 0 (automatic)
+    /// 32 architectural registers per hardware thread plus 32 to rename.
+    pub fn vec_regs(&self) -> u32 {
+        if self.vec_phys_regs == 0 {
+            32 * self.threads.max(1) + 32
+        } else {
+            self.vec_phys_regs
+        }
+    }
 }
 
 impl Default for OooConfig {
@@ -181,7 +202,7 @@ impl Default for OooConfig {
             store_drain_width: 1,
             int_phys_regs: 180,
             fp_phys_regs: 160,
-            vec_phys_regs: 64,
+            vec_phys_regs: 0,
             // With the 5-stage frontend, a mispredicted branch's successor
             // is fetched 11 cycles after the branch, as published for mobile
             // performance-class cores (and used by LLVM's models of them).
@@ -194,6 +215,73 @@ impl Default for OooConfig {
             macro_fusion: true,
             fus: default_fus(4, 1, 2, 2, 1),
             wrong_path: false,
+            threads: 1,
+            smt: SmtConfig::default(),
+        }
+    }
+}
+
+/// How the simultaneous threads of an out-of-order core pick the fetch port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtFetchPolicy {
+    /// Round-robin among the threads that can fetch this cycle.
+    Rr,
+    /// The thread with the fewest micro-ops in the front end and the issue
+    /// queue (ties in round-robin order), which favours threads that move
+    /// through the window quickly.
+    Icount,
+}
+
+/// How the simultaneous threads share one structure of the core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtSharing {
+    /// One pool: any thread may take any free entry.
+    Shared,
+    /// Each thread owns an equal share (`size / threads`, rounded down).
+    Partitioned,
+}
+
+/// Branch history of simultaneous threads (the prediction tables, BTB and
+/// indirect predictor are always shared; return stacks are per thread).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtBpredHistory {
+    /// Each thread keeps its own global, path and predictor histories.
+    PerThread,
+    /// One history interleaves the outcomes of every thread.
+    Shared,
+}
+
+/// Simultaneous multithreading of the out-of-order core (`ooo.threads`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SmtConfig {
+    pub fetch_policy: SmtFetchPolicy,
+    pub bpred_history: SmtBpredHistory,
+    pub rob: SmtSharing,
+    pub iq: SmtSharing,
+    pub lq: SmtSharing,
+    pub sq: SmtSharing,
+    /// Renaming (physical) registers of every file.
+    pub regs: SmtSharing,
+    pub store_buffer: SmtSharing,
+}
+
+impl Default for SmtConfig {
+    fn default() -> Self {
+        // Queues that hold instructions in program order are split, the
+        // issue queue and the register files are pooled.
+        SmtConfig {
+            fetch_policy: SmtFetchPolicy::Icount,
+            bpred_history: SmtBpredHistory::PerThread,
+            rob: SmtSharing::Partitioned,
+            iq: SmtSharing::Shared,
+            lq: SmtSharing::Partitioned,
+            sq: SmtSharing::Partitioned,
+            regs: SmtSharing::Shared,
+            store_buffer: SmtSharing::Partitioned,
         }
     }
 }
@@ -368,6 +456,9 @@ impl Default for SamplingConfig {
     }
 }
 
+/// Default of `sim.max_samples` (65,536 samples, about 3 MB).
+pub const DEFAULT_MAX_SAMPLES: u64 = 65_536;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SimControl {
@@ -385,6 +476,11 @@ pub struct SimControl {
     pub pipeview_capacity: u32,
     /// Time-series sample interval in cycles (0 = off).
     pub sample_interval: u64,
+    /// Most time-series samples kept (0 = no limit). When a run reaches it,
+    /// adjacent samples merge in pairs and the interval doubles, so the
+    /// series always covers the whole run in at most this many samples, and
+    /// equals the series of a run with the coarser interval.
+    pub max_samples: u64,
     /// Per-PC cycle attribution profile.
     pub profile: bool,
     /// Echo program stdout while simulating.
@@ -400,18 +496,26 @@ pub struct SimControl {
     pub strict_memory: bool,
     /// Stop with an error when a program's memory exceeds this many MiB
     /// (pages it has written, per hardware thread; 0 = no limit), instead of
-    /// exhausting the host's memory.
+    /// exhausting the host's memory. The files it writes share the limit:
+    /// a write beyond it fails with `ENOSPC`.
     pub max_guest_mem_mb: u64,
     pub sampling: SamplingConfig,
     /// Run the (single) program as one multithreaded process: the threads it
     /// creates with `clone` (pthreads) share its memory and are scheduled
-    /// onto every hardware context (`cores` x `inorder.threads`). Off: every
+    /// onto every hardware context (`cores` x `inorder.threads` or `ooo.threads`). Off: every
     /// hardware context runs its own copy of a program.
     pub multithreaded: bool,
     /// Multithreaded processes: instructions a thread may run before it is
     /// preempted in favour of a ready thread (round robin, when there are
     /// more runnable threads than hardware contexts). 0 = never preempt.
     pub thread_quantum: u64,
+    /// Multithreaded processes: where a runnable thread goes when several
+    /// hardware contexts are idle (`spread` over the cores first, or
+    /// `compact`: fill a core's hardware contexts first).
+    pub thread_placement: crate::threads::ThreadPlacement,
+    /// Multithreaded processes: operating-system costs in cycles (timing
+    /// runs; all zero by default).
+    pub os: crate::threads::OsCosts,
 }
 
 impl Default for SimControl {
@@ -424,6 +528,7 @@ impl Default for SimControl {
             roi_only: false,
             pipeview_capacity: 0,
             sample_interval: 0,
+            max_samples: DEFAULT_MAX_SAMPLES,
             profile: false,
             echo_stdout: false,
             deadlock_cycles: 1_000_000,
@@ -433,6 +538,8 @@ impl Default for SimControl {
             sampling: SamplingConfig::default(),
             multithreaded: false,
             thread_quantum: crate::threads::DEFAULT_QUANTUM,
+            thread_placement: Default::default(),
+            os: Default::default(),
         }
     }
 }
@@ -697,6 +804,15 @@ pub fn preset(name: &str) -> Option<SimConfig> {
 }
 
 impl SimConfig {
+    /// Hardware threads of each core: `inorder.threads` or `ooo.threads`.
+    /// A multithreaded process has `cores` times this many hardware contexts.
+    pub fn hw_threads_per_core(&self) -> usize {
+        match self.model {
+            CoreModel::InOrder => self.inorder.threads as usize,
+            CoreModel::Ooo => self.ooo.threads as usize,
+        }
+    }
+
     pub fn from_json(s: &str) -> SimResult<Self> {
         let v: Value = serde_json::from_str(s).map_err(|e| SimError::Config(e.to_string()))?;
         reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
@@ -849,6 +965,10 @@ impl SimConfig {
             }
         };
         need(self.cores >= 1, "cores must be >= 1".into());
+        need(
+            self.sim.max_samples != 1,
+            "sim.max_samples must be 0 (no limit) or at least 2 (adjacent samples merge in pairs)".into(),
+        );
         // Cores and hardware threads get disjoint address-space tags in bits 48..56 and 56..64.
         need(self.cores <= 256, format!("cores must be <= 256 (got {})", self.cores));
         need(self.freq_ghz.is_finite() && self.freq_ghz > 0.0, format!("freq_ghz must be > 0 (got {})", self.freq_ghz));
@@ -899,13 +1019,14 @@ impl SimConfig {
         // load piece writes two): fewer free registers could never rename it.
         let min_vec = 32 + crate::types::MicroOp::default().dsts.len() as u32;
         need(
-            o.vec_phys_regs >= min_vec,
+            o.vec_phys_regs == 0 || o.vec_phys_regs >= min_vec,
             format!(
                 "ooo.vec_phys_regs must be >= {min_vec} (32 architectural + 2 per micro-op; got {})",
                 o.vec_phys_regs
             ),
         );
         check_fus("ooo.fus", &o.fus, &mut errs);
+        check_smt(o, &mut errs);
         let i = &self.inorder;
         for (k, v) in [
             ("threads", i.threads),
@@ -1022,6 +1143,16 @@ impl SimConfig {
                 }
             }
         }
+        let os = &self.sim.os;
+        for (k, v) in [
+            ("syscall_cycles", os.syscall_cycles),
+            ("context_switch_cycles", os.context_switch_cycles),
+            ("futex_wake_cycles", os.futex_wake_cycles),
+        ] {
+            if v > crate::threads::OsCosts::MAX {
+                errs.push(format!("sim.os.{k} must be <= {} cycles (got {v})", crate::threads::OsCosts::MAX));
+            }
+        }
         if let Err(e) = self.gpu.gpu_config() {
             errs.push(format!("gpu: {e}"));
         }
@@ -1035,6 +1166,46 @@ impl SimConfig {
 
 /// Largest queue, buffer or window size accepted (entries).
 const MAX_QUEUE: u32 = 1 << 16;
+
+/// Simultaneous multithreading of the out-of-order core: the thread count,
+/// and a share of at least one entry of every partitioned structure.
+fn check_smt(o: &OooConfig, errs: &mut Vec<String>) {
+    let n = o.threads;
+    if !(1..=8).contains(&n) {
+        errs.push(format!("ooo.threads must be in 1..=8 (got {n})"));
+        return;
+    }
+    if n == 1 {
+        return;
+    }
+    // Every thread keeps its architectural registers out of the files (up
+    // to 32 per file), and a micro-op renames up to two of them.
+    for (k, v) in [("int_phys_regs", o.int_phys_regs), ("fp_phys_regs", o.fp_phys_regs)] {
+        let min = 32 * n + 2 * if o.smt.regs == SmtSharing::Partitioned { n } else { 1 };
+        if v < min {
+            errs.push(format!(
+                "ooo.{k} must be >= {min} with ooo.threads = {n} (32 architectural registers per thread plus 2 to \
+                 rename{}; got {v}): a file sized for one thread is too small, set for example -s ooo.{k}={}",
+                if o.smt.regs == SmtSharing::Partitioned { " in each thread's share" } else { "" },
+                min.max(v + 32 * (n - 1))
+            ));
+        }
+    }
+    let s = &o.smt;
+    for (k, size, sharing) in [
+        ("rob_size", o.rob_size, s.rob),
+        ("iq_size", o.iq_size, s.iq),
+        ("lq_size", o.lq_size, s.lq),
+        ("sq_size", o.sq_size, s.sq),
+        ("store_buffer", o.store_buffer, s.store_buffer),
+    ] {
+        if sharing == SmtSharing::Partitioned && size < n {
+            errs.push(format!(
+                "ooo.{k} must be >= ooo.threads ({n}) when it is partitioned (each thread needs one entry; got {size})"
+            ));
+        }
+    }
+}
 
 fn check_fus(path: &str, fus: &[FuPool], errs: &mut Vec<String>) {
     if fus.is_empty() {

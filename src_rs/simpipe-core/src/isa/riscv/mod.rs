@@ -38,20 +38,6 @@ pub const FABI_NAMES: [&str; 32] = [
 pub const FREG_BASE: u16 = 32;
 pub use vector::VREG_BASE;
 
-/// misa: RV64 with I, M, A, F, D, C, V and B (Zba + Zbb + Zbs).
-pub const MISA: u64 = (2u64 << 62) | letters(b"abcdfimv");
-
-/// One bit per extension letter (bit 0 = 'a').
-const fn letters(s: &[u8]) -> u64 {
-    let mut m = 0;
-    let mut k = 0;
-    while k < s.len() {
-        m |= 1 << (s[k] - b'a');
-        k += 1;
-    }
-    m
-}
-
 const DCACHE_BITS: u32 = 14;
 const DCACHE_SIZE: usize = 1 << DCACHE_BITS;
 
@@ -341,7 +327,7 @@ pub struct RiscvFrontend {
     /// code invalidate the decode cache (self-modifying code).
     code_lo: u64,
     code_hi: u64,
-    /// Value of the mhartid CSR.
+    /// CPU number reported by `getcpu` (see [`RiscvFrontend::set_hart_id`]).
     hart_id: u64,
     /// Address of a failed instruction fetch (unmapped memory).
     fetch_fault: Option<u64>,
@@ -405,8 +391,8 @@ impl RiscvFrontend {
         self.env.stdin = data;
     }
 
-    /// Set the hart ID reported by the mhartid CSR (the global hardware
-    /// thread index; 0 by default).
+    /// Set the CPU number `getcpu` reports to an independent program (the
+    /// global hardware thread index; 0 by default).
     pub fn set_hart_id(&mut self, id: u64) {
         self.hart_id = id;
     }
@@ -439,9 +425,11 @@ impl RiscvFrontend {
     #[inline(always)]
     fn fetch_entry(&mut self, pc: u64) -> DEntry {
         let slot = ((pc >> 1) as usize) & (DCACHE_SIZE - 1);
-        let e = self.dcache[slot];
-        if e.tag == pc {
-            return e;
+        // A thread's cache is allocated at its first miss (see `spawn_thread`).
+        if let Some(&e) = self.dcache.get(slot) {
+            if e.tag == pc {
+                return e;
+            }
         }
         self.decode_miss(pc, slot)
     }
@@ -461,6 +449,9 @@ impl RiscvFrontend {
             }
         }
         let e = make_entry(pc, inst);
+        if self.dcache.is_empty() {
+            self.dcache = vec![EMPTY_DENTRY; DCACHE_SIZE].into_boxed_slice();
+        }
         self.dcache[slot] = e;
         self.code_lo = self.code_lo.min(pc);
         self.code_hi = self.code_hi.max(end);
@@ -473,8 +464,8 @@ impl RiscvFrontend {
         let mut pc = (addr & !1).saturating_sub(2);
         while pc < addr + size as u64 {
             let slot = ((pc >> 1) as usize) & (DCACHE_SIZE - 1);
-            if self.dcache[slot].tag == pc {
-                self.dcache[slot] = EMPTY_DENTRY;
+            if let Some(d) = self.dcache.get_mut(slot).filter(|d| d.tag == pc) {
+                *d = EMPTY_DENTRY;
             }
             pc += 2;
         }
@@ -493,12 +484,11 @@ impl RiscvFrontend {
             0x001 => (self.fcsr & 0x1f) as u64,
             0x002 => ((self.fcsr >> 5) & 7) as u64,
             0x003 => (self.fcsr & 0xff) as u64,
-            0xc00 | 0xb00 => self.env.clock.cycles(self.instret),
+            // The user-level counters. Machine-mode CSRs (mcycle, minstret,
+            // mhartid, misa, ...) trap in user mode, as under Linux.
+            0xc00 => self.env.clock.cycles(self.instret),
             0xc01 => self.env.now_ns(self.instret),
-            0xc02 | 0xb02 => self.instret,
-            0xf11..=0xf13 => 0,    // mvendorid, marchid, mimpid
-            0xf14 => self.hart_id, // mhartid
-            0x301 => MISA,
+            0xc02 => self.instret,
             _ => return None,
         })
     }
@@ -678,11 +668,16 @@ impl RiscvFrontend {
                     SysOutcome::Ret(v) => self.x[10] = v as u64,
                     SysOutcome::Exit(c) => self.exit = Some(c),
                 }
+                if num == crate::syscall::nr::GETCPU {
+                    crate::isa::report_cpu(&self.env, &mut self.mem, a[0], self.hart_id);
+                }
                 if let Some(what) = self.env.take_strict_error() {
                     return Err(SimError::Unsupported { pc, what });
                 }
             }
-            EBREAK => self.exit = Some(self.x[10] as i64),
+            // Linux delivers SIGTRAP, whose default action ends the process:
+            // exit status 128 + 5, as for other fatal signals.
+            EBREAK => self.exit = Some(128 + SIGTRAP),
             CSRRW | CSRRS | CSRRC | CSRRWI | CSRRSI | CSRRCI => {
                 let csr = i.csr();
                 let illegal = SimError::IllegalInstruction { pc, raw: i.raw as u64 };
@@ -730,6 +725,7 @@ impl RiscvFrontend {
             }
             LR_W | LR_D => {
                 addr = rs1;
+                misaligned_atomic(pc, addr, i.op.mem_size())?;
                 let v =
                     if i.op == LR_W { self.mem.read_u32(addr) as i32 as i64 as u64 } else { self.mem.read_u64(addr) };
                 self.reservation = Some(addr);
@@ -737,6 +733,7 @@ impl RiscvFrontend {
             }
             SC_W | SC_D => {
                 addr = rs1;
+                misaligned_atomic(pc, addr, i.op.mem_size())?;
                 let ok = self.reservation == Some(addr);
                 if ok {
                     let size = i.op.mem_size();
@@ -751,6 +748,7 @@ impl RiscvFrontend {
             op if op.is_amo() => {
                 addr = rs1;
                 let size = op.mem_size();
+                misaligned_atomic(pc, addr, size)?;
                 let old =
                     if size == 4 { self.mem.read_u32(addr) as i32 as i64 as u64 } else { self.mem.read_u64(addr) };
                 let (a, b) = if size == 4 { (old as i32 as i64, rs2 as i32 as i64) } else { (old as i64, rs2 as i64) };
@@ -1410,6 +1408,9 @@ impl Frontend for RiscvFrontend {
     fn output(&self) -> &[u8] {
         &self.env.stdout
     }
+    fn output_capture(&self) -> Option<&crate::syscall::capture::OutputCapture> {
+        Some(&self.env.stdout)
+    }
     fn regs(&self) -> Vec<RegValue> {
         if let Some(saved) = self.spec_saved.as_deref() {
             return saved.regs();
@@ -1492,13 +1493,18 @@ impl Frontend for RiscvFrontend {
         Some(crate::isa::ThreadParts { mem: &mut self.mem, env: &mut self.env })
     }
     fn spawn_thread(&mut self, stack: u64, tls: Option<u64>) -> Option<Box<dyn Frontend>> {
-        // Copy everything but the shared state (left empty in the copy).
+        // Copy everything but the shared state (left empty in the copy) and
+        // the decode cache: the child allocates its own at its first fetch,
+        // so creating a thread does not copy the parent's.
         let mem = std::mem::take(&mut self.mem);
         let env = std::mem::replace(&mut self.env, Box::new(LinuxEnv::new(0)));
+        let dcache = std::mem::take(&mut self.dcache);
+        let spec = self.spec_saved.take();
         let mut child = Box::new(self.clone());
-        child.spec_saved = None;
         self.mem = mem;
         self.env = env;
+        self.dcache = dcache;
+        self.spec_saved = spec;
         child.x[10] = 0;
         if stack != 0 {
             child.x[2] = stack;
@@ -1525,6 +1531,19 @@ impl Frontend for RiscvFrontend {
 
 #[cfg(test)]
 mod vtests;
+
+/// SIGTRAP, raised by `ebreak`.
+const SIGTRAP: i64 = 5;
+
+/// LR, SC and AMOs need a naturally aligned address: a misaligned one
+/// raises an address-misaligned exception, which Linux reports as SIGBUS
+/// (it does not emulate misaligned atomics, as it does plain accesses).
+fn misaligned_atomic(pc: Addr, addr: Addr, size: u8) -> SimResult<()> {
+    if addr & (size as u64 - 1) == 0 {
+        return Ok(());
+    }
+    Err(SimError::Other(format!("RISC-V misaligned atomic: {size}-byte access to 0x{addr:x} at pc 0x{pc:x} (SIGBUS)")))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1717,9 +1736,54 @@ mod tests {
     }
 
     #[test]
-    fn mhartid_reports_hart() {
-        let fe = run_with("csrr a0, mhartid\nebreak", |fe| fe.set_hart_id(3));
+    fn getcpu_reports_hart() {
+        let src = "addi sp, sp, -16\nmv a0, sp\nli a1, 0\nli a2, 0\nli a7, 168\necall\nlw a0, 0(sp)\nebreak";
+        let fe = run_with(src, |fe| fe.set_hart_id(3));
         assert_eq!(fe.x[10], 3);
+    }
+
+    #[test]
+    fn machine_csrs_trap_in_user_mode() {
+        for inst in [
+            "csrr a0, mhartid",
+            "csrr a0, mcycle",
+            "csrr a0, minstret",
+            "csrr a0, misa",
+            "csrr a0, mvendorid",
+            "csrw mcycle, a0",
+            "csrw mscratch, a0",
+        ] {
+            let p = asm::assemble(&format!("{inst}\nebreak")).unwrap_or_else(|e| panic!("{inst}: {e}"));
+            let mut mem = GuestMemory::new();
+            let img = p.load(&mut mem);
+            let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+            let r = crate::isa::run_functional(&mut fe, 100);
+            assert!(matches!(r, Err(SimError::IllegalInstruction { .. })), "{inst}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn ebreak_ends_the_program_as_sigtrap() {
+        let fe = run("li a0, 0\nebreak\nli a0, 9");
+        assert_eq!((fe.x[10], fe.exit_code()), (0, Some(128 + 5)));
+    }
+
+    #[test]
+    fn misaligned_atomics_fault() {
+        for inst in
+            ["lr.w a0, (a1)", "lr.d a0, (a1)", "sc.w a0, a2, (a1)", "amoadd.w a0, a2, (a1)", "amoswap.d a0, a2, (a1)"]
+        {
+            let src = format!("la a1, buf\naddi a1, a1, 2\n{inst}\nebreak\n.data\n.align 3\nbuf: .dword 0, 0");
+            let p = asm::assemble(&src).unwrap();
+            let mut mem = GuestMemory::new();
+            let img = p.load(&mut mem);
+            let mut fe = RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+            let r = crate::isa::run_functional(&mut fe, 100);
+            assert!(matches!(&r, Err(SimError::Other(m)) if m.contains("misaligned atomic")), "{inst}: {r:?}");
+        }
+        // Aligned ones still work, including a 4-byte AMO at a 4-byte offset.
+        let fe = run("la a1, buf\naddi a1, a1, 4\nli a2, 5\namoadd.w a0, a2, (a1)\nlw a3, 0(a1)\nebreak\n.data\n.align 3\nbuf: .dword 0, 0");
+        assert_eq!(fe.x[13], 5);
     }
 
     #[test]
@@ -1942,6 +2006,11 @@ mod tests {
         // c.mv with rd = x0 is a HINT (executes as a no-op), not illegal.
         let i = decode16(0x802a);
         assert_eq!((i.op, i.rd), (Op::ADD, 0));
+        // c.mv a0, a1 disassembles as GNU objdump prints it; the 32-bit
+        // add a0, zero, a1 keeps its name.
+        assert_eq!(disasm::disasm(&decode16(0x852e), 0), "mv a0, a1");
+        assert_eq!(disasm::disasm(&decode::decode32(0x00b0_0533), 0), "add a0, zero, a1");
+        assert_eq!(disasm::disasm(&decode16(0x952e), 0), "add a0, a0, a1");
         // Shifts: c.slli a0, 63; c.srai s1, 32.
         let i = decode16(0x157e);
         assert_eq!((i.op, i.rd, i.imm), (Op::SLLI, 10, 63));

@@ -32,6 +32,7 @@ const ENOTDIR: i64 = 20;
 const EISDIR: i64 = 21;
 const EINVAL: i64 = 22;
 const EFBIG: i64 = 27;
+const ENOSPC: i64 = 28;
 const ENOTEMPTY: i64 = 39;
 
 /// `open` flags (the same values on x86-64 and asm-generic targets).
@@ -50,7 +51,9 @@ pub const RENAME_NOREPLACE: u64 = 1;
 pub const RENAME_EXCHANGE: u64 = 2;
 
 /// Largest file the guest can make (writing or truncating beyond it fails
-/// with `EFBIG`), so a stray seek cannot exhaust host memory.
+/// with `EFBIG`). Files are sparse: only the bytes up to the last one
+/// written take host memory, and those count against the byte budget of
+/// [`GuestFs::set_limit`] (`ENOSPC` beyond it).
 pub const MAX_FILE_SIZE: u64 = 1 << 32;
 
 const S_IFDIR: u32 = 0o040000;
@@ -107,8 +110,12 @@ pub enum Entry {
 /// writable through its descriptors, as on Linux).
 #[derive(Clone, Debug)]
 pub struct Inode {
-    /// Contents, shared with the input it came from until first written.
+    /// Contents up to the last byte written, shared with the input it came
+    /// from until first written. The bytes from here to `size` are zeros
+    /// that take no memory (a file extended by truncation or a seek).
     pub data: Arc<Vec<u8>>,
+    /// Length of the file (`st_size`), at least `data.len()`.
+    pub size: u64,
     /// `st_ino`.
     pub ino: u64,
     /// Permission bits (`st_mode & 0o7777`).
@@ -182,6 +189,11 @@ pub struct GuestFs {
     pub(crate) next_key: u64,
     pub(crate) created: u64,
     pub(crate) umask: u32,
+    /// Bytes of file contents held in memory beyond the inputs as given
+    /// (the files the program wrote).
+    pub(crate) held: u64,
+    /// Most bytes `held` may grow to (see [`GuestFs::set_limit`]).
+    pub(crate) limit: u64,
 }
 
 impl Default for GuestFs {
@@ -195,13 +207,57 @@ impl GuestFs {
     pub fn new() -> Self {
         GuestFs {
             inputs: Vec::new(),
-            tree: BTreeMap::from([("/".to_string(), Entry::Dir { ino: 2, mode: 0o755 })]),
+            // `/tmp` (world-writable, sticky) is where tmpfile() and mkstemp()
+            // create their files.
+            tree: BTreeMap::from([
+                ("/".to_string(), Entry::Dir { ino: 2, mode: 0o755 }),
+                ("/tmp".to_string(), Entry::Dir { ino: inode("/tmp"), mode: 0o1777 }),
+            ]),
             inodes: BTreeMap::new(),
             open: BTreeMap::new(),
             next_key: 0,
             created: 0,
             umask: 0o022,
+            held: 0,
+            limit: u64::MAX,
         }
+    }
+
+    /// Bytes of file contents the program's writes hold in memory: the
+    /// files it created and the copies of inputs it changed (sparse ranges
+    /// take none).
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// Let the files hold at most `limit` bytes ([`GuestFs::held`]) from
+    /// now on: a write or truncation that would need more fails with
+    /// `ENOSPC`. The Linux environment sets it from the guest memory limit,
+    /// which files and memory pages share (`sim.max_guest_mem_mb`).
+    pub fn set_limit(&mut self, limit: u64) {
+        self.limit = limit;
+    }
+
+    /// Bytes inode `k` holds in memory beyond the inputs (0 while its
+    /// contents are an input's, as given).
+    pub(crate) fn held_by(&self, k: u64) -> u64 {
+        let d = &self.inodes[&k].data;
+        if self.inputs.iter().any(|f| Arc::ptr_eq(&f.data, d)) {
+            0
+        } else {
+            d.len() as u64
+        }
+    }
+
+    /// Account for a file whose held bytes change from `before` to `after`,
+    /// or fail with `ENOSPC` if growing them would pass the limit.
+    fn charge(&mut self, before: u64, after: u64) -> Result<(), i64> {
+        let held = self.held - before.min(self.held) + after;
+        if after > before && held > self.limit {
+            return Err(-ENOSPC);
+        }
+        self.held = held;
+        Ok(())
     }
 
     fn key(&mut self) -> u64 {
@@ -240,14 +296,17 @@ impl GuestFs {
         match self.tree.get(path) {
             // Inputs are added before the run, so a file here is an input.
             Some(Entry::File(k)) => {
-                self.inodes.get_mut(k).unwrap().data = file.data.clone();
+                let n = self.inodes.get_mut(k).unwrap();
+                n.data = file.data.clone();
+                n.size = file.data.len() as u64;
                 if let Some(f) = self.inputs.iter_mut().find(|f| f.path == file.path) {
                     *f = file;
                 }
             }
             _ => {
                 let k = self.key();
-                self.inodes.insert(k, Inode { data: file.data.clone(), ino: inode(path), mode: 0o644, nlink: 1 });
+                let size = file.data.len() as u64;
+                self.inodes.insert(k, Inode { data: file.data.clone(), size, ino: inode(path), mode: 0o644, nlink: 1 });
                 self.tree.insert(path.to_string(), Entry::File(k));
                 self.inputs.push(file);
             }
@@ -286,7 +345,7 @@ impl GuestFs {
             Entry::Dir { ino, mode } => StatInfo { mode: S_IFDIR | mode, size: 4096, ino, nlink: 1 },
             Entry::File(k) => {
                 let n = &self.inodes[&k];
-                StatInfo { mode: S_IFREG | n.mode, size: n.data.len() as u64, ino: n.ino, nlink: n.nlink }
+                StatInfo { mode: S_IFREG | n.mode, size: n.size, ino: n.ino, nlink: n.nlink }
             }
         }
     }
@@ -320,6 +379,8 @@ impl GuestFs {
     fn collect(&mut self, k: u64) {
         let open = self.open.values().any(|o| o.target == Target::File(k));
         if !open && self.inodes.get(&k).is_some_and(|n| n.nlink == 0) {
+            let held = self.held_by(k);
+            self.held -= held.min(self.held);
             self.inodes.remove(&k);
         }
     }
@@ -360,7 +421,7 @@ impl GuestFs {
             }
             let (k, ino) = (self.key(), self.new_ino());
             let mode = mode & 0o7777 & !self.umask;
-            self.inodes.insert(k, Inode { data: Arc::default(), ino, mode, nlink: 0 });
+            self.inodes.insert(k, Inode { data: Arc::default(), size: 0, ino, mode, nlink: 0 });
             return Ok((self.describe(Target::File(k), flags), false));
         }
         if flags & O_CREAT != 0 && flags & O_DIRECTORY != 0 {
@@ -373,7 +434,7 @@ impl GuestFs {
                 self.check_parent(path)?;
                 let (k, ino) = (self.key(), self.new_ino());
                 let mode = mode & 0o7777 & !self.umask;
-                self.inodes.insert(k, Inode { data: Arc::default(), ino, mode, nlink: 1 });
+                self.inodes.insert(k, Inode { data: Arc::default(), size: 0, ino, mode, nlink: 1 });
                 self.tree.insert(path.to_string(), Entry::File(k));
                 // The creator may write even if the new mode forbids it.
                 return Ok((self.describe(Target::File(k), flags), false));
@@ -390,8 +451,12 @@ impl GuestFs {
         if (need_r && n.mode & 0o400 == 0) || (need_w && n.mode & 0o200 == 0) {
             return Err(-EACCES);
         }
-        if flags & O_TRUNC != 0 && !n.data.is_empty() {
+        if flags & O_TRUNC != 0 && n.size != 0 {
+            let held = self.held_by(k);
+            self.held -= held.min(self.held);
+            let n = self.inodes.get_mut(&k).unwrap();
             n.data = Arc::default();
+            n.size = 0;
         }
         Ok((self.describe(Target::File(k), flags), false))
     }
@@ -406,7 +471,7 @@ impl GuestFs {
 
     /// Size of the regular file of description `key`.
     pub fn size(&self, key: u64) -> Option<u64> {
-        self.file_of(key).map(|k| self.inodes[&k].data.len() as u64)
+        self.file_of(key).map(|k| self.inodes[&k].size)
     }
 
     /// Set the offset of description `key`.
@@ -430,11 +495,16 @@ impl GuestFs {
         if !o.readable() {
             return Err(-EBADF);
         }
-        let data = &self.inodes[&k].data;
+        let Inode { data, size, .. } = &self.inodes[&k];
         let start = at.unwrap_or(o.pos);
-        let off = start.min(data.len() as u64) as usize;
-        let n = len.min(data.len() - off);
-        let out = data[off..off + n].to_vec();
+        let off = start.min(*size);
+        let n = (len as u64).min(size - off) as usize;
+        // Past `data` the file reads as zeros.
+        let mut out = vec![0u8; n];
+        if let Some(have) = data.get(off as usize..) {
+            let m = have.len().min(n);
+            out[..m].copy_from_slice(&have[..m]);
+        }
         if at.is_none() {
             // Past the end nothing is read and the offset stays.
             self.open.get_mut(&key).unwrap().pos = start + n as u64;
@@ -444,7 +514,8 @@ impl GuestFs {
 
     /// Write `buf` at `at` (or at and advancing the offset; with `O_APPEND`
     /// always at the end, as Linux does even for `pwrite`). Writing past
-    /// the end fills the gap with zeros. Returns the bytes written.
+    /// the end fills the gap with zeros. Returns the bytes written, or
+    /// `EFBIG` past [`MAX_FILE_SIZE`] and `ENOSPC` past the byte budget.
     pub fn write(&mut self, key: u64, at: Option<u64>, buf: &[u8]) -> Result<usize, i64> {
         let o = self.open.get(&key).ok_or(-EBADF)?;
         let Target::File(k) = o.target else { return Err(-EBADF) };
@@ -455,32 +526,48 @@ impl GuestFs {
             return Ok(0);
         }
         let (pos, append) = (o.pos, o.flags & O_APPEND != 0);
-        let n = self.inodes.get_mut(&k).unwrap();
-        let off = if append { n.data.len() as u64 } else { at.unwrap_or(pos) };
+        let n = &self.inodes[&k];
+        let off = if append { n.size } else { at.unwrap_or(pos) };
         if off >= MAX_FILE_SIZE {
             return Err(-EFBIG);
         }
         let len = (buf.len() as u64).min(MAX_FILE_SIZE - off) as usize;
         let (off, end) = (off as usize, off as usize + len);
+        // The written copy holds everything up to the end of the write.
+        let after = n.data.len().max(end) as u64;
+        self.charge(self.held_by(k), after)?;
+        let n = self.inodes.get_mut(&k).unwrap();
         let d = Arc::make_mut(&mut n.data);
         if d.len() < end {
             d.resize(end, 0);
         }
         d[off..end].copy_from_slice(&buf[..len]);
+        n.size = n.size.max(end as u64);
         if at.is_none() {
             self.open.get_mut(&key).unwrap().pos = end as u64;
         }
         Ok(len)
     }
 
+    /// Set the length of inode `k`. Growing takes no memory (the new bytes
+    /// are sparse zeros); shrinking drops the bytes past `len`.
     fn resize(&mut self, k: u64, len: u64) -> Result<(), i64> {
         if len > MAX_FILE_SIZE {
             return Err(-EFBIG);
         }
-        let n = self.inodes.get_mut(&k).unwrap();
-        if n.data.len() as u64 != len {
-            Arc::make_mut(&mut n.data).resize(len as usize, 0);
+        if (len as usize) < self.inodes[&k].data.len() {
+            self.charge(self.held_by(k), len)?;
+            let n = self.inodes.get_mut(&k).unwrap();
+            match Arc::get_mut(&mut n.data) {
+                Some(d) => {
+                    d.truncate(len as usize);
+                    d.shrink_to_fit();
+                }
+                // Shared with an input: copy just the part that stays.
+                None => n.data = Arc::new(n.data[..len as usize].to_vec()),
+            }
         }
+        self.inodes.get_mut(&k).unwrap().size = len;
         Ok(())
     }
 
@@ -504,7 +591,8 @@ impl GuestFs {
     }
 
     /// Contents of the file of description `key` for a private mapping
-    /// (`EACCES` unless open for reading).
+    /// (`EACCES` unless open for reading), up to its last byte written: the
+    /// rest of the file is zeros.
     pub fn map_data(&self, key: u64) -> Result<&[u8], i64> {
         let o = self.open.get(&key).ok_or(-EBADF)?;
         match o.target {
@@ -685,10 +773,16 @@ impl GuestFs {
         let mut out = Vec::new();
         for (path, e) in &self.tree {
             if let Entry::File(k) = e {
-                let data = &self.inodes[k].data;
-                let same = inputs.get(path.as_str()).is_some_and(|d| Arc::ptr_eq(d, data) || d[..] == data[..]);
+                let Inode { data, size, .. } = &self.inodes[k];
+                let (have, size) = (data.len(), *size as usize);
+                let same = inputs.get(path.as_str()).is_some_and(|d| {
+                    d.len() == size
+                        && (Arc::ptr_eq(d, data) || (d[..have] == data[..] && d[have..].iter().all(|&b| b == 0)))
+                });
                 if !same {
-                    out.push((path.clone(), data.to_vec()));
+                    let mut v = data.to_vec();
+                    v.resize(size, 0);
+                    out.push((path.clone(), v));
                 }
             }
         }
@@ -755,9 +849,19 @@ mod tests {
     }
 
     #[test]
+    fn tmp_exists_and_is_world_writable() {
+        let mut fs = GuestFs::new();
+        assert_eq!(fs.entry("/tmp"), Some(Entry::Dir { ino: inode("/tmp"), mode: 0o1777 }));
+        assert_eq!(fs.mkdir("/tmp", 0o777), Err(-EEXIST));
+        let (o, _) = fs.open("/tmp/x", O_RDWR | O_CREAT, 0o600, false).unwrap();
+        assert_eq!(fs.write(o, None, b"hi"), Ok(2));
+        assert_eq!(names(&fs, "/tmp"), ["x"]);
+    }
+
+    #[test]
     fn inputs_make_directories_and_keep_their_digest() {
         let mut fs = fs_with(&[("/a/b/c.txt", b"abc"), ("/a/d", b"d")]);
-        assert_eq!(names(&fs, "/"), ["a"]);
+        assert_eq!(names(&fs, "/"), ["a", "tmp"]);
         assert_eq!(names(&fs, "/a"), ["b", "d"]);
         assert_eq!(fs.entry("/a/b"), Some(Entry::Dir { ino: inode("/a/b"), mode: 0o755 }));
         assert!(fs.add_input("/a/b", vec![]).is_err(), "a directory");
@@ -818,6 +922,62 @@ mod tests {
     }
 
     #[test]
+    fn files_are_sparse_and_held_bytes_are_counted() {
+        let mut fs = fs_with(&[("/in", b"input")]);
+        let (w, _) = fs.open("/f", O_RDWR | O_CREAT, 0o644, false).unwrap();
+        // Growing by truncation takes no memory.
+        fs.truncate_open(w, 1 << 20).unwrap();
+        assert_eq!((fs.size(w), fs.held()), (Some(1 << 20), 0));
+        assert_eq!(fs.stat_entry(fs.entry("/f").unwrap()).size, 1 << 20);
+        assert_eq!(fs.read(w, Some((1 << 20) - 2), 10).unwrap(), [0, 0], "the sparse tail reads as zeros");
+        // A write holds the file up to its end, zeros before it included.
+        fs.write(w, Some(10), b"abc").unwrap();
+        assert_eq!(fs.held(), 13);
+        assert_eq!(fs.read(w, Some(8), 7).unwrap(), b"\0\0abc\0\0");
+        assert_eq!(fs.size(w), Some(1 << 20), "a write inside the file keeps its size");
+        // Unchanged inputs hold nothing; a changed one holds its copy.
+        let (i, _) = fs.open("/in", O_RDWR, 0, false).unwrap();
+        assert_eq!(fs.held(), 13);
+        fs.truncate_open(i, 1 << 16).unwrap();
+        assert_eq!(fs.held(), 13, "extending an input shares its data");
+        fs.truncate_open(i, 2).unwrap();
+        assert_eq!(fs.held(), 15, "shrinking copies the part that stays");
+        let files = fs.written_files();
+        assert_eq!(files.iter().map(|f| (f.0.as_str(), f.1.len())).collect::<Vec<_>>(), [("/f", 1 << 20), ("/in", 2)]);
+        assert_eq!(&files[0].1[8..15], b"\0\0abc\0\0");
+        // Shrinking, truncating on open and deleting give the bytes back.
+        fs.truncate_open(w, 11).unwrap();
+        assert_eq!(fs.held(), 13);
+        fs.open("/in", O_WRONLY | O_TRUNC, 0, false).unwrap();
+        assert_eq!(fs.held(), 11);
+        fs.unlink("/f").unwrap();
+        assert_eq!(fs.held(), 11, "an unlinked file lives while open");
+        fs.release(w);
+        assert_eq!(fs.held(), 0);
+    }
+
+    #[test]
+    fn writes_past_the_byte_budget_fail_with_enospc() {
+        let mut fs = GuestFs::new();
+        fs.set_limit(100);
+        let (w, _) = fs.open("/f", O_RDWR | O_CREAT, 0o644, false).unwrap();
+        assert_eq!(fs.write(w, None, &[7; 60]), Ok(60));
+        assert_eq!(fs.write(w, None, &[7; 41]), Err(-ENOSPC));
+        assert_eq!((fs.size(w), fs.held()), (Some(60), 60), "a refused write changes nothing");
+        assert_eq!(fs.write(w, Some(200), b"x"), Err(-ENOSPC), "the gap before a write counts");
+        // Any number of files share the one budget, sparse sizes are free.
+        let (v, _) = fs.open("/g", O_RDWR | O_CREAT, 0o644, false).unwrap();
+        fs.truncate_open(v, MAX_FILE_SIZE).unwrap();
+        assert_eq!(fs.write(v, Some(0), &[1; 40]), Ok(40));
+        assert_eq!(fs.write(v, Some(40), b"x"), Err(-ENOSPC));
+        assert_eq!(fs.truncate_open(v, MAX_FILE_SIZE + 1), Err(-EFBIG));
+        // Freeing makes room again.
+        fs.truncate_open(w, 0).unwrap();
+        assert_eq!(fs.write(v, Some(40), &[1; 60]), Ok(60));
+        assert_eq!(fs.held(), 100);
+    }
+
+    #[test]
     fn permissions_follow_the_mode() {
         let mut fs = GuestFs::new();
         let (w, _) = fs.open("/ro", O_WRONLY | O_CREAT, 0o444, false).unwrap();
@@ -854,7 +1014,7 @@ mod tests {
         assert_eq!(fs.open("/", O_TMPFILE, 0o600, false).map(|_| ()), Err(-EINVAL), "needs write access");
         let (t, _) = fs.open("/", O_TMPFILE | O_RDWR, 0o600, false).unwrap();
         fs.write(t, None, b"tmp").unwrap();
-        assert_eq!(names(&fs, "/"), Vec::<String>::new());
+        assert_eq!(names(&fs, "/"), ["tmp"]);
         fs.release(t);
         assert!(fs.inodes.is_empty());
     }
@@ -881,11 +1041,11 @@ mod tests {
         fs.rmdir("/d/sub").unwrap();
         fs.unlink("/d/f").unwrap();
         fs.rmdir("/d").unwrap();
-        assert_eq!(names(&fs, "/"), Vec::<String>::new());
+        assert_eq!(names(&fs, "/"), ["tmp"]);
         // Names that share a prefix are not children.
         let fs = fs_with(&[("/a/b", b""), ("/a-b", b""), ("/a/b2/c", b"")]);
         assert_eq!(names(&fs, "/a"), ["b", "b2"]);
-        assert_eq!(names(&fs, "/"), ["a", "a-b"]);
+        assert_eq!(names(&fs, "/"), ["a", "a-b", "tmp"]);
     }
 
     #[test]
@@ -913,7 +1073,7 @@ mod tests {
         // Move a directory with its contents and an open listing of it.
         let (dfd, _) = fs.open("/d", 0, 0, false).unwrap();
         fs.rename("/d", "/m", RENAME_NOREPLACE, false).unwrap();
-        assert_eq!(names(&fs, "/"), ["b", "e", "m"]);
+        assert_eq!(names(&fs, "/"), ["b", "e", "m", "tmp"]);
         assert!(matches!(fs.entry("/m/x"), Some(Entry::File(_))));
         assert_eq!(fs.description(dfd).unwrap().target, Target::Dir("/m".into()));
         // An empty directory may be replaced by a directory.

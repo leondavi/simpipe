@@ -48,6 +48,8 @@ pub struct Tage {
     // Incremental folded histories (index and two tag folds per table).
     folds: Vec<[Folded; 3]>,
     saved_folds: Vec<[Folded; 3]>,
+    /// Folded histories of other hardware threads (`save_history`).
+    slot_folds: Vec<Vec<[Folded; 3]>>,
 }
 
 impl Tage {
@@ -70,6 +72,7 @@ impl Tage {
             rng: 0x1234_5678,
             folds,
             saved_folds: Vec::new(),
+            slot_folds: Vec::new(),
         }
     }
 
@@ -199,10 +202,13 @@ impl Tage {
     }
 
     pub(super) fn push(&mut self, h: &History) {
+        // The three folds of a table share its history length.
+        let newb = h.long.get(0);
         for f in self.folds.iter_mut() {
-            f[0].update(&h.long);
-            f[1].update(&h.long);
-            f[2].update(&h.long);
+            let oldb = h.long.get(f[0].orig_len());
+            f[0].update_bits(newb, oldb);
+            f[1].update_bits(newb, oldb);
+            f[2].update_bits(newb, oldb);
         }
     }
 
@@ -212,6 +218,14 @@ impl Tage {
 
     pub(super) fn load(&mut self) {
         self.folds.clone_from(&self.saved_folds);
+    }
+
+    pub(super) fn save_slot(&mut self, slot: usize) {
+        slot_save(&mut self.slot_folds, slot, &self.folds);
+    }
+
+    pub(super) fn load_slot(&mut self, slot: usize) {
+        slot_load(&self.slot_folds, slot, &mut self.folds);
     }
 
     /// Predict and record the indices in `meta` (words `0..TAGE_META_WORDS`,
@@ -243,5 +257,11 @@ impl DirPredictor for Tage {
     }
     fn restore(&mut self) {
         self.load();
+    }
+    fn save_history(&mut self, slot: usize) {
+        self.save_slot(slot);
+    }
+    fn load_history(&mut self, slot: usize) {
+        self.load_slot(slot);
     }
 }

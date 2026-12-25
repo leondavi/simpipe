@@ -143,7 +143,8 @@ fn intra_warp_spin_lock_livelocks_under_simt_and_completes_under_its_and_mimd() 
     assert!(e.contains("exceeded max_cycles"), "{e}");
     assert_eq!(n, 0, "the lock holder never reaches the critical section");
 
-    for yield_backedges in [4, 64] {
+    let mut its = vec![];
+    for yield_backedges in [ItsConfig::default().yield_backedges, 4, 64] {
         let mut c = c.clone();
         c.exec_model = ExecModel::Its;
         c.its.yield_backedges = yield_backedges;
@@ -155,7 +156,11 @@ fn intra_warp_spin_lock_livelocks_under_simt_and_completes_under_its_and_mimd() 
         // the convergence barrier until the spinners give it up).
         assert!(st.its_yields >= 31, "yields {}", st.its_yields);
         eprintln!("its yield_backedges={yield_backedges}: {} cycles, {} yields", st.cycles, st.its_yields);
+        its.push(st.cycles);
     }
+    // The holder waits for `yield_backedges` iterations of the spinners per
+    // hand-over: more of them cost more.
+    assert!(its[0] < its[1] && its[1] < its[2], "{its:?}");
 
     let mut c = c.clone();
     c.exec_model = ExecModel::Mimd;
@@ -163,6 +168,99 @@ fn intra_warp_spin_lock_livelocks_under_simt_and_completes_under_its_and_mimd() 
     let st = r.unwrap();
     assert_eq!(n, 32);
     assert_eq!(st.its_yields, 0);
+    // With the default setting the lock passes on within a few spin
+    // iterations: ITS stays within a small factor of MIMD, where every
+    // thread runs on its own (it used to take 60x as long, the holder
+    // waiting for 64 iterations of the spinners at every hand-over).
+    assert!(its[0] <= 6 * st.cycles, "its {} cycles, mimd {}", its[0], st.cycles);
+}
+
+/// A loop whose lanes leave one per iteration (lane `l` runs `l + 1`
+/// iterations) is not a spin: every iteration a lane arrives at the
+/// convergence barrier at the loop exit, so the waiting lanes never yield,
+/// even with `yield_backedges = 1`, and the SG reconverges at the exit once.
+/// (Counting every back edge while lanes wait, the waiting lanes used to be
+/// released after `yield_backedges` iterations.)
+#[test]
+fn its_loops_with_divergent_trip_counts_reconverge_at_the_exit() {
+    let k = assemble(
+        "
+        .kernel trips
+        ld.param r0, [0]
+        mov r1, %laneid
+        add r2, r1, 1
+        mov r3, 0
+    L:
+        add r3, r3, r2
+        sub r2, r2, 1
+        setp.ne.u32 p0, r2, 0
+        @p0 bra L
+        shl r4, r1, 2
+        add r4, r4, r0
+        st.global.u32 [r4], r3
+        ",
+    )
+    .unwrap();
+    for yb in [1, 2, 64] {
+        let mut c = cfg("edu-small", ExecModel::Its);
+        c.its.yield_backedges = yb;
+        let mut g = Gpu::new(c).unwrap();
+        let d = g.alloc(4 * 32);
+        let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
+        assert_eq!(st.its_yields, 0, "yield_backedges {yb}");
+        assert_eq!(st.reconvergences, 1, "yield_backedges {yb}");
+        let want: Vec<u32> = (1..=32u32).map(|n| n * (n + 1) / 2).collect();
+        assert_eq!(g.read_u32s(d, 32), want);
+    }
+}
+
+/// SG collectives after a loop with divergent trip counts (lane `l` runs
+/// `10 l` iterations): whatever the lanes did in the loop, `sgreduce` counts
+/// all 32 lanes and `shfl` reads lane 31's count, under every model. Under
+/// ITS the lanes that left the loop early are released by yields (the gaps
+/// between exits exceed `yield_backedges`); they used to run the collectives
+/// on their own and see a partial SG (7 lanes instead of 32).
+#[test]
+fn its_collectives_wait_for_lanes_released_by_yields() {
+    let k = assemble(
+        "
+        .kernel its_yield
+        ld.param r0, [0]
+        mov r1, %laneid
+        mul.lo.u32 r2, r1, 10
+        mov r3, 0
+    LOOP:
+        setp.ge.u32 p0, r3, r2
+        @p0 bra DONE
+        add r3, r3, 1
+        bra LOOP
+    DONE:
+        sgreduce.add.u32 r4, 1
+        shfl.idx.b32 r5, r3, 31
+        vote.ballot.b32 r7, p0
+        mov r6, %tid.x
+        shl r6, r6, 4
+        add r6, r6, r0
+        st.global.u32 [r6], r4
+        st.global.u32 [r6+4], r5
+        st.global.u32 [r6+8], r7
+        ",
+    )
+    .unwrap();
+    let want: Vec<u32> = (0..32).flat_map(|_| [32, 310, u32::MAX, 0]).collect();
+    let mut runs = vec![];
+    for (model, yb) in
+        [(ExecModel::Simt, 2), (ExecModel::Mimd, 2), (ExecModel::Its, 1), (ExecModel::Its, 2), (ExecModel::Its, 64)]
+    {
+        let mut c = cfg("edu-small", model);
+        c.its.yield_backedges = yb;
+        let mut g = Gpu::new(c).unwrap();
+        let d = g.alloc(16 * 32);
+        let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
+        assert_eq!(g.read_u32s(d, 4 * 32), want, "{model:?} yield_backedges {yb}");
+        runs.push(st.its_yields);
+    }
+    assert!(runs[2] > 0 && runs[3] > 0, "the ITS runs yield: {runs:?}");
 }
 
 /// Every thread loads `in[tid * stride]` and stores it to `out[tid]`.
@@ -368,4 +466,86 @@ fn mimd_shape_defaults_and_validation() {
     let c: GpuConfig = serde_json::from_str(old).unwrap();
     assert_eq!(c.exec_model, ExecModel::Simt);
     assert_eq!(GpuConfig::default().exec_model, ExecModel::Simt);
+}
+
+/// A loop with per-lane trip counts and a guarded `exit` in its body: the
+/// lanes that stay reconverge after the loop under every model (a lane that
+/// exits leaves the SG, so the exit does not move the reconvergence point).
+/// SG collectives, shuffles and WG barriers after the loop see every live
+/// lane.
+#[test]
+fn guarded_exit_in_a_loop_reconverges() {
+    // `exit_lane` 99: no lane exits; 5: lane 5 exits on its first trip.
+    let src = |exit_lane: u32| {
+        format!(
+            ".kernel loop_exit
+    ld.param r0, [0]
+    mov r1, %laneid
+    and r2, r1, 3
+    add r2, r2, 1
+LOOP:
+    setp.eq.u32 p2, r2, 0
+    @p2 bra END
+    sub r2, r2, 1
+    setp.eq.u32 p4, r1, {exit_lane}
+    @p4 exit
+    bra LOOP
+END:
+    sgreduce.add.u32 r4, 1
+    shfl.idx.b32 r7, r1, 31
+    mov r5, %tid.x
+    shl r5, r5, 3
+    add r5, r5, r0
+    st.global.u32 [r5], r4
+    st.global.u32 [r5+4], r7
+"
+        )
+    };
+    for model in MODELS {
+        for (exit_lane, live) in [(99u32, 32u32), (5, 31)] {
+            let mut g = Gpu::new(cfg("edu-small", model)).unwrap();
+            let out = g.alloc(8 * 32);
+            g.launch(&Gpu::assemble(&src(exit_lane)).unwrap(), [1, 1, 1], [32, 1, 1], &[out as u32]).unwrap();
+            let v = g.read_u32s(out, 64);
+            for lane in 0..32 {
+                if lane == exit_lane {
+                    continue;
+                }
+                assert_eq!(v[2 * lane as usize], live, "{model:?} exit {exit_lane}: sgreduce in lane {lane}");
+                assert_eq!(v[2 * lane as usize + 1], 31, "{model:?} exit {exit_lane}: shfl in lane {lane}");
+            }
+        }
+        // A WG barrier and a local-memory exchange after such a loop.
+        let k = Gpu::assemble(
+            ".kernel loop_exit_bar
+.shared 256
+    ld.param r0, [0]
+    mov r1, %tid.x
+    and r2, r1, 3
+LOOP:
+    setp.eq.u32 p2, r2, 0
+    @p2 bra END
+    sub r2, r2, 1
+    setp.eq.u32 p4, r1, 999
+    @p4 exit
+    bra LOOP
+END:
+    shl r3, r1, 2
+    st.shared.u32 [r3], r1
+    bar.sync
+    add r4, r1, 33
+    and r4, r4, 63
+    shl r4, r4, 2
+    ld.shared.u32 r5, [r4]
+    add r6, r0, r3
+    st.global.u32 [r6], r5
+",
+        )
+        .unwrap();
+        let mut g = Gpu::new(cfg("edu-small", model)).unwrap();
+        let out = g.alloc(4 * 64);
+        g.launch(&k, [1, 1, 1], [64, 1, 1], &[out as u32]).unwrap();
+        let want: Vec<u32> = (0..64).map(|t| (t + 33) % 64).collect();
+        assert_eq!(g.read_u32s(out, 64), want, "{model:?} barrier after the loop");
+    }
 }

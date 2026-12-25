@@ -9,6 +9,7 @@ import simpipe as sp
 from simpipe import gpu, legacy
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_TRACE = ROOT / "examples" / "legacy" / "traces" / "histtab_tid_0_ctr_0.csv"
 
 LOOP = """
 .text
@@ -106,7 +107,7 @@ def test_assembler_helpers():
 
 
 def test_legacy_trace_and_mapping():
-    trace = ROOT / "data" / "histtab_tid_0_ctr_0.csv"
+    trace = LEGACY_TRACE
     st = legacy.run(str(trace), NUM_THREADS=2, ISSUE_POLICY="RR", NUM_STAGES=5)
     assert st.insts == 2 * 49
     cfg = legacy.to_config(NUM_THREADS=4, FORWARD_EN=True, BP_EN=True)
@@ -114,6 +115,64 @@ def test_legacy_trace_and_mapping():
     assert cfg["bpred.kind"] == "bimodal"
     rows = legacy.regression(str(trace), [("NUM_THREADS", [1, 2]), ("ISSUE_POLICY", ["RR", "EVENT"])])
     assert len(rows) == 4 and all(r["IPC"] > 0 for r in rows)
+    assert list(rows[1]) == ["NUM_THREADS", "ISSUE_POLICY", "IPC", "TICKS", "COMMITTED_INSTS", "MISPREDICTS"]
+    assert (rows[1]["NUM_THREADS"], rows[1]["ISSUE_POLICY"]) == (1, "EVENT")
+
+
+LEGACY_REFERENCE = ROOT / "src_rs" / "simpipe-core" / "tests" / "data" / "legacy_v1_reference.json"
+
+
+def test_legacy_matches_the_recorded_python_mapper():
+    """The engine-backed module gives what the former pure-Python mapper gave."""
+    ref = json.loads(LEGACY_REFERENCE.read_text())
+    trace = LEGACY_TRACE
+    assert legacy.DEFAULTS == ref["defaults"] and list(legacy.DEFAULTS) == list(ref["defaults"])
+    assert [[k, v] for k, v in legacy.RGR] == ref["rgr"]
+    base = sp.Config.preset("simpipe-mt")
+    keys = list(base.keys())
+    for case in ref["cases"]:
+        cfg = legacy.to_config(**case["params"])
+        assert list(cfg.keys()) == keys
+        changes = {k: cfg[k] for k in keys if cfg[k] != base[k]}
+        assert changes == case["config_changes"], case["params"]
+        for want in case["runs"]:
+            st = legacy.run(trace, max_insts=want["max_insts"], **case["params"])
+            got = {"max_insts": want["max_insts"], "cycles": st.cycles, "insts": st.insts, "ipc": st.ipc, "mispredicts": st.core["bpred"]["mispredicts"]}
+            assert got == want, case["params"]
+    rows = legacy.regression(trace, jobs=3)
+    cols = ref["regression"]["columns"]
+    assert [[r[c] for c in cols] for r in rows] == ref["regression"]["rows"]
+    assert all(list(r) == cols for r in rows)
+
+
+def test_legacy_parameters_errors_and_options():
+    trace = str(LEGACY_TRACE)
+    assert [p["name"] for p in legacy.PARAMS] == list(legacy.DEFAULTS)
+    assert next(p for p in legacy.PARAMS if p["name"] == "NUM_THREADS")["aliases"] == ["NUM_THREAD"]
+    with pytest.raises(KeyError, match="did you mean `NUM_STAGES`"):
+        legacy.to_config(NUM_STAGE=3)
+    with pytest.raises(KeyError):
+        legacy.regression(trace, [("BOGUS", [1])])
+    with pytest.raises(ValueError, match="NUM_THREADS: expected an integer 1..256"):
+        legacy.run(trace, NUM_THREADS=0)
+    with pytest.raises(ValueError, match="did you mean `COARSE`"):
+        legacy.to_config(ISSUE_POLICY="COARS")
+    with pytest.raises(ValueError, match="list of"):
+        sp._core.legacy_regression(trace, '[["NUM_THREADS", 1]]')
+    # A single value, as in v1's RegressionPermutation, fixes the parameter.
+    assert len(legacy.regression(trace, [("NUM_THREADS", 2), ("ISSUE_POLICY", "RR")], max_insts=5)) == 1
+    # Case-insensitive names, numpy-like scalars, keyword parameters over every point.
+    assert legacy.to_config(num_threads=2)["inorder.threads"] == 2
+
+    class Scalar:
+        def item(self):
+            return 3
+
+    assert legacy.to_config(NUM_STAGES=Scalar())["inorder.execute_stages"] == 3
+    rows = legacy.regression(trace, [("NUM_THREAD", [1, 2])], max_insts=10, jobs=1, BP_EN=True)
+    assert [r["COMMITTED_INSTS"] for r in rows] == [10, 20]
+    st = legacy.run(trace, max_insts=10, NUM_THREADS=2, BP_EN=True)
+    assert rows[1]["TICKS"] == st.cycles and rows[1]["MISPREDICTS"] == st.core["bpred"]["mispredicts"]
 
 
 def test_gpu_vector_add_and_stats():
@@ -135,7 +194,7 @@ def test_gpu_vector_add_and_stats():
 
 
 def test_gpu_execution_models():
-    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "warp_shuffle_reduce.simt"))
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "sg_shuffle_reduce.simt"))
     n = 3000
     sums, stats = [], {}
     for model in ["simt", "its", "mimd"]:
@@ -176,6 +235,51 @@ def test_gpu_profile_roofline_and_new_config():
     assert relaxed.launch(k, grid=n // 256, block=256, args=bufs + [n]).memory_model == "relaxed"
     with pytest.raises(ValueError):
         gpu.Device("edu-small", memory_model="sequential")
+
+
+def test_gpu_barrier_timing():
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "barrier_imbalance.simt"))
+    stats = {}
+    for latency in [0, 20]:
+        dev = gpu.Device("edu-small", num_sms=1, barrier__release_latency=latency)
+        out = dev.zeros(256, "u32")
+        stats[latency] = dev.launch(k, grid=1, block=256, args=[out, 4, 32, 16])
+        assert out.read(numpy=False)[0] == 4 * 32 * 31 // 2
+    b0, b20 = stats[0]["barrier"], stats[20]["barrier"]
+    assert b0["executed"] == 4 and b0["sync_arrivals"] == 32 and b0["wait_by_sg"][7] == 0
+    assert b20["release_latency_cycles"] == 80
+    assert stats[20]["cycles"] == stats[0]["cycles"] + 80
+    assert sum(b0["slots_by_sg"]) == stats[0]["stalls"]["barrier"]
+    assert "bar.sync" in stats[0].barrier_table()
+    # The SGs waiting at a barrier, during a stepped launch.
+    dev = gpu.Device("edu-small", num_sms=1, barrier__release_latency=30)
+    out = dev.zeros(256, "u32")
+    seen = []
+    with dev.begin(k, grid=1, block=256, args=[out, 2, 8, 16]) as run:
+        while run.step(5):
+            seen += run.barrier_waits()
+        final = run.finish()
+    assert seen and all(w["id"] == 0 and w["cu"] == 0 for w in seen)
+    assert any(w["release_at"] is not None for w in seen) and any(w["release_at"] is None for w in seen)
+    assert final["barrier"]["executed"] == 2
+
+
+def test_gpu_cooperative_launch_and_wg_collectives():
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "grid_reduce.simt"))
+    for model in ["simt", "its", "mimd"]:
+        dev = gpu.Device("edu-small", exec_model=model, memory_model="relaxed")
+        n, grid = 5000, 8
+        data = dev.array([i % 1000 for i in range(n)], "u32")
+        partial, out = dev.zeros(grid, "u32"), dev.zeros(1, "u32")
+        st = dev.launch(k, grid=grid, block=128, args=[data, partial, out, n, 1], cooperative=True)
+        assert out.read(numpy=False)[0] == sum(i % 1000 for i in range(n))
+        assert st.grid_syncs == 1 and st.wg_collectives == grid + 1
+    dev = gpu.Device("edu-small")
+    data, partial, out = dev.zeros(16, "u32"), dev.zeros(64, "u32"), dev.zeros(1, "u32")
+    with pytest.raises(ValueError, match="launch it cooperatively"):
+        dev.launch(k, grid=2, block=64, args=[data, partial, out, 16, 0])
+    with pytest.raises(ValueError, match="cooperative launch needs every WG resident"):
+        dev.launch(k, grid=1000, block=64, args=[data, partial, out, 16, 0], cooperative=True)
 
 
 def test_gpu_errors():
@@ -591,6 +695,40 @@ def test_multithreaded_process_with_coherence_and_interconnect():
     assert "coherence" not in plain and "threading" not in plain
 
 
+def test_per_thread_statistics_and_thread_snapshot():
+    cfg = sp.Config.preset("ooo-medium", cores=2, sim__multithreaded=True, sim__os__context_switch_cycles=300)
+    sim = sp.Simulator(ROOT / "examples/bin/riscv/mt-pthreads", cfg, args=["mt-pthreads", "2"])
+    states = set()
+    while sim.step(50_000):
+        snap = sim.thread_snapshot()
+        assert snap.multithreaded and len(snap.contexts) == 2
+        for c in snap.contexts:
+            if c.tid is not None:
+                t = next(t for t in snap.threads if t.tid == c.tid)
+                assert t.state == "running" and t.ctx == c.ctx
+        states |= {(t.state, t.blocked) for t in snap.threads}
+    assert ("blocked", "futex") in states and ("exited", None) in states
+    st = sim.stats
+    assert sim.output.endswith("threads 2: all ok\n")
+    threads = st.threads()
+    assert threads[0].tid == 1000 and st.thread(1000) == threads[0] and st.thread(1) is None
+    for t in threads:
+        assert sum(t.context_cycles) == t.time.running
+    shares = st.thread_time_shares(1000)
+    # (musl's pthread_join waits on its own word, counted as a futex wait.)
+    assert sum(shares.values()) == pytest.approx(1.0) and shares["futex"] > 0
+    assert st.threading.os_cycles == 300 * st.threading.context_switches
+    assert st.threading.futex_timeouts >= 4 and st.threading.placement == "spread"
+    report = sim.report()
+    assert "  sleep" in report and "timeouts" in report
+    # Without --multithreaded: one thread per hardware context, no statistics.
+    plain = sp.Simulator(ROOT / "examples/riscv/mlp.s", sp.Config.preset("ooo-small", cores=2))
+    plain.step(100)
+    snap = plain.thread_snapshot()
+    assert not snap.multithreaded and [t.tid for t in snap.threads] == [0, 1]
+    assert plain.stats.threads() == [] and plain.stats.threading is None
+
+
 def test_gpu_plan_streams_and_copies():
     k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "vector_add.simt"))
     dev = gpu.Device("edu-small")
@@ -641,3 +779,41 @@ def test_energy_estimates_in_cpu_and_gpu_stats():
     a, b, c = dev.array([1.0] * n, "f32"), dev.array([2.0] * n, "f32"), dev.zeros(n, "f32")
     g = dev.launch(gpu.Kernel(src), grid=2, block=128, args=[a, b, c, n])
     assert g.energy.total_j > 0 and g.energy_share("cu.alu") > 0
+
+
+def test_cores_snapshot_shows_cores_threads_and_pcs():
+    sim = sp.Simulator(LOOP, "ooo-medium", cores=2, sim__pipeview_capacity=256, sim__sample_interval=500)
+    sim.step(1500)
+    c = sim.cores()
+    assert isinstance(c, sp.Cores)
+    assert c.model == "ooo" and c.cycle == sim.cycle and len(c.cores) == 2
+    stats = sim.stats
+    for core, st in zip(c.cores, stats.cores):
+        assert core.insts == st.insts
+        assert core.stall.kind in ("retiring", "frontend", "bad_speculation", "memory", "core", "serialize", "done")
+        assert core.occupancy[0].name == "rob" and core.occupancy[0].capacity > 0
+        assert len(core.window) <= 8 and len(core.history) == 2
+    ctx = c.contexts()
+    assert [h.core for h in ctx] == [0, 1]
+    assert all(h.state == "running" and len(h.recent_pcs) == 16 for h in ctx)
+    assert c.by_state("running") and not c.threads
+    sim.run()
+    end = sim.cores(energy=True)
+    assert end.done and all(k.stall.kind == "done" for k in end.cores)
+    assert all(k.energy_j > 0 for k in end.cores)
+
+
+def test_cores_snapshot_of_a_multithreaded_process():
+    cfg = sp.Config.preset("ooo-small", cores=4, sim__multithreaded=True)
+    sim = sp.Simulator(ROOT / "examples/bin/riscv/mt-prodcons", cfg, args=["mt-prodcons", "2", "2", "100"])
+    seen = 0
+    for _ in range(400):
+        if not sim.step(2000):
+            break
+        c = sim.cores()
+        seen = max(seen, len(c.threads))
+        for t in c.by_state("running"):
+            assert t.core == t.context % 4
+    assert seen == 5
+    c = sim.cores()
+    assert c.process.exit_code == 0 and all(t.state == "exited" for t in c.threads)

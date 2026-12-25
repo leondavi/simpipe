@@ -54,6 +54,9 @@ pub struct PcProfile {
     pub transactions: u64,
     /// Local memory: extra serialized cycles from bank conflicts.
     pub bank_conflicts: u64,
+    /// A barrier instruction: SG-cycles its SGs waited there (see
+    /// `BarrierStats::sg_wait_cycles`).
+    pub barrier_wait: u64,
 }
 
 /// Arithmetic operations executed, by precision class. A fused
@@ -90,18 +93,10 @@ impl FlopCounts {
     pub fn total(&self) -> u64 {
         self.float_total() + self.int8 + self.matrix_int8
     }
-    pub(crate) fn merge(&mut self, o: &FlopCounts) {
-        self.fp32 += o.fp32;
-        self.fp16 += o.fp16;
-        self.bf16 += o.bf16;
-        self.int8 += o.int8;
-        self.matrix_fp16 += o.matrix_fp16;
-        self.matrix_int8 += o.matrix_int8;
-        self.sfu += o.sfu;
-    }
 
-    /// Count one SG instruction with `lanes` active lanes.
-    pub(crate) fn count(&mut self, op: Opcode, ty: Ty, src_ty: Ty, lanes: u64) {
+    /// Count `execs` executions of one SG instruction with `lanes` active
+    /// lanes in all (the sum over the executions).
+    pub(crate) fn count(&mut self, op: Opcode, ty: Ty, src_ty: Ty, execs: u64, lanes: u64) {
         use Opcode as O;
         let per_lane = match op {
             O::Add | O::Sub | O::Mul => 1,
@@ -111,7 +106,8 @@ impl FlopCounts {
         match op {
             O::Dot4 => self.int8 += 8 * lanes,
             O::Tmac(tile) => {
-                let ops = 2 * super::matrix::macs(tile);
+                // Per execution: the tile's operations, whatever the lanes.
+                let ops = 2 * super::matrix::macs(tile) * execs;
                 if matches!(src_ty, Ty::S8 | Ty::U8) {
                     self.matrix_int8 += ops;
                 } else {
@@ -367,6 +363,51 @@ impl super::stats::LaunchStats {
         }
         if n < rows.len() {
             s.push_str(&format!("({} more instructions)\n", rows.len() - n));
+        }
+        s.push_str(&self.barrier_report());
+        s
+    }
+
+    /// The barrier part of [`profile_report`](Self::profile_report): the
+    /// launch totals and, per barrier instruction, its executions, the issue
+    /// slots charged to it and the SG-cycles spent waiting there. Empty for
+    /// a kernel without barriers.
+    pub fn barrier_report(&self) -> String {
+        let b = &self.barrier;
+        let bars: Vec<&PcProfile> =
+            self.pc_profile.iter().filter(|p| p.text.starts_with("bar.") && p.execs > 0).collect();
+        if b.executed == 0 && bars.is_empty() {
+            return String::new();
+        }
+        let mut s = format!(
+            "barriers: {} executed ({} bar.sync and {} bar.arrive arrivals); arrival skew mean {:.1} max {} cycles; \
+             release latency {} cycles; {} fenced, fence drain {} cycles; SG wait {} cycles; barrier slots {}\n",
+            b.executed,
+            b.sync_arrivals,
+            b.arrive_arrivals,
+            b.wait_mean,
+            b.wait_max,
+            b.release_latency_cycles,
+            b.fenced,
+            b.fence_drain_cycles,
+            b.sg_wait_cycles,
+            b.slots_by_sg.iter().sum::<u64>()
+        );
+        if b.wait_by_sg.iter().any(|&w| w > 0) && b.wait_by_sg.len() <= 64 {
+            let w: Vec<String> = b.wait_by_sg.iter().map(|w| w.to_string()).collect();
+            s.push_str(&format!("SG wait by SG index in the WG: {}\n", w.join(" ")));
+        }
+        if !bars.is_empty() {
+            s.push_str(&format!(
+                "{:>4} {:>5} {:<38} {:>8} {:>9} {:>11}\n",
+                "pc", "line", "barrier", "SG-insts", "slots", "SG wait"
+            ));
+            for p in bars {
+                s.push_str(&format!(
+                    "{:>4} {:>5} {:<38} {:>8} {:>9} {:>11}\n",
+                    p.pc, p.line, p.text, p.execs, p.stalls.barrier, p.barrier_wait
+                ));
+            }
         }
         s
     }

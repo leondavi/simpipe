@@ -51,14 +51,18 @@ impl ExecModel {
 pub struct ItsConfig {
     /// Forward-progress guarantee: when the running threads of a warp take
     /// this many backward branches while other threads of the warp wait at a
-    /// convergence barrier, the waiting threads are released to run on their
-    /// own (a yield). This is what lets an intra-warp spin lock complete.
+    /// convergence barrier, with no thread arriving at a convergence barrier
+    /// in between, the waiting threads are released to run on their own (a
+    /// yield). This is what lets an intra-warp spin lock complete: the lock
+    /// holder waits for at most this many iterations of the spinning lanes.
+    /// A loop whose lanes leave at different iterations keeps reconverging
+    /// as long as some lane leaves at least every this many iterations.
     pub yield_backedges: u32,
 }
 
 impl Default for ItsConfig {
     fn default() -> Self {
-        ItsConfig { yield_backedges: 64 }
+        ItsConfig { yield_backedges: 2 }
     }
 }
 
@@ -100,6 +104,22 @@ impl Default for MimdConfig {
     fn default() -> Self {
         MimdConfig { cores_per_sm: 0, threads_per_core: 0, thread_policy: MimdThreadPolicy::Rr, coalesce_window: 0 }
     }
+}
+
+/// Timing of work-group (WG) barriers (`barrier.*`). An instance of a
+/// barrier completes when its last SG arrives at cycle `t`; the SGs waiting
+/// at it resume at `max(t, drain) + 1 + release_latency`, where `drain` is
+/// the completion of the arriving SGs' global memory operations when the
+/// barrier carries a fence (`bar.sync.wg`, `.dev`, `.sys`; the cycle a
+/// `membar` after them could issue) and `t` otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarrierConfig {
+    /// Cycles from the completion of a barrier (last arrival, and the fence
+    /// when it carries one) until its waiting SGs can issue again: the
+    /// barrier unit's release signal (default 0, the SGs resume the cycle
+    /// after the last arrival). Added once per barrier instance.
+    pub release_latency: u32,
 }
 
 /// Where global atomics serialize at the L2.
@@ -287,6 +307,8 @@ pub struct GpuConfig {
     /// Link between the host and the device, used by timed buffer copies
     /// (`gpu::stream`).
     pub host_link: HostLinkConfig,
+    /// Timing of WG barriers (`barrier.release_latency`).
+    pub barrier: BarrierConfig,
 }
 
 /// The host-device link of timed copies (see `gpu::stream`): a copy of `b`
@@ -384,6 +406,11 @@ fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramC
         t_ccd: 4,
         t_wtr: 8,
         t_rtw: 8,
+        // Write latency about 11 ns, tWR about 17 ns, read to precharge
+        // about 8.5 ns.
+        t_cwl: 16,
+        t_wr: 24,
+        t_rtp: 12,
         // GDDR5/6-class refresh: tREFI 3.9 us, tRFC 160 ns.
         t_refi: 5460,
         t_rfc: 224,
@@ -451,6 +478,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         matrix: MatrixConfig::default(),
         memory_model: MemoryModel::Coherent,
         energy: crate::energy::EnergyConfig::default(),
+        barrier: BarrierConfig::default(),
     };
     Some(match name {
         "edu-tiny" => GpuConfig {
@@ -590,6 +618,12 @@ impl GpuConfig {
             if cores > 4096 || cores as u64 * tpc as u64 > 1 << 16 {
                 return e("mimd: at most 4096 cores and 65536 thread contexts per CU");
             }
+        }
+        if self.barrier.release_latency > 1_000_000 {
+            return e(&format!(
+                "barrier.release_latency must be at most 1000000 cycles (got {})",
+                self.barrier.release_latency
+            ));
         }
         if !(self.clock_ghz.is_finite() && self.clock_ghz > 0.0) {
             return e(&format!("clock_ghz must be > 0 (got {})", self.clock_ghz));

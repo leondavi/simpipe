@@ -23,6 +23,7 @@ use crate::guestfs::{self, inode, Entry, GuestFs, StatInfo};
 use crate::loader::LoadedImage;
 use crate::mem::GuestMemory;
 
+pub mod capture;
 mod ckpt;
 
 pub const STACK_TOP: u64 = 0x7fff_f000_0000;
@@ -110,6 +111,17 @@ pub mod nr {
     pub const FACCESSAT2: u64 = 439;
     pub const CLONE: u64 = 220;
     pub const CLONE3: u64 = 435;
+    // Scheduling.
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
+    pub const SCHED_SETAFFINITY: u64 = 122;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
+    pub const GETCPU: u64 = 168;
+    pub const MEMBARRIER: u64 = 283;
+    pub const RSEQ: u64 = 293;
 }
 
 const ENOENT: i64 = 2;
@@ -296,7 +308,9 @@ pub struct LinuxEnv {
     pub brk: u64,
     pub brk_base: u64,
     pub mmap_top: u64,
-    pub stdout: Vec<u8>,
+    /// Program output (standard output and error) as kept: all of it, or
+    /// its start and end once it is long (see [`capture`]).
+    pub stdout: capture::OutputCapture,
     pub stdin: Vec<u8>,
     stdin_pos: usize,
     /// Echo program output to the host stdout as it is produced.
@@ -304,6 +318,9 @@ pub struct LinuxEnv {
     rng: u64,
     /// Region-of-interest toggles seen (instret at each marker).
     pub roi_events: Vec<(u64, bool)>,
+    /// The process clock at each marker of `roi_events`: (cycle, begin,
+    /// whether the clock followed the timing simulation).
+    pub roi_marks: Vec<(u64, bool, bool)>,
     pub syscall_count: u64,
     /// Free ranges (start -> length) below `mmap_top`, from munmap.
     mmap_free: BTreeMap<u64, u64>,
@@ -353,12 +370,13 @@ impl LinuxEnv {
             brk,
             brk_base: brk,
             mmap_top: MMAP_BASE,
-            stdout: Vec::new(),
+            stdout: Default::default(),
             stdin: Vec::new(),
             stdin_pos: 0,
             echo: false,
             rng: 0x9E37_79B9_7F4A_7C15,
             roi_events: Vec::new(),
+            roi_marks: Vec::new(),
             syscall_count: 0,
             mmap_free: BTreeMap::new(),
             unknown: BTreeMap::new(),
@@ -887,7 +905,7 @@ impl LinuxEnv {
             let _ = std::io::stdout().write_all(data);
             let _ = std::io::stdout().flush();
         }
-        self.stdout.extend_from_slice(data);
+        self.stdout.push(data);
     }
 
     /// Build the initial process stack (argc, argv, envp, auxv) and return sp.
@@ -972,8 +990,21 @@ impl LinuxEnv {
 
     /// Execute a syscall with asm-generic number `num`.
     pub fn syscall(&mut self, num: u64, a: [u64; 6], mem: &mut GuestMemory, instret: u64) -> SysOutcome {
+        // The files and the memory pages share the memory limit: the files
+        // may grow into what the pages leave, and what they hold is
+        // reserved from the pages.
+        self.fs.set_limit(mem.bytes_outside_pages());
+        let out = self.syscall_inner(num, a, mem, instret);
+        mem.set_reserved_bytes(self.fs.held());
+        out
+    }
+
+    fn syscall_inner(&mut self, num: u64, a: [u64; 6], mem: &mut GuestMemory, instret: u64) -> SysOutcome {
         self.syscall_count += 1;
+        // The thread table's timeouts need the time (computed only then).
+        let ns = if self.threads.is_some() { self.now_ns(instret) } else { 0 };
         if let Some(t) = self.threads.as_mut() {
+            t.set_now_ns(ns);
             if let Some(out) = t.syscall(num, a, mem, self.abi) {
                 return out;
             }
@@ -982,6 +1013,7 @@ impl LinuxEnv {
             return SysOutcome::Ret(dev.syscall(num, a, mem));
         }
         use nr::*;
+        let a = int_fd_args(num, a);
         let ret = match num {
             EXIT | EXIT_GROUP => return SysOutcome::Exit(a[0] as i32 as i64),
             WRITE => self.write_fd(mem, a[0], a[1], a[2], None),
@@ -1543,6 +1575,74 @@ impl LinuxEnv {
                     8
                 }
             }
+            SCHED_SETAFFINITY => {
+                // One CPU: a mask must include it.
+                if a[0] != 0 && a[0] != PID {
+                    -ESRCH
+                } else if a[1] == 0 || mem.read_u8(a[2]) & 1 == 0 {
+                    -EINVAL
+                } else {
+                    0
+                }
+            }
+            GETCPU => {
+                // getcpu(cpu, node, cache): CPU 0 of node 0.
+                for p in [a[0], a[1]] {
+                    if p != 0 {
+                        mem.write_u32(p, 0);
+                    }
+                }
+                0
+            }
+            // Every thread uses the default time-sharing policy (SCHED_OTHER,
+            // priority 0); real-time policies need privileges.
+            SCHED_GETSCHEDULER | SCHED_GETPARAM | SCHED_SETSCHEDULER | SCHED_SETPARAM
+                if a[0] != 0 && a[0] != PID && !self.threads.as_ref().is_some_and(|t| t.is_live_thread(a[0])) =>
+            {
+                -ESRCH
+            }
+            SCHED_GETSCHEDULER => 0,
+            SCHED_GETPARAM => {
+                if a[1] == 0 {
+                    -EINVAL
+                } else {
+                    mem.write_u32(a[1], 0);
+                    0
+                }
+            }
+            SCHED_SETSCHEDULER | SCHED_SETPARAM => {
+                let (policy, param) = if num == SCHED_SETSCHEDULER { (a[1] & 0xff, a[2]) } else { (0, a[1]) };
+                if param == 0 {
+                    -EINVAL
+                } else if policy != 0 || mem.read_u32(param) != 0 {
+                    -1 // EPERM
+                } else {
+                    0
+                }
+            }
+            SCHED_GET_PRIORITY_MAX | SCHED_GET_PRIORITY_MIN => match a[0] {
+                1 | 2 => {
+                    if num == SCHED_GET_PRIORITY_MAX {
+                        99
+                    } else {
+                        1
+                    }
+                }
+                0 | 3 | 5 => 0, // SCHED_OTHER, SCHED_BATCH, SCHED_IDLE
+                _ => -EINVAL,
+            },
+            // Restartable sequences are optional: glibc and others fall back
+            // when the kernel lacks them, so this is not an unknown call.
+            RSEQ => -ENOSYS,
+            // membarrier: MEMBARRIER_CMD_QUERY reports no commands (callers
+            // fall back to their own fences); the others are not available.
+            MEMBARRIER => {
+                if a[0] == 0 {
+                    0
+                } else {
+                    -EINVAL
+                }
+            }
             UNAME => {
                 let fields = ["Linux", "simpipe", "6.1.0-simpipe", "#1 SMP", "riscv64", ""];
                 for (i, f) in fields.iter().enumerate() {
@@ -1673,6 +1773,7 @@ impl LinuxEnv {
             }
             SIMPIPE_ROI => {
                 self.roi_events.push((instret, a[0] != 0));
+                self.roi_marks.push((self.clock.cycles(instret), a[0] != 0, self.clock.is_timed()));
                 0
             }
             RISCV_FLUSH_ICACHE => 0, // the frontend drops its decode cache
@@ -1700,6 +1801,27 @@ impl LinuxEnv {
         self.stdin_pos += n;
         n as u64
     }
+}
+
+/// The descriptor arguments of `num` (asm-generic numbers) truncated to the
+/// C `int` they are, as the Linux kernel does: the upper half of the
+/// register is ignored, so `AT_FDCWD` passed zero-extended (0xffff_ff9c, as
+/// x86-64 glibc does) still means the current directory.
+fn int_fd_args(num: u64, mut a: [u64; 6]) -> [u64; 6] {
+    use nr::*;
+    let slots: &[usize] = match num {
+        READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | PREADV | PWRITEV | CLOSE | LSEEK | FSTAT | FSYNC
+        | FDATASYNC | FTRUNCATE | FCHMOD | FCNTL | IOCTL | DUP | GETDENTS64 | OPENAT | FACCESSAT | FACCESSAT2
+        | NEWFSTATAT | STATX | READLINKAT | MKDIRAT | UNLINKAT | FCHMODAT => &[0],
+        DUP3 => &[0, 1],
+        RENAMEAT2 => &[0, 2],
+        MMAP => &[4],
+        _ => &[],
+    };
+    for &i in slots {
+        a[i] = a[i] as u32 as i32 as i64 as u64;
+    }
+    a
 }
 
 #[cfg(test)]
@@ -1867,7 +1989,7 @@ mod tests {
         assert_eq!(call(&mut env, &mut mem, DUP, &[1]), 3);
         mem.write_bytes(0x1000, b"hi");
         assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), 2);
-        assert_eq!(env.stdout, b"hi");
+        assert_eq!(&env.stdout[..], b"hi");
         assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), 0);
         assert_eq!(call(&mut env, &mut mem, CLOSE, &[3]), -EBADF);
         assert_eq!(call(&mut env, &mut mem, WRITE, &[3, 0x1000, 2]), -EBADF);
@@ -2169,6 +2291,50 @@ mod tests {
     }
 
     #[test]
+    fn files_and_memory_share_the_memory_limit() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        mem.set_max_pages(16); // 64 KiB in all
+        let p = put_str(&mut mem, 0x1000, "/f"); // one page
+        let fd = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, p, 0o102, 0o644]) as u64; // O_RDWR|O_CREAT
+                                                                                               // A size far beyond the limit is free: the file is sparse.
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[fd, 1 << 32]), 0);
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[fd, (1 << 32) + 1]), -27, "EFBIG");
+        assert_eq!(mem.num_pages(), 1);
+        // Writing holds memory: 15 pages are left for files.
+        mem.write_bytes(0x2000, &[9; 4096]); // a second page
+        assert_eq!(call(&mut env, &mut mem, PWRITE64, &[fd, 0x2000, 4096, 13 * 4096]), 4096);
+        assert_eq!(env.fs().held(), 14 * 4096);
+        assert_eq!(call(&mut env, &mut mem, PWRITE64, &[fd, 0x2000, 1, 14 * 4096]), -28, "ENOSPC");
+        // What the files hold is reserved from the pages.
+        mem.write_u8(0x9000, 1);
+        assert!(mem.take_fault().is_some(), "no page left for memory");
+        // Shrinking the file gives it back.
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[fd, 4096]), 0);
+        mem.write_u8(0x9000, 1);
+        assert!(mem.take_fault().is_none());
+    }
+
+    #[test]
+    fn sparse_files_and_kept_output_survive_a_checkpoint() {
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        env.add_file("/in", b"input".to_vec()).unwrap();
+        let p = put_str(&mut mem, 0x1000, "/f");
+        let fd = call(&mut env, &mut mem, OPENAT, &[AT_FDCWD as u64, p, 0o102, 0o644]) as u64;
+        mem.write_bytes(0x2000, b"abc");
+        assert_eq!(call(&mut env, &mut mem, PWRITE64, &[fd, 0x2000, 3, 100]), 3);
+        assert_eq!(call(&mut env, &mut mem, FTRUNCATE, &[fd, 1 << 20]), 0);
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[1, 0x2000, 3]), 3);
+        let mut e = crate::checkpoint::Enc::default();
+        env.save_checkpoint(&mut e, 0);
+        let back = LinuxEnv::restore_checkpoint(&mut crate::checkpoint::Dec::new(&e.buf), 0).unwrap();
+        assert_eq!(back.written_files(), env.written_files());
+        assert_eq!(back.written_files()[0].1.len(), 1 << 20);
+        // The zeros come back sparse and the unchanged input shared.
+        assert_eq!((back.fs().held(), env.fs().held()), (103, 103));
+        assert_eq!(&back.stdout[..], b"abc");
+    }
+
+    #[test]
     fn writable_files() {
         let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
         env.add_file("/in/data.txt", b"input".to_vec()).unwrap();
@@ -2260,7 +2426,7 @@ mod tests {
         assert_eq!(write(&mut env, &mut mem, f, b"bee"), 3);
         assert!(open(&mut env, &mut mem, "a.txt", 0o101, 0o644) > 0);
         assert_eq!(dir_names(&mut env, &mut mem, "/out"), [".", "..", "a.txt", "b.txt"]);
-        assert_eq!(dir_names(&mut env, &mut mem, "/"), [".", "..", "dev", "in", "out", "out.txt"]);
+        assert_eq!(dir_names(&mut env, &mut mem, "/"), [".", "..", "dev", "in", "out", "out.txt", "tmp"]);
         let p = put_str(&mut mem, 0x1000, "/out");
         assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0x200]), -ENOTEMPTY);
         assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd, p, 0]), -EISDIR);
@@ -2445,6 +2611,36 @@ mod tests {
         call(&mut env, &mut mem, RT_SIGACTION, &[10, 0x1100, 0, 8]);
         assert_eq!(call(&mut env, &mut mem, RT_SIGPENDING, &[0x2000, 8]), 0);
         assert_eq!(mem.read_u64(0x2000), 0, "ignoring discards it");
+    }
+
+    #[test]
+    fn descriptor_arguments_are_c_ints() {
+        // x86-64 glibc passes AT_FDCWD zero-extended; the kernel reads the
+        // low 32 bits of every descriptor argument.
+        let (mut env, mut mem) = (LinuxEnv::new(0x10_0000), GuestMemory::new());
+        let cwd32 = AT_FDCWD as u32 as u64;
+        let p = put_str(&mut mem, 0x1000, "rel.txt");
+        let fd = call(&mut env, &mut mem, OPENAT, &[cwd32, p, 0o1101, 0o644]);
+        assert_eq!(fd, 3, "relative open through a zero-extended AT_FDCWD");
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[cwd32, p, 0x4000, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, FACCESSAT, &[cwd32, p, 0]), 0);
+        let d = put_str(&mut mem, 0x1100, "dir");
+        assert_eq!(call(&mut env, &mut mem, MKDIRAT, &[cwd32, d, 0o755]), 0);
+        let q = put_str(&mut mem, 0x1200, "dir/moved.txt");
+        assert_eq!(call(&mut env, &mut mem, RENAMEAT2, &[cwd32, p, cwd32, q, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, UNLINKAT, &[cwd32, q, 0]), 0);
+        assert_eq!(call(&mut env, &mut mem, READLINKAT, &[cwd32, q, 0x2000, 64]), -ENOENT);
+        // Garbage in the upper half of a descriptor is ignored.
+        let hi = 0xdead_beef_0000_0000;
+        mem.write_bytes(0x2000, b"abc");
+        assert_eq!(call(&mut env, &mut mem, WRITE, &[hi | fd as u64, 0x2000, 3]), 3);
+        assert_eq!(call(&mut env, &mut mem, FSTAT, &[hi | fd as u64, 0x4000]), 0);
+        assert_eq!(call(&mut env, &mut mem, DUP3, &[hi | fd as u64, hi | 7, 0]), 7);
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[hi | 7]), 0);
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[hi | fd as u64]), 0);
+        // A negative int is still a bad descriptor.
+        assert_eq!(call(&mut env, &mut mem, CLOSE, &[0xffff_ffff]), -EBADF);
+        assert_eq!(call(&mut env, &mut mem, NEWFSTATAT, &[0xffff_fff0, p, 0x4000, 0]), -EBADF);
     }
 
     #[test]

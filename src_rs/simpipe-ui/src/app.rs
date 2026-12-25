@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
@@ -45,14 +46,19 @@ pub enum Tab {
     Buffers,
     Architecture,
     Compare,
+    /// CPU cores and threads (after Pipeline).
+    Cores,
+    /// GPU mode: compute units, work-groups and sub-groups.
+    GpuCores,
 }
 
 impl Tab {
-    pub const CPU: [Tab; 10] = [
+    pub const CPU: [Tab; 11] = [
         Tab::Home,
         Tab::Dashboard,
         Tab::Architecture,
         Tab::Pipeline,
+        Tab::Cores,
         Tab::Code,
         Tab::Registers,
         Tab::Memory,
@@ -60,8 +66,16 @@ impl Tab {
         Tab::Sweep,
         Tab::Compare,
     ];
-    pub const GPU: [Tab; 7] =
-        [Tab::Home, Tab::Kernel, Tab::Launch, Tab::GpuDashboard, Tab::Architecture, Tab::Buffers, Tab::Console];
+    pub const GPU: [Tab; 8] = [
+        Tab::Home,
+        Tab::Kernel,
+        Tab::Launch,
+        Tab::GpuDashboard,
+        Tab::Architecture,
+        Tab::GpuCores,
+        Tab::Buffers,
+        Tab::Console,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Tab::Home => "Home",
@@ -78,6 +92,8 @@ impl Tab {
             Tab::Buffers => "Buffers",
             Tab::Architecture => "Architecture",
             Tab::Compare => "Compare",
+            Tab::Cores => "Cores",
+            Tab::GpuCores => "Cores",
         }
     }
 }
@@ -138,7 +154,12 @@ pub struct App {
     pub(crate) cfg_error: Option<String>,
     pub(crate) source: Option<Source>,
     pub(crate) program_name: String,
-    pub(crate) snap: Option<Box<Snapshot>>,
+    /// The latest snapshot, shared so that views copy it cheaply.
+    pub(crate) snap: Option<Arc<Snapshot>>,
+    /// The program's output (the most recent part of it).
+    pub(crate) console: Console,
+    /// The hardware thread of the Registers and Code tabs: (core, thread).
+    pub(crate) ctx_sel: (usize, usize),
     pub(crate) prev_regs: HashMap<String, u64>,
     pub(crate) reg_changed: HashMap<String, Instant>,
     pub(crate) symbols: BTreeMap<u64, String>,
@@ -189,6 +210,8 @@ pub struct App {
     /// Bumped at every GPU launch (the Architecture tab resets its history).
     pub(crate) gpu_epoch: u64,
     pub(crate) arch: crate::arch::ArchView,
+    /// The GPU Cores tab.
+    pub(crate) gpu_cores: crate::gpu_cores::CoresView,
     pub(crate) buffer_hex: bool,
     title: String,
     start: Instant,
@@ -203,7 +226,16 @@ pub struct App {
     pub(crate) export: crate::export::Exporter,
     /// Saved session, settings and recent files.
     pub(crate) session: crate::session::Session,
+    /// The Cores tab (CPU).
+    pub(crate) cores: crate::cores_tab::CoresView,
+    /// The configuration panel: shown or hidden by the user, or (`None`)
+    /// shown when the window has room for it ([`SIDE_AUTO_W`]).
+    pub(crate) side_user: Option<bool>,
 }
+
+/// Below this content width (points) the configuration panel starts hidden,
+/// as a narrow rail, so the views keep their room.
+pub(crate) const SIDE_AUTO_W: f32 = 1000.0;
 
 /// Apply the UI's capture defaults to a CPU config tree.
 pub fn ui_cpu_defaults(mut c: SimConfig) -> SimConfig {
@@ -226,8 +258,13 @@ pub fn ui_gpu_defaults(mut c: GpuConfig) -> GpuConfig {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        theme::apply(&cc.egui_ctx);
-        let ctx = cc.egui_ctx.clone();
+        Self::with_context(&cc.egui_ctx, cc.storage)
+    }
+
+    /// The app on an egui context, with the saved session in `storage`.
+    pub(crate) fn with_context(egui_ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
+        theme::apply(egui_ctx);
+        let ctx = egui_ctx.clone();
         let worker = worker::spawn(move || ctx.request_repaint());
         let preset = "ooo-medium".to_string();
         let cfg = ui_cpu_defaults(config::preset(&preset).unwrap());
@@ -248,6 +285,8 @@ impl App {
             source: None,
             program_name: String::new(),
             snap: None,
+            console: Console::default(),
+            ctx_sel: (0, 0),
             prev_regs: HashMap::new(),
             reg_changed: HashMap::new(),
             symbols: BTreeMap::new(),
@@ -294,6 +333,7 @@ impl App {
             buffer_show: 64,
             gpu_epoch: 0,
             arch: crate::arch::ArchView::from_env(),
+            gpu_cores: Default::default(),
             buffer_hex: false,
             title: String::new(),
             start: Instant::now(),
@@ -304,8 +344,10 @@ impl App {
             compare: Default::default(),
             export: Default::default(),
             session: Default::default(),
+            cores: Default::default(),
+            side_user: None,
         };
-        app.restore_session(cc.storage, &cc.egui_ctx);
+        app.restore_session(storage, egui_ctx);
         let n = app.catalog.len();
         app.log(Level::Info, format!("simpipe {}: {n} examples available", simpipe_core::VERSION));
         app
@@ -379,14 +421,10 @@ impl App {
                 self.program_name = source.name();
                 self.source = Some(source.clone());
                 self.snap = None;
-                self.prev_regs.clear();
+                self.console.clear();
                 self.code_focus = None;
                 self.last_error = None;
-                self.ipc_history.clear();
-                self.run_started = None;
-                self.run_secs = 0.0;
-                self.plot_epoch += 1;
-                self.pipeline.fit();
+                self.clear_run_view();
                 self.send(Cmd::SetCodeFocus(None));
                 self.send(Cmd::Load { source, cfg: Box::new(cfg) });
                 self.cfg_dirty = false;
@@ -505,11 +543,35 @@ impl App {
 
     pub(crate) fn reset(&mut self) {
         self.running = false;
-        self.run_started = None;
         if self.cfg_dirty {
             self.apply_config();
         } else {
             self.send(Cmd::Reset);
+            self.clear_run_view();
+        }
+    }
+
+    /// Forget what the views kept of the previous run (a reset, a reload or
+    /// a run again): the IPC history, the run time, the plot bounds and the
+    /// last step's highlights.
+    pub(crate) fn clear_run_view(&mut self) {
+        self.ipc_history.clear();
+        self.run_secs = 0.0;
+        self.run_started = None;
+        self.plot_epoch += 1;
+        self.pipeline.change = None;
+        self.prev_regs.clear();
+        self.reg_changed.clear();
+        self.pipeline.fit();
+    }
+
+    /// Show the registers and code of another hardware thread.
+    pub(crate) fn select_context(&mut self, core: usize, thread: usize) {
+        if self.ctx_sel != (core, thread) {
+            self.ctx_sel = (core, thread);
+            self.code_focus = None;
+            self.send(Cmd::SetCodeFocus(None));
+            self.send(Cmd::SetContext(core, thread));
         }
     }
 
@@ -518,11 +580,7 @@ impl App {
             Ok(cfg) => {
                 if let Some(src) = self.source.clone() {
                     self.send(Cmd::Load { source: src, cfg: Box::new(cfg) });
-                    self.ipc_history.clear();
-                    self.plot_epoch += 1;
-                    self.run_secs = 0.0;
-                    self.run_started = None;
-                    self.pipeline.fit();
+                    self.clear_run_view();
                 }
                 self.cfg_dirty = false;
                 self.cfg_error = None;
@@ -580,6 +638,7 @@ impl App {
         self.gpu_busy = true;
         self.gpu_running = run;
         self.gpu_epoch += 1;
+        let epoch = self.gpu_epoch;
         self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
         self.gpu_launch_started = Some(Instant::now());
         self.gpu_launch_cfg = serde_json::to_value(&cfg).ok();
@@ -593,6 +652,7 @@ impl App {
             chunk: self.gpu_chunk,
             speed: self.gpu_speed,
             run,
+            epoch,
         });
         self.log(Level::Info, format!("launching grid {:?} x WG {:?}", self.grid, self.block));
     }
@@ -664,10 +724,7 @@ impl App {
                 self.apply_config();
             }
             if self.snap.as_ref().map(|s| s.done).unwrap_or(false) {
-                self.run_secs = 0.0;
-                self.ipc_history.clear();
-                self.plot_epoch += 1;
-                self.pipeline.fit();
+                self.clear_run_view();
             }
             self.send(Cmd::Run);
             self.running = true;
@@ -710,8 +767,15 @@ impl App {
                     self.last_error = None;
                 }
                 Event::Notice(m) => self.toast(Level::Info, m),
-                Event::Snapshot(s) => {
+                Event::Snapshot => {
+                    let Some(mut s) = self.worker.snapshots.take() else { continue };
+                    self.console.take(&mut s);
                     let now = Instant::now();
+                    // Another hardware thread's registers did not change.
+                    if self.snap.as_ref().is_some_and(|p| p.ctx != s.ctx) {
+                        self.prev_regs.clear();
+                        self.reg_changed.clear();
+                    }
                     for r in &s.regs {
                         if let Some(&old) = self.prev_regs.get(&r.name) {
                             if old != r.value {
@@ -723,7 +787,9 @@ impl App {
                     self.prev_regs = s.regs.iter().map(|r| (r.name.clone(), r.value)).collect();
                     // Single steps and slow speeds: remember what moved.
                     if s.fine {
-                        if let Some(prev) = self.snap.as_ref().filter(|p| p.cycle <= s.cycle) {
+                        if let Some(prev) =
+                            self.snap.as_ref().filter(|p| p.cycle <= s.cycle && p.pipe_core == s.pipe_core)
+                        {
                             self.pipeline.change = Some(crate::pipeline::StepChange {
                                 from_cycle: prev.cycle,
                                 to_cycle: s.cycle,
@@ -741,13 +807,14 @@ impl App {
                         }
                     }
                     self.running = s.running;
+                    self.cores.observe(&s.cores);
                     if s.stats.cycles > 0 {
                         self.ipc_history.push(s.stats.ipc);
                         if self.ipc_history.len() > 120 {
                             self.ipc_history.remove(0);
                         }
                     }
-                    self.snap = Some(s);
+                    self.snap = Some(Arc::from(s));
                 }
                 Event::Log(m) => self.log(Level::Info, m),
                 Event::Error(e) => {
@@ -763,15 +830,20 @@ impl App {
                         }
                     }
                 }
-                Event::GpuSnapshot(sn) => {
-                    // Live statistics and buffers between steps.
-                    if self.gpu_busy {
+                Event::GpuSnapshot => {
+                    // Live statistics and buffers between steps, of the
+                    // current launch only (not of one abandoned by a restart).
+                    let Some(sn) = self.worker.gpu_snapshots.take() else { continue };
+                    if gpu_event_current(self.gpu_busy, self.gpu_epoch, sn.epoch) {
                         self.gpu_running = sn.running;
                         let sn = *sn;
-                        self.gpu_result = Some(Box::new(GpuResult { stats: sn.stats, buffers: sn.buffers }));
+                        self.gpu_result =
+                            Some(Box::new(GpuResult { stats: sn.stats, buffers: sn.buffers, cores: sn.cores }));
                     }
                 }
-                Event::GpuDone(r) => {
+                Event::GpuDone(epoch, _) | Event::GpuError(epoch, _)
+                    if !gpu_event_current(self.gpu_busy, self.gpu_epoch, epoch) => {}
+                Event::GpuDone(_, r) => {
                     self.gpu_busy = false;
                     self.gpu_running = false;
                     let dt = self.gpu_launch_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
@@ -782,12 +854,15 @@ impl App {
                             r.stats.kernel, r.stats.cycles, r.stats.ipc, dt
                         ),
                     );
+                    // The Cores tab keeps the last live view of the launch.
+                    let prev = self.gpu_result.take().and_then(|g| g.cores);
+                    self.gpu_cores.launch_done(self.gpu_epoch, prev);
                     self.gpu_result = Some(r);
                     if self.tab == Tab::Launch && !self.gpu_launch_from_kernel {
                         self.tab = Tab::GpuDashboard;
                     }
                 }
-                Event::GpuError(e) => {
+                Event::GpuError(_, e) => {
                     self.gpu_busy = false;
                     self.gpu_running = false;
                     self.log(Level::Error, format!("GPU launch failed: {e}"));
@@ -871,8 +946,12 @@ impl App {
 
     // ------------------------------------------------------------- top bar
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let d = top_density(ui);
         ui.horizontal_centered(|ui| {
-            // Wordmark.
+            if d >= 4 {
+                ui.spacing_mut().item_spacing.x = 6.0;
+            }
+            // Wordmark (the mark alone in narrow windows).
             let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
             let p = ui.painter();
             for (k, c) in [(0.0, theme::STAGE[0]), (1.0, theme::STAGE[1]), (2.0, theme::STAGE[3])] {
@@ -880,11 +959,13 @@ impl App {
                 let x = r.left() + k * 4.0;
                 p.rect_filled(Rect::from_min_size(pos2(x, y), vec2(12.0, 4.0)), CornerRadius::same(2), c);
             }
-            ui.label(RichText::new("simpipe").family(theme::semibold()).size(17.0).color(theme::TEXT));
-            if top_density(ui) < 2 {
+            if d < 3 {
+                ui.label(RichText::new("simpipe").family(theme::semibold()).size(17.0).color(theme::TEXT));
+            }
+            if d < 2 {
                 ui.label(theme::hint(format!("v{}", simpipe_core::VERSION)));
             }
-            ui.add_space(14.0);
+            ui.add_space(if d < 3 { 14.0 } else { 6.0 });
             let sel = if self.mode == Mode::Cpu { 0 } else { 1 };
             let (pick, rects) = widgets::segmented_ex(ui, "mode", &["CPU", "GPU"], sel, 32.0);
             for (n, r) in ["mode:CPU", "mode:GPU"].iter().zip(rects) {
@@ -904,11 +985,11 @@ impl App {
                     (Mode::Gpu, _) => Tab::Kernel,
                 };
             }
-            ui.add_space(10.0);
+            ui.add_space(if d < 3 { 10.0 } else { 4.0 });
             self.program_picker(ui);
             ui.add_space(4.0);
             self.preset_picker(ui);
-            ui.add_space(14.0);
+            ui.add_space(if d < 3 { 14.0 } else { 6.0 });
             match self.mode {
                 Mode::Cpu => self.cpu_transport(ui),
                 Mode::Gpu => self.gpu_transport(ui),
@@ -954,9 +1035,7 @@ impl App {
             Mode::Cpu => "Choose a program".to_string(),
             Mode::Gpu => self.kernel_name.clone(),
         };
-        let short: String =
-            if label.chars().count() > 30 { label.chars().take(28).collect::<String>() + ".." } else { label };
-        let resp = picker_button(ui, &short, "PROGRAM", [210.0, 160.0, 130.0][top_density(ui)]);
+        let resp = picker_button(ui, &label, "PROGRAM", [210.0, 160.0, 130.0, 120.0, 128.0][top_density(ui)]);
         let mut chosen: Option<Entry> = None;
         let mut open = false;
         egui::Popup::menu(&resp).width(460.0).show(|ui| {
@@ -1001,7 +1080,7 @@ impl App {
                 (self.gpu_preset.clone(), gpu::PRESETS.iter().map(|n| (n.to_string(), gpu_preset_desc(n))).collect())
             }
         };
-        let resp = picker_button(ui, &cur, "MACHINE", [152.0, 128.0, 128.0][top_density(ui)]);
+        let resp = picker_button(ui, &cur, "MACHINE", [152.0, 128.0, 128.0, 124.0, 120.0][top_density(ui)]);
         self.marks.insert("preset".into(), resp.rect);
         let mut chosen = None;
         egui::Popup::menu(&resp).width(380.0).show(|ui| {
@@ -1024,6 +1103,7 @@ impl App {
     }
 
     fn cpu_transport(&mut self, ui: &mut egui::Ui) {
+        let d = top_density(ui);
         let done = self.snap.as_ref().map(|s| s.done).unwrap_or(false);
         let (icon, label, kind) = if self.running {
             (Icon::Pause, "Pause", Kind::Secondary)
@@ -1032,16 +1112,23 @@ impl App {
         } else {
             (Icon::Play, "Run", Kind::Run)
         };
-        let tip = format!("Run / pause (Space, {})", crate::session::sc("R"));
-        if widgets::button_sized(ui, Some(icon), label, kind, 32.0).on_hover_text(tip).clicked() {
+        // The narrowest top bar shows the buttons' icons only (the tooltips name them).
+        let tip = format!("{label}: run / pause (Space, {})", crate::session::sc("R"));
+        let shown = if d >= 4 { "" } else { label };
+        if widgets::button_sized(ui, Some(icon), shown, kind, 32.0).on_hover_text(tip).clicked() {
             self.toggle_run();
         }
         let unit = if self.step_insts { "instruction" } else { "cycle" };
-        let step = widgets::button_sized(ui, Some(Icon::Step), "Step", Kind::Secondary, 32.0).on_hover_text(format!(
-            "Step one {unit} (S; Shift+S steps one instruction). Click again for larger steps."
-        ));
+        // A split button: the left part steps once, the chevron offers larger steps.
+        let (step, chev) =
+            widgets::split_button(ui, Some(Icon::Step), if d >= 4 { "" } else { "Step" }, Kind::Secondary, 32.0, "");
         self.marks.insert("step".into(), step.rect);
-        egui::Popup::menu(&step).width(210.0).show(|ui| {
+        if step.on_hover_text(format!("Step one {unit} (S; Shift+S steps one instruction)")).clicked() {
+            self.step(1);
+        }
+        let chev = chev.on_hover_text(format!("Step 10 to 100,000 {unit}s at once"));
+        self.marks.insert("step_more".into(), chev.rect);
+        egui::Popup::menu(&chev).width(210.0).show(|ui| {
             ui.label(theme::caption(if self.step_insts { "Step instructions" } else { "Step cycles" }));
             for n in [1u64, 10, 100, 1_000, 10_000, 100_000] {
                 let label = format!("{} {unit}{}", widgets::fmt_sep(n), if n > 1 { "s" } else { "" });
@@ -1052,7 +1139,7 @@ impl App {
             }
         });
         // Narrow windows drop the step-unit switch (Shift+S still steps an instruction).
-        let (pick, rects) = if top_density(ui) < 2 {
+        let (pick, rects) = if d < 2 {
             widgets::segmented_ex(ui, "step_unit", &["Cycle", "Instr"], usize::from(self.step_insts), 30.0)
         } else {
             (None, Vec::new())
@@ -1070,13 +1157,21 @@ impl App {
         {
             self.reset();
         }
-        ui.add_space(4.0);
-        self.speed_picker(ui);
+        // The narrowest top bar keeps the speed in the More menu.
+        if d < 4 {
+            ui.add_space(4.0);
+            self.speed_picker(ui);
+        }
     }
 
     fn speed_picker(&mut self, ui: &mut egui::Ui) {
         let cur = SPEEDS[self.speed_idx.min(SPEEDS.len() - 1)];
-        let resp = picker_button(ui, cur.label, "SPEED", [124.0, 104.0, 104.0][top_density(ui)]);
+        // Wide enough for the speed's name (pickers elide longer values).
+        let need =
+            ui.painter().layout_no_wrap(cur.label.into(), FontId::new(13.0, theme::semibold()), theme::TEXT).size().x
+                + 40.0;
+        let width = [124.0, 108.0, 108.0, 96.0, 96.0][top_density(ui)];
+        let resp = picker_button(ui, cur.label, "SPEED", need.clamp(width, width + 32.0));
         self.marks.insert("speed".into(), resp.rect);
         let mut chosen = None;
         egui::Popup::menu(&resp).width(300.0).show(|ui| {
@@ -1122,7 +1217,10 @@ impl App {
             (Icon::Play, "Resume", Kind::Run, "Resume the launch (Space")
         };
         let tip = format!("{tip}, {})", crate::session::sc("R"));
-        let caption = format!("{} cyc/step", chunk_label(self.gpu_chunk));
+        let d = top_density(ui);
+        // Narrow top bars drop the caption, then the labels (the tooltips name them).
+        let caption = if d < 3 { format!("{} cyc/step", chunk_label(self.gpu_chunk)) } else { String::new() };
+        let label = if d >= 4 { "" } else { label };
         let mut action = None;
         ui.add_enabled_ui(self.kernel.is_ok() || self.gpu_busy, |ui| {
             let (main, chev) = widgets::split_button(ui, Some(icon), label, kind, 32.0, &caption);
@@ -1130,7 +1228,10 @@ impl App {
             if main.on_hover_text(tip).clicked() {
                 action = Some(0);
             }
-            let chev = chev.on_hover_text("Cycles per step, speed and launch options");
+            let chev = chev.on_hover_text(format!(
+                "Cycles per step ({}), speed and launch options",
+                widgets::fmt_sep(self.gpu_chunk)
+            ));
             egui::Popup::menu(&chev).width(250.0).show(|ui| {
                 ui.label(theme::caption("Cycles per step"));
                 for n in [1u64, 10, 100, 1_000, 10_000, 100_000] {
@@ -1160,10 +1261,11 @@ impl App {
                 }
             });
         });
-        let step = widgets::button_sized(ui, Some(Icon::Step), "Step", Kind::Secondary, 32.0).on_hover_text(format!(
-            "Advance the launch by {} cycles (S); the split menu sets the cycles per step",
-            widgets::fmt_sep(self.gpu_chunk)
-        ));
+        let step = widgets::button_sized(ui, Some(Icon::Step), if d >= 4 { "" } else { "Step" }, Kind::Secondary, 32.0)
+            .on_hover_text(format!(
+                "Advance the launch by {} cycles (S); the split menu sets the cycles per step",
+                widgets::fmt_sep(self.gpu_chunk)
+            ));
         if step.clicked() {
             action = Some(1);
         }
@@ -1182,9 +1284,29 @@ impl App {
     }
 
     fn more_menu(&mut self, ui: &mut egui::Ui) {
-        let resp = widgets::button_sized(ui, Some(Icon::Chevron), "More", Kind::Ghost, 32.0);
+        let d = top_density(ui);
+        let resp = widgets::button_sized(ui, Some(Icon::Chevron), if d >= 4 { "" } else { "More" }, Kind::Ghost, 32.0)
+            .on_hover_text("Files, exports, Compare, Settings and the keyboard reference");
+        self.marks.insert("more".into(), resp.rect);
         let mut action = 0;
+        let mut speed = None;
         egui::Popup::menu(&resp).width(280.0).show(|ui| {
+            if d >= 4 && self.mode == Mode::Cpu {
+                // The top bar has no room for the speed picker.
+                let cur = SPEEDS[self.speed_idx.min(SPEEDS.len() - 1)];
+                ui.menu_button(format!("Speed: {}", cur.label), |ui| {
+                    for (group, idx) in SPEED_MENU.iter() {
+                        ui.label(theme::caption(group));
+                        for &i in idx.iter() {
+                            if ui.add(egui::Button::selectable(i == self.speed_idx, SPEEDS[i].label)).clicked() {
+                                speed = Some(i);
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+            }
             ui.label(theme::caption("File"));
             if ui.add(egui::Button::new("Import program...").shortcut_text(crate::session::sc("O"))).clicked() {
                 action = 1;
@@ -1247,6 +1369,9 @@ impl App {
                 action = 5;
             }
         });
+        if let Some(i) = speed {
+            self.select_speed(i);
+        }
         match action {
             1 => self.wizard.open_fresh(),
             7 => self.open_dialog(),
@@ -1277,15 +1402,11 @@ impl App {
                 ui.horizontal(|ui| {
                     widgets::icon(ui, Icon::Sliders, 16.0, theme::TEXT_2);
                     ui.label(theme::h("Machine configuration"));
-                    let mut flat_now = serde_json::Map::new();
-                    let mut flat_def = serde_json::Map::new();
-                    flatten(&self.cfg_value, "", &mut flat_now);
-                    flatten(&self.cfg_editor.defaults, "", &mut flat_def);
-                    let diff =
-                        flat_now.iter().filter(|(k, v)| !k.starts_with("sim.") && flat_def.get(*k) != Some(v)).count();
+                    let diff = self.cfg_changed();
                     if diff > 0 {
                         badge(ui, &format!("{diff} changed"), theme::WARN);
                     }
+                    self.side_hide_button(ui);
                 });
                 ui.label(theme::hint(format!("Preset {}", self.preset)));
                 ui.add_space(6.0);
@@ -1329,6 +1450,7 @@ impl App {
                 ui.horizontal(|ui| {
                     widgets::icon(ui, Icon::Gpu, 16.0, theme::TEXT_2);
                     ui.label(theme::h("GPU configuration"));
+                    self.side_hide_button(ui);
                 });
                 ui.label(theme::hint(format!("Preset {}", self.gpu_preset)));
                 if let (Ok(k), Ok(cfg)) = (&self.kernel, self.gpu_cfg()) {
@@ -1343,9 +1465,12 @@ impl App {
                                         .size(20.0)
                                         .color(theme::ACCENT_2),
                                 );
+                                let mimd =
+                                    self.gpu_cfg_value.get("exec_model").and_then(|v| v.as_str()) == Some("mimd");
                                 ui.label(theme::hint(format!(
-                                    "{bps} WGs per CU, limited by {}",
-                                    crate::gpu_view::limiter_label(&lim)
+                                    "{}, limited by {}",
+                                    crate::gpu_view::wgs_per_cu(bps),
+                                    crate::gpu_view::limiter_label(&lim, mimd)
                                 )));
                             });
                         }
@@ -1385,6 +1510,69 @@ impl App {
                     });
                 });
             }
+        }
+    }
+
+    /// CPU parameters changed from the preset (the `sim.` run controls aside).
+    fn cfg_changed(&self) -> usize {
+        let mut flat_now = serde_json::Map::new();
+        let mut flat_def = serde_json::Map::new();
+        flatten(&self.cfg_value, "", &mut flat_now);
+        flatten(&self.cfg_editor.defaults, "", &mut flat_def);
+        flat_now.iter().filter(|(k, v)| !k.starts_with("sim.") && flat_def.get(*k) != Some(v)).count()
+    }
+
+    fn side_hide_button(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::icon_button(ui, Icon::ArrowLeft, "Hide the configuration panel (more room for the views)")
+                .clicked()
+            {
+                self.side_user = Some(false);
+            }
+        });
+    }
+
+    /// The hidden configuration panel: a narrow rail that opens it.
+    fn side_rail(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let resp = ui.interact(r, ui.scope_id().with("side_rail"), Sense::click());
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(r, CornerRadius::ZERO, theme::HOVER);
+        }
+        let (icon, title) = match self.mode {
+            Mode::Cpu => (Icon::Sliders, "MACHINE CONFIGURATION"),
+            Mode::Gpu => (Icon::Gpu, "GPU CONFIGURATION"),
+        };
+        let c = if resp.hovered() { theme::TEXT } else { theme::TEXT_2 };
+        widgets::paint_icon(p, Rect::from_center_size(pos2(r.center().x, r.top() + 22.0), vec2(16.0, 16.0)), icon, c);
+        widgets::paint_icon(
+            p,
+            Rect::from_center_size(pos2(r.center().x, r.top() + 50.0), vec2(12.0, 12.0)),
+            Icon::ArrowRight,
+            theme::TEXT_3,
+        );
+        // The title, reading upwards.
+        let g = p.layout_no_wrap(title.into(), FontId::new(10.5, theme::semibold()), theme::TEXT_3);
+        let tw = g.size().x;
+        let at = pos2(r.center().x - g.size().y / 2.0, r.top() + 72.0 + tw);
+        p.add(egui::epaint::TextShape::new(at, g, theme::TEXT_3).with_angle(-std::f32::consts::FRAC_PI_2));
+        let diff = if self.mode == Mode::Cpu { self.cfg_changed() } else { 0 };
+        if diff > 0 {
+            let at = pos2(r.center().x, r.top() + 72.0 + tw + 18.0);
+            p.circle_filled(at, 9.0, theme::mix(theme::BG, theme::WARN, 0.25));
+            p.text(at, Align2::CENTER_CENTER, diff.to_string(), FontId::new(10.5, theme::semibold()), theme::WARN);
+        }
+        if resp.has_focus() {
+            p.rect_stroke(r.shrink(3.0), CornerRadius::same(6), Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+        }
+        let tip = if diff > 0 {
+            format!("Show the configuration panel ({diff} parameters changed)")
+        } else {
+            "Show the configuration panel".to_string()
+        };
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+            self.side_user = Some(true);
         }
     }
 
@@ -1492,12 +1680,24 @@ impl App {
 
     /// Always-visible live metrics for the current run (CPU) or launch (GPU).
     fn metrics_strip(&mut self, ui: &mut egui::Ui) {
-        fn chip(ui: &mut egui::Ui, label: &str, value: Option<String>, color: Color32, tip: &str) {
-            ui.label(theme::caption(label)).on_hover_text(tip);
+        // Chips that do not fit are left out, with the ones after them.
+        fn chip(ui: &mut egui::Ui, full: &mut bool, label: &str, value: Option<String>, color: Color32, tip: &str) {
             let v = value.unwrap_or_else(|| "-".to_string());
-            ui.label(RichText::new(v).monospace().size(13.0).color(color)).on_hover_text(tip);
+            let cap = theme::caption(label);
+            let val = RichText::new(&v).monospace().size(13.0).color(color);
+            let w = |t: egui::WidgetText| {
+                t.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x
+            };
+            let need = w(cap.clone().into()) + w(val.clone().into()) + ui.spacing().item_spacing.x * 2.0;
+            *full |= ui.available_width() < need;
+            if *full {
+                return;
+            }
+            ui.label(cap).on_hover_text(tip);
+            ui.label(val).on_hover_text(tip);
             ui.add_space(14.0);
         }
+        let mut full = false;
         let pct = |x: f64| format!("{:.1}%", x * 100.0);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -1505,17 +1705,45 @@ impl App {
                 Mode::Cpu => {
                     let st = self.snap.as_ref().map(|s| &s.stats);
                     // All cores combined (the only core of a single-core run).
-                    let all = st.map(|s| s.all_cores());
-                    let core = all.as_ref();
+                    let core = self.snap.as_ref().map(|s| &s.all_cores);
                     let ipc = st.map(|s| s.ipc);
-                    chip(ui, "IPC", ipc.map(|v| format!("{v:.3}")), theme::ACCENT, "Committed instructions per cycle");
-                    chip(ui, "CPI", core.map(|c| format!("{:.3}", c.cpi)), theme::TEXT, "Cycles per instruction");
-                    chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Simulated cycles");
-                    chip(ui, "Insts", st.map(|s| widgets::fmt_count(s.insts)), theme::TEXT, "Committed instructions");
+                    chip(
+                        ui,
+                        &mut full,
+                        "IPC",
+                        ipc.map(|v| format!("{v:.3}")),
+                        theme::ACCENT,
+                        "Committed instructions per cycle",
+                    );
+                    chip(
+                        ui,
+                        &mut full,
+                        "CPI",
+                        core.map(|c| format!("{:.3}", c.cpi)),
+                        theme::TEXT,
+                        "Cycles per instruction",
+                    );
+                    chip(
+                        ui,
+                        &mut full,
+                        "Cycles",
+                        st.map(|s| widgets::fmt_count(s.cycles)),
+                        theme::TEXT,
+                        "Simulated cycles",
+                    );
+                    chip(
+                        ui,
+                        &mut full,
+                        "Insts",
+                        st.map(|s| widgets::fmt_count(s.insts)),
+                        theme::TEXT,
+                        "Committed instructions",
+                    );
                     let mpki = core.map(|c| c.branch_mpki);
                     let mpki_c = if mpki.unwrap_or(0.0) > 5.0 { theme::WARN } else { theme::TEXT };
                     chip(
                         ui,
+                        &mut full,
                         "Branch MPKI",
                         mpki.map(|v| format!("{v:.2}")),
                         mpki_c,
@@ -1523,6 +1751,7 @@ impl App {
                     );
                     chip(
                         ui,
+                        &mut full,
                         "Pred. acc.",
                         core.map(|c| pct(c.bpred.accuracy())),
                         theme::TEXT,
@@ -1530,9 +1759,10 @@ impl App {
                     );
                     let l1 = st.and_then(|s| s.level_miss_rate("l1d"));
                     let l1_c = if l1.unwrap_or(0.0) > 0.10 { theme::WARN } else { theme::TEXT };
-                    chip(ui, "L1D miss", l1.map(pct), l1_c, "L1 data cache miss rate");
+                    chip(ui, &mut full, "L1D miss", l1.map(pct), l1_c, "L1 data cache miss rate");
                     chip(
                         ui,
+                        &mut full,
                         "L2 miss",
                         st.and_then(|s| s.level_miss_rate("l2")).map(pct),
                         theme::TEXT,
@@ -1540,6 +1770,7 @@ impl App {
                     );
                     chip(
                         ui,
+                        &mut full,
                         "Load lat.",
                         core.map(|c| format!("{:.1} cyc", c.avg_load_latency)),
                         theme::TEXT,
@@ -1548,6 +1779,7 @@ impl App {
                     if core.map(|c| c.avg_rob_occupancy > 0.0).unwrap_or(false) {
                         chip(
                             ui,
+                            &mut full,
                             "ROB occ.",
                             core.map(|c| format!("{:.0}", c.avg_rob_occupancy)),
                             theme::TEXT,
@@ -1558,6 +1790,7 @@ impl App {
                         let slots = c.topdown.slots.max(1) as f64;
                         chip(
                             ui,
+                            &mut full,
                             "Retiring",
                             Some(pct(c.topdown.retiring as f64 / slots)),
                             theme::SUCCESS,
@@ -1572,6 +1805,7 @@ impl App {
                     let mimd = st.is_some_and(|s| s.exec_model == "mimd");
                     chip(
                         ui,
+                        &mut full,
                         "IPC",
                         st.map(|s| format!("{:.2}", s.ipc)),
                         theme::ACCENT,
@@ -1581,9 +1815,17 @@ impl App {
                             "SG instructions per cycle (all CUs)"
                         },
                     );
-                    chip(ui, "Cycles", st.map(|s| widgets::fmt_count(s.cycles)), theme::TEXT, "Kernel cycles");
                     chip(
                         ui,
+                        &mut full,
+                        "Cycles",
+                        st.map(|s| widgets::fmt_count(s.cycles)),
+                        theme::TEXT,
+                        "Kernel cycles",
+                    );
+                    chip(
+                        ui,
+                        &mut full,
                         if mimd { "Issued" } else { "SG insts" },
                         st.map(|s| widgets::fmt_count(s.warp_insts)),
                         theme::TEXT,
@@ -1595,6 +1837,7 @@ impl App {
                     );
                     chip(
                         ui,
+                        &mut full,
                         "Occupancy",
                         st.map(|s| pct(s.achieved_occupancy)),
                         theme::TEXT,
@@ -1603,6 +1846,7 @@ impl App {
                     if mimd {
                         chip(
                             ui,
+                            &mut full,
                             "Core util.",
                             st.map(|s| pct(s.issue_utilization)),
                             theme::TEXT,
@@ -1611,6 +1855,7 @@ impl App {
                     } else {
                         chip(
                             ui,
+                            &mut full,
                             "SIMD eff.",
                             st.map(|s| pct(s.simd_efficiency)),
                             theme::TEXT,
@@ -1619,13 +1864,21 @@ impl App {
                     }
                     chip(
                         ui,
+                        &mut full,
                         "Coalescing",
                         st.map(|s| pct(s.coalescing_efficiency)),
                         theme::TEXT,
                         "Requested bytes / transferred bytes",
                     );
-                    chip(ui, "L1 hit", st.map(|s| pct(s.l1_hit_rate)), theme::TEXT, "L1 data cache hit rate");
-                    chip(ui, "L2 hit", st.map(|s| pct(s.l2_hit_rate)), theme::TEXT, "L2 cache hit rate");
+                    chip(
+                        ui,
+                        &mut full,
+                        "L1 hit",
+                        st.map(|s| pct(s.l1_hit_rate)),
+                        theme::TEXT,
+                        "L1 data cache hit rate",
+                    );
+                    chip(ui, &mut full, "L2 hit", st.map(|s| pct(s.l2_hit_rate)), theme::TEXT, "L2 cache hit rate");
                 }
             }
         });
@@ -1685,17 +1938,18 @@ impl App {
         };
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
         let font = FontId::new(13.5, theme::semibold());
-        // Narrow windows (or a large interface scale): tighter tabs.
-        let text_w: f32 = tabs
+        let widths: Vec<f32> = tabs
             .iter()
             .map(|t| ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT).size().x)
-            .sum();
-        let pad = ((bar.width() - text_w) / tabs.len().max(1) as f32).clamp(8.0, 24.0);
+            .collect();
+        // Narrow windows (or a large interface scale): tighter tabs, and the
+        // tabs that still do not fit go into a menu at the end of the row.
+        let (shown, pad) = tab_fit(&widths, tabs.iter().position(|t| *t == self.tab), bar.width(), TAB_MORE_W);
         let mut x = bar.left();
         let mut sel_rect = None;
-        for t in tabs {
-            let g = ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT);
-            let w = g.size().x + pad;
+        for &i in &shown {
+            let t = tabs[i];
+            let w = widths[i] + pad;
             let r = Rect::from_min_size(pos2(x, bar.top()), vec2(w, bar.height()));
             let resp = ui.interact(r, ui.scope_id().with(("tab", t.label())), Sense::click());
             let sel = self.tab == t;
@@ -1719,6 +1973,46 @@ impl App {
             }
             resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             x += w;
+        }
+        let hidden: Vec<Tab> = (0..tabs.len()).filter(|i| !shown.contains(i)).map(|i| tabs[i]).collect();
+        if !hidden.is_empty() {
+            // The overflow menu: a chevron with the number of tabs it holds.
+            let r = Rect::from_min_size(pos2(bar.right() - TAB_MORE_W, bar.top()), vec2(TAB_MORE_W, bar.height()));
+            let resp = ui.interact(r, ui.scope_id().with("tab_more"), Sense::click());
+            let pill = Rect::from_center_size(r.center() - vec2(0.0, 2.0), vec2(TAB_MORE_W - 8.0, 24.0));
+            let p = ui.painter();
+            if resp.hovered() || resp.has_focus() {
+                p.rect_filled(pill, CornerRadius::same(6), theme::HOVER);
+            }
+            p.text(
+                pill.left_center() + vec2(9.0, 0.0),
+                Align2::LEFT_CENTER,
+                format!("+{}", hidden.len()),
+                FontId::new(12.5, theme::semibold()),
+                if resp.hovered() { theme::TEXT } else { theme::TEXT_2 },
+            );
+            widgets::paint_icon(
+                p,
+                Rect::from_center_size(pos2(pill.right() - 12.0, pill.center().y), vec2(11.0, 11.0)),
+                Icon::Chevron,
+                theme::TEXT_2,
+            );
+            if resp.has_focus() {
+                p.rect_stroke(pill, CornerRadius::same(6), Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+            }
+            self.marks.insert("tab:more".into(), r);
+            let names: Vec<&str> = hidden.iter().map(|t| t.label()).collect();
+            let resp = resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("More tabs: {}", names.join(", ")));
+            egui::Popup::menu(&resp).width(180.0).show(|ui| {
+                for t in &hidden {
+                    if ui.add(egui::Button::selectable(self.tab == *t, t.label())).clicked() {
+                        self.tab = *t;
+                        ui.close();
+                    }
+                }
+            });
         }
         ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, theme::BORDER));
         if let Some(r) = sel_rect {
@@ -1793,6 +2087,7 @@ impl App {
         let done = s.done;
         let has_err = self.last_error.is_some();
         let mut action = 0;
+        let mut marks: Vec<(&str, Rect)> = Vec::new();
         let frame = egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0, theme::mix(theme::BG, c, 0.35)))
@@ -1801,39 +2096,56 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if running {
-                        ui.add(egui::Spinner::new().size(14.0).color(c));
-                    } else {
-                        widgets::icon(
-                            ui,
-                            if has_err {
-                                Icon::Warn
-                            } else if done {
-                                Icon::Check
-                            } else {
-                                Icon::Info
-                            },
-                            15.0,
-                            c,
-                        );
-                    }
-                    ui.label(RichText::new(&title).family(theme::semibold()).color(c));
-                    banner_fields(ui, &title, cycle_now, &detail);
+                    // The buttons first, at the right, so they keep their room; the title
+                    // and the fields take what is left, and fields that do not fit are left out.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let narrow = ui.available_width() < 640.0;
                         if done && !has_err {
-                            if widgets::button(ui, None, "Open pipeline", Kind::Ghost).clicked() {
-                                action = 2;
+                            if !narrow {
+                                let r = widgets::button(ui, None, "Open pipeline", Kind::Ghost);
+                                marks.push(("banner:open_pipeline", r.rect));
+                                if r.clicked() {
+                                    action = 2;
+                                }
                             }
-                            if widgets::button(ui, Some(Icon::Reset), "Run again", Kind::Run).clicked() {
+                            let r = widgets::button(ui, Some(Icon::Reset), "Run again", Kind::Run);
+                            marks.push(("banner:run_again", r.rect));
+                            if r.clicked() {
                                 action = 1;
                             }
                         }
                         if has_err && widgets::button(ui, Some(Icon::Reset), "Reset", Kind::Secondary).clicked() {
                             action = 3;
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let clip = ui.max_rect().intersect(ui.clip_rect());
+                            ui.set_clip_rect(clip);
+                            if running {
+                                ui.add(egui::Spinner::new().size(14.0).color(c));
+                            } else {
+                                widgets::icon(
+                                    ui,
+                                    if has_err {
+                                        Icon::Warn
+                                    } else if done {
+                                        Icon::Check
+                                    } else {
+                                        Icon::Info
+                                    },
+                                    15.0,
+                                    c,
+                                );
+                            }
+                            ui.label(RichText::new(&title).family(theme::semibold()).color(c));
+                            banner_fields(ui, &title, cycle_now, &detail);
+                            marks.push(("banner:text", ui.min_rect()));
+                        });
                     });
                 });
             });
+        for (k, r) in marks {
+            self.marks.insert(k.into(), r);
+        }
         // Progress sweep while running, along the banner's bottom edge.
         if running {
             let r = frame.response.rect.shrink2(vec2(8.0, 0.0));
@@ -1951,6 +2263,7 @@ impl App {
             .resizable(false)
             .default_width(560.0)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(theme::dialog_frame())
             .show(ctx, |ui| {
                 ui.label(RichText::new(format!("simpipe {}", simpipe_core::VERSION)).size(14.0).color(theme::TEXT));
                 ui.label(theme::dim("Fast, flexible and accurate CPU/GPU micro-architecture simulator."));
@@ -2139,14 +2452,14 @@ impl App {
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
 const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.4},
+  version = {0.1.5},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
@@ -2154,8 +2467,12 @@ const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
 fn gpu_preset_desc(n: &str) -> String {
     match gpu::preset(n) {
         Some(c) => format!(
-            "{} CUs, SG size {}, {} SGs/CU, {:?} scheduler",
-            c.num_sms, c.warp_size, c.max_warps_per_sm, c.scheduler
+            "{} CU{}, SG size {}, {} SGs/CU, {} scheduling",
+            c.num_sms,
+            if c.num_sms == 1 { "" } else { "s" },
+            c.warp_size,
+            c.max_warps_per_sm,
+            serde_json::to_value(c.scheduler).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
         ),
         None => String::new(),
     }
@@ -2189,22 +2506,70 @@ fn badge(ui: &mut egui::Ui, text: &str, c: Color32) {
     ui.painter().galley(r.min + vec2(7.0, 3.0), g, c);
 }
 
+/// Width of the tab row's overflow menu button.
+const TAB_MORE_W: f32 = 52.0;
+
+/// Which tabs fit in a row `room` wide, and their padding: every tab, with
+/// the padding spread evenly (8 to 24 points), when they fit; otherwise as
+/// many as fit at the tightest padding beside a `more_w` menu button, in
+/// order, with the selected tab always among them (it replaces the last
+/// one that fits).
+fn tab_fit(widths: &[f32], selected: Option<usize>, room: f32, more_w: f32) -> (Vec<usize>, f32) {
+    const PAD_MIN: f32 = 8.0;
+    let n = widths.len();
+    let text: f32 = widths.iter().sum();
+    if text + PAD_MIN * n as f32 <= room {
+        return ((0..n).collect(), ((room - text) / n.max(1) as f32).clamp(PAD_MIN, 24.0));
+    }
+    let room = room - more_w;
+    let mut shown: Vec<usize> = Vec::new();
+    let mut used = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        if used + w + PAD_MIN > room {
+            break;
+        }
+        used += w + PAD_MIN;
+        shown.push(i);
+    }
+    if let Some(s) = selected.filter(|s| !shown.contains(s)) {
+        // Make room for the selected tab at the end.
+        while !shown.is_empty() && used + widths[s] + PAD_MIN > room {
+            let last = shown.pop().unwrap_or(0);
+            used -= widths[last] + PAD_MIN;
+        }
+        shown.push(s);
+    }
+    (shown, PAD_MIN)
+}
+
 /// How tightly the top bar packs: 0 normal, 1 compact, 2 tight (narrow
 /// windows, or a large interface scale), so the More menu stays in view.
+/// 3 drops the wordmark's name and narrows the pickers; 4 (the narrowest)
+/// shows the run buttons as icons and moves the speed into the More menu.
 fn top_density(ui: &egui::Ui) -> usize {
-    let w = ui.ctx().content_rect().width();
-    if w < 1160.0 {
-        2
-    } else if w < 1280.0 {
-        1
-    } else {
-        0
+    density_for(ui.ctx().content_rect().width())
+}
+
+fn density_for(w: f32) -> usize {
+    match w {
+        w if w >= 1280.0 => 0,
+        w if w >= 1160.0 => 1,
+        w if w >= 1000.0 => 2,
+        w if w >= 880.0 => 3,
+        _ => 4,
     }
 }
 
 /// A field-like button: caption on top, value below, chevron on the right.
 fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    // The value never runs under the chevron: long ones end in an ellipsis
+    // (the tooltip has all of it).
+    let font = FontId::new(13.0, theme::semibold());
+    let room = width - 10.0 - 28.0;
+    let (shown, cut) = elide(ui, value, &font, room);
+    let resp = if cut { resp.on_hover_text(value) } else { resp };
+    let value = shown.as_str();
     let p = ui.painter();
     let fill = if resp.hovered() { theme::HOVER } else { theme::RAISED };
     p.rect(r, CornerRadius::same(7), fill, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
@@ -2232,6 +2597,28 @@ fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> e
         p.rect_stroke(r.expand(2.0), CornerRadius::same(9), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// `text` shortened with an ellipsis to fit `room` points in `font`;
+/// whether it was shortened.
+pub(crate) fn elide(ui: &egui::Ui, text: &str, font: &FontId, room: f32) -> (String, bool) {
+    let w = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), theme::TEXT).size().x;
+    if w(text) <= room {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    // The longest prefix that fits with the ellipsis (binary search).
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let t: String = chars[..mid].iter().collect::<String>() + "\u{2026}";
+        if w(&t) <= room {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    (chars[..lo].iter().collect::<String>().trim_end().to_string() + "\u{2026}", true)
 }
 
 fn isa_color(isa: &str) -> Color32 {
@@ -2349,17 +2736,28 @@ impl eframe::App for App {
                     .stroke(Stroke::new(1.0, theme::BORDER)),
             )
             .show(ui, |ui| self.metrics_strip(ui));
-        egui::Panel::left("config")
-            .resizable(true)
-            .default_size(350.0)
-            .size_range(280.0..=620.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::SURFACE)
-                    .inner_margin(Margin::same(14))
-                    .stroke(Stroke::new(1.0, theme::BORDER)),
-            )
-            .show(ui, |ui| self.side_panel(ui));
+        // Narrow windows (or a large interface scale) hide the configuration
+        // panel behind a rail, unless the user opened it.
+        let side_open = self.side_user.unwrap_or(ctx.content_rect().width() >= SIDE_AUTO_W);
+        if side_open {
+            egui::Panel::left("config")
+                .resizable(true)
+                .default_size(350.0)
+                .size_range(280.0..=620.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::SURFACE)
+                        .inner_margin(Margin::same(14))
+                        .stroke(Stroke::new(1.0, theme::BORDER)),
+                )
+                .show(ui, |ui| self.side_panel(ui));
+        } else {
+            egui::Panel::left("config_rail")
+                .resizable(false)
+                .exact_size(40.0)
+                .frame(egui::Frame::new().fill(theme::SURFACE).stroke(Stroke::new(1.0, theme::BORDER)))
+                .show(ui, |ui| self.side_rail(ui));
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(Margin { left: 18, right: 18, top: 6, bottom: 12 }))
             .show(ui, |ui| {
@@ -2380,6 +2778,8 @@ impl eframe::App for App {
                     Tab::Buffers => self.buffers_tab(ui),
                     Tab::Architecture => self.arch_tab(ui),
                     Tab::Compare => self.compare_tab(ui),
+                    Tab::Cores => self.cores_tab(ui),
+                    Tab::GpuCores => self.gpu_cores_tab(ui),
                 }
             });
         self.about_window(&ctx);
@@ -2398,6 +2798,44 @@ impl eframe::App for App {
 
     fn persist_egui_memory(&self) -> bool {
         !self.session.capture
+    }
+}
+
+/// Whether a GPU event of launch `epoch` belongs to the current launch.
+pub(crate) fn gpu_event_current(busy: bool, current: u64, epoch: u64) -> bool {
+    busy && epoch == current
+}
+
+/// The program output shown in the Console: the most recent
+/// [`worker::CONSOLE_KEEP`] bytes, built from the snapshots' increments.
+#[derive(Default)]
+pub(crate) struct Console {
+    pub text: String,
+    /// Bytes of earlier output no longer kept.
+    pub skipped: u64,
+}
+
+impl Console {
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.skipped = 0;
+    }
+
+    /// Move a snapshot's new output into the console.
+    pub fn take(&mut self, s: &mut Snapshot) {
+        if s.output_reset {
+            self.clear();
+        }
+        if s.output_skipped > 0 {
+            // A gap (the middle of a long output, which the simulator does
+            // not keep): a mark where it is.
+            self.skipped += s.output_skipped;
+            if !self.text.is_empty() {
+                self.text.push_str(&worker::gap_note(s.output_skipped));
+            }
+        }
+        self.text.push_str(&std::mem::take(&mut s.output_new));
+        self.skipped += worker::keep_tail(&mut self.text, worker::CONSOLE_KEEP) as u64;
     }
 }
 
@@ -2439,18 +2877,35 @@ fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerFie
     }
     slots.cycle = cycle;
     let row_h = ui.text_style_height(&egui::TextStyle::Body);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let text_w =
+        |ui: &egui::Ui, t: &str| ui.painter().layout_no_wrap(t.to_string(), body.clone(), theme::TEXT).size().x;
+    let gap = ui.spacing().item_spacing.x;
     for (i, f) in fields.iter().enumerate() {
+        // A field that does not fit is left out, with the ones after it;
+        // plain text (a stop reason, an error) is shortened instead.
+        let galley = ui.painter().layout_no_wrap(f.value.clone(), mono.clone(), theme::TEXT);
+        let need = if f.numeric {
+            let parts = [f.pre.trim_end(), f.post.trim_start()];
+            parts.iter().filter(|p| !p.is_empty()).map(|p| text_w(ui, p) + gap).sum::<f32>()
+                + slots.widths[i].max(galley.size().x)
+        } else {
+            text_w(ui, &f.value).min(80.0)
+        };
+        let sep = if i > 0 { text_w(ui, "·") + gap * 2.0 } else { 0.0 };
+        if ui.available_width() < sep + need {
+            break;
+        }
         if i > 0 {
             ui.label(RichText::new("·").color(theme::TEXT_3));
         }
         if !f.numeric {
-            ui.label(RichText::new(&f.value).color(theme::TEXT_2));
+            ui.add(egui::Label::new(RichText::new(&f.value).color(theme::TEXT_2)).truncate());
             continue;
         }
         if !f.pre.is_empty() {
             ui.add(egui::Label::new(RichText::new(f.pre.trim_end()).color(theme::TEXT_2)).selectable(false));
         }
-        let galley = ui.painter().layout_no_wrap(f.value.clone(), mono.clone(), theme::TEXT);
         let w = slots.widths[i].max(galley.size().x);
         slots.widths[i] = w;
         let (rect, _) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
@@ -2464,4 +2919,222 @@ fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerFie
         }
     }
     ui.data_mut(|d| d.insert_temp(id, slots));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Event, PointerButton, Pos2, RawInput, Vec2};
+
+    fn app() -> (App, egui::Context) {
+        let ctx = egui::Context::default();
+        let app = App::with_context(&ctx, None);
+        (app, ctx)
+    }
+
+    /// One frame of the whole app in a window of `size` points.
+    fn frame(app: &mut App, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
+        let mut f = eframe::Frame::_new_kittest();
+        let _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut f));
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, size: Vec2, at: Pos2) {
+        frame(app, ctx, size, vec![Event::PointerMoved(at)]);
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(app, ctx, size, vec![press(true)]);
+        frame(app, ctx, size, vec![press(false)]);
+    }
+
+    /// Run frames until `done` holds (the worker answers asynchronously).
+    fn until(app: &mut App, ctx: &egui::Context, size: Vec2, done: impl Fn(&App) -> bool) {
+        let t0 = Instant::now();
+        while !done(app) {
+            assert!(t0.elapsed().as_secs() < 30, "timed out");
+            frame(app, ctx, size, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The Step button steps (it used to only open its menu).
+    #[test]
+    fn the_step_button_steps_once() {
+        let (mut a, ctx) = app();
+        let size = vec2(1400.0, 860.0);
+        a.load_demo(0);
+        until(&mut a, &ctx, size, |a| a.snap.is_some());
+        frame(&mut a, &ctx, size, vec![]);
+        let step = a.marks["step"];
+        click(&mut a, &ctx, size, step.center());
+        until(&mut a, &ctx, size, |a| a.snap.as_ref().is_some_and(|s| s.cycle == 1));
+        // The chevron opens the larger steps instead.
+        let more = a.marks["step_more"];
+        assert!(more.left() >= step.right() - 0.5);
+        click(&mut a, &ctx, size, more.center());
+        frame(&mut a, &ctx, size, vec![]);
+        assert_eq!(a.snap.as_ref().map(|s| s.cycle), Some(1), "the chevron does not step");
+    }
+
+    /// The pipeline diagram gets the tab's width below its toolbar, with one
+    /// core and with several (the core picker once pushed it off the window).
+    #[test]
+    fn the_pipeline_diagram_fills_the_tab() {
+        for (cores, w) in [(1u32, 1400.0), (2, 1400.0), (2, 800.0)] {
+            let size = vec2(w, 860.0);
+            let (mut a, ctx) = app();
+            a.cfg_value["cores"] = cores.into();
+            a.load_demo(0);
+            until(&mut a, &ctx, size, |a| a.snap.is_some());
+            a.tab = Tab::Pipeline;
+            for _ in 0..3 {
+                frame(&mut a, &ctx, size, vec![]);
+            }
+            let d = a.marks["pipeline:diagram"];
+            assert!(d.left() < w * 0.45 && d.width() > w * 0.5, "{cores} cores at {w}: diagram {d:?}");
+            assert!(d.top() < 400.0 && d.height() > 300.0, "{cores} cores at {w}: diagram {d:?}");
+        }
+    }
+
+    /// Reset forgets the previous run's history, time and highlights.
+    #[test]
+    fn reset_clears_the_run_view() {
+        let (mut a, _ctx) = app();
+        a.load_demo(0);
+        a.ipc_history = vec![1.0, 2.0];
+        a.run_secs = 3.0;
+        a.pipeline.change = Some(crate::pipeline::StepChange {
+            from_cycle: 1,
+            to_cycle: 2,
+            committed: 1,
+            ids: Default::default(),
+            at: Instant::now(),
+        });
+        let epoch = a.plot_epoch;
+        a.cfg_dirty = false;
+        a.reset();
+        assert!(a.ipc_history.is_empty());
+        assert_eq!(a.run_secs, 0.0);
+        assert!(a.pipeline.change.is_none());
+        assert!(a.plot_epoch > epoch, "plots reset their bounds");
+    }
+
+    /// Events of an abandoned GPU launch (a restart) are dropped.
+    #[test]
+    fn stale_gpu_events_are_dropped() {
+        assert!(gpu_event_current(true, 3, 3));
+        assert!(!gpu_event_current(true, 3, 2), "a launch abandoned by a restart");
+        assert!(!gpu_event_current(false, 3, 3), "no launch running");
+    }
+
+    /// Every tab, the More menu and the run controls stay reachable from
+    /// the minimum window at 100% (1100 points) down to 720 points (the
+    /// 200% content minimum), in CPU and GPU mode.
+    #[test]
+    fn every_control_is_reachable_in_narrow_windows() {
+        for (w, h) in [(1100.0, 680.0), (1066.0, 600.0), (880.0, 544.0), (800.0, 450.0), (720.0, 460.0)] {
+            let size = vec2(w, h);
+            let (mut a, ctx) = app();
+            a.load_demo(0);
+            a.toggle_run();
+            until(&mut a, &ctx, size, |a| a.snap.as_ref().is_some_and(|s| s.done));
+            for mode in [Mode::Cpu, Mode::Gpu] {
+                a.mode = mode;
+                a.tab = if mode == Mode::Cpu { Tab::Dashboard } else { Tab::GpuDashboard };
+                for _ in 0..3 {
+                    frame(&mut a, &ctx, size, vec![]);
+                }
+                let m = &a.marks;
+                let more = m["more"];
+                assert!(more.right() <= w + 0.5, "{w}: More at {more:?}");
+                let run = if mode == Mode::Cpu { m["step"] } else { m["launch"] };
+                assert!(run.right() <= more.left() + 0.5, "{w} {mode:?}: run controls {run:?} under More {more:?}");
+                let tabs: &[Tab] = if mode == Mode::Cpu { &Tab::CPU } else { &Tab::GPU };
+                let overflow = m.get("tab:more").copied();
+                for t in tabs {
+                    match m.get(&format!("tab:{}", t.label())) {
+                        Some(r) => assert!(r.right() <= w + 0.5, "{w} {mode:?}: tab {} at {r:?}", t.label()),
+                        None => assert!(overflow.is_some(), "{w} {mode:?}: tab {} unreachable", t.label()),
+                    }
+                }
+                if let Some(o) = overflow {
+                    assert!(o.right() <= w + 0.5);
+                }
+                if mode == Mode::Cpu {
+                    let b = m["banner:run_again"];
+                    assert!(b.right() <= w + 0.5, "{w}: banner button {b:?}");
+                    let text = m["banner:text"];
+                    assert!(text.right() <= b.left() + 0.5, "{w}: banner text {text:?} under its button {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_that_do_not_fit_go_into_the_menu() {
+        let widths = [40.0; 10];
+        // Room for all: evenly padded.
+        let (all, pad) = tab_fit(&widths, Some(0), 700.0, 50.0);
+        assert_eq!(all.len(), 10);
+        assert!((pad - 24.0).abs() < 1e-3);
+        // Room for some: in order, the selected one always shown.
+        let (some, pad) = tab_fit(&widths, Some(9), 300.0, 50.0);
+        assert_eq!(pad, 8.0);
+        assert!(some.len() < 10 && some.contains(&9), "{some:?}");
+        assert!(some.len() as f32 * 48.0 <= 250.0);
+        assert!(some.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn the_top_bar_tightens_with_the_width() {
+        assert_eq!(density_for(1600.0), 0);
+        assert_eq!(density_for(1100.0), 2);
+        assert_eq!(density_for(900.0), 3);
+        assert_eq!(density_for(800.0), 4);
+    }
+
+    #[test]
+    fn console_keeps_the_latest_output() {
+        let mut c = Console::default();
+        let snap = |c: &mut Console, out: &str, reset: bool, skipped: u64| {
+            let mut s = Snapshot {
+                stats: Default::default(),
+                all_cores: Default::default(),
+                pipeview: vec![],
+                output_new: out.into(),
+                output_reset: reset,
+                output_skipped: skipped,
+                ctx: (0, 0),
+                regs: vec![],
+                pc: 0,
+                code: vec![],
+                hot: vec![],
+                running: false,
+                done: false,
+                cycle: 0,
+                committed: 0,
+                fine: false,
+                cores: Default::default(),
+                pipe_core: 0,
+                cores_disasm: Default::default(),
+            };
+            c.take(&mut s);
+        };
+        snap(&mut c, "hello ", true, 0);
+        snap(&mut c, "world", false, 0);
+        assert_eq!((c.text.as_str(), c.skipped), ("hello world", 0));
+        snap(&mut c, "again", true, 0);
+        assert_eq!(c.text, "again");
+        snap(&mut c, "tail", false, 10);
+        assert_eq!(c.text, format!("again{}tail", worker::gap_note(10)), "a gap is marked where it is");
+        assert_eq!(c.skipped, 10);
+        let big = "x".repeat(worker::CONSOLE_KEEP + 100);
+        snap(&mut c, &big, false, 0);
+        assert_eq!(c.text.len(), worker::CONSOLE_KEEP);
+        assert!(c.skipped > 10 + 100);
+    }
 }

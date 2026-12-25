@@ -88,22 +88,24 @@
       <nav class="crumbs" aria-label="Breadcrumb"><ol><li><a href="../index.html">simpipe</a></li><li><a href="index.html">Docs</a></li><li>Reference</li><li><span aria-current="page">Citing and credits</span></li></ol></nav>
       <header class="prose__head">
         <h1>Citing and credits</h1>
-        <p class="lede">If simpipe helps your research or teaching, please cite it. A citation helps others find the tool and supports its continued development.</p>
+        <p class="lede">If simpipe helps your research or teaching, please cite it. A citation is how other people find the tool, and it keeps the work going.</p>
       </header>
-      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav>
+      <nav class="toc toc--inline" aria-labelledby="toc-title-inline"><p class="toc__title" id="toc-title-inline">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#related-software">Related software</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav>
 <h2 id="bibtex">BibTeX<a class="anchor" href="#bibtex" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>Paste this into your <code>.bib</code> file:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">BibTeX</span><button class="copy-btn" type="button" aria-label="Copy BibTeX snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">@software</span>{leon_simpipe_2026,
   author    = <span class="s">{Leon, David and Eni, Yossi}</span>,
   title     = <span class="s">{simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator}</span>,
   year      = <span class="s">{2026}</span>,
-  version   = <span class="s">{0.1.4}</span>,
+  version   = <span class="s">{0.1.5}</span>,
   url       = <span class="s">{https://github.com/leondavi/simpipe}</span>,
   license   = <span class="s">{GPL-3.0-or-later}</span>
 }</code></pre></div>
 <h2 id="apa">APA<a class="anchor" href="#apa" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe</p>
+<p>For reference lists in APA style:</p>
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe</p>
 <h2 id="citationcff">CITATION.cff<a class="anchor" href="#citationcff" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff" rel="noopener"><code>CITATION.cff</code></a> file, so GitHub's <strong>Cite this repository</strong> button (in the sidebar of the repository page) produces APA and BibTeX entries, and reference managers such as Zotero can import it directly.</p>
+<p>You may not need to copy anything at all. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff" rel="noopener"><code>CITATION.cff</code></a> file, so the <strong>Cite this repository</strong> button in the sidebar of the GitHub page gives you APA and BibTeX entries, and reference managers such as Zotero import it directly.</p>
 <div class="code"><div class="code__bar"><span class="code__lang">CITATION.cff</span><button class="copy-btn" type="button" aria-label="Copy CITATION.cff snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cff-version: 1.2.0
 message: &quot;If you use simpipe in your research or teaching, please cite it as below.&quot;
 title: &quot;simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator&quot;
@@ -115,22 +117,31 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: &quot;https://www.linkedin.com/in/yossi-eni-b2aa96133/&quot;
-version: 0.1.4
+version: 0.1.5
 date-released: 2026-12-24
 license: GPL-3.0-or-later
 repository-code: &quot;https://github.com/leondavi/simpipe&quot;
 url: &quot;https://leondavi.github.io/simpipe&quot;</code></pre></div>
-<aside class="callout callout--tip" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-tip"/></svg>Cite the version you used</p><p>Results can change between releases as models improve. Cite the version you used (the <code>version</code> field, or <code>simpipe --version</code>) and keep the configuration files of your experiments alongside your paper or course materials; <code>simpipe config &lt;preset&gt; --toml</code> dumps a complete configuration.</p></aside>
+<aside class="callout callout--tip" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-tip"/></svg>Cite the version you used</p><p>Models improve from release to release, so results can change. Cite the version you used (the <code>version</code> field, or what <code>simpipe --version</code> prints), and keep the configuration of every experiment next to your paper or course materials: <code>simpipe config &lt;preset&gt; --toml</code> writes out a complete one, and every JSON result already carries its configuration in <code>meta</code>.</p></aside>
+<h2 id="related-software">Related software<a class="anchor" href="#related-software" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
+<p>simpipe grew out of the original simpipe (v1), a cycle-level multithreaded in-order pipeline model in Python by David Leon and Yossi Eni, which replays instruction traces sampled from gem5. When your work reproduces or compares with its experiments, cite it as well; <code>CITATION.cff</code> lists it under <code>references</code>.</p>
+<div class="code"><div class="code__bar"><span class="code__lang">BibTeX (simpipe v1)</span><button class="copy-btn" type="button" aria-label="Copy BibTeX (simpipe v1) snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code><span class="k">@software</span>{leon_simpipe_v1_2020,
+  author    = <span class="s">{Leon, David and Eni, Yossi}</span>,
+  title     = <span class="s">{simpipe (original Python model)}</span>,
+  year      = <span class="s">{2020}</span>,
+  url       = <span class="s">{https://github.com/leondavi/legacy_simpipe}</span>
+}</code></pre></div>
 <h2 id="credits">Credits<a class="anchor" href="#credits" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<ul><li><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi" rel="noopener">David Leon</a>, who created simpipe and develops and maintains it.</li><li><strong>Co-author:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a>, who co-developed the original simpipe (v1) pipeline model that this version grew out of.</li></ul>
-<p>The original Python model is preserved in <code>src_py/legacy</code>, and its gem5 traces and parameters still run on the new engine through <code>simpipe.legacy</code>.</p>
+<p>simpipe is the work of two people:</p>
+<ul><li><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi" rel="noopener">David Leon</a> created simpipe, and develops and maintains it.</li><li><strong>Co-author:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model that this version grew out of.</li></ul>
+<p>That original model was written in Python. It lives on, with its full history, at <a href="https://github.com/leondavi/legacy_simpipe" rel="noopener">leondavi/legacy_simpipe</a>, and its gem5 traces and parameters still run on today's engine through <a href="running-programs.html#legacy-simpipe-v1"><code>simpipe legacy</code></a> and <code>simpipe.legacy</code>, so experiments from the v1 days can be reproduced.</p>
 <h2 id="license">License<a class="anchor" href="#license" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>simpipe is free software, released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE" rel="noopener">GNU General Public License v3.0 or later</a>.</p>
+<p>simpipe is free software, released under the <a href="https://github.com/leondavi/simpipe/blob/master/LICENSE" rel="noopener">GNU General Public License v3.0 or later</a>. You are free to use, study, change and share it under the terms of that license.</p>
 <h2 id="third-party-software">Third-party software<a class="anchor" href="#third-party-software" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>The bundled benchmarks are third-party open-source programs under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe is kept separately in <a href="https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md" rel="noopener"><code>examples/third_party</code></a>.</p>
+<p>The bundled benchmarks are open-source programs by other authors, under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe lives separately in <a href="https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md" rel="noopener"><code>examples/third_party</code></a>.</p>
 <div class="table-scroll" tabindex="0" role="region" aria-label="Table"><table class="dtable"><thead><tr><th scope="col">Program</th><th scope="col">Source</th><th scope="col">License</th></tr></thead><tbody><tr><td data-label="Program">CoreMark</td><td data-label="Source"><a href="https://github.com/eembc/coremark" rel="noopener">EEMBC</a></td><td data-label="License">Apache-2.0 with EEMBC acceptable-use terms</td></tr><tr><td data-label="Program">Dhrystone 2.1</td><td data-label="Source">via <a href="https://github.com/riscv-software-src/riscv-tests" rel="noopener">riscv-tests</a></td><td data-label="License">BSD-3-Clause</td></tr><tr><td data-label="Program">Embench-IoT</td><td data-label="Source"><a href="https://github.com/embench/embench-iot" rel="noopener">embench-iot</a></td><td data-label="License">GPL-3.0-or-later</td></tr></tbody></table></div>
 <p>Simulated performance numbers are for research and teaching. They are not official CoreMark scores.</p>
-<p>The pipeline log format follows <a href="https://github.com/shioyadan/Konata" rel="noopener">Konata</a>'s Kanata format, so simpipe's logs open in that viewer.</p>
+<p>simpipe's pipeline logs use the Kanata format of <a href="https://github.com/shioyadan/Konata" rel="noopener">Konata</a>, so they open in that viewer.</p>
       <footer class="prose__foot">
         <a class="edit-link" href="https://github.com/leondavi/simpipe/edit/master/docs/guide/src/cite.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
         <a class="edit-link" href="https://github.com/leondavi/simpipe/issues/new?title=Docs: Citing and credits"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
@@ -139,7 +150,7 @@ url: &quot;https://leondavi.github.io/simpipe&quot;</code></pre></div>
     </article>
   </main>
 
-  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav></aside>
+  <aside class="docs-toc" aria-label="On this page"><nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul><li class="toc__l2"><a href="#bibtex">BibTeX</a></li><li class="toc__l2"><a href="#apa">APA</a></li><li class="toc__l2"><a href="#citationcff">CITATION.cff</a></li><li class="toc__l2"><a href="#related-software">Related software</a></li><li class="toc__l2"><a href="#credits">Credits</a></li><li class="toc__l2"><a href="#license">License</a></li><li class="toc__l2"><a href="#third-party-software">Third-party software</a></li></ul></nav></aside>
 </div>
 
 <footer class="docs-footer">

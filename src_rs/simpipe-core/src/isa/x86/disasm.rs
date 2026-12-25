@@ -222,7 +222,7 @@ pub fn format(i: &Inst, pc: u64) -> String {
         Op::Popf => "popfq".into(),
         Op::SseMov(k) => {
             let (m, s) = match k {
-                SseMov::Vec128 => ("movups", 16),
+                SseMov::Vec128(k) => (k.name(), 16),
                 SseMov::Scalar(4) => ("movss", 4),
                 SseMov::Scalar(_) => ("movsd", 8),
                 SseMov::ToXmm(4) | SseMov::FromXmm(4) => ("movd", 4),

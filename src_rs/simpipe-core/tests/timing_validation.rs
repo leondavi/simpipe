@@ -296,13 +296,58 @@ fn pipeview_and_kanata() {
 
 #[test]
 fn legacy_gem5_trace_runs() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/histtab_tid_0_ctr_0.csv");
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/legacy/traces/histtab_tid_0_ctr_0.csv");
     let cfg = preset("simpipe-mt").unwrap();
     let mut sim = Simulation::from_trace_path(cfg, path, 0).unwrap();
     let st = sim.run().unwrap();
     let rows = std::fs::read_to_string(path).unwrap().lines().filter(|l| !l.trim().is_empty()).count() as u64 - 1;
     assert_eq!(st.insts, rows * 4);
     assert!(st.ipc > 0.0 && st.ipc <= 1.0);
+}
+
+/// A trace directory holds one trace per thread id: each hardware thread
+/// replays its own, in ascending tid (numeric, not by name or by part), and
+/// the `ctr_<n>` parts of one thread are joined in order.
+#[test]
+fn legacy_trace_directory_gives_each_thread_its_own_trace() {
+    // Straight-line `addi` rows (pc, m_inst), in program order.
+    let rows: Vec<String> = (0..1000u64).map(|i| format!("{},{}", 0x1000 + 4 * i, 0x0010_0293)).collect();
+    let header = "pc,m_inst";
+    let dir = std::env::temp_dir().join(format!("simpipe-trace-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, n: usize| {
+        std::fs::write(dir.join(name), format!("{header}\n{}\n", rows[..n].join("\n"))).unwrap();
+    };
+    // tid 10 sorts after tid 2; tid 2's two parts are joined; the trailing
+    // `ctr` numbers must not decide the thread order.
+    write("histtab_tid_10_ctr_0.csv", 40);
+    write("histtab_tid_2_ctr_1.csv", 7);
+    write("histtab_tid_2_ctr_0.csv", 10);
+    write("histtab_tid_1_ctr_5.csv", 300);
+    write("histtab_tid_0_ctr_9.csv", rows.len());
+    std::fs::write(dir.join("notes.txt"), "not a trace").unwrap();
+    let path = dir.to_str().unwrap();
+    let per_thread = |sim: &mut Simulation| -> Vec<u64> {
+        let st = sim.run().unwrap();
+        st.cores.iter().flat_map(|c| c.threads.iter().map(|t| t.insts)).collect()
+    };
+    let cfg = preset("simpipe-mt").unwrap();
+    let mut sim = Simulation::from_trace_path(cfg.clone(), path, 0).unwrap();
+    assert_eq!(per_thread(&mut sim), [rows.len() as u64, 300, 17, 40]);
+    // Fewer traces than hardware threads: the traces are reused in order.
+    std::fs::remove_file(dir.join("histtab_tid_10_ctr_0.csv")).unwrap();
+    let mut sim = Simulation::from_trace_path(cfg.clone(), path, 0).unwrap();
+    assert_eq!(per_thread(&mut sim), [rows.len() as u64, 300, 17, rows.len() as u64]);
+    // `max_insts` limits each thread's trace.
+    let mut sim = Simulation::from_trace_path(cfg.clone(), path, 100).unwrap();
+    assert_eq!(per_thread(&mut sim), [100, 100, 17, 100]);
+    // More traces than hardware threads is an error, not a silent drop.
+    write("histtab_tid_3_ctr_0.csv", 5);
+    write("histtab_tid_4_ctr_0.csv", 5);
+    let err = Simulation::from_trace_path(cfg, path, 0).err().expect("5 traces on 4 threads").to_string();
+    assert!(err.contains("5 thread traces") && err.contains("4 hardware threads"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -777,7 +822,8 @@ fn sampling_runs_until_every_thread_ends() {
     assert!(s.units >= 10, "only {} units", s.units);
 }
 
-/// Standard input, the default environment and hart IDs reach the program.
+/// Standard input, the default environment and hart IDs (through `getcpu`)
+/// reach the program.
 #[test]
 fn stdin_env_and_hart_ids_reach_the_program() {
     // Echo stdin, then print the first environment string.
@@ -813,7 +859,13 @@ out:
   li a0, 1
   li a7, 64
   ecall
-  csrr a0, mhartid
+  addi sp, sp, -16
+  mv a0, sp
+  li a1, 0
+  li a2, 0
+  li a7, 168
+  ecall
+  lw a0, 0(sp)
   li a7, 93
   ecall
 ";
@@ -824,7 +876,7 @@ out:
     let st = sim.run().unwrap();
     assert_eq!(sim.output(), "hello|PATH=/usr/bin:/bin");
     let codes: Vec<_> = st.cores[0].threads.iter().map(|t| t.exit_code).collect();
-    assert_eq!(codes, vec![Some(0), Some(1)], "mhartid must differ per hardware thread");
+    assert_eq!(codes, vec![Some(0), Some(1)], "getcpu must differ per hardware thread");
     assert_eq!(
         simpipe_core::sim::guest_env(&["HOME=/root".into(), "FOO=1".into()]),
         ["PATH=/usr/bin:/bin", "HOME=/root", "LANG=C", "FOO=1"]
@@ -1629,4 +1681,44 @@ fn dram_presets_and_gpu_clock_change_memory_bound_runs() {
     };
     let (base, fast) = (cycles(1.4), cycles(2.8));
     assert!(fast > 1.6 * base && fast < 2.1 * base, "GPU at 2.8 GHz {fast} vs 1.4 GHz {base} cycles");
+}
+
+#[test]
+fn legacy_gem5_trace_runs_on_every_preset() {
+    // Trace rows carry no addresses: every core model treats their loads and
+    // stores as L1 hits that no store orders.
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/legacy/traces/histtab_tid_0_ctr_0.csv");
+    for (name, _) in simpipe_core::config::PRESETS {
+        let cfg = preset(name).unwrap();
+        let mut sim = Simulation::from_trace_path(cfg, path, 0).unwrap();
+        let st = sim.run().unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(st.insts > 0 && st.ipc > 0.0, "{name}");
+        let loads: u64 = st.cores.iter().map(|c| c.loads).sum();
+        assert!(loads > 0, "{name}: the trace has loads");
+    }
+}
+
+#[test]
+fn inorder_waits_on_write_after_write_hazards() {
+    // `li a0` must not overwrite the result of the older load of a0 that is
+    // still in flight: the consumer would issue at once with the load's
+    // value lost. The writer waits for the load, so every iteration pays
+    // the miss.
+    let body = "  ld a0, 0(a1)\n  li a0, 5\n  add a2, a2, a0\n  add a1, a1, a3";
+    let setup = "  li a1, 0x10000000\n  li a3, 4096\n";
+    let per_iter = |body: &str| {
+        let mut cfg = preset("inorder-scalar").unwrap();
+        cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
+        if let Some(l2) = cfg.mem.l2.as_mut() {
+            l2.prefetcher = simpipe_core::mem::Prefetcher::None;
+        }
+        let a = run(cfg.clone(), &looped(body, 200, setup)).cycles;
+        let b = run(cfg, &looped(body, 600, setup)).cycles;
+        (b - a) as f64 / 400.0
+    };
+    let waw = per_iter(body);
+    // The same loop with the load's result consumed: the miss latency.
+    let raw = per_iter("  ld a0, 0(a1)\n  add a2, a2, a0\n  li a0, 5\n  add a1, a1, a3");
+    assert!(waw > 30.0, "{waw}");
+    assert!((waw - raw).abs() < 0.1 * raw, "waw {waw} raw {raw}");
 }

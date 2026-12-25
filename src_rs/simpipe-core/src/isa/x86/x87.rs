@@ -508,9 +508,10 @@ impl X86Frontend {
 
     /// Read a memory floating-point or integer operand as an extended value.
     fn x87_read_operand(&mut self, esc: u8, ea: u64, env: &mut Env) -> F80 {
+        let st0 = self.fpu.get(0).unwrap_or(F80::ZERO);
         match esc {
-            0 => f80::from_f32(self.mem.read_u32(ea), env),
-            4 => f80::from_f64(self.mem.read_u64(ea), env),
+            0 => f80::operand_f32(self.mem.read_u32(ea), st0, env),
+            4 => f80::operand_f64(self.mem.read_u64(ea), st0, env),
             2 => f80::from_int(self.mem.read_u32(ea) as i32 as i64),
             _ => f80::from_int(self.mem.read_u16(ea) as i16 as i64),
         }

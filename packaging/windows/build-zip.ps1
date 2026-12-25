@@ -5,7 +5,7 @@
 # It unpacks into one folder with simpipe.exe (the CLI), simpipe-ui.exe (the
 # desktop app), the bundled benchmarks and examples, the PowerShell
 # completion script, the icon, README, LICENSE, CHANGELOG and the license
-# notices of the Rust crates the programs are built from. docs/install.ps1
+# notices of the Rust crates the programs are built from. scripts/install.ps1
 # installs it into %LOCALAPPDATA%\simpipe.
 #
 # Usage (PowerShell 7, from anywhere in the checkout):

@@ -6,7 +6,7 @@
 //! sweeps parallelize across threads.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -16,9 +16,10 @@ use simpipe_core::config::{self, SimConfig};
 use simpipe_core::gpu;
 use simpipe_core::isa::run_functional;
 use simpipe_core::meta::file_name;
-use simpipe_core::sim::{Program, RunIo, Simulation};
+use simpipe_core::sim::{Program, RunIo, Simulation, RUN_STEP};
 use simpipe_core::SimError;
 
+mod legacy;
 mod stepped;
 
 fn err(e: SimError) -> PyErr {
@@ -26,6 +27,68 @@ fn err(e: SimError) -> PyErr {
         SimError::Config(_) | SimError::Asm(_) | SimError::Load(_) => PyValueError::new_err(e.to_string()),
         _ => PyRuntimeError::new_err(e.to_string()),
     }
+}
+
+/// Most bytes one call reads into a new buffer (guest or device memory,
+/// plan downloads): larger reads raise `ValueError` instead of exhausting
+/// the host's memory. Read in pieces for more.
+const MAX_TRANSFER: u64 = 1 << 30;
+/// Device addresses are 32-bit: every access lies below 4 GiB.
+const DEVICE_SPACE: u64 = 1 << 32;
+/// Most instructions one `disasm` call lists.
+const MAX_DISASM: usize = 1 << 20;
+/// Most in-flight instructions per core and recent PCs per hardware thread
+/// one `cores` call returns.
+const MAX_CORES_WINDOW: usize = 1 << 16;
+
+/// The address spaces a range must fit in.
+#[derive(Clone, Copy)]
+enum Space {
+    /// A CPU program's 64-bit address space.
+    Guest,
+    /// A device's 32-bit address space.
+    Device,
+}
+
+/// `bytes` at `addr` as a buffer size: an error when the range runs past
+/// the end of `space` or, for a read into a new buffer (`read`), when it is
+/// larger than [`MAX_TRANSFER`].
+fn range(what: &str, addr: u64, bytes: u64, space: Space, read: bool) -> PyResult<usize> {
+    if read && bytes > MAX_TRANSFER {
+        return Err(PyValueError::new_err(format!(
+            "{what}: {bytes} bytes is more than one call reads (at most {MAX_TRANSFER}); read in pieces"
+        )));
+    }
+    // The range may end at the very end of the space, but not wrap past it.
+    let (fits, name) = match space {
+        Space::Guest => (bytes == 0 || addr.checked_add(bytes - 1).is_some(), "the 64-bit address space"),
+        Space::Device => {
+            (addr.checked_add(bytes).is_some_and(|e| e <= DEVICE_SPACE), "the 32-bit device address space")
+        }
+    };
+    if !fits {
+        return Err(PyValueError::new_err(format!("{what}: {bytes} bytes at 0x{addr:x} run past the end of {name}")));
+    }
+    usize::try_from(bytes).map_err(|_| PyValueError::new_err(format!("{what}: {bytes} bytes is too large")))
+}
+
+/// [`range`] for `n` elements of `size` bytes.
+fn elems(what: &str, addr: u64, n: usize, size: u64, space: Space, read: bool) -> PyResult<usize> {
+    let bytes = (n as u64)
+        .checked_mul(size)
+        .ok_or_else(|| PyValueError::new_err(format!("{what}: {n} elements is too many")))?;
+    range(what, addr, bytes, space, read)
+}
+
+/// A lock whose holder panicked leaves the object unusable.
+fn poisoned() -> PyErr {
+    PyRuntimeError::new_err("this object is unusable after an internal error in an earlier call")
+}
+
+/// Lock `m`. Call it with the GIL released (inside `Python::detach`), so a
+/// thread waiting for the lock never blocks the interpreter.
+fn lock<T>(m: &Mutex<T>) -> PyResult<MutexGuard<'_, T>> {
+    m.lock().map_err(|_| poisoned())
 }
 
 fn parse_cfg(json: &str) -> PyResult<SimConfig> {
@@ -134,68 +197,124 @@ impl Simulation_ {
 
     /// Advance at most `cycles` cycles; returns True while not finished.
     fn step(&self, py: Python<'_>, cycles: u64) -> PyResult<bool> {
-        py.detach(|| self.inner.lock().unwrap().step(cycles)).map_err(err)
+        self.with(py, |s| s.step(cycles).map_err(err))?
     }
 
-    /// Run to completion; returns statistics as JSON.
+    /// Run to completion; returns statistics as JSON. Ctrl-C (SIGINT)
+    /// interrupts it with `KeyboardInterrupt`, leaving the simulation where
+    /// it stopped; the results do not depend on whether it was checked.
     fn run(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.inner.lock().unwrap().run().map(|s| s.to_json())).map_err(err)
+        self.with(py, |s| {
+            // The steps of `Simulation::run`, with a check for signals
+            // between them (which takes the GIL briefly).
+            while s.step(RUN_STEP).map_err(err)? {
+                Python::attach(|py| py.check_signals())?;
+            }
+            Ok(s.stats().to_json())
+        })?
     }
 
     /// SMARTS-style sampled run (uses `sim.sampling`); returns JSON.
     fn run_sampled(&self, py: Python<'_>) -> PyResult<String> {
-        py.detach(|| self.inner.lock().unwrap().run_sampled().map(|s| serde_json::to_string(&s).unwrap())).map_err(err)
+        self.with(py, |s| s.run_sampled().map(|s| serde_json::to_string(&s).unwrap()).map_err(err))?
     }
 
     /// Statistics snapshot as JSON.
-    fn stats(&self) -> String {
-        self.inner.lock().unwrap().stats().to_json()
+    fn stats(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |s| s.stats().to_json())
     }
 
     /// Human-readable report.
-    fn report(&self) -> String {
-        self.inner.lock().unwrap().stats().report()
+    fn report(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |s| s.stats().report())
     }
 
     /// Program output (standard output and error) of thread 0 of core 0.
-    fn output(&self) -> String {
-        self.inner.lock().unwrap().output()
+    /// Long output keeps its first and last 8 MiB with a note in between.
+    fn output(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |s| s.output())
     }
 
     /// Architectural registers of a hardware thread as (name, value) pairs.
     #[pyo3(signature = (core=0, thread=0))]
-    fn regs(&self, core: usize, thread: usize) -> Vec<(String, u64)> {
-        self.inner.lock().unwrap().regs(core, thread).into_iter().map(|r| (r.name, r.value)).collect()
+    fn regs(&self, py: Python<'_>, core: usize, thread: usize) -> PyResult<Vec<(String, u64)>> {
+        self.with(py, |s| {
+            s.check_thread(core, thread).map_err(err)?;
+            Ok(s.regs(core, thread).into_iter().map(|r| (r.name, r.value)).collect())
+        })?
     }
 
     /// Current PC of a hardware thread.
     #[pyo3(signature = (core=0, thread=0))]
-    fn pc(&self, core: usize, thread: usize) -> u64 {
-        self.inner.lock().unwrap().pc(core, thread)
+    fn pc(&self, py: Python<'_>, core: usize, thread: usize) -> PyResult<u64> {
+        self.with(py, |s| {
+            s.check_thread(core, thread).map_err(err)?;
+            Ok(s.pc(core, thread))
+        })?
+    }
+
+    /// Every hardware context and software thread right now as JSON (see
+    /// `Simulation::thread_snapshot`).
+    fn thread_snapshot(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |s| serde_json::to_string(&s.thread_snapshot()).unwrap_or_default())
     }
 
     /// Disassemble `n` instructions from `pc` as (address, text) pairs.
     #[pyo3(signature = (pc, n=16))]
-    fn disasm(&self, pc: u64, n: usize) -> Vec<(u64, String)> {
-        self.inner.lock().unwrap().disasm(pc, n)
+    fn disasm(&self, py: Python<'_>, pc: u64, n: usize) -> PyResult<Vec<(u64, String)>> {
+        if n > MAX_DISASM {
+            return Err(PyValueError::new_err(format!(
+                "disasm: {n} instructions is more than one call lists (at most {MAX_DISASM})"
+            )));
+        }
+        self.with(py, |s| s.disasm(pc, n))
     }
 
     /// Recorded pipeline window as JSON (list of records).
     #[pyo3(signature = (core=0))]
-    fn pipeview(&self, core: usize) -> String {
-        serde_json::to_string(&self.inner.lock().unwrap().pipeview(core)).unwrap()
+    fn pipeview(&self, py: Python<'_>, core: usize) -> PyResult<String> {
+        self.with(py, |s| {
+            s.check_core(core).map_err(err)?;
+            Ok(serde_json::to_string(&s.pipeview(core)).unwrap())
+        })?
     }
 
     /// Kanata (Konata viewer) log of the recorded pipeline window.
     #[pyo3(signature = (core=0))]
-    fn kanata(&self, core: usize) -> String {
-        self.inner.lock().unwrap().kanata(core)
+    fn kanata(&self, py: Python<'_>, core: usize) -> PyResult<String> {
+        self.with(py, |s| {
+            s.check_core(core).map_err(err)?;
+            Ok(s.kanata(core))
+        })?
+    }
+
+    /// Every core and thread right now as JSON (`simpipe_core::cores`):
+    /// `window` oldest in-flight instructions per core, `trail` recent PCs
+    /// per hardware thread, stack and thread pointers with `registers`, and
+    /// per-core energy with `energy` (which computes the statistics).
+    #[pyo3(signature = (window=8, trail=16, registers=true, energy=false))]
+    fn cores(&self, py: Python<'_>, window: usize, trail: usize, registers: bool, energy: bool) -> PyResult<String> {
+        if window > MAX_CORES_WINDOW || trail > MAX_CORES_WINDOW {
+            return Err(PyValueError::new_err(format!(
+                "cores: window and trail are at most {MAX_CORES_WINDOW} (got {window} and {trail})"
+            )));
+        }
+        self.with(py, |sim| {
+            let q = simpipe_core::cores::CoresQuery { window, trail, registers };
+            let mut s = sim.cores_snapshot_with(&q);
+            if energy {
+                let st = sim.stats();
+                s.attach_energy(&st.energy);
+            }
+            serde_json::to_string(&s).unwrap()
+        })
     }
 
     /// Program symbols as {name: address}.
     fn symbols<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let syms: Vec<(u64, String)> = self.with(py, |s| s.symbols.iter().map(|(a, n)| (*a, n.clone())).collect())?;
         let d = PyDict::new(py);
-        for (a, n) in self.inner.lock().unwrap().symbols.iter() {
+        for (a, n) in syms {
             d.set_item(n, a)?;
         }
         Ok(d)
@@ -203,29 +322,30 @@ impl Simulation_ {
 
     /// Cycles simulated so far.
     #[getter]
-    fn cycle(&self) -> u64 {
-        self.inner.lock().unwrap().now
+    fn cycle(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |s| s.now)
     }
 
     /// The simulation finished (or stopped).
     #[getter]
-    fn done(&self) -> bool {
-        self.inner.lock().unwrap().is_done()
+    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        self.with(py, |s| s.is_done())
     }
 
     /// Instructions committed so far, over all hardware threads.
     #[getter]
-    fn committed(&self) -> u64 {
-        self.inner.lock().unwrap().committed_insts()
+    fn committed(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |s| s.committed_insts())
     }
 
     /// The complete configuration (JSON).
-    fn config_json(&self) -> String {
-        self.inner.lock().unwrap().cfg.to_json()
+    fn config_json(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |s| s.cfg.to_json())
     }
 
     /// Read `n` bytes of a hardware thread's guest memory at `addr`; costs
-    /// no simulated time. Memory never written reads as zero.
+    /// no simulated time. Memory never written reads as zero. At most 1 GiB
+    /// per call.
     #[pyo3(signature = (addr, n, core=0, thread=0))]
     fn read_mem<'py>(
         &self,
@@ -235,36 +355,58 @@ impl Simulation_ {
         core: usize,
         thread: usize,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let mut buf = vec![0u8; n];
-        self.inner.lock().unwrap().read_mem(core, thread, addr, &mut buf).map_err(err)?;
+        let len = range("read_mem", addr, n as u64, Space::Guest, true)?;
+        let buf = self.with(py, |s| {
+            s.check_thread(core, thread).map_err(err)?;
+            let mut buf = vec![0u8; len];
+            s.read_mem(core, thread, addr, &mut buf).map_err(err)?;
+            Ok::<_, PyErr>(buf)
+        })??;
         Ok(PyBytes::new(py, &buf))
     }
 
     /// Write bytes into a hardware thread's guest memory at `addr`; costs
     /// no simulated time.
     #[pyo3(signature = (addr, data, core=0, thread=0))]
-    fn write_mem(&self, addr: u64, data: &[u8], core: usize, thread: usize) -> PyResult<()> {
-        self.inner.lock().unwrap().write_mem(core, thread, addr, data).map_err(err)
+    fn write_mem(&self, py: Python<'_>, addr: u64, data: &[u8], core: usize, thread: usize) -> PyResult<()> {
+        range("write_mem", addr, data.len() as u64, Space::Guest, false)?;
+        self.with(py, |s| s.write_mem(core, thread, addr, data).map_err(err))?
     }
 
     /// Number of simulated cores.
     #[getter]
-    fn num_cores(&self) -> usize {
-        self.inner.lock().unwrap().num_cores()
+    fn num_cores(&self, py: Python<'_>) -> PyResult<usize> {
+        self.with(py, |s| s.num_cores())
     }
     /// Files the program of a hardware thread created or changed in its
     /// guest file system: {guest path: contents}.
     #[pyo3(signature = (core=0, thread=0))]
     fn written_files<'py>(&self, py: Python<'py>, core: usize, thread: usize) -> PyResult<Bound<'py, PyDict>> {
-        files_dict(py, &self.inner.lock().unwrap().written_files_of(core, thread))
+        let files = self.with(py, |s| {
+            s.check_thread(core, thread).map_err(err)?;
+            Ok::<_, PyErr>(s.written_files_of(core, thread))
+        })??;
+        files_dict(py, &files)
     }
 
     /// Write those files under the host directory `out_dir`, each at its
     /// guest path; returns how many were written.
     #[pyo3(signature = (out_dir, core=0, thread=0))]
-    fn write_files(&self, out_dir: &str, core: usize, thread: usize) -> PyResult<usize> {
-        let files = self.inner.lock().unwrap().written_files_of(core, thread);
-        simpipe_core::guestfs::write_tree(std::path::Path::new(out_dir), &files).map_err(err)
+    fn write_files(&self, py: Python<'_>, out_dir: &str, core: usize, thread: usize) -> PyResult<usize> {
+        let out_dir = out_dir.to_string();
+        self.with(py, |s| {
+            s.check_thread(core, thread).map_err(err)?;
+            let files = s.written_files_of(core, thread);
+            simpipe_core::guestfs::write_tree(std::path::Path::new(&out_dir), &files).map_err(err)
+        })?
+    }
+}
+
+impl Simulation_ {
+    /// Run `f` on the simulation. The GIL is released while waiting for the
+    /// lock and while `f` runs, so other Python threads keep running.
+    fn with<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Simulation) -> R + Send) -> PyResult<R> {
+        py.detach(|| lock(&self.inner).map(|mut s| f(&mut s)))
     }
 }
 
@@ -602,14 +744,15 @@ struct Gpu_ {
 }
 
 impl Gpu_ {
-    /// Run `f` on the device, or raise while a stepped launch holds it.
-    fn with<R>(&self, f: impl FnOnce(&mut gpu::Gpu) -> R) -> PyResult<R> {
-        match self.g.lock().unwrap().as_mut() {
+    /// Run `f` on the device, or raise while a stepped launch holds it. The
+    /// GIL is released while waiting for the device and while `f` runs.
+    fn with<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut gpu::Gpu) -> R + Send) -> PyResult<R> {
+        py.detach(|| match lock(&self.g)?.as_mut() {
             Some(g) => Ok(f(g)),
             None => Err(PyRuntimeError::new_err(
                 "a stepped launch is in progress on this device: finish() or abandon() it first",
             )),
-        }
+        })
     }
 }
 
@@ -623,52 +766,66 @@ impl Gpu_ {
         Ok(Gpu_ { g: Arc::new(Mutex::new(Some(gpu::Gpu::new(cfg).map_err(err)?))) })
     }
     /// Allocate `bytes` of global memory; returns the device address.
-    fn alloc(&self, bytes: u64) -> PyResult<u64> {
-        self.with(|g| g.try_alloc(bytes))?.map_err(err)
+    fn alloc(&self, py: Python<'_>, bytes: u64) -> PyResult<u64> {
+        self.with(py, |g| g.try_alloc(bytes))?.map_err(err)
     }
     /// Free every allocation (the memory contents stay until reused).
-    fn free_all(&self) -> PyResult<()> {
-        self.with(|g| g.free_all())
+    fn free_all(&self, py: Python<'_>) -> PyResult<()> {
+        self.with(py, |g| g.free_all())
     }
     /// Write raw bytes at device address `addr`.
-    fn write(&self, addr: u64, data: &[u8]) -> PyResult<()> {
-        self.with(|g| g.write(addr, data))
+    fn write(&self, py: Python<'_>, addr: u64, data: &[u8]) -> PyResult<()> {
+        range("write", addr, data.len() as u64, Space::Device, false)?;
+        self.with(py, |g| g.write(addr, data))
     }
-    /// Read `n` raw bytes at device address `addr`.
+    /// Read `n` raw bytes at device address `addr` (at most 1 GiB per call).
     fn read<'py>(&self, py: Python<'py>, addr: u64, n: usize) -> PyResult<Bound<'py, PyBytes>> {
-        let mut buf = vec![0u8; n];
-        self.with(|g| g.read(addr, &mut buf))?;
+        let len = range("read", addr, n as u64, Space::Device, true)?;
+        let buf = self.with(py, |g| {
+            let mut buf = vec![0u8; len];
+            g.read(addr, &mut buf);
+            buf
+        })?;
         Ok(PyBytes::new(py, &buf))
     }
     /// Write 32-bit floats at `addr`.
-    fn write_f32(&self, addr: u64, v: Vec<f32>) -> PyResult<()> {
-        self.with(|g| g.write_f32s(addr, &v))
+    fn write_f32(&self, py: Python<'_>, addr: u64, v: Vec<f32>) -> PyResult<()> {
+        elems("write_f32", addr, v.len(), 4, Space::Device, false)?;
+        self.with(py, |g| g.write_f32s(addr, &v))
     }
     /// Write unsigned 32-bit integers at `addr`.
-    fn write_u32(&self, addr: u64, v: Vec<u32>) -> PyResult<()> {
-        self.with(|g| g.write_u32s(addr, &v))
+    fn write_u32(&self, py: Python<'_>, addr: u64, v: Vec<u32>) -> PyResult<()> {
+        elems("write_u32", addr, v.len(), 4, Space::Device, false)?;
+        self.with(py, |g| g.write_u32s(addr, &v))
     }
     /// Write signed 32-bit integers at `addr`.
-    fn write_i32(&self, addr: u64, v: Vec<i32>) -> PyResult<()> {
-        self.with(|g| g.write_i32s(addr, &v))
+    fn write_i32(&self, py: Python<'_>, addr: u64, v: Vec<i32>) -> PyResult<()> {
+        elems("write_i32", addr, v.len(), 4, Space::Device, false)?;
+        self.with(py, |g| g.write_i32s(addr, &v))
     }
     /// Read `n` 32-bit floats at `addr`.
-    fn read_f32(&self, addr: u64, n: usize) -> PyResult<Vec<f32>> {
-        self.with(|g| g.read_f32s(addr, n))
+    fn read_f32(&self, py: Python<'_>, addr: u64, n: usize) -> PyResult<Vec<f32>> {
+        elems("read_f32", addr, n, 4, Space::Device, true)?;
+        self.with(py, |g| g.read_f32s(addr, n))
     }
     /// Read `n` unsigned 32-bit integers at `addr`.
-    fn read_u32(&self, addr: u64, n: usize) -> PyResult<Vec<u32>> {
-        self.with(|g| g.read_u32s(addr, n))
+    fn read_u32(&self, py: Python<'_>, addr: u64, n: usize) -> PyResult<Vec<u32>> {
+        elems("read_u32", addr, n, 4, Space::Device, true)?;
+        self.with(py, |g| g.read_u32s(addr, n))
     }
     /// Read `n` signed 32-bit integers at `addr`.
-    fn read_i32(&self, addr: u64, n: usize) -> PyResult<Vec<i32>> {
-        self.with(|g| g.read_i32s(addr, n))
+    fn read_i32(&self, py: Python<'_>, addr: u64, n: usize) -> PyResult<Vec<i32>> {
+        elems("read_i32", addr, n, 4, Space::Device, true)?;
+        self.with(py, |g| g.read_i32s(addr, n))
     }
     /// Occupancy of a kernel: (WGs per CU, limiter, fraction).
-    fn occupancy(&self, kernel: &Kernel_, block: (u32, u32, u32)) -> PyResult<(u32, String, f64)> {
-        self.with(|g| g.occupancy(&kernel.k, [block.0, block.1, block.2]))?.map_err(err)
+    fn occupancy(&self, py: Python<'_>, kernel: &Kernel_, block: (u32, u32, u32)) -> PyResult<(u32, String, f64)> {
+        let k = &kernel.k;
+        self.with(py, |g| g.occupancy(k, [block.0, block.1, block.2]))?.map_err(err)
     }
-    /// Launch a kernel; returns statistics as JSON.
+    /// Launch a kernel (cooperatively: every WG resident at once, so it
+    /// may use `grid.sync`); returns statistics as JSON.
+    #[pyo3(signature = (kernel, grid, block, params, cooperative=false))]
     fn launch(
         &self,
         py: Python<'_>,
@@ -676,12 +833,13 @@ impl Gpu_ {
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         params: Vec<u32>,
+        cooperative: bool,
     ) -> PyResult<String> {
-        let k = kernel.k.clone();
-        py.detach(|| {
-            self.with(|g| {
-                g.launch(&k, [grid.0, grid.1, grid.2], [block.0, block.1, block.2], &params).map(|s| s.to_json())
-            })
+        let k = &kernel.k;
+        self.with(py, |g| {
+            let (gr, bl) = ([grid.0, grid.1, grid.2], [block.0, block.1, block.2]);
+            let st = if cooperative { g.launch_cooperative(k, gr, bl, &params) } else { g.launch(k, gr, bl, &params) };
+            st.map(|s| s.to_json())
         })?
         .map_err(err)
     }
@@ -689,52 +847,49 @@ impl Gpu_ {
     /// belongs to the launch until it is finished or abandoned.
     fn begin_launch(
         &self,
+        py: Python<'_>,
         kernel: &Kernel_,
         grid: (u32, u32, u32),
         block: (u32, u32, u32),
         params: Vec<u32>,
     ) -> PyResult<GpuLaunch_> {
-        let dev = self
-            .g
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("a stepped launch is already in progress on this device"))?;
-        match stepped::Launch::begin(
-            dev,
-            kernel.k.clone(),
-            [grid.0, grid.1, grid.2],
-            [block.0, block.1, block.2],
-            params,
-        ) {
-            Ok(l) => Ok(GpuLaunch_ { launch: Mutex::new(Some(l)), home: self.g.clone() }),
-            Err(failed) => {
-                let (dev, e) = *failed;
-                *self.g.lock().unwrap() = Some(dev);
-                Err(err(e))
+        let k = kernel.k.clone();
+        let launch = py.detach(|| {
+            let dev = lock(&self.g)?
+                .take()
+                .ok_or_else(|| PyRuntimeError::new_err("a stepped launch is already in progress on this device"))?;
+            match stepped::Launch::begin(dev, k, [grid.0, grid.1, grid.2], [block.0, block.1, block.2], params) {
+                Ok(l) => Ok(l),
+                Err(failed) => {
+                    let (dev, e) = *failed;
+                    *lock(&self.g)? = Some(dev);
+                    Err(err(e))
+                }
             }
-        }
+        })?;
+        Ok(GpuLaunch_ { launch: Mutex::new(Some(launch)), home: self.g.clone() })
     }
     /// Statistics of the last finished launch (JSON), if any.
-    fn last_stats(&self) -> PyResult<Option<String>> {
-        self.with(|g| g.last_stats.as_ref().map(|s| s.to_json()))
+    fn last_stats(&self, py: Python<'_>) -> PyResult<Option<String>> {
+        self.with(py, |g| g.last_stats.as_ref().map(|s| s.to_json()))
     }
     /// Whether a stepped launch holds the device.
     #[getter]
-    fn busy(&self) -> bool {
-        self.g.lock().unwrap().is_none()
+    fn busy(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| Ok(lock(&self.g)?.is_none()))
     }
     /// The device configuration (JSON).
-    fn config_json(&self) -> PyResult<String> {
-        self.with(|g| serde_json::to_string_pretty(&g.cfg).unwrap())
+    fn config_json(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |g| serde_json::to_string_pretty(&g.cfg).unwrap())
     }
     /// Cycles of a copy of `bytes` on the idle host link.
-    fn copy_cycles(&self, bytes: u64) -> PyResult<u64> {
-        self.with(|g| g.copy_cycles(bytes))
+    fn copy_cycles(&self, py: Python<'_>, bytes: u64) -> PyResult<u64> {
+        self.with(py, |g| g.copy_cycles(bytes))
     }
     /// Run a plan given as a JSON list of commands (`op`: upload, download,
     /// launch, record, wait; uploads name an entry of `blobs`, launches one
     /// of `kernels`). Returns (result JSON, downloaded data in plan order).
+    /// A plan downloads at most 1 GiB in all.
     fn run_plan<'py>(
         &self,
         py: Python<'py>,
@@ -747,10 +902,11 @@ impl Gpu_ {
         let ks: Vec<gpu::Kernel> = kernels.iter().map(|k| k.k.clone()).collect();
         let bad = |m: &str| PyValueError::new_err(format!("plan command: {m}"));
         let mut plan = gpu::stream::Plan::new();
+        let mut downloads = 0u64;
         for c in &cmds {
             let u =
                 |k: &str| c.get(k).and_then(|v| v.as_u64()).ok_or_else(|| bad(&format!("`{k}` must be an integer")));
-            let st = u("stream")? as u32;
+            let st = u32::try_from(u("stream")?).map_err(|_| bad("`stream` is out of range"))?;
             let s = |k: &str| c.get(k).and_then(|v| v.as_str()).ok_or_else(|| bad(&format!("`{k}` must be a string")));
             let d3 = |k: &str| -> PyResult<[u32; 3]> {
                 let v: Vec<u32> = serde_json::from_value(c.get(k).cloned().unwrap_or_default())
@@ -759,14 +915,30 @@ impl Gpu_ {
             };
             match s("op")? {
                 "upload" => {
-                    let b = blobs.get(u("blob")? as usize).ok_or_else(|| bad("no such blob"))?;
-                    plan.upload(st, u("addr")?, b);
+                    let b = usize::try_from(u("blob")?)
+                        .ok()
+                        .and_then(|i| blobs.get(i))
+                        .ok_or_else(|| bad("no such blob"))?;
+                    let addr = u("addr")?;
+                    range("plan upload", addr, b.len() as u64, Space::Device, false)?;
+                    plan.upload(st, addr, b);
                 }
                 "download" => {
-                    plan.download(st, u("addr")?, u("len")?);
+                    let (addr, len) = (u("addr")?, u("len")?);
+                    range("plan download", addr, len, Space::Device, true)?;
+                    downloads = downloads.saturating_add(len);
+                    if downloads > MAX_TRANSFER {
+                        return Err(bad(&format!(
+                            "the downloads add up to more than one call reads ({MAX_TRANSFER} bytes)"
+                        )));
+                    }
+                    plan.download(st, addr, len);
                 }
                 "launch" => {
-                    let k = ks.get(u("kernel")? as usize).ok_or_else(|| bad("no such kernel"))?;
+                    let k = usize::try_from(u("kernel")?)
+                        .ok()
+                        .and_then(|i| ks.get(i))
+                        .ok_or_else(|| bad("no such kernel"))?;
                     let params: Vec<u32> = serde_json::from_value(c.get("params").cloned().unwrap_or_default())
                         .map_err(|_| bad("`params` must be a list of 32-bit integers"))?;
                     plan.launch(st, k, d3("grid")?, d3("block")?, &params);
@@ -780,7 +952,7 @@ impl Gpu_ {
                 o => return Err(bad(&format!("unknown op `{o}`"))),
             }
         }
-        let r = py.detach(|| self.with(|g| g.run_plan(&plan)))?.map_err(err)?;
+        let r = self.with(py, |g| g.run_plan(&plan))?.map_err(err)?;
         let data = r.downloads.iter().map(|d| PyBytes::new(py, d)).collect();
         Ok((r.to_json(), data))
     }
@@ -788,7 +960,7 @@ impl Gpu_ {
     /// plan order, buffers as JSON: name, type, count, addr).
     fn run_plan_file<'py>(&self, py: Python<'py>, path: &str) -> PyResult<(String, Vec<Bound<'py, PyBytes>>, String)> {
         let pf = gpu::plan::PlanFile::load(path).map_err(err)?;
-        let (r, bufs) = py.detach(|| self.with(|g| pf.run(g)))?.map_err(err)?;
+        let (r, bufs) = self.with(py, |g| pf.run(g))?.map_err(err)?;
         let data = r.downloads.iter().map(|d| PyBytes::new(py, d)).collect();
         let b: Vec<serde_json::Value> = bufs
             .iter()
@@ -808,63 +980,89 @@ struct GpuLaunch_ {
 }
 
 impl GpuLaunch_ {
-    fn with<R>(&self, f: impl FnOnce(&mut stepped::Launch) -> R) -> PyResult<R> {
-        match self.launch.lock().unwrap().as_mut() {
+    /// Run `f` on the launch, or raise once it is over. The GIL is released
+    /// while waiting for the launch and while `f` runs.
+    fn with<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut stepped::Launch) -> R + Send) -> PyResult<R> {
+        py.detach(|| match lock(&self.launch)?.as_mut() {
             Some(l) => Ok(f(l)),
-            None => Err(PyRuntimeError::new_err("this launch is over (finished or abandoned)")),
-        }
+            None => Err(over()),
+        })
     }
+
+    /// Give the device back to its slot; nothing if the launch is over.
+    fn give_back(&self) -> PyResult<()> {
+        if let Some(l) = lock(&self.launch)?.take() {
+            *lock(&self.home)? = Some(l.abandon());
+        }
+        Ok(())
+    }
+}
+
+fn over() -> PyErr {
+    PyRuntimeError::new_err("this launch is over (finished or abandoned)")
 }
 
 #[pymethods]
 impl GpuLaunch_ {
     /// Advance at most `cycles` cycles; returns True while unfinished.
     fn step(&self, py: Python<'_>, cycles: u64) -> PyResult<bool> {
-        py.detach(|| self.with(|l| l.run().step(cycles)))?.map_err(err)
+        self.with(py, |l| l.run().step(cycles))?.map_err(err)
     }
     /// Cycles simulated so far.
     #[getter]
-    fn cycle(&self) -> PyResult<u64> {
-        self.with(|l| l.run().cycle())
+    fn cycle(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |l| l.run().cycle())
     }
     /// The launch ended (successfully or with an error), or is over.
     #[getter]
-    fn done(&self) -> bool {
-        self.launch.lock().unwrap().as_mut().is_none_or(|l| l.run().is_done())
+    fn done(&self, py: Python<'_>) -> PyResult<bool> {
+        py.detach(|| Ok(lock(&self.launch)?.as_mut().is_none_or(|l| l.run().is_done())))
     }
     /// Statistics of the cycles simulated so far (JSON).
-    fn stats(&self) -> PyResult<String> {
-        self.with(|l| l.run().stats().to_json())
+    fn stats(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |l| l.run().stats().to_json())
     }
     /// `n` 32-bit words of global memory at `addr`, as written so far.
-    fn read_u32(&self, addr: u64, n: usize) -> PyResult<Vec<u32>> {
-        self.with(|l| l.run().read_u32s(addr, n))
+    fn read_u32(&self, py: Python<'_>, addr: u64, n: usize) -> PyResult<Vec<u32>> {
+        elems("read_u32", addr, n, 4, Space::Device, true)?;
+        self.with(py, |l| l.run().read_u32s(addr, n))
+    }
+    /// The SGs that wait at a work-group barrier now (JSON list: CU, SG
+    /// slot, WG slot, SG index in the WG, barrier id and PC, arrival cycle,
+    /// resume cycle once the barrier completed, arrivals and SGs needed).
+    fn barrier_waits(&self, py: Python<'_>) -> PyResult<String> {
+        self.with(py, |l| serde_json::to_string(&l.run().barrier_waits()).unwrap_or_default())
+    }
+
+    /// The compute units at this point (JSON): every CU, with the WGs and
+    /// SGs of the CUs in `cus` (all when None).
+    #[pyo3(signature = (cus=None))]
+    fn cores(&self, py: Python<'_>, cus: Option<Vec<u32>>) -> PyResult<String> {
+        self.with(py, |l| match &cus {
+            Some(c) => l.run().cores_snapshot_for(c).to_json(),
+            None => l.run().cores_snapshot().to_json(),
+        })
     }
     /// Run to the end; returns the final statistics (JSON), exactly those of
     /// `Gpu.launch`, and gives the device back.
     fn finish(&self, py: Python<'_>) -> PyResult<String> {
-        let l = self
-            .launch
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("this launch is over (finished or abandoned)"))?;
-        let (dev, res) = py.detach(move || l.finish());
-        *self.home.lock().unwrap() = Some(dev);
-        res.map(|s| s.to_json()).map_err(err)
+        py.detach(|| {
+            let l = lock(&self.launch)?.take().ok_or_else(over)?;
+            let (dev, res) = l.finish();
+            *lock(&self.home)? = Some(dev);
+            res.map(|s| s.to_json()).map_err(err)
+        })
     }
     /// Stop the launch where it is and give the device back (global memory
     /// keeps what the launch wrote so far). Does nothing if it is over.
-    fn abandon(&self) {
-        if let Some(l) = self.launch.lock().unwrap().take() {
-            *self.home.lock().unwrap() = Some(l.abandon());
-        }
+    fn abandon(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.give_back())
     }
 }
 
 impl Drop for GpuLaunch_ {
     fn drop(&mut self) {
-        self.abandon();
+        let _ = self.give_back();
     }
 }
 
@@ -904,5 +1102,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gpu_preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(opencl_available, m)?)?;
+    legacy::register(m)?;
     Ok(())
 }

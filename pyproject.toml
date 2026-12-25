@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "simpipe"
-version = "0.1.4"
+version = "0.1.5"
 description = "Fast, flexible and accurate CPU/GPU micro-architecture simulator with a Rust engine"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -46,7 +46,6 @@ python-source = "src_py"
 module-name = "simpipe._core"
 features = ["extension-module"]
 profile = "release-py"
-exclude = ["src_py/legacy/**"]
 # The license notices of the extension's Rust crates, written at package time
 # by scripts/third_party_licenses.py (not in git).
 include = [

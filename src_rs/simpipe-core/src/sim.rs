@@ -20,6 +20,8 @@ use crate::stats::{NamedCacheStats, PcProfile, Sample, SimStats};
 use crate::trace::Gem5CsvTrace;
 use crate::types::*;
 
+mod cores_view;
+
 /// A program to simulate.
 #[derive(Clone, Debug)]
 pub enum Program {
@@ -38,6 +40,11 @@ pub enum Program {
 /// Environment every guest program starts with, identical on every host so
 /// runs are reproducible. Entries given by the user override or extend it.
 pub const DEFAULT_ENV: [&str; 3] = ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C"];
+
+/// Cycles [`Simulation::run`] advances per [`Simulation::step`]: a caller
+/// that runs in steps of this size (to poll for interruption between them)
+/// does exactly what `run` does.
+pub const RUN_STEP: u64 = 1 << 20;
 
 /// The guest environment: [`DEFAULT_ENV`] with `extra` `KEY=VALUE` entries
 /// replacing same-named defaults or appended.
@@ -280,10 +287,20 @@ impl Core {
     /// Hardware threads of this core (no allocation: called every cycle).
     fn threads(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {
         let (one, many) = match self {
-            Core::Ooo(c) => (Some(&mut c.thread), None),
+            Core::Ooo(c) => (Some(c.threads_mut()), None),
             Core::InOrder(c) => (None, Some(c.threads_mut())),
         };
-        one.into_iter().chain(many.into_iter().flatten())
+        one.into_iter().flatten().chain(many.into_iter().flatten())
+    }
+    /// The first error a hardware thread raised (cleared), with where it
+    /// happened (checked every cycle).
+    fn take_error(&mut self) -> Option<(SimError, String)> {
+        let take = |th: &mut ThreadCtx| th.error.take().map(|e| (thread_error(&e, th), e));
+        let found = match self {
+            Core::Ooo(c) => c.threads_mut().find_map(take),
+            Core::InOrder(c) => c.threads_mut().find_map(take),
+        };
+        found.map(|(msg, e)| (e, msg))
     }
     fn pipeview(&self) -> &crate::pipeview::PipeView {
         match self {
@@ -319,6 +336,12 @@ pub struct Simulation {
     host_elapsed: f64,
     samples: Vec<Sample>,
     sample_last: (Cycle, u64, u64, u64, u64),
+    /// Cumulative (L1D accesses, L1D misses, mispredictions) at each sample,
+    /// so that merged samples (`sim.max_samples`) get exact window rates.
+    sample_raw: Vec<[u64; 3]>,
+    /// The current sample interval: `sim.sample_interval`, doubled at each
+    /// merge of the series.
+    sample_every: u64,
     l1d_nodes: Vec<usize>,
     /// Per cache node: the core owning it (private caches), `None` if shared.
     cache_core: Vec<Option<usize>>,
@@ -339,6 +362,13 @@ pub struct Simulation {
     process: Option<crate::threads::ProcessHandle>,
     /// GPU driven by the program (heterogeneous mode, see `hetero`).
     gpu: Option<crate::hetero::DeviceHandle>,
+    /// Scratch of `step`: the cores ticked in the current cycle, and which
+    /// cores have not finished (kept so that a cycle costs time for the
+    /// cores it ticks, not for every core of a many-core machine).
+    ticked: Vec<usize>,
+    alive: Vec<bool>,
+    /// Per core: its recent sampling intervals (`cores_snapshot`).
+    core_hist: Vec<std::collections::VecDeque<crate::cores::CoreSample>>,
 }
 
 impl Simulation {
@@ -388,7 +418,7 @@ impl Simulation {
             shared_next = Some(mem.add_cache(l3.clone(), None));
         }
         // L2 is private per core; L3 (if any) is shared.
-        let threads_per_core = if cfg.model == CoreModel::InOrder { cfg.inorder.threads as usize } else { 1 };
+        let threads_per_core = cfg.hw_threads_per_core();
         let gpu = match cfg.gpu.gpu_config()? {
             Some(mut g) => {
                 // The GPU runs on the CPU's clock (see `hetero`): its one
@@ -482,7 +512,7 @@ impl Simulation {
                     if fe.roi_events().iter().all(|e| !e.1) {
                         return Err(SimError::Other(format!(
                             "sim.roi_only is set but thread {tid} ended after {} instructions without reaching a \
-                             region-of-interest marker (simpipe_roi(1), RISC-V only)",
+                             region-of-interest marker (simpipe_roi(1) from examples/third_party/simpipe_roi.h)",
                             fe.instret()
                         )));
                     }
@@ -497,8 +527,10 @@ impl Simulation {
             let pv = cfg.sim.pipeview_capacity as usize;
             let core = match cfg.model {
                 CoreModel::Ooo => {
-                    let t = threads.pop().unwrap();
-                    Core::Ooo(Box::new(OooCore::new(core_id, cfg.ooo.clone(), t, ports, bp, pv, cfg.sim.profile)))
+                    if core_id == 0 {
+                        check_smt_registers(&cfg, &threads[0])?;
+                    }
+                    Core::Ooo(Box::new(OooCore::new(core_id, cfg.ooo.clone(), threads, ports, bp, pv, cfg.sim.profile)))
                 }
                 CoreModel::InOrder => Core::InOrder(Box::new(InOrderCore::new(
                     core_id,
@@ -521,6 +553,7 @@ impl Simulation {
         }
         crate::mem::coherence::attach(&mut mem, &cfg, &mut cache_core);
         let cfg_cores = cores.len();
+        let cfg_sample_every = cfg.sim.sample_interval;
         let meta = RunMeta::new(&cfg, programs.iter().map(Program::meta).collect());
         let mut sim = Simulation {
             cfg,
@@ -535,15 +568,20 @@ impl Simulation {
             host_elapsed: 0.0,
             samples: Vec::new(),
             sample_last: (0, 0, 0, 0, 0),
+            sample_raw: Vec::new(),
+            sample_every: cfg_sample_every,
             l1d_nodes,
             cache_core,
             meta,
             wake: vec![0; cfg_cores],
             acct: vec![0; cfg_cores],
             idle_skip: true,
+            ticked: Vec::new(),
+            alive: Vec::new(),
             clock,
             process: process.map(crate::threads::ProcessHandle::new),
             gpu,
+            core_hist: vec![Default::default(); cfg_cores],
         };
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
@@ -554,23 +592,36 @@ impl Simulation {
 
     /// Simulate a legacy gem5 trace directory or file (`histtab_tid_*` files).
     pub fn from_trace_path(cfg: SimConfig, path: &str, max_insts: usize) -> SimResult<Self> {
-        let prefix = if std::path::Path::new(path).is_dir() { "histtab_tid_" } else { "" };
-        // Parse once; every hardware thread replays its own copy.
-        let mut t = Gem5CsvTrace::from_path(path, prefix)?;
-        if max_insts > 0 {
-            t.truncate(max_insts);
+        let (traces, program) = load_trace(path, max_insts)?;
+        Self::from_gem5_trace(cfg, &traces, program)
+    }
+
+    /// Simulate parsed gem5 traces (see [`load_trace`]): hardware thread `k`
+    /// replays its own copy of `traces[k]`, round-robin when there are fewer
+    /// traces than threads (one trace: every thread replays it). `program`
+    /// describes them in the metadata.
+    pub fn from_gem5_trace(cfg: SimConfig, traces: &[Gem5CsvTrace], program: ProgramMeta) -> SimResult<Self> {
+        if traces.is_empty() {
+            return Err(SimError::Load("no trace to replay".into()));
         }
         let mut sim = Self::new(cfg, &Program::Gem5Csv("pc,m_inst\n".into()), &[])?;
-        sim.meta.programs = vec![ProgramMeta {
-            name: crate::meta::file_name(path),
-            kind: "gem5-trace".into(),
-            sha256: trace_sha256(path, prefix),
-        }];
+        let hw_threads: usize = sim.cores.iter_mut().map(|c| c.threads().count()).sum();
+        if traces.len() > hw_threads {
+            return Err(SimError::Config(format!(
+                "{} holds {} thread traces but the configuration has {hw_threads} hardware threads: \
+                 raise inorder.threads, ooo.threads or cores to replay them all",
+                program.name,
+                traces.len()
+            )));
+        }
+        sim.meta.programs = vec![program];
+        let mut k = 0;
         for core in sim.cores.iter_mut() {
             for th in core.threads() {
                 let space = th.addr_space;
-                *th = ThreadCtx::new(th.tid, Box::new(t.clone()));
+                *th = ThreadCtx::new(th.tid, Box::new(traces[k % traces.len()].clone()));
                 th.addr_space = space;
+                k += 1;
             }
         }
         sim.limit_streams();
@@ -599,10 +650,7 @@ impl Simulation {
         let mut clock: Cycle = 0;
         for core in self.cores.iter_mut() {
             let (bp, threads, ports): (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) = match core {
-                Core::Ooo(c) => {
-                    let c = &mut **c;
-                    (&mut c.bpred, vec![&mut c.thread], c.ports)
-                }
+                Core::Ooo(c) => c.warm_parts(),
                 Core::InOrder(c) => c.warm_parts(),
             };
             for (i, th) in threads.into_iter().enumerate() {
@@ -646,10 +694,21 @@ impl Simulation {
         let max_cyc = self.cfg.sim.max_cycles;
         let max_insts = self.cfg.sim.max_insts;
         let deadlock = self.cfg.sim.deadlock_cycles;
-        let interval = self.cfg.sim.sample_interval;
-        while self.now < limit {
-            if self.cores.iter().all(|c| c.done()) {
-                break;
+        let mut interval = self.sample_every;
+        // Per-cycle bookkeeping is kept incremental, so that a cycle costs
+        // host time only for the cores it ticks: which cores are alive, the
+        // committed instructions and (for the deadlock check) the latest
+        // commit of a live core, which only grows until a core finishes.
+        let mut alive = std::mem::take(&mut self.alive);
+        alive.clear();
+        alive.extend(self.cores.iter().map(|c| !c.done()));
+        let mut live = alive.iter().filter(|&&a| a).count();
+        let mut insts = if max_insts > 0 { self.committed_insts() } else { 0 };
+        let mut last_live: Option<Cycle> = None;
+        let mut ticked = std::mem::take(&mut self.ticked);
+        let result = loop {
+            if self.now >= limit || live == 0 {
+                break Ok(());
             }
             let now = self.now;
             self.clock.set(now);
@@ -659,18 +718,28 @@ impl Simulation {
                 if let Err(e) = g.advance(now, &mut self.mem.dram) {
                     self.stop_reason = Some(format!("error: GPU: {e}"));
                     self.error = Some(e.clone());
-                    self.host_elapsed += t0.elapsed().as_secs_f64();
-                    return Err(e);
+                    break Err(e);
                 }
             }
             self.mem.advance(now);
+            // Timed waits, sleeps and operating-system work of a
+            // multithreaded process that end now, before the cores tick.
+            if let Some(p) = self.process.as_mut() {
+                if p.next_timer() <= now {
+                    let n = self.wake.len();
+                    for k in p.expire(now) {
+                        self.wake[k % n] = self.wake[k % n].min(now);
+                    }
+                }
+            }
             // Each core is ticked only when it can make progress. Cores are
             // independent between their own memory accesses, so an idle core
             // skips its idle cycles even while other cores are busy; the
             // skipped cycles are accounted lazily (`skip_idle`) exactly as
             // idle ticks would have been.
+            ticked.clear();
             for (i, c) in self.cores.iter_mut().enumerate() {
-                if now < self.wake[i] || c.done() {
+                if now < self.wake[i] || !alive[i] {
                     continue;
                 }
                 let idle = now.saturating_sub(self.acct[i]);
@@ -678,7 +747,17 @@ impl Simulation {
                     c.skip_idle(self.acct[i].saturating_sub(1), idle);
                 }
                 self.acct[i] = now + 1;
+                let before = if max_insts > 0 { c.insts() } else { 0 };
                 let busy = c.tick(now, &mut self.mem);
+                if max_insts > 0 {
+                    insts += c.insts() - before;
+                }
+                ticked.push(i);
+                if c.done() {
+                    alive[i] = false;
+                    live -= 1;
+                    last_live = None;
+                }
                 self.wake[i] = if busy || !self.idle_skip { now + 1 } else { c.next_event(now).max(now + 1) };
                 // Threads put on hardware contexts of other cores (or the
                 // end of the process): tick those cores now.
@@ -689,42 +768,76 @@ impl Simulation {
                     }
                 }
             }
-            // Thread errors (illegal instruction, unsupported feature...).
-            for c in self.cores.iter_mut() {
-                for th in c.threads() {
-                    if let Some(e) = th.error.take() {
-                        let msg = thread_error(&e, th);
-                        self.error = Some(e);
-                        self.stop_reason = Some(format!("error: {msg}"));
-                        self.host_elapsed += t0.elapsed().as_secs_f64();
-                        return Err(SimError::Other(msg));
-                    }
+            // Thread errors (illegal instruction, unsupported feature...):
+            // a thread fails only while its core is ticked.
+            let mut failed = None;
+            for &i in &ticked {
+                if let Some((e, msg)) = self.cores[i].take_error() {
+                    failed = Some((msg, e));
+                    break;
                 }
+            }
+            if let Some((msg, e)) = failed {
+                self.error = Some(e);
+                self.stop_reason = Some(format!("error: {msg}"));
+                break Err(SimError::Other(msg));
             }
             if interval > 0 && now.is_multiple_of(interval) && now > 0 {
                 self.take_sample(now);
+                interval = self.sample_every;
             }
             if max_cyc > 0 && now + 1 >= max_cyc {
                 self.stop_reason = Some("max_cycles reached".into());
                 self.now += 1;
-                break;
+                break Ok(());
             }
-            if max_insts > 0 && self.committed_insts() >= max_insts * self.total_threads() as u64 {
+            if max_insts > 0 && insts >= max_insts * self.total_threads() as u64 {
                 self.stop_reason = Some("max_insts reached".into());
                 self.now += 1;
-                break;
+                break Ok(());
             }
-            let last = self.cores.iter().filter(|c| !c.done()).map(|c| c.last_commit()).max().unwrap_or(now);
-            if deadlock > 0 && now > last + deadlock {
-                let msg = format!("deadlock: no instruction committed for {deadlock} cycles (cycle {now})");
-                self.stop_reason = Some(msg.clone());
-                return Err(SimError::Other(msg));
+            if deadlock > 0 {
+                // The latest commit of a live core only grows while no core
+                // finishes, so it is recomputed only when that happens or when
+                // the cached value would report a deadlock.
+                let stale = last_live.is_none_or(|l| now > l + deadlock);
+                if stale {
+                    last_live = Some(
+                        self.cores
+                            .iter()
+                            .zip(&alive)
+                            .filter(|(_, &a)| a)
+                            .map(|(c, _)| c.last_commit())
+                            .max()
+                            .unwrap_or(now),
+                    );
+                }
+                let mut last = last_live.unwrap_or(now);
+                if let Some(p) = &self.process {
+                    // Threads asleep or in timed waits are not a deadlock:
+                    // count from the last timer, and not at all while one is
+                    // pending.
+                    last = last.max(p.last_timer());
+                    if p.next_timer() != u64::MAX {
+                        last = now;
+                    }
+                }
+                if now > last + deadlock {
+                    let msg = format!("deadlock: no instruction committed for {deadlock} cycles (cycle {now})");
+                    self.stop_reason = Some(msg.clone());
+                    self.alive = alive;
+                    self.ticked = ticked;
+                    return Err(SimError::Other(msg));
+                }
             }
             // Jump to the next cycle at which some core has work.
-            let next = self.cores.iter().zip(&self.wake).filter(|(c, _)| !c.done()).map(|(_, &w)| w).min();
+            let next = self.wake.iter().zip(&alive).filter(|(_, &a)| a).map(|(&w, _)| w).min();
             let mut next = next.unwrap_or(now + 1).min(limit);
             if let Some(e) = self.gpu.as_ref().and_then(|g| g.next_event()) {
                 next = next.min(e.max(now + 1));
+            }
+            if let Some(p) = &self.process {
+                next = next.min(p.next_timer().max(now + 1));
             }
             if let Some(q) = now.checked_div(interval) {
                 next = next.min((q + 1) * interval);
@@ -733,6 +846,12 @@ impl Simulation {
                 next = next.min(max_cyc.saturating_sub(1));
             }
             self.now = next.max(now + 1);
+        };
+        self.alive = alive;
+        self.ticked = ticked;
+        if let Err(e) = result {
+            self.host_elapsed += t0.elapsed().as_secs_f64();
+            return Err(e);
         }
         self.flush_idle();
         self.host_elapsed += t0.elapsed().as_secs_f64();
@@ -785,10 +904,7 @@ impl Simulation {
         if self.process.is_some() {
             return 1;
         }
-        match self.cfg.model {
-            CoreModel::Ooo => self.cores.len(),
-            CoreModel::InOrder => self.cores.len() * self.cfg.inorder.threads as usize,
-        }
+        self.cores.len() * self.cfg.hw_threads_per_core()
     }
 
     fn take_sample(&mut self, now: Cycle) {
@@ -820,7 +936,48 @@ impl Simulation {
             branch_mpki: if di > 0 { (mp - lmp) as f64 * 1000.0 / di as f64 } else { 0.0 },
             rob_occupancy: rob,
         });
+        self.sample_raw.push([acc, miss, mp]);
         self.sample_last = (now, insts, acc, miss, mp);
+        self.record_core_history(now);
+        let cap = self.cfg.sim.max_samples;
+        if cap >= 2 && self.samples.len() as u64 >= cap {
+            self.coarsen_samples();
+        }
+    }
+
+    /// Merge adjacent samples in pairs and double the sample interval
+    /// (`sim.max_samples`). Every second sample boundary is kept, with the
+    /// rates of its merged window recomputed from the cumulative counts, so
+    /// the series equals the one a run with the doubled interval records.
+    fn coarsen_samples(&mut self) {
+        let mut prev: (Cycle, u64, [u64; 3]) = (0, 0, [0; 3]);
+        let n = self.samples.len();
+        let mut out = Vec::with_capacity(n / 2 + 1);
+        let mut raw = Vec::with_capacity(n / 2 + 1);
+        // An odd count keeps the last sample on its own.
+        for i in (1..n).step_by(2).chain((n % 2 == 1).then_some(n - 1)) {
+            let (s, r) = (&self.samples[i], self.sample_raw[i]);
+            let dc = (s.cycle - prev.0).max(1);
+            let di = s.insts - prev.1;
+            let (da, dm, dp) = (r[0] - prev.2[0], r[1] - prev.2[1], r[2] - prev.2[2]);
+            out.push(Sample {
+                ipc: di as f64 / dc as f64,
+                l1d_miss_rate: if da > 0 { dm as f64 / da as f64 } else { 0.0 },
+                branch_mpki: if di > 0 { dp as f64 * 1000.0 / di as f64 } else { 0.0 },
+                ..s.clone()
+            });
+            raw.push(r);
+            prev = (s.cycle, s.insts, r);
+        }
+        self.samples = out;
+        self.sample_raw = raw;
+        self.sample_every = self.sample_every.saturating_mul(2);
+    }
+
+    /// The current time-series sample interval in cycles: `sim.sample_interval`,
+    /// doubled each time the series reached `sim.max_samples` and merged.
+    pub fn sample_interval(&self) -> u64 {
+        self.sample_every
     }
 
     /// SMARTS-style statistical sampling: alternate functional warming
@@ -889,10 +1046,7 @@ impl Simulation {
             let dram_stats = self.mem.dram.stats.clone();
             for core in self.cores.iter_mut() {
                 let (bp, threads, ports): (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) = match core {
-                    Core::Ooo(c) => {
-                        let c = &mut **c;
-                        (&mut c.bpred, vec![&mut c.thread], c.ports)
-                    }
+                    Core::Ooo(c) => c.warm_parts(),
                     Core::InOrder(c) => c.warm_parts(),
                 };
                 let bp_stats = bp.stats.clone();
@@ -948,7 +1102,7 @@ impl Simulation {
 
     /// Run to completion (or until a stop condition) and return statistics.
     pub fn run(&mut self) -> SimResult<SimStats> {
-        while self.step(1 << 20)? {}
+        while self.step(RUN_STEP)? {}
         Ok(self.stats())
     }
 
@@ -1026,10 +1180,15 @@ impl Simulation {
             unknown_syscalls,
             meta: self.meta.clone(),
             coherence: self.mem.uncore.as_ref().and_then(|u| u.coherence_stats()),
-            noc: self.mem.uncore.as_ref().and_then(|u| u.noc_stats()),
-            threading: self.process.as_ref().map(|p| crate::threads::locked(&p.proc).stats()),
+            noc: self.mem.noc_stats(),
+            threading: self.process.as_ref().map(|p| {
+                // The threads' times run to the end of the simulated time.
+                self.clock.set(cycles);
+                crate::threads::locked(&p.proc).stats()
+            }),
             energy: Default::default(),
             gpu: self.gpu.as_ref().map(|g| g.stats()),
+            roi: self.process.as_ref().and_then(|p| crate::threads::locked(&p.proc).roi()),
         };
         st.energy = crate::energy::cpu_report(&self.cfg, &st);
         st
@@ -1037,14 +1196,61 @@ impl Simulation {
 
     /// Program output of thread 0 of core 0 (of the process, with
     /// `sim.multithreaded`).
+    ///
+    /// Long output is kept as its start and end with a note in between (see
+    /// [`crate::syscall::capture`]).
     pub fn output(&mut self) -> String {
+        self.with_output(|b| String::from_utf8_lossy(b).into_owned())
+    }
+
+    /// Bytes the program has written so far, kept or not: the positions of
+    /// [`Simulation::output_since`].
+    pub fn output_written(&mut self) -> u64 {
+        self.with_capture(|c, b| c.map_or(b.len() as u64, |c| c.written()))
+    }
+
+    /// For a live view that follows the output as it grows without copying
+    /// all of it each time: what the program wrote from position `from` on
+    /// (positions count every byte written, kept or not), at most its last
+    /// `max` bytes. Returns the bytes left out before the returned ones (the
+    /// output's omitted middle, or what is beyond `max`) and the next
+    /// contiguous kept bytes. Asking again from `from + skipped + len`
+    /// continues where this left off; the bytes may end inside a UTF-8
+    /// character.
+    pub fn output_since(&mut self, from: u64, max: usize) -> (u64, Vec<u8>) {
+        self.with_capture(|c, b| {
+            let (skip, bytes) = match c {
+                Some(c) => c.since(from),
+                None => (0, b.get(from.min(b.len() as u64) as usize..).unwrap_or_default()),
+            };
+            let cut = bytes.len().saturating_sub(max);
+            (skip + cut as u64, bytes[cut..].to_vec())
+        })
+    }
+
+    /// Run `f` on the output's capture (when it can be truncated) and its kept bytes.
+    fn with_capture<R>(&mut self, f: impl FnOnce(Option<&crate::syscall::capture::OutputCapture>, &[u8]) -> R) -> R {
         if let Some(p) = &self.process {
-            return String::from_utf8_lossy(crate::threads::locked(&p.proc).output()).into_owned();
+            let proc = crate::threads::locked(&p.proc);
+            let c = proc.output_capture();
+            return f(Some(c), c);
         }
-        self.cores
-            .first_mut()
-            .and_then(|c| c.threads().next().map(|t| String::from_utf8_lossy(t.fe.output()).into_owned()))
-            .unwrap_or_default()
+        match self.cores.first_mut().and_then(|c| c.threads().next()) {
+            Some(t) => f(t.fe.output_capture(), t.fe.output()),
+            None => f(None, &[]),
+        }
+    }
+
+    /// Run `f` on the program output of [`Simulation::output`] as bytes,
+    /// without copying it.
+    pub fn with_output<R>(&mut self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(p) = &self.process {
+            return f(crate::threads::locked(&p.proc).output());
+        }
+        match self.cores.first_mut().and_then(|c| c.threads().next()) {
+            Some(t) => f(t.fe.output()),
+            None => f(&[]),
+        }
     }
 
     /// Regular files the program of thread 0 of core 0 created or changed
@@ -1073,12 +1279,16 @@ impl Simulation {
     pub fn disasm(&mut self, pc: Addr, n: usize) -> Vec<(Addr, String)> {
         let Some(core) = self.cores.first_mut() else { return vec![] };
         let Some(th) = core.threads().next() else { return vec![] };
-        let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n.min(1 << 16));
         let mut a = pc;
         for _ in 0..n {
             let (s, len) = th.fe.disasm(a);
             out.push((a, s));
-            a += len.max(1) as u64;
+            // The listing ends at the top of the address space.
+            match a.checked_add(len.max(1) as u64) {
+                Some(next) => a = next,
+                None => break,
+            }
         }
         out
     }
@@ -1120,9 +1330,87 @@ impl Simulation {
         self.cores.len()
     }
 
+    /// What every hardware thread of every core is doing now (core order,
+    /// then thread order): its PC, state, committed instructions and the
+    /// window entries it holds. Cheap enough to call for every live view.
+    pub fn hw_threads(&self) -> Vec<crate::cpu::HwThreadState> {
+        let mut out = Vec::new();
+        for c in &self.cores {
+            match c {
+                Core::Ooo(c) => out.extend(c.hw_threads()),
+                Core::InOrder(c) => out.extend(c.hw_threads()),
+            }
+        }
+        out
+    }
+
+    /// Completion times each out-of-order core keeps for idle skipping
+    /// (0 for in-order cores); bounded by the micro-ops in flight.
+    #[doc(hidden)]
+    pub fn pending_completions(&self) -> Vec<usize> {
+        self.cores
+            .iter()
+            .map(|c| match c {
+                Core::Ooo(c) => c.pending_completions(),
+                Core::InOrder(_) => 0,
+            })
+            .collect()
+    }
+
     /// Current PC of a hardware thread.
     pub fn pc(&mut self, core: usize, thread: usize) -> Addr {
         self.cores.get_mut(core).and_then(|c| c.threads().nth(thread).map(|t| t.fe.pc())).unwrap_or(0)
+    }
+
+    /// Every hardware context and software thread right now: which thread
+    /// each context runs, its program counter and operating-system work, and
+    /// each thread's state (running, ready, blocked and why, exited), wake-up
+    /// time and affinity. Cheap enough to call between [`Simulation::step`]
+    /// calls for a live view; it changes nothing.
+    ///
+    /// Context `k` is hardware thread `k / cores` of core `k % cores`. With
+    /// `sim.multithreaded` the threads are those of the process; without it
+    /// every context runs its own copy of the program, listed as one thread
+    /// per context whose `tid` is the context number.
+    pub fn thread_snapshot(&mut self) -> crate::threads::ThreadSnapshot {
+        use crate::threads::{HwContextSnapshot, SwThreadSnapshot, ThreadSnapshot, ThreadState};
+        if let Some(p) = &self.process {
+            return crate::threads::locked(&p.proc).snapshot();
+        }
+        let cores = self.cores.len().max(1);
+        let mut contexts = Vec::new();
+        let mut threads = Vec::new();
+        for (i, c) in self.cores.iter_mut().enumerate() {
+            for (h, th) in c.threads().enumerate() {
+                let ctx = (h * cores + i) as u32;
+                let ended = th.program_ended() || th.fe.exit_code().is_some();
+                let pc = th.fe.pc();
+                let insts = th.fe.instret();
+                contexts.push(HwContextSnapshot {
+                    ctx,
+                    core: i as u32,
+                    hw_thread: h as u32,
+                    tid: (!ended).then_some(ctx),
+                    pc: (!ended).then_some(pc),
+                    os_busy_until: None,
+                    insts,
+                    slice_insts: insts,
+                });
+                threads.push(SwThreadSnapshot {
+                    tid: ctx,
+                    state: if ended { ThreadState::Exited } else { ThreadState::Running },
+                    ctx: (!ended).then_some(ctx),
+                    last_ctx: Some(ctx),
+                    pc,
+                    insts,
+                    affinity: vec![ctx],
+                    ..Default::default()
+                });
+            }
+        }
+        contexts.sort_by_key(|c| c.ctx);
+        threads.sort_by_key(|t| t.tid);
+        ThreadSnapshot { cycle: self.now, multithreaded: false, contexts, threads }
     }
 
     /// Read `out.len()` bytes of a hardware thread's guest memory at `addr`,
@@ -1146,6 +1434,21 @@ impl Simulation {
         Ok(())
     }
 
+    /// An error unless core `core` exists.
+    pub fn check_core(&self, core: usize) -> SimResult<()> {
+        let n = self.cores.len();
+        if core < n {
+            Ok(())
+        } else {
+            Err(SimError::Config(format!("no core {core} (there are {n})")))
+        }
+    }
+
+    /// An error unless hardware thread `thread` of core `core` exists.
+    pub fn check_thread(&mut self, core: usize, thread: usize) -> SimResult<()> {
+        self.thread_mut(core, thread).map(|_| ())
+    }
+
     /// Hardware thread `thread` of core `core`.
     fn thread_mut(&mut self, core: usize, thread: usize) -> SimResult<&mut ThreadCtx> {
         let n = self.cores.len();
@@ -1162,6 +1465,35 @@ fn thread_error(e: &SimError, th: &ThreadCtx) -> String {
         Some(_) => format!("{e} (thread {}, after {n} instructions)", th.tid),
         None => format!("{e} (thread {}, after {n} instructions, pc 0x{:x})", th.tid, th.fe.pc()),
     }
+}
+
+/// Parse a gem5 trace file, or the `histtab_tid_*.csv` files of a
+/// directory (one trace per thread id, see
+/// [`Gem5CsvTrace::threads_in_dir`]), keeping the first `max_insts` rows of
+/// each (0: all), with their metadata.
+/// A file that does not exist is looked up among the bundled examples, so
+/// `examples/legacy/traces/histtab_tid_0_ctr_0.csv` works from any directory.
+pub fn load_trace(path: &str, max_insts: usize) -> SimResult<(Vec<Gem5CsvTrace>, ProgramMeta)> {
+    let bundled = (!std::path::Path::new(path).exists())
+        .then(|| crate::examples::resolve(path))
+        .flatten()
+        .map(|p| p.to_string_lossy().into_owned());
+    let path = bundled.as_deref().unwrap_or(path);
+    // A file is one trace for every hardware thread; a directory holds one
+    // trace per thread id, in ascending tid.
+    let is_dir = std::path::Path::new(path).is_dir();
+    let prefix = if is_dir { "histtab_tid_" } else { "" };
+    let mut traces =
+        if is_dir { Gem5CsvTrace::threads_in_dir(path, prefix)? } else { vec![Gem5CsvTrace::from_path(path, prefix)?] };
+    if max_insts > 0 {
+        traces.iter_mut().for_each(|t| t.truncate(max_insts));
+    }
+    let meta = ProgramMeta {
+        name: crate::meta::file_name(path),
+        kind: "gem5-trace".into(),
+        sha256: trace_sha256(path, prefix),
+    };
+    Ok((traces, meta))
 }
 
 /// SHA-256 of a trace file, or of the `prefix*` files of a trace directory
@@ -1184,6 +1516,39 @@ fn trace_sha256(path: &str, prefix: &str) -> String {
         all.extend(std::fs::read(f).unwrap_or_default());
     }
     sha256_hex(&all)
+}
+
+/// A simultaneously multithreaded out-of-order core reserves every
+/// thread's architectural registers out of the physical files: the files
+/// must leave at least two renaming registers (one micro-op's destinations)
+/// once they are taken, or a thread could never rename.
+fn check_smt_registers(cfg: &SimConfig, th: &ThreadCtx) -> SimResult<()> {
+    let o = &cfg.ooo;
+    let n = o.threads;
+    if n <= 1 {
+        return Ok(());
+    }
+    let per = if o.smt.regs == crate::config::SmtSharing::Partitioned { n } else { 1 };
+    let mut errs = Vec::new();
+    for (k, phys, arch) in [
+        ("int_phys_regs", o.int_phys_regs, th.fe.arch_int_regs()),
+        ("fp_phys_regs", o.fp_phys_regs, th.fe.arch_fp_regs()),
+        ("vec_phys_regs", o.vec_regs(), th.fe.arch_vec_regs()),
+    ] {
+        let min = arch * n + 2 * per;
+        if arch > 0 && phys < min {
+            errs.push(format!(
+                "ooo.{k} must be >= {min} with ooo.threads = {n} ({arch} architectural registers per thread on this \
+                 ISA plus 2 to rename{}; got {phys})",
+                if per > 1 { " in each thread's share" } else { "" }
+            ));
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(SimError::Config(errs.join("; ")))
+    }
 }
 
 /// Functional warming of one hardware thread (`hw` = its index in the core).

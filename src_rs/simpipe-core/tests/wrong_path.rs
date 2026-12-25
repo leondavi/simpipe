@@ -37,8 +37,12 @@ fn bundled_benchmarks_are_exact_with_wrong_path_execution() {
         let mut v: Vec<_> = std::fs::read_dir(format!("{root}/{isa}"))
             .unwrap()
             .map(|e| e.unwrap().path())
-            // The pthreads programs (mt-*) need `sim.multithreaded`; see below.
-            .filter(|p| p.is_file() && !p.file_name().unwrap().to_string_lossy().starts_with("mt-"))
+            // The pthreads and OpenMP programs (mt-*, par-*, omp-*) need
+            // `sim.multithreaded`; see below.
+            .filter(|p| {
+                let name = p.file_name().unwrap().to_string_lossy();
+                p.is_file() && !["mt-", "par-", "omp-"].iter().any(|k| name.starts_with(k))
+            })
             .collect();
         v.sort();
         paths.extend(v);
@@ -441,4 +445,30 @@ fn wrong_path_stores_are_invisible_to_other_threads() {
             assert_eq!(wp > 0, wrong_path, "{what}");
         }
     }
+}
+
+/// Top-down attribution does not depend on whether fetch stalls at a
+/// misprediction or follows the wrong path when the timing is the same:
+/// here every loop branch is mispredicted (static not-taken) and the wrong
+/// path stops at once at a system call, so both modes take the same
+/// cycles, and the slots lost while the mispredicted branch waits in the
+/// front end are bad speculation in both.
+#[test]
+fn top_down_is_the_same_with_and_without_wrong_path_at_equal_timing() {
+    let src = ".text\n_start:\n  li t6, 3000\nloop:\n  addi a0, a0, 1\n  addi a1, a1, 1\n  addi a2, a2, 1\n  \
+               addi a3, a3, 1\n  addi a4, a4, 1\n  addi t6, t6, -1\n  bnez t6, loop\n  li a7, 93\n  ecall\n";
+    let prog = asm(src);
+    let mut res = vec![];
+    for wp in [false, true] {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.mem.perfect = true;
+        cfg.bpred.kind = simpipe_core::bpred::DirKind::StaticNotTaken;
+        cfg.ooo.wrong_path = wp;
+        res.push(run_cfg(cfg, &prog).0);
+    }
+    let (off, on) = (&res[0].cores[0], &res[1].cores[0]);
+    assert!(on.wrong_path.episodes >= 2999, "the wrong path is entered: {:?}", on.wrong_path);
+    assert_eq!(off.cycles, on.cycles, "same timing");
+    assert_eq!(off.topdown, on.topdown);
+    assert!(off.topdown.bad_speculation > off.topdown.slots / 4, "{:?}", off.topdown);
 }

@@ -21,7 +21,10 @@ pub struct StallBreakdown {
     /// port (memory back-pressure).
     #[serde(default)]
     pub mem_throttle: u64,
-    /// All candidate warps were waiting at a barrier.
+    /// Every candidate SG that could not issue waited at a WG barrier (or,
+    /// under mimd, for the other threads of its SG at a collective): SGs at
+    /// a barrier leave the ready pool, so a slot is charged here only when
+    /// no candidate stalled for another reason.
     pub barrier: u64,
     /// The scheduler had no resident warps while its SM still had work.
     pub idle: u64,
@@ -86,6 +89,10 @@ pub struct TimelineSample {
     /// Global memory sector requests the SM sent in the interval.
     #[serde(default)]
     pub mem_requests: u64,
+    /// Average SGs that waited at a WG barrier over the interval (for
+    /// arrivals, a fence or the release latency).
+    #[serde(default)]
+    pub barrier_warps: f64,
 }
 
 /// Cumulative activity of one SM, for utilization views (the GUI's
@@ -267,6 +274,97 @@ pub struct LaunchStats {
     pub stale_loads: u64,
     /// Energy and power estimate of the launch (first-order model).
     pub energy: crate::energy::EnergyReport,
+    /// Completed WG collectives (`wgreduce`, `wgscan`, `wgbcast`), one per
+    /// WG and collective.
+    pub wg_collectives: u64,
+    /// Completed grid barriers (`grid.sync`) of a cooperative launch.
+    pub grid_syncs: u64,
+    /// Work-group barrier timing: instances, arrival skew, release latency,
+    /// fence drain and the cycles SGs waited.
+    pub barrier: BarrierStats,
+}
+
+/// Work-group barrier timing of a launch (see `barrier.release_latency`).
+///
+/// An instance of a barrier completes at the last arrival of the SGs it
+/// waits for; its waiting SGs resume at `max(completion, drain) + 1 +
+/// release_latency`, where `drain` (only for a barrier with a memory fence,
+/// `bar.sync.wg`, `.dev` or `.sys`) is the completion of the arriving SGs'
+/// global memory operations. The WG collectives and the grid barrier are
+/// counted in the SG wait, the release latency and the slot attribution too
+/// (see `sync_releases`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarrierStats {
+    /// Barrier instances completed (equal to `LaunchStats::barriers`).
+    pub executed: u64,
+    /// SG arrivals at `bar.sync` (the SG waits) and at `bar.arrive` (it
+    /// runs on). Under mimd every thread is an SG.
+    pub sync_arrivals: u64,
+    pub arrive_arrivals: u64,
+    /// Cycles from the first to the last arrival of an instance (the
+    /// arrival skew, a measure of load imbalance): summed over the
+    /// instances, their mean and their maximum.
+    pub wait_total: u64,
+    pub wait_mean: f64,
+    pub wait_max: u64,
+    /// Release latency added: `barrier.release_latency` once per barrier
+    /// instance, WG collective and WG release at the grid barrier
+    /// (`release_latency * (executed + sync_releases)`).
+    pub release_latency_cycles: u64,
+    /// Releases of the other synchronization points: WG collectives and WGs
+    /// leaving the grid barrier (`wg_collectives` + WGs x `grid_syncs`).
+    pub sync_releases: u64,
+    /// Instances that carried a global memory fence, and the cycles they
+    /// waited after the last arrival for its memory operations to complete.
+    pub fenced: u64,
+    pub fence_drain_cycles: u64,
+    /// SG-cycles spent waiting at barriers, WG collectives and the grid
+    /// barrier: for every waiting SG, the cycles from the one after its
+    /// arrival to the one before it resumes.
+    pub sg_wait_cycles: u64,
+    /// `sg_wait_cycles` by the SG's index in its WG (thread index under
+    /// mimd), summed over WGs: early SGs wait longest.
+    pub wait_by_sg: Vec<u64>,
+    /// Issue slots charged to `barrier` by the index in its WG of the SG
+    /// they were attributed to (the first barrier-waiting SG in the
+    /// scheduler's order); sums to `stalls.barrier`.
+    pub slots_by_sg: Vec<u64>,
+    /// The same per barrier id, for the ids that completed an instance.
+    pub by_id: Vec<BarrierIdStats>,
+}
+
+/// Instances and arrival skew of one barrier id (see [`BarrierStats`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarrierIdStats {
+    pub id: u8,
+    pub executed: u64,
+    pub wait_total: u64,
+    pub wait_max: u64,
+}
+
+/// An SG that waits at a WG barrier, from `LaunchRun::barrier_waits`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarrierWait {
+    /// Its CU, SG slot on the CU, WG slot on the CU and index in its WG.
+    pub cu: u32,
+    pub sg_slot: u32,
+    pub wg_slot: u32,
+    pub sg_in_wg: u32,
+    /// Barrier id (0 to 15; 16 for a WG collective, 17 for the grid
+    /// barrier) and the PC of the instruction.
+    pub id: u8,
+    pub pc: u32,
+    /// Cycle it arrived.
+    pub since: u64,
+    /// `None` while the barrier waits for arrivals; once it completed, the
+    /// cycle the SG resumes (after the fence drain and release latency).
+    pub release_at: Option<u64>,
+    /// SGs that arrived so far and SGs the barrier waits for (both 0 once
+    /// it completed; for the grid barrier, the SGs of the WG).
+    pub arrived: u32,
+    pub need: u32,
 }
 
 impl LaunchStats {
@@ -338,6 +436,13 @@ impl LaunchStats {
             s.push_str(&format!(
                 "L2 write-back at end: {} lines in {} cycles (not in the cycle count)\n",
                 self.l2_flush_lines, self.l2_flush_cycles
+            ));
+        }
+        let b = &self.barrier;
+        if b.executed > 0 {
+            s.push_str(&format!(
+                "barriers {}  arrival skew mean {:.1} max {}  SG wait {} cycles  release latency {}  fence drain {}\n",
+                b.executed, b.wait_mean, b.wait_max, b.sg_wait_cycles, b.release_latency_cycles, b.fence_drain_cycles
             ));
         }
         s.push_str("issue slots:");

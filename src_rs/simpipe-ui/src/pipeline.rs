@@ -445,8 +445,21 @@ fn filter_chip(ui: &mut egui::Ui, label: &str, dot: Option<Color32>, on: bool) -
 }
 
 impl PipelineView {
-    pub fn toolbar(&mut self, ui: &mut egui::Ui, n: usize, on_export: &mut bool) {
-        ui.horizontal(|ui| {
+    /// The toolbar, the filter row and the legend, one below the other;
+    /// `lead` adds controls at the start of the toolbar's row.
+    pub fn toolbar(&mut self, ui: &mut egui::Ui, n: usize, on_export: &mut bool, lead: &mut dyn FnMut(&mut egui::Ui)) {
+        // Narrow windows (or a large interface scale): the controls wrap
+        // onto a second row instead of running off the edge.
+        let narrow = ui.available_width() < 900.0;
+        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+            if narrow {
+                ui.horizontal_wrapped(|ui| add(ui));
+            } else {
+                ui.horizontal(|ui| add(ui));
+            }
+        };
+        row(ui, &mut |ui: &mut egui::Ui| {
+            lead(ui);
             if self.filter.is_active() {
                 ui.label(theme::caption(&format!(
                     "{} of {} micro-ops match",
@@ -493,14 +506,19 @@ impl PipelineView {
             )
             .on_hover_text("Pixels per cycle (Ctrl + wheel over the diagram)");
             ui.checkbox(&mut self.show_squashed, theme::dim("Squashed"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button(ui, Some(Icon::Export), "Export Kanata", Kind::Secondary)
+            let export = |ui: &mut egui::Ui| {
+                widgets::button(ui, Some(Icon::Export), "Export Kanata", Kind::Secondary)
                     .on_hover_text("Save this window as a Kanata log for the Konata viewer")
                     .clicked()
-                {
-                    *on_export = true;
-                }
-            });
+            };
+            let clicked = if narrow {
+                export(ui)
+            } else {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), export).inner
+            };
+            if clicked {
+                *on_export = true;
+            }
         });
         ui.add_space(6.0);
         self.filter_bar(ui);

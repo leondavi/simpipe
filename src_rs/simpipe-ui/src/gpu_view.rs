@@ -25,7 +25,7 @@ pub enum Tok {
     Plain,
 }
 
-fn tok_color(t: Tok) -> Color32 {
+pub(crate) fn tok_color(t: Tok) -> Color32 {
     match t {
         Tok::Comment => Color32::from_rgb(0x8B, 0x9A, 0x86),
         Tok::Directive => Color32::from_rgb(0xD7, 0x9C, 0xE8),
@@ -204,12 +204,26 @@ impl App {
                 }
             });
             ui.vertical(|ui| {
-                ui.label(theme::caption("Assembled listing with automatic reconvergence points"));
+                ui.horizontal(|ui| {
+                    ui.label(theme::caption("Assembled listing with automatic reconvergence points"));
+                    if let Some(pc) = self.gpu_cores.listing_pc {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if widgets::icon_button(ui, Icon::Close, "Clear the highlight").clicked() {
+                                self.gpu_cores.listing_pc = None;
+                            }
+                            ui.label(
+                                RichText::new(format!("PC {pc} from the Cores tab")).size(11.5).color(theme::ACCENT),
+                            );
+                        });
+                    }
+                });
                 theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                    let at = self.cores_pc_counts();
+                    let (focus, scroll) = (self.gpu_cores.listing_pc, &mut self.gpu_cores.listing_scroll);
                     egui::ScrollArea::vertical().id_salt("kernel_listing").auto_shrink([false, false]).show(ui, |ui| {
                         match &self.kernel {
                             Ok(k) => {
-                                ui.label(highlight(&k.disasm()));
+                                crate::gpu_cores::kernel_listing(ui, k, focus, scroll, &at);
                             }
                             Err(_) => {
                                 ui.label(theme::hint("Fix the error to see the listing."));
@@ -375,7 +389,7 @@ impl App {
                         ui,
                         &mut v["its"]["yield_backedges"],
                         "Yield after back-edges",
-                        "Waiting threads are released when the running threads of their SG take this many backward branches (forward progress for spin locks).",
+                        "Waiting threads are released when the running threads of their SG take this many backward branches with no thread arriving at the barrier in between (forward progress for spin locks).",
                         1 << 20,
                     );
                 });
@@ -437,9 +451,10 @@ impl App {
             });
             return;
         };
+        // Shared, so the copy is cheap.
         let s = r.stats.clone();
+        let mimd = s.exec_model == "mimd";
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let mimd = s.exec_model == "mimd";
             ui.label(theme::dim(format!(
                 "Kernel {}  ·  {} model  ·  grid {:?}  ·  WG {:?}  ·  {} {} per WG  ·  {} registers per thread",
                 s.kernel,
@@ -466,7 +481,7 @@ impl App {
                     Kpi::new("Achieved occupancy", format!("{:.0}%", s.achieved_occupancy * 100.0)).hint(format!(
                         "Theoretical {:.0}%, limited by {}",
                         s.theoretical_occupancy * 100.0,
-                        limiter_label(&s.occupancy_limiter)
+                        limiter_label(&s.occupancy_limiter, mimd)
                     )),
                     if mimd {
                         Kpi::new("Core utilization", format!("{:.0}%", s.issue_utilization * 100.0))
@@ -522,9 +537,9 @@ impl App {
                         gauge(ui, "L1 hit rate", s.l1_hit_rate, theme::SERIES[4]);
                         gauge(ui, "L2 hit rate", s.l2_hit_rate, theme::SERIES[6]);
                         ui.label(theme::hint(format!(
-                            "Limited by {}  ·  {} WGs per CU",
-                            limiter_label(&s.occupancy_limiter),
-                            s.blocks_per_sm
+                            "Limited by {}  ·  {}",
+                            limiter_label(&s.occupancy_limiter, mimd),
+                            wgs_per_cu(s.blocks_per_sm)
                         )));
                         if s.l1_hit_rate == 0.0 {
                             ui.label(theme::hint("L1 hit rate 0%: this kernel has no data reuse in L1."));
@@ -546,6 +561,13 @@ impl App {
                         items.sort_by(|a, b| b.1.total_cmp(&a.1));
                         bar_list(ui, &items, None, &|v| fmt_count(v as u64));
                     });
+                    if s.barrier.executed > 0 {
+                        ui.add_space(12.0);
+                        theme::card_frame().show(ui, |ui| {
+                            ui.set_width(colw - 30.0);
+                            barrier_panel(ui, &s);
+                        });
+                    }
                 });
                 ui.vertical(|ui| {
                     ui.set_width(colw);
@@ -558,21 +580,52 @@ impl App {
                             let mut warps: BTreeMap<u64, f64> = BTreeMap::new();
                             let mut issued: BTreeMap<u64, f64> = BTreeMap::new();
                             let mut mem: BTreeMap<u64, f64> = BTreeMap::new();
+                            let mut at_bar: BTreeMap<u64, f64> = BTreeMap::new();
                             for t in &s.timeline {
                                 *warps.entry(t.cycle).or_default() += t.active_warps;
                                 *issued.entry(t.cycle).or_default() += t.issued as f64;
                                 *mem.entry(t.cycle).or_default() += t.stalls.memory as f64;
+                                *at_bar.entry(t.cycle).or_default() += t.barrier_warps;
                             }
-                            let to_pts =
-                                |m: &BTreeMap<u64, f64>| m.iter().map(|(&c, &v)| [c as f64, v]).collect::<Vec<_>>();
-                            for (name, m, c) in [
-                                ("Active SGs", &warps, theme::SERIES[0]),
+                            if at_bar.values().all(|&v| v == 0.0) {
+                                at_bar.clear();
+                            }
+                            // Long launches: about PLOT_POINTS points per plot.
+                            let to_pts = |m: &BTreeMap<u64, f64>| {
+                                let pts: Vec<[f64; 2]> = m.iter().map(|(&c, &v)| [c as f64, v]).collect();
+                                widgets::decimate(&pts, widgets::PLOT_POINTS)
+                            };
+                            // Under MIMD every lane is a thread of its own: the SG slots are thread groups.
+                            let (resident, waiting) = if mimd {
+                                ("Resident thread groups", "Thread groups waiting at barriers")
+                            } else {
+                                ("Active SGs", "SGs waiting at barriers")
+                            };
+                            let plots: Vec<(&str, &BTreeMap<u64, f64>, Color32)> = [
+                                (resident, &warps, theme::SERIES[0]),
                                 ("Issued per interval", &issued, theme::SERIES[2]),
                                 ("Memory stalls per interval", &mem, theme::SERIES[1]),
-                            ] {
+                                (waiting, &at_bar, theme::SERIES[5]),
+                            ]
+                            .into_iter()
+                            .filter(|p| !p.1.is_empty())
+                            .collect();
+                            let last = plots.len().saturating_sub(1);
+                            for (k, (name, m, c)) in plots.into_iter().enumerate() {
+                                let pts = to_pts(m);
                                 ui.label(theme::caption(name));
-                                crate::views::time_plot(&format!("gpu_{name}"), 80.0).show(ui, |p| {
-                                    p.line(Line::new(name, to_pts(m)).color(c).width(1.5));
+                                let mut plot = crate::views::time_plot(
+                                    &format!("gpu_{name}"),
+                                    if k == last { 96.0 } else { 80.0 },
+                                )
+                                .include_y(widgets::plot_top(&pts))
+                                .y_axis_formatter(|m, _| widgets::fmt_axis_fine(m.value));
+                                // The bottom plot carries the shared time axis's title.
+                                if k == last {
+                                    plot = plot.x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3));
+                                }
+                                plot.show(ui, |p| {
+                                    p.line(Line::new(name, pts).color(c).width(1.5));
                                 });
                             }
                         }
@@ -751,12 +804,24 @@ impl App {
 
 /// Extract "line N" from an assembler error message.
 /// Display name of an occupancy limiter reported by the simulator.
-pub(crate) fn limiter_label(lim: &str) -> &str {
+/// The occupancy limiter in the UI's words; under MIMD the SG slots hold
+/// one thread each.
+pub(crate) fn limiter_label(lim: &str, mimd: bool) -> &str {
     match lim {
+        "warps" | "SGs" if mimd => "thread slots",
         "warps" => "SGs",
         "blocks" => "WGs",
         "shared_memory" => "local memory",
         other => other,
+    }
+}
+
+/// "1 WG per CU", "4 WGs per CU".
+pub(crate) fn wgs_per_cu(n: u32) -> String {
+    if n == 1 {
+        "1 WG per CU".to_string()
+    } else {
+        format!("{n} WGs per CU")
     }
 }
 
@@ -840,6 +905,54 @@ fn exec_model_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
     }
 }
 
+/// Work-group barrier timing: instances, arrival skew, the SG-cycles spent
+/// waiting (by SG index in the WG), release latency and fence drain.
+fn barrier_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
+    let b = &s.barrier;
+    section_help(
+        ui,
+        "Work-group barriers",
+        "How long SGs wait at bar.sync. The arrival skew is the time from the first to the last SG of a barrier \
+         instance (load imbalance inside a WG); the waiting SGs then resume after barrier.release_latency and, \
+         for a barrier with a fence (bar.sync.dev), once the WG's outstanding global memory operations are done. WG collectives and grid.sync count in the SG wait.",
+    );
+    let mut pills = vec![
+        ("instances", fmt_count(b.executed)),
+        ("arrival skew", format!("{:.1} avg / {} max", b.wait_mean, fmt_count(b.wait_max))),
+        ("SG wait", format!("{} cyc", fmt_count(b.sg_wait_cycles))),
+    ];
+    if b.release_latency_cycles > 0 {
+        pills.push(("release latency", format!("{} cyc", fmt_count(b.release_latency_cycles))));
+    }
+    if b.fenced > 0 {
+        pills.push(("fence drain", format!("{} cyc", fmt_count(b.fence_drain_cycles))));
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (c, v) in &pills {
+            widgets::stat_pill(ui, c, v, theme::TEXT);
+        }
+    });
+    if b.wait_by_sg.iter().any(|&w| w > 0) {
+        ui.add_space(8.0);
+        let who = if s.exec_model == "mimd" { "thread" } else { "SG" };
+        ui.label(theme::caption(&format!("Wait by {who} index in the WG (cycles, all WGs)")));
+        const SHOWN: usize = 64;
+        let items: Vec<(String, f64, Color32)> = b
+            .wait_by_sg
+            .iter()
+            .take(SHOWN)
+            .enumerate()
+            .map(|(i, &w)| (format!("{who} {i}"), w as f64, theme::SERIES[5]))
+            .collect();
+        egui::ScrollArea::vertical().id_salt("bar_wait").max_height(180.0).show(ui, |ui| {
+            bar_list(ui, &items, None, &|v| fmt_count(v as u64));
+        });
+        if b.wait_by_sg.len() > SHOWN {
+            ui.label(theme::hint(format!("First {SHOWN} of {} {who}s", b.wait_by_sg.len())));
+        }
+    }
+}
+
 /// Bars of the lane-activity histogram (index = active lanes).
 fn lane_histogram(ui: &mut egui::Ui, hist: &[u64]) {
     let w = ui.available_width();
@@ -890,6 +1003,15 @@ fn gpu_quick_check(src: &str) -> Result<simpipe_core::gpu::Kernel, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupancy_wording() {
+        assert_eq!(wgs_per_cu(1), "1 WG per CU");
+        assert_eq!(wgs_per_cu(4), "4 WGs per CU");
+        assert_eq!(limiter_label("SGs", false), "SGs");
+        assert_eq!(limiter_label("SGs", true), "thread slots", "MIMD has no SGs to run out of");
+        assert_eq!(limiter_label("local memory", true), "local memory");
+    }
 
     #[test]
     fn highlighter_classifies_tokens() {

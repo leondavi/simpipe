@@ -44,8 +44,12 @@ pub(super) struct Relaxed {
     /// Pending stores applied early (before an atomic of their CU); skipped
     /// when they reach the front of the queue.
     early: FastMap<u64, ()>,
-    /// Per CU: the data each of its L1 lines was filled with.
+    /// Per CU: the data each of its L1 lines was filled with. Copies of
+    /// lines the L1 evicted are dropped once there are twice as many copies
+    /// as L1 lines (see `trim`).
     copies: Vec<FastMap<u64, Vec<u8>>>,
+    /// L1 lines per CU.
+    l1_lines: usize,
     seq: u64,
     /// Loaded elements whose value differed from global memory.
     pub(super) stale_loads: u64,
@@ -57,6 +61,7 @@ impl Relaxed {
         Relaxed {
             on: cfg.memory_model == MemoryModel::Relaxed,
             line: cfg.l1.line_bytes.max(4) as u64,
+            l1_lines: (cfg.l1.size_kb as usize * 1024 / cfg.l1.line_bytes.max(4) as usize).max(1),
             own: vec![FastMap::default(); n],
             copies: vec![FastMap::default(); n],
             ..Default::default()
@@ -136,6 +141,19 @@ impl Relaxed {
         let line = a / self.line * self.line;
         let mut data = vec![0u8; self.line as usize];
         gmem.read_bytes(line, &mut data);
+        // The CU's own stores still in flight are part of what it sees (its
+        // L1 is written through), oldest first.
+        for w in (line..line + self.line).step_by(4) {
+            if let Some(v) = self.own[cu].get(&w) {
+                for p in v {
+                    for i in 0..4u64 {
+                        if p.mask & (1 << i) != 0 {
+                            data[(w - line + i) as usize] = (p.value >> (8 * i)) as u8;
+                        }
+                    }
+                }
+            }
+        }
         self.copies[cu].insert(line, data);
     }
 
@@ -150,6 +168,24 @@ impl Relaxed {
             }
         }
         self.copies[cu].remove(&(a / self.line * self.line));
+    }
+
+    /// Drop CU `cu`'s copies of the lines its L1 no longer holds
+    /// (`resident(line)` false), once they outnumber its L1 lines twice. A
+    /// later load of such a line misses and fills it again, which replaces
+    /// the copy, so dropping it changes nothing. Called before the CU's
+    /// memory instructions of a cycle access the L1.
+    pub(super) fn trim(&mut self, cu: usize, resident: impl Fn(u64) -> bool) {
+        let c = &mut self.copies[cu];
+        if c.len() > 2 * self.l1_lines {
+            c.retain(|&line, _| resident(line));
+        }
+    }
+
+    /// Copies of L1 lines CU `cu` holds.
+    #[cfg(test)]
+    pub(super) fn copies_held(&self, cu: usize) -> usize {
+        self.copies[cu].len()
     }
 
     /// A fence or acquire on CU `cu`: its L1 copies are invalidated.
@@ -201,5 +237,44 @@ impl Engine<'_> {
         let end = if self.drain_at_end { self.ms.dram.drain_writes(t) } else { t };
         self.stats.l2_flush_lines = lines;
         self.stats.l2_flush_cycles = end - t;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{preset, Gpu};
+    use super::*;
+
+    /// A streaming kernel under the relaxed model: each CU keeps copies of
+    /// at most about twice its L1's lines (not of every line it ever
+    /// filled), and the results are those of a run with all copies kept
+    /// (the dropped ones were of evicted lines, never read again).
+    #[test]
+    fn relaxed_l1_copies_stay_bounded() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gpu/vector_add.simt"));
+        let k = Gpu::assemble(src).unwrap();
+        let n = 1u32 << 16;
+        let mut cfg = preset("edu-small").unwrap();
+        cfg.memory_model = MemoryModel::Relaxed;
+        let mut g = Gpu::new(cfg.clone()).unwrap();
+        let (a, b, c) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+        let data: Vec<u32> = (0..n).map(|i| (i as f32).to_bits()).collect();
+        g.write_u32s(a, &data);
+        g.write_u32s(b, &data);
+        let params = [a as u32, b as u32, c as u32, n];
+        let e = Engine::new(&cfg, &k, &params, [n / 256, 1, 1], [256, 1, 1], &mut g.mem, &g.allocations).unwrap();
+        let mut run = e.start();
+        let mut most = 0;
+        while !run.advance(run.cycle() + 500, false).unwrap() {
+            most = (0..cfg.num_sms as usize).map(|cu| run.eng.mm.copies_held(cu)).max().unwrap().max(most);
+        }
+        let lines = run.eng.mm.l1_lines;
+        let filled = 3 * 4 * n as usize / cfg.l1.line_bytes as usize / cfg.num_sms as usize;
+        assert!(filled > 4 * lines, "the test must stream through more than the L1s hold");
+        assert!(most <= 2 * lines + 64, "{most} copies held for {lines} L1 lines");
+        let (st, _) = run.finish().unwrap();
+        assert_eq!(st.stale_loads, 0);
+        let out = g.read_u32s(c, n as usize);
+        assert!(out.iter().enumerate().all(|(i, &v)| f32::from_bits(v) == 2.0 * i as f32));
     }
 }

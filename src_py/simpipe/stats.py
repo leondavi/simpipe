@@ -81,7 +81,10 @@ class Stats(_EnergyMixin, Record):
     details incl. ``topdown``, ``bpred``, ``stalls``), ``caches``, ``dram``,
     ``samples`` (time series), ``profile`` (hot PCs) and ``energy`` (total
     energy, average power, energy per instruction, EDP and a per-component
-    breakdown from the first-order energy model).
+    breakdown from the first-order energy model). Multithreaded runs add
+    ``threading``, ``coherence``, ``noc`` and ``roi`` (the region of
+    interest); :meth:`threads_table`, :meth:`cores_table`,
+    :meth:`coherence_summary` and :meth:`noc_summary` tabulate them.
     """
 
     @classmethod
@@ -122,6 +125,54 @@ class Stats(_EnergyMixin, Record):
         if not found:
             return None
         return miss / acc if acc else 0.0
+
+    # ------------------------------------------------------- threading
+    @property
+    def threading(self) -> Optional[Record]:
+        """Threads and scheduling of a multithreaded run (``--multithreaded``),
+        ``None`` otherwise: ``contexts``, ``cores``, ``quantum``,
+        ``placement``, ``cycles``, ``threads_created``, ``context_switches``,
+        ``preemptions``, ``migrations``, ``futex_waits``, ``futex_wakeups``,
+        ``futex_timeouts``, ``sleeps``, ``os_cycles``,
+        ``reservation_breaks``, ``context_insts``, ``context_stats`` (one
+        record per hardware context) and ``threads`` (see :meth:`threads`)."""
+        return self.get("threading")
+
+    def threads(self) -> List[Record]:
+        """Per-thread statistics of a multithreaded run (empty otherwise), in
+        creation order. Each record has ``tid``, ``insts``, ``dispatches``,
+        ``migrations``, ``preemptions``, ``yields``, ``futex_waits``,
+        ``futex_timeouts``, ``futex_wait_cycles``, ``sleeps``, ``time``
+        (cycles ``running``, ``ready``, ``preempted``, ``futex``, ``join``,
+        ``sleep`` and ``os``), ``created_cycle``, ``exit_cycle``,
+        ``context_cycles`` (cycles on each hardware context), ``history``
+        (its last runs: ``ctx``, ``start``, ``end``), ``affinity`` and
+        ``exit_code``.
+
+        >>> [(t.tid, t.insts, t.time.running) for t in st.threads()]  # doctest: +SKIP
+        [(1000, 8588, 212856), (1001, 262519, 190211)]
+        """
+        t = self.threading
+        return list(t["threads"]) if t else []
+
+    def thread(self, tid: int) -> Optional[Record]:
+        """Statistics of the thread with Linux thread id ``tid`` (the main
+        thread is 1000, the threads it creates 1001, 1002, ...), or ``None``."""
+        for t in self.threads():
+            if t["tid"] == tid:
+                return t
+        return None
+
+    def thread_time_shares(self, tid: int) -> Dict[str, float]:
+        """Fractions of a thread's lifetime spent ``running``, ``ready``,
+        ``preempted`` and blocked on a ``futex``, in ``join`` or asleep
+        (``sleep``); they sum to 1. Empty if there is no such thread."""
+        t = self.thread(tid)
+        if t is None:
+            return {}
+        keys = ("running", "ready", "preempted", "futex", "join", "sleep")
+        life = sum(t["time"][k] for k in keys)
+        return {k: (t["time"][k] / life if life else 0.0) for k in keys}
 
     def branch_mpki(self) -> float:
         """Branch mispredictions per 1000 instructions over all cores."""
@@ -186,6 +237,41 @@ class Stats(_EnergyMixin, Record):
             parts.append(f"{e['avg_power_w']:.2f} W, {e['energy_per_inst_nj']:.3f} nJ/inst")
         return ", ".join(parts)
 
+    # ------------------------------------------------------------ multicore
+    def threads_table(self, frame: bool = False) -> Any:
+        """One row per software thread of a multithreaded run (instructions,
+        share, dispatches, migrations, futex waits and any per-thread field
+        the engine records); see :func:`simpipe.multicore.threads_table`.
+        ``frame=True`` returns a pandas DataFrame."""
+        from .multicore import threads_table
+
+        return threads_table(self, frame)
+
+    def cores_table(self, frame: bool = False) -> Any:
+        """One row per core (IPC, instructions, share, private-cache miss
+        rates, coherence misses, per-context instructions); see
+        :func:`simpipe.multicore.cores_table`. ``frame=True`` returns a
+        pandas DataFrame."""
+        from .multicore import cores_table
+
+        return cores_table(self, frame)
+
+    def coherence_summary(self) -> Optional[Record]:
+        """Coherence counters with per-1000-instruction rates and the
+        false-sharing lines, or ``None`` without coherence; see
+        :func:`simpipe.multicore.coherence_summary`."""
+        from .multicore import coherence_summary
+
+        return coherence_summary(self)
+
+    def noc_summary(self, top: int = 4) -> Optional[Record]:
+        """Interconnect counters with per-message averages, link
+        utilization and the ``top`` busiest links, or ``None`` without an
+        interconnect; see :func:`simpipe.multicore.noc_summary`."""
+        from .multicore import noc_summary
+
+        return noc_summary(self, top)
+
     def to_pandas_samples(self):
         """Time-series samples as a pandas DataFrame (requires pandas)."""
         import pandas as pd
@@ -240,6 +326,54 @@ class Stats(_EnergyMixin, Record):
         return _html_box(parts)
 
 
+class Cores(Record):
+    """A snapshot of every core and thread (:meth:`Simulator.cores`).
+
+    Fields: ``cycle``, ``isa``, ``model`` (``ooo`` or ``inorder``),
+    ``multithreaded``, ``done``, ``cores`` and, for a multithreaded process,
+    ``process`` (its ``threads``, ready queue, scheduler and coherence
+    totals). Each core has ``ipc`` and ``ipc_recent``, ``occupancy`` (name,
+    used, capacity), ``window`` (the oldest in-flight instructions with
+    their ``state`` and ``why``), ``stall`` (``kind``, ``level``,
+    ``detail``), ``branch_mpki``, ``caches``, ``history`` and ``contexts``:
+    its hardware threads with ``state``, ``pc`` (next to execute),
+    ``commit_pc`` (oldest in flight), ``insts`` and ``recent_pcs``.
+    """
+
+    @classmethod
+    def from_json(cls, text: str) -> "Cores":
+        """A snapshot from the engine's JSON."""
+        return cls(Record.wrap(json.loads(text)))
+
+    def core(self, k: int) -> Record:
+        """Core ``k``."""
+        return self["cores"][k]
+
+    def contexts(self) -> List[Record]:
+        """Every hardware thread context, in core order (each with its
+        ``core`` number added)."""
+        out = []
+        for c in self["cores"]:
+            for h in c["contexts"]:
+                r = Record(h)
+                r["core"] = c["core"]
+                out.append(r)
+        return out
+
+    @property
+    def threads(self) -> List[Record]:
+        """The software threads of a multithreaded process (empty otherwise)."""
+        p = self.get("process")
+        return list(p["threads"]) if p else []
+
+    def by_state(self, state: str) -> List[Record]:
+        """Software threads (multithreaded runs) or hardware contexts in
+        ``state`` (``running``, ``ready``, ``blocked``, ``sleeping``,
+        ``exited`` or ``idle``)."""
+        pool = self.threads if self.get("process") else self.contexts()
+        return [t for t in pool if t["state"] == state]
+
+
 class GpuStats(_EnergyMixin, Record):
     """Results of a GPU kernel launch.
 
@@ -256,6 +390,15 @@ class GpuStats(_EnergyMixin, Record):
 
     ``energy`` holds the launch's energy estimate; its energy per
     instruction is per SG instruction.
+
+    ``barrier`` holds the work-group barrier timing: ``executed``,
+    ``sync_arrivals`` and ``arrive_arrivals``, the arrival skew
+    (``wait_mean``, ``wait_max``, ``wait_total``: cycles from the first to
+    the last arrival of an instance), ``release_latency_cycles``,
+    ``fenced`` and ``fence_drain_cycles``, ``sg_wait_cycles`` with
+    ``wait_by_sg`` (by SG index in the WG), ``slots_by_sg`` (barrier issue
+    slots by SG index) and ``by_id``. Timeline samples carry
+    ``barrier_warps``, the average SGs waiting at a barrier.
     """
 
     @classmethod
@@ -286,6 +429,15 @@ class GpuStats(_EnergyMixin, Record):
             rows.append({"line": r["line"], "text": r["text"], "slots": r["slots"], "execs": r["execs"],
                          "scoreboard": st["scoreboard"], "memory": st["memory"], "pipeline": st["pipeline"],
                          "barrier": st["barrier"], "sectors": r["sectors"]})
+        return table(rows, cols)
+
+    def barrier_table(self) -> str:
+        """Plain-text table of the barrier instructions: executions, the
+        issue slots charged to them and the SG-cycles spent waiting there."""
+        cols = ["line", "text", "execs", "slots", "sg_wait"]
+        rows = [{"line": p["line"], "text": p["text"], "execs": p["execs"], "slots": p["stalls"]["barrier"],
+                 "sg_wait": p.get("barrier_wait", 0)}
+                for p in self.get("pc_profile", []) if p["text"].startswith("bar.") and p["execs"]]
         return table(rows, cols)
 
     def bound(self) -> str:

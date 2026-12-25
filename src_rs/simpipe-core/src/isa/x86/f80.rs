@@ -701,6 +701,37 @@ pub fn from_f32(bits: u32, env: &mut Env) -> F80 {
     widen(sign, e, frac, 23, 127, 0xff, env)
 }
 
+/// A binary32 memory operand of an arithmetic or compare instruction
+/// (`fadd m32`, `fcom m32`, ...), widened exactly; `other` is ST(0).
+pub fn operand_f32(bits: u32, other: F80, env: &mut Env) -> F80 {
+    let (e, frac) = (((bits >> 23) & 0xff) as i32, (bits & ((1u32 << 23) - 1)) as u64);
+    operand(bits >> 31 != 0, e, frac, 23, 127, 0xff, other, env)
+}
+
+/// A binary64 memory operand of an arithmetic or compare instruction.
+pub fn operand_f64(bits: u64, other: F80, env: &mut Env) -> F80 {
+    let (e, frac) = (((bits >> 52) & 0x7ff) as i32, bits & ((1u64 << 52) - 1));
+    operand(bits >> 63 != 0, e, frac, 52, 1023, 0x7ff, other, env)
+}
+
+/// Unlike a load, an operand is not converted on its own: a signalling NaN
+/// stays signalling, so that the operation's NaN rules apply to it (a QNaN
+/// in ST(0) wins over it, and IE is raised by the operation), and a
+/// denormal raises DE only when ST(0) is not a NaN, since a NaN operand
+/// takes priority over the denormal-operand exception.
+#[allow(clippy::too_many_arguments)]
+fn operand(sign: bool, e: i32, frac: u64, fbits: u32, bias: i32, emask: i32, other: F80, env: &mut Env) -> F80 {
+    if e == emask && frac != 0 {
+        return F80::new(sign, 0x7fff, INT_BIT | (frac << (63 - fbits)));
+    }
+    let de = env.flags & DE;
+    let x = widen(sign, e, frac, fbits, bias, emask, env);
+    if matches!(other.class(), Class::QNan | Class::SNan | Class::Unsupported) {
+        env.flags = (env.flags & !DE) | de;
+    }
+    x
+}
+
 fn widen(sign: bool, e: i32, frac: u64, fbits: u32, bias: i32, emask: i32, env: &mut Env) -> F80 {
     if e == emask {
         if frac == 0 {

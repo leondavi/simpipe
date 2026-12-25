@@ -384,7 +384,9 @@ impl RiscvFrontend {
         if dregs * m.nf > 8 || !(m.vd as u32).is_multiple_of(dregs) || m.vd as u32 + dregs * m.nf > 32 {
             return Err(illegal());
         }
-        if !m.vm && m.vd == 0 {
+        // A masked destination may not overlap v0 (RVV 5.3); a store's vs3
+        // is a source, so a masked store of v0 is legal.
+        if !store && !m.vm && m.vd == 0 {
             return Err(illegal());
         }
         let (ieew, iemul) = if indexed {

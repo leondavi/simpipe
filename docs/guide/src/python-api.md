@@ -28,13 +28,14 @@ print(sp.table(rows, ["ooo.rob_size", "ipc"]))
 dev = sp.gpu.Device("edu-small")
 ```
 
-Modules: `simpipe.config`, `simpipe.sim`, `simpipe.sweep`, `simpipe.gpu`, `simpipe.stats`, `simpipe.legacy`, `simpipe.simpoint` (checkpoints and SimPoint).
+Modules: `simpipe.config`, `simpipe.sim`, `simpipe.sweep`, `simpipe.gpu`, `simpipe.stats`, `simpipe.legacy`, `simpipe.simpoint` (checkpoints and SimPoint), `simpipe.multicore` (per-thread and per-core tables, core-count scaling).
 
 The names below can be used directly as `simpipe.<name>`:
 
 | Name | Defined in |
 |---|---|
 | [`Config`](#simpipe-config-config) | `simpipe.config` |
+| [`Cores`](#simpipe-stats-cores) | `simpipe.stats` |
 | [`GpuConfig`](#simpipe-config-gpuconfig) | `simpipe.config` |
 | [`GpuStats`](#simpipe-stats-gpustats) | `simpipe.stats` |
 | [`Program`](#simpipe-sim-program) | `simpipe.sim` |
@@ -53,11 +54,13 @@ The names below can be used directly as `simpipe.<name>`:
 | [`gpu_presets`](#simpipe-config-gpu_presets) | `simpipe.config` |
 | [`grid`](#simpipe-sweep-grid) | `simpipe.sweep` |
 | [`legacy`](#simpipe-legacy) | module `simpipe.legacy` |
+| [`multicore`](#simpipe-multicore) | module `simpipe.multicore` |
 | [`presets`](#simpipe-config-presets) | `simpipe.config` |
 | [`run`](#simpipe-sim-run) | `simpipe.sim` |
 | [`run_simpoints`](#simpipe-simpoint-run_simpoints) | `simpipe.simpoint` |
 | [`run_trace`](#simpipe-sim-run_trace) | `simpipe.sim` |
 | [`sweep`](#simpipe-sweep-sweep) | `simpipe.sweep` |
+| [`sweep_cores`](#simpipe-multicore-sweep_cores) | `simpipe.multicore` |
 | [`table`](#simpipe-stats-table) | `simpipe.stats` |
 | [`to_dataframe`](#simpipe-stats-to_dataframe) | `simpipe.stats` |
 
@@ -377,6 +380,8 @@ run() -> Stats
 
 Run to completion (or a stop condition) and return statistics.
 
+Ctrl-C interrupts the run with `KeyboardInterrupt`; calling `run` again continues where it stopped, with the same results as an uninterrupted run.
+
 #### `Simulator.run_with()` {#simpipe-sim-simulator-run_with}
 
 ```python
@@ -461,7 +466,7 @@ Instructions committed so far, over all hardware threads.
 output: str  # read-only
 ```
 
-Program stdout/stderr (thread 0).
+Program stdout/stderr (thread 0). Output longer than 24 MiB keeps its first 8 MiB and at least its last 8 MiB, with a note of how many bytes were left out between them.
 
 #### `Simulator.report()` {#simpipe-sim-simulator-report}
 
@@ -477,7 +482,7 @@ The human-readable report of the statistics so far.
 regs(core: int = 0, thread: int = 0) -> Dict[str, int]
 ```
 
-Architectural registers of a hardware thread, by name.
+Architectural registers of a hardware thread, by name (`ValueError` if the core or thread does not exist).
 
 #### `Simulator.pc()` {#simpipe-sim-simulator-pc}
 
@@ -486,6 +491,22 @@ pc(core: int = 0, thread: int = 0) -> int
 ```
 
 Current PC of a hardware thread.
+
+#### `Simulator.thread_snapshot()` {#simpipe-sim-simulator-thread_snapshot}
+
+```python
+thread_snapshot() -> Record
+```
+
+Every hardware context and software thread right now: a record with `cycle`, `multithreaded`, `contexts` and `threads`.
+
+Each context has `ctx`, `core`, `hw_thread`, `tid` (the thread on it, `None` while idle), `pc`, `os_busy_until`, `insts` and `slice_insts`. Each thread has `tid`, `state` (`running`, `ready`, `blocked` or `exited`), `ctx`, `last_ctx`, `pc`, `insts`, `blocked` (`futex`, `join` or `sleep`), `futex` (the word it waits on), `wake_at` (the cycle a timed wait or sleep ends) and `affinity` (the contexts it may use). Context `k` is hardware thread `k // cores` of core `k % cores`. Without `sim.multithreaded` every context runs its own copy of the program and is listed as one thread whose `tid` is the context number. Calling it between `step` calls changes nothing.
+
+```python
+>>> snap = sim.thread_snapshot()                          # doctest: +SKIP
+>>> [(t.tid, t.state, t.blocked) for t in snap.threads]  # doctest: +SKIP
+[(1000, 'blocked', 'join'), (1001, 'running', None)]
+```
 
 #### `Simulator.disasm()` {#simpipe-sim-simulator-disasm}
 
@@ -525,7 +546,7 @@ An address from an integer or `"symbol"` / `"symbol+offset"` (the offset in deci
 read_mem(addr: Address, size: int, core: int = 0, thread: int = 0) -> bytes
 ```
 
-Read `size` bytes of guest memory at `addr` (an address or a symbol). Costs no simulated time and changes nothing; memory never written reads as zero. The memory is the functional state, which may run ahead of commit by the instructions in flight.
+Read `size` bytes of guest memory at `addr` (an address or a symbol). Costs no simulated time and changes nothing; memory never written reads as zero. The memory is the functional state, which may run ahead of commit by the instructions in flight. One call reads at most 1 GiB; a range past the end of the address space, or a core or thread that does not exist, raises `ValueError`.
 
 #### `Simulator.write_mem()` {#simpipe-sim-simulator-write_mem}
 
@@ -608,6 +629,27 @@ read_cstring(
 ```
 
 Read a NUL-terminated string (at most `max_len` bytes).
+
+#### `Simulator.cores()` {#simpipe-sim-simulator-cores}
+
+```python
+cores(
+    window: int = 8,
+    trail: int = 16,
+    registers: bool = True,
+    energy: bool = False,
+) -> Cores
+```
+
+A snapshot of every core and thread right now, as the GUI's Cores tab shows it: per core its IPC (whole run and last sampling interval), occupancy of the window structures, the oldest instructions in flight and why they wait, the current stall, branch and cache figures and, per hardware thread, its state and PCs; with `sim.multithreaded` also every software thread.
+
+It changes nothing and is cheap enough to call often (for example from `run_with`). `window` and `trail` bound the in-flight instructions per core and the recently committed PCs per hardware thread (the latter need `sim.pipeview_capacity`); `registers` reads stack and thread pointers; `energy` adds each core's energy so far (it computes the statistics, so it is slower).
+
+```python
+>>> c = sim.cores()                                            # doctest: +SKIP
+>>> [(k.core, k.ipc, k.stall.kind) for k in c.cores]           # doctest: +SKIP
+>>> c.contexts()[0].commit_pc                                  # doctest: +SKIP
+```
 
 #### `Simulator.pipeview()` {#simpipe-sim-simulator-pipeview}
 
@@ -796,7 +838,7 @@ class Stats(...)  # subclass of _EnergyMixin, Record
 
 Results of a CPU simulation.
 
-Common fields: `cycles`, `insts`, `ipc`, `cores` (per-core details incl. `topdown`, `bpred`, `stalls`), `caches`, `dram`, `samples` (time series), `profile` (hot PCs) and `energy` (total energy, average power, energy per instruction, EDP and a per-component breakdown from the first-order energy model).
+Common fields: `cycles`, `insts`, `ipc`, `cores` (per-core details incl. `topdown`, `bpred`, `stalls`), `caches`, `dram`, `samples` (time series), `profile` (hot PCs) and `energy` (total energy, average power, energy per instruction, EDP and a per-component breakdown from the first-order energy model). Multithreaded runs add `threading`, `coherence`, `noc` and `roi` (the region of interest); `threads_table`, `cores_table`, `coherence_summary` and `noc_summary` tabulate them.
 
 #### `Stats.from_json()` {#simpipe-stats-stats-from_json}
 
@@ -840,6 +882,43 @@ level_miss_rate(level: str) -> Optional[float]
 
 Miss rate of a cache level over all its instances: `"l1d"` covers `l1d` (one core) or `l1d.0`, `l1d.1`, ... (one per core). `None` if the level does not exist.
 
+#### `Stats.threading` {#simpipe-stats-stats-threading}
+
+```python
+threading: Optional[Record]  # read-only
+```
+
+Threads and scheduling of a multithreaded run (`--multithreaded`), `None` otherwise: `contexts`, `cores`, `quantum`, `placement`, `cycles`, `threads_created`, `context_switches`, `preemptions`, `migrations`, `futex_waits`, `futex_wakeups`, `futex_timeouts`, `sleeps`, `os_cycles`, `reservation_breaks`, `context_insts`, `context_stats` (one record per hardware context) and `threads` (see `threads`).
+
+#### `Stats.threads()` {#simpipe-stats-stats-threads}
+
+```python
+threads() -> List[Record]
+```
+
+Per-thread statistics of a multithreaded run (empty otherwise), in creation order. Each record has `tid`, `insts`, `dispatches`, `migrations`, `preemptions`, `yields`, `futex_waits`, `futex_timeouts`, `futex_wait_cycles`, `sleeps`, `time` (cycles `running`, `ready`, `preempted`, `futex`, `join`, `sleep` and `os`), `created_cycle`, `exit_cycle`, `context_cycles` (cycles on each hardware context), `history` (its last runs: `ctx`, `start`, `end`), `affinity` and `exit_code`.
+
+```python
+>>> [(t.tid, t.insts, t.time.running) for t in st.threads()]  # doctest: +SKIP
+[(1000, 8588, 212856), (1001, 262519, 190211)]
+```
+
+#### `Stats.thread()` {#simpipe-stats-stats-thread}
+
+```python
+thread(tid: int) -> Optional[Record]
+```
+
+Statistics of the thread with Linux thread id `tid` (the main thread is 1000, the threads it creates 1001, 1002, ...), or `None`.
+
+#### `Stats.thread_time_shares()` {#simpipe-stats-stats-thread_time_shares}
+
+```python
+thread_time_shares(tid: int) -> Dict[str, float]
+```
+
+Fractions of a thread's lifetime spent `running`, `ready`, `preempted` and blocked on a `futex`, in `join` or asleep (`sleep`); they sum to 1. Empty if there is no such thread.
+
 #### `Stats.branch_mpki()` {#simpipe-stats-stats-branch_mpki}
 
 ```python
@@ -880,6 +959,38 @@ summary() -> str
 
 One line: configuration, instructions, cycles, IPC, branch MPKI and the L1D miss rate.
 
+#### `Stats.threads_table()` {#simpipe-stats-stats-threads_table}
+
+```python
+threads_table(frame: bool = False) -> Any
+```
+
+One row per software thread of a multithreaded run (instructions, share, dispatches, migrations, futex waits and any per-thread field the engine records); see `simpipe.multicore.threads_table`. `frame=True` returns a pandas DataFrame.
+
+#### `Stats.cores_table()` {#simpipe-stats-stats-cores_table}
+
+```python
+cores_table(frame: bool = False) -> Any
+```
+
+One row per core (IPC, instructions, share, private-cache miss rates, coherence misses, per-context instructions); see `simpipe.multicore.cores_table`. `frame=True` returns a pandas DataFrame.
+
+#### `Stats.coherence_summary()` {#simpipe-stats-stats-coherence_summary}
+
+```python
+coherence_summary() -> Optional[Record]
+```
+
+Coherence counters with per-1000-instruction rates and the false-sharing lines, or `None` without coherence; see `simpipe.multicore.coherence_summary`.
+
+#### `Stats.noc_summary()` {#simpipe-stats-stats-noc_summary}
+
+```python
+noc_summary(top: int = 4) -> Optional[Record]
+```
+
+Interconnect counters with per-message averages, link utilization and the `top` busiest links, or `None` without an interconnect; see `simpipe.multicore.noc_summary`.
+
 #### `Stats.to_pandas_samples()` {#simpipe-stats-stats-to_pandas_samples}
 
 ```python
@@ -896,6 +1007,57 @@ plot_topdown(ax=None, core: int = 0)
 
 Horizontal stacked bar of the top-down breakdown (requires matplotlib).
 
+### `Cores` {#simpipe-stats-cores}
+
+```python
+class Cores(...)  # subclass of Record
+```
+
+A snapshot of every core and thread (`Simulator.cores`).
+
+Fields: `cycle`, `isa`, `model` (`ooo` or `inorder`), `multithreaded`, `done`, `cores` and, for a multithreaded process, `process` (its `threads`, ready queue, scheduler and coherence totals). Each core has `ipc` and `ipc_recent`, `occupancy` (name, used, capacity), `window` (the oldest in-flight instructions with their `state` and `why`), `stall` (`kind`, `level`, `detail`), `branch_mpki`, `caches`, `history` and `contexts`: its hardware threads with `state`, `pc` (next to execute), `commit_pc` (oldest in flight), `insts` and `recent_pcs`.
+
+#### `Cores.from_json()` {#simpipe-stats-cores-from_json}
+
+```python
+@classmethod
+from_json(text: str) -> Cores
+```
+
+A snapshot from the engine's JSON.
+
+#### `Cores.core()` {#simpipe-stats-cores-core}
+
+```python
+core(k: int) -> Record
+```
+
+Core `k`.
+
+#### `Cores.contexts()` {#simpipe-stats-cores-contexts}
+
+```python
+contexts() -> List[Record]
+```
+
+Every hardware thread context, in core order (each with its `core` number added).
+
+#### `Cores.threads` {#simpipe-stats-cores-threads}
+
+```python
+threads: List[Record]  # read-only
+```
+
+The software threads of a multithreaded process (empty otherwise).
+
+#### `Cores.by_state()` {#simpipe-stats-cores-by_state}
+
+```python
+by_state(state: str) -> List[Record]
+```
+
+Software threads (multithreaded runs) or hardware contexts in `state` (`running`, `ready`, `blocked`, `sleeping`, `exited` or `idle`).
+
 ### `GpuStats` {#simpipe-stats-gpustats}
 
 ```python
@@ -909,6 +1071,8 @@ Common fields: `cycles`, `thread_insts`, `ipc` (issue IPC), `thread_ipc`, `simd_
 Besides the launch totals it holds the kernel profile: `pc_profile` (one entry per instruction: executions, active lanes, stalled issue slots by reason, global sectors and transactions, bank conflicts), `flops` (operations by precision), `mem_bytes` (bytes per memory level) and `roofline`.
 
 `energy` holds the launch's energy estimate; its energy per instruction is per SG instruction.
+
+`barrier` holds the work-group barrier timing: `executed`, `sync_arrivals` and `arrive_arrivals`, the arrival skew (`wait_mean`, `wait_max`, `wait_total`: cycles from the first to the last arrival of an instance), `release_latency_cycles`, `fenced` and `fence_drain_cycles`, `sg_wait_cycles` with `wait_by_sg` (by SG index in the WG), `slots_by_sg` (barrier issue slots by SG index) and `by_id`. Timeline samples carry `barrier_warps`, the average SGs waiting at a barrier.
 
 #### `GpuStats.from_json()` {#simpipe-stats-gpustats-from_json}
 
@@ -934,6 +1098,14 @@ profile_table(n: int = 10) -> str
 ```
 
 Plain-text table of `hot_instructions`.
+
+#### `GpuStats.barrier_table()` {#simpipe-stats-gpustats-barrier_table}
+
+```python
+barrier_table() -> str
+```
+
+Plain-text table of the barrier instructions: executions, the issue slots charged to them and the SG-cycles spent waiting there.
 
 #### `GpuStats.bound()` {#simpipe-stats-gpustats-bound}
 
@@ -966,6 +1138,155 @@ table(rows: List[Dict[str, Any]], columns: Optional[List[str]] = None) -> str
 ```
 
 Render rows as a plain-text table (no dependencies).
+
+## Module `simpipe.multicore` {#simpipe-multicore}
+
+Multicore results: per-thread and per-core tables, coherence and interconnect summaries, and core-count scaling sweeps.
+
+The tables read the `threading`, `cores`, `caches`, `coherence` and `noc` records of a multithreaded run (`sim.multithreaded`). They copy every field a record holds, so fields that newer engines add appear as extra columns:
+
+```python
+import simpipe as sp
+
+st = sp.run("par-matmul", "ooo-medium", args=["par-matmul", "4", "48"],
+            cores=4, sim__multithreaded=True)
+print(st.cores_table())          # IPC, instructions, coherence misses
+print(st.threads_table())        # per software thread
+print(st.coherence_summary())
+
+res = sp.sweep_cores("par-matmul", cores=[1, 2, 4, 8], args=["{n}", "48"])
+print(res)                       # speedup and parallel efficiency
+print(res.amdahl())              # serial fraction fitted to the speedups
+```
+
+Every table is a `Table`: a list of `simpipe.stats.Record` rows that prints as plain text, renders as HTML in notebooks and converts to a pandas DataFrame with `Table.to_pandas` (or `frame=True`).
+
+### `Table` {#simpipe-multicore-table}
+
+```python
+class Table(rows: Iterable[Mapping[str, Any]] = (), title: str = '')  # subclass of list
+```
+
+Rows of a multicore table: a list of records with the same columns.
+
+`str(t)` is a plain-text table, `t._repr_html_()` an HTML table for notebooks, `to_pandas` a DataFrame, and `column` one column as a list.
+
+A table of `rows` (mappings) with an optional `title`.
+
+#### `Table.columns` {#simpipe-multicore-table-columns}
+
+```python
+columns: List[str]  # read-only
+```
+
+Column names, in first-seen order over all rows.
+
+#### `Table.column()` {#simpipe-multicore-table-column}
+
+```python
+column(name: str) -> List[Any]
+```
+
+The values of column `name` (`None` where a row lacks it).
+
+#### `Table.to_pandas()` {#simpipe-multicore-table-to_pandas}
+
+```python
+to_pandas() -> Any
+```
+
+The rows as a pandas DataFrame (requires pandas).
+
+### `Summary` {#simpipe-multicore-summary}
+
+```python
+class Summary(...)  # subclass of Record
+```
+
+A summary record (a dict with attribute access) that prints as `key: value` lines and renders as an HTML table in notebooks.
+
+### `threads_table()` {#simpipe-multicore-threads_table}
+
+```python
+threads_table(stats: Mapping[str, Any], frame: bool = False) -> Any
+```
+
+One row per software thread of a multithreaded run, in creation order: every field of the engine's per-thread record (`tid`, `insts`, `dispatches`, `migrations`, `preemptions`, `yields`, `futex_waits`, `futex_timeouts`, `futex_wait_cycles`, `sleeps`, `time`, `created_cycle`, `exit_cycle`, `context_cycles`, `history`, `affinity`, `exit_code`), plus:
+
+- `share`: the thread's fraction of all instructions;
+- `ipc`: its instructions per cycle while on a hardware context;
+- `cores`: the cores it ran on, in first-use order;
+- `running_cycles`, `ready_cycles`, `preempted_cycles`, `futex_cycles`, `join_cycles`, `sleep_cycles` and `os_cycles`: its cycles by state (`time`), and `blocked_cycles`, their futex, join and sleep part;
+- `lifetime`: its cycles from creation to exit (or the end).
+
+Empty for runs without threads. `frame=True` returns a pandas DataFrame.
+
+### `cores_table()` {#simpipe-multicore-cores_table}
+
+```python
+cores_table(stats: Mapping[str, Any], frame: bool = False) -> Any
+```
+
+One row per core: `core`, `model`, `ipc`, `insts`, `share` (of all instructions), `cycles`, `l1d_miss_rate` and `l2_miss_rate` (the core's private caches), `coherence_misses` (multithreaded runs on several cores), `context_insts` (instructions of each of the core's hardware contexts, multithreaded runs) and `hw_thread_insts` (instructions of each hardware thread as the core counts them). `frame=True` returns a pandas DataFrame.
+
+### `coherence_summary()` {#simpipe-multicore-coherence_summary}
+
+```python
+coherence_summary(stats: Mapping[str, Any]) -> Optional[Summary]
+```
+
+The coherence counters of a multithreaded run on several cores, with rates per 1000 instructions (`coherence_mpki`, `c2c_pki`, `invalidations_pki`), the false-sharing fraction of the coherence misses, and `false_sharing_lines` as `{"line": address, "misses": n}` records, most first. `None` without coherence.
+
+### `noc_summary()` {#simpipe-multicore-noc_summary}
+
+```python
+noc_summary(stats: Mapping[str, Any], top: int = 4) -> Optional[Summary]
+```
+
+The interconnect counters of a run with `mem.noc.topology`, with averages per message (`avg_hops`, `avg_latency`, `avg_contention`), `data_fraction` (messages carrying a line), `flits_per_kinst`, `max_link_utilization` (the busiest link's flits per cycle) and `hot_links`, the `top` busiest links as `{"link": index, "flits": n}` records. `None` without an interconnect.
+
+### `Scaling` {#simpipe-multicore-scaling}
+
+```python
+class Scaling(rows: Iterable[Mapping[str, Any]] = (), title: str = '')  # subclass of Table
+```
+
+Results of `sweep_cores`: one row per core count with `cores`, `cycles` (whole run), `roi_cycles` (the region of interest, when the program marks one), `time` (the cycles the speedup is computed from), `speedup` (over the first core count), `efficiency` (speedup x first count / cores), `karp_flatt` (the experimentally determined serial fraction, when the first count is 1), `insts`, `ipc`, `coherence_misses`, `c2c_transfers`, `invalidations`, `noc_messages`, `noc_flits`, `output` and, with `keep_stats`, `stats`.
+
+#### `Scaling.amdahl()` {#simpipe-multicore-scaling-amdahl}
+
+```python
+amdahl() -> Summary
+```
+
+Amdahl's law fitted to the speedups (least squares on 1 / speedup, assuming the first row is one core): `serial_fraction` f, `max_speedup` 1 / f, the `predicted` speedup at each core count from S(n) = 1 / (f + (1 - f) / n), and `rms_error`, the root-mean-square difference between predicted and measured speedups. A large error means the law does not describe the program: contention or communication that grows with the core count slows it down beyond any fixed serial fraction (f is then clamped to 1).
+
+### `sweep_cores()` {#simpipe-multicore-sweep_cores}
+
+```python
+sweep_cores(
+    program: Any,
+    cores: Sequence[int] = (1, 2, 4, 8),
+    config: Union[Config, str, Dict[str, Any], None] = 'ooo-medium',
+    args: ArgsLike = None,
+    region: str = 'auto',
+    jobs: Optional[int] = None,
+    keep_stats: bool = False,
+    params: Optional[Mapping[str, Any]] = None,
+    **overrides: Any,
+) -> Scaling
+```
+
+Run a multithreaded program on each core count of `cores` and return its speedup and parallel efficiency over the first count (normally one core: speedup t1 / tn, efficiency speedup / n).
+
+Each run sets `cores` and `sim.multithreaded = true` on `config` (a preset name, a `simpipe.config.Config` or a partial dict), then applies `params` (`{"mem.noc.topology": "mesh"}`) and keyword `overrides` (`mem__noc__topology="mesh"`). `args` are the program's arguments after its name: by default the core count (the thread count of the bundled `par-*` and `mt-*` programs); in a list, `"{n}"` stands for the core count; a function gets the core count.
+
+`region` chooses the cycles the speedup uses: `"roi"` the region of interest (the program's `simpipe_roi` markers), `"program"` the whole run, `"auto"` (default) the region when every run has one. The runs go in parallel on `jobs` host threads (default: one per core count, up to the host's CPUs); the results do not depend on it.
+
+```python
+>>> res = sweep_cores("par-matmul", [1, 2, 4], args=["{n}", "32"])  # doctest: +SKIP
+>>> [round(r.speedup, 2) for r in res]                               # doctest: +SKIP
+```
 
 ## Module `simpipe.simpoint` {#simpipe-simpoint}
 
@@ -1265,12 +1586,13 @@ launch(
     grid: Dim,
     block: Dim,
     args: Sequence[Any] = (),
+    cooperative: bool = False,
 ) -> GpuStats
 ```
 
 Launch `kernel` on `grid` WGs of `block` threads each.
 
-`args` may mix buffers, ints and floats.
+`args` may mix buffers, ints and floats. With `cooperative=True` every WG of the grid is resident at once, so the kernel may synchronize the whole grid with `grid.sync`; a grid larger than the device holds at once raises `ValueError`.
 
 #### `Device.begin()` {#simpipe-gpu-device-begin}
 
@@ -1370,6 +1692,18 @@ stats() -> GpuStats
 
 Statistics of the cycles simulated so far (the final statistics' fields; timeline windows still open are left out).
 
+#### `LaunchRun.cores()` {#simpipe-gpu-launchrun-cores}
+
+```python
+cores(cu: Union[int, Sequence[int], None] = None) -> Dict[str, Any]
+```
+
+The compute units at this point of the launch, as a dict.
+
+Every CU carries its counts, pipelines, L1 and totals; the WGs and SGs of the CUs selected by `cu` (an index or a list of them; all when `None`) are included too. Taking it does not change the launch. After the launch ended (`step` returned `False`) it gives the final state, until `finish` or `abandon`.
+
+Keys of the result: `cycle`, `done`, `kernel`, `exec_model`, the per-CU limits (`max_sgs_per_cu`, `max_wgs_per_cu`, `regs_per_cu`, `local_mem_per_cu`, ...), `wgs_total` / `wgs_dispatched` / `wgs_done`, `instrs` (`{pc: text}` of the instructions referred to) and `cus`. Each CU has `id`, `resident_wgs`, `live_sgs`, `occupancy`, `regs_used`, `local_mem_used`, `states` (SG counts by state and stall reason), `issued_now`, `pipes` (`name`, `units`, `busy_now`, `busy_cycles`), `l1`, `insts`, `active_cycles`, `wgs_done`, `schedulers` and `wgs`. A scheduler has `index`, `resident`, `now` and `total` (issue slots by reason), `last_issued` and `sgs`. A WG has `id`, `pos`, `sgs`, `live_sgs`, `resident_cycles`, `issued` and `barriers` (`kind`, `id`, `arrived`, `expected`, `waiting`: named barriers, the WG collective and the grid barrier). An SG has `slot`, `scheduler`, `wg`, `index_in_wg`, `state` (`ready`, `issued`, `stalled`, `barrier` or `done`), `stall` (`scoreboard`, `memory`, `pipeline`, `throttle`, `barrier`, `wg_collective`, `grid`, `collective` or `None`), `wait` (what a waiting SG waits at: `kind` - `barrier`, `collective` or `grid` -, `id`, `arrived`, `expected`), `ready_in`, `pc`, `instr` (the text at `pc`), `active_mask`, `active_lanes`, `live_mask`, `barrier`, `issued`, `last_issue`, `recent_pcs` (oldest first), `paths` (divergence: the SIMT reconvergence stack or the ITS lane groups) and `convergence` (ITS convergence barriers). Under MIMD every SG is one thread and every scheduler one core.
+
 #### `LaunchRun.read()` {#simpipe-gpu-launchrun-read}
 
 ```python
@@ -1377,6 +1711,14 @@ read(buf: Buffer, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any
 ```
 
 Read the first `n` values of `buf` as the launch has written them so far (like `Buffer.read`).
+
+#### `LaunchRun.barrier_waits()` {#simpipe-gpu-launchrun-barrier_waits}
+
+```python
+barrier_waits() -> List[Record]
+```
+
+The Sub-Groups (SGs) that wait at a work-group barrier now, CU by CU. Each entry has `cu`, `sg_slot`, `wg_slot`, `sg_in_wg`, the barrier `id` and `pc`, `since` (arrival cycle), `release_at` (`None` while the barrier waits for arrivals, else the cycle the SG resumes after the fence drain and release latency), `arrived` and `need`.
 
 #### `LaunchRun.run_with()` {#simpipe-gpu-launchrun-run_with}
 
@@ -1491,16 +1833,19 @@ Cycles between the records of two events.
 
 ## Module `simpipe.legacy` {#simpipe-legacy}
 
-Compatibility with the original Python simpipe (v1).
+The parameters of the original simpipe (v1) on the new engine.
 
-The original model is kept verbatim under `src_py/legacy` for reference. This module maps its parameters (`Definitions.py`) onto the new engine's in-order multithreaded pipeline so old experiments can be reproduced at native speed:
+simpipe v1 was a Python model of a multithreaded in-order pipeline that replays gem5 traces, by David Leon and Yossi Eni; its sources are at https://github.com/leondavi/legacy_simpipe. This module maps its parameters (`Definitions.py`) onto the in-order multithreaded core of the `simpipe-mt` preset, so v1 experiments run at native speed. The mapping and the regression are implemented in the engine (`simpipe legacy` on the command line gives the same results):
 
 ```python
 from simpipe import legacy
-stats = legacy.run("data/histtab_tid_0_ctr_0.csv",
-                   NUM_THREADS=4, ISSUE_POLICY="EVENT", NUM_STAGES=4)
-rows = legacy.regression("data/histtab_tid_0_ctr_0.csv", legacy.RGR)
+trace = "examples/legacy/traces/histtab_tid_0_ctr_0.csv"
+stats = legacy.run(trace, NUM_THREADS=4, ISSUE_POLICY="EVENT", NUM_STAGES=4)
+rows = legacy.regression(trace)        # the original permutations (RGR)
+cfg = legacy.to_config(NUM_THREADS=2)  # the translated Config
 ```
+
+Parameter names are case-insensitive and `NUM_THREAD` is accepted for `NUM_THREADS`; unknown names raise `KeyError`, invalid values `ValueError`. A trace path that does not exist is looked up among the bundled examples.
 
 ### `to_config()` {#simpipe-legacy-to_config}
 
@@ -1508,24 +1853,28 @@ rows = legacy.regression("data/histtab_tid_0_ctr_0.csv", legacy.RGR)
 to_config(**params: Any) -> Config
 ```
 
-Translate v1 parameters into a `Config`.
+Translate v1 parameters into a `Config` (`simpipe-mt` with the parameters applied).
 
 ### `run()` {#simpipe-legacy-run}
 
 ```python
-run(trace: str, max_insts: int = 0, **params: Any) -> Stats
+run(trace: Union[str, Path], max_insts: int = 0, **params: Any) -> Stats
 ```
 
-Run a gem5 trace with v1-style parameters.
+Replay a gem5 trace (a CSV file, or a directory of `histtab_tid_*.csv`) with v1-style parameters. `max_insts` limits each thread's instructions (0: the whole trace).
 
 ### `regression()` {#simpipe-legacy-regression}
 
 ```python
 regression(
-    trace: str,
-    rgr: Sequence[Tuple[str, Sequence[Any]]] = [('NUM_THREADS', [1, 2, 4]), ('ISSUE_POLICY', ['RR', 'EVENT', 'COARSE']), ('SPECULATIVE', [False, True]), ('NUM_STAGES', [3, 4, 5]), ('PREFETCH_DELAY', [2, 3, 4]), ('FORWARD_EN', [True, False])],
+    trace: Union[str, Path],
+    rgr: Sequence[Tuple[str, Any]] = [('NUM_THREADS', [1, 2, 4]), ('ISSUE_POLICY', ['RR', 'EVENT', 'COARSE']), ('SPECULATIVE', [False, True]), ('NUM_STAGES', [3, 4, 5]), ('PREFETCH_DELAY', [2, 3, 4]), ('FORWARD_EN', [True, False])],
     max_insts: int = 0,
+    jobs: Optional[int] = None,
+    **params: Any,
 ) -> List[Dict[str, Any]]
 ```
 
-Run the v1 regression permutations; returns rows like the old CSV.
+Run every point of the permutations `rgr` and return rows like the old regression CSV.
+
+`rgr` is `[(name, [values])]`, the first parameter varying slowest; a single value instead of a list fixes that parameter. Each row holds the point's values, then `IPC` (3 decimals), `TICKS`, `COMMITTED_INSTS` and `MISPREDICTS`. Keyword `params` apply to every point. The points run in parallel on `jobs` threads (default: all CPUs); the rows do not depend on it.

@@ -28,9 +28,43 @@ pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, msg: &str) -> bool {
     go
 }
 
+/// A plotted sample field: name, unit, colour and the value of a sample.
+type SampleSeries = (&'static str, &'static str, Color32, fn(&simpipe_core::stats::Sample) -> f64);
+
+/// Busy fraction of a functional-unit pool of `count` units per core:
+/// `busy` sums every core's busy cycles, so it is divided by every core's
+/// cycles (the run's cycles with one core).
+pub(crate) fn fu_utilization(busy: u64, count: f64, st: &simpipe_core::stats::SimStats) -> f64 {
+    let core_cycles: u64 = if st.cores.len() > 1 { st.cores.iter().map(|c| c.cycles).sum() } else { st.cycles };
+    busy as f64 / (core_cycles.max(1) as f64 * count.max(1.0))
+}
+
+/// Y-axis grid lines at "nice" values (1, 2, 2.5 or 5 times a power of
+/// ten) at least 30 points apart, so even a short plot labels two or three
+/// values instead of only 0.
+pub(crate) fn nice_grid(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
+    let (lo, hi) = input.bounds;
+    // `base_step_size` is the value of egui_plot's minimum grid spacing (8 points).
+    let min_step = input.base_step_size / 8.0 * 30.0;
+    if !(min_step.is_finite() && min_step > 0.0 && hi > lo) {
+        return Vec::new();
+    }
+    let mag = 10f64.powf(min_step.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= min_step).unwrap_or(10.0 * mag);
+    let mut out = Vec::new();
+    let mut k = (lo / step).ceil();
+    while k * step <= hi + step * 1e-9 && out.len() < 64 {
+        // + 0.0 turns -0 into 0.
+        out.push(egui_plot::GridMark { value: k * step + 0.0, step_size: step });
+        k += 1.0;
+    }
+    out
+}
+
 /// A styled time-series plot with dark background and linked x axis.
 pub(crate) fn time_plot(id: &str, h: f32) -> Plot<'static> {
     Plot::new(id.to_string())
+        .y_grid_spacer(nice_grid)
         .height(h)
         .show_background(true)
         .allow_scroll(false)
@@ -43,6 +77,52 @@ pub(crate) fn time_plot(id: &str, h: f32) -> Plot<'static> {
 }
 
 impl App {
+    /// The hardware-thread picker of the Registers and Code tabs (with
+    /// several hardware threads): the snapshot's thread, the others in a
+    /// menu. The Cores tab selects one too.
+    fn context_picker(&mut self, ui: &mut egui::Ui, snap: &crate::worker::Snapshot) {
+        let cs = &snap.cores;
+        let total: usize = cs.cores.iter().map(|c| c.contexts.len()).sum();
+        let (core, thread) = snap.ctx;
+        let name = |core: usize, thread: usize, threads: usize| {
+            if threads > 1 {
+                format!("Core {core} \u{b7} thread {thread}")
+            } else {
+                format!("Core {core}")
+            }
+        };
+        let threads_of = |k: usize| cs.cores.get(k).map(|c| c.contexts.len()).unwrap_or(1);
+        if total <= 1 {
+            return;
+        }
+        let mut pick = None;
+        egui::ComboBox::from_id_salt("ctx_pick")
+            .selected_text(name(core, thread, threads_of(core)))
+            .width(140.0)
+            .height(360.0)
+            .show_ui(ui, |ui| {
+                for c in &cs.cores {
+                    for (t, h) in c.contexts.iter().enumerate() {
+                        let k = c.core as usize;
+                        let sel = (k, t) == (core, thread);
+                        let (col, state) = crate::cores_widgets::thread_state_style(h.state);
+                        let r = ui.add(
+                            egui::Button::selectable(sel, name(k, t, c.contexts.len()))
+                                .shortcut_text(RichText::new(state).size(11.0).color(col)),
+                        );
+                        if r.clicked() {
+                            pick = Some((k, t));
+                        }
+                    }
+                }
+            })
+            .response
+            .on_hover_text("The hardware thread shown (also chosen on the Cores tab)");
+        if let Some((k, t)) = pick {
+            self.select_context(k, t);
+        }
+    }
+
     fn go_home_if(&mut self, go: bool) {
         if go {
             self.tab = Tab::Home;
@@ -57,7 +137,7 @@ impl App {
         let st = &snap.stats;
         // With several cores every figure covers all of them (the per-core
         // split is in the table at the bottom).
-        let core = st.all_cores();
+        let core = &snap.all_cores;
         let multi = st.cores.len() > 1;
         let all = if multi { format!(" (all {} cores)", st.cores.len()) } else { String::new() };
         let ipc_spark = self.ipc_history.clone();
@@ -198,18 +278,28 @@ impl App {
                     ui.set_width(colw - 30.0);
                     let pick = crate::export::plot_header(ui, "IPC over time", "dash_ipc");
                     if st.samples.len() >= 2 {
-                        let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, s.ipc]).collect();
-                        let avg: Vec<[f64; 2]> =
+                        // Long runs: about PLOT_POINTS points (minimum and maximum per bucket).
+                        let full: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, s.ipc]).collect();
+                        let pts = widgets::decimate(&full, widgets::PLOT_POINTS);
+                        let avg_full: Vec<[f64; 2]> =
                             st.samples.iter().map(|s| [s.cycle as f64, s.insts as f64 / s.cycle.max(1) as f64]).collect();
-                        let chart = crate::svg::Chart::new("IPC over time", "cycles", "IPC")
-                            .with(crate::svg::Series::new("interval", crate::export::rgb(theme::SERIES[2]), pts.clone()))
-                            .with(crate::svg::Series::new("cumulative", crate::export::rgb(theme::SERIES[0]), avg.clone()));
-                        let r = time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0).legend(Legend::default().position(Corner::RightBottom).background_alpha(0.85)).show(ui, |p| {
-                            p.line(Line::new("interval", pts).color(theme::ACCENT_2).width(1.25).fill(0.0));
-                            p.line(Line::new("cumulative", avg).color(theme::ACCENT).width(2.0));
-                        });
+                        let avg = widgets::decimate(&avg_full, widgets::PLOT_POINTS);
+                        let top = widgets::plot_top(&pts).max(widgets::plot_top(&avg));
+                        let r = time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0)
+                            .include_y(top)
+                            .x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3))
+                            .y_axis_label(RichText::new("IPC").size(11.0).color(theme::TEXT_3))
+                            .legend(Legend::default().position(Corner::RightBottom).background_alpha(0.85))
+                            .show(ui, |p| {
+                                p.line(Line::new("interval", pts).color(theme::ACCENT_2).width(1.25).fill(0.0));
+                                p.line(Line::new("cumulative", avg).color(theme::ACCENT).width(2.0));
+                            });
                         me.export.note("dash_ipc", r.response.rect);
                         if let Some(k) = pick {
+                            let n = widgets::PLOT_POINTS * 2;
+                            let chart = crate::svg::Chart::new("IPC over time", "cycles", "IPC")
+                                .with(crate::svg::Series::new("interval", crate::export::rgb(theme::SERIES[2]), widgets::decimate(&full, n)))
+                                .with(crate::svg::Series::new("cumulative", crate::export::rgb(theme::SERIES[0]), widgets::decimate(&avg_full, n)));
                             me.export_plot(k, "dash_ipc", chart);
                         }
                     } else {
@@ -221,11 +311,13 @@ impl App {
                     ui.set_width(colw - 30.0);
                     section(ui, "Memory and speculation over time");
                     if st.samples.len() >= 2 {
-                        for (name, unit, col, f) in [
-                            ("L1D miss rate", "%", theme::SERIES[1], (|s: &simpipe_core::stats::Sample| s.l1d_miss_rate * 100.0) as fn(&simpipe_core::stats::Sample) -> f64),
+                        let series: [SampleSeries; 3] = [
+                            ("L1D miss rate", "%", theme::SERIES[1], |s| s.l1d_miss_rate * 100.0),
                             ("Branch MPKI", "", theme::SERIES[5], |s| s.branch_mpki),
-                            ("ROB occupancy", "", theme::SERIES[4], |s| s.rob_occupancy),
-                        ] {
+                            ("ROB occupancy", " entries", theme::SERIES[4], |s| s.rob_occupancy),
+                        ];
+                        let last_k = series.len() - 1;
+                        for (k, (name, unit, col, f)) in series.into_iter().enumerate() {
                             let id = format!("dash_{name}");
                             let mut pick = None;
                             ui.horizontal(|ui| {
@@ -237,18 +329,29 @@ impl App {
                                     pick = crate::export::plot_menu(ui, &id);
                                 });
                             });
-                            let pts: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, f(s)]).collect();
-                            let label = if unit.is_empty() { name.to_string() } else { format!("{name} ({unit})") };
-                            let chart = crate::svg::Chart::new(format!("{name} over time"), "cycles", label)
-                                .with(crate::svg::Series::new(name, crate::export::rgb(col), pts.clone()));
-                            let r = time_plot(&format!("sm_{name}{}", me.plot_epoch), 70.0).show(ui, |p| {
+                            let full: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, f(s)]).collect();
+                            let pts = widgets::decimate(&full, widgets::PLOT_POINTS);
+                            let pct = unit == "%";
+                            let mut plot = time_plot(&format!("sm_{name}{}", me.plot_epoch), if k == last_k { 86.0 } else { 70.0 })
+                                .include_y(widgets::plot_top(&pts))
+                                .y_axis_formatter(move |m, _| if pct { format!("{}%", widgets::fmt_axis_fine(m.value)) } else { widgets::fmt_axis_fine(m.value) });
+                            // The bottom plot carries the shared time axis's title.
+                            if k == last_k {
+                                plot = plot.x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3));
+                            }
+                            let r = plot.show(ui, |p| {
                                 p.line(Line::new(name, pts).color(col).width(1.5));
                             });
                             me.export.note(&id, r.response.rect);
-                            if let Some(k) = pick {
-                                me.export_plot(k, &id, chart);
+                            if let Some(kind) = pick {
+                                let label = if unit.is_empty() { name.to_string() } else { format!("{name} ({})", unit.trim()) };
+                                let chart = crate::svg::Chart::new(format!("{name} over time"), "cycles", label)
+                                    .with(crate::svg::Series::new(name, crate::export::rgb(col), widgets::decimate(&full, widgets::PLOT_POINTS * 2)));
+                                me.export_plot(kind, &id, chart);
                             }
                         }
+                    } else {
+                        ui.label(theme::hint("Samples appear as the simulation runs."));
                     }
                 });
                 ui.add_space(12.0);
@@ -267,7 +370,15 @@ impl App {
                 ui.add_space(12.0);
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(colw - 30.0);
-                    section(ui, "Functional-unit utilization");
+                    if multi {
+                        section_help(
+                            ui,
+                            "Functional-unit utilization",
+                            "Busy cycles of each unit pool over every core's cycles (the pools of one core x the cores).",
+                        );
+                    } else {
+                        section(ui, "Functional-unit utilization");
+                    }
                     let counts: HashMap<String, f64> = me
                         .cfg_value
                         .pointer(if core.model == "ooo" { "/ooo/fus" } else { "/inorder/fus" })
@@ -284,7 +395,7 @@ impl App {
                         .iter()
                         .map(|(k, v)| {
                             let n = counts.get(k).copied().unwrap_or(1.0).max(1.0);
-                            (format!("{k} x{n}"), *v as f64 / (st.cycles.max(1) as f64 * n) * 100.0, theme::ACCENT)
+                            (format!("{k} x{n}"), fu_utilization(*v, n, st) * 100.0, theme::ACCENT)
                         })
                         .collect();
                     bar_list(ui, &items, Some(100.0), &|v| format!("{v:.1}%"));
@@ -349,11 +460,39 @@ impl App {
         }
         let n = self.snap.as_ref().map(|s| s.pipeview.len()).unwrap_or(0);
         let mut export = false;
-        self.pipeline.toolbar(ui, n, &mut export);
+        // With several cores: which core's pipeline is recorded.
+        let ncores = self.snap.as_ref().map(|s| s.cores.cores.len()).unwrap_or(1);
+        let cur = self.snap.as_ref().map(|s| s.pipe_core).unwrap_or(0);
+        let mut pick = None;
+        // The core picker leads the toolbar's first row (the toolbar's other
+        // rows, the diagram's filter and legend, follow below it).
+        let mut core_picker = |ui: &mut egui::Ui| {
+            if ncores > 1 {
+                egui::ComboBox::from_id_salt("pipe_core")
+                    .selected_text(format!("Core {cur}"))
+                    .width(84.0)
+                    .height(320.0)
+                    .show_ui(ui, |ui| {
+                        for c in 0..ncores {
+                            if ui.selectable_label(c == cur, format!("Core {c}")).clicked() {
+                                pick = Some(c);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("The core whose pipeline is shown (also from the Cores tab)");
+                ui.add_space(4.0);
+            }
+        };
+        self.pipeline.toolbar(ui, n, &mut export, &mut core_picker);
+        if let Some(c) = pick {
+            self.send(Cmd::SetPipelineCore(c));
+        }
         if export {
             self.send(Cmd::Kanata);
         }
         ui.add_space(6.0);
+        self.marks.insert("pipeline:diagram".into(), ui.available_rect_before_wrap());
         let (recs, now) = match &self.snap {
             Some(s) => (s.pipeview.as_slice(), s.cycle),
             None => (&[][..], 0),
@@ -374,6 +513,7 @@ impl App {
         let total_cycles = snap.stats.cycles.max(1);
         let mut new_focus: Option<Option<u64>> = None;
         ui.horizontal(|ui| {
+            self.context_picker(ui, &snap);
             ui.label(theme::caption("PC"));
             ui.label(RichText::new(format!("{:#x}", snap.pc)).monospace().color(theme::ACCENT_2));
             if let Some((a, s)) = self.symbols.range(..=snap.pc).next_back() {
@@ -464,9 +604,12 @@ impl App {
                             let p = ui.painter();
                             p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { theme::HOVER } else { theme::CARD });
                             let loc = self.symbols.range(..=*pc).next_back().map(|(a, s)| format!("{s}+{:#x}", pc - a)).unwrap_or_default();
-                            p.text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, dis, FontId::monospace(12.5), theme::TEXT);
+                            p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - 64.0, rect.bottom())).intersect(p.clip_rect()))
+                                .text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, dis, FontId::monospace(12.5), theme::TEXT);
                             let more = detail.get(pc).map(String::as_str).unwrap_or("");
-                            p.text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}{more}"), FontId::proportional(11.0), theme::TEXT_3);
+                            // The texts stop short of the share and its bar on the right.
+                            let left_of = |w: f32| p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - w, rect.bottom())).intersect(p.clip_rect()));
+                            left_of(118.0).text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}{more}"), FontId::proportional(11.0), theme::TEXT_3);
                             p.text(rect.right_top() + vec2(-8.0, 5.0), Align2::RIGHT_TOP, format!("{:.1}%", frac * 100.0), FontId::monospace(12.0), theme::WARN);
                             let bar = Rect::from_min_size(pos2(rect.right() - 108.0, rect.bottom() - 11.0), vec2(100.0, 4.0));
                             p.rect_filled(bar, CornerRadius::same(2), theme::BG);
@@ -496,7 +639,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.label(theme::h("Architectural state"));
-            ui.label(theme::hint("core 0, thread 0"));
+            self.context_picker(ui, &snap);
             ui.add_space(12.0);
             if let Some(i) =
                 widgets::segmented(ui, "regfmt", &["Hex", "Decimal"], if self.hex_regs { 0 } else { 1 }, 28.0)
@@ -711,28 +854,45 @@ impl App {
 
     pub(crate) fn console_tab(&mut self, ui: &mut egui::Ui) {
         let w = ui.available_width();
-        let out = self.snap.as_ref().map(|s| s.output.clone()).unwrap_or_default();
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(w * 0.5 - 8.0);
+                let out = &self.console;
                 ui.horizontal(|ui| {
                     ui.label(theme::h("Program output"));
+                    if out.skipped > 0 {
+                        ui.label(theme::hint("long output: parts left out")).on_hover_text(format!(
+                            "The Console keeps the most recent {} KiB of output, and the simulator keeps the \
+                             first 8 MiB and the last 8 MiB of a longer one; a [simpipe: ...] line marks where \
+                             output was left out ({} bytes so far).",
+                            crate::worker::CONSOLE_KEEP / 1024,
+                            fmt_sep(out.skipped)
+                        ));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if widgets::icon_button(ui, Icon::Copy, "Copy output").clicked() {
-                            ui.ctx().copy_text(out.clone());
+                            ui.ctx().copy_text(out.text.clone());
                         }
                     });
                 });
                 theme::card_frame().fill(theme::BG).show(ui, |ui| {
-                    egui::ScrollArea::vertical()
+                    if out.text.is_empty() {
+                        ui.set_min_height(ui.available_height());
+                        ui.label(RichText::new("No output yet.").monospace().color(theme::TEXT_3));
+                        return;
+                    }
+                    // Only the visible lines are laid out, however long the output.
+                    let lines: Vec<&str> = out.text.lines().collect();
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                    // Rows touch, and the scroll height counts them that way.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    egui::ScrollArea::both()
                         .id_salt("stdout")
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if out.is_empty() {
-                                ui.label(RichText::new("No output yet.").monospace().color(theme::TEXT_3));
-                            } else {
-                                ui.label(RichText::new(&out).monospace().color(theme::TEXT));
+                        .show_rows(ui, row_h, lines.len(), |ui, range| {
+                            for l in &lines[range] {
+                                ui.add(egui::Label::new(RichText::new(*l).monospace().color(theme::TEXT)).extend());
                             }
                         });
                 });
@@ -890,14 +1050,35 @@ impl App {
                     if self.source.is_none() {
                         ui.label(theme::hint("Load a program first."));
                     }
+                    let done = self.sweep.results.iter().filter(|r| r.is_some()).count();
                     if self.sweep.running {
                         ui.spinner();
-                        let done = self.sweep.results.iter().filter(|r| r.is_some()).count();
                         ui.add(
                             egui::ProgressBar::new(done as f32 / self.sweep.total.max(1) as f32)
                                 .text(format!("{done} of {}", self.sweep.total))
                                 .desired_width(220.0),
                         );
+                        if widgets::button_sized(ui, Some(Icon::Close), "Cancel", Kind::Secondary, 32.0)
+                            .on_hover_text("Stop the sweep; the points done so far are kept")
+                            .clicked()
+                        {
+                            self.sweep.cancel();
+                            self.log(
+                                Level::Info,
+                                format!("sweep cancelled after {done} of {} values", self.sweep.total),
+                            );
+                        }
+                    } else if self.sweep.cancelled {
+                        let stopping = self.sweep.live_threads() > 0;
+                        if stopping {
+                            ui.spinner();
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                        ui.label(theme::hint(format!(
+                            "Cancelled{}: {done} of {} values done",
+                            if stopping { ", stopping" } else { "" },
+                            self.sweep.total
+                        )));
                     }
                     if !self.sweep.results.is_empty()
                         && widgets::button(ui, Some(Icon::Export), "Export CSV", Kind::Secondary).clicked()
@@ -1468,5 +1649,40 @@ mod hierarchy_tests {
         let flat = ["l1i", "l1d"];
         let lay = hier_layout(&flat, 800.0);
         assert!(lay.nodes.iter().all(|t| t.3.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpipe_core::stats::{CoreStats, SimStats};
+
+    /// A pool busy every cycle of every core is 100% busy, however many cores.
+    #[test]
+    fn functional_unit_utilization_counts_every_core() {
+        let core = |cycles| CoreStats { cycles, ..Default::default() };
+        let one = SimStats { cycles: 1000, cores: vec![core(1000)], ..Default::default() };
+        // Two ALUs, busy 1500 cycles in all: 75%.
+        assert!((fu_utilization(1500, 2.0, &one) - 0.75).abs() < 1e-12);
+        // Four cores of two ALUs each, every ALU busy every cycle: the
+        // combined busy cycles are 4 x 2 x 1000 = 8000.
+        let four = SimStats { cycles: 1000, cores: vec![core(1000); 4], ..Default::default() };
+        assert!((fu_utilization(8000, 2.0, &four) - 1.0).abs() < 1e-12, "{}", fu_utilization(8000, 2.0, &four));
+        // A core that finished early counts its own cycles only.
+        let uneven = SimStats { cycles: 1000, cores: vec![core(1000), core(500)], ..Default::default() };
+        assert!((fu_utilization(1500, 1.0, &uneven) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn y_grid_marks_are_nice_and_spaced() {
+        // A 0..3 axis 60 points tall: base step is the value of 8 points.
+        let marks = nice_grid(egui_plot::GridInput { bounds: (0.0, 3.0), base_step_size: 3.0 / 60.0 * 8.0 });
+        let v: Vec<f64> = marks.iter().map(|m| m.value).collect();
+        assert!(v.len() >= 2 && v.len() <= 4, "{v:?}");
+        assert_eq!(v[0], 0.0);
+        let step = v[1] - v[0];
+        assert!(step * 60.0 / 3.0 >= 30.0, "at least 30 points apart");
+        assert!([1.0, 2.0, 2.5, 5.0].iter().any(|m| ((step / 10f64.powf(step.log10().floor())) - m).abs() < 1e-9));
+        assert!(nice_grid(egui_plot::GridInput { bounds: (1.0, 1.0), base_step_size: 0.0 }).is_empty());
     }
 }

@@ -47,26 +47,27 @@ use crate::mem::{CacheStats, Dram, DramStats, GuestMemory, MemSystem, XbarStats}
 use crate::types::{SimError, SimResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 /// Most streams of one device.
 pub const MAX_STREAMS: usize = 64;
 
 /// A command of a stream.
 #[derive(Clone, Debug)]
-pub enum Command<'a> {
+pub enum Command {
     /// Copy `data` from the host to device address `addr`.
     Upload { addr: u64, data: Vec<u8> },
     /// Copy `len` bytes at device address `addr` to the host.
     Download { addr: u64, len: u64 },
     /// Launch a kernel.
-    Launch { kernel: &'a Kernel, grid: [u32; 3], block: [u32; 3], params: Vec<u32> },
+    Launch { kernel: Arc<Kernel>, grid: [u32; 3], block: [u32; 3], params: Vec<u32> },
     /// Record an event.
     Record { event: String },
     /// Wait for the most recent record of an event.
     Wait { event: String },
 }
 
-impl Command<'_> {
+impl Command {
     fn kind(&self) -> &'static str {
         match self {
             Command::Upload { .. } => "upload",
@@ -112,7 +113,7 @@ pub struct LinkStats {
 
 /// Cycles a copy of `bytes` takes on an unloaded link.
 pub fn copy_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
-    link.latency as u64 + transfer_cycles(link, bytes)
+    (link.latency as u64).saturating_add(transfer_cycles(link, bytes))
 }
 
 fn transfer_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
@@ -185,9 +186,9 @@ fn sub_stats<T: Serialize + serde::de::DeserializeOwned + Clone>(a: &T, b: &T) -
     }
 }
 
-struct Queued<'a> {
+struct Queued {
     id: usize,
-    cmd: Command<'a>,
+    cmd: Command,
     /// For a wait: the record command it waits for.
     dep: Option<usize>,
 }
@@ -214,7 +215,7 @@ struct Running<'a> {
 /// of a [`Plan`]; the heterogeneous mode advances one in step with the CPU
 /// cores.
 pub(crate) struct Runtime<'a> {
-    cfg: &'a GpuConfig,
+    cfg: Arc<GpuConfig>,
     /// Warp size seen by kernels (differs from `cfg.warp_size` under MIMD).
     lws: u32,
     link: HostLinkConfig,
@@ -227,7 +228,7 @@ pub(crate) struct Runtime<'a> {
     /// `sm::Stepper::memory_mut`): the device memory is swapped into a
     /// launch only while it runs.
     scratch: Vec<&'a mut GuestMemory>,
-    streams: Vec<VecDeque<Queued<'a>>>,
+    streams: Vec<VecDeque<Queued>>,
     /// Command each stream is executing.
     busy: Vec<Option<usize>>,
     copies: Vec<Copy>,
@@ -258,7 +259,7 @@ impl<'a> Runtime<'a> {
     /// system (from `gpu::noc::build`), with up to `scratch.len()` kernels
     /// running at once.
     pub(crate) fn new(
-        cfg: &'a GpuConfig,
+        cfg: Arc<GpuConfig>,
         lws: u32,
         link: HostLinkConfig,
         mem: GuestMemory,
@@ -293,9 +294,18 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    /// The global-memory placeholders not lent to a running launch.
+    /// Launches running.
+    #[cfg(test)]
+    pub(crate) fn kernels_running(&self) -> usize {
+        self.kernels.len()
+    }
+
+    /// The global-memory placeholders, those lent to launches still
+    /// running included (the launches are dropped).
     pub(crate) fn take_scratch(&mut self) -> Vec<&'a mut GuestMemory> {
-        std::mem::take(&mut self.scratch)
+        let mut all = std::mem::take(&mut self.scratch);
+        all.extend(self.kernels.drain(..).map(|k| k.run.into_memory()));
+        all
     }
 
     /// Device memory sits at `base` of a DRAM shared with a CPU (see
@@ -306,7 +316,7 @@ impl<'a> Runtime<'a> {
     }
 
     /// Append `cmd` to `stream` at the current cycle; returns its id.
-    pub(crate) fn submit(&mut self, stream: usize, cmd: Command<'a>, label: String) -> SimResult<usize> {
+    pub(crate) fn submit(&mut self, stream: usize, cmd: Command, label: String) -> SimResult<usize> {
         if stream >= MAX_STREAMS {
             return Err(SimError::Config(format!("stream {stream} out of range (at most {MAX_STREAMS} streams)")));
         }
@@ -443,7 +453,7 @@ impl<'a> Runtime<'a> {
         }
     }
 
-    fn start(&mut self, s: usize, q: Queued<'a>) -> SimResult<()> {
+    fn start(&mut self, s: usize, q: Queued) -> SimResult<()> {
         let now = self.now;
         self.timings[q.id].start = now;
         match q.cmd {
@@ -479,7 +489,8 @@ impl<'a> Runtime<'a> {
                 let scratch = self.scratch.pop().ok_or_else(|| {
                     SimError::Other(format!("more than {} kernels running at once", self.kernels.len()))
                 })?;
-                let mut eng = sm::Engine::new(self.cfg, kernel, &params, grid, block, scratch, &self.allocs)?;
+                let mut eng =
+                    sm::Engine::new_shared(Arc::clone(&self.cfg), kernel, &params, grid, block, scratch, &self.allocs)?;
                 eng.set_logical_warp(self.lws);
                 eng.set_start(now);
                 eng.set_mem_base(self.mem_base);
@@ -561,7 +572,12 @@ impl<'a> Runtime<'a> {
             if multi {
                 let ncu = busy[i].len();
                 let mask = (0..ncu).map(|c| !busy.iter().enumerate().any(|(j, b)| j != i && b[c])).collect();
-                self.kernels[i].run.set_cu_mask(mask);
+                // The oldest kernel keeps every CU it can fill; younger ones
+                // take a fair share of each CU the older ones leave free.
+                self.kernels[i].run.set_cu_share(mask, i > 0);
+            } else {
+                // Alone again (the others ended): every CU.
+                self.kernels[i].run.set_cu_share(Vec::new(), false);
             }
             let k = &mut self.kernels[i];
             std::mem::swap(k.run.memory_mut(), &mut self.mem);
@@ -804,7 +820,7 @@ impl super::Gpu {
         let ms = self.take_warm_memory(&eff).unwrap_or_else(|| super::noc::build(&eff).ms);
         let mem = std::mem::take(&mut self.mem);
         let mut rt = Runtime::new(
-            &eff,
+            Arc::new(eff.clone()),
             lws,
             self.cfg.host_link,
             mem,
@@ -820,13 +836,14 @@ impl super::Gpu {
                 PlanCmd::Record(e) | PlanCmd::Wait(e) => e.clone(),
             }
         };
+        let kernels: Vec<Arc<Kernel>> = plan.kernels.iter().cloned().map(Arc::new).collect();
         let mut submitted = Ok(());
         for (s, c) in &plan.cmds {
             let cmd = match c {
                 PlanCmd::Upload { addr, data } => Command::Upload { addr: *addr, data: data.clone() },
                 PlanCmd::Download { addr, len } => Command::Download { addr: *addr, len: *len },
                 PlanCmd::Launch { kernel, grid, block, params } => Command::Launch {
-                    kernel: &plan.kernels[*kernel],
+                    kernel: Arc::clone(&kernels[*kernel]),
                     grid: *grid,
                     block: *block,
                     params: params.clone(),

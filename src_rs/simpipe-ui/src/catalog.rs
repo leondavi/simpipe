@@ -163,11 +163,12 @@ fn gpu_info(stem: &str) -> &'static str {
         "vector_add" => "c[i] = a[i] + b[i]: indexing, bounds checks and perfectly coalesced loads.",
         "saxpy" => "y = a*x + y: a memory-bound kernel with fused multiply-add.",
         "reduce_shared" => "Tree reduction in local memory with barriers.",
+        "barrier_imbalance" => "Barrier cost and load imbalance between the SGs of a work-group.",
         "matmul_naive" => "Naive matrix multiply: broadcast and strided global loads.",
         "matmul_tiled" => "Tiled matrix multiply in local memory: far fewer global transactions.",
         "histogram_atomic" => "Global atomics and contention.",
         "divergence_demo" => "Branch divergence and automatic reconvergence.",
-        "warp_shuffle_reduce" => "Sub-Group (SG) shuffles: a reduction without local memory.",
+        "sg_shuffle_reduce" => "Sub-Group (SG) shuffles: a reduction without local memory.",
         _ => "SIMT kernel.",
     }
 }
@@ -287,7 +288,7 @@ pub fn build() -> Vec<Entry> {
             });
         }
     }
-    for p in sorted_files(&root.join("data")) {
+    for p in sorted_files(&root.join("examples").join("legacy").join("traces")) {
         if p.extension().map(|e| e == "csv").unwrap_or(false) {
             out.push(Entry {
                 title: p.file_name().unwrap().to_string_lossy().into_owned(),
@@ -314,5 +315,7 @@ mod tests {
         assert!(benchmark_info("embench-wikisort").is_some());
         assert!(benchmark_info("mem-chase").is_some() && benchmark_info("loop-lu").is_some());
         assert!(benchmark_info("nope").is_none());
+        // The v1 sample traces, from examples/legacy/traces.
+        assert!(c.iter().any(|e| matches!(e.group, Group::Trace) && e.title == "histtab_tid_0_ctr_0.csv"));
     }
 }

@@ -88,7 +88,7 @@ fn config_resolves_a_file_over_a_preset_with_overrides() {
 
 #[test]
 fn trace_honours_every_configuration_option() {
-    let trace = repo("data/histtab_tid_0_ctr_0.csv");
+    let trace = repo("examples/legacy/traces/histtab_tid_0_ctr_0.csv");
     let dir = scratch("trace");
     let json = dir.join("t.json").to_string_lossy().into_owned();
     let out = simpipe(&["trace", &trace, "--max-cycles", "50", "--json", &json]);
@@ -98,6 +98,25 @@ fn trace_honours_every_configuration_option() {
     assert_eq!(v["cycles"], 50);
     assert_eq!(v["config_name"], "simpipe-mt", "trace defaults to the simpipe-mt preset");
     assert_eq!(v["meta"]["programs"][0]["name"], "histtab_tid_0_ctr_0.csv");
+}
+
+#[test]
+fn trace_rejects_program_only_options() {
+    let dir = scratch("trace-opts");
+    let trace = write(&dir, "t.csv", "pc,m_inst\n4096,19\n4100,19\n");
+    for (args, needle) in [
+        (&["--multithreaded"][..], "--multithreaded"),
+        (&["-s", "sim.multithreaded=true"][..], "--multithreaded"),
+        (&["--gpu-preset", "edu-tiny"][..], "--gpu-preset"),
+    ] {
+        let mut a = vec!["trace", trace.as_str()];
+        a.extend_from_slice(args);
+        let out = simpipe(&a);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains(needle), "{args:?}: {err}");
+    }
+    assert!(simpipe(&["trace", &trace]).status.success());
 }
 
 #[test]
@@ -113,11 +132,14 @@ fn sweep_reports_multicore_miss_rates_and_quotes_errors() {
         "--param",
         "cores=1,2",
         "--param",
-        "ooo.rob_size=x,64",
+        "sim.strict_memory=true,false",
         "-j",
         "2",
     ]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // Every row is written; the failed runs make the command fail.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("simpipe: 2 of 4 runs failed (see the error column)"), "{err}");
     let text = String::from_utf8(out.stdout).unwrap();
     let mut lines = text.lines();
     let header: Vec<&str> = lines.next().unwrap().split(',').collect();
@@ -126,7 +148,7 @@ fn sweep_reports_multicore_miss_rates_and_quotes_errors() {
     for line in lines {
         rows += 1;
         let f: Vec<&str> = line.splitn(header.len(), ',').collect();
-        if f[col("ooo.rob_size")] == "x" {
+        if f[col("sim.strict_memory")] == "true" {
             // The error message contains commas: it must be one quoted field.
             assert!(f[col("error")].starts_with('"') && f[col("error")].ends_with('"'), "{line}");
         } else {
@@ -135,6 +157,29 @@ fn sweep_reports_multicore_miss_rates_and_quotes_errors() {
         }
     }
     assert_eq!(rows, 4);
+}
+
+/// Bad `--param` axes fail before anything runs, with exit code 2.
+#[test]
+fn sweep_rejects_bad_parameters_up_front() {
+    let prog = repo("examples/riscv/dep_chain.s");
+    for (param, why) in [
+        ("nope=1", "--param nope=1: unknown config key `nope`"),
+        ("ooo.rob_size=", "--param `ooo.rob_size=`: empty value"),
+        ("ooo.rob_size=32,,64", "empty value"),
+        ("=1,2", "no parameter name before `=`"),
+        ("ooo.rob_size=32,abc", "--param ooo.rob_size=abc: "),
+        ("ooo.rob_size", "--param expects KEY=V1,V2"),
+    ] {
+        let out = simpipe(&["sweep", &prog, "--param", param]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{param}: {err}");
+        assert!(err.contains(why) && !err.contains("simulating"), "{param}: {err}");
+        assert!(out.stdout.is_empty(), "{param}: no rows");
+    }
+    let out = simpipe(&["sweep", &prog, "--param", "ooo.rob_size=32", "--param", "ooo.rob_size=64"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--param ooo.rob_size is given twice"));
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
@@ -223,19 +268,20 @@ fn sweep_values_may_be_json_and_programs_get_arguments() {
     // instruction (an error in the CSV).
     let prog = write(&dir, "argc.s", ".text\n_start:\n  ld t0, 0(sp)\n  li t1, 2\n  bne t0, t1, bad\n  li a0, 0\n  li a7, 93\n  ecall\nbad:\n  .word 0\n");
     let pf = r#"mem.l1d.prefetcher={"kind":"none"},{"kind":"stride","degree":2,"table":16}"#;
-    let run = |extra: &[&str]| {
+    let run = |extra: &[&str], code: i32| {
         let mut args = vec!["sweep", prog.as_str(), "-p", "ooo-small", "--param", pf, "-j", "2"];
         args.extend_from_slice(extra);
         let out = simpipe(&args);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    let csv = run(&["--", "one"]);
+    let csv = run(&["--", "one"], 0);
     let rows: Vec<&str> = csv.lines().skip(1).collect();
     assert_eq!(rows.len(), 2, "{csv}");
     assert!(rows[0].starts_with(r#""{""kind"":""none""}","#), "{csv}");
     assert!(rows.iter().all(|r| r.ends_with(',')), "no errors: {csv}");
-    let csv = run(&[]);
+    // Failed runs keep their rows, and fail the command.
+    let csv = run(&[], 2);
     assert!(csv.lines().skip(1).all(|r| r.contains("illegal instruction")), "{csv}");
 }
 
@@ -279,6 +325,11 @@ fn checkpoints_restore_under_any_configuration_with_identical_results() {
     let out = simpipe(&["checkpoint", &prog, "--at", "10", "-o", &pattern, "--out-dir", "x"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--out-dir"));
+    // ... and not offered in its help (the other subcommands keep it).
+    let help = simpipe(&["checkpoint", "--help"]);
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--out-dir"));
+    let help = simpipe(&["run", "--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--out-dir"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -370,4 +421,122 @@ fn out_dir_receives_the_files_the_program_wrote() {
     check(&sweep.join("1"));
     assert_eq!(std::fs::read_to_string(&input).unwrap(), "original input\n", "the host input is unchanged");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Multithreaded runs: the report's multicore section lists the busiest
+/// cores and threads above eight of them; `--cores-report` lists every one
+/// and adds the state of each core and thread (with `-q`, after the summary
+/// line alone).
+#[test]
+fn cores_report_expands_the_multicore_section() {
+    let run = |extra: &[&str]| {
+        let mut args = vec!["run", "par-matmul", "-p", "ooo-small", "-s", "cores=10", "--multithreaded"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "10", "20"]);
+        let out = simpipe(&args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (stdout, report) = run(&[]);
+    assert!(stdout.starts_with("matmul threads 10 n 20 checksum ") && stdout.ends_with(" ok\n"), "{stdout}");
+    assert!(
+        report.contains("--- multicore: 10 cores x 1 hardware thread, 11 software threads (10 created)"),
+        "{report}"
+    );
+    assert!(report.contains("region of interest: ") && report.contains("8 of 10 cores shown"), "{report}");
+    assert!(!report.contains("--- core 9 [") && !report.contains("Cores at cycle"), "{report}");
+    let (_, full) = run(&["--cores-report"]);
+    assert!(!full.contains("shown") && full.contains("--- core 9 [") && full.contains("Cores at cycle"), "{full}");
+    let rows = |s: &str| {
+        s.lines()
+            .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && !l.contains("busy cores"))
+            .count()
+    };
+    let (_, quiet) = run(&["-q", "--cores-report"]);
+    assert!(quiet.starts_with("--- multicore:") && !quiet.contains("simpipe report"), "{quiet}");
+    let (section, table) = quiet.split_once("\nCores at cycle ").expect("the state table follows the section");
+    let table = table.split_once('\n').map_or("", |t| t.1);
+    assert_eq!(rows(section), 10 + 11, "{quiet}");
+    assert_eq!(rows(table), 10, "one row per core:\n{quiet}");
+    assert_eq!(table.lines().filter(|l| l.trim_start().starts_with("tid ")).count(), 11, "{quiet}");
+    // The earlier name of the option is the same option.
+    let (_, old) = run(&["-q", "--threads-report"]);
+    assert_eq!(rows(&old), rows(&quiet), "{old}");
+    // A run without threads has no section: the state table alone.
+    let out = simpipe(&["run", &repo("examples/riscv/hello.s"), "-q", "--cores-report"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && err.contains("Cores at cycle") && !err.contains("--- multicore"), "{err}");
+}
+
+#[test]
+fn cores_report_lists_every_core_and_thread() {
+    let prog = repo("examples/bin/riscv/mt-counter");
+    let out = simpipe(&[
+        "run",
+        &prog,
+        "-p",
+        "ooo-small",
+        "-s",
+        "cores=2",
+        "--multithreaded",
+        "--cores-report",
+        "-q",
+        "--",
+        "2",
+        "50",
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let (_, table) = err.split_once("\nCores at cycle ").unwrap_or_else(|| panic!("{err}"));
+    let table = table.split_once('\n').map_or("", |t| t.1);
+    let rows = table.lines().filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit())).count();
+    assert_eq!(rows, 2, "one row per core:\n{err}");
+    assert_eq!(table.lines().filter(|l| l.trim_start().starts_with("tid ")).count(), 3, "{err}");
+    assert!(table.contains("mJ"), "energy per core:\n{err}");
+}
+
+/// `simpipe presets` names GPU counts in the singular when there is one,
+/// and the scheduling policy as the configuration spells it.
+#[test]
+fn presets_use_singulars_and_policy_keys() {
+    let out = simpipe(&["presets"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let tiny = text.lines().find(|l| l.trim_start().starts_with("edu-tiny")).expect("edu-tiny listed");
+    assert!(tiny.contains(" 1 CU,") && tiny.contains("1 scheduler/CU"), "{tiny}");
+    assert!(tiny.contains("(lrr scheduling)"), "{tiny}");
+    assert!(!text.contains("1 CUs") && !text.contains("(Lrr)") && !text.contains("(Gto)"), "{text}");
+    let small = text.lines().find(|l| l.trim_start().starts_with("edu-small")).expect("edu-small listed");
+    assert!(small.contains("4 CUs") && small.contains("(gto scheduling)"), "{small}");
+}
+
+/// `sim.max_samples` bounds the time series of a long run (and is set like
+/// any key).
+#[test]
+fn the_sample_cap_bounds_long_runs() {
+    let dir = scratch("cap");
+    let prog = write(
+        &dir,
+        "loop.s",
+        ".text\n_start:\n  li t0, 20000\n1:\n  addi t0, t0, -1\n  bnez t0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n",
+    );
+    let json = dir.join("st.json");
+    let out = simpipe(&[
+        "run",
+        &prog,
+        "-q",
+        "-s",
+        "sim.sample_interval=1",
+        "-s",
+        "sim.max_samples=100",
+        "--json",
+        &json.to_string_lossy(),
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let st: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+    let n = st["samples"].as_array().unwrap().len();
+    assert!((50..=100).contains(&n), "{n} samples");
+    let bad = simpipe(&["run", &prog, "-q", "-s", "sim.max_samples=1"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("sim.max_samples"));
 }

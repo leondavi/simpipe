@@ -9,7 +9,7 @@ A formula and a cask that install simpipe from the release files:
 
 The two conflict (both provide the `simpipe` command): install one of them.
 
-## Setting up the tap (once, by the owner)
+## Setting up the tap (once)
 
 Homebrew installs third-party formulas from a tap: a GitHub repository named
 `homebrew-<name>`. The tap repository does not exist yet. To create it:

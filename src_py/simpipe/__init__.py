@@ -15,22 +15,25 @@ provides the Python API::
 
 Modules: :mod:`simpipe.config`, :mod:`simpipe.sim`, :mod:`simpipe.sweep`,
 :mod:`simpipe.gpu`, :mod:`simpipe.stats`, :mod:`simpipe.legacy`,
-:mod:`simpipe.simpoint` (checkpoints and SimPoint).
+:mod:`simpipe.simpoint` (checkpoints and SimPoint), :mod:`simpipe.multicore`
+(per-thread and per-core tables, core-count scaling).
 """
 
 from . import _core
-from . import gpu, legacy
+from . import gpu, legacy, multicore
 from .simpoint import bbv, checkpoint, checkpoint_simpoints, run_simpoints
 from .config import Config, GpuConfig, dram_presets, gpu_presets, presets
 from .sim import Program, Simulator, assemble, disassemble, execute, run, run_trace
-from .stats import GpuStats, Record, Stats, table, to_dataframe
+from .stats import Cores, GpuStats, Record, Stats, table, to_dataframe
 from .sweep import compare, grid, sweep
+from .multicore import sweep_cores
 
 __version__ = _core.version()
 __author__ = "David Leon"
 
 __all__ = [
     "Config",
+    "Cores",
     "GpuConfig",
     "GpuStats",
     "Program",
@@ -49,11 +52,13 @@ __all__ = [
     "gpu_presets",
     "grid",
     "legacy",
+    "multicore",
     "presets",
     "run",
     "run_simpoints",
     "run_trace",
     "sweep",
+    "sweep_cores",
     "table",
     "to_dataframe",
 ]

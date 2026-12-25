@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import _core
 from .config import Config
-from .stats import Record, Stats
+from .stats import Cores, Record, Stats
 
 ProgramLike = Union[str, Path, bytes, "Program"]
 
@@ -141,7 +141,11 @@ class Simulator:
 
     # ------------------------------------------------------------ control
     def run(self) -> Stats:
-        """Run to completion (or a stop condition) and return statistics."""
+        """Run to completion (or a stop condition) and return statistics.
+
+        Ctrl-C interrupts the run with ``KeyboardInterrupt``; calling
+        :meth:`run` again continues where it stopped, with the same results
+        as an uninterrupted run."""
         return Stats.from_json(self._sim.run())
 
     def run_with(self, callback: Callable[["Simulator"], Optional[bool]], every: int = 10_000) -> Stats:
@@ -214,7 +218,9 @@ class Simulator:
 
     @property
     def output(self) -> str:
-        """Program stdout/stderr (thread 0)."""
+        """Program stdout/stderr (thread 0). Output longer than 24 MiB keeps
+        its first 8 MiB and at least its last 8 MiB, with a note of how many
+        bytes were left out between them."""
         return self._sim.output()
 
     def report(self) -> str:
@@ -222,12 +228,35 @@ class Simulator:
         return self._sim.report()
 
     def regs(self, core: int = 0, thread: int = 0) -> Dict[str, int]:
-        """Architectural registers of a hardware thread, by name."""
+        """Architectural registers of a hardware thread, by name
+        (``ValueError`` if the core or thread does not exist)."""
         return dict(self._sim.regs(core, thread))
 
     def pc(self, core: int = 0, thread: int = 0) -> int:
         """Current PC of a hardware thread."""
         return self._sim.pc(core, thread)
+
+    def thread_snapshot(self) -> Record:
+        """Every hardware context and software thread right now: a record with
+        ``cycle``, ``multithreaded``, ``contexts`` and ``threads``.
+
+        Each context has ``ctx``, ``core``, ``hw_thread``, ``tid`` (the thread
+        on it, ``None`` while idle), ``pc``, ``os_busy_until``, ``insts`` and
+        ``slice_insts``. Each thread has ``tid``, ``state`` (``running``,
+        ``ready``, ``blocked`` or ``exited``), ``ctx``, ``last_ctx``, ``pc``,
+        ``insts``, ``blocked`` (``futex``, ``join`` or ``sleep``), ``futex``
+        (the word it waits on), ``wake_at`` (the cycle a timed wait or sleep
+        ends) and ``affinity`` (the contexts it may use). Context ``k`` is
+        hardware thread ``k // cores`` of core ``k % cores``. Without
+        ``sim.multithreaded`` every context runs its own copy of the program
+        and is listed as one thread whose ``tid`` is the context number.
+        Calling it between :meth:`step` calls changes nothing.
+
+        >>> snap = sim.thread_snapshot()                          # doctest: +SKIP
+        >>> [(t.tid, t.state, t.blocked) for t in snap.threads]  # doctest: +SKIP
+        [(1000, 'blocked', 'join'), (1001, 'running', None)]
+        """
+        return Record.wrap(json.loads(self._sim.thread_snapshot()))
 
     def disasm(self, pc: Optional[Address] = None, n: int = 16) -> List[Tuple[int, str]]:
         """Disassemble ``n`` instructions from ``pc`` (an address or a
@@ -268,7 +297,9 @@ class Simulator:
         """Read ``size`` bytes of guest memory at ``addr`` (an address or a
         symbol). Costs no simulated time and changes nothing; memory never
         written reads as zero. The memory is the functional state, which may
-        run ahead of commit by the instructions in flight."""
+        run ahead of commit by the instructions in flight. One call reads at
+        most 1 GiB; a range past the end of the address space, or a core or
+        thread that does not exist, raises ``ValueError``."""
         return self._sim.read_mem(self.address(addr), int(size), core, thread)
 
     def write_mem(self, addr: Address, data: Union[bytes, bytearray], core: int = 0, thread: int = 0) -> None:
@@ -311,6 +342,27 @@ class Simulator:
         """Read a NUL-terminated string (at most ``max_len`` bytes)."""
         raw = self.read_mem(addr, int(max_len), core, thread)
         return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+    def cores(self, window: int = 8, trail: int = 16, registers: bool = True, energy: bool = False) -> Cores:
+        """A snapshot of every core and thread right now, as the GUI's
+        Cores tab shows it: per core its IPC (whole run and last sampling
+        interval), occupancy of the window structures, the oldest
+        instructions in flight and why they wait, the current stall,
+        branch and cache figures and, per hardware thread, its state and
+        PCs; with ``sim.multithreaded`` also every software thread.
+
+        It changes nothing and is cheap enough to call often (for example
+        from :meth:`run_with`). ``window`` and ``trail`` bound the
+        in-flight instructions per core and the recently committed PCs per
+        hardware thread (the latter need ``sim.pipeview_capacity``);
+        ``registers`` reads stack and thread pointers; ``energy`` adds each
+        core's energy so far (it computes the statistics, so it is slower).
+
+        >>> c = sim.cores()                                            # doctest: +SKIP
+        >>> [(k.core, k.ipc, k.stall.kind) for k in c.cores]           # doctest: +SKIP
+        >>> c.contexts()[0].commit_pc                                  # doctest: +SKIP
+        """
+        return Cores.from_json(self._sim.cores(int(window), int(trail), bool(registers), bool(energy)))
 
     def pipeview(self, core: int = 0) -> List[Record]:
         """Recorded pipeline timelines (enable with ``sim.pipeview_capacity``)."""

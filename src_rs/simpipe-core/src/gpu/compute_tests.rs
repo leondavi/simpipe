@@ -688,6 +688,14 @@ fn tmac_configuration_errors() {
         .unwrap();
     let e = small().launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("only 8 of 32 lanes") && e.contains("diverged"), "{e}");
+    // Diverged by a branch (the SG's stack holds part of its lanes): not
+    // called a partial SG.
+    let k = Gpu::assemble(
+        "mov r4, %laneid\nsetp.lt.u32 p0, r4, 8\n@p0 bra SKIP\ntmac.m8n8k8.f32.f16 {r0, r1}, r2, r3, {r0, r1}\nSKIP:\n",
+    )
+    .unwrap();
+    let e = small().launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap_err().to_string();
+    assert!(e.contains("only 24 of 32 lanes") && e.contains("diverged") && !e.contains("partial"), "{e}");
     for (src, want) in [
         ("tmac.m8n8k8.f16.f16 r0, r1, r2, r0", "types must be"),
         ("tmac.f32.f16 r0, r1, r2, r0", "tile shape"),
@@ -1094,6 +1102,67 @@ fn fast_paths_do_not_change_the_new_features() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Under the relaxed model an L1 fill made while the CU's own store to the
+/// line is still in flight includes that store: a later L1 hit (the same
+/// thread, or another SG of the WG after `bar.sync`) reads the stored
+/// value, as under the coherent model.
+#[test]
+fn relaxed_model_fill_sees_own_pending_stores() {
+    let own = Gpu::assemble(
+        ".kernel own_store
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r2, %tid.x
+    setp.ne.u32 p0, r2, 0
+    @p0 exit
+    st.global.u32 [r0], 5
+    ld.global.u32 r3, [r0]
+    st.global.u32 [r1], r3
+    mov r6, 0
+SPIN:
+    add r6, r6, 1
+    setp.lt.u32 p1, r6, 300
+    @p1 bra SPIN
+    ld.global.u32 r4, [r0]
+    st.global.u32 [r1+4], r4
+",
+    )
+    .unwrap();
+    let wg = Gpu::assemble(
+        ".kernel wg_stale
+    ld.param r0, [0]
+    ld.param r1, [1]
+    mov r2, %tid.x
+    setp.eq.u32 p0, r2, 0
+    @p0 st.global.u32 [r0], 7
+    bar.sync
+    setp.ne.u32 p1, r2, 32
+    @p1 exit
+    ld.global.u32 r3, [r0]
+    st.global.u32 [r1], r3
+    mov r6, 0
+SPIN:
+    add r6, r6, 1
+    setp.lt.u32 p2, r6, 300
+    @p2 bra SPIN
+    ld.global.u32 r4, [r0]
+    st.global.u32 [r1+4], r4
+",
+    )
+    .unwrap();
+    for model in [MemoryModel::Coherent, MemoryModel::Relaxed] {
+        for (k, threads, want) in [(&own, 1, [5, 5]), (&wg, 64, [7, 7])] {
+            let mut cfg = preset("edu-small").unwrap();
+            cfg.memory_model = model;
+            let mut g = Gpu::new(cfg).unwrap();
+            let (x, out) = (g.alloc(4), g.alloc(8));
+            let s = g.launch(k, [1, 1, 1], [threads, 1, 1], &[x as u32, out as u32]).unwrap();
+            assert_eq!(g.read_u32s(out, 2), want, "{model:?} {}", k.name);
+            assert_eq!(s.stale_loads, 0);
         }
     }
 }

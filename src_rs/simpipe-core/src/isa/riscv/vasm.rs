@@ -405,6 +405,25 @@ pub fn disasm(i: &Inst) -> String {
         }
         _ => {
             let Some(d) = super::vector::lookup_def(raw) else { return format!(".word 0x{raw:08x}") };
+            let mask = if (raw >> 25) & 1 == 0 { ", v0.t" } else { "" };
+            // The standard aliases, as GNU objdump prints them.
+            let alias = match d.name {
+                "vrsub.vx" if rs1 == 0 => Some("vneg.v"),
+                "vxor.vi" if rs1 == 31 => Some("vnot.v"),
+                "vfsgnjn.vv" if rs1 == rs2 => Some("vfneg.v"),
+                "vfsgnjx.vv" if rs1 == rs2 => Some("vfabs.v"),
+                "vwadd.vx" if rs1 == 0 => Some("vwcvt.x.x.v"),
+                "vwaddu.vx" if rs1 == 0 => Some("vwcvtu.x.x.v"),
+                "vnsrl.wx" if rs1 == 0 => Some("vncvt.x.x.w"),
+                "vmxor.mm" if rs1 == rd && rs2 == rd => return format!("vmclr.m v{rd}"),
+                "vmxnor.mm" if rs1 == rd && rs2 == rd => return format!("vmset.m v{rd}"),
+                "vmand.mm" if rs1 == rs2 => Some("vmmv.m"),
+                "vmnand.mm" if rs1 == rs2 => Some("vmnot.m"),
+                _ => None,
+            };
+            if let Some(a) = alias {
+                return format!("{a} v{rd}, v{rs2}{mask}");
+            }
             let simm = (((rs1 as i32) << 27) >> 27).to_string();
             let mut parts: Vec<String> = vec![];
             for c in d.pat.bytes() {
@@ -468,6 +487,34 @@ mod tests {
         assert_eq!(word("vmv4r.v v8, v12"), 0x9ec1_b457);
         assert_eq!(word("vl8re32.v v0, (a0)"), 0xe285_6007);
         assert_eq!(word("vredsum.vs v1, v2, v3"), 0x0221_a0d7);
+    }
+
+    #[test]
+    fn standard_aliases_disassemble_as_gnu_objdump_prints_them() {
+        // (source, GNU objdump output) for the encodings binutils 2.42 gives.
+        for (src, want) in [
+            ("vneg.v v1, v2", "vneg.v v1, v2"),
+            ("vrsub.vx v1, v2, zero, v0.t", "vneg.v v1, v2, v0.t"),
+            ("vnot.v v1, v2", "vnot.v v1, v2"),
+            ("vfneg.v v1, v2", "vfneg.v v1, v2"),
+            ("vfsgnjn.vv v15, v4, v4, v0.t", "vfneg.v v15, v4, v0.t"),
+            ("vfabs.v v1, v2", "vfabs.v v1, v2"),
+            ("vmmv.m v1, v2", "vmmv.m v1, v2"),
+            ("vmnot.m v1, v2", "vmnot.m v1, v2"),
+            ("vmclr.m v3", "vmclr.m v3"),
+            ("vmset.m v3", "vmset.m v3"),
+            ("vwcvt.x.x.v v2, v4", "vwcvt.x.x.v v2, v4"),
+            ("vwcvtu.x.x.v v2, v4", "vwcvtu.x.x.v v2, v4"),
+            ("vncvt.x.x.w v1, v2", "vncvt.x.x.w v1, v2"),
+            // Not aliases: different registers or a nonzero scalar.
+            ("vrsub.vx v1, v2, a0", "vrsub.vx v1, v2, a0"),
+            ("vmxor.mm v1, v2, v2", "vmxor.mm v1, v2, v2"),
+            ("vfsgnjn.vv v1, v2, v3", "vfsgnjn.vv v1, v2, v3"),
+        ] {
+            assert_eq!(rt(src), want, "{src}");
+        }
+        assert_eq!(word("vneg.v v1, v2"), 0x0e20_40d7);
+        assert_eq!(word("vmclr.m v3"), 0x6e31_a1d7);
     }
 
     #[test]
@@ -592,10 +639,10 @@ mod tests {
         assert_eq!(rt("vsetvli a0, a1, e64, mf8, ta, mu"), "vsetvli a0, a1, e64, mf8, ta, mu");
         assert_eq!(rt("vsetivli t0, 31, e16, m2, tu, ma"), "vsetivli t0, 31, e16, m2, tu, ma");
         assert_eq!(rt("vsetvli a0, a1, 0x7ff"), "vsetvli a0, a1, 0x7ff");
-        assert_eq!(rt("vneg.v v1, v2"), "vrsub.vx v1, v2, zero");
-        assert_eq!(rt("vnot.v v1, v2, v0.t"), "vxor.vi v1, v2, -1, v0.t");
-        assert_eq!(rt("vmclr.m v3"), "vmxor.mm v3, v3, v3");
-        assert_eq!(rt("vfabs.v v1, v2"), "vfsgnjx.vv v1, v2, v2");
+        assert_eq!(rt("vneg.v v1, v2"), "vneg.v v1, v2");
+        assert_eq!(rt("vnot.v v1, v2, v0.t"), "vnot.v v1, v2, v0.t");
+        assert_eq!(rt("vmclr.m v3"), "vmclr.m v3");
+        assert_eq!(rt("vfabs.v v1, v2"), "vfabs.v v1, v2");
         assert!(assemble("vsetvli a0, a1, m2").is_err());
         assert!(assemble("vsetivli a0, 32, e8").is_err());
         assert!(assemble("vadd.vi v1, v2, 16").is_err());

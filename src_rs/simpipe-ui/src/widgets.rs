@@ -545,7 +545,10 @@ pub fn kpi_grid(ui: &mut egui::Ui, tiles: Vec<Kpi>) {
     let gap = 10.0;
     let w = ui.available_width();
     let min_w = 168.0;
-    let cols = (((w + gap) / (min_w + gap)).floor() as usize).clamp(1, tiles.len().max(1));
+    let fit = (((w + gap) / (min_w + gap)).floor() as usize).clamp(1, tiles.len().max(1));
+    // As few rows as fit, balanced: nine tiles in rows of four would leave
+    // one alone, so they go in rows of three.
+    let cols = tiles.len().max(1).div_ceil(tiles.len().max(1).div_ceil(fit));
     let tile_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
     for row in tiles.chunks(cols) {
         ui.horizontal(|ui| {
@@ -755,6 +758,78 @@ pub fn fmt_sep(v: u64) -> String {
     out
 }
 
+/// Axis formatter for small values: 1200000 -> "1.2M", 2.5 -> "2.5",
+/// 0.25 -> "0.25", 3 -> "3".
+pub fn fmt_axis_fine(v: f64) -> String {
+    let a = v.abs();
+    if a < 1e-12 {
+        // Also -0.
+        "0".to_string()
+    } else if a >= 1e3 {
+        fmt_axis(v)
+    } else if (v - v.round()).abs() < 1e-9 {
+        format!("{v:.0}")
+    } else if a >= 10.0 {
+        format!("{v:.1}")
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Points kept of a time series for plotting (see [`decimate`]).
+pub const PLOT_POINTS: usize = 2048;
+
+/// At most about `max` points of a time series, for plotting: past that,
+/// each bucket of consecutive points keeps its minimum and its maximum, in
+/// time order, so peaks and dips stay visible; the last point is kept so
+/// the line reaches the end. Deterministic.
+pub fn decimate(pts: &[[f64; 2]], max: usize) -> Vec<[f64; 2]> {
+    let max = max.max(4);
+    if pts.len() <= max {
+        return pts.to_vec();
+    }
+    let buckets = max / 2;
+    let mut out = Vec::with_capacity(max + 1);
+    for b in 0..buckets {
+        let lo = b * pts.len() / buckets;
+        let hi = ((b + 1) * pts.len() / buckets).max(lo + 1);
+        let s = &pts[lo..hi];
+        let (mut lo_i, mut hi_i) = (0, 0);
+        for (i, p) in s.iter().enumerate() {
+            if p[1] < s[lo_i][1] {
+                lo_i = i;
+            }
+            if p[1] > s[hi_i][1] {
+                hi_i = i;
+            }
+        }
+        let (a, c) = (lo_i.min(hi_i), lo_i.max(hi_i));
+        out.push(s[a]);
+        if c != a {
+            out.push(s[c]);
+        }
+    }
+    if let (Some(l), Some(e)) = (out.last(), pts.last()) {
+        if l != e {
+            out.push(*e);
+        }
+    }
+    out
+}
+
+/// The top of a plot's y range for these points: a little above the
+/// largest value, and 1 when every value is zero (or there are none), so a
+/// flat series still gets a readable axis.
+pub fn plot_top(pts: &[[f64; 2]]) -> f64 {
+    let top = pts.iter().map(|p| p[1]).filter(|v| v.is_finite()).fold(0.0, f64::max);
+    if top > 0.0 {
+        top * 1.08
+    } else {
+        1.0
+    }
+}
+
 /// Axis formatter: 1200000 -> "1.2M".
 pub fn fmt_axis(v: f64) -> String {
     let a = v.abs();
@@ -779,5 +854,56 @@ mod tests {
         assert_eq!(fmt_sep(1000), "1,000");
         assert_eq!(fmt_axis(1_200_000.0), "1.2M");
         assert_eq!(fmt_count(12_345), "12.3K");
+    }
+
+    #[test]
+    fn decimation_keeps_extremes_and_bounds_the_size() {
+        let pts: Vec<[f64; 2]> = (0..100_000).map(|i| [i as f64, ((i * 7919) % 1000) as f64]).collect();
+        let d = decimate(&pts, PLOT_POINTS);
+        assert!(d.len() <= PLOT_POINTS + 1, "{}", d.len());
+        assert!(d.windows(2).all(|w| w[0][0] < w[1][0]), "time order");
+        let max = |v: &[[f64; 2]]| v.iter().map(|p| p[1]).fold(f64::MIN, f64::max);
+        let min = |v: &[[f64; 2]]| v.iter().map(|p| p[1]).fold(f64::MAX, f64::min);
+        assert_eq!((max(&d), min(&d)), (max(&pts), min(&pts)));
+        assert_eq!(d.last(), pts.last());
+        // A spike survives.
+        let mut spiky = vec![[0.0, 1.0]; 50_000];
+        for (i, p) in spiky.iter_mut().enumerate() {
+            p[0] = i as f64;
+        }
+        spiky[31_337][1] = 99.0;
+        assert!(decimate(&spiky, 512).iter().any(|p| p[1] == 99.0));
+        // Short series are unchanged.
+        assert_eq!(decimate(&pts[..10], PLOT_POINTS), pts[..10].to_vec());
+    }
+
+    #[test]
+    fn kpi_rows_are_balanced() {
+        // (tiles, columns that fit) -> columns used
+        let cols = |n: usize, fit: usize| n.div_ceil(n.div_ceil(fit));
+        assert_eq!(cols(9, 4), 3);
+        assert_eq!(cols(9, 9), 9);
+        assert_eq!(cols(10, 4), 4);
+        assert_eq!(cols(8, 3), 3);
+        assert_eq!(cols(6, 4), 3);
+        assert_eq!(cols(1, 4), 1);
+    }
+
+    #[test]
+    fn fine_axis_labels() {
+        assert_eq!(fmt_axis_fine(0.0), "0");
+        assert_eq!(fmt_axis_fine(-0.0), "0");
+        assert_eq!(fmt_axis_fine(3.0), "3");
+        assert_eq!(fmt_axis_fine(0.25), "0.25");
+        assert_eq!(fmt_axis_fine(0.5), "0.5");
+        assert_eq!(fmt_axis_fine(12.5), "12.5");
+        assert_eq!(fmt_axis_fine(2_500_000.0), "2.5M");
+    }
+
+    #[test]
+    fn flat_series_get_a_readable_range() {
+        assert_eq!(plot_top(&[[0.0, 0.0], [1.0, 0.0]]), 1.0);
+        assert_eq!(plot_top(&[]), 1.0);
+        assert!((plot_top(&[[0.0, 2.0]]) - 2.16).abs() < 1e-9);
     }
 }

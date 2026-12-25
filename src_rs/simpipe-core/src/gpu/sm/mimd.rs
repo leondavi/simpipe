@@ -19,7 +19,8 @@
 use super::models::{ModelState, WindowEntry};
 use super::*;
 
-fn is_collective(ins: &Instr) -> bool {
+/// SG collectives: they combine the values of the lanes of an SG.
+pub(super) fn is_collective(ins: &Instr) -> bool {
     matches!(ins.op, Opcode::Shfl(_) | Opcode::Vote(_) | Opcode::SgReduce(_) | Opcode::SgScan(..))
 }
 

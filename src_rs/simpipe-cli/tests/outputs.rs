@@ -101,9 +101,10 @@ fn sweep_writes_json_with_parameters_and_statistics() {
     assert_eq!(v.as_array().unwrap().len(), 1);
     assert_eq!(std::fs::read_to_string(&csvf).unwrap().lines().count(), 2);
 
-    // Errors are recorded per run.
-    let (out, _) = ok(&["sweep", &prog, "--param", "ooo.rob_size=0", "--json", "-"]);
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    // Errors are recorded per run (and fail the command once written).
+    let failed = simpipe(&["sweep", &prog, "--param", "ooo.rob_size=0", "--json", "-"]);
+    assert_eq!(failed.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
     assert!(v[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{v}");
     assert!(v[0].get("stats").is_none());
 }

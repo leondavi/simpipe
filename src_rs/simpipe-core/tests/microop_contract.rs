@@ -252,6 +252,8 @@ fn programs(isa: &str) -> Vec<(String, Program)> {
     let mut v: Vec<_> = std::fs::read_dir(format!("{ROOT}examples/bin/{isa}"))
         .unwrap()
         .map(|e| e.unwrap().path())
+        // Every bundled program, threaded ones included: their main thread
+        // runs on its own here, up to the budget (or its first clone).
         .filter(|p| p.is_file())
         .collect();
     v.sort();
@@ -351,7 +353,7 @@ fn x86_load_addresses_are_the_addresses_read() {
 #[test]
 fn gem5_trace_replay_honours_the_microop_contract() {
     for file in ["histtab_tid_0_ctr_0.csv", "dummy.csv"] {
-        let path = format!("{ROOT}data/{file}");
+        let path = format!("{ROOT}examples/legacy/traces/{file}");
         let mut t = Gem5CsvTrace::from_path(&path, "").unwrap();
         let mut rep = Report::default();
         let (i, _) = audit(file, &mut t, u64::MAX, &mut rep);

@@ -1,25 +1,36 @@
-# Heterogeneous CPU + GPU simulation
-
-A CPU program can drive the simulated GPU in the same simulation: it allocates device memory, copies data, launches kernels and waits for them, while the CPU cores and the GPU share one clock and one DRAM. This shows the whole picture of an accelerated program: copy costs, CPU time spent waiting, and the CPU and GPU slowing each other down in memory.
+---
+title: CPU + GPU simulation
+description: Run a RISC-V program that drives the simulated GPU in the same simulation - device memory, copies, kernel launches and streams - with the CPU and GPU sharing one clock and one DRAM.
+lede: Most accelerated programs spend part of their time on the CPU, copying data and waiting for the device. In heterogeneous mode a CPU program drives the simulated GPU itself - it allocates device memory, copies data, launches kernels and waits for them - while the cores and the GPU share one clock and one DRAM. You see the whole picture: what the copies cost, how long the CPU waits, and how the two slow each other down in memory.
+---
 
 ## Quick start
 
-```bash
+```shell
 simpipe run hetero_demo --gpu-preset edu-small
 ```
 
-`hetero_demo` is a bundled RISC-V program ([`examples/hetero/hetero_demo.c`](https://github.com/leondavi/simpipe/blob/master/examples/hetero/hetero_demo.c)). It runs the bundled `vector_add` and `reduce_shared` kernels and a kernel embedded in the program as a string, and checks every result on the CPU:
+`hetero_demo` is a bundled RISC-V program ([`examples/hetero/hetero_demo.c`](https://github.com/leondavi/simpipe/blob/master/examples/hetero/hetero_demo.c)). It runs the bundled `vector_add` and `reduce_shared` kernels plus a kernel embedded in the program as a string, and checks every result on the CPU:
 
-```text
-vector_add: 2048 elements, ok (waited ... cycles)
-reduce_shared: sum ..., expected ..., ok
+```output
+vector_add: 2048 elements, ok (waited 7764 cycles)
+reduce_shared: sum 16772773, expected 16772773, ok
 stream_sum: 512 threads, ok
 all results correct
 ```
 
-After the CPU report, simpipe prints one line per kernel. With `--json FILE` the results have a `gpu` section: every kernel's statistics, every command the program queued with its stream and its submit, start and end cycles, and the host-link counters.
+After the usual CPU report, simpipe adds one line per kernel:
 
-Any GPU preset works, and `--gpu-set KEY=VALUE` changes the GPU configuration (for example `--gpu-set l2_slices=4`). In a configuration file the same is
+```output
+GPU edu-small: 3 kernels, 4 uploads (65536 B), 3 downloads (10244 B)
+  vector_add                 2698 cycles  IPC 0.451  L2 hit 0.0%  DRAM reads 512
+  reduce_shared              6180 cycles  IPC 3.537  L2 hit 2.3%  DRAM reads 1025
+  stream_sum                 5826 cycles  IPC 0.428  L2 hit 0.0%  DRAM reads 512
+```
+
+With `--json FILE` the results gain a `gpu` section: every kernel's statistics, every command the program queued (with its stream and its submit, start and end cycles) and the host-link counters.
+
+Any GPU preset works, and `--gpu-set KEY=VALUE` changes the GPU's configuration, for example `--gpu-set l2_slices=4`. In a configuration file the same reads:
 
 ```toml
 [gpu]
@@ -42,6 +53,8 @@ The program talks to the device through a handful of simpipe system calls. [`exa
 | `simpipe_gpu_sync(stream)` | Wait for a stream by polling `simpipe_gpu_query` |
 | `simpipe_gpu_cycle()` | The current cycle of the shared clock |
 
+A vector add from the CPU side looks like any accelerator program:
+
 ```c
 #include "simpipe_gpu.h"
 
@@ -55,43 +68,47 @@ simpipe_gpu_download(0, c, dc, sizeof c);
 simpipe_gpu_sync(0);   /* c now holds a + b */
 ```
 
-Work is queued on streams 0 to 7 and runs asynchronously, with the semantics of the GPU's [streams](gpu-simt.html#streams-timed-copies-and-launch-plans): commands of one stream run in order, different streams overlap, copies take time on the host link. A download's data is written to host memory when a query of its stream reports it finished, so always sync before reading downloaded data. Without a GPU every call returns `-ENOSYS` and `simpipe_gpu_alloc` returns 0, so a program can detect it.
+Work goes on streams 0 to 7 and runs asynchronously, with the semantics of the GPU's [streams](gpu-simt.html#streams-timed-copies-and-launch-plans): commands of one stream run in order, different streams overlap, and copies take time on the host link. A download's data lands in host memory when a query of its stream reports it finished, so always sync before you read downloaded data. Without a GPU every call returns `-ENOSYS` and `simpipe_gpu_alloc` returns 0, so a program can tell and fall back to the CPU.
 
 Build programs as static RISC-V Linux executables, as [`examples/hetero/build.sh`](https://github.com/leondavi/simpipe/blob/master/examples/hetero/build.sh) does:
 
-```bash
+```shell
 zig cc -target riscv64-linux-musl -static -O2 -o prog prog.c
 simpipe run prog --gpu-preset edu-small
 ```
 
 ## One clock
 
-The CPU cores and the GPU run in lockstep on one clock: every cycle, the simulator first simulates the GPU up to that cycle and then the cores. The GPU therefore runs at the CPU's clock frequency (`freq_ghz`). While the GPU is idle, or only copies are in flight, cycles in which nothing happens are skipped as usual. Runs are deterministic: the same program and configuration give the same cycles on any host.
+The CPU cores and the GPU run in lockstep on one clock: every cycle, simpipe first advances the GPU to that cycle and then the cores. The GPU therefore runs at the CPU's frequency (`freq_ghz`). While the GPU is idle, or only copies are in flight, cycles in which nothing happens are skipped as usual. Runs are deterministic: the same program and configuration give the same cycles on any host.
 
-Waiting is polling: `simpipe_gpu_sync` calls the query until it succeeds, so a core that waits keeps executing instructions, as a driver spinning on a completion flag does. The CPU statistics include those cycles.
+Waiting is polling. `simpipe_gpu_sync` calls the query until it succeeds, so a waiting core keeps executing instructions, the way a driver spins on a completion flag, and the CPU statistics include those cycles. The `waited 7764 cycles` in the demo's first line is exactly that time.
 
 ## One DRAM
 
-The GPU's L2 misses go to the CPU's DRAM. Its configuration is the CPU's `mem.dram`; the GPU preset's own `dram` section is not used. Device memory is a separate region of the same channels, so CPU and GPU requests compete for the same banks, row buffers and buses. Run the demo's second mode to see it:
+The GPU's L2 misses go to the CPU's DRAM. Its configuration is the CPU's `mem.dram`; the GPU preset's own `dram` section is not used. Device memory is a separate region of the same channels, so CPU and GPU requests compete for the same banks, row buffers and buses. The demo's second mode shows it:
 
-```bash
+```shell
 simpipe run hetero_demo --gpu-preset edu-small -- contend
 ```
 
-It times a memory-bound CPU loop (one load per 64-byte line of a 4 MiB array) first alone, then while a GPU kernel streams through 4 MiB of device memory eight times:
+It times a memory-bound CPU loop (one load per 64-byte line of a 4 MiB array), first alone and then while a GPU kernel streams through 4 MiB of device memory eight times:
 
-```text
-cpu loop alone: ... cycles
-cpu loop with gpu: ... cycles
+```output
+cpu loop alone: 229409 cycles
+cpu loop with gpu: 234182 cycles
+gpu still running after the loop: yes
+gpu result ok, checksum 51538821120
 ```
 
-The second loop is slower because half of the DRAM bandwidth now goes to the GPU. Each kernel's `dram` statistics count the shared DRAM's activity while the kernel ran, the CPU's traffic included; the CPU report's DRAM statistics count everything.
+The loop runs about 2% slower the second time, because the GPU's traffic now takes turns with it at the shared DRAM; the third line confirms that the two really overlapped. This mode simulates almost 14 million cycles, so give it several seconds.
 
 ## Statistics of the GPU kernels
 
-Each kernel's statistics describe the DRAM it really uses: its roofline's DRAM peak is the CPU's DRAM (`mem.dram` at `freq_ghz`), and its `dram` counters are the shared DRAM's activity while it ran. At the end of a kernel the dirty L2 lines are written back to the shared DRAM, queued behind whatever the CPU is doing; the CPU's queued writes are not forced out, so `l2_flush_cycles` is 0.
+Each kernel's statistics describe the DRAM it actually shares. Its roofline's DRAM peak is the CPU's DRAM (`mem.dram` at `freq_ghz`), and its `dram` counters are the shared DRAM's activity while the kernel ran, the CPU's traffic included; the CPU report's DRAM statistics count everything. When a kernel ends, its dirty L2 lines are written back to the shared DRAM, queued behind whatever the CPU is doing. The CPU's queued writes are not forced out, so `l2_flush_cycles` is 0.
 
-The device calls check their arguments: sizes beyond the device address space (3.5 GiB of reservations), copies over 256 MiB or outside allocated memory, more than 1 GiB of uploads queued at once, WGs over 4096 threads, grids over 2^32 WGs or fewer parameters than the kernel reads return an error code (`-ENOMEM` or `-EINVAL`) instead of stopping the simulation.
+The statistics (`gpu` in the CPU's JSON report) keep the full statistics of the first 256 launches in `kernels`, without their per-CU timelines; a program that launches kernels in a loop would otherwise make the simulator hold about 15 KB per launch. Every launch counts in `launches`, in `kernel_totals` (launches, cycles, SG and thread instructions and DRAM reads and writes per kernel) and in `energy`.
+
+The device calls check their arguments. Sizes beyond the device address space (3.5 GiB of reservations), copies over 256 MiB or outside one allocation, more than 1 GiB of uploads queued at once, more than 1 GiB of downloads queued or finished and not yet collected with a query, WGs over 4096 threads, grids over 2^32 WGs, or fewer parameters than the kernel reads return an error code (`-ENOMEM` or `-EINVAL`), and a null or inaccessible host pointer returns `-EFAULT`, instead of stopping the simulation.
 
 ## Simplifications
 

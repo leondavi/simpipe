@@ -51,6 +51,8 @@ macro_rules! errln {
     ($($t:tt)*) => { write_stream(true, format_args!("{}\n", format_args!($($t)*))) };
 }
 
+mod legacy;
+
 #[derive(Parser)]
 #[command(name = "simpipe", version = simpipe_core::meta::LONG_VERSION, about = "simpipe — fast, flexible CPU/GPU micro-architecture simulator", long_about = None)]
 struct Cli {
@@ -262,6 +264,15 @@ enum Cmd {
         /// Print the energy and power estimate with its per-component breakdown.
         #[arg(long)]
         energy: bool,
+        /// Report every core and thread: the multicore section of a
+        /// multithreaded run in full (by default, runs with more than eight
+        /// cores or threads show the busiest ones and a summary), then the
+        /// state of each core and thread at the end (the GUI's Cores tab:
+        /// per core IPC, branch and L1D figures, energy and stall; per thread
+        /// its state, last core and PC). With -q, only these follow the
+        /// summary line.
+        #[arg(long, alias = "threads-report", conflicts_with = "sample")]
+        cores_report: bool,
         /// Statistical sampling (SMARTS): UNIT:INTERVAL instructions, e.g. 10000:1000000.
         /// Configure detailed warm-up with -s sim.sampling.detail_warmup_insts=N.
         #[arg(long, value_name = "UNIT:INTERVAL", conflicts_with_all = ["kanata", "profile"])]
@@ -280,6 +291,15 @@ enum Cmd {
         /// Write full statistics as JSON to FILE (`-`: standard output).
         #[arg(long, value_name = "FILE")]
         json: Option<String>,
+    },
+    /// Original simpipe (v1) parameters and regression on gem5 traces.
+    ///
+    /// Maps the parameters of the original Python model onto the simpipe-mt
+    /// in-order core. The v1 model's sources are at
+    /// https://github.com/leondavi/legacy_simpipe.
+    Legacy {
+        #[command(subcommand)]
+        cmd: legacy::LegacyCmd,
     },
     /// Run a program purely functionally (no timing) and report speed.
     Exec {
@@ -336,6 +356,9 @@ enum Cmd {
     /// Save a program's architectural state, run functionally to an
     /// instruction count or its region-of-interest marker, into a checkpoint
     /// that `simpipe run CHECKPOINT` continues under any configuration.
+    // A checkpoint keeps the files in its saved state: --out-dir belongs to
+    // the run that continues it, so it is hidden here (and refused).
+    #[command(mut_arg("out_dir", |a| a.hide(true)))]
     Checkpoint {
         program: String,
         /// Where to save: an instruction count or `roi` (repeatable or
@@ -467,6 +490,11 @@ enum Cmd {
         /// Print the energy and power estimate of the launch with its breakdown.
         #[arg(long)]
         energy: bool,
+        /// Launch cooperatively: every WG of the grid is resident at once,
+        /// so the kernel may synchronize the whole grid with `grid.sync`. A
+        /// grid larger than the device holds at once is rejected.
+        #[arg(long, conflicts_with_all = ["plan", "copy_timing"])]
+        cooperative: bool,
     },
     /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
     Opencl {
@@ -732,13 +760,21 @@ fn manpage() -> Result<String, SimError> {
     top.render_description_section(&mut buf).map_err(io)?;
     top.render_options_section(&mut buf).map_err(io)?;
     let mut page = String::from_utf8_lossy(&buf).into_owned();
+    // Commands with subcommands (`legacy`) get a section per subcommand too.
+    let mut subs: Vec<(String, clap::Command)> = Vec::new();
     for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
-        let m = Man::new(sub.clone());
+        subs.push((sub.get_name().to_string(), sub.clone()));
+        for inner in sub.get_subcommands().filter(|s| !s.is_hide_set() && s.get_name() != "help") {
+            subs.push((format!("{} {}", sub.get_name(), inner.get_name()), inner.clone()));
+        }
+    }
+    for (name, sub) in subs {
+        let m = Man::new(sub);
         let mut part = Vec::new();
         m.render_synopsis_section(&mut part).map_err(io)?;
         m.render_description_section(&mut part).map_err(io)?;
         m.render_options_section(&mut part).map_err(io)?;
-        page.push_str(&format!(".SH \"COMMAND: {}\"\n", sub.get_name()));
+        page.push_str(&format!(".SH \"COMMAND: {name}\"\n"));
         // The subcommand's own sections become subsections of its section.
         for line in String::from_utf8_lossy(&part).lines() {
             match line.strip_prefix(".SH ") {
@@ -857,6 +893,23 @@ fn apply_gpu_sets(gcfg: gpu::GpuConfig, set: &[String]) -> Result<gpu::GpuConfig
     serde_json::from_value(v).map_err(|e| SimError::Config(format!("GPU configuration: {e}")))
 }
 
+/// Launch `k` (cooperatively with `cooperative`, see `--cooperative`).
+fn gpu_launch(
+    dev: &mut Gpu,
+    k: &gpu::Kernel,
+    grid: &str,
+    block: &str,
+    params: &[u32],
+    cooperative: bool,
+) -> Result<gpu::LaunchStats, SimError> {
+    let (g, b) = (parse_dims(grid)?, parse_dims(block)?);
+    if cooperative {
+        dev.launch_cooperative(k, g, b, params)
+    } else {
+        dev.launch(k, g, b, params)
+    }
+}
+
 fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
     let v: Result<Vec<u32>, _> = s.split([',', 'x']).map(|p| p.trim().parse::<u32>()).collect();
     let v = v.map_err(|_| SimError::Config(format!("bad dimensions `{s}`")))?;
@@ -922,7 +975,7 @@ fn gpu_run_report(g: &simpipe_core::hetero::HeteroStats) -> String {
     let mut s = format!(
         "GPU {}: {} kernels, {} uploads ({} B), {} downloads ({} B)\n",
         g.gpu,
-        g.kernels.len(),
+        g.launches.max(g.kernels.len() as u64),
         g.link.uploads,
         g.link.upload_bytes,
         g.link.downloads,
@@ -937,6 +990,16 @@ fn gpu_run_report(g: &simpipe_core::hetero::HeteroStats) -> String {
             k.l2_hit_rate * 100.0,
             k.dram.reads
         ));
+    }
+    // Only the first launches are kept one by one: the rest in totals.
+    if g.launches > g.kernels.len() as u64 {
+        s.push_str(&format!("  ... {} more launches; every launch by kernel:\n", g.launches - g.kernels.len() as u64));
+        for t in &g.kernel_totals {
+            s.push_str(&format!(
+                "  {:<20} {:>10} launches  {:>12} cycles  {:>12} SG-insts  DRAM reads {}\n",
+                t.kernel, t.launches, t.cycles, t.warp_insts, t.dram_reads
+            ));
+        }
     }
     s
 }
@@ -1071,6 +1134,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             echo,
             quiet,
             energy,
+            cores_report,
             sample,
             io,
             args,
@@ -1108,7 +1172,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if sample.is_some() {
                 let st = sim.run_sampled()?;
                 if !echo && !quiet {
-                    print_output_to(to_stdout, &sim.output());
+                    sim.with_output(|b| print_output_to(to_stdout, &String::from_utf8_lossy(b)));
                 }
                 if quiet {
                     say(
@@ -1144,7 +1208,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             let stats = sim.run()?;
             if !echo && !quiet {
-                print_output_to(to_stdout, &sim.output());
+                sim.with_output(|b| print_output_to(to_stdout, &String::from_utf8_lossy(b)));
             }
             if quiet {
                 say(
@@ -1155,16 +1219,24 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     ),
                 );
             } else {
-                err!("{}", stats.report());
+                err!("{}", stats.report_with(cores_report));
                 if let Some(g) = &stats.gpu {
                     err!("{}", gpu_run_report(g));
                 }
+            }
+            if cores_report && quiet && stats.threading.is_some() {
+                err!("{}", simpipe_core::multicore::report_section(&stats, true));
             }
             if energy {
                 err!("{}", stats.energy.report());
                 if let Some(g) = &stats.gpu {
                     err!("GPU {} (kernels; the shared DRAM is counted above):\n{}", g.gpu, g.energy.report());
                 }
+            }
+            if cores_report {
+                let mut cores = sim.cores_snapshot();
+                cores.attach_energy(&stats.energy);
+                err!("{}", cores.report());
             }
             warn_unknown_syscalls(&stats);
             if let Some(n) = profile {
@@ -1229,6 +1301,20 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
         }
         Cmd::Trace { path, cfg, json } => {
             let c = cfg.build_over("simpipe-mt")?;
+            // A trace has no program to share memory with or to drive a GPU.
+            if c.sim.multithreaded {
+                return Err(SimError::Config(
+                    "simpipe trace replays one trace per hardware thread: --multithreaded (sim.multithreaded) \
+                     applies to programs, not traces"
+                        .into(),
+                ));
+            }
+            if c.gpu.enabled() {
+                return Err(SimError::Config(
+                    "simpipe trace cannot attach a GPU: --gpu-preset (gpu.preset) needs a program that drives it"
+                        .into(),
+                ));
+            }
             let max = cfg.max_insts.unwrap_or(0) as usize;
             let mut sim = Simulation::from_trace_path(c, &path, max)?;
             describe(&mut sim, &[]);
@@ -1239,6 +1325,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Legacy { cmd } => legacy::run(cmd),
         Cmd::Exec { program, max_insts, bbv, bbv_interval, multithreaded, io, args } => {
             let prog = load_program(&program)?;
             let mut argv = vec![file_name(&program)];
@@ -1253,7 +1340,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 let t = Instant::now();
                 let (n, p) = simpipe_core::threads::run_functional(fe, max_insts, 10_000)?;
                 let dt = t.elapsed().as_secs_f64();
-                let p = simpipe_core::threads::locked(&p);
+                let mut p = simpipe_core::threads::locked(&p);
                 let st = p.stats();
                 // The threads share one file system.
                 let written = match &io.out_dir {
@@ -1317,7 +1404,26 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 let (k, vs) = p
                     .split_once('=')
                     .ok_or_else(|| SimError::Config(format!("--param expects KEY=V1,V2, got `{p}`")))?;
-                axes.push((k.trim().to_string(), split_values(vs)?));
+                let k = k.trim();
+                if k.is_empty() {
+                    return Err(SimError::Config(format!("--param `{p}`: no parameter name before `=`")));
+                }
+                if axes.iter().any(|(a, _)| a == k) {
+                    return Err(SimError::Config(format!("--param {k} is given twice")));
+                }
+                let vals = split_values(vs)?;
+                if vals.iter().any(|v| v.is_empty()) {
+                    return Err(SimError::Config(format!("--param `{p}`: empty value")));
+                }
+                // An unknown parameter or a value of the wrong type fails here,
+                // before anything runs; combinations are checked per run.
+                for v in &vals {
+                    base.clone().set(k, v).map_err(|e| match e {
+                        SimError::Config(m) => SimError::Config(format!("--param {k}={v}: {m}")),
+                        e => e,
+                    })?;
+                }
+                axes.push((k.to_string(), vals));
             }
             let mut points: Vec<Vec<(String, String)>> = vec![vec![]];
             for (k, vs) in &axes {
@@ -1409,6 +1515,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 if path != "-" {
                     errln!("results written to {path}");
                 }
+            }
+            // Every row is written; a failed run still fails the command.
+            let failed = results.iter().filter(|r| r.is_err()).count();
+            if failed > 0 {
+                return Err(SimError::Other(format!(
+                    "{failed} of {} runs failed (see the error column)",
+                    results.len()
+                )));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1551,6 +1665,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             plan,
             profile,
             energy,
+            cooperative,
         } => {
             let to_err = is_stdout(&json);
             if let Some(path) = plan {
@@ -1607,7 +1722,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     let bufs = gpu_buffers(&mut dev, &buffers)?;
                     let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
                     params.extend(parse_scalars(&scalars)?);
-                    let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
+                    let st = gpu_launch(&mut dev, &k, &grid, &block, &params, cooperative)?;
                     let mem: Vec<Vec<u32>> = bufs.iter().map(|b| dev.read_u32s(b.1, b.2)).collect();
                     rows.push((st, mem));
                 }
@@ -1665,7 +1780,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
-            let st = dev.launch(&k, parse_dims(&grid)?, parse_dims(&block)?, &params)?;
+            let st = gpu_launch(&mut dev, &k, &grid, &block, &params, cooperative)?;
             say(to_err, &format!("{}\n", st.summary()));
             if let Some(n) = profile {
                 say(to_err, &format!("{}\n", st.profile_report(n)));
@@ -1719,13 +1834,16 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             outln!("\nGPU presets:");
             for n in gpu::PRESETS {
                 let c = gpu::preset(n).unwrap();
+                let plural = |k: u32, one: &str| if k == 1 { format!("1 {one}") } else { format!("{k} {one}s") };
+                // The policy as the configuration spells it (`scheduler = "gto"`).
+                let policy = serde_json::to_value(c.scheduler).ok().and_then(|v| v.as_str().map(String::from));
                 outln!(
-                    "  {n:<16} {} CUs, SG {}, {} SGs/CU, {} schedulers/CU ({:?})",
-                    c.num_sms,
+                    "  {n:<16} {}, SG {}, {}/CU, {}/CU ({} scheduling)",
+                    plural(c.num_sms, "CU"),
                     c.warp_size,
-                    c.max_warps_per_sm,
-                    c.schedulers_per_sm,
-                    c.scheduler
+                    plural(c.max_warps_per_sm, "SG"),
+                    plural(c.schedulers_per_sm, "scheduler"),
+                    policy.unwrap_or_default()
                 );
             }
             Ok(ExitCode::SUCCESS)

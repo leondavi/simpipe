@@ -17,6 +17,8 @@
 //!   maps), at 30 fps. The simulations advance by scripted steps and the
 //!   animation follows the video clock, so the result does not depend on the
 //!   host's speed.
+//! * `SIMPIPE_UI_CORES_MT=<n>[,<n>]`: the core counts of the Cores shots
+//!   that run a pthreads program (default 4 and 16).
 //! * `SIMPIPE_UI_SHOTS_ONLY=<tab>[,<tab>]`: captures only these tabs (and
 //!   `wizard` / `step` / `compare` / `settings`), for quick layout checks.
 //!
@@ -29,6 +31,9 @@
 //! * `SIMPIPE_UI_GPU_KERNEL=<file.simt>` and `SIMPIPE_UI_GPU_LAUNCH=
 //!   grid=X,Y,Z;block=X,Y,Z;scalars=..;buffers=type:count:init,..`: the GPU
 //!   shots run this kernel and launch instead of the built-in vector add.
+//! * `SIMPIPE_UI_GPU_PAUSE_AT=<cycles>`: the live Cores shot (`cores-live`)
+//!   starts the GPU launch paused and steps it this far (default 3000)
+//!   before the capture; `SIMPIPE_UI_CORES_CU=<n>` selects the CU it shows.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -74,6 +79,11 @@ enum Shot {
     Compare,
     /// The Settings window.
     Settings,
+    /// The Cores tab with a pthreads program on this many cores
+    /// (`sim.multithreaded`).
+    CoresMt(u32),
+    /// The GPU Cores tab in the middle of a paused launch.
+    CoresLive,
 }
 
 pub struct Shots {
@@ -91,6 +101,8 @@ pub struct Shots {
     /// When the current shot's view was entered (animations settle in
     /// real time too, such as the tab underline).
     entered: std::time::Instant,
+    /// Cores of the multithreaded program loaded for a `CoresMt` shot.
+    cores_loaded: u32,
 }
 
 impl Shots {
@@ -99,7 +111,10 @@ impl Shots {
         std::fs::create_dir_all(&dir).ok()?;
         let mut plan: Vec<Shot> = vec![Shot::Tab(Mode::Cpu, Tab::Home)];
         plan.extend(
-            Tab::CPU.iter().filter(|t| !matches!(t, Tab::Home | Tab::Compare)).map(|&t| Shot::Tab(Mode::Cpu, t)),
+            Tab::CPU
+                .iter()
+                .filter(|t| !matches!(t, Tab::Home | Tab::Compare | Tab::Cores))
+                .map(|&t| Shot::Tab(Mode::Cpu, t)),
         );
         plan.extend(
             Tab::GPU.iter().filter(|t| !matches!(t, Tab::Console | Tab::Home)).map(|&t| Shot::Tab(Mode::Gpu, t)),
@@ -108,10 +123,32 @@ impl Shots {
         plan.push(Shot::Step);
         plan.push(Shot::Compare);
         plan.push(Shot::Settings);
+        // The Cores shots run last: they pause, reload and reconfigure.
+        plan.push(Shot::Tab(Mode::Cpu, Tab::Cores));
+        // SIMPIPE_UI_CORES_MT="2,4" picks the core counts of these shots.
+        let mt: Vec<u32> = std::env::var("SIMPIPE_UI_CORES_MT")
+            .ok()
+            .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).filter(|&n| n >= 1).collect())
+            .filter(|v: &Vec<u32>| !v.is_empty())
+            .unwrap_or_else(|| vec![4, 16]);
+        plan.extend(mt.into_iter().map(Shot::CoresMt));
+        // The Cores tab after the launch, then in the middle of one.
+        plan.retain(|s| *s != Shot::Tab(Mode::Gpu, Tab::GpuCores));
+        plan.push(Shot::Tab(Mode::Gpu, Tab::GpuCores));
+        plan.push(Shot::CoresLive);
         // File numbers follow the full plan, with the shots added later (the
         // Architecture tab, Compare, Settings) numbered after everything
         // else, so that adding them kept the names of the other screenshots.
-        let late = |s: &Shot| matches!(s, Shot::Tab(_, Tab::Architecture) | Shot::Compare | Shot::Settings);
+        let late = |s: &Shot| {
+            matches!(
+                s,
+                Shot::Tab(_, Tab::Architecture | Tab::Cores | Tab::GpuCores)
+                    | Shot::Compare
+                    | Shot::Settings
+                    | Shot::CoresMt(_)
+                    | Shot::CoresLive
+            )
+        };
         let regular = plan.iter().filter(|s| !late(s)).count();
         let mut k = 0;
         let mut numbers = Vec::new();
@@ -121,6 +158,11 @@ impl Shots {
                 Shot::Tab(Mode::Gpu, Tab::Architecture) => regular + 1,
                 Shot::Compare => regular + 2,
                 Shot::Settings => regular + 3,
+                Shot::Tab(Mode::Cpu, Tab::Cores) => regular + 4,
+                Shot::CoresMt(n) if *n <= 4 => regular + 5,
+                Shot::CoresMt(_) => regular + 6,
+                Shot::Tab(Mode::Gpu, Tab::GpuCores) => regular + 7,
+                Shot::CoresLive => regular + 8,
                 _ => {
                     k += 1;
                     k - 1
@@ -139,6 +181,8 @@ impl Shots {
                 Shot::Step => keep.iter().any(|k| k == "step"),
                 Shot::Compare => keep.iter().any(|k| k == "compare"),
                 Shot::Settings => keep.iter().any(|k| k == "settings"),
+                Shot::CoresMt(_) => keep.iter().any(|k| k == "cores"),
+                Shot::CoresLive => keep.iter().any(|k| k == "cores-live"),
             });
         }
         let (plan, numbers) = numbered.into_iter().unzip();
@@ -153,6 +197,7 @@ impl Shots {
             step_ready: false,
             step_sent: false,
             entered: std::time::Instant::now(),
+            cores_loaded: 0,
         })
     }
 }
@@ -170,7 +215,19 @@ fn shot_name(i: usize, shot: Shot) -> String {
         Shot::Step => format!("{i:02}-cpu-pipeline-step.png"),
         Shot::Compare => format!("{i:02}-cpu-compare.png"),
         Shot::Settings => format!("{i:02}-settings.png"),
+        Shot::CoresMt(n) => format!("{i:02}-cpu-cores-{n}core.png"),
+        Shot::CoresLive => format!("{i:02}-gpu-cores-live.png"),
     }
+}
+
+/// A bundled example program by name.
+fn example_bin(name: &str) -> PathBuf {
+    let rel = format!("examples/bin/riscv/{name}");
+    let here = PathBuf::from(&rel);
+    if here.exists() {
+        return here;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
 /// The program the wizard screenshots import (`SIMPIPE_UI_WIZARD_FILE` overrides it).
@@ -301,8 +358,17 @@ impl App {
                 // The first CPU shots need a run that has made visible progress; rendering
                 // can be much faster than the simulation's first snapshots, so a fixed frame
                 // count is not enough. Wait (bounded) for real progress.
-                let progressed = self.snap.as_ref().is_some_and(|sn| sn.done || sn.stats.insts >= 500_000);
-                let wait = n == 0 && s.idx == 1 && !progressed && s.wait_budget > 0;
+                let mut progressed = self.snap.as_ref().is_some_and(|sn| sn.done || sn.stats.insts >= 500_000);
+                if let Shot::CoresMt(n) = s.plan[s.idx] {
+                    // The program has started its threads.
+                    let threads = self.snap.as_ref().and_then(|sn| sn.cores.process.as_ref()).map(|p| p.threads.len());
+                    progressed &= threads.is_some_and(|t| t >= n as usize);
+                }
+                if s.plan[s.idx] == Shot::Tab(Mode::Cpu, Tab::Cores) {
+                    progressed = self.snap.as_ref().is_some_and(|sn| sn.cycle >= 600_000 && !sn.running);
+                }
+                let first = s.idx == 1 || matches!(s.plan[s.idx], Shot::CoresMt(_) | Shot::Tab(Mode::Cpu, Tab::Cores));
+                let wait = n == 0 && first && !progressed && s.wait_budget > 0;
                 if wait {
                     s.wait_budget -= 1;
                 }
@@ -318,7 +384,12 @@ impl App {
                 let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);
                 let wizard_moving = self.wizard.open && !self.wizard.settled(ctx.input(|i| i.time));
                 let settled = s.entered.elapsed() >= std::time::Duration::from_millis(350);
-                if n == 0 && settled && !self.gpu_busy && !dry_busy && !wizard_moving && !self.compare.busy() {
+                let live = s.plan.get(s.idx) == Some(&Shot::CoresLive);
+                if live {
+                    self.pick_cores_sg();
+                }
+                let gpu_settled = if live { self.gpu_paused_past(pause_at()) } else { !self.gpu_busy };
+                if n == 0 && settled && gpu_settled && !dry_busy && !wizard_moving && !self.compare.busy() {
                     let slot = s.slot.clone();
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
@@ -348,6 +419,16 @@ impl App {
             }
         }
         if done {
+            // The CPU run's size and host speed (for performance checks).
+            if let Some(sn) = &self.snap {
+                eprintln!(
+                    "CPU run: {} cycles, {} instructions, {} samples, {:.0} KIPS",
+                    sn.cycle,
+                    sn.stats.insts,
+                    sn.stats.samples.len(),
+                    sn.stats.kips
+                );
+            }
             // Surface warnings and errors from the session (toasts are not captured).
             for (t, m, l) in &self.log {
                 if *l != crate::app::Level::Info {
@@ -362,7 +443,19 @@ impl App {
 
     fn enter(&mut self, s: &mut Shots) -> Phase {
         s.entered = std::time::Instant::now();
+        // Shots after the Settings window close it.
+        self.session.settings_open = false;
         let (mode, tab) = match s.plan[s.idx] {
+            Shot::Tab(Mode::Cpu, Tab::Cores) if s.cores_loaded == 0 => {
+                // The showcase paused part-way, so the window is full.
+                self.session.settings_open = false;
+                self.mode = Mode::Cpu;
+                self.reset();
+                self.step_insts = false;
+                self.send(crate::worker::Cmd::Step(600_000));
+                s.cores_loaded = 1;
+                return Phase::Warm(60);
+            }
             Shot::Tab(m, t) => (m, t),
             Shot::Wizard(k) => {
                 self.mode = Mode::Cpu;
@@ -427,29 +520,137 @@ impl App {
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
+            Shot::CoresMt(n) if s.cores_loaded != n => {
+                // A pthreads program on `n` cores: four cores show the
+                // overview and the threads table, sixteen the compact grid
+                // beside a core's details.
+                self.session.settings_open = false;
+                if self.running {
+                    self.toggle_run();
+                }
+                self.mode = Mode::Cpu;
+                self.cfg_value["cores"] = n.into();
+                self.cfg_value["sim"]["multithreaded"] = true.into();
+                let (name, args): (&str, &[&str]) = if n <= 4 {
+                    ("mt-prodcons", &["2", "2", "400000"])
+                } else {
+                    ("mt-stencil", &["16", "65536", "400"])
+                };
+                match simpipe_core::sim::Program::from_file(&example_bin(name).to_string_lossy()) {
+                    Ok(prog) => {
+                        let mut argv = vec![name.to_string()];
+                        argv.extend(args.iter().map(|a| a.to_string()));
+                        self.load_source_pub(crate::worker::Source::Program { prog, name: name.into(), args: argv });
+                    }
+                    Err(e) => eprintln!("{name}: {e}"),
+                }
+                self.cores.compact = None;
+                self.set_speed(0);
+                self.start_running();
+                s.cores_loaded = n;
+                return Phase::Warm(90);
+            }
+            Shot::CoresMt(n) => {
+                self.cores.selected = if n > 4 { Some(5) } else { None };
+                self.tab = Tab::Cores;
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
+            Shot::CoresLive => {
+                // The showcase kernel again, paused part way.
+                if self.mode != Mode::Gpu {
+                    self.enter_gpu_showcase(false);
+                }
+                if self.gpu_busy {
+                    self.send(crate::worker::Cmd::Gpu(crate::worker::GpuCmd::Stop));
+                    self.gpu_busy = false;
+                }
+                self.gpu_result = None;
+                self.mode = Mode::Gpu;
+                self.tab = Tab::GpuCores;
+                self.gpu_cores.selected_sg = None;
+                if let Some(cu) = std::env::var("SIMPIPE_UI_CORES_CU").ok().and_then(|v| v.parse().ok()) {
+                    self.gpu_cores.selected_cu = cu;
+                }
+                let chunk = self.gpu_chunk;
+                self.launch_gpu_with(false);
+                self.set_gpu_chunk(pause_at());
+                self.gpu_step();
+                self.set_gpu_chunk(chunk);
+                self.toasts.clear();
+                return Phase::Settle(40);
+            }
         };
         if mode == Mode::Gpu && self.mode != Mode::Gpu {
-            if self.running {
-                self.toggle_run();
-            }
-            match std::env::var_os("SIMPIPE_UI_GPU_KERNEL") {
-                Some(path) => {
-                    self.open_path(std::path::Path::new(&path));
-                    self.apply_launch_env();
-                }
-                None => {
-                    let gpu_demo =
-                        crate::demos::DEMOS.iter().position(|d| d.kind == crate::demos::DemoKind::Simt).unwrap_or(0);
-                    self.load_demo(gpu_demo);
-                }
-            }
-            self.mode = Mode::Gpu;
-            self.launch_gpu();
+            self.enter_gpu_showcase(true);
         }
         self.mode = mode;
         self.tab = tab;
         Phase::Settle(if tab == Tab::Pipeline { 40 } else { 24 })
     }
+}
+
+impl App {
+    /// GPU mode with the showcase kernel (`SIMPIPE_UI_GPU_KERNEL` or the
+    /// built-in vector add), launched when `launch`.
+    fn enter_gpu_showcase(&mut self, launch: bool) {
+        if self.running {
+            self.toggle_run();
+        }
+        match std::env::var_os("SIMPIPE_UI_GPU_KERNEL") {
+            Some(path) => {
+                self.open_path(std::path::Path::new(&path));
+                self.apply_launch_env();
+            }
+            None => {
+                let gpu_demo =
+                    crate::demos::DEMOS.iter().position(|d| d.kind == crate::demos::DemoKind::Simt).unwrap_or(0);
+                self.load_demo(gpu_demo);
+            }
+        }
+        self.mode = Mode::Gpu;
+        if launch {
+            self.launch_gpu();
+        }
+    }
+
+    /// The paused launch's snapshot has reached cycle `at` (or the end).
+    fn gpu_paused_past(&self, at: u64) -> bool {
+        let cores = self.gpu_result.as_ref().and_then(|r| r.cores.as_deref());
+        match cores {
+            Some(c) if self.gpu_busy => !self.gpu_running && c.cycle >= at,
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Live Cores shot: select an SG worth showing (a diverged one, else
+    /// one at a barrier, else a stalled one).
+    fn pick_cores_sg(&mut self) {
+        if self.gpu_cores.selected_sg.is_some() {
+            return;
+        }
+        let Some(s) = self.gpu_result.as_ref().and_then(|r| r.cores.as_deref()) else { return };
+        if s.cycle < pause_at() && !s.done {
+            return;
+        }
+        let Some(cu) = s.cus.iter().find(|c| c.id == self.gpu_cores.selected_cu) else { return };
+        let mut sgs: Vec<_> = cu.schedulers.iter().flat_map(|sc| &sc.sgs).collect();
+        sgs.sort_by_key(|g| (g.wg, g.index_in_wg));
+        use simpipe_core::gpu::SgState;
+        let pick = sgs
+            .iter()
+            .find(|g| !g.paths.is_empty())
+            .or_else(|| sgs.iter().find(|g| g.state == SgState::Barrier))
+            .or_else(|| sgs.iter().find(|g| g.state == SgState::Stalled))
+            .or(sgs.first());
+        self.gpu_cores.selected_sg = pick.map(|g| g.slot);
+    }
+}
+
+/// Cycles the live Cores shot steps its launch (`SIMPIPE_UI_GPU_PAUSE_AT`).
+fn pause_at() -> u64 {
+    std::env::var("SIMPIPE_UI_GPU_PAUSE_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(3000)
 }
 
 // ------------------------------------------------------------------- video
