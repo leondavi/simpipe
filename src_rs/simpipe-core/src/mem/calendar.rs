@@ -56,6 +56,13 @@ fn slot(c: Cycle) -> usize {
 }
 
 impl Calendar {
+    /// Bookings held beyond the dense window (intervals and partial cycles):
+    /// the part of the calendar that can grow.
+    #[cfg(test)]
+    pub(crate) fn far_entries(&self) -> usize {
+        self.far_runs.len() + self.far_part.len()
+    }
+
     pub(crate) fn new(cap: u32) -> Self {
         let cap = cap.clamp(1, u16::MAX as u32) as u16;
         Calendar {

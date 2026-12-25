@@ -468,6 +468,12 @@ pub struct Dram {
     /// No request arrives before this cycle (see `MemSystem::advance`).
     pub(crate) floor: Cycle,
     pub stats: DramStats,
+    /// Largest bookkeeping footprint seen (see [`Dram::storage`]), sampled
+    /// every 64 column accesses.
+    #[cfg(test)]
+    pub(crate) peak_storage: usize,
+    #[cfg(test)]
+    columns: u64,
 }
 
 #[inline]
@@ -567,8 +573,32 @@ impl Dram {
             groups: (0..if tm.group_ccd() { ch * bg } else { 0 }).map(|_| Calendar::new(1)).collect(),
             floor: 0,
             stats: DramStats::default(),
+            #[cfg(test)]
+            peak_storage: 0,
+            #[cfg(test)]
+            columns: 0,
             cfg,
         }
+    }
+
+    /// Entries of every structure of the controller that can grow: row
+    /// epochs, calendar bookings beyond the dense windows, activates, booked
+    /// columns and posted writes. It must stay bounded by the traffic in
+    /// flight, whatever the length of the run.
+    #[cfg(test)]
+    pub(crate) fn storage(&self) -> usize {
+        let banks: usize = self.banks.iter().map(|b| b.epochs.len() + b.cols.far_entries()).sum();
+        let chans: usize = self
+            .chans
+            .iter()
+            .map(|c| {
+                let g: usize = c.acts_g.iter().chain(&c.rd_g).map(Vec::len).sum::<usize>()
+                    + c.wr_g.iter().map(Vec::len).sum::<usize>();
+                c.acts.len() + c.rd.len() + c.wr.len() + c.write_q.len() + g
+            })
+            .sum();
+        let cals: usize = self.bus.iter().chain(&self.groups).map(Calendar::far_entries).sum();
+        banks + chans + cals
     }
 
     /// Decode an address into (channel, global bank index, row).
@@ -895,6 +925,13 @@ impl Dram {
         self.stats.bus_busy_cycles += busy;
         self.stats.bytes += bytes as u64;
         bump_channel(&mut self.stats.channel_busy_cycles, ch, self.chans.len(), busy);
+        #[cfg(test)]
+        {
+            self.columns += 1;
+            if self.columns % 64 == 0 {
+                self.peak_storage = self.peak_storage.max(self.storage());
+            }
+        }
         (c, done)
     }
 

@@ -1794,3 +1794,34 @@ fn atomics_without_active_lanes_are_not_counted() {
         assert_eq!((s.atomic_insts, s.global_load_insts, s.shared_insts), (2, 1, 2), "{model:?}");
     }
 }
+
+/// A long streaming kernel keeps the DRAM controller's bookkeeping (row
+/// epochs, calendar bookings beyond their windows, activates, booked columns,
+/// posted writes) bounded by the traffic in flight: once the grid is large
+/// enough to fill the device and its L2 (whose write-back at the end of the
+/// launch is the largest burst), a grid several times larger needs no more
+/// of it. A controller that booked ever further ahead without backpressure
+/// grew without bound here.
+#[test]
+fn streaming_kernels_keep_dram_bookkeeping_bounded() {
+    let k = Gpu::assemble(example!("vector_add.simt")).unwrap();
+    for (p, small_n, large_n) in [("edu-small", 1u32 << 17, 1u32 << 20), ("research-medium", 1 << 19, 1 << 21)] {
+        let peak = |n: u32| {
+            let mut g = gpu(p);
+            g.cfg.warm_caches = true; // keep the memory system for inspection
+            let (da, db, dc) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+            let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[da as u32, db as u32, dc as u32, n]).unwrap();
+            let ms = &g.warm.as_ref().expect("memory kept").1;
+            assert!(ms.dram.stats.reads + ms.dram.stats.writes >= (3 * n as u64) / 16, "{p}: the stream reached DRAM");
+            (ms.dram.peak_storage, s.cycles)
+        };
+        let (small, c_small) = peak(small_n);
+        let (large, c_large) = peak(large_n);
+        assert!(c_large > 3 * c_small, "{p}: the larger grid runs longer ({c_small} vs {c_large} cycles)");
+        assert!(small > 0, "{p}: the controller held some state");
+        assert!(
+            large <= small + small / 4 + 256,
+            "{p}: DRAM bookkeeping grew with the grid: {small} entries at {small_n} elements, {large} at {large_n}"
+        );
+    }
+}
