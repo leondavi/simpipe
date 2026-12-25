@@ -126,7 +126,7 @@ const fn sp(rate: u64, insts: bool, label: &'static str, about: &'static str) ->
     Speed { rate, insts, label, about }
 }
 
-pub const SPEEDS: [Speed; 9] = [
+pub const SPEEDS: [Speed; 10] = [
     sp(1, false, "1 cycle/s", "One cycle per second: follow every stage change"),
     sp(10, false, "10 cycles/s", "Slow motion"),
     sp(1, true, "1 instr/s", "One committed instruction per second"),
@@ -136,11 +136,14 @@ pub const SPEEDS: [Speed; 9] = [
     sp(1_000_000, false, "1M cycles/s", "Near full speed"),
     sp(0, false, "Max", "As fast as the host allows"),
     sp(5, true, "5 instr/s", "Five committed instructions per second"),
+    // Appended, not inserted: saved sessions store the index.
+    sp(100, false, "100 cycles/s", "Slow enough to follow instructions through the stages"),
 ];
 /// Index of "Max" in [`SPEEDS`].
 pub const SPEED_MAX: usize = 7;
 /// Order in which the speed menu lists [`SPEEDS`].
-const SPEED_MENU: [(&str, &[usize]); 3] = [("Step by step", &[0, 1, 2, 8]), ("Watch", &[3, 4, 5]), ("Fast", &[6, 7])];
+const SPEED_MENU: [(&str, &[usize]); 3] =
+    [("Step by step", &[0, 1, 2, 8]), ("Watch", &[9, 3, 4, 5]), ("Fast", &[6, 7])];
 
 pub struct App {
     pub(crate) worker: WorkerHandle,
@@ -1151,16 +1154,17 @@ impl App {
         if let Some(i) = pick {
             self.step_insts = i == 1;
         }
-        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Ghost, 32.0)
-            .on_hover_text("Reset the simulation (R)")
-            .clicked()
-        {
-            self.reset();
-        }
         // The narrowest top bar keeps the speed in the More menu.
         if d < 4 {
             ui.add_space(4.0);
             self.speed_picker(ui);
+        }
+        ui.add_space(4.0);
+        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0)
+            .on_hover_text("Reset the simulation (R)")
+            .clicked()
+        {
+            self.reset();
         }
     }
 
@@ -1269,7 +1273,7 @@ impl App {
         if step.clicked() {
             action = Some(1);
         }
-        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Ghost, 32.0)
+        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0)
             .on_hover_text("Restart the launch with fresh buffers (R)")
             .clicked()
         {
@@ -2925,6 +2929,36 @@ fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerFie
 mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, Pos2, RawInput, Vec2};
+
+    #[test]
+    fn speed_menu_lists_every_speed_once_in_rising_order() {
+        let mut seen = vec![0; SPEEDS.len()];
+        let mut last_cycles = 0;
+        for (_, idx) in SPEED_MENU {
+            for &i in idx {
+                seen[i] += 1;
+                let s = SPEEDS[i];
+                if !s.insts && s.rate != 0 {
+                    assert!(s.rate > last_cycles, "{} is listed after a faster cycle rate", s.label);
+                    last_cycles = s.rate;
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n == 1), "every speed appears once in the menu: {seen:?}");
+        // Saved sessions store an index: existing entries keep their position.
+        assert_eq!(SPEEDS[SPEED_MAX].label, "Max");
+        assert_eq!(SPEEDS[3].label, "1K cycles/s");
+        assert_eq!(SPEEDS[8].label, "5 instr/s");
+        assert_eq!(SPEEDS[9], sp(100, false, "100 cycles/s", SPEEDS[9].about));
+    }
+
+    #[test]
+    fn a_rate_of_100_cycles_per_second_selects_its_entry() {
+        let (mut app, _ctx) = app();
+        app.set_speed(100);
+        assert_eq!(SPEEDS[app.speed_idx].rate, 100);
+        assert!(!SPEEDS[app.speed_idx].insts);
+    }
 
     fn app() -> (App, egui::Context) {
         let ctx = egui::Context::default();

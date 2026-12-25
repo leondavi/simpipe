@@ -46,7 +46,7 @@ The Home tab is the fastest way in. Each **built-in demo** is a small RISC-V pro
 1. **Pick a machine.** Choose a preset in the **Machine** picker, for example `ooo-medium`.
 2. **Click a card.** The program loads and starts running at a watchable speed.
 3. **Watch the views fill in.** Switch tabs while it runs: everything updates live.
-4. **Change the speed.** The speed control offers step-by-step speeds (1 cycle per second, 1 instruction per second), watchable speeds (1K to 100K cycles per second) and fast speeds up to **Max**.
+4. **Change the speed.** The speed control offers step-by-step speeds (1 cycle per second, 1 instruction per second), watchable speeds (100 to 100K cycles per second) and fast speeds up to **Max**.
 5. **Run again or compare.** When the program exits, a banner shows the exit code, cycles, instructions and IPC. Change a parameter in the left panel, press **Apply & reset**, and run again.
 
 ## Pipeline view
