@@ -79,17 +79,23 @@ pub struct L2SliceStats {
     pub mshr_stall_cycles: u64,
     /// MSHR occupancy (sum over misses of the cycles an MSHR was held).
     pub mshr_busy_cycles: u64,
+    /// Most MSHR entries live at once.
+    pub mshr_peak_live: u64,
+    /// Misses whose MSHR made more than `mshrs` entries live at some cycle.
+    pub mshr_overruns: u64,
 }
 
-/// Sum of the statistics of several caches (every counter).
+/// Sum of the statistics of several caches (every counter; the peak of
+/// live MSHR entries is the largest one).
 pub(crate) fn sum_stats<'a>(all: impl IntoIterator<Item = &'a CacheStats>) -> CacheStats {
     let mut acc = serde_json::Map::new();
     for s in all {
         if let serde_json::Value::Object(m) = serde_json::to_value(s).expect("cache stats serialize") {
             for (k, v) in m {
-                let add = v.as_u64().unwrap_or(0);
-                let e = acc.entry(k).or_insert(serde_json::Value::from(0u64));
-                *e = serde_json::Value::from(e.as_u64().unwrap_or(0) + add);
+                let x = v.as_u64().unwrap_or(0);
+                let e = acc.entry(k.clone()).or_insert(serde_json::Value::from(0u64));
+                let y = e.as_u64().unwrap_or(0);
+                *e = serde_json::Value::from(if k == "mshr_peak_live" { y.max(x) } else { y + x });
             }
         }
     }
@@ -115,6 +121,8 @@ pub(crate) fn l2_stats(ms: &MemSystem, l2s: &[usize]) -> (CacheStats, Vec<L2Slic
                 port_stall_cycles: c.port_stall_cycles,
                 mshr_stall_cycles: c.mshr_stall_cycles,
                 mshr_busy_cycles: c.mshr_busy_cycles,
+                mshr_peak_live: c.mshr_peak_live,
+                mshr_overruns: c.mshr_overruns,
             }
         })
         .collect();
