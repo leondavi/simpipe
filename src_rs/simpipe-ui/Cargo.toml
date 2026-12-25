@@ -18,7 +18,8 @@ simpipe-core = { path = "../simpipe-core" }
 serde.workspace = true
 serde_json.workspace = true
 # `persistence` keeps the session (settings, recent files, window) between runs.
-eframe = { version = "0.38", features = ["persistence"] }
+# `glow` adds the OpenGL renderer the app falls back to when wgpu cannot start.
+eframe = { version = "0.38", features = ["persistence", "glow"] }
 egui_plot = "0.39"
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }

@@ -77,7 +77,9 @@ On macOS and Linux it may ask for your password once. You're welcome to read
 [install.sh](scripts/install.sh) or [install.ps1](scripts/install.ps1) first.
 Every package also brings the manual page (`man simpipe`) and completions for
 bash, zsh and fish; `simpipe completions <shell>` prints them, PowerShell
-included.
+included (add `simpipe completions powershell | Out-String | Invoke-Expression`
+to your `$PROFILE`). The [Windows notes](https://leondavi.github.io/simpipe/guide/faq.html#windows)
+cover PATH, SmartScreen, file names and graphics drivers.
 
 ### Python
 
@@ -124,7 +126,9 @@ pip install maturin && maturin develop                 # the Python package
 ```
 
 On Linux, the desktop app also needs `libxkbcommon-dev` (Debian and Ubuntu)
-to build. `docker build -t simpipe .` builds a container with the CLI and the
+to build. On Windows, rustup's default MSVC toolchain (with the Visual Studio
+Build Tools it offers to install) builds everything; see
+[CONTRIBUTING.md](CONTRIBUTING.md#building-on-windows). `docker build -t simpipe .` builds a container with the CLI and the
 examples, and `packaging/` builds the installers.
 
 ## Quick start
@@ -378,7 +382,10 @@ Inside you'll find:
 </p>
 
 `SIMPIPE_UI_SHOTS=<dir>` renders screenshots of every view, for papers and
-slides.
+slides. Without a graphics driver (a virtual machine, a remote desktop) the
+app draws in software, and falls back to OpenGL if its default renderer cannot
+start; `SIMPIPE_UI_SOFTWARE=1` and `SIMPIPE_UI_RENDERER=glow` choose
+yourself (see the [GUI guide](https://leondavi.github.io/simpipe/guide/gui.html#graphics-drivers-virtual-machines-and-remote-desktops)).
 
 ### Configuration
 

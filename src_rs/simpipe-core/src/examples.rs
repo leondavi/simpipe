@@ -12,30 +12,69 @@ use std::path::{Path, PathBuf};
 /// its ancestors also reach the root of a checkout (`target/release/..`), the
 /// macOS app bundle's `Contents/Resources` and `<prefix>/share/simpipe`.
 pub fn root() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("SIMPIPE_HOME").map(PathBuf::from) {
+    if let Some(h) = std::env::var_os("SIMPIPE_HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
         if is_root(&h) {
             return Some(h);
         }
     }
     let mut starts = vec![];
     if let Ok(e) = std::env::current_exe() {
-        starts.push(e.canonicalize().unwrap_or(e));
+        // Resolved, so that a symbolic link in a bin folder leads to the
+        // installed tree; without Windows' `\\?\` prefix, so the paths
+        // shown and joined from it work everywhere.
+        starts.push(crate::hostpath::canonicalize(&e).unwrap_or(e));
     }
     if let Ok(c) = std::env::current_dir() {
         starts.push(c);
     }
-    find_root(&starts).or_else(|| installed().into_iter().find(|d| is_root(d)))
+    find_root(&starts).or_else(|| installed().into_iter().find_map(|d| candidates(&d).find(|r| is_root(r))))
 }
 
 /// Where the installers put the examples, for programs that do not live next
-/// to them (the Python package, a copied binary).
+/// to them (the Python package, a copied binary), on this host.
 fn installed() -> Vec<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else {
+        Os::Unix
+    };
+    installed_for(os, &|k| std::env::var_os(k))
+}
+
+/// The host systems whose installers [`installed_for`] knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os {
+    Windows,
+    Mac,
+    /// Linux and the other Unix systems.
+    Unix,
+}
+
+/// Where the installers of `os` put the examples, with the environment
+/// variables read through `env` (so every system is tested on any host).
+fn installed_for(os: Os, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let mut v = vec![];
+    if os == Os::Windows {
+        // install.ps1 unpacks the release zip into %LOCALAPPDATA%\simpipe;
+        // the MSI installs per user into %LOCALAPPDATA%\Programs\simpipe,
+        // or for all users into %ProgramFiles%\simpipe.
+        if let Some(local) = var("LOCALAPPDATA") {
+            v.push(local.join("simpipe"));
+            v.push(local.join("Programs").join("simpipe"));
+        }
+        if let Some(pf) = var("ProgramFiles").or_else(|| var("ProgramW6432")) {
+            v.push(pf.join("simpipe"));
+        }
+        return v;
+    }
+    let home = var("HOME");
     // install.sh's tarball prefix without root: `$XDG_DATA_HOME` or
     // `~/.local`.
-    if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
-        v.push(PathBuf::from(data).join("simpipe"));
+    if let Some(data) = var("XDG_DATA_HOME") {
+        v.push(data.join("simpipe"));
     }
     if let Some(h) = &home {
         v.push(h.join(".local/share/simpipe"));
@@ -50,19 +89,20 @@ fn installed() -> Vec<PathBuf> {
         ]
         .map(PathBuf::from),
     );
-    if cfg!(target_os = "macos") {
+    if os == Os::Mac {
         v.push(PathBuf::from("/Applications/simpipe.app/Contents/Resources"));
         if let Some(h) = &home {
             v.push(h.join("Applications/simpipe.app/Contents/Resources"));
         }
     }
-    // The Windows installer (install.ps1) unpacks the release zip here.
-    if cfg!(windows) {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            v.push(PathBuf::from(local).join("simpipe"));
-        }
-    }
     v
+}
+
+/// The directories at `a` that may hold the examples: `a` itself (a
+/// checkout, the Windows folder), `a/Resources` (the macOS app bundle) and
+/// `a/share/simpipe` (a Unix prefix).
+fn candidates(a: &Path) -> impl Iterator<Item = PathBuf> {
+    [a.to_path_buf(), a.join("Resources"), a.join("share").join("simpipe")].into_iter()
 }
 
 /// A directory holds simpipe's examples if it has `examples/bin`, the
@@ -75,10 +115,8 @@ pub fn is_root(dir: &Path) -> bool {
 pub fn find_root(starts: &[PathBuf]) -> Option<PathBuf> {
     for s in starts {
         for a in s.ancestors().take(8) {
-            for root in [a.to_path_buf(), a.join("Resources"), a.join("share").join("simpipe")] {
-                if is_root(&root) {
-                    return Some(root);
-                }
+            if let Some(root) = candidates(a).find(|r| is_root(r)) {
+                return Some(root);
             }
         }
     }
@@ -91,14 +129,24 @@ pub fn find_root(starts: &[PathBuf]) -> Option<PathBuf> {
 /// the root of a checkout (`examples/bin/riscv/coremark`), so commands from
 /// the documentation work from any directory.
 pub fn resolve_in(root: &Path, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.starts_with('/') || name.contains("..") {
+    // `/` separates the parts on every system, and `\` too (no bundled name
+    // has one), so `x86\coremark` works in a Windows shell. Each part is
+    // joined on its own: a Windows root may be a verbatim path, where a `/`
+    // inside a part would be taken literally.
+    let name = name.replace('\\', "/");
+    let name = name.strip_prefix("./").unwrap_or(&name);
+    let name = name.strip_prefix("examples/").unwrap_or(name);
+    let parts: Vec<&str> = name.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+    // Names stay inside the examples: no absolute paths, drive letters
+    // (`C:`) or parent directories.
+    if name.starts_with('/') || parts.is_empty() || parts.iter().any(|p| *p == ".." || p.contains(':')) {
         return None;
     }
-    let name = name.strip_prefix("./").unwrap_or(name);
-    let name = name.strip_prefix("examples/").unwrap_or(name);
+    let under = |base: PathBuf| parts.iter().fold(base, |p, c| p.join(c));
     let ex = root.join("examples");
-    [ex.join("bin").join("riscv").join(name), ex.join("bin").join(name), ex.join("riscv").join(name), ex.join(name)]
+    [ex.join("bin").join("riscv"), ex.join("bin"), ex.join("riscv"), ex.clone()]
         .into_iter()
+        .map(under)
         .find(|p| p.is_file())
 }
 
@@ -128,6 +176,12 @@ mod tests {
     #[test]
     fn looks_where_every_installer_puts_the_examples() {
         let dirs = installed();
+        if cfg!(windows) {
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                assert!(dirs.contains(&PathBuf::from(local).join("simpipe")));
+            }
+            return;
+        }
         for d in ["/usr/share/simpipe", "/usr/local/share/simpipe", "/opt/homebrew/share/simpipe"] {
             assert!(dirs.contains(&PathBuf::from(d)), "{d}");
         }
@@ -135,6 +189,90 @@ mod tests {
             // install.sh without root: the tarball under ~/.local.
             assert!(dirs.contains(&PathBuf::from(home).join(".local/share/simpipe")));
         }
+    }
+
+    /// An environment with the variables `vars`, for [`installed_for`].
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.into())
+    }
+
+    #[test]
+    fn windows_installers_are_found_from_the_environment() {
+        let env = env_of(&[
+            ("LOCALAPPDATA", r"C:\Users\José Müller\AppData\Local"),
+            ("ProgramFiles", r"C:\Program Files"),
+            ("HOME", "/should/not/matter"),
+        ]);
+        let local = PathBuf::from(r"C:\Users\José Müller\AppData\Local");
+        assert_eq!(
+            installed_for(Os::Windows, &env),
+            vec![
+                local.join("simpipe"),
+                local.join("Programs").join("simpipe"),
+                PathBuf::from(r"C:\Program Files").join("simpipe")
+            ]
+        );
+        // An empty or missing variable adds nothing.
+        assert!(installed_for(Os::Windows, &env_of(&[("LOCALAPPDATA", "")])).is_empty());
+        assert_eq!(
+            installed_for(Os::Windows, &env_of(&[("ProgramW6432", r"D:\Apps")])),
+            vec![PathBuf::from(r"D:\Apps").join("simpipe")]
+        );
+    }
+
+    #[test]
+    fn unix_installers_are_found_from_the_environment() {
+        let env = env_of(&[("HOME", "/home/dana"), ("XDG_DATA_HOME", "/data")]);
+        let linux = installed_for(Os::Unix, &env);
+        assert_eq!(linux[0], PathBuf::from("/data/simpipe"));
+        assert_eq!(linux[1], PathBuf::from("/home/dana/.local/share/simpipe"));
+        assert!(linux.contains(&PathBuf::from("/usr/share/simpipe")));
+        assert!(!linux.iter().any(|d| d.to_string_lossy().contains(".app")));
+        let mac = installed_for(Os::Mac, &env);
+        assert!(mac.contains(&PathBuf::from("/Applications/simpipe.app/Contents/Resources")));
+        assert!(mac.contains(&PathBuf::from("/home/dana/Applications/simpipe.app/Contents/Resources")));
+    }
+
+    #[test]
+    fn names_resolve_with_either_separator_and_stay_inside() {
+        let t = std::env::temp_dir().join(format!("simpipe-examples-sep-{} é", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let ex = t.join("examples");
+        for d in ["bin/riscv", "bin/x86", "riscv", "gpu"] {
+            std::fs::create_dir_all(ex.join(d)).unwrap();
+        }
+        std::fs::write(ex.join("bin/riscv/coremark"), b"").unwrap();
+        std::fs::write(ex.join("bin/x86/coremark"), b"").unwrap();
+        std::fs::write(ex.join("gpu/saxpy.simt"), b"").unwrap();
+        let x86 = ex.join("bin").join("x86").join("coremark");
+        assert_eq!(resolve_in(&t, "x86/coremark"), Some(x86.clone()));
+        assert_eq!(resolve_in(&t, r"x86\coremark"), Some(x86.clone()));
+        assert_eq!(resolve_in(&t, r".\examples\bin\x86\coremark"), Some(x86.clone()));
+        assert_eq!(resolve_in(&t, "gpu//saxpy.simt"), Some(ex.join("gpu").join("saxpy.simt")));
+        for bad in [r"C:\Windows\notepad.exe", "C:/x", r"\\server\share\x", "/etc/passwd", r"..\..\x", "", "/", "."] {
+            assert_eq!(resolve_in(&t, bad), None, "{bad}");
+        }
+        // The canonical root, as `root()` makes it from the executable.
+        let canon = crate::hostpath::canonicalize(&t).unwrap();
+        assert_eq!(resolve_in(&canon, "x86/coremark").map(|p| p.is_file()), Some(true));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// Windows' own `canonicalize` gives a verbatim root (`\\?\C:\...`),
+    /// where a `/` joined in would be taken literally.
+    #[cfg(windows)]
+    #[test]
+    fn names_resolve_under_a_verbatim_root() {
+        let t = std::env::temp_dir().join(format!("simpipe-examples-verbatim-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("examples/bin/x86")).unwrap();
+        std::fs::write(t.join("examples/bin/x86/coremark"), b"").unwrap();
+        let verbatim = std::fs::canonicalize(&t).unwrap();
+        assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
+        assert!(is_root(&verbatim));
+        assert!(resolve_in(&verbatim, "x86/coremark").is_some());
+        assert!(resolve_in(&verbatim, "examples/bin/x86/coremark").is_some());
+        let _ = std::fs::remove_dir_all(&t);
     }
 
     #[test]

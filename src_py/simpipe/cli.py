@@ -13,6 +13,7 @@ from .config import Config, gpu_presets, presets
 from .gpu import Device, Kernel
 from .sim import Simulator, execute, run_trace
 from .stats import table
+from ._text import read_text, write_text
 from .sweep import sweep
 
 
@@ -27,14 +28,14 @@ def _config(args) -> Config:
     if args.config:
         # A file without a `preset` of its own applies over --preset.
         p = Path(args.config)
-        if p.suffix == ".toml":
+        if p.suffix.lower() == ".toml":
             try:
                 import tomllib  # type: ignore[import-not-found]
             except ModuleNotFoundError:  # pragma: no cover
                 import tomli as tomllib  # type: ignore[no-redef]
-            data = tomllib.loads(p.read_text())
+            data = tomllib.loads(read_text(p))
         else:
-            data = json.loads(p.read_text())
+            data = json.loads(read_text(p))
         data.setdefault("preset", args.preset)
         cfg = Config.from_dict(data)
     else:
@@ -49,6 +50,15 @@ def _config(args) -> Config:
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Entry point of the ``simpipe-py`` command; returns the exit status."""
+    # Program output may hold characters the console or pipe encoding lacks
+    # (a legacy code page on Windows): replace them instead of failing.
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(errors="replace")
+            except (ValueError, OSError):  # pragma: no cover - a detached stream
+                pass
     try:
         return _main(argv)
     except (ValueError, KeyError, RuntimeError, OSError) as e:
@@ -117,8 +127,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.flush()  # program output comes before the report, also through a pipe
         sys.stderr.write(sim.report())
         if a.json:
-            with open(a.json, "w") as f:
-                json.dump(st, f, indent=2)
+            write_text(a.json, json.dumps(st, indent=2))
         return int(st.get("exit_code") or 0) & 0xFF
     if a.cmd == "exec":
         n, code, out = execute(a.program)

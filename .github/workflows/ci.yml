@@ -31,6 +31,7 @@ jobs:
         with:
           toolchain: ${{ matrix.toolchain }}
           components: clippy, rustfmt
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
           key: lint-${{ matrix.toolchain }}
@@ -41,6 +42,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --release -- -D warnings
+      # The Windows-only code (cfg(windows)) of every crate; checking needs no
+      # Windows linker.
+      - name: clippy (Windows target)
+        run: cargo clippy --workspace --all-targets --release --target x86_64-pc-windows-msvc -- -D warnings
 
   test:
     name: test (${{ matrix.os }})
@@ -86,6 +91,86 @@ jobs:
         run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py
       - name: Rust 1.96 (desktop app)
         run: cargo +1.96.0 check -p simpipe-ui
+      # The same minimum versions for Windows (checking does not link, so no
+      # Windows machine is needed).
+      - name: Windows target
+        run: rustup target add x86_64-pc-windows-msvc --toolchain 1.87.0 && rustup target add x86_64-pc-windows-msvc --toolchain 1.96.0
+      - name: Rust 1.87, Windows target
+        run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py --target x86_64-pc-windows-msvc
+      - name: Rust 1.96, Windows target (desktop app)
+        run: cargo +1.96.0 check -p simpipe-ui --target x86_64-pc-windows-msvc
+
+  # The desktop app on Windows: build the release executable (icon and
+  # version resources linked in), run the screenshot mode on the runner,
+  # which has no GPU (so wgpu draws through Windows' software rasterizer),
+  # and keep the images for inspection.
+  windows-gui:
+    name: GUI screenshots (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Keep line endings as committed
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-gui
+      - run: cargo build --release --locked -p simpipe-ui -p simpipe-cli
+      - name: Screenshot mode
+        shell: pwsh
+        timeout-minutes: 25
+        run: |
+          $shots = Join-Path $PWD "win-shots"
+          New-Item -ItemType Directory -Force -Path $shots | Out-Null
+          $env:SIMPIPE_UI_SHOTS = $shots
+          $env:SIMPIPE_UI_SHOTS_ONLY = "pipeline,dashboard,architecture,cores,gpucores,settings"
+          $env:SIMPIPE_UI_CORES_MT = "4"
+          $exe = Join-Path $PWD "target\release\simpipe-ui.exe"
+          # A windowed program: wait for it explicitly.
+          $p = Start-Process -FilePath $exe -PassThru -Wait -NoNewWindow `
+            -RedirectStandardOutput (Join-Path $shots "stdout.txt") `
+            -RedirectStandardError (Join-Path $shots "stderr.txt")
+          Get-Content (Join-Path $shots "stderr.txt") -ErrorAction SilentlyContinue
+          if (Test-Path (Join-Path $shots "renderer.txt")) { Get-Content (Join-Path $shots "renderer.txt") }
+          $pngs = @(Get-ChildItem $shots -Filter *.png)
+          $pngs | ForEach-Object { "{0}  {1:N0} bytes" -f $_.Name, $_.Length }
+          if ($p.ExitCode -ne 0) { throw "simpipe-ui exited with code $($p.ExitCode)" }
+          if ($pngs.Count -lt 6) { throw "expected at least 6 screenshots, got $($pngs.Count)" }
+          $small = @($pngs | Where-Object { $_.Length -lt 20000 })
+          if ($small.Count -gt 0) { throw "suspiciously small (blank?) screenshots: $($small.Name -join ', ')" }
+      - name: Executable resources
+        shell: pwsh
+        run: |
+          $v = (Get-Item target\release\simpipe-ui.exe).VersionInfo
+          "FileDescription: $($v.FileDescription)  ProductVersion: $($v.ProductVersion)"
+          if ($v.FileDescription -ne "simpipe") { throw "simpipe-ui.exe has no version resource" }
+          Add-Type -AssemblyName System.Drawing
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon((Resolve-Path target\release\simpipe-ui.exe))
+          "icon: $($icon.Width)x$($icon.Height)"
+      - name: Command line on Windows consoles
+        shell: pwsh
+        run: |
+          $simpipe = Resolve-Path target\release\simpipe.exe
+          $env:PATH = "$(Split-Path $simpipe);$env:PATH"
+          & $simpipe run coremark --max-insts 200000 -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe run failed: $LASTEXITCODE" }
+          & $simpipe run "x86\coremark" --max-insts 100000 -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe run x86\coremark failed: $LASTEXITCODE" }
+          # Completions load into PowerShell and complete subcommands.
+          & $simpipe completions powershell | Out-String | Invoke-Expression
+          $c = TabExpansion2 -inputScript 'simpipe ru' -cursorColumn 10
+          $names = $c.CompletionMatches.CompletionText
+          "completions: $($names -join ', ')"
+          if ($names -notcontains 'run') { throw "PowerShell completion does not offer 'run'" }
+          cmd /c "simpipe run coremark --max-insts 100000 -q"
+          if ($LASTEXITCODE -ne 0) { throw "simpipe failed under cmd.exe: $LASTEXITCODE" }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-gui-screenshots
+          path: win-shots
+          if-no-files-found: warn
 
   python:
     name: python ${{ matrix.python }} (${{ matrix.os }})

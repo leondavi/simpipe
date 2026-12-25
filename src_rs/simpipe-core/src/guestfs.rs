@@ -794,24 +794,58 @@ impl GuestFs {
 /// under the host directory `dir`, each at its guest path relative to `dir`
 /// (`/out/r.txt` -> `DIR/out/r.txt`), creating directories as needed.
 /// Refuses paths that would leave `dir` (`..` components, or a symbolic
-/// link on the way). Returns the number of files written.
+/// link on the way). Returns the number of files written; see
+/// [`write_tree_report`] for the files written under another name.
 pub fn write_tree(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> crate::SimResult<usize> {
+    write_tree_report(dir, files).map(|w| w.count)
+}
+
+/// What [`write_tree_report`] wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WrittenTree {
+    /// Files written.
+    pub count: usize,
+    /// The guest files written under another name than their guest path,
+    /// with the host file used, in the order written: names the host does
+    /// not allow (on Windows `CON`, `a:b` or `x.`; see
+    /// [`crate::hostpath::windows_file_name_for`]) and names that would
+    /// overwrite a file written just before, such as `A.txt` after `a.txt`
+    /// on a file system that ignores case (written as `A~2.txt`).
+    pub renamed: Vec<(String, std::path::PathBuf)>,
+}
+
+/// [`write_tree`], reporting the files it had to rename so that none
+/// overwrites another on this host.
+pub fn write_tree_report(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> crate::SimResult<WrittenTree> {
+    write_tree_as(dir, files, cfg!(windows))
+}
+
+/// [`write_tree_report`] with the file name rules of Windows (`windows`) or
+/// of the other systems, so both are tested on any host.
+fn write_tree_as(dir: &std::path::Path, files: &[(String, Vec<u8>)], windows: bool) -> crate::SimResult<WrittenTree> {
     use crate::SimError;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     let io = |p: &std::path::Path, e: std::io::Error| SimError::Other(format!("{}: {e}", p.display()));
     std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let mut out = WrittenTree::default();
+    // The host paths written so far (relative, `/`-separated), exactly and
+    // in lower case.
+    let mut exact: HashSet<String> = HashSet::new();
+    let mut folded: HashMap<String, PathBuf> = HashMap::new();
     for (guest, data) in files {
         let parts: Vec<&str> = guest.split('/').filter(|c| !c.is_empty()).collect();
-        let bad = |c: &&str| {
-            matches!(*c, "." | "..") || c.contains('\0') || (cfg!(windows) && (c.contains('\\') || c.contains(':')))
-        };
+        let bad = |c: &&str| matches!(*c, "." | "..") || c.contains('\0');
         if parts.is_empty() || parts.iter().any(bad) {
             return Err(SimError::Other(format!("guest path {guest} cannot be written under {}", dir.display())));
         }
+        let mut names: Vec<String> = parts
+            .iter()
+            .map(|c| if windows { crate::hostpath::windows_file_name_for(c).into_owned() } else { c.to_string() })
+            .collect();
         let mut path = PathBuf::from(dir);
-        for (i, c) in parts.iter().enumerate() {
+        for (i, c) in names[..names.len() - 1].iter().enumerate() {
             path.push(c);
-            let last = i + 1 == parts.len();
             match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.file_type().is_symlink() => {
                     return Err(SimError::Other(format!(
@@ -819,17 +853,80 @@ pub fn write_tree(dir: &std::path::Path, files: &[(String, Vec<u8>)]) -> crate::
                         path.display()
                     )))
                 }
-                Ok(m) if !last && !m.is_dir() => {
-                    return Err(SimError::Other(format!("{}: not a directory", path.display())))
+                Ok(m) if !m.is_dir() => {
+                    return Err(SimError::Other(format!(
+                        "{}: not a directory (writing guest file {guest}, component {})",
+                        path.display(),
+                        i + 1
+                    )))
                 }
                 Ok(_) => {}
-                Err(_) if !last => std::fs::create_dir(&path).map_err(|e| io(&path, e))?,
-                Err(_) => {}
+                Err(_) => std::fs::create_dir(&path).map_err(|e| io(&path, e))?,
             }
         }
+        // A file written earlier in this call would be overwritten: the same
+        // host name (two guest names mapped onto one), or a name that differs
+        // only in case where the file system ignores case (the earlier file
+        // answers to the new name). Pick `name~2`, `name~3`, ... instead.
+        let leaf = names.len() - 1;
+        let collides = |names: &[String], path: &std::path::Path| {
+            let rel = names.join("/");
+            exact.contains(&rel) || folded.get(&rel.to_lowercase()).is_some_and(|earlier| same_file(earlier, path))
+        };
+        let original = names[leaf].clone();
+        let mut n = 2;
+        while collides(&names, &path.join(&names[leaf])) {
+            let (stem, ext) = match original.rfind('.') {
+                Some(i) if i > 0 => original.split_at(i),
+                _ => (original.as_str(), ""),
+            };
+            names[leaf] = format!("{stem}~{n}{ext}");
+            n += 1;
+            let rel = names.join("/");
+            if !exact.contains(&rel) && !folded.contains_key(&rel.to_lowercase()) {
+                break;
+            }
+        }
+        path.push(&names[leaf]);
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(SimError::Other(format!(
+                    "{}: a symbolic link; refusing to write guest file {guest} through it",
+                    path.display()
+                )))
+            }
+            _ => {}
+        }
         std::fs::write(&path, data).map_err(|e| io(&path, e))?;
+        let rel = names.join("/");
+        if names.iter().map(String::as_str).ne(parts.iter().copied()) {
+            out.renamed.push((guest.clone(), path.clone()));
+        }
+        folded.insert(rel.to_lowercase(), path.clone());
+        exact.insert(rel);
+        out.count += 1;
     }
-    Ok(files.len())
+    Ok(out)
+}
+
+/// Whether `b` names the file `a` (which exists), as two names that differ
+/// only in case do on a file system that ignores case.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    // Windows file systems ignore case (the rare folders set to respect it
+    // aside), so a name that differs only in case is the same file.
+    #[cfg(not(unix))]
+    {
+        let _ = a;
+        b.exists()
+    }
 }
 
 #[cfg(test)]
@@ -1087,6 +1184,84 @@ mod tests {
         assert!(matches!(fs.entry("/empty"), Some(Entry::File(_))));
         assert_eq!(names(&fs, "/b"), ["x"]);
         assert_eq!(fs.description(dfd).unwrap().target, Target::Dir("/b".into()));
+    }
+
+    #[test]
+    fn write_tree_maps_names_windows_forbids() {
+        let dir = std::env::temp_dir().join(format!("simpipe-guestfs-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = |p: &str| (p.to_string(), p.as_bytes().to_vec());
+        let files = vec![
+            f("/out/CON"),
+            f("/out/nul.txt"),
+            f("/out/a:b"),
+            f("/out/a%3Ab"),
+            f("/out/what?.txt"),
+            f("/out/dots."),
+            f("/aux/ok.txt"),
+            f("/out/plain.txt"),
+            f("/out/x.tar.gz"),
+            f("/out/X.tar.gz"),
+        ];
+        let w = write_tree_as(&dir, &files, true).unwrap();
+        assert_eq!(w.count, files.len());
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        assert_eq!(read("out/CON_"), "/out/CON");
+        assert_eq!(read("out/nul_.txt"), "/out/nul.txt");
+        assert_eq!(read("out/a%3Ab"), "/out/a:b");
+        // `a%3Ab` is a guest name of its own and must not overwrite `a:b`.
+        assert_eq!(read("out/a%3Ab~2"), "/out/a%3Ab");
+        assert_eq!(read("out/what%3F.txt"), "/out/what?.txt");
+        assert_eq!(read("out/dots%2E"), "/out/dots.");
+        assert_eq!(read("aux_/ok.txt"), "/aux/ok.txt");
+        assert_eq!(read("out/plain.txt"), "/out/plain.txt");
+        let renamed: Vec<&str> = w.renamed.iter().map(|(g, _)| g.as_str()).collect();
+        let mut expect =
+            vec!["/out/CON", "/out/nul.txt", "/out/a:b", "/out/a%3Ab", "/out/what?.txt", "/out/dots.", "/aux/ok.txt"];
+        // On a file system that ignores case `X.tar.gz` would replace
+        // `x.tar.gz`; elsewhere both keep their names.
+        let folds = dir.join("out/X.TAR.GZ").exists();
+        if folds {
+            expect.push("/out/X.tar.gz");
+            assert_eq!(read("out/x.tar.gz"), "/out/x.tar.gz");
+            assert_eq!(read("out/X.tar~2.gz"), "/out/X.tar.gz");
+        } else {
+            assert_eq!(read("out/X.tar.gz"), "/out/X.tar.gz");
+        }
+        assert_eq!(renamed, expect);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_tree_keeps_posix_names_elsewhere_and_never_overwrites_by_case() {
+        let dir = std::env::temp_dir().join(format!("simpipe-guestfs-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let f = |p: &str| (p.to_string(), p.as_bytes().to_vec());
+        let files = vec![f("/r/Readme"), f("/r/README"), f("/r/readme")];
+        let w = write_tree_as(&dir, &files, false).unwrap();
+        assert_eq!(w.count, 3);
+        let folds = dir.join("r/rEADME").exists();
+        let read = |p: &str| std::fs::read_to_string(dir.join(p)).unwrap();
+        if folds {
+            // macOS and Windows by default: three files all the same.
+            assert_eq!(read("r/Readme"), "/r/Readme");
+            assert_eq!(read("r/README~2"), "/r/README");
+            assert_eq!(read("r/readme~3"), "/r/readme");
+            assert_eq!(w.renamed.len(), 2);
+        } else {
+            for p in ["/r/Readme", "/r/README", "/r/readme"] {
+                assert_eq!(read(&p[1..]), p);
+            }
+            assert!(w.renamed.is_empty());
+        }
+        // Names that are fine on Unix are kept there.
+        #[cfg(unix)]
+        {
+            let w = write_tree_as(&dir, &[f("/u/CON"), f("/u/a:b")], false).unwrap();
+            assert!(w.renamed.is_empty());
+            assert_eq!(read("u/a:b"), "/u/a:b");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
