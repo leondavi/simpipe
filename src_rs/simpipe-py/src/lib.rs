@@ -16,7 +16,7 @@ use simpipe_core::config::{self, SimConfig};
 use simpipe_core::gpu;
 use simpipe_core::isa::run_functional;
 use simpipe_core::meta::file_name;
-use simpipe_core::sim::{Program, RunIo, Simulation, RUN_STEP};
+use simpipe_core::sim::{Program, RunIo, Simulation};
 use simpipe_core::SimError;
 
 mod legacy;
@@ -207,7 +207,7 @@ impl Simulation_ {
         self.with(py, |s| {
             // The steps of `Simulation::run`, with a check for signals
             // between them (which takes the GIL briefly).
-            while s.step(RUN_STEP).map_err(err)? {
+            while s.run_step().map_err(err)? {
                 Python::attach(|py| py.check_signals())?;
             }
             Ok(s.stats().to_json())

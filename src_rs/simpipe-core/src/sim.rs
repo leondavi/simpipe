@@ -41,9 +41,10 @@ pub enum Program {
 /// runs are reproducible. Entries given by the user override or extend it.
 pub const DEFAULT_ENV: [&str; 3] = ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C"];
 
-/// Cycles [`Simulation::run`] advances per [`Simulation::step`]: a caller
-/// that runs in steps of this size (to poll for interruption between them)
-/// does exactly what `run` does.
+/// Cycles [`Simulation::run`] advances per step ([`Simulation::run_step`],
+/// which may go further while every core sleeps): a caller that runs in
+/// steps of any size (to poll for interruption between them) gets the
+/// results of `run`.
 pub const RUN_STEP: u64 = 1 << 20;
 
 /// The guest environment: [`DEFAULT_ENV`] with `extra` `KEY=VALUE` entries
@@ -685,6 +686,19 @@ impl Simulation {
     /// Advance the simulation by at most `max_cycles` cycles.
     /// Returns `Ok(true)` while the simulation can continue.
     pub fn step(&mut self, max_cycles: u64) -> SimResult<bool> {
+        self.step_inner(max_cycles, false)
+    }
+
+    /// One step of [`Simulation::run`]: up to [`RUN_STEP`] cycles, or
+    /// further when every live core is idle until a timer (a sleep or timed
+    /// wait of a multithreaded process) beyond them, which is then reached
+    /// at once. The cycles skipped change nothing, so the results are those
+    /// of stepping through them, and a long sleep costs no host time.
+    pub fn run_step(&mut self) -> SimResult<bool> {
+        self.step_inner(RUN_STEP, true)
+    }
+
+    fn step_inner(&mut self, max_cycles: u64, past_limit: bool) -> SimResult<bool> {
         if self.is_done() {
             return Ok(false);
         }
@@ -832,18 +846,25 @@ impl Simulation {
             }
             // Jump to the next cycle at which some core has work.
             let next = self.wake.iter().zip(&alive).filter(|(_, &a)| a).map(|(&w, _)| w).min();
-            let mut next = next.unwrap_or(now + 1).min(limit);
+            let mut next = next.unwrap_or(now + 1);
             if let Some(e) = self.gpu.as_ref().and_then(|g| g.next_event()) {
                 next = next.min(e.max(now + 1));
             }
+            let mut timer = u64::MAX;
             if let Some(p) = &self.process {
-                next = next.min(p.next_timer().max(now + 1));
+                timer = p.next_timer();
+                next = next.min(timer.max(now + 1));
             }
             if let Some(q) = now.checked_div(interval) {
-                next = next.min((q + 1) * interval);
+                next = next.min((q + 1).saturating_mul(interval));
             }
             if max_cyc > 0 {
                 next = next.min(max_cyc.saturating_sub(1));
+            }
+            // Past the step's end only while a timer is pending (which also
+            // keeps the deadlock check off): nothing happens before `next`.
+            if !(past_limit && timer != u64::MAX && next > limit) {
+                next = next.min(limit);
             }
             self.now = next.max(now + 1);
         };
@@ -1102,7 +1123,7 @@ impl Simulation {
 
     /// Run to completion (or until a stop condition) and return statistics.
     pub fn run(&mut self) -> SimResult<SimStats> {
-        while self.step(RUN_STEP)? {}
+        while self.run_step()? {}
         Ok(self.stats())
     }
 
