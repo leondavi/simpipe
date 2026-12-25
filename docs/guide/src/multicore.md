@@ -352,7 +352,7 @@ The directory works with every inclusion policy of the L2 and the L3 (`mem.l2.in
 
 ## Interconnect and L3 slices
 
-By default the L3 is one cache whose hit latency includes getting there, as in earlier versions. That is fine for a few cores, but on a larger chip the distance between a core and the slice that holds a line matters. `mem.noc.topology` adds an on-chip network and splits the L3 into address-interleaved slices, one per core (or `mem.noc.l3_slices`), each with its share of the capacity and MSHRs and its own ports:
+By default the L3 is one cache whose hit latency includes getting there, as in earlier versions. That is fine for a few cores, but on a larger chip the distance between a core and the slice that holds a line matters. `mem.noc.topology` adds an on-chip network and splits the L3 into address-interleaved slices, one per core (or `mem.noc.l3_slices`), each with its share of the capacity and MSHRs (the remainder of `mem.l3.mshrs` goes to the first slices, and every slice has at least one) and its own ports:
 
 ```shell
 simpipe run mt-stencil -s cores=8 --multithreaded -s mem.noc.topology=mesh

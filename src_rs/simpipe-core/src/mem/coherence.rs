@@ -343,6 +343,13 @@ pub fn l3_slices(cfg: &crate::config::SimConfig) -> u32 {
     }
 }
 
+/// MSHRs of slice `s` of `n` L3 slices sharing `total`: the first
+/// `total % n` slices get one more, so the slices add up to `total`. With
+/// fewer MSHRs than slices every slice still has one.
+pub fn slice_mshrs(total: u32, n: u32, s: u32) -> u32 {
+    (total / n + u32::from(s < total % n)).max(1)
+}
+
 /// Whether the private caches of a configuration are kept coherent.
 pub fn coherent(cfg: &crate::config::SimConfig) -> bool {
     cfg.sim.multithreaded && cfg.cores > 1 && cfg.mem.coherence.protocol != Protocol::None && !cfg.mem.perfect
@@ -441,7 +448,7 @@ pub fn attach(mem: &mut MemSystem, cfg: &crate::config::SimConfig, cache_core: &
             for s in 0..nslices {
                 let mut c = base.clone();
                 c.size_kb = base.size_kb / nslices as u32;
-                c.mshrs = (base.mshrs / nslices as u32).max(1);
+                c.mshrs = slice_mshrs(base.mshrs, nslices as u32, s as u32);
                 c.name = format!("{}.{s}", base.name);
                 let node = if s == 0 {
                     mem.caches[l3] = Cache::new(c, None);
@@ -1130,6 +1137,28 @@ mod tests {
     }
 
     const A: Addr = 0x10_0000;
+
+    /// The L3's MSHRs are split exactly over its slices (the first slices
+    /// take the remainder); each slice keeps one when there are fewer
+    /// MSHRs than slices. (They were rounded down per slice, and up to one
+    /// each: 1 MSHR over 8 slices gave 8.)
+    #[test]
+    fn l3_mshrs_are_split_exactly_over_the_slices() {
+        let split = |total, n| (0..n).map(|s| slice_mshrs(total, n, s)).collect::<Vec<_>>();
+        assert_eq!(split(32, 8), [4; 8]);
+        assert_eq!(split(20, 8), [3, 3, 3, 3, 2, 2, 2, 2]);
+        assert_eq!(split(9, 2), [5, 4]);
+        assert_eq!(split(1, 8), [1; 8]);
+        for (total, n) in [(64, 3), (100, 7), (33, 16), (256, 256)] {
+            assert_eq!(split(total, n).iter().sum::<u32>(), total, "{total} over {n}");
+        }
+        // The slices the memory system builds (the test L3 has 32 MSHRs).
+        for (cores, want) in [(4, vec![8; 4]), (6, vec![6, 6, 5, 5, 5, 5])] {
+            let (m, _) = system(cores, Protocol::Mesi, Topology::Mesh);
+            let got: Vec<u32> = m.l3_slices.iter().map(|&n| m.caches[n].cfg.mshrs).collect();
+            assert_eq!(got, want, "{cores} slices");
+        }
+    }
 
     /// Closed-form latencies without an interconnect: an L3 hit costs
     /// L1 (4) + L2 (12) + L3 (30); a cache-to-cache transfer costs the L1
