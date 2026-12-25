@@ -47,6 +47,12 @@ pub const DEFAULT_ENV: [&str; 3] = ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C"];
 /// results of `run`.
 pub const RUN_STEP: u64 = 1 << 20;
 
+/// The last cycle a run reaches, whatever `sim.max_cycles` (0 included):
+/// about 4.3 days of simulated time at 3 GHz. Only jumps over sleeps get
+/// there (simulating that many busy cycles would take years), and below it
+/// counters of cycles times a width cannot overflow.
+pub const MAX_CYCLES: u64 = 1 << 50;
+
 /// The guest environment: [`DEFAULT_ENV`] with `extra` `KEY=VALUE` entries
 /// replacing same-named defaults or appended.
 pub fn guest_env(extra: &[String]) -> Vec<String> {
@@ -705,7 +711,10 @@ impl Simulation {
         let t0 = Instant::now();
         self.host_start.get_or_insert(t0);
         let limit = self.now.saturating_add(max_cycles);
-        let max_cyc = self.cfg.sim.max_cycles;
+        let max_cyc = match self.cfg.sim.max_cycles {
+            0 => MAX_CYCLES,
+            m => m.min(MAX_CYCLES),
+        };
         let max_insts = self.cfg.sim.max_insts;
         let deadlock = self.cfg.sim.deadlock_cycles;
         let mut interval = self.sample_every;
@@ -800,8 +809,12 @@ impl Simulation {
                 self.take_sample(now);
                 interval = self.sample_every;
             }
-            if max_cyc > 0 && now + 1 >= max_cyc {
-                self.stop_reason = Some("max_cycles reached".into());
+            if now + 1 >= max_cyc {
+                self.stop_reason = Some(if (1..=MAX_CYCLES).contains(&self.cfg.sim.max_cycles) {
+                    "max_cycles reached".into()
+                } else {
+                    format!("cycle limit reached ({MAX_CYCLES} cycles)")
+                });
                 self.now += 1;
                 break Ok(());
             }
@@ -858,9 +871,7 @@ impl Simulation {
             if let Some(q) = now.checked_div(interval) {
                 next = next.min((q + 1).saturating_mul(interval));
             }
-            if max_cyc > 0 {
-                next = next.min(max_cyc.saturating_sub(1));
-            }
+            next = next.min(max_cyc - 1);
             // Past the step's end only while a timer is pending (which also
             // keeps the deadlock check off): nothing happens before `next`.
             if !(past_limit && timer != u64::MAX && next > limit) {

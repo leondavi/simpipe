@@ -118,7 +118,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "mem.phys_alloc": ("enum", "Placement of the cores' addresses in physical memory: `identity`, or `random_4k` (each 4 KiB page on a pseudo-random, deterministic frame, as an OS allocator scatters pages; physically indexed L2/L3 sets and DRAM banks then see page-random placement, and prefetchers do not cross pages).", "`identity`, `random_4k`"),
     # sim
     "sim.max_insts": ("int", "Stop after this many committed instructions per thread (0 = run to completion). With `sim.multithreaded`, over all threads together.", "0 or more"),
-    "sim.max_cycles": ("int", "Stop after this many cycles (0 = no limit).", "0 or more"),
+    "sim.max_cycles": ("int", "Stop after this many cycles (0 = no limit). A run stops at 2^50 cycles in any case (`cycle limit reached`), a limit that only a long sleep of a multithreaded program reaches.", "0 or more"),
     "sim.warmup_insts": ("int", "Instructions executed functionally first, warming caches and predictors.", "0 to 10^8"),
     "sim.fast_forward_insts": ("int", "Instructions skipped purely functionally, without warming.", "0 or more"),
     "sim.roi_only": ("bool", "Time only the region between `simpipe_roi(1)` and `simpipe_roi(0)`. The rest of the program still runs, untimed, so its output and exit code are complete.", "`true`, `false`"),

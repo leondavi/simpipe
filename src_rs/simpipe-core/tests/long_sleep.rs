@@ -4,7 +4,7 @@
 //! those of stepping through every cycle.
 
 use simpipe_core::config::{preset, SimConfig};
-use simpipe_core::sim::{Program, Simulation, RUN_STEP};
+use simpipe_core::sim::{Program, Simulation, MAX_CYCLES, RUN_STEP};
 use simpipe_core::stats::SimStats;
 
 /// A program that sleeps `secs` seconds (in `n` sleeps) and exits.
@@ -49,21 +49,34 @@ fn timing(st: &SimStats) -> String {
     st.to_json()
 }
 
-/// About 95 years of sleep: 9e18 cycles at 3 GHz, which `run` used to
-/// cross 2^20 cycles per step (some 10^13 steps).
+/// A day of sleep: 2.6e14 cycles at 3 GHz, which `run` used to cross
+/// 2^20 cycles per step (some 2.5e8 steps).
 #[test]
 fn a_long_sleep_costs_no_host_time() {
     let t0 = std::time::Instant::now();
-    let st = sim(mt("ooo-small", 2), &sleeper(3_000_000_000, 0, 1), &[]).run().unwrap();
+    let st = sim(mt("ooo-small", 2), &sleeper(86_400, 0, 1), &[]).run().unwrap();
     assert_eq!((st.stop_reason.as_str(), st.exit_code), ("program exited", Some(7)));
-    assert!(st.cycles >= 9_000_000_000_000_000_000, "{}", st.cycles);
-    assert!(st.cycles < 9_000_000_000_001_000_000, "{}", st.cycles);
-    // The longest sleep a timespec can ask for ends at the cap of the
-    // process clock (2^63 cycles), as the guest cannot tell.
-    let st = sim(mt("inorder-dual", 1), &sleeper(i64::MAX as u64, 999_999_999, 1), &[]).run().unwrap();
-    assert_eq!(st.stop_reason, "program exited");
-    assert!(st.cycles >= u64::MAX / 2, "{}", st.cycles);
+    assert!(st.cycles >= 259_200_000_000_000, "{}", st.cycles);
+    assert!(st.cycles < 259_200_001_000_000, "{}", st.cycles);
     assert!(t0.elapsed().as_secs() < 20, "{:?}", t0.elapsed());
+}
+
+/// A sleep beyond the last cycle a run reaches (`MAX_CYCLES`, 2^50) stops
+/// the run there, with or without `sim.max_cycles`: about 95 years, and
+/// the longest a timespec can ask for.
+#[test]
+fn a_sleep_past_the_cycle_limit_stops_at_it() {
+    let limit = format!("cycle limit reached ({MAX_CYCLES} cycles)");
+    for (secs, nsecs) in [(3_000_000_000, 0), (i64::MAX as u64, 999_999_999)] {
+        for (model, cores) in [("ooo-small", 2), ("inorder-dual", 1)] {
+            let st = sim(mt(model, cores), &sleeper(secs, nsecs, 1), &[]).run().unwrap();
+            assert_eq!((st.stop_reason.as_str(), st.cycles, st.exit_code), (limit.as_str(), MAX_CYCLES, None));
+            let mut cfg = mt(model, cores);
+            cfg.sim.max_cycles = u64::MAX;
+            let st = sim(cfg, &sleeper(secs, nsecs, 1), &[]).run().unwrap();
+            assert_eq!((st.stop_reason.as_str(), st.cycles), (limit.as_str(), MAX_CYCLES));
+        }
+    }
 }
 
 /// A sleep that ends after `sim.max_cycles` stops the run at that cycle.
