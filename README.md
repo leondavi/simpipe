@@ -92,7 +92,7 @@ The Python package wraps the same engine (Python 3.9+, Linux x86-64/ARM64,
 macOS and Windows x86-64):
 
 ```bash
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6
 ```
 
 ### Download an installer yourself
@@ -190,6 +190,41 @@ for preset in ["inorder-scalar", "inorder-dual", "ooo-small", "ooo-medium", "ooo
 
 The [quick start guide](https://leondavi.github.io/simpipe/guide/quick-start.html)
 walks through the report line by line.
+
+## What's new in 0.1.6
+
+This release brings simpipe to Windows properly and makes the engine
+steadier, with a few deliberate timing fixes.
+
+- **A setup program for Windows.**
+  `simpipe-0.1.6-windows-x86_64-setup.exe` installs simpipe for you, with no
+  administrator rights, or for all users. It puts simpipe on your PATH and in
+  the Start menu, upgrades in place, installs silently for lab machines, and
+  uninstalls from Settings › Apps.
+- **Windows paths and graphics.** Bundled programs are found after every
+  kind of install, `--out-dir` maps file names Windows forbids instead of
+  failing, Python text files are UTF-8 on every system, and the desktop app
+  falls back to OpenGL when its first renderer cannot start.
+- **Faster functional runs.** `simpipe exec`, fast-forward and checkpoint
+  creation take about 30% fewer host instructions on RISC-V and 17% fewer on
+  x86-64, with identical results.
+- **MSHRs that hold their limit.** A miss now waits for a free MSHR however
+  many misses are queued ahead of it, and new `mshr_peak_live` and
+  `mshr_overruns` statistics show how full each cache got. Large GPU grids
+  simulate far faster: 688 s down to under 10 s for one kernel.
+- **GPU fixes.** Divergent loops reconverge under ITS as they do under SIMT,
+  younger kernels fill the CUs older ones leave free, and in heterogeneous
+  mode a faulting kernel fails its own stream, not the whole run. OpenCL
+  gains exact 64-bit sums of widened `int` values and many new built-ins.
+- **Configurations checked up front.** DRAM timings that cannot fit a
+  refresh interval and sizes that would exhaust host memory are now errors,
+  long sleeps cost no host time, and multi-core per-PC profiles list each PC
+  once.
+- **Desktop app.** A 100 cycles/s speed and an orange reset button next to
+  the speed picker.
+
+Some results differ from 0.1.5 on purpose: see the compatibility notes in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.1.5
 
@@ -769,7 +804,7 @@ repository" button uses [`CITATION.cff`](CITATION.cff) and produces APA and
 BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.5) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.6) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -777,7 +812,7 @@ BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.5},
+  version   = {0.1.6},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

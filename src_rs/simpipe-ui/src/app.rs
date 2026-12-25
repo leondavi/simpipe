@@ -2456,14 +2456,14 @@ impl App {
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
 const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.6) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.5},
+  version = {0.1.6},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";

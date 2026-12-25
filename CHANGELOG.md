@@ -1,5 +1,249 @@
 # Changelog
 
+## v0.1.6 (2026-12-25)
+
+### Windows
+- **A setup program**, `simpipe-<version>-windows-x86_64-setup.exe`, built
+  with Inno Setup:
+  - installs for the current user with no administrator rights, into
+    `%LOCALAPPDATA%\Programs\simpipe`, or for all users into
+    `C:\Program Files\simpipe` (from the first page, or `/ALLUSERS`);
+  - adds simpipe to PATH once and removes exactly that entry on uninstall,
+    adds a Start menu shortcut and an optional desktop shortcut, and lists
+    simpipe in Settings › Apps with its icon, publisher, version and links;
+  - a newer setup program upgrades in place and keeps the folder, scope and
+    choices; an older one refuses to replace a newer version;
+  - installs silently with `/VERYSILENT /SUPPRESSMSGBOXES`, plus `/DIR`,
+    `/TASKS` or `/MERGETASKS` (`addtopath`, `desktopicon`) and `/ALLUSERS`;
+  - removes an earlier `install.ps1` install from `%LOCALAPPDATA%\simpipe`
+    first;
+  - the wizard has simpipe artwork at every display scale and follows the
+    Windows dark mode.
+- `install.ps1` installs through the setup program when
+  `$env:SIMPIPE_USE_SETUP=1` is set, and updates an existing setup-program
+  install through it automatically. The zip stays the default.
+- The Packages workflow builds the setup program, tests it under Windows
+  PowerShell 5.1 (silent install, PATH, shortcuts, the uninstall entry,
+  `simpipe run coremark` through the new PATH, an upgrade into a folder with
+  a space, a refused downgrade, an all-users install and a clean uninstall)
+  and attaches it to the release. Programs and the setup program are signed
+  when signing secrets are configured; today they are unsigned, and the
+  docs explain SmartScreen.
+- winget manifests (`InstallerType: inno`) and a script that fills them in
+  are in `packaging/winget`.
+- **Windows as a host:**
+  - Bundled programs are found after every install: the setup program's
+    folders, `install.ps1`'s folder, an unzipped archive and `SIMPIPE_HOME`.
+    Names take either separator (`simpipe run x86\coremark`).
+  - Bundled names with a `/` were not found under a canonical `\\?\C:\...`
+    path; paths are now shown without the `\\?\` prefix.
+  - Configuration, energy-table and trace-directory files are recognised
+    in any case (`Machine.TOML`).
+  - Python reads and writes every text file as UTF-8 with `\n` line
+    endings (Windows used the legacy code page and CRLF), and program
+    output with characters the console cannot encode no longer fails.
+  - `simpipe completions --help` and `simpipe manpage --help` explain the
+    PowerShell setup and the alternative to `man`.
+- **Desktop app on Windows and elsewhere:**
+  - falls back to its OpenGL renderer when wgpu cannot start, and on
+    Windows explains in a message box when neither can;
+  - `SIMPIPE_UI_RENDERER=wgpu|glow` and `SIMPIPE_UI_SOFTWARE=1` (a software
+    device) choose the renderer, and screenshot mode writes `renderer.txt`;
+  - `simpipe-ui.exe` carries its icon and version information, so
+    Explorer, the taskbar and Task Manager show "simpipe";
+  - recent files are stored without `\\?\` and matched case-insensitively
+    on Windows.
+- CI lints and checks the minimum Rust versions for the Windows target, and
+  a new job builds the release app on Windows, runs screenshot mode on the
+  software renderer, checks the executable's resources, and exercises the
+  CLI in PowerShell and cmd.exe.
+
+### Desktop app
+- The speed menu has a 100 cycles/s entry, first under Watch. Saved
+  sessions keep their speed.
+- Reset is an orange button after the speed picker on the CPU top bar, and
+  the GPU restart button uses the same style. The reset symbol's arrowhead
+  follows its arc.
+- The Pipeline toolbar no longer shifts as the cycle count grows: the
+  micro-op count and the step readout have fixed-width slots.
+
+### Performance
+- **Faster functional execution** (`simpipe exec`, fast-forward,
+  checkpoint creation and the untimed rest of a run after its region of
+  interest): about 30% fewer host instructions on RISC-V and 17% fewer on
+  x86-64, through a TLB fast path in guest memory and untimed steps that
+  build no micro-ops. Results are unchanged.
+- Multithreaded runs: about 1% less overhead per instruction.
+- **Full MSHR sets** are resolved without rescanning every entry per step,
+  and a cache with few entries in flight scans them directly. A 4M-element
+  `vector_add` on `research-large` went from 688 s to 9.6 s.
+
+### Caches and memory
+- **Behaviour change: MSHR waits.** A miss now waits for a free MSHR
+  however many misses are queued ahead of it. Before, a full MSHR set was
+  resolved in at most 33 steps and the miss then allocated anyway, so bursts
+  larger than about 33 x `mshrs` (GPU L1 and L2 under large grids,
+  prefetch bursts) held more misses in flight than `mshrs` and undercounted
+  MSHR stalls. Results change only where that happened: in a comparison of
+  71 CPU and GPU configurations, 3 changed (for example `vector_add` with
+  256K elements on 128 CUs of `research-large`: 2875 to 3212 cycles).
+- New cache statistics `mshr_peak_live` (the most entries live at once) and
+  `mshr_overruns` (misses that found more than `mshrs` entries booked
+  ahead of their cycle, which can still happen when misses resolve out of
+  order), for CPU caches and the GPU's `l1`, `l2` and `l2_slices`.
+- Sliced L3: the MSHRs are split exactly over the slices (the first
+  `mshrs % slices` slices get one more). A remainder used to be lost.
+  With fewer MSHRs than slices, every slice still gets one. Divisible
+  configurations, such as the defaults, are unchanged.
+- Stride prefetcher: address arithmetic wraps (it overflowed with
+  `mem.phys_alloc = random_4k`), and with `random_4k` prefetches stay in
+  the 4 KiB page of the triggering access, as the configuration reference
+  already said.
+- Next-line and stream prefetch targets near the top of the address space
+  wrap instead of overflowing.
+
+### CPU engine
+- **DRAM timing validation.** A configuration is valid only if a whole row
+  cycle fits in the refresh interval:
+  `t_refi > t_rfc + t_rcd + max(t_ras, max(t_ccd, burst) + max(t_rtp, t_cwl + burst + t_wr)) + t_rp`,
+  checked in DRAM cycles and in core cycles, for the CPU and GPU DRAM.
+  Timings such as `t_ccd = 30000` used to hang the controller and are now
+  a configuration error. The refresh retry loop is also bounded. Every
+  preset still validates.
+- **Upper bounds on sizes that are allocated up front**, with messages
+  naming the key: cache `size_kb` (1 GiB and 16,777,216 lines),
+  `line_bytes` (4096), `assoc` (65,536), `mshrs` and `ports` (1,048,576),
+  all caches together (67,108,864 lines); DRAM `channels` (64), `banks`
+  (1024) and `write_queue` (65,536); physical registers (65,536 each);
+  functional-unit `count` (1024); `sim.max_samples` (1,048,576); GPU
+  `regs_per_sm` (1,048,576), `shared_mem_per_sm` (16 MiB) and all GPU
+  caches together (67,108,864 lines). A 16 GiB L2 used to allocate 4 GB
+  before the run started. The configuration guide lists the limits.
+- **`riscv_hwprobe`** returns EFAULT for a pair array that overflows or
+  leaves mapped memory (a count of 2^63 used to loop inside one
+  instruction), cuts `cpusetsize` to the kernel's 64-byte CPU mask, and
+  returns EINVAL for WHICH_CPUS with an empty set, as Linux does.
+- **Multi-core per-PC profiles** have one entry per PC, with counters
+  summed over the cores and `avg_load_latency` weighted by loads. Threads
+  running the same code used to list each PC once per core. The CLI
+  `--profile` table, the JSON, Python and the GUI all read the merged list.
+- **Long sleeps** cost no host time: `run`, Python `Simulation.run` and GUI
+  sweeps jump to the next timer while every core sleeps, with bit-identical
+  results. A 95-year `nanosleep` no longer takes days. A sleep past
+  `sim.max_cycles` stops there. The new `Simulation::run_step()` does one
+  such step; `step(n)` is unchanged.
+- A run stops at a horizon of 2^50 cycles (about 4.3 days at 3 GHz)
+  whatever `sim.max_cycles`, with the reason "cycle limit reached". Only a
+  jump over a very long sleep gets there; below it, cycle counters scaled
+  by width cannot overflow.
+- An odd `sim.max_samples` merges like the even number below it, so the
+  time series stays evenly spaced.
+- The energy table adds queue and register-file sizes without 32-bit
+  overflow on oversized configurations.
+
+### GPU and heterogeneous mode
+- **Behaviour change: ITS reconvergence.** Under independent thread
+  scheduling, waiting lanes are released only when the running lanes spin:
+  back edges of loops that read memory (`ld.global`, `ld.shared`, atomics)
+  whose lanes' registers and predicates are unchanged since the previous
+  iteration. `its.yield_backedges` (default 2) such spins release them, or
+  32 times as many back edges whose registers change. Loops with divergent
+  trip counts now reconverge at their exit as under SIMT (a loop with trip
+  count `lane * 3`: 518 SG instructions instead of 1905, 55% SIMD
+  efficiency instead of 15%), and spin locks still hand over within two
+  iterations.
+- **Behaviour change: concurrent kernels.** A younger kernel fills the CUs
+  older kernels leave free, up to the occupancy limit, once the older
+  kernels have held the other CUs for longer than one of its WGs takes:
+  16 WGs on one free CU took 21,509 cycles instead of 25,726. A kernel
+  running alone is unaffected.
+- **Behaviour change: heterogeneous energy.** The GPU's static and CU clock
+  energy, and its seconds, are counted once over the cycles in which any
+  kernel ran. Overlapping kernels on several streams used to pay for the
+  device once each (64 launches on 8 streams: 1.0 µs and 0.17 µJ of static
+  energy instead of 7.4 µs and 1.25 µJ). Activity energy stays additive,
+  and one-stream results are bit-identical.
+- **Launch errors in heterogeneous mode:**
+  - a launch the GPU can never run (a `grid.sync` kernel, a WG that does
+    not fit on a CU) returns `-EINVAL`, and a null parameter pointer with
+    parameters returns `-EFAULT`; launch plans refuse such launches before
+    anything runs;
+  - a kernel that faults or deadlocks fails its stream instead of the whole
+    run: the first query that finds the stream finished returns `-EIO`
+    once, the stream goes on, and the failure is listed in the GPU report
+    and in the new `gpu.failed` statistics;
+  - `simpipe_gpu_sync` returns 0 or a negative errno;
+  - if a GPU error still ends a run, the CLI prints the program's output
+    and the CPU and GPU reports first.
+- **OpenCL:**
+  - `long` sums, differences and negations of `int` and `uint` values cast
+    to 64 bits are exact where they need 33 bits (`(long)a + (long)b`,
+    `(long)a + 1`, `-(long)a`). Only 64-bit loop counters keep the 32-bit
+    assumption. A 64-bit division of such a sum is now rejected with an
+    error instead of compiling to a 32-bit sum.
+  - New built-ins: `add_sat`, `sub_sat`, `hadd`, `rhadd`, `mad_sat`,
+    `upsample`, `select`, `bitselect`, `fdim`, `step`, `sign`, `ldexp`,
+    `isinf`, `isfinite`, `isnormal`, `signbit` and `get_work_dim`.
+  - Saturating integer conversions (`convert_T_sat`) between all integer
+    types, scalar and vector.
+  - Switch statements that clang turns into lookup tables (constant arrays
+    of up to 64 elements) compile.
+  - Errors name unsupported built-in variables.
+
+### Command line, Python and output files
+- `--out-dir` (and `write_files` / `out_dir=` in Python) writes guest files
+  whose names Windows forbids under valid names (`a:b` becomes `a%3Ab`,
+  `CON` becomes `CON_`) instead of failing. On a case-insensitive file
+  system (Windows, and macOS by default), a name that differs only in case
+  from one written before gets a `~2` suffix instead of overwriting it.
+  Each renamed file is reported: a note in the CLI, a `UserWarning` in
+  Python.
+- New statistics fields load with defaults, so statistics JSON from 0.1.5
+  still loads.
+
+### Dependencies, CI and tests
+- The TOML parser is `toml` 1.2.
+- The Packages workflow uses current GitHub Actions (checkout, artifacts,
+  setup-python and the Docker actions), and Dependabot leaves the pinned
+  Rust toolchains alone.
+- New regression tests cover every fix above, a long streaming GPU kernel
+  whose DRAM bookkeeping must stay bounded, Windows paths and file names in
+  the CLI and Python, and the Ctrl-C test raises SIGINT portably.
+
+### Documentation
+- Windows sections in the quick start and the FAQ (installing, the setup
+  program, SmartScreen, PATH, completions, paths and line endings, graphics
+  drivers, building with MSVC), graphics settings in the GUI guide, and
+  "Building on Windows" in CONTRIBUTING.md.
+- The configuration guide lists the new validation limits, the results
+  guide the new MSHR statistics, and the GPU guides the ITS rule, the
+  heterogeneous error and energy rules and the OpenCL subset.
+- GPU sample outputs are regenerated from the current release.
+
+### Compatibility
+- Default results match v0.1.5, except:
+  - MSHR waits: caches that saw bursts larger than about 33 x `mshrs`
+    misses (large GPU grids, heavy prefetching) report more cycles and
+    MSHR stalls;
+  - ITS: divergent loops that read memory reconverge, so kernels under
+    `exec_model = "its"` issue fewer SG instructions;
+  - concurrent kernels on streams can finish sooner when older kernels hold
+    most CUs;
+  - heterogeneous runs with overlapping kernels report less GPU static
+    energy and fewer GPU seconds;
+  - a sliced L3 whose `mshrs` does not divide by the slice count, and
+    stride prefetching with `mem.phys_alloc = random_4k`;
+  - the time series of a run with an odd `sim.max_samples`.
+- Multi-core per-PC profiles list each PC once.
+- Some configurations that 0.1.5 accepted are now rejected: DRAM timings
+  whose row cycle does not fit in `t_refi`, and sizes above the new limits.
+- In heterogeneous mode, impossible launches return `-EINVAL` and faulting
+  kernels `-EIO` instead of ending the run; `simpipe_gpu_sync` returns an
+  `int`.
+- Python text files are UTF-8 with `\n` line endings on Windows too, and
+  `--out-dir` renames files instead of failing or overwriting them.
+- Older statistics JSON still loads.
+
 ## v0.1.5 (2026-12-25)
 
 ### Cores tab

@@ -10,7 +10,7 @@ Every release carries prebuilt wheels for Python 3.9 or newer on Linux (x86-64, 
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
