@@ -14,8 +14,18 @@
 <meta property="og:title" content="simpipe: CPU/GPU micro-architecture simulator">
 <meta property="og:description" content="Rust engine, Python API, native GUI. Runs unmodified RISC-V and x86-64 Linux binaries on in-order and out-of-order cores, with caches, DRAM, TAGE and an open SIMT GPU.">
 <meta property="og:url" content="https://leondavi.github.io/simpipe/">
-<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/demo-poster.png">
+<meta property="og:image" content="https://leondavi.github.io/simpipe/assets/video/simpipe-film-poster.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="675">
+<meta property="og:image:alt" content="A simulated GPU die seen in perspective, its compute units glowing from cool teal to hot red under load">
+<meta property="og:video" content="https://leondavi.github.io/simpipe/assets/video/simpipe-film-1080p.mp4">
+<meta property="og:video:secure_url" content="https://leondavi.github.io/simpipe/assets/video/simpipe-film-1080p.mp4">
+<meta property="og:video:type" content="video/mp4">
+<meta property="og:video:width" content="1920">
+<meta property="og:video:height" content="1080">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="https://leondavi.github.io/simpipe/assets/video/simpipe-film-poster.jpg">
 <link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="assets/css/site.css">
 <script>
@@ -112,16 +122,30 @@
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe shows you how fast a program would run on a given machine, and why. Its Rust engine
-      runs unmodified RISC-V and x86-64 Linux binaries, single-threaded or multithreaded, on
-      in-order, out-of-order and SMT cores with caches, coherence, DRAM and modern branch
-      predictors, and it includes an open SIMT GPU. No gem5, no traces, no images. Drive it from
-      the command line, from Python, or from a native desktop app.
+      runs unmodified RISC-V and x86-64 Linux binaries on in-order, out-of-order and SMT cores, with
+      caches, coherence, DRAM and modern branch predictors, plus an open SIMT GPU. No gem5, no traces.
+      Drive it from the command line, from Python or from a native desktop app.
     </p>
     <div class="hero__ctas">
       <a class="btn btn--primary btn--lg" href="#start">Get started<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <a class="btn btn--ghost btn--lg" href="#film" data-film-open aria-haspopup="dialog"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg>Watch the film</a>
       <a class="btn btn--ghost btn--lg" href="#start" data-open-tab="tab-install"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Download</a>
-      <a class="btn btn--ghost btn--lg" href="guide/index.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Read the guides</a>
       <a class="btn btn--ghost btn--lg" href="https://github.com/leondavi/simpipe"><svg class="icon" aria-hidden="true"><use href="#i-github"/></svg>View on GitHub</a>
+    </div>
+    <div class="film" id="film">
+      <a class="film__card" href="assets/video/simpipe-film-1080p.mp4" data-film-open aria-haspopup="dialog" aria-label="Watch the 90-second film" aria-describedby="film-desc">
+        <span class="film__media" aria-hidden="true">
+          <img class="film__poster" src="assets/video/simpipe-film-poster.webp" width="1600" height="900" alt="" decoding="async" fetchpriority="high">
+          <video class="film__loop" muted loop playsinline preload="none" tabindex="-1" data-src="assets/video/simpipe-film-preview.mp4"></video>
+        </span>
+        <span class="film__shade" aria-hidden="true"></span>
+        <span class="film__play" aria-hidden="true"><svg class="icon"><use href="#i-play"/></svg></span>
+        <span class="film__meta">
+          <span class="film__kicker" aria-hidden="true"><span class="film__dot"></span>The film<span class="film__sep"></span>1:30</span>
+          <span class="film__title" aria-hidden="true">Watch the 90-second film</span>
+          <span class="film__desc" id="film-desc">Instructions streaming through a CPU, a GPU heating up under load, then the desktop app at work. Sound on.</span>
+        </span>
+      </a>
     </div>
     <div class="install-chip">
       <span class="install-chip__prompt" aria-hidden="true">$</span>
@@ -132,7 +156,34 @@
     <ul class="hero__tags" aria-label="Highlights">
       <li>Rust engine</li><li>Python API</li><li>Native GUI</li><li>RISC-V &middot; x86-64 &middot; SIMT</li><li>Deterministic</li>
     </ul>
+  </div>
+</section>
 
+<!-- ============================== NUMBERS ============================== -->
+<section class="stats" aria-label="Key numbers">
+  <div class="container">
+    <dl class="stats__grid">
+      <div class="stat"><dt>RISC-V functional</dt><dd><span class="stat__num">120&ndash;150</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>Detailed 4-wide out&#8209;of&#8209;order</dt><dd><span class="stat__num">6&ndash;12</span><span class="stat__unit">MIPS</span></dd></div>
+      <div class="stat"><dt>GPU thread-instructions</dt><dd><span class="stat__num">~150</span><span class="stat__unit">M/s</span></dd></div>
+      <div class="stat"><dt>SMARTS sampling error, in 1/3 of the time</dt><dd><span class="stat__num">0.2</span><span class="stat__unit">%</span></dd></div>
+      <div class="stat"><dt>ISAs: RV64GC, x86-64, SIMT, plus gem5 traces</dt><dd><span class="stat__num">3</span><span class="stat__unit">ISAs</span></dd></div>
+      <div class="stat"><dt>CPU and GPU presets, every parameter editable</dt><dd><span class="stat__num">7 + 4</span><span class="stat__unit">presets</span></dd></div>
+    </dl>
+    <p class="stats__note">Measured on one core of an Apple M4 laptop, release build. Architectural results are bit-exact under every timing configuration.</p>
+  </div>
+</section>
+
+<!-- ============================== DEMO ============================== -->
+<section class="section" id="demo" aria-labelledby="demo-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">See it run</p>
+      <h2 id="demo-title">From a binary to a top&#8209;down breakdown in minutes</h2>
+      <p class="section__lede">One command runs a compiled program on a simulated core and tells you where every cycle went. The desktop app shows the same machine at work: the pipeline, the caches and the branch predictors, and then a GPU kernel.</p>
+    </header>
+    <div class="demo">
+    <h3 class="demo__label"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>On the command line</h3>
     <figure class="term" aria-labelledby="term-cap">
       <div class="term__bar">
         <span class="term__dots" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -166,35 +217,10 @@
       </div>
       <figcaption id="term-cap" class="sr-only">Output of simpipe running the bundled breadth-first-search benchmark, mem-bfs, on the ooo-medium preset: half of the issue slots are lost to branch mispredictions.</figcaption>
     </figure>
-  </div>
-</section>
-
-<!-- ============================== NUMBERS ============================== -->
-<section class="stats" aria-label="Key numbers">
-  <div class="container">
-    <dl class="stats__grid">
-      <div class="stat"><dt>RISC-V functional</dt><dd><span class="stat__num">120&ndash;150</span><span class="stat__unit">MIPS</span></dd></div>
-      <div class="stat"><dt>Detailed 4-wide out&#8209;of&#8209;order</dt><dd><span class="stat__num">6&ndash;12</span><span class="stat__unit">MIPS</span></dd></div>
-      <div class="stat"><dt>GPU thread-instructions</dt><dd><span class="stat__num">~150</span><span class="stat__unit">M/s</span></dd></div>
-      <div class="stat"><dt>SMARTS sampling error, in 1/3 of the time</dt><dd><span class="stat__num">0.2</span><span class="stat__unit">%</span></dd></div>
-      <div class="stat"><dt>ISAs: RV64GC, x86-64, SIMT, plus gem5 traces</dt><dd><span class="stat__num">3</span><span class="stat__unit">ISAs</span></dd></div>
-      <div class="stat"><dt>CPU and GPU presets, every parameter editable</dt><dd><span class="stat__num">7 + 4</span><span class="stat__unit">presets</span></dd></div>
-    </dl>
-    <p class="stats__note">Measured on one core of an Apple M4 laptop, release build. Architectural results are bit-exact under every timing configuration.</p>
-  </div>
-</section>
-
-<!-- ============================== DEMO ============================== -->
-<section class="section" id="demo" aria-labelledby="demo-title">
-  <div class="container">
-    <header class="section__head">
-      <p class="eyebrow">Watch the demo</p>
-      <h2 id="demo-title">From a binary to a top&#8209;down breakdown in minutes</h2>
-      <p class="section__lede">Load a program, pick a core, and watch the pipeline, caches and branch predictors at work, then switch to GPU mode and launch a kernel.</p>
-    </header>
+    <h3 class="demo__label"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg>In the desktop app</h3>
     <figure class="video" data-video>
       <div class="video__frame">
-        <video controls preload="metadata" playsinline poster="assets/video/demo-poster.png" width="1600" height="900" aria-describedby="video-cap">
+        <video controls preload="none" playsinline poster="assets/video/demo-poster.webp" width="1600" height="900" aria-describedby="video-cap">
           <source src="assets/video/demo.webm" type="video/webm">
           <source src="assets/video/demo.mp4" type="video/mp4">
           <p>Your browser cannot play this video. <a href="assets/video/demo.mp4">Download the demo (MP4)</a>.</p>
@@ -208,6 +234,7 @@
         A walkthrough of the simpipe desktop app: CPU mode with the dashboard, Konata-style pipeline view and memory hierarchy, a parameter sweep, and GPU mode with the kernel editor and occupancy statistics.
       </figcaption>
     </figure>
+    </div>
   </div>
 </section>
 
@@ -221,7 +248,7 @@
     </header>
     <figure class="video" data-video data-video-label="Play the architecture heat-map video">
       <div class="video__frame">
-        <video controls preload="metadata" playsinline poster="assets/video/architecture-poster.png" width="1600" height="900" aria-describedby="heatmap-cap">
+        <video controls preload="none" playsinline poster="assets/video/architecture-poster.webp" width="1600" height="900" aria-describedby="heatmap-cap">
           <source src="assets/video/architecture.webm" type="video/webm">
           <source src="assets/video/architecture.mp4" type="video/mp4">
           <p>Your browser cannot play this video. <a href="assets/video/architecture.mp4">Download the architecture video (MP4)</a>.</p>
@@ -518,7 +545,7 @@
     <header class="section__head">
       <p class="eyebrow">Screenshot tour</p>
       <h2 id="gallery-title">A desktop app that shows the machine at work</h2>
-      <p class="section__lede">Pick a view on the left to preview it. The expand button opens any screenshot full size, and the arrow keys browse the rest.</p>
+      <p class="section__lede">Pick a view to preview it. <em>Full size</em>, or a click on the picture, opens it over the page, and the arrow keys browse the rest.</p>
     </header>
     <div class="tour" data-tour>
       <div class="tour__list" role="tablist" aria-label="GUI views" aria-orientation="vertical">
@@ -568,12 +595,13 @@
       </div>
       <div class="tour__stage" role="tabpanel" aria-live="polite">
         <div class="tour__frame">
-          <img class="tour__img" src="assets/screenshots/00-home.png" width="1600" height="900" alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks" decoding="async">
-          <button class="tour__expand icon-btn" type="button" aria-label="Open screenshot full size" title="View full size">
-            <svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg>
-          </button>
+          <img class="tour__img" src="assets/screenshots/00-home.png" width="1600" height="900" alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks" loading="lazy" decoding="async">
         </div>
-        <p class="tour__caption"><span class="tour__count">1 / 20</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
+        <div class="tour__caption">
+          <span class="tour__count">1 / 20</span>
+          <span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span>
+          <button class="tour__expand" type="button" aria-label="Open the screenshot full size"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg><span>Full size</span></button>
+        </div>
       </div>
     </div>
   </div>
@@ -586,6 +614,22 @@
     <button class="lightbox__btn lightbox__prev" type="button" aria-label="Previous screenshot"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
     <button class="lightbox__btn lightbox__next" type="button" aria-label="Next screenshot"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
     <button class="lightbox__btn lightbox__close" type="button" aria-label="Close viewer"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+</dialog>
+
+<dialog class="player" id="film-player" aria-labelledby="player-title" aria-describedby="player-desc">
+  <div class="player__inner">
+    <div class="player__bar">
+      <p class="player__title" id="player-title">
+        <svg class="player__mark" viewBox="0 0 32 32" aria-hidden="true"><rect x="5" y="8" width="13.5" height="4.5" rx="2.25" fill="#4C8DFF"/><rect x="9.5" y="14.75" width="13.5" height="4.5" rx="2.25" fill="#A07CFF"/><rect x="14" y="21.5" width="13.5" height="4.5" rx="2.25" fill="#FFB23E"/></svg>
+        simpipe in 90 seconds
+      </p>
+      <button class="player__close" type="button" aria-label="Close the film"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="player__frame">
+      <video class="player__video" controls playsinline preload="none" controlslist="nodownload" disablepictureinpicture width="1920" height="1080" poster="assets/video/simpipe-film-poster.webp" data-src-hd="assets/video/simpipe-film-1080p.mp4" data-src-sd="assets/video/simpipe-film-720p.mp4" aria-label="The simpipe film"></video>
+    </div>
+    <p class="player__desc" id="player-desc">Instructions streaming from DRAM through the caches into an out-of-order core, a multi-core chip on a mesh, a GPU heating up under load and a dive into one compute unit, then the simpipe desktop app: live heat maps, the pipeline, the Cores tab, sweeps and comparisons. Music, no narration.</p>
   </div>
 </dialog>
 
@@ -991,6 +1035,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
     </nav>
     <nav class="footer__col" aria-label="On this page">
       <h2>On this page</h2>
+      <a href="#film">The film</a>
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
       <a href="#new">New</a>
