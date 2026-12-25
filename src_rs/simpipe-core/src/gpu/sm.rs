@@ -2116,6 +2116,8 @@ impl<'a> Engine<'a> {
             l1.prefetches += c.prefetches;
             l1.useful_prefetches += c.useful_prefetches;
             l1.mshr_busy_cycles += c.mshr_busy_cycles;
+            l1.mshr_peak_live = l1.mshr_peak_live.max(c.mshr_peak_live);
+            l1.mshr_overruns += c.mshr_overruns;
         }
         st.sm_activity = sms
             .iter()
