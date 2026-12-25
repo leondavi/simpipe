@@ -255,8 +255,8 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Yield after back-edges",
             "",
             "ITS: threads waiting at a convergence barrier are released when the running threads of their SG \
-             take this many backward branches with no thread arriving at the barrier in between (forward \
-             progress for spin locks).",
+             spin (take this many backward branches of a loop that reads memory, with unchanged registers \
+             and no thread arriving at the barrier in between): forward progress for spin locks.",
         ),
         "mimd.cores_per_sm" => ("Cores / CU", "", "MIMD: scalar in-order cores per CU (0 = alu.units x alu.lanes)."),
         "mimd.threads_per_core" => {

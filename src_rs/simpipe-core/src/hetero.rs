@@ -56,7 +56,9 @@ pub mod nr {
     pub const GPU_LAUNCH: u64 = 0x5164;
     /// `query(stream) -> 1 if everything queued on it has finished, else
     /// 0`; stream -1 means all streams. A finished stream's downloads are
-    /// written to host memory by this call.
+    /// written to host memory by this call. If a launch on the stream (on
+    /// any stream, for -1) failed while it ran (a fault, a deadlock), the
+    /// query that finds it finished returns -EIO instead of 1, once.
     pub const GPU_QUERY: u64 = 0x5165;
     /// `cycle() -> the current cycle` (of the shared clock).
     pub const GPU_CYCLE: u64 = 0x5166;
@@ -64,6 +66,7 @@ pub mod nr {
     pub const LAST: u64 = GPU_CYCLE;
 }
 
+const EIO: i64 = -5;
 const EINVAL: i64 = -22;
 const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
@@ -140,11 +143,30 @@ pub struct HeteroStats {
     pub link: LinkStats,
     /// Device memory allocated, in bytes.
     pub allocated_bytes: u64,
+    /// Launches that failed while they ran (a fault, a deadlock), the first
+    /// 256: stream, kernel and error. The program's query of the stream
+    /// returned -EIO; failed launches are not in `launches`.
+    pub failed: Vec<FailedLaunch>,
     /// Energy of the GPU's kernels: their CU, L1, L2 and crossbar
-    /// components summed (static power counted while kernels run). The
-    /// DRAM is shared with the CPU, so its energy, GPU traffic included, is
-    /// in the CPU's energy report and not here.
+    /// components. Activity (dynamic) energy is summed over the launches;
+    /// the device's static energy and CU clock energy are counted once over
+    /// the cycles at least one kernel ran (the union of the launches' busy
+    /// intervals), so kernels that overlap on several streams do not pay
+    /// for the device twice; `seconds` is that busy time. The DRAM is
+    /// shared with the CPU, so its energy, GPU traffic included, is in the
+    /// CPU's energy report and not here.
     pub energy: crate::energy::EnergyReport,
+}
+
+/// A launch that failed while it ran.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FailedLaunch {
+    pub stream: u32,
+    pub kernel: String,
+    /// Cycle at which it failed.
+    pub cycle: u64,
+    pub error: String,
 }
 
 /// Totals of every launch of one kernel in a heterogeneous run.
@@ -176,20 +198,38 @@ struct Finished {
     seconds: f64,
     insts: u64,
     parts: Vec<crate::energy::EnergyComponent>,
+    /// Busy intervals `[start, end)` of finished launches, in cycles,
+    /// merged and sorted, that a launch still running or not yet started
+    /// may overlap (older ones are dropped, see `forget_before`).
+    busy: Vec<(u64, u64)>,
 }
 
+/// The energy component that, besides static power, is paid per cycle for
+/// the whole device whatever a kernel does (the CU clock tree).
+const PER_CYCLE: &str = "cu.clock";
+
 impl Finished {
-    fn add(&mut self, mut k: LaunchStats) {
+    /// Fold in launch `k`, which started at cycle `start`.
+    fn add(&mut self, mut k: LaunchStats, start: u64) {
         self.launches += 1;
-        self.seconds += k.energy.seconds;
+        // The launch's time base (see `energy::gpu_report`) and the part of
+        // it no launch folded in before was running in: the device's
+        // per-cycle energy of that part only is new.
+        let span = k.cycles + k.l2_flush_cycles;
+        let new = self.charge(start, start.saturating_add(span));
+        let frac = if new == span { None } else { Some(new as f64 / span as f64) };
+        let scale = |j: f64| frac.map_or(j, |f| j * f);
+        self.seconds += scale(k.energy.seconds);
         self.insts += k.warp_insts;
         for c in k.energy.components.iter().filter(|c| c.name != "dram" && !c.name.starts_with("dram.")) {
+            let dynamic_j = if c.name == PER_CYCLE { scale(c.dynamic_j) } else { c.dynamic_j };
+            let static_j = scale(c.static_j);
             match self.parts.iter_mut().find(|p| p.name == c.name) {
                 Some(p) => {
-                    p.dynamic_j += c.dynamic_j;
-                    p.static_j += c.static_j;
+                    p.dynamic_j += dynamic_j;
+                    p.static_j += static_j;
                 }
-                None => self.parts.push(c.clone()),
+                None => self.parts.push(crate::energy::EnergyComponent { dynamic_j, static_j, ..c.clone() }),
             }
         }
         let i = match self.totals.iter().position(|t| t.kernel == k.kernel) {
@@ -210,6 +250,31 @@ impl Finished {
             k.timeline = Vec::new();
             self.kept.push(k);
         }
+    }
+
+    /// Add the busy interval `[s, e)`; returns how many of its cycles were
+    /// not busy yet.
+    fn charge(&mut self, s: u64, e: u64) -> u64 {
+        let (mut lo, mut hi, mut covered) = (s, e, 0);
+        self.busy.retain(|&(a, b)| {
+            // Disjoint and not adjacent: kept apart.
+            if b < s || a > e {
+                return true;
+            }
+            covered += b.min(e).saturating_sub(a.max(s));
+            lo = lo.min(a);
+            hi = hi.max(b);
+            false
+        });
+        let i = self.busy.partition_point(|&(a, _)| a < lo);
+        self.busy.insert(i, (lo, hi));
+        (e - s) - covered
+    }
+
+    /// Forget the busy intervals that end by cycle `t`: every launch that
+    /// has yet to finish started at or after `t`.
+    fn forget_before(&mut self, t: u64) {
+        self.busy.retain(|&(_, b)| b > t);
     }
 
     fn energy(&self) -> crate::energy::EnergyReport {
@@ -272,6 +337,10 @@ pub struct HeteroDevice {
     ready: Vec<(usize, u64, Vec<u8>)>,
     /// Statistics of the finished launches.
     finished: Finished,
+    /// Launches that failed (the first `FULL_LAUNCHES`).
+    failed: Vec<FailedLaunch>,
+    /// Streams with a failed launch that no query has reported yet.
+    stream_error: [bool; STREAMS],
 }
 
 impl Drop for HeteroDevice {
@@ -301,6 +370,7 @@ impl DeviceHandle {
         let mut rt =
             Runtime::new(eff, cfg.warp_size, cfg.host_link, GuestMemory::new(), Vec::new(), ms, scratch(STREAMS));
         rt.share_dram_at(GPU_MEM_BASE);
+        rt.contain_failures();
         Ok(DeviceHandle(Arc::new(Mutex::new(HeteroDevice {
             cfg: cfg.clone(),
             rt,
@@ -309,6 +379,8 @@ impl DeviceHandle {
             downloads: Vec::new(),
             ready: Vec::new(),
             finished: Finished::default(),
+            failed: Vec::new(),
+            stream_error: [false; STREAMS],
         }))))
     }
 
@@ -346,13 +418,14 @@ impl DeviceHandle {
             commands: d.rt.timings.clone(),
             link: d.rt.link_stats.clone(),
             allocated_bytes: d.rt.allocs.iter().map(|a| a.1).sum(),
+            failed: d.failed.clone(),
             energy: f.energy(),
         }
     }
 
     /// Handle device system call `num` with arguments `a` for a thread
-    /// whose memory is `mem`. Errors are negative errno values; a fault in
-    /// a queued kernel stops the simulation when it runs.
+    /// whose memory is `mem`. Errors are negative errno values; a launch
+    /// that fails while it runs is reported by the query of its stream.
     pub fn syscall(&self, num: u64, a: [u64; 6], mem: &mut GuestMemory) -> i64 {
         let mut d = self.lock();
         let stream = |s: u64| (s < STREAMS as u64).then_some(s as usize);
@@ -404,7 +477,10 @@ impl DeviceHandle {
                 if a[4] > 256 {
                     return EINVAL;
                 }
-                if a[2] == 0 || !mem.range_accessible(a[2], 24) || (a[4] > 0 && !mem.range_accessible(a[3], 4 * a[4])) {
+                if a[2] == 0
+                    || !mem.range_accessible(a[2], 24)
+                    || (a[4] > 0 && (a[3] == 0 || !mem.range_accessible(a[3], 4 * a[4])))
+                {
                     return EFAULT;
                 }
                 let dim: Vec<u32> = (0..6).map(|i| mem.read_u32(a[2].wrapping_add(4 * i))).collect();
@@ -450,7 +526,18 @@ impl DeviceHandle {
                         i += 1;
                     }
                 }
-                1
+                // A failed launch is reported once, by the first query that
+                // finds its stream finished.
+                let failed = if all {
+                    std::mem::replace(&mut d.stream_error, [false; STREAMS]).contains(&true)
+                } else {
+                    std::mem::take(&mut d.stream_error[a[0] as usize])
+                };
+                if failed {
+                    EIO
+                } else {
+                    1
+                }
             }
             nr::GPU_CYCLE => d.rt.now as i64,
             _ => -38,
@@ -540,11 +627,21 @@ impl HeteroDevice {
         }
     }
 
-    /// Fold the statistics of the launches that finished into `finished`.
+    /// Fold the statistics of the launches that finished into `finished`,
+    /// and note the launches that failed.
     fn collect_launches(&mut self) {
-        for (_, st) in std::mem::take(&mut self.rt.finished) {
-            self.finished.add(st);
+        for (id, stream, error) in std::mem::take(&mut self.rt.failed) {
+            self.stream_error[stream] = true;
+            if self.failed.len() < FULL_LAUNCHES {
+                let t = &self.rt.timings[id];
+                self.failed.push(FailedLaunch { stream: stream as u32, kernel: t.label.clone(), cycle: t.end, error });
+            }
         }
+        for (id, st) in std::mem::take(&mut self.rt.finished) {
+            let start = self.rt.timings[id].start;
+            self.finished.add(st, start);
+        }
+        self.finished.forget_before(self.rt.earliest_unfinished_start());
     }
 
     /// Move finished downloads to `ready`.
@@ -787,6 +884,189 @@ mod tests {
         let min_seconds = st.kernels.iter().map(|k| k.energy.seconds).fold(f64::MAX, f64::min);
         assert!(st.energy.seconds >= kept_seconds + 0.999 * (n - FULL_LAUNCHES as u64) as f64 * min_seconds);
         assert!(st.energy.total_j > 0.0);
+    }
+
+    /// Launch `n` copies of a small kernel on `streams` streams (stream `i
+    /// % streams`) at once, then run the device until it is idle.
+    fn concurrent(n: usize, streams: u64) -> HeteroStats {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [4096, 0, 0, 0, 0, 0], &mut m) as u64;
+        let src = b".kernel k\n ld.param r0, [0]\n mov r1, %tid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n\0";
+        m.write_bytes(0x3000, src);
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
+        m.write_u32(0x1000, buf as u32);
+        let p = dims(&mut m, [1, 1, 1, 32, 1, 1]);
+        for i in 0..n as u64 {
+            assert_eq!(d.syscall(nr::GPU_LAUNCH, [i % streams, 0, p, 0x1000, 1, 0], &mut m), 0);
+        }
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        while let Some(e) = d.next_event() {
+            d.advance(e + 1, &mut dram).unwrap();
+        }
+        d.stats()
+    }
+
+    /// The device's static and clock energy is paid once for the cycles in
+    /// which any kernel runs: kernels overlapping on eight streams cost the
+    /// static energy of their busy span, not of the sum of their durations,
+    /// while their activity energy adds up. On one stream (no overlap) the
+    /// totals are exactly the sums of the launches' own energy. (Every
+    /// launch used to be charged the whole device for its duration, so
+    /// eight streams reported the seconds and static energy of one.)
+    #[test]
+    fn overlapping_kernels_pay_the_device_static_energy_once() {
+        let one = concurrent(16, 1);
+        let eight = concurrent(16, 8);
+        let span = |st: &HeteroStats| {
+            let l = st.commands.iter().filter(|c| c.kind == "launch");
+            l.clone().map(|c| c.end).max().unwrap() - l.map(|c| c.start).min().unwrap()
+        };
+        let busy =
+            |st: &HeteroStats| st.commands.iter().filter(|c| c.kind == "launch").map(|c| c.end - c.start).sum::<u64>();
+        // One stream: no overlap, and the sums are bit-identical.
+        assert_eq!(span(&one), busy(&one));
+        let sum = |f: &dyn Fn(&LaunchStats) -> f64| one.kernels.iter().fold(0.0, |a, k| a + f(k));
+        assert_eq!(one.energy.seconds, sum(&|k| k.energy.seconds));
+        let parts = |k: &LaunchStats, stat: bool| {
+            k.energy
+                .components
+                .iter()
+                .filter(|c| !c.name.starts_with("dram"))
+                .map(|c| if stat { c.static_j } else { c.dynamic_j })
+                .collect::<Vec<f64>>()
+        };
+        for (i, c) in one.energy.components.iter().enumerate() {
+            assert_eq!(c.static_j, sum(&|k| parts(k, true)[i]), "{}", c.name);
+            assert_eq!(c.dynamic_j, sum(&|k| parts(k, false)[i]), "{}", c.name);
+        }
+        // Eight streams: the kernels overlap.
+        assert!(span(&eight) * 3 < busy(&eight), "span {} busy {}", span(&eight), busy(&eight));
+        let freq = one.energy.seconds * 1e9 / busy(&one) as f64;
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1e-30);
+        assert!(near(eight.energy.seconds, freq * span(&eight) as f64 / 1e9), "{}", eight.energy.seconds);
+        let static_w = one.energy.static_j / one.energy.seconds;
+        assert!(near(eight.energy.static_j, static_w * eight.energy.seconds), "{}", eight.energy.static_j);
+        // Activity energy (all but the clock) is that of every launch.
+        let act = |st: &HeteroStats| {
+            st.energy.components.iter().filter(|c| c.name != PER_CYCLE).map(|c| c.dynamic_j).sum::<f64>()
+        };
+        let each = |st: &HeteroStats| {
+            st.kernels
+                .iter()
+                .flat_map(|k| k.energy.components.iter())
+                .filter(|c| c.name != PER_CYCLE && !c.name.starts_with("dram"))
+                .map(|c| c.dynamic_j)
+                .sum::<f64>()
+        };
+        assert!(near(act(&eight), each(&eight)));
+        assert!(eight.energy.static_j < 0.5 * one.energy.static_j);
+    }
+
+    /// The busy-interval bookkeeping: overlaps are charged once, adjacent
+    /// and disjoint intervals in full, and forgotten intervals are gone.
+    #[test]
+    fn busy_intervals_merge() {
+        let mut f = Finished::default();
+        assert_eq!(f.charge(10, 20), 10);
+        assert_eq!(f.charge(15, 30), 10);
+        assert_eq!(f.charge(30, 40), 10);
+        assert_eq!(f.charge(50, 60), 10);
+        assert_eq!(f.charge(0, 100), 100 - 30 - 10);
+        assert_eq!(f.busy, [(0, 100)]);
+        f.forget_before(100);
+        assert!(f.busy.is_empty());
+        assert_eq!(f.charge(200, 210), 10);
+        assert_eq!(f.charge(100, 150), 50);
+        assert_eq!(f.busy, [(100, 150), (200, 210)]);
+    }
+
+    /// Run the device until it is idle.
+    fn drain(d: &DeviceHandle) {
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        while let Some(e) = d.next_event() {
+            d.advance(e + 1, &mut dram).unwrap();
+        }
+    }
+
+    /// Load SIMT text `src` (NUL-terminated here) as a kernel.
+    fn kernel(d: &DeviceHandle, m: &mut GuestMemory, src: &str) -> u64 {
+        m.write_bytes(0x3000, format!("{src}\0").as_bytes());
+        let k = d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], m);
+        assert!(k >= 0, "{src}");
+        k as u64
+    }
+
+    /// Launches the device can never run are refused with an errno: a
+    /// kernel that needs a cooperative launch (`grid.sync`), one whose WG
+    /// does not fit on a CU, and a null parameter pointer. (A `grid.sync`
+    /// kernel used to stop the whole simulation when it ran.)
+    #[test]
+    fn launches_that_can_never_run_are_refused() {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [4096, 0, 0, 0, 0, 0], &mut m) as u64;
+        m.write_u32(0x1000, buf as u32);
+        let p = dims(&mut m, [1, 1, 1, 32, 1, 1]);
+        let gs = kernel(&d, &mut m, ".kernel gs\n grid.sync\n");
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, gs, p, 0x1000, 1, 0], &mut m), EINVAL);
+        let big = kernel(&d, &mut m, ".kernel big\n .shared 1000000\n mov r0, 1\n");
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, big, p, 0x1000, 1, 0], &mut m), EINVAL);
+        let fill = kernel(&d, &mut m, ".kernel fill\n ld.param r0, [0]\n st.global.u32 [r0], r0\n");
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, fill, p, 0, 1, 0], &mut m), EFAULT);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, fill, p, 0x1000, 1, 0], &mut m), 0);
+        drain(&d);
+        assert_eq!(d.syscall(nr::GPU_QUERY, [0, 0, 0, 0, 0, 0], &mut m), 1);
+        assert_eq!(d.stats().launches, 1);
+    }
+
+    /// A kernel that faults or deadlocks while it runs fails its stream
+    /// instead of stopping the simulation: the query that finds the stream
+    /// finished returns -EIO once, other streams and later launches run
+    /// normally, and the failures are in the statistics.
+    #[test]
+    fn a_failed_kernel_fails_its_stream_not_the_simulation() {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [4096, 0, 0, 0, 0, 0], &mut m) as u64;
+        m.write_u32(0x1000, buf as u32);
+        let w32 = dims(&mut m, [1, 1, 1, 32, 1, 1]);
+        let oob = kernel(
+            &d,
+            &mut m,
+            ".kernel oob\n ld.param r0, [0]\n mov r1, 0x7ffffff0\n add r2, r1, r0\n st.global.u32 [r2], r1\n",
+        );
+        let fill = kernel(
+            &d,
+            &mut m,
+            ".kernel fill\n ld.param r0, [0]\n mov r1, %tid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n",
+        );
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [1, oob, w32, 0x1000, 1, 0], &mut m), 0);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [2, fill, w32, 0x1000, 1, 0], &mut m), 0);
+        // Queued behind the failing kernel on its stream: still runs.
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [1, fill, w32, 0x1000, 1, 0], &mut m), 0);
+        drain(&d);
+        let q = |m: &mut GuestMemory, s: i64| d.syscall(nr::GPU_QUERY, [s as u64, 0, 0, 0, 0, 0], m);
+        assert_eq!(q(&mut m, 2), 1);
+        assert_eq!(q(&mut m, 1), EIO);
+        assert_eq!(q(&mut m, 1), 1, "reported once");
+        assert_eq!(q(&mut m, -1), 1);
+        assert_eq!(d.lock().rt.mem.read_u32(buf + 4 * 31), 31);
+        // A deadlock (two barriers that never fill), reported by query(-1).
+        let dead = kernel(
+            &d,
+            &mut m,
+            ".kernel dead\n mov r1, %tid.x\n setp.lt.u32 p0, r1, 32\n @p0 bra F\n bar.sync 0\n exit\nF:\n bar.sync 1\n",
+        );
+        let w128 = dims(&mut m, [1, 1, 1, 128, 1, 1]);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [3, dead, w128, 0x1000, 1, 0], &mut m), 0);
+        drain(&d);
+        assert_eq!(q(&mut m, -1), EIO);
+        assert_eq!(q(&mut m, 3), 1, "query(-1) reported it");
+        let st = d.stats();
+        assert_eq!(st.launches, 2, "failed launches are not counted as finished");
+        let failed: Vec<(u32, &str)> = st.failed.iter().map(|f| (f.stream, f.kernel.as_str())).collect();
+        assert_eq!(failed, [(1, "oob"), (3, "dead")]);
+        assert!(st.failed[0].error.contains("out-of-bounds"), "{}", st.failed[0].error);
+        assert!(st.failed[1].error.contains("deadlocked"), "{}", st.failed[1].error);
+        assert!(st.failed.iter().all(|f| f.cycle > 0));
     }
 
     /// Downloads hold their data until the guest collects it: queued and

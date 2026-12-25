@@ -103,7 +103,7 @@ cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
 occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
@@ -206,11 +206,12 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 
 | Supported | |
 |---|---|
-| Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size` |
+| Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size`, `get_global_offset` (always 0), `get_work_dim` (the highest dimension with more than one work-item: a launch has no explicit dimension count) |
 | Types | `int`, `uint`, `float`, `bool`, `long` and `ulong` in registers (see [64-bit integers](#64-bit-integers)), narrower integers (`char`, `uchar`, `short`, `ushort`), and vectors of them (`float4` and so on, split into components) |
-| Arithmetic | Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions |
-| Math builtins | `fabs`, `fmin`, `fmax`, `clamp`, `mix`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod` (exact), `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
-| Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `ctz`, `popcount`, `rotate` |
+| Arithmetic | Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions, including saturating `convert_T_sat` between any integer types and from `float` |
+| Math builtins | `fabs`, `fmin`, `fmax`, `fdim`, `clamp`, `mix`, `step`, `sign`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod` (exact), `ldexp` (exact), `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
+| Relational builtins | `isnan`, `isinf`, `isfinite`, `isnormal`, `signbit`, `select`, `bitselect` (on 8- to 32-bit integers and `float`) |
+| Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `ctz`, `popcount`, `rotate`, and on 8- to 32-bit integers `add_sat`, `sub_sat`, `hadd`, `rhadd`, `mad_sat` and `upsample` (`upsample` of `int` values gives a `long`) |
 | Vector loads and stores | `vload2`, `vload3`, `vload4`, ... and `vstore2`, `vstore3`, `vstore4`, ... on `__global` and `__local` pointers |
 | Control flow | `if`/`else`, loops, `break`, `continue` |
 | Memory | `__global` buffers and `__local` arrays declared inside the kernel; private scalar variables live in registers |
@@ -225,13 +226,15 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 | 64-bit integers in memory (`long` buffers) and in atomics, 64-bit division of values beyond 32 bits | Registers are 32 bits wide; see [64-bit integers](#64-bit-integers) |
 | Images and samplers | The GPU model has no texture units |
 | `printf` | No device-side output; read results from buffers instead |
-| Private arrays, `__constant` program-scope data | Use `__local` memory or registers, and pass constants as a `__global` buffer |
+| Private arrays, `__constant` program-scope data other than lookup tables | Use `__local` memory or registers, and pass constants as a `__global` buffer. The lookup tables clang makes of a `switch` that picks constants (program-scope constant arrays of up to 64 elements of 8 to 32 bits) are supported: a load from one is a chain of selects, about two instructions per element |
+| `remainder`, `remquo`, `nextafter`, `fract`, `modf`, `frexp`, `smoothstep`, geometric functions (`length`, `dot` ...), `any`/`all` on vectors | Not implemented; the translator names the built-in in its error |
+| `select`, `bitselect`, `add_sat`, `sub_sat`, `hadd`, `rhadd`, `mad_sat` and `upsample` on `long` and `ulong`; integer `convert_T_sat_rte` (and the other rounding forms) | Rejected with an error; the rounding forms mean nothing for integer sources, use `convert_T_sat` |
 
 When a kernel uses something outside the subset, the translator stops with an error that names the unsupported operation, with one exception, which is computed without an error:
 
 | Known limitation | Example | What to do |
 |---|---|---|
-| A 64-bit sum or difference of sign-extended `int` values is computed in 32 bits, as clang's `int` loop counters and indices are | `long d = (long)a - (long)b;` with `int a = 2000000000, b = -2000000000` gives -294967296, not 4000000000 | Keep the arithmetic in `int` when the result fits. When it may not, give the operation an operand that is a genuine 64-bit value, built from its halves (`long x = ((long)(a >> 31) << 32) \| (uint)a;`) or produced by a product (`(long)b * k` with `k` a run-time `long`). Sums of `uint` values widened with `(ulong)` are always exact. See [64-bit integers](#64-bit-integers) |
+| A 64-bit loop counter stepped by a constant or a signed value, and a sum or difference with one, is assumed to stay within 32 bits, as clang's widened `int` loop counters do | A `long` counter `for (long j = ...; ...; j += k)` that leaves the `int` range | Keep 64-bit loop counters within the `int` range, or step them by a genuine 64-bit value. Sums, differences and negations of `int` and `uint` values cast to `long` are exact. See [64-bit integers](#64-bit-integers) |
 
 ### Bit operations
 
@@ -255,15 +258,19 @@ Registers are 32 bits wide and device addresses are 32-bit, so a `long` or `ulon
 | `+`, `-`, `*`, unary `-`, `~`, `&`, `\|`, `^`, `<<` and `>>` (by a constant or a variable), comparisons, `?:`, casts to and from `int`, `uint` and `float` | Exact. Products, shifts, 64-bit constants and sums that can leave the 32-bit range get a high half: `mul.hi`, an add with carry, a two-word shift or comparison |
 | `abs`, `abs_diff`, `min`, `max`, `clamp`, `popcount`, `clz`, `ctz`, `rotate` | Exact |
 | `/` and `%` | Exact when both operands are 32-bit values of one signedness cast to 64 bits (`(ulong)a / (ulong)b`, `(long)x % (long)y`); otherwise rejected with an error |
-| `long` buffers, 64-bit atomics, sub-group and work-group functions, `mul_hi`, `convert_long_sat` | Rejected with an error |
+| `long` buffers, 64-bit atomics, sub-group and work-group functions, `mul_hi`, `select`, the saturating and halving built-ins | Rejected with an error |
 
-One assumption remains, the one OpenCL C makes for `int`, whose overflow is undefined: a sum or difference with a sign-extended `int` operand, and a 64-bit loop counter stepped by a constant or by a signed value, are assumed to stay within 32 bits. clang widens `int` indices, loop counters and loop bounds to 64 bits, and the assumption keeps them on their 32-bit code. Genuine `long` arithmetic on `int` values compiles to the same SPIR-V, so `(long)x - (long)y` for two `int` values is computed in 32 bits too, without an error: with `x = 2000000000` and `y = -2000000000` it gives -294967296 instead of 4000000000. When such a result can leave the `int` range, keep one operand a genuine 64-bit value. Build it from its halves, `((long)(x >> 31) << 32) | (uint)x`, or make it the product of a multiplication by a run-time value. Constant tricks do not help, because clang folds `(long)x * 1L` and casts through `ulong` back to the same code. A run-time check could catch the case, for example a debug mode that compares the high word of such a sum with the sign of its low word and reports a mismatch, but the translator does not do this. Every other sum is computed exactly, including those of `uint` values (`(ulong)a + b`). A `long` kernel parameter takes a 32-bit value from the host, sign-extended.
+Sums, differences and negations of 32-bit values cast to 64 bits are exact: `(long)x - (long)y` for two `int` values `x = 2000000000` and `y = -2000000000` gives 4000000000, and `(long)x + 1`, `-(long)x` and `(long)x + (long)u` with `u` a `uint` keep their 33rd bit. The translator knows the range of such operands; where the result fits in 32 bits it stays one register, and otherwise it gets a high half (an add with carry), computed only where something reads it, so index arithmetic that clang widens to 64 bits costs nothing more.
+
+One assumption remains, the one OpenCL C makes for `int`, whose overflow is undefined: a 64-bit loop counter stepped by a constant or by a signed value, and a sum or difference with such a counter, are assumed to stay within 32 bits. clang widens `int` loop counters and loop bounds to 64 bits, and the assumption keeps them on their 32-bit code. A genuine `long` counter that leaves the `int` range is computed in 32 bits without an error; keep such a counter in range, or step it by a genuine 64-bit value (a product with a run-time value). A `long` kernel parameter takes a 32-bit value from the host, sign-extended.
 
 ### Math precision
 
 `exp2`, `log2`, `sin`, `cos`, `sqrt` and `rsqrt` are one SFU instruction each, and the SFU instructions are modelled as correctly rounded or nearly so. `exp`, `exp10` and the `pow` functions need more: `ex2(x * log2(e))` drops the low bits of the product, which costs tens of ulp for large arguments. Their full-precision forms reduce the argument first, and `pow` computes the logarithm of the base in two floats, so they meet OpenCL 1.2's bounds (3 ulp for `exp` and `exp10`, 16 for `pow`, `pown` and `powr`; below 1 ulp as measured). That takes instructions: about 25 for `exp` and `exp10` (one `ex2`), and about 90 for `pow` (one `lg2`, two `ex2` and two divisions). The `native_` and `half_` forms keep the single SFU sequence; use them where speed matters more than the last bits.
 
 `fmod` is exact for all operands, as IEEE 754 defines it: it reduces the integer significands 8 bits per step with `rem.u32` in a short loop, which runs once per 8 bits of exponent difference (not at all when the exponents are equal).
+
+`ldexp(x, k)` is exact too (one rounding, subnormal and overflowing results included): it multiplies by powers of two as musl's `scalbnf` does, in about 20 instructions. `fdim`, `step` and `sign` are a compare and a select or two; `sign` gives 0.0 for a NaN, and `fdim` a NaN when either operand is one. `isnan`, `isinf`, `isfinite`, `isnormal` and `signbit` test the bits of their operand.
 
 ## Sub-groups
 

@@ -108,6 +108,10 @@ mod op {
     pub const F_MOD: u16 = 141;
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
     pub const IS_NAN: u16 = 156;
+    pub const IS_INF: u16 = 157;
+    pub const IS_FINITE: u16 = 158;
+    pub const IS_NORMAL: u16 = 159;
+    pub const SIGN_BIT_SET: u16 = 160;
     pub const ORDERED: u16 = 162;
     pub const UNORDERED: u16 = 163;
     pub const LOGICAL_EQUAL: u16 = 164;
@@ -582,6 +586,9 @@ const SC_WORKGROUP: u32 = 4;
 const SC_CROSS_WORKGROUP: u32 = 5;
 const SC_FUNCTION: u32 = 7;
 const SC_GENERIC: u32 = 8;
+/// Elements of the largest program-scope constant array loads can read (a
+/// load is a chain of one select per element).
+const MAX_TABLE: u32 = 64;
 
 const DEC_BUILTIN: u32 = 11;
 const DEC_SATURATED_CONVERSION: u32 = 28;
@@ -593,6 +600,7 @@ const BI_WORKGROUP_ID: u32 = 26;
 const BI_LOCAL_INVOCATION_ID: u32 = 27;
 const BI_GLOBAL_INVOCATION_ID: u32 = 28;
 const BI_LOCAL_INVOCATION_INDEX: u32 = 29;
+const BI_WORK_DIM: u32 = 30;
 const BI_GLOBAL_SIZE: u32 = 31;
 const BI_ENQUEUED_WORKGROUP_SIZE: u32 = 32;
 const BI_GLOBAL_OFFSET: u32 = 33;
@@ -702,6 +710,8 @@ struct Module {
     consts: HashMap<u32, Const>,
     /// Module-scope variables: id -> pointer type.
     gvars: HashMap<u32, u32>,
+    /// Initializers of module-scope variables: id -> constant id.
+    ginit: HashMap<u32, u32>,
     /// Result type of every result id.
     rtypes: HashMap<u32, u32>,
     funcs: HashMap<u32, Func>,
@@ -930,6 +940,9 @@ fn parse(bytes: &[u8]) -> SimResult<Module> {
             op::VARIABLE if cur_fn.is_none() => {
                 m.rtypes.insert(w[1], w[0]);
                 m.gvars.insert(w[1], w[0]);
+                if let Some(&init) = w.get(3) {
+                    m.ginit.insert(w[1], init);
+                }
             }
             op::UNDEF if cur_fn.is_none() => {
                 m.rtypes.insert(w[1], w[0]);
@@ -986,6 +999,10 @@ enum Val {
     /// A comparison emitted at its single use (`setp` into p7); the flag
     /// negates the result (ordered "not equal" is the negation of `equ`).
     Cmp(String, Opnd, Opnd, bool),
+    /// A pointer into a program-scope constant array (such as the lookup
+    /// table clang makes of a `switch`): the variable and a byte offset.
+    /// Loads through it select among the array's values.
+    Table(u32, Opnd),
 }
 
 #[derive(Clone, Debug)]
@@ -1391,6 +1408,9 @@ impl<'m> Tr<'m> {
         if let Some(&off) = self.shared_off.get(&id) {
             return Ok(Val::Addr(Opnd::Imm(off), 0, Space::Shared));
         }
+        if self.m.gvars.contains_key(&id) && self.table(id).is_some() {
+            return Ok(Val::Table(id, Opnd::Imm(0)));
+        }
         if self.m.gvars.contains_key(&id) {
             return Err(self.e(format!(
                 "program-scope variable `{}` is not supported",
@@ -1419,6 +1439,9 @@ impl<'m> Tr<'m> {
             Val::Shl64(..) => Opnd::Imm(0),
             Val::Wide { a, b, .. } => self.bin("mul.u32", a.clone(), b.clone()),
             Val::Builtin(_) => return Err(self.e("a built-in vector cannot be used directly")),
+            Val::Table(..) => {
+                return Err(self.e("a pointer into a program-scope constant array can only be loaded from"))
+            }
             Val::Cmp(setp, a, b, neg) => {
                 let d = self.nv();
                 self.emit(ins(setp.clone(), vec![Arg::R(P7.into()), Arg::U(a.clone()), Arg::U(b.clone())]));
@@ -1503,8 +1526,101 @@ impl<'m> Tr<'m> {
         x
     }
 
+    /// The bytes of program-scope constant array `g` (its initializer, of
+    /// at most `MAX_TABLE` elements of up to 32 bits), if it is one.
+    fn table(&self, g: u32) -> Option<(Vec<u8>, u32)> {
+        let init = *self.m.ginit.get(&g)?;
+        let Some(Type::Pointer(sc, pointee)) = self.m.types.get(self.m.gvars.get(&g)?) else { return None };
+        if !matches!(*sc, SC_CROSS_WORKGROUP | SC_UNIFORM_CONSTANT) {
+            return None;
+        }
+        let mut bytes = vec![];
+        let mut es = 0;
+        self.flatten(init, *pointee, &mut bytes, &mut es)?;
+        (es > 0 && bytes.len() as u32 / es <= MAX_TABLE).then_some((bytes, es))
+    }
+
+    /// Append the little-endian bytes of constant `c` of type `t`; `es` is
+    /// the element size (every scalar must have the same).
+    fn flatten(&self, c: u32, t: u32, out: &mut Vec<u8>, es: &mut u32) -> Option<()> {
+        match (self.m.types.get(&t)?, self.m.consts.get(&c)?) {
+            (Type::Array(e, _) | Type::Vector(e, _), Const::Composite(parts)) => {
+                let e = *e;
+                for &p in parts {
+                    self.flatten(p, e, out, es)?;
+                }
+                Some(())
+            }
+            (Type::Int(b @ (8 | 16 | 32)) | Type::Float(b @ 32), Const::Scalar(v)) => {
+                let n = b / 8;
+                if *es != 0 && *es != n {
+                    return None;
+                }
+                *es = n;
+                out.extend_from_slice(&(*v as u32).to_le_bytes()[..n as usize]);
+                Some(())
+            }
+            (Type::Array(..), Const::Null) => {
+                let size = self.size_of(t).ok()?;
+                let mut e = t;
+                while let Some(Type::Array(x, _) | Type::Vector(x, _)) = self.m.types.get(&e) {
+                    e = *x;
+                }
+                let n = self.size_of(e).ok()?;
+                if !matches!(n, 1 | 2 | 4) || (*es != 0 && *es != n) {
+                    return None;
+                }
+                *es = n;
+                out.extend(std::iter::repeat_n(0u8, size as usize));
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    /// Load `n` elements of `es` bytes at byte offset `off` of constant
+    /// array `g`: a constant for a constant offset, else a chain of selects
+    /// over the array's values.
+    fn load_table(&mut self, g: u32, off: Opnd, n: usize, es: u32) -> SimResult<Vec<Opnd>> {
+        let Some((bytes, tes)) = self.table(g) else { return Err(self.e("not a constant array")) };
+        if es != tes {
+            return Err(self.e("a load from a constant array with another element size is not supported"));
+        }
+        let at = |i: usize| -> u32 {
+            let mut v = [0u8; 4];
+            let k = i * es as usize;
+            if k + es as usize <= bytes.len() {
+                v[..es as usize].copy_from_slice(&bytes[k..k + es as usize]);
+            }
+            u32::from_le_bytes(v)
+        };
+        let len = bytes.len() / es as usize;
+        let mut out = vec![];
+        for c in 0..n {
+            let o = match &off {
+                Opnd::Imm(x) => Opnd::Imm(x.wrapping_add(c as u32 * es)),
+                o if c == 0 => o.clone(),
+                o => self.bin("add.u32", o.clone(), Opnd::Imm(c as u32 * es)),
+            };
+            if let Opnd::Imm(x) = o {
+                out.push(Opnd::Imm(at((x / es) as usize)));
+                continue;
+            }
+            let mut r = Opnd::Imm(at(len.saturating_sub(1)));
+            for i in (0..len.saturating_sub(1)).rev() {
+                r = self.sel_eq(o.clone(), Opnd::Imm(i as u32 * es), Opnd::Imm(at(i)), r);
+            }
+            out.push(r);
+        }
+        Ok(out)
+    }
+
     fn addr(&mut self, id: u32) -> SimResult<(Opnd, i32, Space)> {
         match self.get(id)? {
+            Val::Table(g, _) => Err(self.e(format!(
+                "program-scope constant array `{}` can only be read",
+                self.m.names.get(&g).cloned().unwrap_or_else(|| format!("%{g}"))
+            ))),
             Val::Addr(b, off, sp) => {
                 let b = self.reg_or_imm(b);
                 Ok((b, off, sp))
@@ -1746,6 +1862,20 @@ impl<'m> Tr<'m> {
                     self.set(w[1], v);
                     return Ok(());
                 }
+                if let Val::Table(g, o) = self.get(w[2])? {
+                    let n = self.ncomp(w[0])?;
+                    let et = match self.ty(w[0])? {
+                        Type::Vector(e, _) => *e,
+                        _ => w[0],
+                    };
+                    let es = match self.ty(et)? {
+                        Type::Int(b @ (8 | 16 | 32)) | Type::Float(b @ 32) => b / 8,
+                        _ => return Err(self.e("unsupported load type from a constant array")),
+                    };
+                    let v = self.load_table(g, o, n, es)?;
+                    self.set(w[1], Val::C(v));
+                    return Ok(());
+                }
                 let (b, off, sp) = self.addr(w[2])?;
                 let n = self.ncomp(w[0])?;
                 let et = match self.ty(w[0])? {
@@ -1790,6 +1920,7 @@ impl<'m> Tr<'m> {
                 let rt = self.ty(w[0])?.clone();
                 let v = match (rt, src) {
                     (Type::Pointer(..), Val::Addr(b, o, sp)) => Val::Addr(b, o, sp),
+                    (Type::Pointer(..), t @ Val::Table(..)) => t,
                     (Type::Pointer(..), v) => {
                         let o = self.mat(&v)?;
                         let sp = self.space_of_ptr_type(w[0])?;
@@ -1835,10 +1966,13 @@ impl<'m> Tr<'m> {
                 // clang's SPIR-V backend emits these for `convert_T_sat`
                 // between integer types by destination signedness alone
                 // (convert_char_sat(int) becomes OpSatConvertUToS), so the
-                // source signedness is lost and the result could be wrong.
-                return Err(self
-                    .e("saturating integer-to-integer conversions (convert_T_sat on an integer) are not supported; \
-                     clamp explicitly with min/max/clamp"));
+                // source signedness is lost. The prelude defines the plain
+                // convert_T_sat forms with clamp; only the forms with a
+                // rounding mode, meaningless on integers, arrive here.
+                return Err(self.e(
+                    "saturating integer-to-integer conversions with a rounding mode (convert_T_sat_rte and so on, \
+                     on an integer) are not supported; use convert_T_sat",
+                ));
             }
             op::U_CONVERT | op::S_CONVERT => {
                 let st = self.rty(w[2])?;
@@ -1991,6 +2125,31 @@ impl<'m> Tr<'m> {
                         vec![Arg::D(d), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), Arg::R(P7.into())],
                     ));
                     out.push(Opnd::V(d));
+                }
+                self.set(w[1], Val::C(out));
+            }
+            op::IS_INF | op::IS_FINITE | op::IS_NORMAL | op::SIGN_BIT_SET => {
+                // On the bits: |x| (the exponent and fraction) against those
+                // of infinity, or the sign bit.
+                let cs = self.comps(w[2])?;
+                let mut out = vec![];
+                for c in cs {
+                    let (one, zero) = (Opnd::Imm(1), Opnd::Imm(0));
+                    let r = if i.op == op::SIGN_BIT_SET {
+                        self.bin("shr.u32", c, Opnd::Imm(31))
+                    } else {
+                        let m = self.bin("and.u32", c, Opnd::Imm(0x7fff_ffff));
+                        match i.op {
+                            op::IS_INF => self.pick("setp.eq.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
+                            op::IS_FINITE => self.pick("setp.lt.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
+                            // 2^-126 <= |x| < infinity
+                            _ => {
+                                let e = self.bin("sub.u32", m, Opnd::Imm(0x0080_0000));
+                                self.pick("setp.lt.u32", e, Opnd::Imm(0x7f00_0000), "u32", one, zero)
+                            }
+                        }
+                    };
+                    out.push(r);
                 }
                 self.set(w[1], Val::C(out));
             }
@@ -2320,7 +2479,31 @@ impl<'m> Tr<'m> {
                 self.builtin_cache.insert((b, dim), v);
                 Opnd::V(v)
             }
-            other => return Err(self.e(format!("unsupported work-item built-in (SPIR-V BuiltIn {other})"))),
+            BI_WORK_DIM => {
+                if let Some(v) = self.builtin_cache.get(&(b, 0)) {
+                    return Ok(Opnd::V(*v));
+                }
+                // A launch has no explicit dimension count: the highest
+                // dimension with more than one work-item (1 when the global
+                // sizes in y and z are both 1).
+                let gy = self.builtin(BI_GLOBAL_SIZE, 1)?;
+                let gz = self.builtin(BI_GLOBAL_SIZE, 2)?;
+                let p = Arg::R(P7.into());
+                let (t, r) = (self.nv(), self.nv());
+                let one = Opnd::Imm(1);
+                self.entry_extra.push(ins("setp.gt.u32", vec![p.clone(), Arg::U(gy), Arg::U(one.clone())]));
+                let sel = |d, a, b| ins("selp.u32", vec![Arg::D(d), Arg::U(a), Arg::U(b), p.clone()]);
+                self.entry_extra.push(sel(t, Opnd::Imm(2), one.clone()));
+                self.entry_extra.push(ins("setp.gt.u32", vec![p.clone(), Arg::U(gz), Arg::U(one)]));
+                self.entry_extra.push(sel(r, Opnd::Imm(3), Opnd::V(t)));
+                self.builtin_cache.insert((b, 0), r);
+                Opnd::V(r)
+            }
+            other => {
+                return Err(
+                    self.e(format!("unsupported work-item built-in {} (SPIR-V BuiltIn {other})", builtin_name(other)))
+                )
+            }
         })
     }
 
@@ -2394,8 +2577,35 @@ impl<'m> Tr<'m> {
             Type::Pointer(_, p) => *p,
             _ => return Err(self.e("access chain on a non-pointer")),
         };
-        let (mut b, mut off, sp) = self.addr(w[2])?;
         let ptr_form = matches!(i.op, op::PTR_ACCESS_CHAIN | op::IN_BOUNDS_PTR_ACCESS_CHAIN);
+        if let Val::Table(g, o) = self.get(w[2])? {
+            // A byte offset into a constant array.
+            let mut o = o;
+            let mut cur = pointee;
+            for (k, &idx_id) in w[3..].iter().enumerate() {
+                let (stride, next) = if ptr_form && k == 0 {
+                    (self.size_of(pointee)?, pointee)
+                } else {
+                    match self.ty(cur)?.clone() {
+                        Type::Array(e, _) | Type::Vector(e, _) => (self.size_of(e)?, e),
+                        _ => return Err(self.e("cannot index into this type")),
+                    }
+                };
+                o = match (self.const_u64(idx_id), &o) {
+                    (Some(c), Opnd::Imm(x)) => Opnd::Imm(x.wrapping_add((c as u32).wrapping_mul(stride))),
+                    (Some(c), _) => self.bin("add.u32", o, Opnd::Imm((c as u32).wrapping_mul(stride))),
+                    (None, _) => {
+                        let idx = self.get(idx_id)?;
+                        let idx = self.mat(&idx)?;
+                        self.tri("mad.lo.u32", idx, Opnd::Imm(stride), o)
+                    }
+                };
+                cur = next;
+            }
+            self.set(w[1], Val::Table(g, o));
+            return Ok(());
+        }
+        let (mut b, mut off, sp) = self.addr(w[2])?;
         let mut cur_ty = pointee;
         for (k, &idx_id) in w[3..].iter().enumerate() {
             let (stride, next_ty, member) = if ptr_form && k == 0 {
@@ -2888,7 +3098,9 @@ impl<'m> Tr<'m> {
                 // A sign-extended variable: int arithmetic that clang widened.
                 let signed_var = (!ca && *sa == Sg::S) || (!cb && *sb == Sg::S);
                 match (ra, rb) {
-                    // Exact operands: the range of the result decides.
+                    // Exact operands: the range of the result decides; beyond
+                    // 32 bits it is a full 64-bit value (`(long)a + (long)b`
+                    // may need 33 bits).
                     (Some(x), Some(y)) => {
                         let r = if o == op::I_ADD { (x.0 + y.0, x.1 + y.1) } else { (x.0 - y.1, x.1 - y.0) };
                         match sg_of_range(r) {
@@ -2896,10 +3108,6 @@ impl<'m> Tr<'m> {
                                 range = Some(r);
                                 K::N(s, true)
                             }
-                            // Beyond 32 bits: with a sign-extended variable, the
-                            // assumption on int arithmetic (see `K::N`); else a
-                            // full 64-bit value.
-                            None if signed_var => K::N(Sg::S, false),
                             None => K::W,
                         }
                     }
@@ -3305,9 +3513,23 @@ impl<'m> Tr<'m> {
     fn neg_not_i64(&mut self, i: &Inst, lo: Vec<Opnd>) -> SimResult<()> {
         let w = &i.w;
         let neg = i.op == op::S_NEGATE;
+        let exact = self.range_of(w[2]);
         let k = match (self.k_of(w[2]), neg) {
             (K::Unknown(s), _) => K::Unknown(s),
             (K::N(Sg::S | Sg::Any, e), false) => K::N(Sg::S, e),
+            // An exact operand: the negated range decides (`-(long)x` of
+            // INT_MIN needs 33 bits).
+            (K::N(..), true) if exact.is_some() => {
+                let x = exact.unwrap_or_default();
+                let r = (-x.1, -x.0);
+                match sg_of_range(r) {
+                    Some(s) => {
+                        self.rng.insert(w[1], r);
+                        K::N(s, true)
+                    }
+                    None => K::W,
+                }
+            }
             (K::N(Sg::S | Sg::Any, _), true) => K::N(Sg::S, false),
             _ => K::W,
         };
@@ -4251,8 +4473,10 @@ impl<'m> Tr<'m> {
         // Integer built-ins see narrow operands (char, short) normalized to
         // 32 bits: sign-extended for the signed forms, zero-extended otherwise.
         let int_sign = match num {
-            141 | 142 | 149 | 156 | 158 | 160 => Some(true),
-            150 | 151 | 152 | 157 | 159 | 161 | 166 | 202 | 203 => Some(false),
+            141 | 142 | 143 | 145 | 147 | 149 | 155 | 156 | 158 | 160 | 162 => Some(true),
+            144 | 146 | 148 | 150 | 151 | 152 | 154 | 157 | 159 | 161 | 163 | 164 | 165 | 166 | 202 | 203 => {
+                Some(false)
+            }
             _ => None,
         };
         let iw = match w.get(4) {
@@ -4262,9 +4486,21 @@ impl<'m> Tr<'m> {
             },
             None => 32,
         };
-        if iw > 32 && matches!(num, 160 | 203) {
+        if iw > 32 && matches!(num, 143..=148 | 154 | 155 | 160 | 162..=165 | 186 | 187 | 203) {
             return Err(self.e(format!("{} on 64-bit integers is not supported", ocl_name(num))));
         }
+        if num == 164 || num == 165 {
+            return self.upsample(i, iw);
+        }
+        // `select`: the width of the condition's (integer) type.
+        let cw = match w.get(6) {
+            Some(&c) if num == 187 => match self.sk(self.rty(c)?)? {
+                Sk::I(b) if b > 32 => return Err(self.e("select with a 64-bit condition is not supported")),
+                Sk::I(b) => b,
+                _ => 32,
+            },
+            _ => 32,
+        };
         if iw > 32 && matches!(num, 151 | 152 | 161 | 166) {
             return self.ext_i64(i);
         }
@@ -4484,6 +4720,54 @@ impl<'m> Tr<'m> {
                     let lo = self.bin(&format!("min.{t}"), a(0), a(1));
                     self.bin("sub.u32", hi, lo)
                 }
+                143 | 144 | 162 | 163 => self.add_sub_sat(num, a(0), a(1), iw)?,
+                // (a >> 1) + (b >> 1) + carry of the low bits: no overflow.
+                145..=148 => {
+                    let sh = if matches!(num, 145 | 147) { "shr.s32" } else { "shr.u32" };
+                    let ha = self.bin(sh, a(0), Opnd::Imm(1));
+                    let hb = self.bin(sh, a(1), Opnd::Imm(1));
+                    let low = self.bin(if num <= 146 { "and.u32" } else { "or.u32" }, a(0), a(1));
+                    let c = self.bin("and.u32", low, Opnd::Imm(1));
+                    let t = self.bin("add.u32", ha, hb);
+                    self.bin("add.u32", t, c)
+                }
+                154 | 155 => self.mad_sat(num == 155, a(0), a(1), a(2), iw)?,
+                // (a & ~c) | (b & c)
+                186 => {
+                    let nc = self.un("not.u32", a(2));
+                    let x = self.bin("and.u32", a(0), nc);
+                    let y = self.bin("and.u32", a(1), a(2));
+                    self.bin("or.u32", x, y)
+                }
+                // Scalars: c != 0 ? b : a; vectors: the top bit of each
+                // component of c.
+                187 => {
+                    let m = if n > 1 {
+                        1u32 << (cw - 1)
+                    } else if cw < 32 {
+                        (1u32 << cw) - 1
+                    } else {
+                        u32::MAX
+                    };
+                    let t = if m == u32::MAX { a(2) } else { self.bin("and.u32", a(2), Opnd::Imm(m)) };
+                    self.pick("setp.ne.u32", t, Opnd::Imm(0), "u32", a(1), a(0))
+                }
+                // x > y ? x - y : +0, NaN if either is NaN (the ordered `le`
+                // is false then, and x - y is NaN).
+                24 => {
+                    let d = self.bin("sub.f32", a(0), a(1));
+                    self.pick("setp.le.f32", a(0), a(1), "f32", f(0.0), d)
+                }
+                34 => self.ldexp(a(0), a(1)),
+                101 => self.pick("setp.lt.f32", a(1), a(0), "f32", f(0.0), f(1.0)),
+                // 1.0 or -1.0 by the sign; +-0 stays; NaN gives 0.0.
+                103 => {
+                    let x = a(0);
+                    let sx = self.bin("and.u32", x.clone(), Opnd::Imm(0x8000_0000));
+                    let one = self.bin("or.u32", sx, f(1.0));
+                    let r = self.pick("setp.eq.f32", x.clone(), f(0.0), "f32", x.clone(), one);
+                    self.pick("setp.nan.f32", x.clone(), x, "f32", f(0.0), r)
+                }
                 other => {
                     return Err(self.e(format!(
                         "OpenCL built-in function `{}` (OpenCL.std #{other}) is not supported",
@@ -4498,6 +4782,151 @@ impl<'m> Tr<'m> {
             if self.is_i64(w[0]) {
                 self.k64.insert(w[1], k);
             }
+        }
+        Ok(())
+    }
+
+    /// `add_sat` and `sub_sat` (OpenCL.std 143, 144, 162, 163) on operands
+    /// normalized from `iw` bits.
+    fn add_sub_sat(&mut self, num: u32, a: Opnd, b: Opnd, iw: u32) -> SimResult<Opnd> {
+        let signed = matches!(num, 143 | 162);
+        let add = num <= 144;
+        if !signed && !add {
+            // max(a, b) - b
+            let m = self.bin("max.u32", a, b.clone());
+            return Ok(self.bin("sub.u32", m, b));
+        }
+        let r = self.bin(if add { "add.u32" } else { "sub.u32" }, a.clone(), b.clone());
+        if iw < 32 {
+            // The exact result fits in 32 bits: clamp it to the type.
+            return Ok(if signed {
+                let lo = Opnd::Imm((-(1i64 << (iw - 1))) as u32);
+                let t = self.bin("max.s32", r, lo);
+                self.bin("min.s32", t, Opnd::Imm((1u32 << (iw - 1)) - 1))
+            } else {
+                self.bin("min.u32", r, Opnd::Imm(((1u64 << iw) - 1) as u32))
+            });
+        }
+        if !signed {
+            // A carry out: all ones.
+            return Ok(self.pick("setp.lt.u32", r.clone(), a, "u32", Opnd::Imm(u32::MAX), r));
+        }
+        // Overflow when the result's sign differs from both operands' (sum)
+        // or from a's where a and b differ in sign (difference); the
+        // saturated value has a's sign.
+        let ra = self.bin("xor.u32", a.clone(), r.clone());
+        let o = if add {
+            let rb = self.bin("xor.u32", b, r.clone());
+            self.bin("and.u32", ra, rb)
+        } else {
+            let ab = self.bin("xor.u32", a.clone(), b);
+            self.bin("and.u32", ra, ab)
+        };
+        let sa = self.bin("shr.s32", a, Opnd::Imm(31));
+        let sat = self.bin("xor.u32", sa, Opnd::Imm(0x7fff_ffff));
+        Ok(self.pick("setp.lt.s32", o, Opnd::Imm(0), "u32", sat, r))
+    }
+
+    /// `mad_sat(a, b, c)` on operands normalized from `iw` bits.
+    fn mad_sat(&mut self, signed: bool, a: Opnd, b: Opnd, c: Opnd, iw: u32) -> SimResult<Opnd> {
+        if iw <= 16 {
+            // a * b + c fits in 32 bits: clamp it to the type.
+            let r = self.tri("mad.lo.u32", a, b, c);
+            return Ok(if signed {
+                let lo = Opnd::Imm((-(1i64 << (iw - 1))) as u32);
+                let t = self.bin("max.s32", r, lo);
+                self.bin("min.s32", t, Opnd::Imm((1u32 << (iw - 1)) - 1))
+            } else {
+                self.bin("min.u32", r, Opnd::Imm(((1u64 << iw) - 1) as u32))
+            });
+        }
+        // The 64-bit product plus the extended c, then saturated to 32 bits.
+        let lo = self.bin("mul.lo.u32", a.clone(), b.clone());
+        let hi = self.bin(if signed { "mul.hi.s32" } else { "mul.hi.u32" }, a, b);
+        let l2 = self.bin("add.u32", lo.clone(), c.clone());
+        let carry = self.flag("lt", "u32", l2.clone(), lo);
+        let h1 = self.bin("add.u32", hi, carry);
+        if signed {
+            let ch = self.bin("shr.s32", c, Opnd::Imm(31));
+            let h2 = self.bin("add.u32", h1, ch);
+            // Fits when the high half is the sign extension of the low one.
+            let sl = self.bin("shr.s32", l2.clone(), Opnd::Imm(31));
+            let sh = self.bin("shr.s32", h2.clone(), Opnd::Imm(31));
+            let sat = self.bin("xor.u32", sh, Opnd::Imm(0x7fff_ffff));
+            Ok(self.pick("setp.eq.u32", h2, sl, "u32", l2, sat))
+        } else {
+            Ok(self.pick("setp.eq.u32", h1, Opnd::Imm(0), "u32", l2, Opnd::Imm(u32::MAX)))
+        }
+    }
+
+    /// `ldexp(x, k)`: x * 2^k rounded once, as musl's `scalbnf`. Factors
+    /// of 2^127 (exact) or 2^-102 (which keeps 24 bits of headroom, so only
+    /// the last product rounds) bring k into the range of a normal power of
+    /// two.
+    fn ldexp(&mut self, x: Opnd, k: Opnd) -> Opnd {
+        let f = |v: f32| Opnd::Imm(v.to_bits());
+        let (mut y, mut n) = (x, k);
+        for _ in 0..2 {
+            let up = self.bin("mul.f32", y.clone(), f(2f32.powi(127)));
+            let nu = self.bin("sub.u32", n.clone(), Opnd::Imm(127));
+            self.emit(ins("setp.gt.s32", vec![Arg::R(P7.into()), Arg::U(n.clone()), Arg::U(Opnd::Imm(127))]));
+            let (y2, n2) = (self.nv(), self.nv());
+            self.emit(ins("selp.f32", vec![Arg::D(y2), Arg::U(up), Arg::U(y), Arg::R(P7.into())]));
+            self.emit(ins("selp.u32", vec![Arg::D(n2), Arg::U(nu), Arg::U(n), Arg::R(P7.into())]));
+            (y, n) = (Opnd::V(y2), Opnd::V(n2));
+        }
+        n = self.bin("min.s32", n, Opnd::Imm(127));
+        for _ in 0..2 {
+            let dn = self.bin("mul.f32", y.clone(), f(2f32.powi(-102)));
+            let nd = self.bin("add.u32", n.clone(), Opnd::Imm(102));
+            self.emit(ins(
+                "setp.lt.s32",
+                vec![Arg::R(P7.into()), Arg::U(n.clone()), Arg::U(Opnd::Imm((-126i32) as u32))],
+            ));
+            let (y2, n2) = (self.nv(), self.nv());
+            self.emit(ins("selp.f32", vec![Arg::D(y2), Arg::U(dn), Arg::U(y), Arg::R(P7.into())]));
+            self.emit(ins("selp.u32", vec![Arg::D(n2), Arg::U(nd), Arg::U(n), Arg::R(P7.into())]));
+            (y, n) = (Opnd::V(y2), Opnd::V(n2));
+        }
+        n = self.bin("max.s32", n, Opnd::Imm((-126i32) as u32));
+        let e = self.bin("add.u32", n, Opnd::Imm(127));
+        let p = self.bin("shl.u32", e, Opnd::Imm(23));
+        self.bin("mul.f32", y, p)
+    }
+
+    /// `upsample(hi, lo)` (OpenCL.std 164, 165): `hi << iw | lo` in the
+    /// type twice as wide; for `int` and `uint` operands a 64-bit value.
+    fn upsample(&mut self, i: &Inst, iw: u32) -> SimResult<()> {
+        let w = &i.w;
+        if w.len() < 6 {
+            return Err(self.e("missing built-in argument"));
+        }
+        let n = self.ncomp(w[0])?;
+        let mut his = self.comps(w[4])?;
+        let mut los = self.comps(w[5])?;
+        if his.len() == 1 && n > 1 {
+            his = vec![his[0].clone(); n];
+        }
+        if los.len() == 1 && n > 1 {
+            los = vec![los[0].clone(); n];
+        }
+        let mut out = vec![];
+        let mut hi64 = vec![];
+        for (h, l) in his.into_iter().zip(los) {
+            if iw >= 32 {
+                out.push(l);
+                hi64.push(h);
+            } else {
+                let h = self.norm(h, iw, false);
+                let l = self.norm(l, iw, false);
+                let t = self.bin("shl.u32", h, Opnd::Imm(iw));
+                out.push(self.bin("or.u32", t, l));
+            }
+        }
+        if iw >= 32 {
+            self.set64(w[1], Val::C(out), K::W, Some(hi64));
+        } else {
+            self.set(w[1], Val::C(out));
         }
         Ok(())
     }
@@ -4855,6 +5284,42 @@ fn demangle(s: &str) -> String {
 
 /// OpenCL C name of an OpenCL.std extended instruction (the signed and
 /// unsigned integer forms share it: `s_max` and `u_max` are both `max`).
+/// The name of a SPIR-V BuiltIn (the OpenCL C function where there is one).
+fn builtin_name(b: u32) -> &'static str {
+    match b {
+        0 => "Position",
+        3 => "ClipDistance",
+        4 => "CullDistance",
+        5 => "VertexId",
+        6 => "InstanceId",
+        7 => "PrimitiveId",
+        15 => "FragCoord",
+        24 => "NumWorkgroups (get_num_groups)",
+        25 => "WorkgroupSize",
+        26 => "WorkgroupId (get_group_id)",
+        27 => "LocalInvocationId (get_local_id)",
+        28 => "GlobalInvocationId (get_global_id)",
+        29 => "LocalInvocationIndex (get_local_linear_id)",
+        30 => "WorkDim (get_work_dim)",
+        31 => "GlobalSize (get_global_size)",
+        32 => "EnqueuedWorkgroupSize (get_enqueued_local_size)",
+        33 => "GlobalOffset (get_global_offset)",
+        34 => "GlobalLinearId (get_global_linear_id)",
+        36 => "SubgroupSize (get_sub_group_size)",
+        37 => "SubgroupMaxSize (get_max_sub_group_size)",
+        38 => "NumSubgroups (get_num_sub_groups)",
+        39 => "NumEnqueuedSubgroups (get_enqueued_num_sub_groups)",
+        40 => "SubgroupId (get_sub_group_id)",
+        41 => "SubgroupLocalInvocationId (get_sub_group_local_id)",
+        4416 => "SubgroupEqMask",
+        4417 => "SubgroupGeMask",
+        4418 => "SubgroupGtMask",
+        4419 => "SubgroupLeMask",
+        4420 => "SubgroupLtMask",
+        _ => "(unknown)",
+    }
+}
+
 fn ocl_name(n: u32) -> &'static str {
     match n {
         0 => "acos",

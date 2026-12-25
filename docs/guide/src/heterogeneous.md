@@ -49,8 +49,8 @@ The program talks to the device through a handful of simpipe system calls. [`exa
 | `simpipe_gpu_upload(stream, dst, src, bytes)` | Queue a copy from host memory to the device. The host data is read at once, so the buffer can be reused right away |
 | `simpipe_gpu_download(stream, dst, src, bytes)` | Queue a copy from the device to host memory |
 | `simpipe_gpu_launch1d(stream, k, groups, wg, params, n)` | Queue a launch of `groups` WGs of `wg` threads with `n` 32-bit parameters (`simpipe_gpu_launch` takes 3-D sizes) |
-| `simpipe_gpu_query(stream)` | 1 if everything queued on the stream (-1: on every stream) has finished, else 0 |
-| `simpipe_gpu_sync(stream)` | Wait for a stream by polling `simpipe_gpu_query` |
+| `simpipe_gpu_query(stream)` | 1 if everything queued on the stream (-1: on every stream) has finished, else 0; `-EIO` once if a kernel on it failed |
+| `simpipe_gpu_sync(stream)` | Wait for a stream by polling `simpipe_gpu_query`; returns 0, or `-EIO` if a kernel on it failed |
 | `simpipe_gpu_cycle()` | The current cycle of the shared clock |
 
 A vector add from the CPU side looks like any accelerator program:
@@ -108,7 +108,11 @@ Each kernel's statistics describe the DRAM it actually shares. Its roofline's DR
 
 The statistics (`gpu` in the CPU's JSON report) keep the full statistics of the first 256 launches in `kernels`, without their per-CU timelines; a program that launches kernels in a loop would otherwise make the simulator hold about 15 KB per launch. Every launch counts in `launches`, in `kernel_totals` (launches, cycles, SG and thread instructions and DRAM reads and writes per kernel) and in `energy`.
 
-The device calls check their arguments. Sizes beyond the device address space (3.5 GiB of reservations), copies over 256 MiB or outside one allocation, more than 1 GiB of uploads queued at once, more than 1 GiB of downloads queued or finished and not yet collected with a query, WGs over 4096 threads, grids over 2^32 WGs, or fewer parameters than the kernel reads return an error code (`-ENOMEM` or `-EINVAL`), and a null or inaccessible host pointer returns `-EFAULT`, instead of stopping the simulation.
+The GPU's `energy` adds up the activity (dynamic) energy of every launch, but counts the device's static energy and its CU clock energy once, over the cycles in which at least one kernel ran: the union of the launches' busy intervals, which is also its `seconds`. Kernels that overlap on several streams therefore share the device's static power instead of each paying for all of it, and the average power rises with the overlap. Launches that never overlap (one stream, or streams used one after the other) give exactly the sum of their own energy reports. The shared DRAM's energy is in the CPU's report.
+
+The device calls check their arguments. Sizes beyond the device address space (3.5 GiB of reservations), copies over 256 MiB or outside one allocation, more than 1 GiB of uploads queued at once, more than 1 GiB of downloads queued or finished and not yet collected with a query, WGs over 4096 threads, grids over 2^32 WGs, WGs that do not fit on a CU (registers, local memory), kernels that use `grid.sync` (heterogeneous mode has no cooperative launch) or fewer parameters than the kernel reads return an error code (`-ENOMEM` or `-EINVAL`), and a null or inaccessible host pointer (including a null parameter pointer with parameters to read) returns `-EFAULT`, instead of stopping the simulation.
+
+A kernel that fails while it runs, with an out-of-bounds access or a deadlock at a barrier, does not stop the simulation either. The launch ends where it failed, its stream goes on with its next command, and the first query that finds the stream finished returns `-EIO` instead of 1, once (`simpipe_gpu_sync` returns it; a query of all streams reports a failure on any of them). The failed launches, with their stream, cycle and error, are listed in the GPU report and in `failed` in the JSON statistics; they do not count in `launches`. If the GPU still stops a run with an error, simpipe prints the program's output and the CPU and GPU reports before the error.
 
 ## Simplifications
 

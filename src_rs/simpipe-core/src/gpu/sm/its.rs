@@ -11,12 +11,20 @@
 //!
 //! Waiting must not starve the other lanes forever, or an intra-warp spin
 //! lock (the lock holder waits at the barrier while the other lanes spin for
-//! the lock) would never finish. When the running lanes of a warp take
-//! `its.yield_backedges` backward branches while some lanes wait, with no
-//! lane arriving at a convergence barrier in between, the waiting lanes are
-//! released to run on their own (a *yield*). Counting only back edges
-//! without a new arrival bounds how long a lock holder waits by a few
-//! iterations of the spinning lanes, while a loop whose lanes keep leaving
+//! the lock) would never finish. The running lanes can only depend on the
+//! waiting ones through memory, so only the back edges of loops that read
+//! memory (`ld.global`, `ld.shared`, atomics; see [`spin_loops`]) count
+//! towards a *yield*, which releases the waiting lanes to run on their own;
+//! a loop that computes in registers ends on its own and always reconverges
+//! at its exit, as under SIMT. A back edge counts only if no lane arrived at
+//! a convergence barrier since the previous one (a lane leaving the loop is
+//! progress). The waiting lanes are released when the running lanes have
+//! taken `its.yield_backedges` such back edges with their registers and
+//! predicates unchanged from one iteration to the next (a spin: the lock is
+//! still held, the flag still clear), or `YIELD_DRIFT` times as many while
+//! their registers change (a spin that also counts, say, its attempts). So a
+//! lock holder waits for a few iterations of the spinning lanes, while a
+//! loop that reads memory and whose lanes leave at different iterations
 //! (divergent trip counts) still reconverges at its exit. The scheduler
 //! picks, among the groups whose next instruction can issue, the one with
 //! the lane that issued least recently, so no runnable group starves.
@@ -34,6 +42,14 @@ use super::*;
 
 const MAX_LANES: usize = 64;
 
+/// Back edges without an arrival, with changing registers, that release the
+/// waiting lanes, as a multiple of `its.yield_backedges`.
+pub(crate) const YIELD_DRIFT: u32 = 32;
+
+/// Loop iterations remembered for the no-progress test: (branch PC, lanes
+/// that took it, fingerprint of their registers and predicates).
+const FPS: usize = 8;
+
 #[derive(Clone)]
 pub(super) struct Lanes {
     /// PC of every lane.
@@ -50,9 +66,14 @@ pub(super) struct Lanes {
     last: [u64; MAX_LANES],
     /// Convergence barriers: (reconvergence PC, participating lanes).
     cbar: Vec<(u32, u64)>,
-    /// Backward branches taken while some lanes wait at a convergence
-    /// barrier, since the last time a lane arrived at one.
+    /// Backward branches of loops that read memory, taken while some lanes
+    /// wait at a convergence barrier since the last time a lane arrived at
+    /// one, with the registers of the lanes that took them unchanged since
+    /// their previous iteration (`spins`) or changed (`drift`).
     spins: u32,
+    drift: u32,
+    /// The state of the lanes at their latest back edges (see `FPS`).
+    fps: Vec<(u32, u64, u64)>,
     /// The lanes that waited at a convergence barrier at the last backward
     /// branch (a lane not among them has arrived since).
     seen: u64,
@@ -71,6 +92,8 @@ impl Lanes {
             last: [0; MAX_LANES],
             cbar: Vec::new(),
             spins: 0,
+            drift: 0,
+            fps: Vec::new(),
             seen: 0,
         }
     }
@@ -82,7 +105,14 @@ impl Lanes {
         self.arr = 0;
         self.last = [0; MAX_LANES];
         self.cbar.clear();
+        self.progress();
+    }
+
+    /// Start the no-progress count anew.
+    fn progress(&mut self) {
         self.spins = 0;
+        self.drift = 0;
+        self.fps.clear();
         self.seen = 0;
     }
 
@@ -94,6 +124,20 @@ impl Lanes {
             let l = m.trailing_zeros() as usize;
             m &= m - 1;
             if self.pc[l] == b.0 {
+                out |= 1 << l;
+            }
+        }
+        out
+    }
+
+    /// The lanes of `mask` at `pc`.
+    fn at(&self, mask: u64, pc: u32) -> u64 {
+        let mut m = mask & self.live;
+        let mut out = 0;
+        while m != 0 {
+            let l = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.pc[l] == pc {
                 out |= 1 << l;
             }
         }
@@ -117,8 +161,7 @@ impl Lanes {
             } else if self.arrived(b) == live {
                 self.cbar.swap_remove(i);
                 mx.reconvergences += 1;
-                self.spins = 0;
-                self.seen = 0;
+                self.progress();
             } else {
                 i += 1;
             }
@@ -134,8 +177,7 @@ impl Lanes {
         if self.cbar.len() < before {
             mx.yields += 1;
         }
-        self.spins = 0;
-        self.seen = 0;
+        self.progress();
     }
 
     /// Runnable lane groups, oldest first (ties: lower PC).
@@ -289,19 +331,34 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
         if diverged && ins.reconv != NO_PC {
             lanes.add_barrier(ins.reconv, mask0 & lanes.live);
         }
-        let back = ins.target <= pc0 && (0..64).any(|l| (mask0 >> l) & 1 == 1 && lanes.pc[l] == ins.target);
-        let waiting = if back { lanes.waiting() } else { 0 };
+        let took = if ins.target <= pc0 { lanes.at(mask0, ins.target) } else { 0 };
+        // Loops that do not read memory end on their own: they never yield.
+        let waiting = if took != 0 && c.deps[pc0 as usize].spin { lanes.waiting() } else { 0 };
         if waiting != 0 {
             // Only back edges without progress count: a lane that arrived at
             // a convergence barrier since the previous one (or with this
             // branch) starts the count anew.
             if waiting & !lanes.seen != 0 {
-                lanes.spins = 0;
-            } else {
-                lanes.spins += 1;
+                lanes.progress();
             }
             lanes.seen = waiting;
-            if lanes.spins >= c.cfg.its.yield_backedges {
+            let fp = fingerprint(w, c, took);
+            match lanes.fps.iter_mut().find(|e| e.0 == pc0 && e.1 == took) {
+                Some(e) if e.2 == fp => lanes.spins += 1,
+                Some(e) => {
+                    e.2 = fp;
+                    lanes.drift += 1;
+                }
+                None => {
+                    if lanes.fps.len() == FPS {
+                        lanes.fps.remove(0);
+                    }
+                    lanes.fps.push((pc0, took, fp));
+                    lanes.drift += 1;
+                }
+            }
+            let yb = c.cfg.its.yield_backedges;
+            if lanes.spins >= yb || lanes.spins + lanes.drift >= yb.saturating_mul(YIELD_DRIFT) {
                 lanes.yield_waiting(mx);
             }
         }
@@ -318,4 +375,159 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
         lanes.arr = 0;
     }
     w.x.its = Some(lanes);
+}
+
+/// A hash of the registers and predicates of `lanes` (the no-progress test
+/// of a spinning loop: an iteration that changes nothing has the hash of the
+/// previous one).
+fn fingerprint(w: &Warp, c: &Ctx, lanes: u64) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(K).rotate_left(29);
+    let mut h = lanes;
+    for p in &w.preds {
+        h = mix(h, p & lanes);
+    }
+    for col in w.regs.chunks_exact(c.ws) {
+        let mut m = lanes;
+        while m != 0 {
+            let l = m.trailing_zeros() as usize;
+            m &= m - 1;
+            h = mix(h, col[l] as u64);
+        }
+    }
+    h
+}
+
+/// For every instruction, whether it is a backward branch whose loop reads
+/// memory (`ld.global`, `ld.shared` or an atomic): only the lanes of such a
+/// loop can wait for a value other lanes write. The loop of a backward
+/// branch at `i` to `t` is `t` and every instruction from which `i` can be
+/// reached without passing `t` (the natural loop when `t` is its header).
+pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<bool> {
+    let n = instrs.len();
+    let mut out = vec![false; n];
+    let reads = |ins: &Instr| matches!(ins.op, Opcode::Ld(Space::Global | Space::Shared) | Opcode::Atom(..));
+    if !instrs.iter().any(reads) {
+        return out;
+    }
+    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (i, ins) in instrs.iter().enumerate() {
+        let fall = i + 1 < n && !(ins.guard.is_none() && matches!(ins.op, Opcode::Bra | Opcode::Exit));
+        if fall {
+            preds[i + 1].push(i as u32);
+        }
+        if ins.op == Opcode::Bra && (ins.target as usize) < n {
+            preds[ins.target as usize].push(i as u32);
+        }
+    }
+    // Bound the analysis of huge kernels with many loops: past this many
+    // steps, the remaining loops count as reading memory (they may yield).
+    let mut budget: u64 = 1 << 26;
+    let mut mark = vec![u32::MAX; n];
+    let mut stack = Vec::new();
+    for (i, ins) in instrs.iter().enumerate() {
+        if ins.op != Opcode::Bra || ins.target as usize > i {
+            continue;
+        }
+        if budget == 0 {
+            out[i] = true;
+            continue;
+        }
+        let t = ins.target;
+        let mut found = reads(&instrs[t as usize]);
+        mark[t as usize] = i as u32;
+        stack.clear();
+        if mark[i] != i as u32 {
+            mark[i] = i as u32;
+            stack.push(i as u32);
+        }
+        while let Some(x) = stack.pop() {
+            budget = budget.saturating_sub(1);
+            if reads(&instrs[x as usize]) {
+                found = true;
+                break;
+            }
+            for &p in &preds[x as usize] {
+                if mark[p as usize] != i as u32 {
+                    mark[p as usize] = i as u32;
+                    stack.push(p);
+                }
+            }
+        }
+        out[i] = found;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spin_loops;
+
+    /// The backward branches whose loops read memory, by label of the branch
+    /// target.
+    fn spinning(src: &str) -> Vec<String> {
+        let k = crate::gpu::assemble(src).unwrap();
+        let s = spin_loops(&k.instrs);
+        (0..k.instrs.len())
+            .filter(|&i| s[i])
+            .map(|i| k.label_at(k.instrs[i].target).unwrap_or("?").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn loops_that_read_memory_are_found() {
+        // A loop in registers; a loop with a load; an outer loop whose inner
+        // loop reads memory (the outer one reads it too, through the inner).
+        let src = "
+            .kernel k
+            ld.param r0, [0]
+            mov r1, 0
+        A:
+            add r1, r1, 1
+            setp.lt.u32 p0, r1, 9
+            @p0 bra A
+        B:
+            ld.global.u32 r2, [r0]
+            setp.eq.u32 p0, r2, 0
+            @p0 bra B
+        OUT:
+            mov r3, 0
+        IN:
+            atom.global.add.u32 r4, [r0], 1
+            add r3, r3, 1
+            setp.lt.u32 p0, r3, 4
+            @p0 bra IN
+            add r1, r1, 1
+            setp.lt.u32 p1, r1, 20
+            @p1 bra OUT
+        ";
+        assert_eq!(spinning(src), ["B", "IN", "OUT"]);
+    }
+
+    #[test]
+    fn a_load_reached_through_a_forward_branch_counts() {
+        // The load sits after the backward branch in program order but on
+        // the loop's path (the body jumps forward to it and back); the jump
+        // back to BACK is a backward branch of the same cycle.
+        let src = "
+            .kernel k
+            ld.param r0, [0]
+        L:
+            setp.eq.u32 p0, r1, 0
+            @p0 bra FAR
+        BACK:
+            setp.ne.u32 p1, r2, 0
+            @p1 bra L
+            exit
+        FAR:
+            ld.shared.u32 r2, [r0]
+            bra BACK
+        ";
+        assert_eq!(spinning(src), ["L", "BACK"]);
+        // Without the load nothing spins, and a kernel without memory reads
+        // needs no analysis.
+        assert!(spinning(&src.replace("ld.shared.u32 r2, [r0]", "add r2, r2, 1")).is_empty());
+        // `ld.param` reads constants.
+        assert!(spinning(".kernel k\nL:\n ld.param r1, [0]\n setp.eq.u32 p0, r1, 0\n @p0 bra L\n").is_empty());
+    }
 }
