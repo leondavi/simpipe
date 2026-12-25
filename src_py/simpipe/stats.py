@@ -6,6 +6,8 @@ import html
 import json
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from ._text import read_text
+
 
 class Record(dict):
     """A dict whose keys are also attributes (recursively)."""
@@ -95,8 +97,7 @@ class Stats(_EnergyMixin, Record):
     @classmethod
     def load(cls, path: Any) -> "Stats":
         """Statistics from a JSON file written by ``simpipe run --json``."""
-        with open(path) as f:
-            return cls.from_json(f.read())
+        return cls.from_json(read_text(path))
 
     @property
     def core(self) -> Record:

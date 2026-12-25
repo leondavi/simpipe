@@ -365,6 +365,8 @@ Files are sparse, as on Linux: extending a file with `ftruncate` or seeking past
 
 To keep what the program wrote, give `--out-dir DIR`. After the run, every file the program created or changed is written under `DIR` at its guest path (`/out/result.txt` becomes `DIR/out/result.txt`); deleted files and unchanged inputs are not written. The report mentions how many files were written.
 
+Guest names follow Linux, and a few of them cannot be stored as they are on every host. On Windows, a name with one of the characters `<>:"\|?*`, a trailing dot or space, or a reserved device name is written under a valid one (`a:b` as `a%3Ab`, `CON` as `CON_`); and on any file system that ignores case (Windows, a default macOS disk), a name that differs only in case from one written just before, such as `data.txt` after `Data.txt`, gets a suffix (`data~2.txt`) instead of overwriting it. Each renamed file is reported in a note (a `UserWarning` in Python); the simulation itself always sees the program's own names.
+
 ```shell
 simpipe run prog --file /in/data.txt=data.txt --out-dir results -- /in/data.txt /out/result.txt
 ```

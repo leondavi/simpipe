@@ -39,6 +39,61 @@ example `sudo apt install libxkbcommon-dev libgtk-3-dev` on Debian and Ubuntu.
 Use release builds: the simulator is slow in debug builds, and the tests are
 written for `--release`.
 
+### Building on Windows
+
+Everything builds with the MSVC toolchain and nothing else: no MSYS2, Cygwin
+or extra C libraries.
+
+1. Tell Git to keep files as committed (the tests expect Unix line endings,
+   and Git for Windows converts them by default), then clone:
+
+   ```powershell
+   git config --global core.autocrlf false
+   git clone https://github.com/leondavi/simpipe; cd simpipe
+   ```
+
+2. Install Rust from [rustup.rs](https://rustup.rs) and accept the default
+   `x86_64-pc-windows-msvc` toolchain. If the Visual Studio Build Tools are
+   missing, the installer offers them; the "Desktop development with C++"
+   workload (the MSVC compiler and a Windows SDK) is all that is needed.
+3. Build and run, in a new terminal:
+
+   ```powershell
+   cargo build --release -p simpipe-cli -p simpipe-ui
+   .\target\release\simpipe.exe run coremark
+   .\target\release\simpipe-ui.exe
+   cargo test --workspace --release
+   ```
+
+4. For the Python package, install Python 3.9 or newer (python.org or the
+   Microsoft Store), then:
+
+   ```powershell
+   py -m venv .venv; .venv\Scripts\Activate.ps1
+   pip install maturin pytest numpy
+   maturin develop
+   python -m pytest -q
+   ```
+
+   If PowerShell refuses to run `Activate.ps1`, allow local scripts for your
+   account once: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+The release build of `simpipe-ui.exe` is a windowed program: it opens no
+console, and PowerShell does not wait for it (`Start-Process -Wait` does).
+Its icon and version information come from `src_rs/simpipe-ui/build.rs`,
+which writes them as a resource file for the MSVC linker. Debug builds keep a
+console for messages. Without a GPU (a virtual machine), the app draws in
+software; see "Graphics drivers" in the GUI guide for the switches.
+
+From macOS or Linux you can check that the code compiles for Windows without
+a Windows machine, since checking does not link:
+
+```bash
+rustup target add x86_64-pc-windows-msvc
+cargo check --release --workspace --all-targets --target x86_64-pc-windows-msvc
+cargo clippy --release --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+```
+
 ## Running the tests
 
 ```bash
