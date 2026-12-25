@@ -928,7 +928,7 @@ impl Dram {
         #[cfg(test)]
         {
             self.columns += 1;
-            if self.columns % 64 == 0 {
+            if self.columns.is_multiple_of(64) {
                 self.peak_storage = self.peak_storage.max(self.storage());
             }
         }
