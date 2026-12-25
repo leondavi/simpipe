@@ -251,6 +251,12 @@ pub(crate) struct Runtime<'a> {
     /// The DRAM is shared with a CPU (heterogeneous mode): the end-of-launch
     /// write-back does not drain it.
     shared_dram: bool,
+    /// A launch that fails while it runs (a fault, a deadlock) ends with an
+    /// entry in `failed` instead of stopping the runtime (see
+    /// `contain_failures`).
+    contain: bool,
+    /// Launches that failed: (command id, stream, error), in order.
+    pub failed: Vec<(usize, usize, String)>,
 }
 
 impl<'a> Runtime<'a> {
@@ -291,6 +297,8 @@ impl<'a> Runtime<'a> {
             link_stats: LinkStats::default(),
             mem_base: 0,
             shared_dram: false,
+            contain: false,
+            failed: Vec::new(),
         }
     }
 
@@ -316,6 +324,13 @@ impl<'a> Runtime<'a> {
     }
 
     /// Append `cmd` to `stream` at the current cycle; returns its id.
+    /// A launch that fails while it runs ends (its stream goes on with the
+    /// next command) and is recorded in `failed`, instead of stopping the
+    /// runtime with the error.
+    pub(crate) fn contain_failures(&mut self) {
+        self.contain = true;
+    }
+
     pub(crate) fn submit(&mut self, stream: usize, cmd: Command, label: String) -> SimResult<usize> {
         if stream >= MAX_STREAMS {
             return Err(SimError::Config(format!("stream {stream} out of range (at most {MAX_STREAMS} streams)")));
@@ -333,10 +348,15 @@ impl<'a> Runtime<'a> {
                 self.last_record.insert(event.clone(), id);
                 None
             }
-            Command::Launch { kernel, grid, block, .. } => {
+            Command::Launch { kernel, grid, block, params } => {
                 if grid.contains(&0) || block.contains(&0) {
                     return Err(SimError::Config(format!("launch of `{}`: dimensions must be >= 1", kernel.name)));
                 }
+                // A launch the device can never run is refused here, before
+                // anything is simulated. Streams have no cooperative launch.
+                sm::needs_cooperative(kernel, "streams have no cooperative launch; use `simpipe gpu --cooperative`")?;
+                sm::check_launch(&self.cfg, kernel, params.len(), *grid, *block)
+                    .map_err(|e| SimError::Config(format!("launch of `{}`: {e}", kernel.name)))?;
                 None
             }
             _ => None,
@@ -568,6 +588,7 @@ impl<'a> Runtime<'a> {
         let parallel = step_to.saturating_sub(self.now) >= 256;
         let mut reached = step_to;
         let mut finished = vec![];
+        let mut failed = vec![];
         for i in 0..n {
             if multi {
                 let ncu = busy[i].len();
@@ -585,9 +606,17 @@ impl<'a> Runtime<'a> {
             let r = k.run.advance(step_to, parallel);
             std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
             std::mem::swap(k.run.memory_mut(), &mut self.mem);
-            if r? {
-                reached = reached.min(k.run.cycle());
-                finished.push(i);
+            match r {
+                Ok(true) => {
+                    reached = reached.min(k.run.cycle());
+                    finished.push(i);
+                }
+                Ok(false) => {}
+                Err(e) if self.contain => {
+                    reached = reached.min(k.run.cycle());
+                    failed.push((i, e.to_string()));
+                }
+                Err(e) => return Err(e),
             }
             if multi {
                 busy[i] = self.kernels[i].run.cu_busy();
@@ -596,7 +625,7 @@ impl<'a> Runtime<'a> {
         // The last kernel to end writes back the shared L2: the dirty lines
         // of the kernels that overlapped it are written back with it, not
         // charged to a kernel that ended while another was still storing.
-        if !finished.is_empty() && finished.len() == self.kernels.len() {
+        if !finished.is_empty() && finished.len() + failed.len() == self.kernels.len() {
             let last = *finished.iter().max_by_key(|&&i| (self.kernels[i].run.cycle(), i)).expect("one finished");
             let k = &mut self.kernels[last];
             std::mem::swap(k.run.memory_mut(), &mut self.mem);
@@ -605,9 +634,21 @@ impl<'a> Runtime<'a> {
             std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
             std::mem::swap(k.run.memory_mut(), &mut self.mem);
         }
-        for i in finished.into_iter().rev() {
+        let mut ended: Vec<(usize, Option<String>)> =
+            finished.into_iter().map(|i| (i, None)).chain(failed.into_iter().map(|(i, e)| (i, Some(e)))).collect();
+        ended.sort_unstable_by_key(|e| e.0);
+        for (i, err) in ended.into_iter().rev() {
             let k = self.kernels.remove(i);
-            self.finish_kernel(k)?;
+            match err {
+                None => self.finish_kernel(k)?,
+                Some(e) => {
+                    // Dropped where it failed: its stream goes on.
+                    let (id, stream, end) = (k.id, k.stream, k.run.cycle());
+                    self.scratch.push(k.run.into_memory());
+                    self.failed.push((id, stream, e));
+                    self.complete(id, stream, end);
+                }
+            }
         }
         Ok(reached.max(self.now))
     }

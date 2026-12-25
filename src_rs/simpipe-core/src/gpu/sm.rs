@@ -591,6 +591,49 @@ pub(crate) struct Engine<'a> {
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
+/// Check that the device of configuration `cfg` (the simulated one) can run
+/// kernel `k` with `nparams` parameters on `grid` x `block`, as a launch
+/// that is not cooperative (no `grid.sync`). Returns the occupancy (see
+/// [`occupancy`]).
+pub(crate) fn check_launch(
+    cfg: &GpuConfig,
+    k: &Kernel,
+    nparams: usize,
+    grid: [u32; 3],
+    block: [u32; 3],
+) -> SimResult<(u32, &'static str, u32)> {
+    if grid.contains(&0) || block.contains(&0) {
+        return Err(SimError::Config("grid and work-group (WG) dimensions must be >= 1".into()));
+    }
+    if (nparams as u32) < k.params_used || nparams > u32::MAX as usize {
+        return Err(SimError::Config(format!(
+            "kernel `{}` reads {} parameter(s) but {} were passed",
+            k.name, k.params_used, nparams
+        )));
+    }
+    // Three u32 factors can overflow a u64: saturate (anything that big is
+    // rejected below).
+    let prod = |d: [u32; 3]| (d[0] as u64).saturating_mul(d[1] as u64).saturating_mul(d[2] as u64);
+    let (tpb64, total64) = (prod(block), prod(grid));
+    if tpb64 > 4096 || total64 > u32::MAX as u64 {
+        return Err(SimError::Config("work-group (WG) too large (max 4096 threads) or grid too large".into()));
+    }
+    ext::check_kernel(cfg, k)?;
+    occupancy(cfg, k, tpb64 as u32)
+}
+
+/// The error of a launch of `k` that is not cooperative, if `k` uses
+/// `grid.sync`.
+pub(crate) fn needs_cooperative(k: &Kernel, how: &str) -> SimResult<()> {
+    match k.instrs.iter().find(|i| i.op == Opcode::GridSync) {
+        Some(ins) => Err(SimError::Config(format!(
+            "kernel `{}` uses grid.sync (line {}): launch it cooperatively ({how})",
+            k.name, ins.line
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> SimResult<(u32, &'static str, u32)> {
     let ws = cfg.warp_size;
     let wpb = threads_per_block.div_ceil(ws);
@@ -1047,27 +1090,8 @@ impl<'a> Engine<'a> {
             cfg.exec_model != ExecModel::Mimd || cfg.warp_size == 1,
             "a MIMD launch simulates `GpuConfig::effective()`"
         );
-        if grid.contains(&0) || block.contains(&0) {
-            return Err(SimError::Config("grid and work-group (WG) dimensions must be >= 1".into()));
-        }
-        if (params.len() as u32) < k.params_used {
-            return Err(SimError::Config(format!(
-                "kernel `{}` reads {} parameter(s) but {} were passed",
-                k.name,
-                k.params_used,
-                params.len()
-            )));
-        }
-        // Three u32 factors can overflow a u64: saturate (anything that big
-        // is rejected below).
-        let prod = |d: [u32; 3]| (d[0] as u64).saturating_mul(d[1] as u64).saturating_mul(d[2] as u64);
-        let (tpb64, total64) = (prod(block), prod(grid));
-        if tpb64 > 4096 || total64 > u32::MAX as u64 {
-            return Err(SimError::Config("work-group (WG) too large (max 4096 threads) or grid too large".into()));
-        }
-        let tpb = tpb64 as u32;
-        ext::check_kernel(cfg, k)?;
-        let (bps, limiter, regs_alloc) = occupancy(cfg, k, tpb)?;
+        let (bps, limiter, regs_alloc) = check_launch(cfg, k, params.len(), grid, block)?;
+        let tpb = block.iter().product::<u32>();
         let ws = cfg.warp_size as usize;
         let wpb = tpb.div_ceil(cfg.warp_size);
 
@@ -1162,7 +1186,7 @@ impl<'a> Engine<'a> {
             l2s,
             sms,
             next_block: 0,
-            total_blocks: total64 as u32,
+            total_blocks: grid.iter().product::<u32>(),
             ws,
             nregs,
             threads_per_block: tpb,

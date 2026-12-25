@@ -1001,6 +1001,10 @@ fn gpu_run_report(g: &simpipe_core::hetero::HeteroStats) -> String {
             ));
         }
     }
+    for f in &g.failed {
+        let first = f.error.lines().next().unwrap_or("");
+        s.push_str(&format!("  failed: {} on stream {} at cycle {}: {first}\n", f.kernel, f.stream, f.cycle));
+    }
     s
 }
 
@@ -1206,7 +1210,27 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 return Ok(exit_code(st.detailed.exit_code));
             }
-            let stats = sim.run()?;
+            let stats = match sim.run() {
+                Ok(st) => st,
+                Err(e) => {
+                    // A GPU error (heterogeneous mode) ends the run: show
+                    // what the program printed and where the CPU got to
+                    // before reporting it.
+                    let st = sim.stats();
+                    if st.stop_reason.starts_with("error: GPU") {
+                        if !echo && !quiet {
+                            sim.with_output(|b| print_output_to(to_stdout, &String::from_utf8_lossy(b)));
+                        }
+                        if !quiet {
+                            err!("{}", st.report_with(cores_report));
+                            if let Some(g) = &st.gpu {
+                                err!("{}", gpu_run_report(g));
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             if !echo && !quiet {
                 sim.with_output(|b| print_output_to(to_stdout, &String::from_utf8_lossy(b)));
             }

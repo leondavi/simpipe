@@ -325,3 +325,25 @@ fn plan_errors() {
     g.run_plan(&plan).unwrap();
     assert_eq!(g.read_u32s(a, 1), [u32::from_le_bytes([1, 2, 3, 4])]);
 }
+
+/// A plan whose launch the device can never run (a `grid.sync` kernel:
+/// streams have no cooperative launch; a WG that does not fit on a CU) is
+/// refused before anything runs: the upload queued ahead of it never
+/// happens. (Such a launch used to fail only when it started.)
+#[test]
+fn plans_with_launches_that_can_never_run_are_refused_up_front() {
+    for (src, want) in [
+        (".kernel gs\nld.param r0, [0]\ngrid.sync\nst.global.u32 [r0], r0\n", "grid.sync"),
+        (".kernel big\n.shared 1000000\nld.param r0, [0]\nst.global.u32 [r0], r0\n", "does not fit on a CU"),
+    ] {
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let k = Gpu::assemble(src).unwrap();
+        let a = g.alloc(64);
+        let mut plan = Plan::new();
+        plan.upload(0, a, &[7u8; 64]);
+        plan.launch(0, &k, [1, 1, 1], [32, 1, 1], &[a as u32]);
+        let e = g.run_plan(&plan).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+        assert_eq!(g.read_u32s(a, 16), vec![0; 16], "nothing ran: {e}");
+    }
+}
