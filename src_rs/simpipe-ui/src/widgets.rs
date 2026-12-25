@@ -61,19 +61,26 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_filled(Rect::from_center_size(pt(0.56, 0.0), vec2(s * 0.28, s * 1.32)), 1.0, c);
         }
         Icon::Reset => {
-            let pts: Vec<Pos2> = (0..=22)
-                .map(|k| {
-                    let a = -0.9 + k as f32 / 22.0 * 5.0;
-                    pt(0.68 * a.cos(), 0.68 * a.sin())
-                })
-                .collect();
-            let e = pts[0];
+            // A counter-clockwise circular arrow around a dot (back to the start).
+            let st = Stroke::new(st.width.max(1.8), c);
+            let (r0, a0, a1) = (0.66, -0.35f32, 4.45f32);
+            let at = |a: f32| pt(r0 * a.cos(), r0 * a.sin());
+            let pts: Vec<Pos2> = (0..=28).map(|k| at(a0 + k as f32 / 28.0 * (a1 - a0))).collect();
             p.add(Shape::line(pts, st));
+            // Round cap at the tail.
+            p.circle_filled(at(a1), st.width * 0.5, c);
+            // Arrowhead at the head, aligned with the arc: it points against
+            // the drawing direction (angles grow clockwise on screen).
+            let e = at(a0);
+            let dir = vec2(a0.sin(), -a0.cos());
+            let nrm = vec2(a0.cos(), a0.sin());
+            let h = s * 0.46;
             p.add(Shape::convex_polygon(
-                vec![e + vec2(-s * 0.42, -s * 0.18), e + vec2(s * 0.22, -s * 0.42), e + vec2(s * 0.18, s * 0.22)],
+                vec![e + dir * h * 0.95, e - dir * h * 0.25 + nrm * h * 0.62, e - dir * h * 0.25 - nrm * h * 0.62],
                 c,
                 Stroke::NONE,
             ));
+            p.circle_filled(pt(0.0, 0.0), s * 0.15, c);
         }
         Icon::Open => {
             let pts = vec![
@@ -229,6 +236,8 @@ pub enum Kind {
     Run,
     Secondary,
     Ghost,
+    /// Orange: resets the simulation.
+    Reset,
 }
 
 /// A styled button with an optional leading icon.
@@ -250,6 +259,7 @@ pub fn button_sized(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, kind: Ki
     let (mut fill, mut fg, stroke) = match kind {
         Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Reset => (theme::RESET_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
         Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
     };
@@ -318,6 +328,7 @@ pub fn split_button(
     let (base, mut fg, stroke) = match kind {
         Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Reset => (theme::RESET_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
         Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
     };
