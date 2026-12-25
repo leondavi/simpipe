@@ -1421,8 +1421,12 @@ mod tests {
         let t0 = std::time::Instant::now();
         let k = assemble(&big).unwrap();
         assert_eq!(k.instrs.len(), 16003);
-        // About 0.03 s; the cubic search took seconds.
-        assert!(t0.elapsed().as_secs_f64() < 1.5, "assembling took {:?}", t0.elapsed());
+        // About 0.03 s; the cubic search took seconds. Not checked in
+        // coverage-instrumented builds (LLVM_PROFILE_FILE set), which run
+        // much slower.
+        if std::env::var_os("LLVM_PROFILE_FILE").is_none() {
+            assert!(t0.elapsed().as_secs_f64() < 1.5, "assembling took {:?}", t0.elapsed());
+        }
     }
 
     /// Float immediates: infinities and NaN as the docs allow, and an `f`

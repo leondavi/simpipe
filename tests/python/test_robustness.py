@@ -5,7 +5,6 @@ waiting for a busy simulation never holds the GIL; Ctrl-C interrupts a run
 without changing its results."""
 
 import json
-import os
 import signal
 import threading
 import time
@@ -164,7 +163,9 @@ def test_ctrl_c_interrupts_run_and_the_results_stay_the_same():
     prog = LOOP.format(n=3_000_000)
     whole = json.loads(_core.Simulation("{}", asm=prog).run())
     s = _core.Simulation("{}", asm=prog)
-    timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
+    # raise_signal delivers SIGINT on every platform (os.kill with SIGINT
+    # terminates the process on Windows instead).
+    timer = threading.Timer(0.2, lambda: signal.raise_signal(signal.SIGINT))
     timer.start()
     t0 = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
