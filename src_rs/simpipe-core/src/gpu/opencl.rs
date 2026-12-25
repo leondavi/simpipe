@@ -55,7 +55,13 @@ fn run(cmd: &[String], src: &str, file_name: &str) -> Result<Vec<u8>, String> {
         std::fs::write(&input, src).map_err(|e| e.to_string())?;
         std::fs::write(&prelude, PRELUDE).map_err(|e| e.to_string())?;
         let mut c = Command::new(&cmd[0]);
-        c.args(&cmd[1..]).args(CLANG_FLAGS).arg("-include").arg(&prelude).arg("-c").arg(&input).arg("-o").arg(&output);
+        c.args(&cmd[1..]).args(CLANG_FLAGS);
+        // The prelude's integer saturating conversions (see there), only
+        // for kernels that may use them.
+        if src.contains("_sat") {
+            c.arg("-D__SIMPIPE_INT_SAT");
+        }
+        c.arg("-include").arg(&prelude).arg("-c").arg(&input).arg("-o").arg(&output);
         c.current_dir(&dir);
         let out = c.output().map_err(|e| format!("cannot run `{}`: {e}", cmd.join(" ")))?;
         if !out.status.success() {
