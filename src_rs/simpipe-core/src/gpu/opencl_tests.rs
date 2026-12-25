@@ -2654,7 +2654,7 @@ fn opencl_select_float_classification_and_float_builtins() {
         assert_eq!(r[0], if sa < sb { sb } else { sa } as u32, "{ctx}");
         assert_eq!(r[1], if a & 0x100 != 0 { b } else { a }, "{ctx}");
         assert_eq!(r[2], if b >> 31 != 0 { b } else { a }, "{ctx}");
-        assert_eq!(r[3], (m[0] ^ m[1].wrapping_mul(3) ^ m[2] * 5 ^ m[3] * 7) as u32, "{ctx}");
+        assert_eq!(r[3], (m[0] ^ m[1].wrapping_mul(3) ^ (m[2] * 5) ^ (m[3] * 7)) as u32, "{ctx}");
         let c = a ^ 0x0f0f_0f0f;
         assert_eq!(r[4], (a & !c) | (b & c), "{ctx}");
         assert_eq!(r[5], (a & !0x807f_ffff) | (b & 0x807f_ffff), "{ctx}");
