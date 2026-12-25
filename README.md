@@ -57,6 +57,11 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
+Prefer a regular setup program on Windows? Download
+`simpipe-<version>-windows-x86_64-setup.exe` from the
+[latest release](https://github.com/leondavi/simpipe/releases/latest) and
+double-click it (see [below](#download-an-installer-yourself)).
+
 Now try it:
 
 ```bash
@@ -71,7 +76,7 @@ Here is what the installer sets up:
 | macOS 11+ (Apple silicon or Intel) | `simpipe.app` in Applications and the `simpipe` command |
 | Debian 12+, Ubuntu 22.04+ and derivatives | the `.deb` package, installed through apt |
 | Other Linux with glibc 2.35+ (Fedora, Arch, openSUSE, ...) | the portable tarball in `~/.local`, or `/usr/local` when run as root; `SIMPIPE_PREFIX=DIR` picks another folder |
-| Windows 10+ (x86-64) | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your PATH and in the Start menu, with no administrator rights |
+| Windows 10+ (x86-64) | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your PATH and in the Start menu, with no administrator rights; `$env:SIMPIPE_USE_SETUP=1` first makes it use the setup program instead |
 
 On macOS and Linux it may ask for your password once. You're welcome to read
 [install.sh](scripts/install.sh) or [install.ps1](scripts/install.ps1) first.
@@ -101,15 +106,28 @@ If you'd rather click than pipe a script, every
 | | `simpipe-<version>-macos-universal.pkg` | the app, plus the `simpipe` command in `/usr/local/bin` |
 | Debian 12+, Ubuntu 22.04+ | `simpipe_<version>-1_amd64.deb` / `_arm64.deb` | `simpipe` and `simpipe-ui`, a menu entry, and the examples in `/usr/share/simpipe/examples` |
 | Other Linux (glibc 2.35+) | `simpipe-<version>-linux-x86_64.tar.gz` / `-linux-aarch64.tar.gz` | the same files in a `bin/` and `share/` layout: `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1` |
-| Windows 10+ (x86-64) | `simpipe-<version>-windows-x86_64.zip` | `simpipe.exe`, `simpipe-ui.exe` and the examples: unzip anywhere and run |
+| Windows 10+ (x86-64) | `simpipe-<version>-windows-x86_64-setup.exe` | the setup program: double-click it. It installs simpipe for you (no administrator rights) in `%LOCALAPPDATA%\Programs\simpipe`, or for all users in `C:\Program Files\simpipe`, puts it on your PATH and in the Start menu, optionally on the desktop, and lists it in Settings › Apps, where you uninstall it |
+| | `simpipe-<version>-windows-x86_64.zip` | `simpipe.exe`, `simpipe-ui.exe` and the examples: unzip anywhere and run |
 
 On Debian or Ubuntu, install the package with
 `sudo apt install ./simpipe_<version>-1_amd64.deb`. Downloaded files take one
 extra step the one-line installers avoid. On macOS the app is not notarized,
 so macOS blocks it the first time: open it once, then click **Open Anyway** in
 System Settings › Privacy & Security (on macOS 14 and older, Control-click it
-and choose **Open**). On Windows, SmartScreen may warn about the unsigned
-programs: click **More info**, then **Run anyway**.
+and choose **Open**). On Windows, the setup program and the programs are
+not signed yet, so the first time you open a downloaded one, Microsoft
+Defender SmartScreen says "Windows protected your PC": click **More info**,
+then **Run anyway**.
+
+The setup program also installs silently, for scripts and lab machines:
+`simpipe-<version>-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES`.
+Add `/MERGETASKS="desktopicon"` for a desktop shortcut,
+`/DIR="D:\Tools\simpipe"` for another folder, `/TASKS="desktopicon"` to
+leave PATH alone, or `/ALLUSERS` (from an administrator prompt) to install
+for every user in `C:\Program Files\simpipe`. A newer setup program
+replaces the older version in place and keeps its folder and choices; the
+[quick start](https://leondavi.github.io/simpipe/guide/quick-start.html#the-windows-setup-program)
+walks through it.
 
 ### Build from source
 
@@ -792,6 +810,10 @@ licenses:
 - Embench-IoT (GPL-3.0-or-later)
 
 See [`examples/third_party`](examples/third_party/README.md) for details.
+
+The Windows setup program is built with [Inno Setup](https://jrsoftware.org/isinfo.php)
+by Jordan Russell and Martijn Laan; its license notice is in
+`THIRD-PARTY-LICENSES.txt` in the installation folder.
 
 ---
 

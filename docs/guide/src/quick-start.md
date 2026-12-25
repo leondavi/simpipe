@@ -20,6 +20,8 @@ On **Windows** (x86-64), in PowerShell:
 irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
+If you'd rather use a regular Windows setup program, download `simpipe-<version>-windows-x86_64-setup.exe` from the [latest release](https://github.com/leondavi/simpipe/releases/latest) and double-click it; [the Windows setup program](#the-windows-setup-program) below walks through it.
+
 That's it. Check that it worked:
 
 ```shell
@@ -33,7 +35,7 @@ The script downloads the latest release for your system and installs the `simpip
 | macOS 11 or newer, Apple silicon or Intel | `simpipe.app` in Applications and the `simpipe` command |
 | Debian 12+, Ubuntu 22.04+ and their derivatives, x86-64 or ARM64 | the `.deb` package, installed through apt, with `simpipe`, `simpipe-ui` and a menu entry |
 | Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch, x86-64 or ARM64 | the portable tarball, unpacked into `~/.local`, or into `/usr/local` when the script runs as root or with sudo; `SIMPIPE_PREFIX=DIR` picks another folder |
-| Windows 10 or newer | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your user PATH and in the Start menu, with no administrator rights; `uninstall.ps1` in that folder removes it again |
+| Windows 10 or newer | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your user PATH and in the Start menu, with no administrator rights; `uninstall.ps1` in that folder removes it again. With `$env:SIMPIPE_USE_SETUP=1` set first, the script runs the setup program instead |
 
 On macOS and Linux it may ask for your password once. You're welcome to read [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) or [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1) before running them. Every package also installs the manual page (`man simpipe`) and completions for bash, zsh and fish; `simpipe completions <shell>` prints them, PowerShell included.
 
@@ -50,9 +52,35 @@ Step 7 below writes a first script with it.
 
 ### Download an installer yourself
 
-Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture, and a `.zip` for Windows. Unpack the tarball with `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`, and unzip the Windows archive anywhere and run `simpipe.exe`.
+Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture, and a setup program and a portable `.zip` for Windows. Unpack the tarball with `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`, and unzip the Windows archive anywhere and run `simpipe.exe`.
 
-Downloaded files take one extra step that the one-line installers avoid. On macOS, the app is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, SmartScreen may warn about the unsigned programs: click **More info**, then **Run anyway**.
+Downloaded files take one extra step that the one-line installers avoid. On macOS, the app is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, the setup program and the programs are not signed yet; see below.
+
+### The Windows setup program
+
+Double-click `simpipe-<version>-windows-x86_64-setup.exe`. Because it isn't signed yet, Microsoft Defender SmartScreen may stop it first with "Windows protected your PC": click **More info**, then **Run anyway**. (If your browser holds the download back, choose **Keep** in its downloads list.) Then it's a few short pages:
+
+1. **Install for me only, or for all users.** For you only is the default and needs no administrator password; for all users, Windows asks for one and simpipe goes into `C:\Program Files\simpipe`.
+2. **Welcome**, then the **license**: simpipe is free software under the GPL 3.0 or later. Choose **I accept the agreement** and click **Next**.
+3. **Destination**: `%LOCALAPPDATA%\Programs\simpipe` for you only. Keep it, or browse to another folder.
+4. **Additional tasks**: **Add simpipe to the PATH** is ticked, so that the `simpipe` command works in every new terminal; tick **Create a desktop shortcut** if you want one.
+5. **Install**. It takes a few seconds.
+6. **Finish**, with **Open simpipe** ticked to start the desktop app right away.
+
+You then have **simpipe** in the Start menu, and the `simpipe` command in every new terminal (terminals that were already open don't see the new PATH until you reopen them). The bundled benchmarks come along, so `simpipe run coremark` works straight away. If you installed simpipe with the PowerShell line before, the setup program removes that copy first, so only one simpipe is on your PATH.
+
+To update, run a newer setup program: it replaces the old version in place and keeps your folder, scope and choices, so it skips the destination page. An older setup program refuses to replace a newer version. To uninstall, open **Settings › Apps › Installed apps**, find **simpipe** and choose **Uninstall**; that removes the files, the shortcuts and the PATH entry.
+
+For scripts and lab machines, the setup program runs without any window:
+
+```powershell
+.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
+.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
+.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
+& "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT                                  # uninstall
+```
+
+`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.5-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
 
 For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
 
@@ -248,7 +276,7 @@ Half of `dep_chain.s` is one long chain of dependent adds that no machine can sp
 
 Everything on this page works the same in PowerShell, cmd.exe and Windows Terminal. A few things are worth knowing:
 
-- **Installing.** The PowerShell line in step 1 installs into `%LOCALAPPDATA%\simpipe` without administrator rights; the release page also has a Windows installer (`.msi`) and a `.zip` to unpack anywhere. If SmartScreen stops a downloaded file, click **More info**, then **Run anyway**. Open a new terminal afterwards so that it sees the updated PATH.
+- **Installing.** The PowerShell line in step 1 installs into `%LOCALAPPDATA%\simpipe` without administrator rights; the release page also has a [setup program](#the-windows-setup-program) and a `.zip` to unpack anywhere. If SmartScreen stops a downloaded file, click **More info**, then **Run anyway**. Open a new terminal afterwards so that it sees the updated PATH.
 - **Paths.** Both `\` and `/` work, also for bundled programs (`simpipe run x86\coremark`), and folders with spaces or accented letters are fine. Input files may have Windows line endings; output files always use Unix ones.
 - **Tab completion.** Add `simpipe completions powershell | Out-String | Invoke-Expression` to your profile (`notepad $PROFILE`). `simpipe help run` stands in for the manual page.
 - **The desktop app** draws with Direct3D 12 and falls back to software drawing on machines without a graphics driver, such as many virtual machines. `$env:SIMPIPE_UI_SOFTWARE = "1"` forces software drawing, and `$env:SIMPIPE_UI_RENDERER = "glow"` switches to OpenGL.

@@ -4,7 +4,7 @@ name: Packages
 # - Linux: .deb packages for Debian/Ubuntu and portable tarballs for other
 #   distributions (x86-64, ARM64), built on Ubuntu 22.04 for an old glibc;
 # - macOS: the .dmg and .pkg, and a tarball for Homebrew (universal);
-# - Windows: a zip (x86-64);
+# - Windows: the setup program (Inno Setup) and a zip (x86-64);
 # - Python: wheels (Linux x86-64 and ARM64, macOS universal2, Windows
 #   x86-64) and the source distribution.
 # On a version tag they are attached to that tag's GitHub release (a draft
@@ -103,6 +103,11 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # Code signing stays off until these secrets exist; see
+      # packaging/windows/sign.ps1 for the other ways to sign.
+      SIMPIPE_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+      SIMPIPE_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,26 +116,98 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Builds the zip and runs the CLI from it once.
       - run: pwsh -NoProfile -File packaging/windows/build-zip.ps1
-      - name: Test the installer script against the zip
+      # The setup program, from the same folder, with Inno Setup (preinstalled
+      # on the runner; build-setup.ps1 installs it when it is missing).
+      - name: Build the setup program
+        run: pwsh -NoProfile -File packaging/windows/build-setup.ps1 -NoBuild
+      - name: Build a higher-versioned copy of the setup program, to test upgrades
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $parts = ($version -split "[-+]")[0] -split "\."
+          $newer = "{0}.{1}.{2}" -f $parts[0], $parts[1], ([int]$parts[2] + 1)
+          ./packaging/windows/build-setup.ps1 -NoBuild -SetupVersion $newer -Out "$env:RUNNER_TEMP/upgrade/simpipe-upgrade-setup.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Under Windows PowerShell 5.1: a silent install, the files, PATH, the
+      # shortcuts, Add/Remove Programs, `simpipe run coremark` through PATH,
+      # an upgrade into a folder with a space that keeps the tasks, a refused
+      # downgrade, an install for all users, and nothing left after each
+      # uninstall.
+      - name: Test the setup program
+        shell: powershell
+        run: |
+          $setup = @(Get-Item dist/*-setup.exe)[0].FullName
+          ./packaging/windows/test-setup.ps1 -Setup $setup -UpgradeSetup "$env:RUNNER_TEMP/upgrade/simpipe-upgrade-setup.exe" -AllUsers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test the installer script against the zip and the setup program
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $guid = [regex]::Match((Get-Content packaging/windows/simpipe.iss -Raw), '#define AppGuid "([^"]+)"').Groups[1].Value
+          if (-not (Select-String -Path scripts/install.ps1 -Pattern "{$guid}_is1" -SimpleMatch -Quiet)) { throw "install.ps1 does not use the AppId $guid of simpipe.iss" }
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/mirror/v$version" | Out-Null
-          Copy-Item dist/*.zip "$env:RUNNER_TEMP/mirror/v$version/"
+          Copy-Item dist/*.zip, dist/*-setup.exe "$env:RUNNER_TEMP/mirror/v$version/"
           $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "$env:RUNNER_TEMP/mirror" -PassThru
           Start-Sleep -Seconds 3
           $env:SIMPIPE_VERSION = $version
           $env:SIMPIPE_DOWNLOAD_BASE = "http://127.0.0.1:8765"
+          $scriptDir = Join-Path $env:LOCALAPPDATA "simpipe"
+          $setupDir = Join-Path $env:LOCALAPPDATA "Programs\simpipe"
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{$guid}_is1"
+          function Get-UserPath { @(([Environment]::GetEnvironmentVariable("Path", "User") -split ";") | Where-Object { $_ } | ForEach-Object { $_.TrimEnd("\") }) }
+
+          # The zip, the default, into a folder of its own.
           $env:SIMPIPE_INSTALL_DIR = "$env:RUNNER_TEMP/simpipe"
           $env:SIMPIPE_NO_MODIFY_PATH = "1"
           ./scripts/install.ps1
           & "$env:RUNNER_TEMP/simpipe/simpipe.exe" run coremark -q
           if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+          Remove-Item Env:SIMPIPE_INSTALL_DIR, Env:SIMPIPE_NO_MODIFY_PATH
+
+          # The zip into its default folder, then the setup program run by
+          # hand: the setup program removes the script install first.
+          ./scripts/install.ps1
+          if (-not (Test-Path (Join-Path $scriptDir "simpipe.exe"))) { throw "no script install in $scriptDir" }
+          $p = Start-Process -FilePath (@(Get-Item dist/*-setup.exe)[0].FullName) -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "the setup program failed: $($p.ExitCode)" }
+          if (Test-Path $scriptDir) { throw "the setup program left the script install in $scriptDir" }
+          if (@(Get-UserPath | Where-Object { $_ -eq $scriptDir }).Count -ne 0) { throw "$scriptDir is still on the user PATH" }
+          if (@(Get-UserPath | Where-Object { $_ -eq $setupDir }).Count -ne 1) { throw "$setupDir is not once on the user PATH" }
+          $uninstaller = (Get-ItemProperty -Path $key).UninstallString.Trim('"')
+          $p = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          Start-Sleep -Seconds 5
+
+          # The zip again, then SIMPIPE_USE_SETUP=1: install.ps1 removes the
+          # script install and runs the setup program. Run again without
+          # asking, it updates the setup program's install.
+          ./scripts/install.ps1
+          $env:SIMPIPE_USE_SETUP = "1"
+          ./scripts/install.ps1
+          Remove-Item Env:SIMPIPE_USE_SETUP
+          if (Test-Path $scriptDir) { throw "install.ps1 left the script install in $scriptDir" }
+          ./scripts/install.ps1
+          if (Test-Path (Join-Path $scriptDir "simpipe.exe")) { throw "a script install was made next to the setup program's" }
+          $dir = (Get-ItemProperty -Path $key).InstallLocation.TrimEnd("\")
+          if ($dir -ne $setupDir) { throw "the setup program installed into $dir" }
+          if (@(Get-UserPath | Where-Object { $_ -eq $setupDir }).Count -ne 1) { throw "$setupDir is not once on the user PATH" }
+          & (Join-Path $dir "simpipe.exe") run coremark -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+          $uninstaller = (Get-ItemProperty -Path $key).UninstallString.Trim('"')
+          $p = Start-Process -FilePath $uninstaller -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          for ($i = 0; $i -lt 60 -and (Test-Path $dir); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path $dir) { throw "$dir is still there after the uninstall" }
+          if (Test-Path $key) { throw "the Add/Remove Programs entry is still there" }
+          if (@(Get-UserPath | Where-Object { $_ -eq $setupDir }).Count -ne 0) { throw "$setupDir is still on the user PATH" }
           Stop-Process -Id $server.Id
       - uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*-setup.exe
 
   wheels:
     name: wheel (${{ matrix.name }})

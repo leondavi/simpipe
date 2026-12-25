@@ -7,20 +7,37 @@
 # %LOCALAPPDATA%\simpipe, adds that folder to your user PATH and adds simpipe
 # to the Start menu. No administrator rights are needed.
 #
+# With SIMPIPE_USE_SETUP=1 it downloads the setup program
+# (simpipe-<version>-windows-x86_64-setup.exe) instead and runs it silently:
+# simpipe then goes into %LOCALAPPDATA%\Programs\simpipe and is listed in
+# Settings > Apps, where you can uninstall it. When simpipe was installed
+# with the setup program before, the script updates it with the setup
+# program without being asked.
+#
 # Settings (environment variables):
 #   SIMPIPE_VERSION=0.1.4       install this version instead of the latest
-#   SIMPIPE_INSTALL_DIR=DIR     install into DIR instead of %LOCALAPPDATA%\simpipe
+#   SIMPIPE_INSTALL_DIR=DIR     install into DIR instead of the default folder
 #   SIMPIPE_NO_MODIFY_PATH=1    do not change the user PATH
+#   SIMPIPE_USE_SETUP=1         install with the setup program
 #   SIMPIPE_DOWNLOAD_BASE=URL   download from URL/v<version>/ instead of the
 #                               GitHub releases (a mirror, or a local test server)
 #
 # Uninstall: powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"
+# (installed with the setup program: Settings > Apps > simpipe > Uninstall)
 # Source: https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1
 
 & {
     $ErrorActionPreference = "Stop"
     $ProgressPreference = "SilentlyContinue"   # much faster downloads in PowerShell 5.1
     Set-StrictMode -Version Latest
+
+    # On an error, say where it happened before stopping.
+    trap {
+        Write-Host "simpipe install failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host $_.InvocationInfo.PositionMessage
+        Write-Host $_.ScriptStackTrace
+        break
+    }
 
     $Repo = "leondavi/simpipe"
     $Base = if ($env:SIMPIPE_DOWNLOAD_BASE) { $env:SIMPIPE_DOWNLOAD_BASE.TrimEnd("/") } else { "https://github.com/$Repo/releases/download" }
@@ -49,9 +66,90 @@
     $Version = $Version -replace "^v", ""
     if ($Version -notmatch "^[0-9]+\.[0-9]+") { throw "not a version: $Version" }
 
+    $Name = "simpipe-$Version-windows-x86_64"
+
+    # --- The setup program: asked for, or how simpipe was installed before
+    # (its Add/Remove Programs entry, for the current user or for all users).
+    $setupKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\{EF631854-EA8A-40F5-9AD8-78117EB358CE}_is1"
+    $setupUser = $null
+    $setupMachine = $null
+    if ($OnWindows) {
+        $setupUser = Get-ItemProperty -Path "HKCU:\$setupKey" -ErrorAction SilentlyContinue
+        $setupMachine = Get-ItemProperty -Path "HKLM:\$setupKey" -ErrorAction SilentlyContinue
+    }
+    $useSetup = ($env:SIMPIPE_USE_SETUP -eq "1") -or $setupUser -or $setupMachine
+    if ($useSetup) {
+        if (-not $OnWindows) { throw "the setup program runs only on Windows" }
+        $allUsers = [bool]($setupMachine -and -not $setupUser)
+        if ($setupUser -or $setupMachine) {
+            $scope = if ($allUsers) { "for all users" } else { "for your account" }
+            Step "simpipe was installed $scope with the setup program: updating it with the new one"
+            if ($allUsers) { Write-Host "    Windows asks for administrator rights to update it." }
+        }
+
+        # An earlier install by this script in its default folder would put a
+        # second simpipe on PATH and share the Start menu entry: remove it.
+        $scriptDir = Join-Path $env:LOCALAPPDATA "simpipe"
+        if ((Test-Path (Join-Path $scriptDir "simpipe.exe")) -and (Test-Path (Join-Path $scriptDir "uninstall.ps1"))) {
+            Step "Removing the earlier install in $scriptDir"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptDir "uninstall.ps1") | Out-Null
+        }
+
+        $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("simpipe-install-" + [Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $Tmp | Out-Null
+        try {
+            $exe = Join-Path $Tmp "$Name-setup.exe"
+            $url = "$Base/v$Version/$Name-setup.exe"
+            Step "Downloading $Name-setup.exe"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $exe
+            } catch {
+                throw "download failed: $url ($($_.Exception.Message))"
+            }
+            $log = Join-Path ([IO.Path]::GetTempPath()) "simpipe-setup.log"
+            $setupArgs = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/LOG=`"$log`"")
+            if ($allUsers) { $setupArgs += "/ALLUSERS" } elseif (-not $setupUser) { $setupArgs += "/CURRENTUSER" }
+            if ($env:SIMPIPE_INSTALL_DIR) { $setupArgs += "/DIR=`"$($env:SIMPIPE_INSTALL_DIR.TrimEnd('\'))`"" }
+            if ($env:SIMPIPE_NO_MODIFY_PATH) { $setupArgs += "/MERGETASKS=`"!addtopath`"" }
+            Step "Running the setup program"
+            $p = Start-Process -FilePath $exe -ArgumentList $setupArgs -Wait -PassThru
+            if ($p.ExitCode -ne 0) {
+                $why = switch ($p.ExitCode) {
+                    1 { "it could not start; a newer simpipe may be installed already" }
+                    2 { "it was cancelled" }
+                    5 { "it was cancelled" }
+                    default { "exit code $($p.ExitCode)" }
+                }
+                throw "the setup program failed: $why. The log is in $log"
+            }
+        } finally {
+            Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+        }
+
+        $root = if ($allUsers) { "HKLM:" } else { "HKCU:" }
+        $installed = Get-ItemProperty -Path "$root\$setupKey" -Name InstallLocation -ErrorAction SilentlyContinue
+        $setupDir = if ($installed) { $installed.InstallLocation.TrimEnd("\") } else { "" }
+        if ($setupDir -and -not $env:SIMPIPE_NO_MODIFY_PATH -and (($env:Path -split ";") -notcontains $setupDir)) {
+            $env:Path = "$env:Path;$setupDir"
+        }
+        Write-Host ""
+        Step "simpipe $Version is installed"
+        if ($setupDir) {
+            Write-Host "  Command:  $(Join-Path $setupDir 'simpipe.exe')"
+            Write-Host "  App:      simpipe in the Start menu"
+            Write-Host "  Examples: $(Join-Path $setupDir 'examples')"
+            Write-Host ""
+            Write-Host "  Tab completion:  add this line to your PowerShell profile (notepad `$PROFILE):"
+            Write-Host "    . `"$(Join-Path $setupDir '_simpipe.ps1')`""
+        }
+        Write-Host "  Uninstall:       Settings > Apps > Installed apps > simpipe"
+        Write-Host ""
+        Write-Host "Open a new terminal, then try:  simpipe run coremark"
+        return
+    }
+
     $Dir = if ($env:SIMPIPE_INSTALL_DIR) { $env:SIMPIPE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "simpipe" }
     if (-not $Dir) { throw "set LOCALAPPDATA or SIMPIPE_INSTALL_DIR" }
-    $Name = "simpipe-$Version-windows-x86_64"
     $Tmp = Join-Path ([IO.Path]::GetTempPath()) ("simpipe-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $Tmp | Out-Null
     try {

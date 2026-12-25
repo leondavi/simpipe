@@ -20,7 +20,7 @@ On Windows (x86-64), in PowerShell:
 irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
-The script picks the right package for your system: `simpipe.app` and the `simpipe` command on macOS, the `.deb` through apt on Debian and Ubuntu, the portable tarball on other Linux distributions, and a per-user install with a Start menu entry on Windows (no administrator rights needed). Then check it with `simpipe --version`. The [quick start](quick-start.html#1-install-simpipe) lists what goes where, and the scripts are short enough to read first: [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) and [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1).
+The script picks the right package for your system: `simpipe.app` and the `simpipe` command on macOS, the `.deb` through apt on Debian and Ubuntu, the portable tarball on other Linux distributions, and a per-user install with a Start menu entry on Windows (no administrator rights needed). On Windows you can also download the setup program from the [release](https://github.com/leondavi/simpipe/releases/latest) and double-click it; the [quick start](quick-start.html#the-windows-setup-program) walks through its few pages. Then check it with `simpipe --version`. The [quick start](quick-start.html#1-install-simpipe) lists what goes where, and the scripts are short enough to read first: [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) and [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1).
 
 ### Do I need Python?
 
@@ -40,8 +40,11 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 | `SIMPIPE_VERSION` | all | Install this version instead of the latest |
 | `SIMPIPE_PREFIX` | Linux | Unpack the portable tarball into this folder (also on Debian and Ubuntu, instead of the `.deb`) |
 | `SIMPIPE_APP_DIR`, `SIMPIPE_BIN_DIR` | macOS | Where to put `simpipe.app`, and where to link the `simpipe` command |
-| `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` |
+| `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` (or, with the setup program, `%LOCALAPPDATA%\Programs\simpipe`) |
 | `SIMPIPE_NO_MODIFY_PATH` | Windows | Set to 1 to leave your user PATH alone |
+| `SIMPIPE_USE_SETUP` | Windows | Set to 1 to install with the setup program, so that simpipe is listed in Settings › Apps. Once simpipe is installed with the setup program, the script keeps using it |
+
+In PowerShell, set them before the command, for example `$env:SIMPIPE_USE_SETUP=1; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex`. With the setup program, `SIMPIPE_INSTALL_DIR` becomes its `/DIR` option and `SIMPIPE_NO_MODIFY_PATH` turns off its PATH task; a script install in `%LOCALAPPDATA%\simpipe` is removed first, so only one simpipe stays on your PATH.
 
 ### "simpipe: command not found" after installing
 
@@ -49,12 +52,13 @@ The command went into a folder that is not on your PATH yet, usually `~/.local/b
 
 ### How do I update or uninstall simpipe?
 
-To update, run the same one-line command again: it installs the latest release over the old one. To uninstall:
+To update, run the same one-line command again: it installs the latest release over the old one. If you used the setup program, run the newer setup program (or the one-line command, which then updates through the setup program): it replaces the old version in place and keeps your folder and choices. To uninstall:
 
 - **Debian and Ubuntu:** `sudo apt remove simpipe`.
 - **Other Linux:** the installer prints the `rm` command for its prefix at the end of the install.
 - **macOS:** delete `simpipe.app` from Applications and the `simpipe` link (`/usr/local/bin/simpipe` or `~/.local/bin/simpipe`).
-- **Windows:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
+- **Windows, installed with the setup program:** Settings › Apps › Installed apps › simpipe › **Uninstall**. That removes the files, the shortcuts and the PATH entry, and nothing else. From a script: `& "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT` (or `C:\Program Files\simpipe\unins000.exe` for an install for all users, from an administrator prompt).
+- **Windows, installed with the script:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
 
 ## Programs that will not run
 
@@ -295,7 +299,7 @@ See [Synchronizing the whole grid](gpu-simt.html#synchronizing-the-whole-grid).
 
 ### Windows protected your PC: the app or installer will not start
 
-The programs are not signed with a paid certificate, so SmartScreen warns about a downloaded installer or `simpipe-ui.exe` the first time. Click **More info**, then **Run anyway**. The one-line PowerShell installer avoids the warning, because nothing it downloads carries the mark of the web.
+The message comes from Microsoft Defender SmartScreen, which warns about programs that are new to it and not signed with a code-signing certificate, and simpipe's setup program and `.zip` aren't signed yet. Click **More info**, check that the app is `simpipe-<version>-windows-x86_64-setup.exe` (publisher: unknown), then click **Run anyway**. Edge or Chrome may also hold the download back at first; choose **Keep** in the downloads list. Files that `install.ps1` downloads don't get the warning, because the browser marks downloads and PowerShell doesn't. Every file's SHA-256 is in `SHA256SUMS-packages` on the release page if you want to check the download: `Get-FileHash simpipe-<version>-windows-x86_64-setup.exe`.
 
 ### `simpipe` is not recognized as a command
 
@@ -356,7 +360,7 @@ For the Python package, install Python 3.9 or newer from python.org or the Micro
 
 ### Which platforms are supported?
 
-Linux, macOS and Windows, and CI tests every change on all three. Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`), other Linux distributions (a portable `.tar.gz`) and Windows on x86-64 (a `.zip`), which the [one-line installers](#how-do-i-install-simpipe) pick for you, plus Python wheels for Linux, macOS and Windows. Anywhere else a current Rust runs (1.87 or newer; 1.96 for the desktop app), you can [build from source](quick-start.html#build-from-source). The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+Linux, macOS and Windows, and CI tests every change on all three. Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`), other Linux distributions (a portable `.tar.gz`) and Windows on x86-64 (a setup program and a portable `.zip`), which the [one-line installers](#how-do-i-install-simpipe) pick for you, plus Python wheels for Linux, macOS and Windows. Anywhere else a current Rust runs (1.87 or newer; 1.96 for the desktop app), you can [build from source](quick-start.html#build-from-source). The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
 
 ### Which version am I running?
 
