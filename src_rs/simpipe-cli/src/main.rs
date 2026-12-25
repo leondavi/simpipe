@@ -167,9 +167,16 @@ impl IoArgs {
 }
 
 /// Write the guest files a run created or changed under `dir` (`--out-dir`);
-/// returns how many were written.
-fn write_out_dir(dir: &str, files: &[(String, Vec<u8>)]) -> Result<usize, SimError> {
-    simpipe_core::guestfs::write_tree(std::path::Path::new(dir), files)
+/// returns how many were written. A guest file the host cannot store under
+/// its own name (on Windows `CON` or `a:b`; a name that differs only in case
+/// from another where case is ignored) is written under another name, and
+/// a note says which.
+fn write_out_dir(dir: impl AsRef<std::path::Path>, files: &[(String, Vec<u8>)]) -> Result<usize, SimError> {
+    let w = simpipe_core::guestfs::write_tree_report(dir.as_ref(), files)?;
+    for (guest, host) in &w.renamed {
+        errln!("note: guest file {guest} written as {} (its name is not usable on this host)", host.display());
+    }
+    Ok(w.count)
 }
 
 impl CfgArgs {
@@ -543,6 +550,9 @@ enum Cmd {
     /// For example `simpipe completions bash > ~/.local/share/bash-completion/completions/simpipe`,
     /// `simpipe completions zsh > ~/.zfunc/_simpipe` (with ~/.zfunc in fpath) or
     /// `simpipe completions fish > ~/.config/fish/completions/simpipe.fish`.
+    /// In PowerShell, add the line
+    /// `simpipe completions powershell | Out-String | Invoke-Expression` to
+    /// your profile (`notepad $PROFILE`).
     Completions {
         /// Shell to complete for.
         #[arg(value_enum)]
@@ -551,7 +561,8 @@ enum Cmd {
     /// Print the manual page (roff) to standard output.
     ///
     /// For example `simpipe manpage > simpipe.1 && man ./simpipe.1`, or install
-    /// it as `man1/simpipe.1` under a directory of your MANPATH.
+    /// it as `man1/simpipe.1` under a directory of your MANPATH. Where there
+    /// is no `man` (Windows), `simpipe help COMMAND` shows the same text.
     Manpage,
 }
 
@@ -574,7 +585,7 @@ fn load_program(path: &str) -> Result<Program, SimError> {
         if let Some(p) = simpipe_core::examples::resolve(path) {
             return load_program(&p.to_string_lossy());
         }
-        if !path.contains('/') {
+        if !path.contains(['/', '\\']) {
             if let Some(root) = simpipe_core::examples::root() {
                 let names = simpipe_core::examples::benchmarks_in(&root);
                 if !names.is_empty() {
@@ -612,7 +623,9 @@ fn file_name(path: &str) -> String {
 
 /// Record the command line and program file names in the result metadata.
 fn describe(sim: &mut Simulation, programs: &[&str]) {
-    let mut cmd: Vec<String> = std::env::args().collect();
+    // args_os: an argument that is not valid Unicode (possible in file
+    // names on Linux and Windows) must not abort the run.
+    let mut cmd: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     if let Some(a0) = cmd.first_mut() {
         *a0 = "simpipe".into();
     }
@@ -841,7 +854,7 @@ fn gpu_config_from(preset: &str, config: Option<&str>, set: &[String]) -> Result
         return gpu_config(preset, set);
     };
     let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
-    let file: serde_json::Value = if path.ends_with(".toml") {
+    let file: serde_json::Value = if simpipe_core::hostpath::has_extension(path, "toml") {
         toml::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
     } else {
         serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
@@ -1457,7 +1470,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 let mut sim = Simulation::new_io(c, std::slice::from_ref(&progs[pi]), &argv, &io)?;
                 let stats = sim.run()?;
                 if let Some(dir) = &out_dir {
-                    write_out_dir(&format!("{dir}/{r}"), &sim.written_files())?;
+                    write_out_dir(std::path::Path::new(dir).join(r.to_string()), &sim.written_files())?;
                 }
                 Ok::<_, SimError>(stats)
             });
