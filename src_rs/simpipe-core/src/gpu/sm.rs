@@ -475,6 +475,9 @@ struct Deps {
     unit: u8,
     /// 0 = none, 1 = membar (outstanding memory), 2 = exit (all registers too).
     drain: u8,
+    /// ITS: a backward branch whose loop reads memory, so its lanes may be
+    /// spinning on a value other lanes write (see `its::spin_loops`).
+    spin: bool,
 }
 
 const NO_UNIT: u8 = u8::MAX;
@@ -490,6 +493,7 @@ impl Deps {
             npreds: 0,
             unit: NO_UNIT,
             drain: 0,
+            spin: false,
         };
         for o in ins.srcs.iter().chain(std::iter::once(&ins.dst)) {
             if let Operand::Vec { base, n } = *o {
@@ -1135,7 +1139,12 @@ impl<'a> Engine<'a> {
             .to_string(),
             ..Default::default()
         };
-        let deps = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        let mut deps: Vec<Deps> = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        if cfg.exec_model == ExecModel::Its {
+            for (d, s) in deps.iter_mut().zip(its::spin_loops(&k.instrs)) {
+                d.spin = s;
+            }
+        }
         let (nregs, lws, mem_next, mm) =
             (k.regs_used.max(1) as usize, cfg.warp_size, cfg.timeline_interval, memory::Relaxed::new(cfg));
         Ok(Engine {

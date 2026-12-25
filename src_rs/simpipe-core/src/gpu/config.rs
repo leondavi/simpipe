@@ -50,13 +50,16 @@ impl ExecModel {
 #[serde(default)]
 pub struct ItsConfig {
     /// Forward-progress guarantee: when the running threads of a warp take
-    /// this many backward branches while other threads of the warp wait at a
-    /// convergence barrier, with no thread arriving at a convergence barrier
-    /// in between, the waiting threads are released to run on their own (a
-    /// yield). This is what lets an intra-warp spin lock complete: the lock
-    /// holder waits for at most this many iterations of the spinning lanes.
-    /// A loop whose lanes leave at different iterations keeps reconverging
-    /// as long as some lane leaves at least every this many iterations.
+    /// this many backward branches of a loop that reads memory, with their
+    /// registers unchanged from one iteration to the next (a spin), while
+    /// other threads of the warp wait at a convergence barrier and no thread
+    /// arrives at one in between, the waiting threads are released to run on
+    /// their own (a yield). This is what lets an intra-warp spin lock
+    /// complete: the lock holder waits for at most this many iterations of
+    /// the spinning lanes. A spin whose registers change (one that counts
+    /// its attempts) yields after 32 times as many back edges. Loops that
+    /// only compute in registers never yield, and a loop whose lanes leave
+    /// at different iterations keeps reconverging at its exit.
     pub yield_backedges: u32,
 }
 

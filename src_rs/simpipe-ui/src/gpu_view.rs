@@ -389,7 +389,7 @@ impl App {
                         ui,
                         &mut v["its"]["yield_backedges"],
                         "Yield after back-edges",
-                        "Waiting threads are released when the running threads of their SG take this many backward branches with no thread arriving at the barrier in between (forward progress for spin locks).",
+                        "Waiting threads are released when the running threads of their SG spin: this many backward branches of a loop that reads memory, with unchanged registers and no thread arriving at the barrier in between (forward progress for spin locks).",
                         1 << 20,
                     );
                 });
