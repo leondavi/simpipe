@@ -1123,6 +1123,10 @@ impl Simulation {
                 }
             }
         }
+        if self.cores.len() > 1 {
+            // Threads on different cores run the same code: one entry per PC.
+            profile = PcProfile::merge_by_pc(profile);
+        }
         profile.sort_by_key(|p| std::cmp::Reverse(p.stall_cycles + p.count));
         let insts: u64 = cores.iter().map(|c| c.insts).sum();
         let cycles = cores.iter().map(|c| c.cycles).max().unwrap_or(cycles);
