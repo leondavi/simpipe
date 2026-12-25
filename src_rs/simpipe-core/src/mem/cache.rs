@@ -1091,7 +1091,14 @@ impl MemSystem {
             prefetch::Access { addr, line: addr >> c.line_shift, pc, now, miss_or_tag, line_bytes: 1 << c.line_shift };
         pf.on_access(&a, &mut c.throttle, &mut out);
         let shift = c.line_shift;
+        // With random 4 KiB frames the neighbouring physical frames belong
+        // to unrelated pages: prefetches stay in the page of the access, as
+        // a physically addressed prefetcher's do.
+        let page = (self.phys == PhysAlloc::Random4k).then_some(addr >> 12);
         for &t in &out {
+            if page.is_some_and(|p| t >> 12 != p) {
+                continue;
+            }
             // A slice of a sliced L3 prefetches into the line's home slice.
             let home = match self.l3_slices.len() {
                 n if n > 1 && self.l3_slices.contains(&node) => self.l3_slices[((t >> shift) % n as u64) as usize],
@@ -2063,6 +2070,40 @@ mod tests {
             t = m.access(l1, 0x20_0000 + k * 64, AccessKind::Read, 0, t);
         }
         assert_eq!(m.dram.stats.writes, 1);
+    }
+
+    /// With `random_4k` frames a prefetch never leaves the page of the
+    /// access that triggered it (the next frame holds an unrelated page);
+    /// with the identity placement it does.
+    #[test]
+    fn random_4k_prefetches_stay_in_the_page() {
+        for (phys, kind) in
+            [(PhysAlloc::Identity, "next_line"), (PhysAlloc::Random4k, "next_line"), (PhysAlloc::Random4k, "stride")]
+        {
+            let mut m = MemSystem::new(DramConfig::default());
+            m.set_phys_alloc(phys);
+            let prefetcher = if kind == "stride" {
+                Prefetcher::Stride { degree: 4, table: 64 }
+            } else {
+                Prefetcher::NextLine { degree: 4 }
+            };
+            let l1 = m.add_cache(CacheConfig { prefetcher, mshrs: 64, ..Default::default() }, None);
+            // Lines 60..63 of a page, a stride of one line: every prefetch
+            // target from the last ones is in the next page.
+            let mut t = 0;
+            for k in 60..64u64 {
+                t = m.access(l1, 0x40_0000 + k * 64, AccessKind::Read, 0x100, t) + 1;
+            }
+            let page = m.phys_addr(0x40_0000) >> 12;
+            let lines: Vec<u64> = m.caches[l1].lines.iter().filter(|l| l.tag != INVALID).map(|l| l.tag << 6).collect();
+            let outside = lines.iter().filter(|&&a| a >> 12 != page).count();
+            if phys == PhysAlloc::Identity {
+                assert!(outside > 0, "{kind}: {lines:x?}");
+            } else {
+                assert_eq!(outside, 0, "{kind}: {lines:x?}");
+                assert!(m.caches[l1].stats.prefetches > 0 || kind == "stride", "{kind}");
+            }
+        }
     }
 
     #[test]

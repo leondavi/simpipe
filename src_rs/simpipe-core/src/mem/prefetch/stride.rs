@@ -35,7 +35,9 @@ impl PrefetchPolicy for Stride {
             *e = Entry { pc: a.pc, last: a.addr, stride: 0, confidence: 0 };
             return;
         }
-        let stride = a.addr as i64 - e.last as i64;
+        // Addresses are physical and may use all 64 bits (`random_4k`
+        // frames): strides and targets wrap.
+        let stride = a.addr.wrapping_sub(e.last) as i64;
         if stride != 0 && stride == e.stride {
             e.confidence = (e.confidence + 1).min(3);
         } else {
@@ -44,7 +46,42 @@ impl PrefetchPolicy for Stride {
         }
         e.last = a.addr;
         if e.confidence >= 2 {
-            out.extend((1..=self.degree as i64).map(|d| (a.addr as i64 + e.stride * d) as u64));
+            out.extend((1..=self.degree as i64).map(|d| a.addr.wrapping_add(e.stride.wrapping_mul(d) as u64)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access(addr: u64) -> Access {
+        Access { addr, line: addr >> 6, pc: 0x1000, now: 0, miss_or_tag: true, line_bytes: 64 }
+    }
+
+    fn prefetches(addrs: &[u64]) -> Vec<Addr> {
+        let map = serde_json::Map::new();
+        let mut p = build(&Params::new("stride", &map), &Geometry { sets: 64, ways: 8, line_bytes: 64 }).unwrap();
+        let (mut t, mut out) = (Throttle::new(false), Vec::new());
+        for &a in addrs {
+            out.clear();
+            p.on_access(&access(a), &mut t, &mut out);
+        }
+        out
+    }
+
+    /// Physical addresses span all 64 bits with `random_4k` frames: a
+    /// stride between pages far apart, or a target past the top of the
+    /// address space, wraps (it overflowed: a panic with overflow checks).
+    #[test]
+    fn strides_and_targets_wrap_around_the_address_space() {
+        // A stride of 2^63, twice that wraps to 0.
+        let far = 0x8000_0000_0000_0010;
+        assert_eq!(prefetches(&[0x10, far, 0x10, far]), [0x10, far]);
+        // A stride repeated near the top runs past it into low addresses.
+        let top = u64::MAX - 0xff;
+        assert_eq!(prefetches(&[top - 0x300, top - 0x200, top - 0x100, top]), [0, 0x100]);
+        // Downwards past 0.
+        assert_eq!(prefetches(&[0x300, 0x200, 0x100, 0]), [u64::MAX - 0xff, u64::MAX - 0x1ff]);
     }
 }
