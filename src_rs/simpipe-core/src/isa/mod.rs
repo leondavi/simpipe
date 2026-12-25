@@ -38,6 +38,15 @@ pub trait Frontend: Send {
     /// Returns `Ok(false)` when the program has finished (nothing appended).
     fn step(&mut self, out: &mut Vec<MicroOp>) -> SimResult<bool>;
 
+    /// Execute one macro-instruction exactly as [`Frontend::step`] does, for
+    /// an untimed run that does not need its micro-ops: a frontend may skip
+    /// building them. `scratch` is a buffer the call may use; its contents
+    /// afterwards are unspecified.
+    fn step_untimed(&mut self, scratch: &mut Vec<MicroOp>) -> SimResult<bool> {
+        scratch.clear();
+        self.step(scratch)
+    }
+
     /// Exit code once the program has terminated.
     fn exit_code(&self) -> Option<i64>;
 
@@ -264,8 +273,7 @@ pub fn run_functional(fe: &mut dyn Frontend, max_insts: u64) -> SimResult<u64> {
     let mut buf = Vec::with_capacity(8);
     let mut n = 0;
     while n < max_insts {
-        buf.clear();
-        if !fe.step(&mut buf)? {
+        if !fe.step_untimed(&mut buf)? {
             break;
         }
         n += 1;

@@ -149,11 +149,18 @@ struct Emit<'a> {
     pc: Addr,
     seq: u64,
     len: u8,
+    /// Build micro-ops (false in an untimed run, see
+    /// [`Frontend::step_untimed`]: `uop` then hands out one placeholder
+    /// slot of `out` again and again, whose contents nothing reads).
+    on: bool,
 }
 
 impl<'a> Emit<'a> {
     #[inline]
     fn uop(&mut self, class: OpClass, srcs: &[ArchReg], dsts: &[ArchReg]) -> &mut MicroOp {
+        if !self.on {
+            return self.placeholder();
+        }
         let mut u = MicroOp { pc: self.pc, seq: self.seq, class, inst_bytes: self.len, ..Default::default() };
         for &s in srcs {
             u.add_src(s);
@@ -164,8 +171,18 @@ impl<'a> Emit<'a> {
         self.out.push(u);
         self.out.last_mut().unwrap()
     }
+    #[inline(never)]
+    fn placeholder(&mut self) -> &mut MicroOp {
+        if self.out.len() == self.start {
+            self.out.push(MicroOp::default());
+        }
+        &mut self.out[self.start]
+    }
     #[inline]
     fn finish(self) {
+        if !self.on {
+            return;
+        }
         let n = self.out.len() - self.start;
         for (k, u) in self.out[self.start..].iter_mut().enumerate() {
             u.uop_idx = k as u8;
@@ -502,6 +519,43 @@ impl X86Frontend {
         };
         self.set_flags(ARITH_FLAGS, f);
         r
+    }
+
+    /// One instruction: [`Frontend::step`] with `emit`, and without it the
+    /// same execution with no micro-ops built ([`Frontend::step_untimed`]).
+    #[inline(always)]
+    fn step_impl(&mut self, out: &mut Vec<MicroOp>, emit: bool) -> SimResult<bool> {
+        if self.exit.is_some() {
+            return Ok(false);
+        }
+        if self.rip == EXIT_TRAMPOLINE {
+            self.exit = Some(self.gpr[0] as i32 as i64);
+            return Ok(false);
+        }
+        let pc = self.rip;
+        let inst = match self.fetch_decode() {
+            Ok(i) => i,
+            Err(err) => {
+                self.mem.take_fault();
+                return Err(err);
+            }
+        };
+        let mut e = Emit { start: out.len(), out, pc, seq: self.seq, len: inst.len, on: emit };
+        if let Err(err) = self.exec(&inst, pc, &mut e) {
+            self.rip = pc;
+            e.out.truncate(e.start);
+            self.mem.take_fault();
+            return Err(err);
+        }
+        if self.mem.has_fault() {
+            self.rip = pc;
+            e.out.truncate(e.start);
+            return Err(self.mem.fault_error(pc));
+        }
+        e.finish();
+        self.instret += 1;
+        self.seq += 1;
+        Ok(true)
     }
 
     // ----- decode cache ---------------------------------------------------
@@ -2346,37 +2400,12 @@ impl Frontend for X86Frontend {
     }
 
     fn step(&mut self, out: &mut Vec<MicroOp>) -> SimResult<bool> {
-        if self.exit.is_some() {
-            return Ok(false);
-        }
-        if self.rip == EXIT_TRAMPOLINE {
-            self.exit = Some(self.gpr[0] as i32 as i64);
-            return Ok(false);
-        }
-        let pc = self.rip;
-        let inst = match self.fetch_decode() {
-            Ok(i) => i,
-            Err(err) => {
-                self.mem.take_fault();
-                return Err(err);
-            }
-        };
-        let mut e = Emit { start: out.len(), out, pc, seq: self.seq, len: inst.len };
-        if let Err(err) = self.exec(&inst, pc, &mut e) {
-            self.rip = pc;
-            e.out.truncate(e.start);
-            self.mem.take_fault();
-            return Err(err);
-        }
-        if self.mem.has_fault() {
-            self.rip = pc;
-            e.out.truncate(e.start);
-            return Err(self.mem.fault_error(pc));
-        }
-        e.finish();
-        self.instret += 1;
-        self.seq += 1;
-        Ok(true)
+        self.step_impl(out, true)
+    }
+
+    fn step_untimed(&mut self, scratch: &mut Vec<MicroOp>) -> SimResult<bool> {
+        scratch.clear();
+        self.step_impl(scratch, false)
     }
 
     fn exit_code(&self) -> Option<i64> {

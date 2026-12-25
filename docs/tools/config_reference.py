@@ -160,7 +160,7 @@ CACHE: dict[str, tuple[str, str, str]] = {
     "assoc": ("int", "Ways per set.", "1 to 32"),
     "line_bytes": ("int", "Line size in bytes.", "32 to 128"),
     "hit_latency": ("int", "Tag and data access latency in cycles.", "1 to 60"),
-    "mshrs": ("int", "Miss-status holding registers: outstanding misses. Limits memory-level parallelism.", "1 to 128"),
+    "mshrs": ("int", "Miss-status holding registers: outstanding misses. Limits memory-level parallelism: a miss allocates at the first cycle with fewer than `mshrs` entries live and otherwise waits, however many misses are queued. The cache statistics `mshr_peak_live` and `mshr_overruns` report the most entries live at once and the misses resolved out of time order that exceeded the limit.", "1 to 128"),
     "ports": ("int", "Accesses accepted per cycle.", "1 to 4"),
     "replacement": ("enum", "Replacement policy: `lru`, `plru` (tree pseudo-LRU), `srrip` (2-bit RRIP), `random`, `drrip` (set dueling between SRRIP and bimodal RRIP insertion), `ship` (PC-signature-based insertion over RRIP), or a policy registered in `mem/replacement/` (see the guide's Extending page).", "`lru`, `plru`, `srrip`, `random`, `drrip`, `ship`"),
     "write_miss": ("enum", "Write-miss policy: `fetch` (write-allocate), `validate` (allocate without fetching; a later read of a line that stores wrote only in part fetches it), `no_allocate`.", "`fetch`, `validate`, `no_allocate`"),

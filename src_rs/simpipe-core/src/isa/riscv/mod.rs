@@ -529,6 +529,85 @@ impl RiscvFrontend {
         }
     }
 
+    /// One instruction: [`Frontend::step`] with `EMIT`, and without it the
+    /// same execution with no micro-ops built ([`Frontend::step_untimed`]).
+    #[inline(always)]
+    fn step_impl<const EMIT: bool>(&mut self, out: &mut Vec<MicroOp>) -> SimResult<bool> {
+        if self.exit.is_some() {
+            return Ok(false);
+        }
+        self.sc_failed = false;
+        let pc = self.pc;
+        let e = self.fetch_entry(pc);
+        if e.inst.op == Op::Illegal {
+            self.mem.take_fault();
+            if let Some(addr) = self.fetch_fault.take() {
+                return Err(SimError::MemoryFault { pc, addr });
+            }
+            return Err(SimError::IllegalInstruction { pc, raw: e.inst.raw as u64 });
+        }
+        if e.inst.op.is_vector() {
+            if !EMIT {
+                out.clear();
+            }
+            return self.step_vector(&e.inst, pc, out);
+        }
+        let (npc, addr, taken) = self.exec(&e.inst, pc)?;
+        if self.mem.has_fault() {
+            return Err(self.mem.fault_error(pc));
+        }
+        if EMIT {
+            Self::emit(&e, pc, self.instret, npc, addr, taken, self.cbo_bytes, out);
+        }
+        self.pc = npc;
+        self.instret += 1;
+        Ok(true)
+    }
+
+    /// The micro-ops of the scalar instruction `e` just executed at `pc`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn emit(e: &DEntry, pc: u64, seq: u64, npc: u64, addr: u64, taken: bool, cbo_bytes: u64, out: &mut Vec<MicroOp>) {
+        let i = &e.inst;
+        let mut u = MicroOp {
+            pc,
+            seq,
+            class: e.class,
+            inst_bytes: i.len,
+            uop_idx: 0,
+            last_uop: true,
+            serialize: e.serialize,
+            srcs: e.srcs,
+            dsts: e.dsts,
+            mem: None,
+            branch: None,
+        };
+        match e.class {
+            OpClass::Store if i.op == Op::CBO_ZERO => {
+                // One store per 128 bytes of the block (MemInfo sizes are u8).
+                let n = cbo_bytes.div_ceil(128);
+                for k in 0..n {
+                    let size = (cbo_bytes - 128 * k).min(128) as u8;
+                    let m = MemInfo { addr: addr + 128 * k, size };
+                    out.push(MicroOp { mem: Some(m), uop_idx: k as u8, last_uop: k + 1 == n, ..u });
+                }
+                return;
+            }
+            OpClass::Load | OpClass::Store | OpClass::Atomic => {
+                u.mem = Some(MemInfo { addr, size: i.op.mem_size() });
+            }
+            OpClass::Prefetch => u.mem = Some(MemInfo { addr, size: 1 }),
+            OpClass::Branch => {
+                u.branch = Some(BranchInfo { kind: BranchKind::Cond, taken, target: pc.wrapping_add(i.imm as u64) });
+            }
+            OpClass::Jump => {
+                u.branch = Some(BranchInfo { kind: jump_kind(i), taken: true, target: npc });
+            }
+            _ => {}
+        }
+        out.push(u);
+    }
+
     /// Execute a vector instruction and append its micro-ops.
     #[cold]
     #[inline(never)]
@@ -1306,69 +1385,11 @@ impl Frontend for RiscvFrontend {
 
     #[inline]
     fn step(&mut self, out: &mut Vec<MicroOp>) -> SimResult<bool> {
-        if self.exit.is_some() {
-            return Ok(false);
-        }
-        self.sc_failed = false;
-        let pc = self.pc;
-        let e = self.fetch_entry(pc);
-        if e.inst.op == Op::Illegal {
-            self.mem.take_fault();
-            if let Some(addr) = self.fetch_fault.take() {
-                return Err(SimError::MemoryFault { pc, addr });
-            }
-            return Err(SimError::IllegalInstruction { pc, raw: e.inst.raw as u64 });
-        }
-        if e.inst.op.is_vector() {
-            return self.step_vector(&e.inst, pc, out);
-        }
-        let (npc, addr, taken) = self.exec(&e.inst, pc)?;
-        if self.mem.has_fault() {
-            return Err(self.mem.fault_error(pc));
-        }
-        let i = &e.inst;
-        let mut u = MicroOp {
-            pc,
-            seq: self.instret,
-            class: e.class,
-            inst_bytes: i.len,
-            uop_idx: 0,
-            last_uop: true,
-            serialize: e.serialize,
-            srcs: e.srcs,
-            dsts: e.dsts,
-            mem: None,
-            branch: None,
-        };
-        match e.class {
-            OpClass::Store if i.op == Op::CBO_ZERO => {
-                // One store per 128 bytes of the block (MemInfo sizes are u8).
-                let n = self.cbo_bytes.div_ceil(128);
-                for k in 0..n {
-                    let size = (self.cbo_bytes - 128 * k).min(128) as u8;
-                    let m = MemInfo { addr: addr + 128 * k, size };
-                    out.push(MicroOp { mem: Some(m), uop_idx: k as u8, last_uop: k + 1 == n, ..u });
-                }
-                self.pc = npc;
-                self.instret += 1;
-                return Ok(true);
-            }
-            OpClass::Load | OpClass::Store | OpClass::Atomic => {
-                u.mem = Some(MemInfo { addr, size: i.op.mem_size() });
-            }
-            OpClass::Prefetch => u.mem = Some(MemInfo { addr, size: 1 }),
-            OpClass::Branch => {
-                u.branch = Some(BranchInfo { kind: BranchKind::Cond, taken, target: pc.wrapping_add(i.imm as u64) });
-            }
-            OpClass::Jump => {
-                u.branch = Some(BranchInfo { kind: jump_kind(i), taken: true, target: npc });
-            }
-            _ => {}
-        }
-        out.push(u);
-        self.pc = npc;
-        self.instret += 1;
-        Ok(true)
+        self.step_impl::<true>(out)
+    }
+
+    fn step_untimed(&mut self, scratch: &mut Vec<MicroOp>) -> SimResult<bool> {
+        self.step_impl::<false>(scratch)
     }
 
     fn exit_code(&self) -> Option<i64> {
