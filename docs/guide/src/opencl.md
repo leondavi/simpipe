@@ -103,7 +103,7 @@ cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
 occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]

@@ -149,12 +149,12 @@ simpipe run examples/riscv/pointer_chase.s --profile 3 --profile-sort misses -q
 ```
 
 ```output
-ooo-medium: cycles=2380217 insts=100972 ipc=0.0424 kips=2946
+ooo-medium: cycles=2374910 insts=100972 ipc=0.0425 kips=3627
 --- hottest PCs by misses (stall = head-of-window stall cycles, top cause in brackets)
           pc      count      stall L1D-miss  L2-miss  L3-miss  mispred  ld-lat  function                     instruction
-     0x10038      20000    2146741    19973    11998    11998        0   108.4  walk+0x0                     ld a0, 0(a0)  [DRAM 93%]
-     0x10018       8192     197330     8192        9        9        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
-     0x10028          1        284        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]
+     0x10038      20000    2139802    19980    19980    19980        0   108.0  walk+0x0                     ld a0, 0(a0)  [DRAM 100%]
+     0x10018       8192     199496     8189     8188     8188        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
+     0x10028          1        269        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]
 ```
 
 The [per-instruction profile](results.html#per-instruction-profile) section explains every column.
@@ -498,7 +498,7 @@ cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
 occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
