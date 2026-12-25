@@ -141,9 +141,13 @@ pub struct HeteroStats {
     /// Device memory allocated, in bytes.
     pub allocated_bytes: u64,
     /// Energy of the GPU's kernels: their CU, L1, L2 and crossbar
-    /// components summed (static power counted while kernels run). The
-    /// DRAM is shared with the CPU, so its energy, GPU traffic included, is
-    /// in the CPU's energy report and not here.
+    /// components. Activity (dynamic) energy is summed over the launches;
+    /// the device's static energy and CU clock energy are counted once over
+    /// the cycles at least one kernel ran (the union of the launches' busy
+    /// intervals), so kernels that overlap on several streams do not pay
+    /// for the device twice; `seconds` is that busy time. The DRAM is
+    /// shared with the CPU, so its energy, GPU traffic included, is in the
+    /// CPU's energy report and not here.
     pub energy: crate::energy::EnergyReport,
 }
 
@@ -176,20 +180,38 @@ struct Finished {
     seconds: f64,
     insts: u64,
     parts: Vec<crate::energy::EnergyComponent>,
+    /// Busy intervals `[start, end)` of finished launches, in cycles,
+    /// merged and sorted, that a launch still running or not yet started
+    /// may overlap (older ones are dropped, see `forget_before`).
+    busy: Vec<(u64, u64)>,
 }
 
+/// The energy component that, besides static power, is paid per cycle for
+/// the whole device whatever a kernel does (the CU clock tree).
+const PER_CYCLE: &str = "cu.clock";
+
 impl Finished {
-    fn add(&mut self, mut k: LaunchStats) {
+    /// Fold in launch `k`, which started at cycle `start`.
+    fn add(&mut self, mut k: LaunchStats, start: u64) {
         self.launches += 1;
-        self.seconds += k.energy.seconds;
+        // The launch's time base (see `energy::gpu_report`) and the part of
+        // it no launch folded in before was running in: the device's
+        // per-cycle energy of that part only is new.
+        let span = k.cycles + k.l2_flush_cycles;
+        let new = self.charge(start, start.saturating_add(span));
+        let frac = if new == span { None } else { Some(new as f64 / span as f64) };
+        let scale = |j: f64| frac.map_or(j, |f| j * f);
+        self.seconds += scale(k.energy.seconds);
         self.insts += k.warp_insts;
         for c in k.energy.components.iter().filter(|c| c.name != "dram" && !c.name.starts_with("dram.")) {
+            let dynamic_j = if c.name == PER_CYCLE { scale(c.dynamic_j) } else { c.dynamic_j };
+            let static_j = scale(c.static_j);
             match self.parts.iter_mut().find(|p| p.name == c.name) {
                 Some(p) => {
-                    p.dynamic_j += c.dynamic_j;
-                    p.static_j += c.static_j;
+                    p.dynamic_j += dynamic_j;
+                    p.static_j += static_j;
                 }
-                None => self.parts.push(c.clone()),
+                None => self.parts.push(crate::energy::EnergyComponent { dynamic_j, static_j, ..c.clone() }),
             }
         }
         let i = match self.totals.iter().position(|t| t.kernel == k.kernel) {
@@ -210,6 +232,31 @@ impl Finished {
             k.timeline = Vec::new();
             self.kept.push(k);
         }
+    }
+
+    /// Add the busy interval `[s, e)`; returns how many of its cycles were
+    /// not busy yet.
+    fn charge(&mut self, s: u64, e: u64) -> u64 {
+        let (mut lo, mut hi, mut covered) = (s, e, 0);
+        self.busy.retain(|&(a, b)| {
+            // Disjoint and not adjacent: kept apart.
+            if b < s || a > e {
+                return true;
+            }
+            covered += b.min(e).saturating_sub(a.max(s));
+            lo = lo.min(a);
+            hi = hi.max(b);
+            false
+        });
+        let i = self.busy.partition_point(|&(a, _)| a < lo);
+        self.busy.insert(i, (lo, hi));
+        (e - s) - covered
+    }
+
+    /// Forget the busy intervals that end by cycle `t`: every launch that
+    /// has yet to finish started at or after `t`.
+    fn forget_before(&mut self, t: u64) {
+        self.busy.retain(|&(_, b)| b > t);
     }
 
     fn energy(&self) -> crate::energy::EnergyReport {
@@ -542,9 +589,11 @@ impl HeteroDevice {
 
     /// Fold the statistics of the launches that finished into `finished`.
     fn collect_launches(&mut self) {
-        for (_, st) in std::mem::take(&mut self.rt.finished) {
-            self.finished.add(st);
+        for (id, st) in std::mem::take(&mut self.rt.finished) {
+            let start = self.rt.timings[id].start;
+            self.finished.add(st, start);
         }
+        self.finished.forget_before(self.rt.earliest_unfinished_start());
     }
 
     /// Move finished downloads to `ready`.
@@ -787,6 +836,100 @@ mod tests {
         let min_seconds = st.kernels.iter().map(|k| k.energy.seconds).fold(f64::MAX, f64::min);
         assert!(st.energy.seconds >= kept_seconds + 0.999 * (n - FULL_LAUNCHES as u64) as f64 * min_seconds);
         assert!(st.energy.total_j > 0.0);
+    }
+
+    /// Launch `n` copies of a small kernel on `streams` streams (stream `i
+    /// % streams`) at once, then run the device until it is idle.
+    fn concurrent(n: usize, streams: u64) -> HeteroStats {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [4096, 0, 0, 0, 0, 0], &mut m) as u64;
+        let src = b".kernel k\n ld.param r0, [0]\n mov r1, %tid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n\0";
+        m.write_bytes(0x3000, src);
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
+        m.write_u32(0x1000, buf as u32);
+        let p = dims(&mut m, [1, 1, 1, 32, 1, 1]);
+        for i in 0..n as u64 {
+            assert_eq!(d.syscall(nr::GPU_LAUNCH, [i % streams, 0, p, 0x1000, 1, 0], &mut m), 0);
+        }
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        while let Some(e) = d.next_event() {
+            d.advance(e + 1, &mut dram).unwrap();
+        }
+        d.stats()
+    }
+
+    /// The device's static and clock energy is paid once for the cycles in
+    /// which any kernel runs: kernels overlapping on eight streams cost the
+    /// static energy of their busy span, not of the sum of their durations,
+    /// while their activity energy adds up. On one stream (no overlap) the
+    /// totals are exactly the sums of the launches' own energy. (Every
+    /// launch used to be charged the whole device for its duration, so
+    /// eight streams reported the seconds and static energy of one.)
+    #[test]
+    fn overlapping_kernels_pay_the_device_static_energy_once() {
+        let one = concurrent(16, 1);
+        let eight = concurrent(16, 8);
+        let span = |st: &HeteroStats| {
+            let l = st.commands.iter().filter(|c| c.kind == "launch");
+            l.clone().map(|c| c.end).max().unwrap() - l.map(|c| c.start).min().unwrap()
+        };
+        let busy =
+            |st: &HeteroStats| st.commands.iter().filter(|c| c.kind == "launch").map(|c| c.end - c.start).sum::<u64>();
+        // One stream: no overlap, and the sums are bit-identical.
+        assert_eq!(span(&one), busy(&one));
+        let sum = |f: &dyn Fn(&LaunchStats) -> f64| one.kernels.iter().fold(0.0, |a, k| a + f(k));
+        assert_eq!(one.energy.seconds, sum(&|k| k.energy.seconds));
+        let parts = |k: &LaunchStats, stat: bool| {
+            k.energy
+                .components
+                .iter()
+                .filter(|c| !c.name.starts_with("dram"))
+                .map(|c| if stat { c.static_j } else { c.dynamic_j })
+                .collect::<Vec<f64>>()
+        };
+        for (i, c) in one.energy.components.iter().enumerate() {
+            assert_eq!(c.static_j, sum(&|k| parts(k, true)[i]), "{}", c.name);
+            assert_eq!(c.dynamic_j, sum(&|k| parts(k, false)[i]), "{}", c.name);
+        }
+        // Eight streams: the kernels overlap.
+        assert!(span(&eight) * 3 < busy(&eight), "span {} busy {}", span(&eight), busy(&eight));
+        let freq = one.energy.seconds * 1e9 / busy(&one) as f64;
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * b.abs().max(1e-30);
+        assert!(near(eight.energy.seconds, freq * span(&eight) as f64 / 1e9), "{}", eight.energy.seconds);
+        let static_w = one.energy.static_j / one.energy.seconds;
+        assert!(near(eight.energy.static_j, static_w * eight.energy.seconds), "{}", eight.energy.static_j);
+        // Activity energy (all but the clock) is that of every launch.
+        let act = |st: &HeteroStats| {
+            st.energy.components.iter().filter(|c| c.name != PER_CYCLE).map(|c| c.dynamic_j).sum::<f64>()
+        };
+        let each = |st: &HeteroStats| {
+            st.kernels
+                .iter()
+                .flat_map(|k| k.energy.components.iter())
+                .filter(|c| c.name != PER_CYCLE && !c.name.starts_with("dram"))
+                .map(|c| c.dynamic_j)
+                .sum::<f64>()
+        };
+        assert!(near(act(&eight), each(&eight)));
+        assert!(eight.energy.static_j < 0.5 * one.energy.static_j);
+    }
+
+    /// The busy-interval bookkeeping: overlaps are charged once, adjacent
+    /// and disjoint intervals in full, and forgotten intervals are gone.
+    #[test]
+    fn busy_intervals_merge() {
+        let mut f = Finished::default();
+        assert_eq!(f.charge(10, 20), 10);
+        assert_eq!(f.charge(15, 30), 10);
+        assert_eq!(f.charge(30, 40), 10);
+        assert_eq!(f.charge(50, 60), 10);
+        assert_eq!(f.charge(0, 100), 100 - 30 - 10);
+        assert_eq!(f.busy, [(0, 100)]);
+        f.forget_before(100);
+        assert!(f.busy.is_empty());
+        assert_eq!(f.charge(200, 210), 10);
+        assert_eq!(f.charge(100, 150), 50);
+        assert_eq!(f.busy, [(100, 150), (200, 210)]);
     }
 
     /// Downloads hold their data until the guest collects it: queued and

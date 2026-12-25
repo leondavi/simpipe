@@ -108,6 +108,8 @@ Each kernel's statistics describe the DRAM it actually shares. Its roofline's DR
 
 The statistics (`gpu` in the CPU's JSON report) keep the full statistics of the first 256 launches in `kernels`, without their per-CU timelines; a program that launches kernels in a loop would otherwise make the simulator hold about 15 KB per launch. Every launch counts in `launches`, in `kernel_totals` (launches, cycles, SG and thread instructions and DRAM reads and writes per kernel) and in `energy`.
 
+The GPU's `energy` adds up the activity (dynamic) energy of every launch, but counts the device's static energy and its CU clock energy once, over the cycles in which at least one kernel ran: the union of the launches' busy intervals, which is also its `seconds`. Kernels that overlap on several streams therefore share the device's static power instead of each paying for all of it, and the average power rises with the overlap. Launches that never overlap (one stream, or streams used one after the other) give exactly the sum of their own energy reports. The shared DRAM's energy is in the CPU's report.
+
 The device calls check their arguments. Sizes beyond the device address space (3.5 GiB of reservations), copies over 256 MiB or outside one allocation, more than 1 GiB of uploads queued at once, more than 1 GiB of downloads queued or finished and not yet collected with a query, WGs over 4096 threads, grids over 2^32 WGs, or fewer parameters than the kernel reads return an error code (`-ENOMEM` or `-EINVAL`), and a null or inaccessible host pointer returns `-EFAULT`, instead of stopping the simulation.
 
 ## Simplifications

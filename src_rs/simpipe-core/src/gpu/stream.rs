@@ -626,6 +626,12 @@ impl<'a> Runtime<'a> {
         Ok(())
     }
 
+    /// The earliest cycle at which a launch that has not finished started
+    /// or can start: the oldest running launch's start, else now.
+    pub(crate) fn earliest_unfinished_start(&self) -> u64 {
+        self.kernels.iter().map(|k| self.timings[k.id].start).min().unwrap_or(self.now).min(self.now)
+    }
+
     /// Run until every submitted command completed.
     pub(crate) fn run_to_end(&mut self) -> SimResult<()> {
         self.advance_to(u64::MAX, None)
