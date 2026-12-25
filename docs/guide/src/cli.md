@@ -36,7 +36,7 @@ Options:
   -V, --version  Print version
 ```
 
-`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.5` for the release, `simpipe 0.1.5 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
+`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.6` for the release, `simpipe 0.1.6 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
 
 **Output files.** Every option that names an output file (`--json`, `--kanata`, `--csv`, `opencl -o`) also accepts `-`, meaning standard output. The result then has standard output to itself: program output, `--quiet` summaries and GPU summaries move to standard error, so `simpipe run prog --json - | jq .ipc` works. At most one output can be `-`.
 

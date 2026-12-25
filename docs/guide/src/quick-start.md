@@ -45,7 +45,7 @@ If you want to drive simpipe from Python or a notebook, install the package from
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6
 ```
 
 Step 7 below writes a first script with it.
@@ -74,13 +74,13 @@ To update, run a newer setup program: it replaces the old version in place and k
 For scripts and lab machines, the setup program runs without any window:
 
 ```powershell
-.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
-.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
-.\simpipe-0.1.5-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
+.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
+.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
+.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
 & "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT                                  # uninstall
 ```
 
-`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.5-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
+`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.6-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
 
 For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
 

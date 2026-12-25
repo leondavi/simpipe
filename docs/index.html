@@ -108,7 +108,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.5 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.6 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe shows you how fast a program would run on a given machine, and why. Its Rust engine
@@ -238,65 +238,65 @@
   </div>
 </section>
 
-<!-- ============================== NEW IN 0.1.5 ============================== -->
+<!-- ============================== NEW IN 0.1.6 ============================== -->
 <section class="section" id="new" aria-labelledby="new-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.5</p>
-      <h2 id="new-title">Many threads, many cores, many sub-groups</h2>
-      <p class="section__lede">This release is about parallel code. OpenMP and POSIX threads behave as they would on a machine, out-of-order cores run several hardware threads, chips grow to dozens of coherent cores, and GPU work-groups synchronize with scoped fences, collectives and a grid-wide barrier. A new Cores tab lets you watch all of it live.</p>
+      <p class="eyebrow">New in 0.1.6</p>
+      <h2 id="new-title">At home on Windows, steadier everywhere</h2>
+      <p class="section__lede">Windows gets a setup program and the same care for paths, file names and graphics that macOS and Linux have. Under the hood, functional runs are faster, bursts of cache misses no longer slip past the MSHR limit, divergent GPU loops reconverge under ITS, and validation catches machines that could never run.</p>
     </header>
     <div class="features">
       <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-download"/></svg></span>
+        <h3>A setup program for Windows</h3>
+        <p>Double-click <code>setup.exe</code> to install simpipe for yourself with no administrator rights, or for every user of the machine.</p>
+        <ul class="feature__list"><li>On your PATH and in the Start menu</li><li>Uninstall from Settings &rsaquo; Apps</li><li>Silent installs for labs, upgrades in place</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
+        <h3>Windows paths and graphics</h3>
+        <p>Bundled programs are found after every kind of install, with either path separator, and the desktop app falls back to another renderer when the first cannot start.</p>
+        <ul class="feature__list"><li>Guest file names Windows forbids are mapped, not lost</li><li>Python text files in UTF-8 on every system</li><li>An icon and version details in Explorer</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
+        <h3>Faster functional runs</h3>
+        <p><code>simpipe exec</code>, fast-forward and checkpoint creation take about 30% fewer host instructions on RISC-V and 17% fewer on x86-64.</p>
+        <ul class="feature__list"><li>A TLB fast path in guest memory</li><li>Untimed steps without micro-ops</li><li>Results bit-identical to 0.1.5</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+        <h3>MSHRs that hold their limit</h3>
+        <p>A miss waits for a free MSHR however many misses queue ahead of it, and large bursts resolve in a fraction of the time.</p>
+        <ul class="feature__list"><li>New <code>mshr_peak_live</code> and <code>mshr_overruns</code> statistics</li><li>A 4M-element GPU kernel: 688&nbsp;s down to 10&nbsp;s</li><li>Results change only where bursts overflowed</li></ul>
+      </article>
+      <article class="feature">
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
-        <h3>Work-group synchronization</h3>
-        <p>Fences, barriers and atomics take a memory scope and an ordering, so a kernel pays only for the visibility it asks for.</p>
-        <ul class="feature__list"><li>Scopes <code>.sg</code>, <code>.wg</code>, <code>.dev</code>, <code>.sys</code></li><li>WG reduce, scan and broadcast, and OpenCL <code>work_group_*</code></li><li><code>grid.sync</code> with cooperative launches</li></ul>
+        <h3>Reconvergence under ITS</h3>
+        <p>Independent thread scheduling yields only when lanes really spin, so divergent loops reconverge at their exit as under SIMT.</p>
+        <ul class="feature__list"><li>55% SIMD efficiency on a divergent loop, not 15%</li><li>Spin locks still hand over within two iterations</li><li>Younger kernels fill the CUs older ones leave free</li></ul>
       </article>
       <article class="feature">
-        <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span>
-        <h3>Barriers you can measure</h3>
-        <p>A timing model for barrier arrival and release, with the skew, the fence drain and the wait of every SG index.</p>
-        <ul class="feature__list"><li>A Work-group barriers card on the GPU dashboard</li><li>Deadlocks name the WG, the barrier and the SGs</li><li>A new lab on load imbalance in a WG</li></ul>
+        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+        <h3>Sturdier CPU and GPU runs</h3>
+        <p>In heterogeneous mode a kernel that faults fails its own stream, and the rest of the program carries on.</p>
+        <ul class="feature__list"><li>Launches that can never run return <code>-EINVAL</code></li><li>Static GPU energy counted once over busy time</li><li>Failed launches listed in the GPU report</li></ul>
       </article>
       <article class="feature">
-        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
-        <h3>OpenMP and POSIX threads</h3>
-        <p>Statically linked OpenMP programs run with GCC's and LLVM's runtimes, and timed waits and sleeps take simulated time.</p>
-        <ul class="feature__list"><li>Affinity honoured, compact or spread placement</li><li>Optional cost of system calls and context switches</li><li>A row of statistics for every thread</li></ul>
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+        <h3>More of OpenCL</h3>
+        <p>Sums of <code>int</code> values widened to <code>long</code> are exact at the edges, and many more built-ins compile.</p>
+        <ul class="feature__list"><li><code>add_sat</code>, <code>hadd</code>, <code>select</code>, <code>bitselect</code>, <code>ldexp</code></li><li>Saturating integer conversions</li><li>Switch statements that compile to lookup tables</li></ul>
       </article>
       <article class="feature">
-        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
-        <h3>SMT in the out-of-order core</h3>
-        <p>Up to eight hardware threads issue in the same cycles and share the issue queue, functional units and caches.</p>
-        <ul class="feature__list"><li>Each structure shared or partitioned</li><li>ICOUNT or round-robin fetch</li><li>Per-thread IPC, occupancy and top-down</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
-        <h3>Bigger chips</h3>
-        <p>A coherence directory of fixed size that evicts and back-invalidates, and memory controllers placed on the network.</p>
-        <ul class="feature__list"><li>Memory latency grows with hop distance</li><li>A report that stays short at 64 cores</li><li>Many-core runs up to 24% faster</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
-        <h3>The Cores tab</h3>
-        <p>Every core, hardware thread and software thread at a glance in CPU mode; every CU, WG and SG in GPU mode.</p>
-        <ul class="feature__list"><li>PCs, states, stalls and window occupancy, live</li><li>WGs gathering at their barriers</li><li>The same data from <code>--cores-report</code> and Python</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
-        <h3>A parallel benchmark suite</h3>
-        <p>Eight self-checking <code>par-*</code> programs for both ISAs, from a matrix multiply to a work queue.</p>
-        <ul class="feature__list"><li><code>run_suite.py</code> sweeps 1 to 16 cores</li><li>Speedup, efficiency and Amdahl fits in Python</li><li>Region-of-interest cycles for threaded runs</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
-        <h3>simpipe v1, now in Rust</h3>
-        <p><code>simpipe legacy</code> runs experiments written for the original Python model natively, with no Python installation.</p>
-        <ul class="feature__list"><li>The v1 parameter names, as they were</li><li>The original regression permutations, in parallel</li><li>The Python model lives on in <a href="https://github.com/leondavi/legacy_simpipe">legacy_simpipe</a></li></ul>
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+        <h3>Configurations checked up front</h3>
+        <p>DRAM timings that cannot fit a refresh interval, and sizes that would exhaust host memory, are errors before the run starts.</p>
+        <ul class="feature__list"><li>Long sleeps cost no host time</li><li>One per-PC profile entry across all cores</li><li>Overflow fixes in prefetchers and energy tables</li></ul>
       </article>
     </div>
-    <p class="section__foot">Still fresh from 0.1.4: multithreaded programs on coherent cores with an interconnect, programs that read simulated time, DRAM presets, checkpoints and SimPoint, the RISC-V vector extension, wrong-path execution, an energy model, and a GPU with FP16, a matrix unit, a roofline profile, L2 slices, streams and a CPU that drives it. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
+    <p class="section__foot">The desktop app also gains a 100 cycles/s speed and an orange reset button next to the speed picker. Still fresh from 0.1.5: OpenMP and POSIX threads with timed waits, SMT in the out-of-order core, a bounded coherence directory, GPU work-group synchronization with scopes, collectives and <code>grid.sync</code>, the Cores tab, the <code>par-*</code> suite and simpipe v1 in Rust. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
   </div>
 </section>
 
@@ -626,40 +626,40 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
         <h3 class="dl-heading">Python</h3>
         <div class="code">
           <div class="code__bar"><span class="code__lang">Python 3.9+ &middot; Linux, macOS, Windows</span><button class="copy-btn" type="button" aria-label="Copy the pip install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5</code></pre>
+<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6</code></pre>
         </div>
         <h3 class="dl-heading">Or download an installer</h3>
         <div class="dl-grid">
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe_0.1.5-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe_0.1.5-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.5-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe_0.1.6-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe_0.1.6-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.6-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
-            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.5-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.6-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
           </div>
           <div class="dl-card" data-os="windows">
             <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
             <p class="dl-card__note">Double-click the installer: it installs simpipe for you, with no administrator rights (or for all users), adds it to your PATH and the Start menu, and lists it in Settings &rsaquo; Apps for a clean uninstall. Or unzip the portable folder anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>. Neither is signed yet, so SmartScreen says &ldquo;Windows protected your PC&rdquo; the first time: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.5">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.6">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -688,7 +688,7 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5</code></pre>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -924,7 +924,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.6) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
     </div>
@@ -934,7 +934,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.5</span>},
+  version = {<span class="s">0.1.6</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
