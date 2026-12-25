@@ -36,5 +36,9 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+    # The toolchain pins in the CI workflow are the declared minimum Rust
+    # versions (1.87 and 1.96) and must not follow new releases.
+    ignore:
+      - dependency-name: "dtolnay/rust-toolchain"
     commit-message:
       prefix: "actions"
