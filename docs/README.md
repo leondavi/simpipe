@@ -16,9 +16,11 @@ docs/
                              screenshot tour + lightbox, video fallback, pipeline ribbon
   assets/img/favicon.svg     logo mark
   assets/screenshots/*.png   GUI screenshots used by the screenshot tour
-  assets/video/demo-poster.png   1600x900 poster for the demo video
-  assets/video/demo.mp4      demo video (H.264/AAC), added by the maintainer
-  assets/video/demo.webm     demo video (VP9/Opus), optional
+  assets/video/simpipe-film-*    the 90-second film: 1080p and 720p MP4, silent hero loop, posters
+  assets/video/demo-poster.{png,webp}   1600x900 poster for the app walkthrough (PNG: og:image of the guides)
+  assets/video/demo.mp4      app walkthrough video (H.264/AAC)
+  assets/video/demo.webm     app walkthrough video (VP9/Opus)
+  assets/video/architecture.*    the Architecture view video and its posters
   tools/poster.html          source of demo-poster.png
   tools/how_it_works.py      generates assets/figures/how-it-works-{light,dark}.svg (README figure)
   tools/logo.py              generates the logo, wordmarks, favicon and app icon (assets/img)
@@ -84,7 +86,31 @@ branch `master`, folder `/docs`.
 
 ## Updating assets
 
-### Demo video
+### The film
+
+The hero card and the player use files derived from the film's master (1920x1080,
+60 fps). The page fetches the film only when the player opens: the 1080p file on
+wide screens, the 720p file on narrow screens or with data saving on. Keep the
+1080p file under 40 MB.
+
+```bash
+M=simpipe-promo-90s-1080p.mp4; V=docs/assets/video
+X="-c:v libx264 -profile:v high -preset slower -x264-params aq-mode=3:aq-strength=0.9 -pix_fmt yuv420p"
+# 1080p30 and 720p30, two-pass (run each pair of lines in order)
+ffmpeg -y -i $M -map 0:v:0 -r 30 $X -level 4.2 -b:v 3050k -maxrate 6500k -bufsize 13000k -pass 1 -an -f mp4 /dev/null
+ffmpeg -y -i $M -map 0:v:0 -map 0:a:0 -r 30 $X -level 4.2 -b:v 3050k -maxrate 6500k -bufsize 13000k -pass 2 -c:a aac -b:a 160k -movflags +faststart $V/simpipe-film-1080p.mp4
+ffmpeg -y -i $M -map 0:v:0 -r 30 -vf scale=1280:720:flags=lanczos $X -level 4.0 -b:v 1050k -maxrate 2400k -bufsize 4800k -pass 1 -an -f mp4 /dev/null
+ffmpeg -y -i $M -map 0:v:0 -map 0:a:0 -r 30 -vf scale=1280:720:flags=lanczos $X -level 4.0 -b:v 1050k -maxrate 2400k -bufsize 4800k -pass 2 -c:a aac -b:a 128k -movflags +faststart $V/simpipe-film-720p.mp4
+# silent hero loop from the GPU scene (49.8-53.6 s), slowed to 0.8x, its end cross-faded into its start
+ffmpeg -y -ss 49.8 -t 3.8 -i $M -filter_complex "[0:v]setpts=(PTS-STARTPTS)/0.8,fps=30,scale=1280:720:flags=lanczos,split[x][y];[x]trim=start=0.6,setpts=PTS-STARTPTS[a];[y]trim=end=0.6,setpts=PTS-STARTPTS[b];[a][b]xfade=transition=fade:duration=0.6:offset=3.55,format=yuv420p[v]" -map "[v]" -an -c:v libx264 -preset veryslow -crf 27 -movflags +faststart $V/simpipe-film-preview.mp4
+# posters: the loop's first frame (WebP for the page, JPEG for og:image)
+ffmpeg -y -ss 50.28 -i $M -frames:v 1 -vf scale=1600:900:flags=lanczos -c:v libwebp -quality 78 $V/simpipe-film-poster.webp
+ffmpeg -y -ss 50.28 -i $M -frames:v 1 -vf scale=1200:675:flags=lanczos -q:v 6 $V/simpipe-film-poster.jpg
+```
+
+If the film is re-cut, check that 49.8-53.6 s is still a caption-free shot of the GPU.
+
+### App walkthrough video
 
 Put the recording at `assets/video/demo.mp4` (H.264, 1600x900 or 1920x1080) and,
 optionally, `assets/video/demo.webm`. No HTML change is needed. Until the files
@@ -97,7 +123,9 @@ ffmpeg -i demo-master.mov -c:v libvpx-vp9 -crf 34 -b:v 0 -row-mt 1 -c:a libopus 
 ```
 
 If you only ship the MP4, you may delete the WebM `<source>` line in
-`index.html` to save one failed request.
+`index.html` to save one failed request. The page shows the WebP posters
+(`cwebp -q 80 -m 6 demo-poster.png -o demo-poster.webp`); the PNG stays as the
+guides' share image.
 
 ### Poster
 

@@ -352,10 +352,104 @@
     if (video.networkState === 3 /* NETWORK_NO_SOURCE */) markMissing();
   }
 
+  /* ---------------------------------------------------------------- the film: hero card + player */
+  // The hero card plays a short silent loop once the page has loaded and the card is on
+  // screen. Clicking it (or any [data-film-open] link) opens the film in a modal player;
+  // the film itself is fetched only then. Without JavaScript the links lead to the MP4.
+  function initFilm() {
+    var dlg = document.getElementById("film-player");
+    var card = document.querySelector(".film__card");
+    var loop = document.querySelector(".film__loop");
+    var isOpen = false;
+    var loopWanted = false;
+
+    function playLoop() {
+      if (!loop || !loopWanted || isOpen) return;
+      var p = loop.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+    (function initLoop() {
+      var conn = navigator.connection;
+      if (!loop || !card || reduceMotion.matches || (conn && conn.saveData) || !("IntersectionObserver" in window)) return;
+      loop.muted = true;
+      loop.addEventListener("playing", function () { loop.classList.add("is-playing"); });
+      var started = false;
+      function watch() {
+        new IntersectionObserver(function (entries) {
+          loopWanted = entries[0].isIntersecting;
+          if (loopWanted && !started) {
+            started = true;
+            loop.preload = "auto";
+            loop.src = loop.getAttribute("data-src");
+          }
+          if (loopWanted) playLoop(); else if (started) loop.pause();
+        }, { threshold: 0.15 }).observe(card);
+      }
+      if (document.readyState === "complete") watch();
+      else window.addEventListener("load", watch);
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden) loop.pause(); else playLoop();
+      });
+    })();
+
+    if (!dlg || typeof dlg.showModal !== "function") return;
+    var video = dlg.querySelector(".player__video");
+    var closeBtn = dlg.querySelector(".player__close");
+    var opener = null;
+
+    function source() {
+      var conn = navigator.connection;
+      var slow = conn && (conn.saveData || /(^|-)2g$/.test(conn.effectiveType || ""));
+      var narrow = window.matchMedia("(max-width: 900px)").matches;
+      return video.getAttribute(narrow || slow ? "data-src-sd" : "data-src-hd");
+    }
+    function open(e) {
+      if (e) e.preventDefault();
+      if (isOpen) return;
+      opener = document.activeElement;
+      if (!video.getAttribute("src")) { video.preload = "auto"; video.src = source(); }
+      isOpen = true;
+      if (loop) loop.pause();
+      dlg.showModal();
+      document.body.style.overflow = "hidden";
+      closeBtn.focus();
+      try { video.currentTime = 0; } catch (err) {}
+      video.muted = false;
+      var p = video.play();
+      if (p && p.catch) p.catch(function () {});
+    }
+    function close() { if (dlg.open) dlg.close(); }
+    dlg.addEventListener("close", function () {
+      isOpen = false;
+      video.pause();
+      document.body.style.overflow = "";
+      if (opener && opener.focus) { try { opener.focus({ preventScroll: true }); } catch (err) { opener.focus(); } }
+      playLoop();
+    });
+    closeBtn.addEventListener("click", close);
+    // A click on the dimmed backdrop (outside the video and its caption) closes the player.
+    dlg.addEventListener("click", function (e) {
+      if (e.target === dlg || e.target.classList.contains("player__inner")) close();
+    });
+    // Keep keyboard focus inside the player.
+    dlg.addEventListener("keydown", function (e) {
+      if (e.key !== "Tab") return;
+      var items = [closeBtn, video];
+      var i = items.indexOf(document.activeElement);
+      if (e.shiftKey && i <= 0) { e.preventDefault(); items[items.length - 1].focus(); }
+      else if (!e.shiftKey && (i === items.length - 1 || i === -1)) { e.preventDefault(); items[0].focus(); }
+    });
+    document.querySelectorAll("[data-film-open]").forEach(function (a) { a.addEventListener("click", open); });
+    // Pause the other videos on the page while the film plays.
+    video.addEventListener("play", function () {
+      document.querySelectorAll("video").forEach(function (v) { if (v !== video && v !== loop && !v.paused) v.pause(); });
+    });
+  }
+
   /* ---------------------------------------------------------------- reveal on scroll */
   function initReveal() {
     if (reduceMotion.matches || !("IntersectionObserver" in window)) return;
-    var els = document.querySelectorAll(".section__head, .feature, .level, .teach__card, .limits li, .next__card, .table-wrap, .arch, .tour, .tabs, .cite > *, .video");
+    var els = document.querySelectorAll(".section__head, .feature, .level, .teach__card, .limits li, .next__card, .table-wrap, .arch, .tour, .tabs, .cite > *, .video, .term");
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (en) {
         if (en.isIntersecting) { en.target.classList.add("is-visible"); io.unobserve(en.target); }
@@ -377,6 +471,7 @@
     initTabs();
     initTour();
     initVideo();
+    initFilm();
     initReveal();
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
