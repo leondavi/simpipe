@@ -132,7 +132,7 @@ The RISC-V frontend implements RV64GC (IMAFDC, with Zicsr, Zifencei and the `cyc
 | Zihintpause | `pause` |
 | Zcb | Compressed byte and halfword loads and stores, `c.zext.*`, `c.sext.*`, `c.not`, `c.mul` (decoded and disassembled; the built-in assembler emits only 32-bit encodings, so write compressed instructions with `.half`) |
 
-Programs see exactly this set: the `AT_HWCAP` auxiliary vector entry reports IMAFDCV (as Linux does), and the `riscv_hwprobe` system call (258) reports the rest, so C libraries that choose routines at load time pick the right ones.
+Programs see exactly this set: the `AT_HWCAP` auxiliary vector entry reports IMAFDCV (as Linux does), and the `riscv_hwprobe` system call (258) reports the rest, so C libraries that choose routines at load time pick the right ones. As on Linux, a pair array that overflows or leaves mapped memory returns `EFAULT`, and `cpusetsize` is cut to the kernel's CPU-mask size (64 bytes).
 
 Programs run in user mode, as under Linux. They may read the user counters `cycle`, `time` and `instret` (and `fflags`, `frm`, `fcsr` and the vector CSRs). Machine-mode CSRs such as `misa`, `mhartid`, `mcycle` and `minstret` raise an illegal-instruction error; `getcpu` (`sched_getcpu()`) gives the hardware thread a program runs on. LR, SC and AMO instructions need a naturally aligned address: a misaligned one stops the run with a misaligned-atomic error, where Linux would send SIGBUS.
 
