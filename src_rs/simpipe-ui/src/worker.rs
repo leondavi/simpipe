@@ -1525,8 +1525,13 @@ mod tests {
         while Instant::now() < deadline {
             match h.rx.recv_timeout(Duration::from_millis(300)) {
                 Ok(Event::GpuSnapshot) => {
+                    // What the app shows: it accepts only the current launch's
+                    // snapshots (`gpu_event_current`); a late one from the
+                    // abandoned launch may still arrive and is ignored there.
                     if let Some(s) = h.gpu_snapshots.take() {
-                        latest = Some(s.epoch);
+                        if crate::app::gpu_event_current(true, 2, s.epoch) {
+                            latest = Some(s.epoch);
+                        }
                     }
                 }
                 Ok(Event::GpuDone(e, _)) | Ok(Event::GpuError(e, _)) => assert_eq!(e, 1, "only launch 1 can end"),
