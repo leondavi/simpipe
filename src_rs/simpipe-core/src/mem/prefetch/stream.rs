@@ -109,7 +109,7 @@ impl PrefetchPolicy for Stream {
             if (next - line) * dir > distance || next < 0 {
                 break;
             }
-            out.push(next as u64 * a.line_bytes as u64);
+            out.push((next as u64).wrapping_mul(a.line_bytes as u64));
             t.front = next;
         }
     }

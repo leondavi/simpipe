@@ -1295,6 +1295,73 @@ fn hwprobe_reports_the_implemented_extensions() {
     assert_eq!(fe.x[10] as i64, -22); // bad flags
 }
 
+/// A pair count or CPU-set size from a guest register is bounded by the
+/// memory it describes: one that overflows or leaves mapped memory is
+/// EFAULT at once (it used to loop for up to 2^64 iterations inside one
+/// instruction, and `pairs + 8` overflowed), as Linux faults on it.
+#[test]
+fn hwprobe_rejects_counts_beyond_mapped_memory() {
+    const EFAULT: u64 = (-14i64) as u64;
+    const EINVAL: u64 = (-22i64) as u64;
+    let call = |a0: &str, a1: &str, a2: &str, a3: &str, a4: &str| {
+        format!("li a0, {a0}\nli a1, {a1}\nli a2, {a2}\nli a3, {a3}\nli a4, {a4}\nli a7, 258\necall\n")
+    };
+    let cases = [
+        // pair_count = 2^63: 16 x count overflows.
+        (call("0x10000", "-9223372036854775808", "0", "0", "0"), EFAULT),
+        (call("0x10000", "-9223372036854775808", "8", "0x10000", "1"), EFAULT),
+        // The pairs wrap around the address space (`p + 8` overflowed).
+        (call("-16322642466", "-166537504765", "0", "0", "0"), EFAULT),
+        (call("-8", "1", "0", "0", "0"), EFAULT),
+        // Beyond the user address space.
+        (call("0x7ffffffffff8", "1", "0", "0", "0"), EFAULT),
+        // 2^24 pairs at the 8 KiB buffer: they leave the data segment.
+        ("la a0, buf\n".to_string() + &call("0", "0x1000000", "0", "0", "0")[8..], EFAULT),
+        // WHICH_CPUS: a CPU set of 2^63 bytes at -1 is cut to the kernel's
+        // mask size, which still wraps; size 0 or a null set is EINVAL.
+        (call("0", "0", "-27059349434", "-1", "1"), EFAULT),
+        (call("0", "0", "0", "0x10000", "1"), EINVAL),
+        (call("0", "0", "8", "0", "1"), EINVAL),
+    ];
+    for (body, want) in cases {
+        let mut fe = run_ok(128, &body, |_, _| {});
+        assert_eq!(fe.x[10], want, "{body}");
+        assert!(fe.mem.take_fault().is_none(), "{body}");
+    }
+}
+
+/// A large pair array in mapped memory is served whole, in time
+/// proportional to the pages it uses: unused pages read as zero pairs,
+/// which stay zero and qualify the CPU.
+#[test]
+fn hwprobe_serves_a_large_sparse_pair_array() {
+    // 64 MiB of anonymous memory, 4M pairs: pair 0 asks for IMA_EXT_0, the
+    // last one for an unknown key.
+    let setup = "li a0, 0\nli a1, 0x4000000\nli a2, 3\nli a3, 0x22\nli a4, -1\nli a5, 0\nli a7, 222\necall\n\
+                 mv s2, a0\nli t0, 4\nsd t0, 0(s2)\nli t1, 0x3fffff0\nadd t2, s2, t1\nli t0, 999\nsd t0, 0(t2)\n";
+    let probe = "mv a0, s2\nli a1, 0x400000\nli a2, 0\nli a3, 0\nli a4, 0\nli a7, 258\necall\nmv s1, a0\n";
+    let mut fe = run_ok(128, &format!("{setup}{probe}"), |_, _| {});
+    let r = fe.x[18];
+    assert_eq!(fe.x[9], 0);
+    assert_eq!(get(&mut fe, r, 2, 64), [4, hwprobe::IMA_EXT_0]);
+    assert_eq!(get(&mut fe, r + 0x3fffff0, 2, 64), [u64::MAX, 0]);
+    assert_eq!(get(&mut fe, r + 0x2000000, 2, 64), [0, 0]);
+    assert!(fe.mem.num_pages() < 64, "{} pages", fe.mem.num_pages());
+    // WHICH_CPUS over the same array: a requirement deep inside it that the
+    // hart does not meet clears the CPU set; met, it leaves it.
+    for (want, cpus) in [(0, 0xff), (5, 0)] {
+        let which = format!(
+            "li t1, 0x2000000\nadd t2, s2, t1\nli t0, {want}\nsd t0, 8(t2)\nli t0, 0x3fffff0\nadd t0, s2, t0\nsd x0, 0(t0)\n\
+             la s3, buf\nli t0, 0xff\nsb t0, 0(s3)\nmv a0, s2\nli a1, 0x400000\nli a2, 8\nmv a3, s3\nli a4, 1\nli a7, 258\n\
+             ecall\nmv s1, a0\n"
+        );
+        let mut fe = run_ok(128, &format!("{setup}{which}"), |_, _| {});
+        let b = fe.x[19];
+        assert_eq!(fe.x[9], 0, "want {want}");
+        assert_eq!(fe.mem.read_u8(b), cpus, "want {want}");
+    }
+}
+
 #[test]
 fn masked_store_may_store_v0() {
     // Only a masked instruction's destination may not overlap v0 (RVV 5.3):

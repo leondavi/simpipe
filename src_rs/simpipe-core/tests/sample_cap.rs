@@ -108,6 +108,22 @@ fn an_odd_cap_keeps_at_most_that_many_samples() {
     assert!(s.windows(2).all(|w| w[1].cycle > w[0].cycle && w[1].insts >= w[0].insts));
 }
 
+/// An odd cap merges like the even number below it: the samples stay
+/// evenly spaced (a merge of an odd count used to leave the last sample
+/// on its own, half as wide as the others, and shift every boundary
+/// after it), and equal those of a run at the final interval.
+#[test]
+fn an_odd_cap_keeps_the_series_regular() {
+    for (odd, even) in [(9, 8), (17, 16), (3, 2)] {
+        let (s, every, _) = run(cfg(40, odd), 1 << 20);
+        assert_eq!(run(cfg(40, even), 1 << 20), run(cfg(40, odd), 1 << 20), "cap {odd}");
+        assert!(s.windows(2).all(|w| w[1].cycle - w[0].cycle == every), "cap {odd}: {s:?}");
+        assert_eq!(s[0].cycle, every, "cap {odd}");
+        let (coarse, _, _) = run(cfg(every, 0), 1 << 20);
+        assert_eq!(s, coarse, "cap {odd}");
+    }
+}
+
 #[test]
 fn the_default_cap_and_validation() {
     let c = SimConfig::default();
@@ -121,6 +137,10 @@ fn the_default_cap_and_validation() {
     assert!(bad.validate().unwrap_err().to_string().contains("sim.max_samples"));
     bad.sim.max_samples = 2;
     bad.validate().unwrap();
+    bad.sim.max_samples = config::MAX_SAMPLES;
+    bad.validate().unwrap();
+    bad.sim.max_samples = config::MAX_SAMPLES + 1;
+    assert!(bad.validate().unwrap_err().to_string().contains("sim.max_samples must be <= 1048576"));
     let mut set = config::preset("ooo-small").unwrap();
     set.set("sim.max_samples", "128").unwrap();
     assert_eq!(set.sim.max_samples, 128);

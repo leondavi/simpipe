@@ -221,7 +221,7 @@ fn run_point(
     }
     let r = cfg.set(path, value).map_err(|e| e.to_string()).and_then(|_| source.build(cfg)).and_then(|mut sim| {
         // In steps, so that a cancel stops the run soon.
-        while sim.step(1 << 18).map_err(|e| e.to_string())? {
+        while sim.run_step().map_err(|e| e.to_string())? {
             if cancel.load(Ordering::Relaxed) {
                 return Err(String::new());
             }

@@ -347,6 +347,41 @@ impl GuestMemory {
         true
     }
 
+    /// Every byte of `[addr, addr + len)` lies in a mapped region or an
+    /// allocated page, whether or not strict mode is on (a system call that
+    /// loops over a guest-sized buffer checks this first). Steps over whole
+    /// regions, so a huge range costs at most one step per allocated page
+    /// outside the regions.
+    pub fn range_mapped(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        let mut a = addr;
+        while a < end {
+            if let Some((_, &e)) = self.regions.range(..=a).next_back().filter(|(_, &e)| a < e) {
+                a = e;
+            } else if self.is_mapped(a) {
+                match ((a >> PAGE_BITS) + 1).checked_mul(PAGE_SIZE as u64) {
+                    Some(next) => a = next,
+                    None => break,
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Page numbers of the allocated pages overlapping `[addr, addr + len)`,
+    /// in increasing order. Every other byte of the range reads as zero.
+    pub fn allocated_pages(&self, addr: u64, len: u64) -> Vec<u64> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let (lo, hi) = (addr >> PAGE_BITS, addr.saturating_add(len - 1) >> PAGE_BITS);
+        let mut v: Vec<u64> = self.pages.keys().copied().filter(|p| (lo..=hi).contains(p)).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// `addr` lies in a mapped region.
     pub fn in_region(&self, addr: u64) -> bool {
         self.regions.range(..=addr).next_back().is_some_and(|(_, &e)| addr < e)

@@ -340,7 +340,14 @@ mod tests {
             let c = DramConfig::preset_named(n).unwrap();
             assert_eq!(c.preset, n);
             let mut errs = Vec::new();
-            crate::config::check_dram("mem.dram", &c, &mut errs);
+            // Lines of 64 to 256 bytes (CPU and GPU caches), in DRAM cycles
+            // and at every CPU and GPU clock in use.
+            for line in [64, 128, 256] {
+                crate::config::check_dram("mem.dram", &c, line, &mut errs);
+                for ghz in [1.0, 1.4, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
+                    crate::config::check_dram_clock("mem.dram", &c, line, "freq_ghz", ghz, &mut errs);
+                }
+            }
             assert!(errs.is_empty(), "{n}: {errs:?}");
             if n != "custom" {
                 // One burst moves at least 32 bytes in t_ccd clocks: the bus
