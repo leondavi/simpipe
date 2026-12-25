@@ -398,7 +398,7 @@ The arrival skew, `executed` and `by_id` cover named barriers only; WG collectiv
 
 ## Per-instruction profile
 
-With `sim.profile = true` (the CLI's `--profile N`, the GUI's Code tab) the statistics include `profile`: one entry per instruction address that executed. The CLI prints the hottest ones, ranked by any column with `--profile-sort`; Python returns them with `st.profile_table(sort, n)`.
+With `sim.profile = true` (the CLI's `--profile N`, the GUI's Code tab) the statistics include `profile`: one entry per instruction address that executed. With several cores the entries of the cores are merged by address: the counters are summed and `avg_load_latency` is the mean over all the loads. The CLI prints the hottest ones, ranked by any column with `--profile-sort`; Python returns them with `st.profile_table(sort, n)`.
 
 | Field | Meaning |
 |---|---|

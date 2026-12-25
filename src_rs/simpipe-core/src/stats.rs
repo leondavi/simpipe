@@ -175,6 +175,40 @@ impl PcProfile {
         });
         Ok(())
     }
+
+    /// One entry per PC from the entries of several cores (threads of one
+    /// program run the same code on different cores): the counters add up
+    /// and `avg_load_latency` is the mean over all the loads. The result is
+    /// in PC order.
+    pub fn merge_by_pc(entries: Vec<PcProfile>) -> Vec<PcProfile> {
+        let mut by_pc: BTreeMap<Addr, PcProfile> = BTreeMap::new();
+        for e in entries {
+            let Some(m) = by_pc.get_mut(&e.pc) else {
+                by_pc.insert(e.pc, e);
+                continue;
+            };
+            let loads = m.loads + e.loads;
+            if loads > 0 {
+                m.avg_load_latency =
+                    (m.avg_load_latency * m.loads as f64 + e.avg_load_latency * e.loads as f64) / loads as f64;
+            }
+            m.loads = loads;
+            m.count += e.count;
+            m.stall_cycles += e.stall_cycles;
+            m.l1d_misses += e.l1d_misses;
+            m.l2_misses += e.l2_misses;
+            m.l3_misses += e.l3_misses;
+            m.mispredicts += e.mispredicts;
+            m.stall_l1 += e.stall_l1;
+            m.stall_l2 += e.stall_l2;
+            m.stall_l3 += e.stall_l3;
+            m.stall_dram += e.stall_dram;
+            m.stall_store += e.stall_store;
+            m.stall_core += e.stall_core;
+            m.bad_spec_cycles += e.bad_spec_cycles;
+        }
+        by_pc.into_values().collect()
+    }
 }
 
 /// Wrong-path execution counters (`ooo.wrong_path = true`).

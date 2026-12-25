@@ -336,6 +336,10 @@ const NONE: Cycle = Cycle::MAX;
 const BUS_SCALE: u32 = 16;
 /// Row epochs remembered per bank (older ones can no longer be joined).
 const MAX_EPOCHS: usize = 16;
+/// Refresh intervals an activate may be pushed across before the
+/// controller stops avoiding refreshes (only timings that no validated
+/// configuration has get there).
+const MAX_REFRESH_WINDOWS: u32 = 1024;
 
 /// One activation of a row in a bank.
 #[derive(Clone, Copy, Debug)]
@@ -1038,12 +1042,21 @@ impl Dram {
         };
         let mut refreshed = false;
         let g = self.group(b);
+        let mut windows = 0;
         let (act, c, turned) = loop {
             let (act, r) = self.act_slot(ch, g, ready);
             refreshed |= r;
             let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, len, xfer);
             let limit = self.refresh_limit(ch, act);
             if (c + len).max(tm.pre_after(c, write, xfer)) <= limit {
+                break (act, c, turned);
+            }
+            // A validated configuration fits a row cycle in every refresh
+            // interval (`config::dram_row_cycle`); timings that do not
+            // would retry forever: give up on the refresh instead.
+            windows += 1;
+            if windows >= MAX_REFRESH_WINDOWS {
+                debug_assert!(false, "no refresh window fits the row cycle: t_refi is too short for the timings");
                 break (act, c, turned);
             }
             // The column would run into the next refresh.
@@ -1427,6 +1440,78 @@ mod tests {
 
     fn burst(cfg: &DramConfig) -> u64 {
         (64.0 / cfg.bytes_per_cycle).ceil() as u64
+    }
+
+    /// Timings whose row cycle (activate, column, the wait before the
+    /// precharge, precharge) does not fit between two refreshes are
+    /// rejected: the controller could never place the access.
+    #[test]
+    fn row_cycles_longer_than_a_refresh_interval_are_rejected() {
+        let check = |f: &dyn Fn(&mut DramConfig)| {
+            let mut c = DramConfig::default();
+            f(&mut c);
+            let mut errs = Vec::new();
+            crate::config::check_dram("mem.dram", &c, 64, &mut errs);
+            crate::config::check_dram_clock("mem.dram", &c, 64, "freq_ghz", 3.0, &mut errs);
+            errs
+        };
+        assert!(check(&|_| {}).is_empty());
+        // t_refi = 23400, t_rfc = 1050: a column slot or precharge wait of
+        // 20000 fits, 30000 does not (reads: tCCD, tRTP; writes: CWL, tWR).
+        let long: [fn(&mut DramConfig); 4] = [
+            |c: &mut DramConfig| c.t_ccd = 30_000,
+            |c: &mut DramConfig| c.t_rtp = 30_000,
+            |c: &mut DramConfig| c.t_wr = 30_000,
+            |c: &mut DramConfig| c.t_cwl = 30_000,
+        ];
+        for set in long {
+            let errs = check(&set);
+            assert_eq!(errs.len(), 1, "{errs:?}");
+            assert!(errs[0].contains("mem.dram.t_refi must be 0 (no refresh) or longer"), "{errs:?}");
+        }
+        let fits: [fn(&mut DramConfig); 5] = [
+            |c: &mut DramConfig| c.t_ccd = 20_000,
+            |c: &mut DramConfig| c.t_rtp = 20_000,
+            |c: &mut DramConfig| c.t_wr = 20_000,
+            |c: &mut DramConfig| c.t_cwl = 20_000,
+            |c: &mut DramConfig| c.t_refi = 0,
+        ];
+        for set in fits {
+            assert!(check(&set).is_empty());
+        }
+        // Without refresh the same timings are fine.
+        assert!(check(&|c| (c.t_ccd, c.t_refi) = (30_000, 0)).is_empty());
+        // The boundary: t_refi must exceed the row cycle.
+        let c = DramConfig { t_ccd: 20_000, ..DramConfig::default() };
+        let (row, burst) = crate::config::dram_row_cycle(&c, 64);
+        assert_eq!(burst, 8);
+        assert_eq!(row, 1050 + 42 + 20_000 + (30 + 8 + 45) + 42);
+        assert!(!check(&|x| (x.t_ccd, x.t_refi) = (20_000, row as u32)).is_empty());
+        assert!(check(&|x| (x.t_ccd, x.t_refi) = (20_000, row as u32 + 1)).is_empty());
+        // Rounding to a slower core clock is checked too.
+        let errs = {
+            let c = DramConfig { t_ccd: 20_000, t_refi: row as u32 + 1, ..DramConfig::default() };
+            let mut errs = Vec::new();
+            crate::config::check_dram_clock("mem.dram", &c, 64, "freq_ghz", 0.1, &mut errs);
+            errs
+        };
+        assert!(errs.iter().any(|e| e.contains("refresh interval")), "{errs:?}");
+    }
+
+    /// An unvalidated configuration whose row cycle cannot fit a refresh
+    /// interval still completes the access (the refresh is ignored after
+    /// a bounded number of retries) instead of looping forever; debug
+    /// builds flag it.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "no refresh window fits"))]
+    fn an_impossible_refresh_window_does_not_hang() {
+        for write in [false, true] {
+            let cfg = DramConfig { t_ccd: 30_000, t_wr: 30_000, ..DramConfig::default() };
+            let mut d = Dram::new(cfg);
+            let done = d.access(0, 64, write, 0);
+            assert!(done < 1 << 40);
+            d.access(1 << 20, 64, false, 10);
+        }
     }
 
     /// Addresses of `n` different rows in the bank of address 0.
