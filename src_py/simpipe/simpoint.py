@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
 from . import _core
+from ._text import read_text, write_text
 from .config import Config
 from .sim import Program, ProgramLike, _cfg, _io_kwargs
 
@@ -92,7 +93,7 @@ def bbv(
         kw["max_insts"] = int(max_insts)
     text, _insts, _intervals, _blocks = _core.bbv(int(interval), args=list(args) or None, **_io_kwargs(stdin, env, files), **kw)
     if out is not None:
-        Path(out).write_text(text)
+        write_text(out, text)
     return text
 
 
@@ -100,7 +101,7 @@ def _text(v: Union[str, Path]) -> str:
     """File contents if ``v`` names an existing file, else ``v`` itself."""
     p = Path(v)
     if "\n" not in str(v) and p.exists():
-        return p.read_text()
+        return read_text(p)
     return str(v)
 
 

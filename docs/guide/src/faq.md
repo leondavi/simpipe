@@ -299,6 +299,63 @@ simpipe: config error: a cooperative launch needs every WG resident at once, but
 
 See [Synchronizing the whole grid](gpu-simt.html#synchronizing-the-whole-grid).
 
+## Windows
+
+### `simpipe` is not recognized as a command
+
+The installer adds its folder to your user PATH, but terminals that were already open keep their old PATH. Open a new terminal, or check where Windows looks with `Get-Command simpipe` (PowerShell) or `where simpipe` (cmd.exe). If you unzipped the release archive yourself, either add its folder to PATH (Settings › System › About › Advanced system settings › Environment Variables) or run `.\simpipe.exe` from that folder. The bundled programs are found from wherever `simpipe.exe` lives, so `simpipe run coremark` works in any directory.
+
+### How do I get tab completion in PowerShell?
+
+Add one line to your PowerShell profile (`notepad $PROFILE`, creating the file if asked):
+
+```powershell
+simpipe completions powershell | Out-String | Invoke-Expression
+```
+
+New PowerShell windows then complete subcommands, options and preset names with Tab. There is no `man` on Windows; `simpipe help run` (or `simpipe run --help`) shows the same text as the manual page.
+
+### Do paths with backslashes, spaces or accented letters work?
+
+Yes. Both `\` and `/` work as separators, also for bundled programs (`simpipe run x86\coremark`), and paths may contain spaces and any letters, as in `C:\Users\José Müller\Documents`; quote such paths in the shell as usual. Configuration files, assembly, kernels and traces may have Windows (CR LF) or Unix line endings. The files simpipe writes (JSON results, configurations, Kanata logs) use Unix line endings on every system, so they compare equal across machines.
+
+### Some files from `--out-dir` have odd names
+
+The simulated program runs in a Linux environment, where a file can be called `CON`, `a:b` or `notes.`. Windows does not allow those names, so `--out-dir` writes them under valid ones: the forbidden characters `<>:"\|?*` and a trailing dot or space become `%XX` codes (`a:b` becomes `a%3Ab`), and a reserved device name gets an underscore (`CON` becomes `CON_`, `nul.txt` becomes `nul_.txt`). Two names that differ only in case, such as `Data.txt` and `data.txt`, would overwrite each other on Windows (and on a default macOS disk), so the second one is written as `data~2.txt`. simpipe prints a note for every renamed file, and the Python package raises a `UserWarning`. Nothing changes inside the simulation: the program sees its own names.
+
+### The desktop app shows a blank window or says it could not start its graphics
+
+The app draws with Direct3D 12 by default, or Vulkan or OpenGL when Direct3D is missing. Without a working graphics driver (some virtual machines, remote desktops, old GPUs), it uses Windows' built-in software renderer, and if none of these can start, it tries again with its separate OpenGL renderer. You can choose yourself with environment variables, set in PowerShell before starting `simpipe-ui`:
+
+| Variable | Effect |
+|---|---|
+| `$env:SIMPIPE_UI_SOFTWARE = "1"` | Draw in software (Windows' Basic Render Driver; llvmpipe or lavapipe on Linux), even when a GPU is present |
+| `$env:SIMPIPE_UI_RENDERER = "glow"` | Use the OpenGL renderer only; `wgpu` uses the default renderer only |
+| `$env:WGPU_BACKEND = "vulkan"` | The graphics API of the default renderer: `dx12`, `vulkan` or `gl` (`metal` on macOS) |
+| `$env:WGPU_POWER_PREF = "high"` | On a laptop with two GPUs, prefer the discrete one (`low` for the integrated one) |
+
+The app follows the scale of the monitor it is on, also when you drag it to a monitor with another scale; the interface scale in **Settings** comes on top. The command line tool needs no graphics at all.
+
+### Characters look wrong when I pipe simpipe's output in PowerShell
+
+simpipe writes UTF-8. In a console window everything shows correctly, but when PowerShell captures the output of a program (a pipe, `Select-String`, a variable) it decodes it with the console's legacy code page. Run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first (or add it to your profile), or turn on **Beta: Use Unicode UTF-8 for worldwide language support** in Windows' region settings. simpipe's own reports are plain ASCII; this matters for programs that print accented letters.
+
+### Does Ctrl-C work?
+
+Yes. Ctrl-C stops `simpipe` at once in cmd.exe, PowerShell and Windows Terminal, and in the Python package it raises `KeyboardInterrupt` between steps of a run. Parallel sweeps in Python use threads, not processes, so they need no `if __name__ == "__main__":` guard; your own `multiprocessing` code can send configurations and statistics to worker processes, because both pickle.
+
+### How do I build simpipe on Windows?
+
+Install Rust with [rustup](https://rustup.rs), choosing the default MSVC toolchain; its installer offers the Visual Studio Build Tools (the "Desktop development with C++" workload) if they are missing. Then, in a new terminal:
+
+```powershell
+git clone https://github.com/leondavi/simpipe
+cd simpipe
+cargo build --release -p simpipe-cli -p simpipe-ui   # target\release\simpipe.exe and simpipe-ui.exe
+```
+
+For the Python package, install Python 3.9 or newer from python.org or the Microsoft Store, then `py -m venv .venv`, `.venv\Scripts\Activate.ps1`, `pip install maturin` and `maturin develop`. Nothing else is needed: no MSYS2, no extra C libraries. If Git converts line endings on checkout (the default of Git for Windows), simpipe still reads every file, but the test suite expects the files exactly as committed, so contributors should set `git config --global core.autocrlf false` before cloning. [CONTRIBUTING.md](https://github.com/leondavi/simpipe/blob/master/CONTRIBUTING.md#building-on-windows) has the details.
+
 ## Everything else
 
 ### Which platforms are supported?

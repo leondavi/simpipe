@@ -25,6 +25,7 @@ pub mod gpu;
 pub mod guest_time;
 pub mod guestfs;
 pub mod hetero;
+pub mod hostpath;
 pub mod isa;
 pub mod legacy;
 pub mod loader;

@@ -94,7 +94,7 @@ cargo run --release -p simpipe-ui          # the desktop app
 pip install maturin && maturin develop     # the Python package, into the active environment
 ```
 
-On Linux, building the desktop app also needs the keyboard library headers, for example `sudo apt-get install -y libxkbcommon-dev` on Debian or Ubuntu. From a checkout, the examples on these pages work with paths such as `examples/bin/riscv/coremark` as well as by name.
+On Linux, building the desktop app also needs the keyboard library headers, for example `sudo apt-get install -y libxkbcommon-dev` on Debian or Ubuntu. On Windows, rustup's default MSVC toolchain with the Visual Studio Build Tools is all you need (see [building on Windows](faq.html#how-do-i-build-simpipe-on-windows)). From a checkout, the examples on these pages work with paths such as `examples/bin/riscv/coremark` as well as by name.
 
 ## 2. Meet the bundled programs
 
@@ -239,14 +239,14 @@ The work is split evenly (load imbalance 1.01), and the main thread, 1000, spend
 ## 6. Open the GUI
 
 ```shell
-simpipe-ui            # Linux; on macOS: open -a simpipe, or simpipe in Applications
+simpipe-ui            # Linux and Windows; on macOS: open -a simpipe, or simpipe in Applications
 ```
 
 The welcome screen lists built-in demos and the bundled benchmarks. Click a card: the program loads and runs at a speed you can follow, and every view fills in live. Open the **Pipeline** tab to watch each instruction move through the stages, or the **Cores** tab to see every core and thread at once. The [GUI tour](gui.html) explains every view.
 
 <figure class="shot"><a href="../assets/screenshots/00-home.png"><img src="../assets/screenshots/00-home.png" width="1600" height="900" loading="lazy" alt="The simpipe welcome screen with built-in demo cards and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks"></a><figcaption>The welcome screen. Click any card to load and run it.</figcaption></figure>
 
-On Linux you can also open a file directly: `simpipe-ui hello.s`.
+On Windows the app is also in the Start menu. On Linux and Windows you can open a file directly: `simpipe-ui hello.s`.
 
 ## 7. Your first Python script
 
@@ -269,6 +269,18 @@ ooo-large       IPC 1.98  cycles 20217
 ```
 
 Half of `dep_chain.s` is one long chain of dependent adds that no machine can speed up; the other half has eight independent chains that a wider out-of-order core can overlap. The [Python guide](python.html) covers configurations, sweeps and statistics in depth.
+
+## Using simpipe on Windows
+
+Everything on this page works the same in PowerShell, cmd.exe and Windows Terminal. A few things are worth knowing:
+
+- **Installing.** The PowerShell line in step 1 installs into `%LOCALAPPDATA%\simpipe` without administrator rights; the release page also has a Windows installer (`.msi`) and a `.zip` to unpack anywhere. If SmartScreen stops a downloaded file, click **More info**, then **Run anyway**. Open a new terminal afterwards so that it sees the updated PATH.
+- **Paths.** Both `\` and `/` work, also for bundled programs (`simpipe run x86\coremark`), and folders with spaces or accented letters are fine. Input files may have Windows line endings; output files always use Unix ones.
+- **Tab completion.** Add `simpipe completions powershell | Out-String | Invoke-Expression` to your profile (`notepad $PROFILE`). `simpipe help run` stands in for the manual page.
+- **The desktop app** draws with Direct3D 12 and falls back to software drawing on machines without a graphics driver, such as many virtual machines. `$env:SIMPIPE_UI_SOFTWARE = "1"` forces software drawing, and `$env:SIMPIPE_UI_RENDERER = "glow"` switches to OpenGL.
+- **Python.** The wheels cover Windows x86-64 for Python 3.9 and newer: `py -m venv .venv`, `.venv\Scripts\Activate.ps1`, then the `pip install` line from step 1.
+
+The [Windows questions in the FAQ](faq.html#windows) cover these in more depth, including file names that Windows does not allow and building from source with the MSVC toolchain.
 
 ## Where to go next
 

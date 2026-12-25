@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import _core
+from ._text import write_text
 from .config import Config
 from .stats import Cores, Record, Stats
 
@@ -385,7 +386,7 @@ class Simulator:
         """Kanata log (Konata viewer); written to ``path`` if given."""
         text = self._sim.kanata(core)
         if path is not None:
-            Path(path).write_text(text)
+            write_text(path, text)
         return text
 
     def __repr__(self) -> str:
