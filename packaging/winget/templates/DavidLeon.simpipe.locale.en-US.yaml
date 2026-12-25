@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: DavidLeon.simpipe
+PackageVersion: {VERSION}
+PackageLocale: en-US
+Publisher: David Leon
+PublisherUrl: https://github.com/leondavi
+PublisherSupportUrl: https://github.com/leondavi/simpipe/issues
+Author: David Leon
+PackageName: simpipe
+PackageUrl: https://leondavi.github.io/simpipe
+License: GPL-3.0-or-later
+LicenseUrl: https://github.com/leondavi/simpipe/blob/master/LICENSE
+ShortDescription: Cycle-level CPU and GPU micro-architecture simulator, with a command-line tool and a desktop app.
+Description: |-
+  simpipe tells you how fast a program would run on a given machine, and why.
+  It simulates every cycle of a configurable core or GPU: the pipeline, the
+  caches and DRAM, branch prediction, multiple cores and threads. It runs
+  statically linked RISC-V and x86-64 Linux programs and GPU kernels, and
+  comes with CoreMark, Dhrystone and Embench-IoT ready to run. The desktop
+  app shows the pipeline, the memory system and the GPU as they run.
+Moniker: simpipe
+Tags:
+- cpu
+- gpu
+- simulator
+- micro-architecture
+- computer-architecture
+- risc-v
+- x86-64
+- education
+ReleaseNotesUrl: https://github.com/leondavi/simpipe/releases/tag/v{VERSION}
+Documentations:
+- DocumentLabel: Guide
+  DocumentUrl: https://leondavi.github.io/simpipe/guide/
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

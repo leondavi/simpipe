@@ -1,0 +1,36 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: DavidLeon.simpipe
+PackageVersion: {VERSION}
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+InstallModes:
+- interactive
+- silent
+- silentWithProgress
+UpgradeBehavior: install
+Commands:
+- simpipe
+- simpipe-ui
+ReleaseDate: {RELEASE_DATE}
+AppsAndFeaturesEntries:
+- DisplayName: simpipe
+  Publisher: David Leon
+  ProductCode: '{EF631854-EA8A-40F5-9AD8-78117EB358CE}_is1'
+Installers:
+- Architecture: x64
+  Scope: user
+  InstallerUrl: https://github.com/leondavi/simpipe/releases/download/v{VERSION}/simpipe-{VERSION}-windows-x86_64-setup.exe
+  InstallerSha256: {SHA256}
+  InstallerSwitches:
+    Custom: /CURRENTUSER
+- Architecture: x64
+  Scope: machine
+  InstallerUrl: https://github.com/leondavi/simpipe/releases/download/v{VERSION}/simpipe-{VERSION}-windows-x86_64-setup.exe
+  InstallerSha256: {SHA256}
+  ElevationRequirement: elevatesSelf
+  InstallerSwitches:
+    Custom: /ALLUSERS
+ManifestType: installer
+ManifestVersion: 1.6.0
