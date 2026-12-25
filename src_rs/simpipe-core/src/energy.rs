@@ -331,9 +331,10 @@ pub fn cpu_params(cfg: &SimConfig) -> Vec<Param> {
     };
     let rob = o.rob_size as f64 / 192.0;
     let iq = if ooo { o.iq_size as f64 / 96.0 } else { 0.25 };
-    let lsq = if ooo { (o.lq_size + o.sq_size) as f64 / 112.0 } else { i.store_buffer as f64 / 112.0 };
+    let lsq = if ooo { (o.lq_size as f64 + o.sq_size as f64) / 112.0 } else { i.store_buffer as f64 / 112.0 };
     // Physical registers; an in-order core has the architectural ones per thread.
-    let prf = if ooo { (o.int_phys_regs + o.fp_phys_regs) as f64 / 340.0 } else { 64.0 * i.threads as f64 / 340.0 };
+    let prf =
+        if ooo { (o.int_phys_regs as f64 + o.fp_phys_regs as f64) / 340.0 } else { 64.0 * i.threads as f64 / 340.0 };
     t.add(
         "fetch_pj",
         4.0 * grow(fw),
