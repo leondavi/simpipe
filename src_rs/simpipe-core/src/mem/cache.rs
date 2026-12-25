@@ -13,7 +13,7 @@
 //! a miss that waited for an MSHR) are handled correctly.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
@@ -249,8 +249,15 @@ pub struct Cache {
     /// Every held entry as `(ready, alloc, line)`, soonest data first: frees
     /// the entries when their data arrives, and is what `mshr_slot` scans.
     mshr_by_ready: BinaryHeap<Reverse<(Cycle, Cycle, u64)>>,
-    /// Scratch buffer of `mshr_slot`.
+    /// Scratch buffers of `mshr_slot`.
     mshr_scratch: Vec<Cycle>,
+    mshr_ahead: Vec<(Cycle, Cycle)>,
+    /// The entries of `mshr_by_ready` by allocation, `(alloc, ready, line)`
+    /// with their multiplicity, kept while many are held (a backlog of
+    /// allocations booked ahead): `mshr_slot` then reads the entries live at
+    /// its start and those allocated later from it, instead of passing over
+    /// every entry and sorting the backlog.
+    mshr_by_alloc: Option<BTreeMap<(Cycle, Cycle, u64), u32>>,
     /// Port reservations per cycle.
     ports: Calendar,
     /// Prefetcher (None: no prefetching), its accuracy feedback and a
@@ -270,6 +277,11 @@ pub struct Cache {
     /// for lines longer than 128 bytes). Empty in every other cache.
     partial: FastMap<u64, u128>,
 }
+
+/// Held MSHR entries from which a cache indexes them by allocation (see
+/// `Cache::mshr_by_alloc`), and below which it drops the index again.
+const MSHR_INDEX_ON: usize = 256;
+const MSHR_INDEX_OFF: usize = 64;
 
 impl Cache {
     pub fn new(cfg: CacheConfig, next: Option<usize>) -> Self {
@@ -291,6 +303,8 @@ impl Cache {
             mshr_n: 0,
             mshr_by_ready: BinaryHeap::new(),
             mshr_scratch: Vec::new(),
+            mshr_ahead: Vec::new(),
+            mshr_by_alloc: None,
             ports: Calendar::new(cfg.ports),
             prefetcher,
             throttle: Throttle::new(cfg.prefetch_throttle),
@@ -482,27 +496,77 @@ impl Cache {
         if self.mshr_n < n {
             return now;
         }
+        self.mshr_wait(now, n)
+    }
+
+    /// [`Cache::mshr_slot`] when at least `n` (the MSHRs) entries are held.
+    #[inline(never)]
+    fn mshr_wait(&mut self, now: Cycle, n: usize) -> Cycle {
         // The misses live at `t` are those with alloc <= t < ready (every
         // entry has alloc <= ready, and every entry with ready <= now has
-        // just expired).
+        // just expired). Each step moves `t` to the completion that leaves
+        // `n - 1` of them live; a long backlog of future allocations is
+        // resolved approximately after a bounded number of steps.
+        //
+        // One pass splits the entries into `live` (the completion times of
+        // those live at `t`) and `ahead` (those allocated later, by
+        // allocation). After a step only the `n - 1` latest completions can
+        // still be live, so the later steps cost O(n) plus the entries they
+        // see allocated, not a pass over every entry.
         let mut t = now;
-        let heap = &self.mshr_by_ready;
-        let mut later = std::mem::take(&mut self.mshr_scratch);
-        // Each step moves to the next completion; a long backlog of future
-        // allocations is resolved approximately after a bounded number.
+        let mut live = std::mem::take(&mut self.mshr_scratch);
+        let mut ahead = std::mem::take(&mut self.mshr_ahead);
+        live.clear();
+        ahead.clear();
+        // The entries allocated after `now`, by allocation (with their
+        // multiplicity): from the index, or sorted from one pass.
+        let mut later: Box<dyn Iterator<Item = (Cycle, Cycle, u32)> + '_> = match &self.mshr_by_alloc {
+            Some(ix) => {
+                for (&(_, r, _), &k) in ix.range(..=(t, Cycle::MAX, u64::MAX)) {
+                    if r > t {
+                        live.extend(std::iter::repeat_n(r, k as usize));
+                    }
+                }
+                Box::new(ix.range((t + 1, 0, 0)..).map(|(&(a, r, _), &k)| (a, r, k)))
+            }
+            None => {
+                for &Reverse((r, a, _)) in self.mshr_by_ready.iter() {
+                    if a > t {
+                        ahead.push((a, r));
+                    } else if r > t {
+                        live.push(r);
+                    }
+                }
+                ahead.sort_unstable();
+                Box::new(ahead.iter().map(|&(a, r)| (a, r, 1)))
+            }
+        };
+        let mut pending: Option<(Cycle, Cycle, u32)> = later.next();
         for _ in 0..=self.mshr_n.min(32) {
-            later.clear();
-            later.extend(heap.iter().filter(|&&Reverse((r, a, _))| a <= t && r > t).map(|&Reverse((r, _, _))| r));
-            let live = later.len();
-            if live < n {
+            if live.len() < n {
                 break;
             }
             // Wait until (live - n + 1) of the live misses have completed:
             // the (live - n)-th smallest completion among the live misses.
-            let k = live - n;
-            t = *later.select_nth_unstable(k).1;
+            let k = live.len() - n;
+            t = *live.select_nth_unstable(k).1;
+            // Live at the new `t`: the completions after it (all at
+            // positions above `k`) and the entries allocated by then.
+            live.drain(..=k);
+            live.retain(|&r| r > t);
+            while let Some((a, r, k)) = pending {
+                if a > t {
+                    break;
+                }
+                if r > t {
+                    live.extend(std::iter::repeat_n(r, k as usize));
+                }
+                pending = later.next();
+            }
         }
-        self.mshr_scratch = later;
+        drop(later);
+        self.mshr_scratch = live;
+        self.mshr_ahead = ahead;
         t
     }
 
@@ -513,8 +577,11 @@ impl Cache {
             if r > now {
                 break;
             }
-            self.mshr_by_ready.pop();
+            let Some(Reverse((_, a, _))) = self.mshr_by_ready.pop() else { break };
             self.mshr_n -= 1;
+            if self.mshr_by_alloc.is_some() {
+                self.unindex_mshr(a, r, line);
+            }
             if let Some(l) = self.mshr.get_mut(&line) {
                 l.rest.retain(|e| e.ready > now);
                 if l.first.ready <= now {
@@ -528,10 +595,30 @@ impl Cache {
         }
     }
 
+    /// Drop a freed entry from the allocation index, and the index once few
+    /// entries are left.
+    #[inline(never)]
+    fn unindex_mshr(&mut self, a: Cycle, r: Cycle, line: u64) {
+        let Some(ix) = self.mshr_by_alloc.as_mut() else { return };
+        let key = (a, r, line);
+        match ix.get_mut(&key) {
+            Some(k) if *k > 1 => *k -= 1,
+            _ => {
+                ix.remove(&key);
+            }
+        }
+        if self.mshr_n < MSHR_INDEX_OFF {
+            self.mshr_by_alloc = None;
+        }
+    }
+
     fn mshr_push(&mut self, e: MshrEntry) {
         self.stats.mshr_busy_cycles += e.ready.saturating_sub(e.alloc);
         debug_assert!(e.ready >= e.alloc);
         self.mshr_by_ready.push(Reverse((e.ready, e.alloc, e.line)));
+        if self.mshr_by_alloc.is_some() || self.mshr_by_ready.len() >= MSHR_INDEX_ON {
+            self.index_mshr(e.alloc, e.ready, e.line);
+        }
         match self.mshr.get_mut(&e.line) {
             Some(l) => l.rest.push(e),
             None => {
@@ -541,10 +628,27 @@ impl Cache {
         self.mshr_n += 1;
     }
 
+    /// Add the entry just pushed to the allocation index (`mshr_by_alloc`),
+    /// or start the index with every held entry.
+    #[inline(never)]
+    fn index_mshr(&mut self, a: Cycle, r: Cycle, line: u64) {
+        match self.mshr_by_alloc.as_mut() {
+            Some(ix) => *ix.entry((a, r, line)).or_insert(0) += 1,
+            None => {
+                let mut ix = BTreeMap::new();
+                for &Reverse((r, a, line)) in self.mshr_by_ready.iter() {
+                    *ix.entry((a, r, line)).or_insert(0u32) += 1;
+                }
+                self.mshr_by_alloc = Some(ix);
+            }
+        }
+    }
+
     fn mshr_clear(&mut self) {
         self.mshr.clear();
         self.mshr_n = 0;
         self.mshr_by_ready.clear();
+        self.mshr_by_alloc = None;
     }
 
     /// An upper level's prefetch found a line this level prefetched.
@@ -1254,6 +1358,71 @@ mod tests {
         let before = m.demand_misses;
         m.access(l1, 0x8040, AccessKind::Read, 0, 20_002);
         assert_eq!(m.demand_misses - before, 1);
+    }
+
+    #[test]
+    fn mshr_slots_match_a_full_scan_per_step() {
+        // `mshr_slot` resolves each step from the previous one; a scan of
+        // every entry at every step (its definition) must agree, through
+        // bursts that build a backlog booked ahead and oversubscribe the
+        // MSHRs, and quiet stretches that drain it.
+        fn by_scan(c: &Cache, now: Cycle) -> Cycle {
+            let n = c.cfg.mshrs.max(1) as usize;
+            let live_at = |t: Cycle| -> Vec<Cycle> {
+                c.mshr_by_ready
+                    .iter()
+                    .filter(|&&Reverse((r, a, _))| a <= t && r > t)
+                    .map(|&Reverse((r, _, _))| r)
+                    .collect()
+            };
+            if c.mshr_n < n {
+                return now;
+            }
+            let mut t = now;
+            for _ in 0..=c.mshr_n.min(32) {
+                let mut live = live_at(t);
+                if live.len() < n {
+                    break;
+                }
+                let k = live.len() - n;
+                t = *live.select_nth_unstable(k).1;
+            }
+            t
+        }
+        for mshrs in [1, 8, 64] {
+            let mut c = Cache::new(CacheConfig { mshrs, ..Default::default() }, None);
+            let mut seed = 12345u64;
+            let mut rnd = |n: u64| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (seed >> 33) % n
+            };
+            let mut now = 0;
+            let mut ahead = false;
+            let mut indexed = false;
+            for i in 0..4000u64 {
+                now += if (i / 1000) % 2 == 0 { rnd(2) } else { rnd(60) };
+                c.mshr_expire(now);
+                let want = by_scan(&c, now);
+                let slot = c.mshr_slot(now);
+                assert_eq!(slot, want, "{mshrs} MSHRs, entry {i} at {now}");
+                ahead |= slot > now + 100;
+                indexed |= c.mshr_by_alloc.is_some();
+                // Some requests take their slot later than asked (the
+                // backlog of future allocations), some at once.
+                let alloc = if rnd(4) == 0 { slot + rnd(300) } else { slot };
+                c.mshr_push(MshrEntry {
+                    line: rnd(64),
+                    alloc,
+                    ready: alloc + 20 + rnd(400),
+                    prefetch: false,
+                    depth: 1,
+                });
+            }
+            assert!(ahead, "{mshrs} MSHRs: the bursts oversubscribed them");
+            assert!(indexed, "{mshrs} MSHRs: the backlog was indexed");
+            c.mshr_expire(u64::MAX);
+            assert!(c.mshr_by_alloc.is_none() && c.mshr_n == 0, "{mshrs} MSHRs: the index is dropped once drained");
+        }
     }
 
     #[test]
