@@ -960,7 +960,9 @@ impl Simulation {
         self.sample_raw.push([acc, miss, mp]);
         self.sample_last = (now, insts, acc, miss, mp);
         self.record_core_history(now);
-        let cap = self.cfg.sim.max_samples;
+        // An odd cap counts as the even number below it: the series is
+        // full at an even count, so every merged sample covers two windows.
+        let cap = self.cfg.sim.max_samples & !1;
         if cap >= 2 && self.samples.len() as u64 >= cap {
             self.coarsen_samples();
         }
