@@ -10,9 +10,13 @@
 //! contention a packet sent at `t` arrives at `t + latency + ceil(b /
 //! port_bytes) - 1`.
 //!
-//! Packet sizes: a read (or atomic) request carries one control word
-//! (`CTRL_BYTES`); a read response and a write request carry the line or
-//! sector. Writes are posted (no response).
+//! Packet sizes: a read request carries one control word (`CTRL_BYTES`); a
+//! read response and a write request carry the line or sector. Writes are
+//! posted (no response). An atomic request carries the control word and its
+//! operands (one per lane, two for compare-and-swap); its response carries
+//! the old values of a returning atomic, or only an acknowledgement
+//! (`CTRL_BYTES`) for one without a result. A packet is at least
+//! `CTRL_BYTES` long.
 //!
 //! The slice of an address is `(addr / interleave_bytes) mod slices`. Each
 //! slice indexes its sets with the slice-select digits removed, so the
@@ -265,6 +269,49 @@ impl MemSystem {
         self.access_via(from, to, addr, kind, bytes, pc, now, false)
     }
 
+    /// A store of requester `from` into `to` (as [`MemSystem::access_from`])
+    /// that writes only the bytes of `mask`: bit `i` stands for byte
+    /// `addr + i`. A write-validate cache that allocates the line without a
+    /// fetch remembers which bytes are valid, so a later read of the rest
+    /// of the line fetches it from the next level.
+    pub fn store_from(&mut self, from: usize, to: usize, addr: Addr, mask: u128, pc: Addr, now: Cycle) -> Cycle {
+        self.store_bytes = Some((self.phys_addr(addr), mask));
+        let t = self.access_from(from, to, addr, AccessKind::Write, pc, now);
+        self.store_bytes = None;
+        t
+    }
+
+    /// An atomic read-modify-write of requester `from` at `to` (as
+    /// [`MemSystem::access_from`] with a read, which also brings the line
+    /// into `to`). Its request packet carries `CTRL_BYTES` plus the
+    /// `operand_bytes` of the operands; its response carries the
+    /// `result_bytes` of the old values (at least `CTRL_BYTES`: a result-less
+    /// atomic is acknowledged). Returns the cycle the response arrives.
+    #[allow(clippy::too_many_arguments)]
+    pub fn atomic_from(
+        &mut self,
+        from: usize,
+        to: usize,
+        addr: Addr,
+        operand_bytes: u32,
+        result_bytes: u32,
+        pc: Addr,
+        now: Cycle,
+    ) -> Cycle {
+        let addr = self.phys_addr(addr);
+        let floor = self.floor();
+        let Some(x) = self.xbar.as_mut().filter(|x| x.routes(from, to)) else {
+            return self.access_inner(to, addr, AccessKind::Read, pc, now, false, false);
+        };
+        let port = x.port(from).expect("routed requester has a port");
+        let slice = x.slice_of(addr);
+        let node = x.slices[slice];
+        let arrive = x.request(port, slice, CTRL_BYTES + operand_bytes, now, floor);
+        let ready = self.access_inner(node, addr, AccessKind::Read, pc, arrive, false, false);
+        let x = self.xbar.as_mut().expect("crossbar");
+        x.response(slice, port, result_bytes.max(CTRL_BYTES), ready, floor)
+    }
+
     /// The next-level access of a miss (or a write) of `from` to `to`,
     /// through the crossbar when it routes them; `bytes` is the size of the
     /// data moved.
@@ -408,6 +455,36 @@ mod tests {
         let b = m.access_from(l1s[1], slices[0], 0x40, AccessKind::Read, 0, t + 1000);
         assert!(b >= a + 4, "{a} {b}");
         assert!(m.xbar.as_ref().unwrap().stats.contention_cycles > 0);
+    }
+
+    /// An atomic's request carries its operands and its response the old
+    /// values (or an acknowledgement): with 8-byte ports the packet sizes
+    /// show in the bytes counted and in the time on the ports.
+    #[test]
+    fn atomics_carry_their_operands() {
+        let cfg = XbarConfig { latency: 3, port_bytes: 8, interleave_bytes: 256 };
+        let (mut m, slices, l1s) = sys(1, cfg);
+        m.access_from(l1s[0], slices[0], 0x40, AccessKind::Read, 0, 0);
+        let x0 = m.xbar.as_ref().unwrap().stats.clone();
+        let t = 100_000;
+        let hit = m.caches[slices[0]].cfg.hit_latency as u64;
+        // 8 lanes, 4-byte operands: request 8 + 32 bytes (5 cycles on each
+        // port), response 32 bytes (4 cycles).
+        let r = m.atomic_from(l1s[0], slices[0], 0x40, 32, 32, 0, t);
+        assert_eq!(r, t + (3 + 4) + hit + (3 + 3));
+        let x = m.xbar.as_ref().unwrap().stats.clone();
+        assert_eq!(x.request_bytes - x0.request_bytes, 8 + 32);
+        assert_eq!(x.response_bytes - x0.response_bytes, 32);
+        // Compare-and-swap from one lane: two operands; the 4-byte result
+        // travels in one control-word-sized packet.
+        m.atomic_from(l1s[0], slices[0], 0x40, 8, 4, 0, t + 1000);
+        // Without a result: an acknowledgement.
+        m.atomic_from(l1s[0], slices[0], 0x40, 4, 0, 0, t + 2000);
+        let y = m.xbar.as_ref().unwrap().stats.clone();
+        assert_eq!(y.request_bytes - x.request_bytes, (8 + 8) + (8 + 4));
+        assert_eq!(y.response_bytes - x.response_bytes, 8 + 8);
+        assert_eq!(y.requests - x0.requests, 3);
+        assert_eq!(y.responses - x0.responses, 3);
     }
 
     #[test]

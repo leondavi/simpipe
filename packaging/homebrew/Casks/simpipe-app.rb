@@ -6,7 +6,7 @@
 # leondavi/homebrew-simpipe; see packaging/homebrew/README.md. update.sh fills
 # in the version and checksum.
 cask "simpipe-app" do
-  version "0.1.4"
+  version "0.1.5"
   sha256 "0000000000000000000000000000000000000000000000000000000000000000" # macos-dmg
 
   url "https://github.com/leondavi/simpipe/releases/download/v#{version}/simpipe-#{version}-macos-universal.dmg"

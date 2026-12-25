@@ -66,13 +66,15 @@ struct LoopPred {
     /// advanced at prediction time (speculative).
     spec_iter: Vec<u16>,
     saved_iter: Vec<u16>,
+    /// Iteration counts of other hardware threads (`save_history`).
+    slot_iter: Vec<Vec<u16>>,
     bits: u32,
 }
 
 impl LoopPred {
     fn new(bits: u32) -> Self {
         let n = 1usize << bits;
-        LoopPred { entries: vec![LoopEntry::default(); n], spec_iter: vec![0; n], saved_iter: Vec::new(), bits }
+        LoopPred { entries: vec![LoopEntry::default(); n], spec_iter: vec![0; n], saved_iter: Vec::new(), slot_iter: Vec::new(), bits }
     }
     #[inline]
     fn slot(&self, pc: Addr) -> (usize, u16) {
@@ -283,5 +285,15 @@ impl DirPredictor for TageScL {
     fn restore(&mut self) {
         self.tage.load();
         self.lp.spec_iter.clone_from(&self.lp.saved_iter);
+    }
+
+    fn save_history(&mut self, slot: usize) {
+        self.tage.save_slot(slot);
+        slot_save(&mut self.lp.slot_iter, slot, &self.lp.spec_iter);
+    }
+
+    fn load_history(&mut self, slot: usize) {
+        self.tage.load_slot(slot);
+        slot_load(&self.lp.slot_iter, slot, &mut self.lp.spec_iter);
     }
 }

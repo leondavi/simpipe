@@ -85,6 +85,9 @@
     "t_wtr": 8,
     "t_wtr_l": 0,
     "t_rtw": 8,
+    "t_cwl": 16,
+    "t_wr": 24,
+    "t_rtp": 12,
     "t_refi": 5460,
     "t_rfc": 224,
     "banks": 16,
@@ -108,7 +111,7 @@
   "host_threads": 0,
   "exec_model": "simt",
   "its": {
-    "yield_backedges": 64
+    "yield_backedges": 2
   },
   "mimd": {
     "cores_per_sm": 0,
@@ -140,5 +143,8 @@
     "latency": 1400,
     "bytes_per_cycle": 11.4,
     "full_duplex": true
+  },
+  "barrier": {
+    "release_latency": 0
   }
 }

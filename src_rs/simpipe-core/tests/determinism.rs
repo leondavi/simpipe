@@ -103,7 +103,7 @@ fn gpu_its_and_mimd_are_independent_of_host_threads() {
         );
         same_for_all_thread_counts_in(
             model,
-            "gpu/warp_shuffle_reduce.simt",
+            "gpu/sg_shuffle_reduce.simt",
             &[(8192, true), (1, false)],
             &[8192],
             [32, 1, 1],

@@ -1,0 +1,49 @@
+// barrier_imbalance.simt -- what a work-group barrier costs, and what load
+// imbalance between the SGs of a WG costs at a barrier.
+//
+// Every thread runs `phases` phases. In a phase it adds up a loop of
+// `base + sg * extra` iterations, where `sg` is the index of its Sub-Group
+// in the WG, and then waits at bar.sync. With extra = 0 every SG has the
+// same work and they arrive at the barrier together; with extra > 0 the
+// last SG of the WG has the most work and every other SG waits for it.
+// Each thread finally stores phases * w * (w - 1) / 2, w = its loop length.
+// Parameters: [0] out (one u32 per thread)  [1] phases  [2] base  [3] extra
+// Launch: grid = number of WGs, block = up to 1024 threads.
+// Things to observe (simpipe gpu --profile):
+//   * the "barriers" line: arrival skew (first to last arrival of each
+//     barrier instance) and the SG-cycles spent waiting;
+//   * "SG wait by SG index in the WG": the SGs with the least work wait the
+//     longest;
+//   * -s barrier.release_latency=N adds N cycles to every barrier instance;
+//   * bar.sync.dev instead of bar.sync fences global memory at the barrier.
+
+.kernel barrier_imbalance
+    ld.param r0, [0]            // out
+    ld.param r1, [1]            // phases
+    ld.param r2, [2]            // base
+    ld.param r3, [3]            // extra
+    mov r4, %tid.x
+    mov r5, %warpsize
+    div.u32 r6, r4, r5          // sg = index of this thread's SG in the WG
+    mad.lo.u32 r7, r6, r3, r2   // w = base + sg * extra
+    mov r8, 0                   // phase
+    mov r9, 0                   // sum
+PHASE:
+    mov r10, 0
+WORK:
+    setp.ge.u32 p0, r10, r7
+    @p0 bra SYNC
+    add r9, r9, r10
+    add r10, r10, 1
+    bra WORK
+SYNC:
+    bar.sync 0
+    add r8, r8, 1
+    setp.lt.u32 p1, r8, r1
+    @p1 bra PHASE
+    mov r11, %ctaid.x
+    mov r12, %ntid.x
+    mad.lo.u32 r11, r11, r12, r4
+    shl r11, r11, 2
+    add r11, r11, r0
+    st.global.u32 [r11], r9

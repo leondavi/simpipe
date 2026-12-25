@@ -520,6 +520,9 @@ fn opencl_math_builtins_edge_cases() {
         o[0] = pow(in[0], in[1]); o[1] = pow(in[0], in[2]); }";
     let got = run1(src, &fbits(&[-2.0, 0.5, f32::NAN]), 2, 1);
     assert!(f32::from_bits(got[0]).is_nan() && f32::from_bits(got[1]).is_nan(), "{got:x?}");
+    // pow(-1, +-inf) is 1.
+    let got = run1(src, &fbits(&[-1.0, f32::INFINITY, f32::NEG_INFINITY]), 2, 1);
+    assert_eq!(got, vec![1f32.to_bits(); 2]);
     // fmod is exact while the quotient is below 2^24, with the sign of x.
     let cases = [(5.5f32, 1.1f32), (-7.0, 2.0), (-4.0, 2.0), (1e7, 3.0), (0.3, 0.1), (-1.25, -0.5), (7.0, 0.0)];
     let src = "__kernel void k(__global float *o, __global const float *in) {
@@ -535,6 +538,83 @@ fn opencl_math_builtins_edge_cases() {
             c.0,
             c.1
         );
+    }
+}
+
+/// Error of `got` against the exact `want` in units in the last place of
+/// the float nearest `want` (subnormal results count in 2^-149 units).
+fn ulp_err(got: f32, want: f64) -> f64 {
+    let w = want.abs().max(f32::MIN_POSITIVE as f64);
+    let ulp = 2f64.powi(w.log2().floor() as i32 - 23);
+    (got as f64 - want).abs() / ulp
+}
+
+#[test]
+fn opencl_exp_exp10_and_pow_meet_the_opencl_accuracy() {
+    if !have_compiler() {
+        return;
+    }
+    // OpenCL 1.2 allows 3 ulp for exp and exp10 and 16 for pow, pown and powr.
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); float x = in[3 * i], b = in[3 * i + 1], y = in[3 * i + 2];
+        o[5 * i] = exp(x); o[5 * i + 1] = exp10(x * 0.45f); o[5 * i + 2] = pow(b, y);
+        o[5 * i + 3] = powr(b, y); o[5 * i + 4] = pown(-b, 7); }";
+    let n = 2048usize;
+    let ys = [19.5f32, -19.5, 0.5, 2.0, 7.25, -3.7, 1.0 / 3.0, 11.0, -0.75, 31.0];
+    let mut inp = Vec::with_capacity(3 * n);
+    for i in 0..n {
+        let t = i as f32 / n as f32;
+        // exp: [-103, 88.7], with every 8th value small; pow: bases in [2^-6, 2^6].
+        let x = if i % 8 == 0 { (t - 0.5) * 1e-3 } else { -103.0 + 191.7 * t };
+        let b = 2f32.powf(12.0 * t - 6.0) * if i % 16 == 3 { 1.0 + 1e-6 } else { 1.0 };
+        inp.extend([x, b, ys[i % ys.len()]]);
+    }
+    let k = cl(src, None);
+    let mut g = dev();
+    let (o, ip) = (g.alloc(20 * n as u64), g.alloc(12 * n as u64));
+    g.write_f32s(ip, &inp);
+    g.launch(&k, [(n / 256) as u32, 1, 1], [256, 1, 1], &[o as u32, ip as u32]).unwrap();
+    let got = g.read_f32s(o, 5 * n);
+    let mut worst = [0f64; 5];
+    for i in 0..n {
+        let (x, b, y) = (inp[3 * i] as f64, inp[3 * i + 1] as f64, inp[3 * i + 2] as f64);
+        let x10 = (inp[3 * i] * 0.45f32) as f64;
+        let want = [x.exp(), 10f64.powf(x10), b.powf(y), b.powf(y), -b.powi(7)];
+        for k in 0..5 {
+            // Only results in the float range (pow overflows for some pairs).
+            if want[k].abs() > f32::MAX as f64 || want[k].abs() < 2f64.powi(-149) {
+                continue;
+            }
+            let e = ulp_err(got[5 * i + k], want[k]);
+            assert!(e.is_finite(), "k={k} x={x} b={b} y={y}: {} want {}", got[5 * i + k], want[k]);
+            worst[k] = worst[k].max(e);
+        }
+    }
+    eprintln!(
+        "max ulp error: exp {:.2} exp10 {:.2} pow {:.2} powr {:.2} pown {:.2}",
+        worst[0], worst[1], worst[2], worst[3], worst[4]
+    );
+    assert!(worst[0] <= 3.0 && worst[1] <= 3.0, "{worst:?}");
+    assert!(worst[2] <= 16.0 && worst[3] <= 16.0 && worst[4] <= 16.0, "{worst:?}");
+    // Special values.
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[3 * i] = exp(in[i]); o[3 * i + 1] = exp10(in[i]);
+        o[3 * i + 2] = pow(in[i], 3.0f); }";
+    let xs = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 100.0, -110.0, 0.0, -0.0, 1e-30, 88.72, -2.0, 1e-40];
+    let got = run1(src, &fbits(&xs), 3 * xs.len(), xs.len() as u32);
+    for (i, &x) in xs.iter().enumerate() {
+        let want = [(x as f64).exp(), 10f64.powf(x as f64), (x as f64).powi(3)];
+        for k in 0..3 {
+            let (g, w) = (f32::from_bits(got[3 * i + k]), want[k] as f32);
+            let ok = if w.is_nan() {
+                g.is_nan()
+            } else if w.is_infinite() || w == 0.0 {
+                g == w && g.is_sign_negative() == w.is_sign_negative()
+            } else {
+                ulp_err(g, want[k]) <= 3.0
+            };
+            assert!(ok, "k={k} x={x}: got {g} want {w}");
+        }
     }
 }
 
@@ -591,6 +671,273 @@ fn opencl_integer_builtins_on_narrow_and_wide_values() {
         ];
         assert_eq!(got, want, "{inp:x?}");
     }
+}
+
+#[test]
+fn opencl_64_bit_integer_arithmetic_is_exact() {
+    if !have_compiler() {
+        return;
+    }
+    // Products, shifts, 64-bit constants, sums of them, comparisons,
+    // selects, loop-carried values and conversions, against u64/i64 on the
+    // host. The low halves of the products alone would give other results.
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0);
+        uint a = in[2 * i], b = in[2 * i + 1];
+        __global uint *r = o + 24 * i;
+        ulong p = (ulong)a * (ulong)b;
+        r[0] = (uint)p; r[1] = (uint)(p >> 32); r[2] = p > 0x100000000UL;
+        long s = (long)(int)a + (long)b * 65536L;
+        r[3] = (uint)(s >> 20); r[4] = (uint)(s >> 40);
+        ulong q = p + (ulong)a * 7919UL;
+        r[5] = (uint)(q >> 33); r[6] = (p >> 7) == (q >> 7); r[7] = q >= p + 4000000000UL;
+        long d = (long)(int)a - (long)b * 3L;
+        r[8] = d < 0; r[9] = (uint)(d >> 32); r[10] = (uint)((ulong)d >> 35);
+        ulong x = p ^ (q << 3);
+        r[11] = (uint)(x >> 31);
+        uint n = b & 63;
+        r[12] = (uint)((p << n) >> 32); r[13] = (uint)(p >> n); r[14] = (uint)(d >> n);
+        r[15] = as_uint((float)p); r[16] = as_uint((float)d);
+        long t = (long)(-(float)a * 3.5f);
+        r[17] = (uint)t; r[18] = (uint)(t >> 32);
+        ulong acc = 0;
+        for (uint j = 0; j < (b & 15); j++) acc += (ulong)a * (j + 1);
+        r[19] = (uint)(acc >> 32); r[20] = acc > 0x200000000UL;
+        ulong m = a > b ? p : q;
+        r[21] = (uint)(m >> 32);
+        r[22] = (uint)(-s >> 16); r[23] = (uint)(~p >> 40);
+    }";
+    let mut inp = vec![0u32, 0, 1, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x8000_0000, 0x7fff_ffff, 100000, 100000];
+    inp.extend(rnd(2 * 251, 77));
+    let n = inp.len() / 2;
+    let got = run1(src, &inp, 24 * n, n as u32);
+    for i in 0..n {
+        let (a, b) = (inp[2 * i], inp[2 * i + 1]);
+        let p = a as u64 * b as u64;
+        let s = a as i32 as i64 + b as i64 * 65536;
+        let q = p.wrapping_add(a as u64 * 7919);
+        let d = a as i32 as i64 - b as i64 * 3;
+        let x = p ^ (q << 3);
+        let nn = b & 63;
+        let t = (-(a as f32) * 3.5f32) as i64;
+        let acc = (0..(b & 15) as u64).fold(0u64, |s, j| s.wrapping_add(a as u64 * (j + 1)));
+        let m = if a > b { p } else { q };
+        let want: Vec<u32> = vec![
+            p as u32,
+            (p >> 32) as u32,
+            (p > 0x1_0000_0000) as u32,
+            (s >> 20) as u32,
+            (s >> 40) as u32,
+            (q >> 33) as u32,
+            (p >> 7 == q >> 7) as u32,
+            (q >= p.wrapping_add(4_000_000_000)) as u32,
+            (d < 0) as u32,
+            (d >> 32) as u32,
+            ((d as u64) >> 35) as u32,
+            (x >> 31) as u32,
+            ((p << nn) >> 32) as u32,
+            (p >> nn) as u32,
+            (d >> nn) as u32,
+            (p as f32).to_bits(),
+            (d as f32).to_bits(),
+            t as u32,
+            (t >> 32) as u32,
+            (acc >> 32) as u32,
+            (acc > 0x2_0000_0000) as u32,
+            (m >> 32) as u32,
+            ((-s) >> 16) as u32,
+            ((!p) >> 40) as u32,
+        ];
+        assert_eq!(&got[24 * i..24 * i + 24], &want[..], "a={a:#x} b={b:#x}");
+    }
+}
+
+#[test]
+fn opencl_64_bit_division_beyond_32_bits_is_rejected() {
+    if !have_compiler() {
+        return;
+    }
+    // A 64-bit product divided by a constant (the low halves alone would
+    // give a wrong quotient) is rejected with a clear message.
+    let src = "__kernel void k(__global uint *out, uint a, uint b) {
+        uint i = get_global_id(0);
+        ulong p = (ulong)a * (ulong)b;
+        out[i * 2] = (uint)(p / 3);
+        out[i * 2 + 1] = (uint)(p % 1000003UL); }";
+    let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
+    assert!(e.contains("64-bit integer division") && e.contains("long or ulong"), "{e}");
+    // Division of 32-bit values cast to 64 bits is exact.
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint a = in[0], b = in[1]; int x = (int)in[2], y = (int)in[3];
+        o[0] = (uint)((ulong)a / (ulong)b); o[1] = (uint)((ulong)a % (ulong)b);
+        o[2] = (uint)((long)x / (long)y); o[3] = (uint)((long)x % (long)y);
+        o[4] = (uint)(((long)x / (long)y) >> 32); }";
+    let inp = [4_000_000_000u32, 7, (-2_000_000_000i32) as u32, 3];
+    let got = run1(src, &inp, 5, 1);
+    let (x, y) = (-2_000_000_000i64, 3i64);
+    assert_eq!(got, vec![4_000_000_000 / 7, 4_000_000_000 % 7, (x / y) as u32, (x % y) as u32, ((x / y) >> 32) as u32]);
+}
+
+#[test]
+fn opencl_64_bit_high_halves_cost_nothing_when_unused() {
+    if !have_compiler() {
+        return;
+    }
+    // Index arithmetic in size_t and a truncated product compile to the
+    // same 32-bit instructions as before: no high half is computed.
+    let src = "__kernel void k(__global uint *o, __global const uint *in, uint n) {
+        size_t i = get_global_id(0);
+        if (i < n) o[i * 3 + 1] = (uint)((ulong)in[i] * (ulong)in[i + 1]) + (uint)(i << 40 >> 38); }";
+    let simt = opencl::to_simt(src, None).unwrap();
+    assert!(!simt.contains("mul.hi"), "{simt}");
+    assert_eq!(simt.matches("setp").count(), 1, "{simt}");
+}
+
+#[test]
+fn opencl_64_bit_sums_constants_built_ins_and_size_t() {
+    if !have_compiler() {
+        return;
+    }
+    // A ulong accumulator, a 64-bit constant in a built-in, sign extension
+    // read back through the high half, size_t arithmetic that wraps, an
+    // add with carry, and the 64-bit integer built-ins.
+    let src = "__kernel void k(__global uint *o, __global const uint *in, int n) {
+        uint i = get_global_id(0);
+        uint a = in[2 * i], b = in[2 * i + 1];
+        __global uint *r = o + 20 * i;
+        ulong s = 0;
+        for (int j = 0; j < n; j++) s += in[j];
+        r[0] = (uint)s; r[1] = (uint)(s >> 32);
+        long v = (long)a + 1;
+        r[2] = (uint)min(v, 0x100000000L); r[3] = (uint)(min(v, 0x100000000L) >> 32);
+        long e = (int)a;
+        r[4] = (uint)((ulong)e >> 32);
+        size_t z = get_global_id(0) + 8;
+        r[5] = z - 9 < 10; r[6] = (long)z - 9 < 0;
+        ulong c = (ulong)a + b;
+        r[7] = (uint)(c >> 32);
+        long m = max((long)a, (long)(int)b);
+        r[8] = (uint)m; r[9] = (uint)(m >> 32);
+        ulong cl = clamp((ulong)a + (ulong)b, 5UL, 0x100000000UL);
+        r[10] = (uint)cl; r[11] = (uint)(cl >> 32);
+        ulong d = abs_diff((long)(int)a, (long)b);
+        r[12] = (uint)d; r[13] = (uint)(d >> 32);
+        ulong w = ((ulong)a << 32) | b;
+        r[14] = (uint)popcount(w); r[15] = (uint)clz(w); r[16] = (uint)ctz(w);
+        ulong t = rotate(w, (ulong)(b & 63));
+        r[17] = (uint)t; r[18] = (uint)(t >> 32);
+        r[19] = (uint)(abs((long)(int)a) >> 31);
+    }";
+    let mut inp = vec![0u32, 0, 1, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x8000_0000, 0x7fff_ffff, 4_000_000_000, 5];
+    inp.extend(rnd(2 * 59, 91));
+    let n = inp.len() / 2;
+    let k = cl(src, None);
+    let mut g = dev();
+    let (o, ip) = (g.alloc(80 * n as u64), g.alloc(4 * inp.len() as u64));
+    g.write_u32s(ip, &inp);
+    let cnt = 12u32;
+    g.launch(&k, [1, 1, 1], [n as u32, 1, 1], &[o as u32, ip as u32, cnt]).unwrap();
+    let got = g.read_u32s(o, 20 * n);
+    let s: u64 = inp[..cnt as usize].iter().map(|&x| x as u64).sum();
+    for i in 0..n {
+        let (a, b) = (inp[2 * i], inp[2 * i + 1]);
+        let v = a as i64 + 1;
+        let mn = v.min(0x1_0000_0000);
+        let e = a as i32 as i64;
+        let z = i as u64 + 8;
+        let m = (a as i64).max(b as i32 as i64);
+        let cl = (a as u64 + b as u64).clamp(5, 0x1_0000_0000);
+        let d = (a as i32 as i64).abs_diff(b as i64);
+        let w = (a as u64) << 32 | b as u64;
+        let t = w.rotate_left(b & 63);
+        let want: Vec<u32> = vec![
+            s as u32,
+            (s >> 32) as u32,
+            mn as u32,
+            (mn >> 32) as u32,
+            ((e as u64) >> 32) as u32,
+            (z.wrapping_sub(9) < 10) as u32,
+            ((z as i64 - 9) < 0) as u32,
+            ((a as u64 + b as u64) >> 32) as u32,
+            m as u32,
+            (m >> 32) as u32,
+            cl as u32,
+            (cl >> 32) as u32,
+            d as u32,
+            (d >> 32) as u32,
+            w.count_ones(),
+            w.leading_zeros(),
+            w.trailing_zeros(),
+            t as u32,
+            (t >> 32) as u32,
+            ((a as i32 as i64).unsigned_abs() >> 31) as u32,
+        ];
+        assert_eq!(&got[20 * i..20 * i + 20], &want[..], "i={i} a={a:#x} b={b:#x}");
+    }
+}
+
+#[test]
+fn opencl_fmod_is_exact() {
+    if !have_compiler() {
+        return;
+    }
+    // IEEE fmod is exact for every pair, however far apart the exponents.
+    let src = "__kernel void k(__global float *o, __global const float *in) {
+        uint i = get_global_id(0); o[2 * i] = fmod(in[2 * i], in[2 * i + 1]);
+        o[2 * i + 1] = fmod(-in[2 * i], in[2 * i + 1]); }";
+    let mut pairs: Vec<(f32, f32)> = vec![
+        (1.0, 1e-30),
+        (1.0, 1.4e-45),
+        (5.0, f32::INFINITY),
+        (1e10, 3.0),
+        (f32::MAX, 1.4e-45),
+        (f32::MAX, 3.0),
+        (7.0, 0.0),
+        (f32::INFINITY, 2.0),
+        (f32::NAN, 2.0),
+        (2.0, f32::NAN),
+        (0.0, 3.0),
+        (5.5, 1.1),
+        (1e-40, 3e-41),
+        (3e-41, 1e-40),
+        (-0.0, 1.0),
+        (16777217.0, 2.0),
+    ];
+    for (k, w) in rnd(256, 5).chunks(2).enumerate() {
+        // Random magnitudes over the whole range, finite.
+        let f = |u: u32| f32::from_bits(u % 0x7f80_0000);
+        pairs.push((f(w[0]), if k % 3 == 0 { f(w[1]) } else { f(w[1] >> 4) }));
+    }
+    let inp: Vec<f32> = pairs.iter().flat_map(|p| [p.0, p.1]).collect();
+    let got = run1(src, &fbits(&inp), 2 * pairs.len(), pairs.len() as u32);
+    for (k, &(x, y)) in pairs.iter().enumerate() {
+        for (j, x) in [x, -x].into_iter().enumerate() {
+            let want = x % y; // Rust's % on floats is the exact fmod
+            let g = f32::from_bits(got[2 * k + j]);
+            assert!(
+                g.to_bits() == want.to_bits() || g.is_nan() && want.is_nan(),
+                "fmod({x:e}, {y:e}) = {g:e}, want {want:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opencl_vload_and_vstore() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *O, __global const uint *A) {
+        uint i = get_global_id(0); uint4 v = vload4(i, A); uint3 t = vload3(i, A + 1);
+        vstore4(v.s3210 + t.s0120, i, O); }";
+    let a: Vec<u32> = (0..64).map(|x| x * 7 + 1).collect();
+    let got = run1(src, &a, 32, 8);
+    let mut want = vec![];
+    for i in 0..8 {
+        let (v, t) = (&a[4 * i..4 * i + 4], &a[3 * i + 1..3 * i + 4]);
+        want.extend([v[3] + t[0], v[2] + t[1], v[1] + t[2], v[0] + t[0]]);
+    }
+    assert_eq!(got, want);
 }
 
 #[test]
@@ -663,6 +1010,27 @@ fn opencl_unsupported_64_bit_atomics_are_rejected() {
         __kernel void k(__global long *a) { atom_add(a, 1L); }";
     let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
     assert!(e.contains("32-bit"), "{e}");
+}
+
+#[test]
+fn opencl_unsupported_builtins_and_instructions_are_named() {
+    if !have_compiler() {
+        return;
+    }
+    let cases = [
+        (
+            "__kernel void k(__global float *o, __global int *c) {
+                uint i = get_global_id(0); o[i] = select(o[i], o[i + 1], c[i]); }",
+            "`select` (OpenCL.std #187)",
+        ),
+        ("__kernel void k(__global float4 *o) { o[0] = (float4)(length(o[1])); }", "`length` (OpenCL.std #106)"),
+        ("__kernel void k(__global int4 *o) { o[0].x = any(o[1]); }", "OpAny"),
+    ];
+    for (src, want) in cases {
+        let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+        assert!(!e.contains("opcode"), "{e}");
+    }
 }
 
 // ------------------------------------------------------------------
@@ -1903,15 +2271,18 @@ fn opencl_spirv_group_instructions_written_directly() {
             assert_eq!(got[l], want, "{model:?} work-item {l}");
         }
     }
-    // Work-group collectives and clustered reductions are rejected clearly.
+    // Work-group scope is a WG collective; clustered reductions are
+    // rejected clearly.
     let decl = "int __attribute__((overloadable)) __spirv_GroupIAdd(int, int, int);";
+    let k = cl(&format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(2, 0, o[1]); }}"), None);
+    assert!(k.disasm().contains("wgreduce.add.u32"), "{}", k.disasm());
     let e = Kernel::from_opencl(
-        &format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(2, 0, o[1]); }}"),
+        &format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(2, 3, o[1]); }}"),
         None,
     )
     .unwrap_err()
     .to_string();
-    assert!(e.contains("work-group collective functions"), "{e}");
+    assert!(e.contains("work-group operation 3 is not supported"), "{e}");
     let e = Kernel::from_opencl(
         &format!("{decl} __kernel void k(__global int *o) {{ o[0] = __spirv_GroupIAdd(3, 3, o[1]); }}"),
         None,
@@ -1956,5 +2327,42 @@ fn opencl_sub_group_guide_example() {
             let want = x.chunks(ws).map(|c| c[1..].iter().fold(c[0], |a, &v| a + v)).fold(0.0f32, |a, s| a + s);
             assert_eq!(out.to_bits(), want.to_bits(), "SG size {ws}, group {grp}");
         }
+    }
+}
+
+/// An early `return` inside a loop with per-work-item trip counts, then a
+/// WG barrier: the work-items that stay reconverge and reach the barrier
+/// together, under every execution model.
+#[test]
+fn early_return_in_a_loop_then_barrier() {
+    if !have_compiler() {
+        return;
+    }
+    let k = cl(
+        "__kernel void loop_return(__global const int *in, __global int *out) {
+            __local int tmp[64];
+            int lid = get_local_id(0);
+            int acc = 0;
+            for (int k = 0; k < (lid & 3); k++) {
+                int v = in[k * 64 + lid];
+                if (v < 0)
+                    return;
+                acc += v;
+            }
+            tmp[lid] = lid + acc * 0;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            out[lid] = tmp[(lid + 33) & 63];
+        }",
+        None,
+    );
+    for model in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
+        let mut cfg = config::preset("edu-small").unwrap();
+        cfg.exec_model = model;
+        let mut g = Gpu::new(cfg).unwrap();
+        let (inp, out) = (g.alloc(4 * 256), g.alloc(4 * 64));
+        g.write_u32s(inp, &[1; 256]);
+        g.launch(&k, [1, 1, 1], [64, 1, 1], &[inp as u32, out as u32]).unwrap();
+        let want: Vec<u32> = (0..64).map(|t| (t + 33) % 64).collect();
+        assert_eq!(g.read_u32s(out, 64), want, "{model:?}");
     }
 }

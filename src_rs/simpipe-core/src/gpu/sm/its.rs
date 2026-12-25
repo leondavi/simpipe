@@ -12,10 +12,19 @@
 //! Waiting must not starve the other lanes forever, or an intra-warp spin
 //! lock (the lock holder waits at the barrier while the other lanes spin for
 //! the lock) would never finish. When the running lanes of a warp take
-//! `its.yield_backedges` backward branches while some lanes wait, the
-//! waiting lanes are released to run on their own (a *yield*). The scheduler
+//! `its.yield_backedges` backward branches while some lanes wait, with no
+//! lane arriving at a convergence barrier in between, the waiting lanes are
+//! released to run on their own (a *yield*). Counting only back edges
+//! without a new arrival bounds how long a lock holder waits by a few
+//! iterations of the spinning lanes, while a loop whose lanes keep leaving
+//! (divergent trip counts) still reconverges at its exit. The scheduler
 //! picks, among the groups whose next instruction can issue, the one with
 //! the lane that issued least recently, so no runnable group starves.
+//!
+//! SG collectives (`shfl`, `vote`, `sgreduce`, `sgscan`) wait for the SG
+//! as under MIMD: lanes at one issue only once every other live lane waits
+//! (at a collective, a convergence barrier or `bar.sync`) or has exited, so
+//! a yield never splits the lanes a collective combines.
 //!
 //! The scoreboard stays per warp (as on real hardware): interleaved groups
 //! see each other's in-flight registers.
@@ -34,12 +43,19 @@ pub(super) struct Lanes {
     /// Lanes waiting at `bar.sync`. The warp arrives at the block barrier
     /// once all of its live lanes wait there.
     pub(super) at_bar: u64,
+    /// Lanes that executed `bar.arrive` in the current phase of a named
+    /// barrier. The warp arrives once all of its live lanes have.
+    pub(super) arr: u64,
     /// Cycle at which each lane last issued (scheduling age).
     last: [u64; MAX_LANES],
     /// Convergence barriers: (reconvergence PC, participating lanes).
     cbar: Vec<(u32, u64)>,
-    /// Backward branches taken while some lanes wait at a convergence barrier.
+    /// Backward branches taken while some lanes wait at a convergence
+    /// barrier, since the last time a lane arrived at one.
     spins: u32,
+    /// The lanes that waited at a convergence barrier at the last backward
+    /// branch (a lane not among them has arrived since).
+    seen: u64,
 }
 
 /// A group of lanes at the same PC: (pc, lanes, oldest last-issue cycle).
@@ -47,16 +63,27 @@ type Group = (u32, u64, u64);
 
 impl Lanes {
     pub(super) fn new(mask: u64) -> Self {
-        Lanes { pc: [0; MAX_LANES], live: mask, at_bar: 0, last: [0; MAX_LANES], cbar: Vec::new(), spins: 0 }
+        Lanes {
+            pc: [0; MAX_LANES],
+            live: mask,
+            at_bar: 0,
+            arr: 0,
+            last: [0; MAX_LANES],
+            cbar: Vec::new(),
+            spins: 0,
+            seen: 0,
+        }
     }
 
     pub(super) fn reset(&mut self, mask: u64) {
         self.pc = [0; MAX_LANES];
         self.live = mask;
         self.at_bar = 0;
+        self.arr = 0;
         self.last = [0; MAX_LANES];
         self.cbar.clear();
         self.spins = 0;
+        self.seen = 0;
     }
 
     /// Live lanes that have reached the PC of barrier `b`.
@@ -91,6 +118,7 @@ impl Lanes {
                 self.cbar.swap_remove(i);
                 mx.reconvergences += 1;
                 self.spins = 0;
+                self.seen = 0;
             } else {
                 i += 1;
             }
@@ -107,6 +135,7 @@ impl Lanes {
             mx.yields += 1;
         }
         self.spins = 0;
+        self.seen = 0;
     }
 
     /// Runnable lane groups, oldest first (ties: lower PC).
@@ -136,6 +165,30 @@ impl Lanes {
     }
 }
 
+/// Read-only view of an SG's lanes, for snapshots.
+pub(super) struct LanesView<'a> {
+    pub(super) pc: &'a [u32; MAX_LANES],
+    pub(super) last: &'a [u64; MAX_LANES],
+    pub(super) live: u64,
+    pub(super) at_bar: u64,
+    /// Lanes blocked at a convergence barrier.
+    pub(super) waiting: u64,
+    pub(super) cbar: &'a [(u32, u64)],
+}
+
+impl Lanes {
+    pub(super) fn view(&self) -> LanesView<'_> {
+        LanesView {
+            pc: &self.pc,
+            last: &self.last,
+            live: self.live,
+            at_bar: self.at_bar,
+            waiting: self.waiting(),
+            cbar: &self.cbar,
+        }
+    }
+}
+
 /// Pick the group of warp `wi` to issue next and check it. The chosen group
 /// is left in the warp's stack as a single entry, which is what `Sm::exec`
 /// executes.
@@ -143,7 +196,7 @@ pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check
     let (warps, mx, units, held) = (&mut sm.warps, &mut sm.mx, &sm.units, &sm.ldst_held);
     let w = &mut warps[wi];
     if w.at_barrier {
-        return Check::Stall(Reason::Barrier, u64::MAX);
+        return Check::Stall(Reason::Barrier, w.bt.until);
     }
     let mut lanes = w.x.its.take().expect("ITS warp has lane state");
     lanes.release(mx);
@@ -154,6 +207,20 @@ pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check
         // complete (e.g. a participant waits at `bar.sync`): give them up.
         lanes.yield_waiting(mx);
         lanes.groups(&mut groups);
+    }
+    // SG collectives wait for the SG, as under MIMD: a group at one issues
+    // only once no other lane can still run (every other live lane waits at
+    // a collective, a convergence barrier or `bar.sync`, or has exited),
+    // the group at the lowest collective PC first. Lanes that a yield
+    // released therefore meet the others at the collective again.
+    let coll = |g: &Group| super::mimd::is_collective(&c.k.instrs[g.0 as usize]);
+    if groups.iter().any(coll) {
+        if groups.iter().any(|g| !coll(g)) {
+            groups.retain(|g| !coll(g));
+        } else {
+            let lowest = groups.iter().map(|g| g.0).min().expect("a group");
+            groups.retain(|g| g.0 == lowest);
+        }
     }
     let mut best: Option<(Reason, u64, Group)> = None;
     let mut ready = None;
@@ -223,8 +290,17 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
             lanes.add_barrier(ins.reconv, mask0 & lanes.live);
         }
         let back = ins.target <= pc0 && (0..64).any(|l| (mask0 >> l) & 1 == 1 && lanes.pc[l] == ins.target);
-        if back && lanes.waiting() != 0 {
-            lanes.spins += 1;
+        let waiting = if back { lanes.waiting() } else { 0 };
+        if waiting != 0 {
+            // Only back edges without progress count: a lane that arrived at
+            // a convergence barrier since the previous one (or with this
+            // branch) starts the count anew.
+            if waiting & !lanes.seen != 0 {
+                lanes.spins = 0;
+            } else {
+                lanes.spins += 1;
+            }
+            lanes.seen = waiting;
             if lanes.spins >= c.cfg.its.yield_backedges {
                 lanes.yield_waiting(mx);
             }
@@ -233,5 +309,13 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
     ex.done = lanes.live == 0;
     // The warp arrives at the block barrier when its last running lane does.
     ex.barrier = !ex.done && lanes.live & !lanes.at_bar == 0 && (ex.barrier || exited != 0);
+    // `bar.arrive`: the warp arrives (once) when all of its live lanes have.
+    if ex.arrive {
+        lanes.arr |= mask0 & lanes.live;
+    }
+    ex.arrive = !ex.done && lanes.arr != 0 && lanes.live & !lanes.arr == 0 && (ex.arrive || exited != 0);
+    if ex.arrive {
+        lanes.arr = 0;
+    }
     w.x.its = Some(lanes);
 }

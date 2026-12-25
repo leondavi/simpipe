@@ -112,6 +112,11 @@ impl ModelState {
         };
     }
 
+    /// Issue-slot reasons of each scheduler in the last evaluated cycle.
+    pub(super) fn sched_now(&self) -> &[StallBreakdown] {
+        &self.sched_now
+    }
+
     /// Account `n` cycles that look like the last evaluated one.
     pub(super) fn account(&mut self, n: u64) {
         for (acc, now) in self.sched_acc.iter_mut().zip(&self.sched_now) {

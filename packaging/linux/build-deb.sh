@@ -79,9 +79,11 @@ License: GPL-3.0-or-later
 Files: usr/share/simpipe/examples/third_party/* usr/share/simpipe/examples/bin/*
 Copyright: their respective authors
 License: various
- The bundled benchmarks (CoreMark, Dhrystone, Embench) keep their own
- licenses; see the license files under
- /usr/share/simpipe/examples/third_party/.
+ The bundled benchmarks (CoreMark, Dhrystone, Embench) and the C library and
+ runtime statically linked into the executables (musl libc and the Zig
+ compiler runtime, MIT) keep their own licenses; see
+ /usr/share/simpipe/examples/third_party/README.md and the license files
+ under /usr/share/simpipe/examples/third_party/.
 
 Files: usr/bin/*
 Copyright: their respective authors

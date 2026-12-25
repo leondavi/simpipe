@@ -1,5 +1,296 @@
 # Changelog
 
+## v0.1.5 (2026-12-25)
+
+### Cores tab
+- **A Cores tab in CPU mode**, next to Pipeline:
+  - Every core and hardware thread at a glance: its model and current stall,
+    an IPC ring, a chip per hardware thread coloured by state (running,
+    ready, blocked, idle, exited) with the PC and disassembly of its oldest
+    instruction, ROB / issue queue / load-store queue occupancy, and cache
+    and branch figures. Cards turn compact beyond 16 cores.
+  - A detail panel per core shows:
+    - its hardware threads, with PC, function, instructions, IPC and the
+      futex a blocked thread waits on;
+    - the oldest instructions in the window and why each one waits;
+    - recent IPC and occupancy;
+    - recently committed PCs;
+    - its private caches;
+    - buttons to open the core's pipeline, or its code at the PC.
+  - A sortable, filterable table of a multithreaded process's software
+    threads, with their placement over time.
+  - SMT cores show one row per thread, with its share of the window.
+- **A Cores tab in GPU mode**, after Architecture, live during stepped
+  launches and as the final state afterwards:
+  - a CU grid that scales from one CU to more than a hundred;
+  - per CU:
+    - its work-groups, each with a ring for the barrier, collective or grid
+      barrier it is gathering at;
+    - its schedulers;
+    - a table of its SGs: PC and instruction, active-lane strip, state, what
+      it waits on, recent PCs, and divergence state;
+  - "Show in Kernel" opens the listing at an SG's PC.
+- The Pipeline tab records any core, and the Registers and Code tabs show
+  any hardware thread, chosen from the Cores tab or their own pickers.
+- Engine and API:
+  - `Simulation::cores_snapshot()` and `LaunchRun::cores_snapshot()` return
+    serializable snapshots that cost nothing unless called.
+  - Python: `Simulator.cores()` and `LaunchRun.cores()`.
+  - CLI: `simpipe run --cores-report`.
+
+### Multithreaded programs
+- **OpenMP.** Statically linked OpenMP programs run on both ISAs with
+  libgomp and libomp. An example (`omp-kernels`: worksharing loops,
+  reductions, barriers, critical sections, atomics, locks, tasks) builds
+  with `examples/multicore/build_openmp.sh`. It is not bundled, because the
+  OpenMP runtimes are not MIT-licensed. The bundled `mt-pthreads` covers
+  POSIX threads: mutexes, condition variables, rwlocks, barriers,
+  semaphores, timed waits and TLS.
+- **Timed waits and sleeps follow the simulated clock.**
+  - Futex timeouts, `nanosleep` and `clock_nanosleep` block only the calling
+    thread, until its deadline.
+  - `pthread_cond_timedwait`, `sem_timedwait` and the rest wait as long as
+    on a machine of that clock.
+  - Idle cores skip ahead to the next deadline.
+- **Affinity.** `sched_setaffinity` and `pthread_setaffinity_np` are
+  honoured, `sched_getaffinity` and `getcpu` report the thread's mask and
+  context, and `sim.thread_placement` is `spread` or `compact`.
+- **CPU files.** `/sys/devices/system/cpu` and `/proc/cpuinfo` describe the
+  hardware contexts.
+- **Operating-system costs**, off by default: `sim.os.syscall_cycles`,
+  `context_switch_cycles` and `futex_wake_cycles`.
+- **Per-thread statistics:**
+  - cycles by state, futex waits and timeouts, sleeps, contexts and
+    migrations, history and affinity, and per-context statistics;
+  - the report has a multicore section (per core and per thread; the top
+    eight above eight cores) and `--cores-report` prints it in full;
+  - Python: `Stats.threads()`, `threads_table()`, `cores_table()`,
+    `coherence_summary()`, `noc_summary()` and `Simulator.thread_snapshot()`.
+- **Simultaneous multithreading in the out-of-order core** (`ooo.threads` 1
+  to 8):
+  - Per-thread architectural state, rename map, return stack, fetch buffer,
+    ROB and load/store queues. Shared issue queue, functional units, caches
+    and branch tables.
+  - Each structure is `shared` or `partitioned` (`ooo.smt.*`).
+  - ICOUNT or round-robin fetch, and per-thread or shared branch history.
+  - Per-thread squash and memory ordering, and per-thread wrong paths.
+  - Each SMT thread is a hardware context for `--multithreaded` programs.
+  - The vector register file sizes itself for the threads
+    (`ooo.vec_phys_regs = 0`, automatic).
+  - One thread gives exactly the earlier results.
+- **Memory system for many cores:**
+  - a bounded coherence directory (`mem.coherence.directory_entries`,
+    `directory_assoc`) with back-invalidation;
+  - memory controllers placed on the interconnect (`mem.noc.mc_placement`
+    `corners` or `edges`);
+  - a report summary that stays short at 64 cores;
+  - up to 24% faster simulation at 64 cores, with identical results.
+- **A parallel benchmark suite** for both ISAs:
+  - `par-matmul`, `par-histogram`, `par-stencil`, `par-locks`,
+    `par-rwlock`, `par-workqueue`, `par-stream` and `par-firsttouch`, each
+    self-checking, with the same checksum for every thread count;
+  - `examples/multicore/run_suite.py` prints speedup with an Amdahl fit,
+    efficiency, coherence and interconnect tables;
+  - Python `sp.sweep_cores(...)` with `.amdahl()`;
+  - multithreaded runs report region-of-interest cycles.
+- Fixes:
+  - Exited threads release their memory, and the thread limit counts live
+    threads: 4,000 sequential threads use 13 MB instead of 3.2 GB.
+  - x86-64 `cpuid` reports the caches, which glibc's memcpy needs; copies
+    of a few KiB hung glibc-linked x86-64 programs.
+
+### GPU work-group synchronization
+- **Scopes and orderings** on fences, barriers and atomics (`.sg .wg .dev
+  .sys`; `.relaxed .acquire .release .acq_rel .sc`), with the right
+  visibility under `memory_model = "relaxed"`. `bar.sync.wg/.dev/.sys` are
+  barriers with a fence.
+- **Work-group collectives:** `wgreduce`, `wgscan`, `wgbcast`, and all the
+  OpenCL `work_group_*` functions, for any WG size under every execution
+  model.
+- **Grid-wide sync:** `grid.sync` with cooperative launches
+  (`simpipe gpu --cooperative`, `Device.launch(..., cooperative=True)`).
+- **A barrier timing model.** Each barrier tracks its arrivals, a fenced
+  barrier waits for its SGs' memory operations, and
+  `barrier.release_latency` is paid once per instance. The barrier
+  statistics are:
+  - instances, arrival skew, SG wait, release latency and fence drain;
+  - the per-instruction barrier wait;
+  - SGs waiting at barriers in the timeline;
+  - a dashboard card;
+  - `simpipe gpu --profile`.
+- **OpenCL fences:**
+  - `mem_fence`, `work_group_barrier(flags, scope)` and
+    `atomic_work_item_fence` work;
+  - `barrier(CLK_GLOBAL_MEM_FENCE)` now waits for outstanding global
+    accesses;
+  - atomic loads read the coherent value.
+- **Clear deadlock diagnostics,** and errors for mismatched barrier counts.
+- New examples `grid_reduce.simt` and `barrier_imbalance.simt`, and Lab 12
+  "Barriers and load imbalance in a work-group".
+
+### GPU accuracy and speed
+- Fixes:
+  - SIMT and ITS lanes reconverge after a guarded `exit` or an OpenCL early
+    `return` inside a loop. Collectives, shuffles and barriers after such a
+    loop used to see only some lanes.
+  - Under ITS, SG collectives wait for all live lanes, and waiting lanes
+    yield after two back edges without progress (`its.yield_backedges`
+    default 2): a spin-lock kernel went from 899K to 63K cycles.
+  - The relaxed memory model includes a CU's own in-flight stores in L1
+    fills.
+  - The L2 tracks which bytes of a partly written line are valid.
+  - Atomics carry their operands across the crossbar.
+  - Narrow units return results after all their passes.
+  - Concurrent kernels on streams share the CUs fairly; they used to run
+    twice as slowly as in series.
+- OpenCL:
+  - 64-bit integer add, subtract, multiply, shifts, logic, compares and
+    conversions are exact, and the rest is rejected with a clear error;
+    see the OpenCL guide for the one remaining limitation.
+  - `exp`, `exp10` and `pow` are accurate to under 1 ulp.
+  - `fmod` is exact.
+  - `vloadn`/`vstoren` work.
+  - Errors name the unsupported built-in.
+- Heterogeneous mode:
+  - copies stay within one allocation, and bad host pointers return EFAULT;
+  - pending downloads are capped;
+  - statistics keep the first 256 launches in full, with totals for all;
+  - kernels and configurations are freed with the device.
+- GPU simulation is 9 to 13% faster on one host thread, with identical
+  statistics, and large kernels assemble in milliseconds instead of
+  seconds.
+
+### Legacy simpipe (v1) in Rust
+- `simpipe legacy run|regression|config|params` reproduces the original
+  simpipe's experiments on its gem5 traces, with no Python needed. It takes
+  the v1 parameters and runs the original 324-point regression in parallel,
+  with deterministic rows.
+- `simpipe.legacy` in Python keeps its API on top of the same engine code.
+- The original Python model moved, with its history, to
+  https://github.com/leondavi/legacy_simpipe. It is cited in the README,
+  the guide and CITATION.cff. The sample traces are in
+  `examples/legacy/traces/` and ship with the installers.
+
+### Installers
+- `scripts/install.sh` and `scripts/install.ps1` ship with every release.
+  Install the latest version with:
+  - `curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh`
+  - `irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex`
+
+  Pin a version through `releases/download/vX.Y.Z/`.
+
+### Desktop app
+- Long runs stay small and fast:
+  - snapshots are shared;
+  - a minimized window queues nothing;
+  - output arrives in increments;
+  - plots are decimated;
+  - the new `sim.max_samples` (default 65,536) merges time-series samples
+    past the cap, so CLI and Python runs stay bounded too. A very long run
+    went from 1.7 GB to 170 MB in the app, and from 387 MB to 28 MB in the
+    CLI.
+- Narrow windows and large interface scales:
+  - the top bar tightens and extra tabs go into a **+N** menu;
+  - the configuration panel folds;
+  - banners never overlap;
+  - pickers use ellipses;
+  - the Architecture tab scales.
+- **Step** steps on click, and its chevron offers larger steps.
+- Fixes:
+  - multi-core functional-unit utilization;
+  - a stale GPU snapshot after a restart;
+  - Reset leaving old values;
+  - axis ranges, titles and units;
+  - Sweep can be cancelled;
+  - the session is restored field by field;
+  - the Pipeline tab's diagram.
+
+### Python and command line
+- Python:
+  - every size and index argument is checked, so bad values raise
+    `ValueError` instead of aborting, hanging or exhausting memory;
+  - locks are taken without the GIL;
+  - Ctrl-C interrupts `run()`, which resumes with identical results.
+- `simpipe sweep` validates every parameter first, and exits with code 2
+  when runs fail.
+- Guest files are sparse and share `sim.max_guest_mem_mb`: a 1 GiB file took
+  1.08 GB of host memory, now 6 MB.
+- Program output is bounded: the first 8 MiB and the last 8 MiB beyond
+  24 MiB, while `--echo` still streams everything.
+
+### CPU and ISA accuracy
+- DRAM:
+  - Write latency (`t_cwl`), write recovery (`t_wr`) and read-to-precharge
+    (`t_rtp`) are modelled, with JEDEC values in every preset. A row
+    conflict after a write now costs about 60 cycles more than after a
+    read, so write-heavy, DRAM-bound runs take longer.
+  - Bus utilization is exact and never exceeds 100%.
+  - FR-FCFS row hits that extend an open row keep the younger activates'
+    tRRD/tFAW bookings and respect refresh.
+- A demand access that merges into an in-flight miss counts the levels that
+  miss went to. Late prefetches no longer appear as next-level hits in
+  top-down, the per-PC profile and the wrong-path statistics.
+- In-order core:
+  - write-after-write hazards are honoured;
+  - the per-PC profile charges only the instruction that cannot issue, and
+    fills the stall-cause and bad-speculation columns.
+- `simpipe trace`:
+  - runs on out-of-order presets; it used to panic there;
+  - a trace directory gives each hardware thread its own file, in thread
+    order.
+- x86-64:
+  - relative paths work: glibc's 32-bit `AT_FDCWD` is honoured;
+  - the GPU device calls of heterogeneous mode are mapped;
+  - `rep` string instructions follow the micro-op rules, with one branch
+    per iteration;
+  - the address-size prefix is honoured on string instructions and
+    `jecxz`;
+  - instructions over 15 bytes fault, and misaligned legacy-SSE operands
+    raise #GP;
+  - x87 NaN and denormal priority is right;
+  - `bsf`/`bsr`, `popf` and the CPUID leaves above the maximum are
+    corrected.
+- RISC-V:
+  - masked vector stores may store `v0`;
+  - misaligned LR/SC/AMO fault;
+  - `ebreak` ends the program as SIGTRAP;
+  - machine-mode CSRs trap in user mode;
+  - the assembler encodes `fcvt.d.w/wu/d.s` as GNU as does and accepts more
+    standard pseudo-instructions.
+- The guest file system has a `/tmp`, so `tmpfile()` and `mkstemp()` work.
+- Branch-history and MSHR bookkeeping is faster: 2 to 5% fewer host
+  instructions on detailed CPU runs, with identical results.
+- Bundled executables link only MIT-licensed runtimes (musl and Zig's
+  compiler runtime), and their notices are in `examples/third_party`.
+- `examples/gpu/warp_shuffle_reduce.simt` is now `sg_shuffle_reduce.simt`.
+- `simpipe_roi.h` marks regions of interest on x86-64 too.
+
+### Documentation
+- The README, website and guide are rewritten for clarity, with every
+  command and output checked against this release.
+- New sections cover:
+  - OpenMP;
+  - timed waits;
+  - SMT;
+  - the bounded directory;
+  - barrier timing and scopes;
+  - the Cores tabs;
+  - the parallel suite;
+  - legacy v1.
+- Two new teaching labs: "Scaling a parallel program" and "Barriers and
+  load imbalance in a work-group".
+- The wiki has new pages and architecture diagrams.
+
+### Compatibility
+- Default results match v0.1.4, except:
+  - the deliberate timing fixes: DRAM write latency and recovery, in-order WAW hazards, x86 `rep` instructions, the
+    ITS yield default, concurrent kernels, and the L2's partial-line
+    tracking;
+  - OpenCL `barrier(CLK_GLOBAL_MEM_FENCE)` now waits for memory;
+  - the issue-slot attribution of kernels with barriers changed; their
+    cycle counts did not.
+- Older statistics JSON still loads.
+
 ## v0.1.4 (2026-12-24)
 
 ### Multithreaded programs, coherence and the interconnect

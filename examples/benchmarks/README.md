@@ -1,9 +1,14 @@
 # Memory and loop-kernel benchmarks
 
 Small C benchmarks written for simpipe, for studying the memory hierarchy
-and dense loop nests. Four of them stress memory in different ways
-(`mem-*`); four are dense kernels written as plain affine loops over static
-arrays (`loop-*`), the style that polyhedral loop optimizers work on.
+and dense loop nests. They are short enough to simulate in seconds, check
+their own answers, and each one isolates a single behaviour, so a change to
+the caches, the prefetchers or the DRAM shows up clearly in the numbers.
+
+Four of them stress memory in different ways (`mem-*`): bandwidth, latency,
+a sparse gather and a graph traversal. The other four are dense kernels
+written as plain affine loops over static arrays (`loop-*`), the style that
+polyhedral loop optimizers work on.
 
 Prebuilt static Linux executables for RISC-V (RV64GC) and x86-64 are in
 [`../bin/riscv`](../bin/riscv) and [`../bin/x86`](../bin/x86), so simpipe
@@ -45,7 +50,8 @@ and the self-check in detail.
 
 Every program prints one line that ends in a 64-bit checksum, and exits with
 0 when its self-check passed, 1 when it failed and 2 on a usage error. The
-checks compare against independent computations rather than a stored answer:
+checks compare against independent computations rather than a stored
+answer, so they catch a wrong result even for a size nobody has run before:
 
 - `mem-stream`: every element against the closed form after R repetitions
   (with q = 0.5 one repetition scales `a` by exactly 5/4).
@@ -79,9 +85,11 @@ setup and the self-check are outside the region. With
 of the program functionally, so the output and the exit code are those of a
 full run.
 
-- The header emits the marker on RISC-V only. The x86-64 builds have no
-  markers, so `sim.roi_only` stops with an error on them; use
-  `--fast-forward` and `--max-insts` there instead.
+- The header emits the marker on RISC-V only, so the x86-64 builds have no
+  markers and `sim.roi_only` stops with an error on them; use
+  `--fast-forward` and `--max-insts` there instead. (simpipe itself also
+  understands the marker on x86-64, as a `syscall` with `rax = 0x5150`;
+  the parallel suite in [`../multicore`](../multicore) emits it that way.)
 - The code before the region runs functionally and does not warm the caches,
   so the region starts with cold caches (`--warmup N` instead warms them
   with the region's first N instructions, which are then not timed). For

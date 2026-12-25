@@ -1,19 +1,21 @@
 ---
 title: Extending simpipe
 description: How to add your own components to the simulator engine - branch predictors, cache replacement policies and prefetchers - each in one new Rust file and one registration line, with complete worked examples.
-lede: simpipe's research components sit behind small Rust traits with a registry. A new design is one new source file plus one registration line, and it is then selectable from the configuration, the CLI, Python and the GUI like the built-in ones; the core of the simulator stays untouched.
+lede: Want to try your own branch predictor, replacement policy or prefetcher? Each one sits behind a small Rust trait with a registry, so a new design is one source file plus one registration line. It is then selectable from the configuration, the CLI, Python and the GUI like the built-in ones, and the core of the simulator stays untouched.
 ---
+
+The pattern is the same for all three kinds of plug-in: implement the trait, register the type, rebuild, and select it by name. You then compare it with the built-in designs using the tools you already know, `simpipe sweep`, `sp.sweep` or the GUI's Sweep tab, on the bundled benchmarks or your own programs. You need a Rust toolchain and a checkout (see [Build from source](quick-start.html#build-from-source)); the [architecture guide](architecture.html) explains how the rest of the engine fits around these components.
 
 ## Adding a branch predictor {#branch-predictor}
 
-The branch unit (`src_rs/simpipe-core/src/bpred/`) owns everything that is common to every predictor: the BTB and level-0 BTB, the return-address stack, the global and path histories, the queue of updates waiting for their branch to commit, and the save and restore of speculative state around a wrong path. A predictor only decides directions (or targets) and learns from outcomes. Two traits in `bpred/api.rs` define the interface:
+The branch unit (`src_rs/simpipe-core/src/bpred/`) owns everything that is common to every predictor: the BTB and level-0 BTB, the return-address stack, the global and path histories, the queue of updates waiting for their branch to commit, and the save and restore of speculative state around a wrong path. That leaves a predictor with just its own job: decide directions (or targets) and learn from outcomes. Two traits in `bpred/api.rs` define the interface:
 
 | Trait | Predicts | Selected by |
 |---|---|---|
 | `DirPredictor` | the direction of conditional branches | `bpred.kind` |
 | `IndirectPredictor` | the target of indirect jumps and calls (returns use the return stack) | `bpred.indirect_kind` |
 
-The built-in predictors use the same interface: `static_not_taken`, `static_btfn`, `bimodal`, `gshare`, `tournament`, `tage`, `perfect`, `tage_sc_l` and `perceptron` for directions, and `table` and `ittage` for indirect targets. Each lives in its own file in that directory and is a good starting point.
+The built-in predictors use exactly the same interface: `static_not_taken`, `static_btfn`, `bimodal`, `gshare`, `tournament`, `tage`, `perfect`, `tage_sc_l` and `perceptron` for directions, and `table` and `ittage` for indirect targets. Each lives in its own file in that directory, so the closest one to your idea is a good starting point.
 
 ### The direction-predictor contract
 
@@ -27,7 +29,7 @@ pub trait DirPredictor: Send + DirClone {
 }
 ```
 
-The branch unit calls the methods in this order for every conditional branch:
+The branch unit calls the methods in this order for every conditional branch. Getting the order right is most of the work:
 
 {.steps}
 1. **`predict`** at fetch. It reads the tables and must not change them: it also serves wrong-path fetch, which never trains. Record whatever training will need (table indices, tags, a sum) in `meta`: 20 32-bit words (`meta.w`) and 32 16-bit slots (`meta.h`).
@@ -39,7 +41,7 @@ The branch unit calls the methods in this order for every conditional branch:
 
 ### Worked example: gselect
 
-gselect indexes a table of 2-bit counters with the concatenation of low PC bits and recent global history bits (gshare XORs them instead). The whole predictor is one file:
+gselect indexes a table of 2-bit counters with low PC bits concatenated with the most recent global history bits (gshare XORs them instead). The whole predictor fits in one short file:
 
 ```rust title="src_rs/simpipe-core/src/bpred/gselect.rs"
 //! gselect: 2-bit counters indexed by low PC bits concatenated with the
@@ -98,14 +100,18 @@ registry! {
 }
 ```
 
-Rebuild, and the predictor is selectable everywhere a built-in one is:
+Rebuild (`cargo build --release -p simpipe-cli`), and the predictor is selectable everywhere a built-in one is:
 
 ```shell
 simpipe run coremark -p ooo-medium -s bpred.kind=gselect
 simpipe sweep examples/riscv/branchy.s --param bpred.kind=gshare,gselect,tage
 ```
 
-In Python use `cfg["bpred.kind"] = "gselect"`; the GUI's configuration editor lists it in the predictor menu. A misspelt name is rejected with the list of registered predictors.
+In Python use `cfg["bpred.kind"] = "gselect"`; the GUI's configuration editor lists it in the predictor menu. A misspelt name, or one used with a binary built before you registered it, is rejected with the list of registered predictors:
+
+```output
+simpipe: config error: bpred.kind: unknown branch direction predictor `gselect` (registered: static_not_taken, static_btfn, bimodal, gshare, tournament, tage, perfect, tage_sc_l, perceptron)
+```
 
 ### Predictors with private history
 
@@ -135,14 +141,14 @@ A predictor may read any existing `bpred.*` key. To add a key of its own, add th
 
 ## Adding a cache policy or prefetcher
 
-Cache replacement policies and prefetchers are plug-ins of the cache model in `src_rs/simpipe-core/src/mem/`:
+Replacement policies and prefetchers are where many cache studies start, so they are plug-ins of the cache model in `src_rs/simpipe-core/src/mem/`:
 
 | Directory | Trait | Built in |
 | --- | --- | --- |
 | `mem/replacement/` | `ReplacementPolicy` | `lru`, `plru`, `srrip`, `random`, `drrip`, `ship` |
 | `mem/prefetch/` | `PrefetchPolicy` | `next_line`, `stride`, `stream`, `best_offset` |
 
-The cache core (`mem/cache.rs`) keeps the tags, the dirty bits, the MSHRs, the ports and every statistic. It asks the policy only the questions that are the policy's to answer, and tells it about the events that change its state. A configuration names a plug-in by the name of its file:
+The cache core (`mem/cache.rs`) keeps the tags, the dirty bits, the MSHRs, the ports and every statistic. It asks the policy only the questions that are the policy's to answer, and tells it about the events that change its state, so your code never has to deal with timing or bookkeeping. A configuration names a plug-in by the name of its file:
 
 ```toml
 [mem.l2]
@@ -150,7 +156,7 @@ replacement = "my_policy"
 prefetcher = { kind = "my_prefetcher", degree = 2 }
 ```
 
-Configurations are validated against the registry, so a misspelled name is reported with the list of valid ones, and a prefetcher's parameters are checked by the prefetcher itself before the run starts.
+Configurations are checked against the registry, so a misspelled name is reported with the list of valid ones, and a prefetcher checks its own parameters before the run starts.
 
 ### How the cache uses a replacement policy
 
@@ -168,7 +174,7 @@ The trait requires `Clone + Send + Sync` (caches are cloned and may be simulated
 
 ### Worked example: an LRU-insertion policy
 
-The LRU insertion policy (LIP, from the adaptive insertion work of Qureshi et al., ISCA 2007) is LRU with one change: a new line is inserted at the least recently used position instead of the most recent one, and is promoted only if it is hit. A loop larger than the cache then keeps most of its lines instead of evicting each one before its reuse.
+The LRU insertion policy (LIP, from the adaptive insertion work of Qureshi et al., ISCA 2007) is LRU with one change: a new line goes in at the least recently used position instead of the most recent one, and moves up only if it is hit. A loop larger than the cache then keeps most of its lines, where plain LRU evicts each one just before its reuse.
 
 Create `src_rs/simpipe-core/src/mem/replacement/lip.rs`:
 
@@ -234,13 +240,13 @@ A prefetcher implements one required method and one optional one:
 | `on_access(access, throttle, out)` | Every demand access of the cache. `access` carries the byte and line address, the PC, the cycle and `miss_or_tag`: true on a demand miss or on the first demand hit to a prefetched line, the usual prefetch trigger. Push the byte addresses to prefetch into `out`, nearest first. |
 | `on_fill(line, ready, prefetch)` | A line arrives: a demand miss, or one of this prefetcher's requests (`prefetch`), with the cycle `ready` its data is there. Used by prefetchers that measure timeliness, such as `best_offset`. Optional. |
 
-The core does the rest: it drops addresses that are already cached, sends the others through the cache's MSHRs and its 8-entry prefetch queue, counts `prefetches`, `useful_prefetches`, `late_prefetches` and `dropped_prefetches`, and inserts prefetched lines with low priority in the replacement policy. `throttle.allows()` is the accuracy feedback that the `next_line` prefetcher follows (with `prefetch_throttle = true`); call it once per trigger if your prefetcher should back off when its prefetches go unused.
+The cache core does the rest: it drops addresses that are already cached, sends the others through the cache's MSHRs and its 8-entry prefetch queue, counts `prefetches`, `useful_prefetches`, `late_prefetches` and `dropped_prefetches`, and inserts prefetched lines with low priority in the replacement policy. `throttle.allows()` is the accuracy feedback that the `next_line` prefetcher follows (with `prefetch_throttle = true`); call it once per trigger if your prefetcher should back off when its prefetches go unused.
 
 The builder receives the parameters of the configuration's table through `Params`, which checks types and ranges and reports unknown keys, so a bad configuration fails with a clear message before the run.
 
 ### Worked example: an adjacent-line prefetcher
 
-An adjacent-line prefetcher treats lines as aligned pairs (or groups of `group` lines) and, on a miss, fetches the rest of the group. Create `src_rs/simpipe-core/src/mem/prefetch/adjacent.rs`:
+An adjacent-line prefetcher treats lines as aligned pairs (or groups of `group` lines) and, on a miss, fetches the rest of the group. It is about as simple as a prefetcher gets, which makes it a good template. Create `src_rs/simpipe-core/src/mem/prefetch/adjacent.rs`:
 
 ```rust
 //! Adjacent-line prefetcher: on a demand miss, fetch the other lines of the
@@ -294,7 +300,7 @@ A wrong parameter is caught at start-up, for example `group = 3` gives `mem.l2.p
 
 ### Testing a plug-in
 
-Test the policy on its own with a short, exactly predictable access sequence, then in a cache. The tests next to the built-in plug-ins show the pattern; for LIP, a loop over 1.5 times the capacity of one set separates it from LRU:
+A plug-in that compiles is not yet a plug-in that works. Test it first on a short access sequence whose outcome you can predict exactly, then inside a cache. The tests next to the built-in plug-ins show the pattern; for LIP, a loop over 1.5 times the capacity of one set separates it clearly from LRU:
 
 ```rust
 #[test]

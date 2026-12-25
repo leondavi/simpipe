@@ -1,6 +1,6 @@
 //! Parameter sweeps run on background threads.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,7 +47,13 @@ pub struct SweepState {
     pub running: bool,
     pub total: usize,
     pub results: Vec<Option<SweepPoint>>,
+    /// The last sweep was cancelled before every point finished.
+    pub cancelled: bool,
     rx: Option<Receiver<(usize, SweepPoint)>>,
+    /// Set to stop the sweep's threads.
+    cancel: Arc<AtomicBool>,
+    /// Sweep threads still running (they stop soon after a cancel).
+    live: Arc<AtomicUsize>,
 }
 
 impl Default for SweepState {
@@ -61,7 +67,10 @@ impl Default for SweepState {
             running: false,
             total: 0,
             results: Vec::new(),
+            cancelled: false,
             rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            live: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -98,6 +107,9 @@ impl SweepState {
         self.total = values.len();
         self.results = vec![None; values.len()];
         self.running = true;
+        self.cancelled = false;
+        // A fresh flag: threads of a cancelled sweep keep theirs.
+        self.cancel = Arc::new(AtomicBool::new(false));
         let path = self.path.clone();
         let max_insts = self.max_insts;
         let values = Arc::new(values);
@@ -107,18 +119,41 @@ impl SweepState {
         for _ in 0..threads {
             let (values, next, tx, base, source, path) =
                 (values.clone(), next.clone(), tx.clone(), base.clone(), source.clone(), path.clone());
-            thread::spawn(move || loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= values.len() {
-                    break;
+            let (cancel, live) = (self.cancel.clone(), self.live.clone());
+            live.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= values.len() || cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let v = &values[i];
+                    let Some(p) = run_point(&base, &source, &path, v, max_insts, &cancel) else { break };
+                    if tx.lock().unwrap_or_else(|e| e.into_inner()).send((i, p)).is_err() {
+                        break;
+                    }
                 }
-                let v = &values[i];
-                let p = run_point(&base, &source, &path, v, max_insts);
-                if tx.lock().unwrap().send((i, p)).is_err() {
-                    break;
-                }
+                live.fetch_sub(1, Ordering::SeqCst);
             });
         }
+    }
+
+    /// Stop a running sweep: the points done so far stay, the others are
+    /// abandoned (their simulations stop within a step).
+    pub fn cancel(&mut self) {
+        if !self.running {
+            return;
+        }
+        self.poll();
+        self.cancel.store(true, Ordering::Relaxed);
+        self.running = false;
+        self.cancelled = self.results.iter().any(|r| r.is_none());
+        self.rx = None;
+    }
+
+    /// Sweep threads still running.
+    pub fn live_threads(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
     }
 
     pub fn poll(&mut self) {
@@ -155,7 +190,15 @@ impl SweepState {
     }
 }
 
-fn run_point(base: &SimConfig, source: &Source, path: &str, value: &str, max_insts: u64) -> SweepPoint {
+/// Run one point of the sweep; `None` if it was cancelled.
+fn run_point(
+    base: &SimConfig,
+    source: &Source,
+    path: &str,
+    value: &str,
+    max_insts: u64,
+    cancel: &AtomicBool,
+) -> Option<SweepPoint> {
     let mut pt = SweepPoint {
         value: value.to_string(),
         x: value.parse::<f64>().ok(),
@@ -176,11 +219,18 @@ fn run_point(base: &SimConfig, source: &Source, path: &str, value: &str, max_ins
     if max_insts > 0 {
         cfg.sim.max_insts = max_insts;
     }
-    let r = cfg
-        .set(path, value)
-        .map_err(|e| e.to_string())
-        .and_then(|_| source.build(cfg))
-        .and_then(|mut sim| sim.run().map_err(|e| e.to_string()));
+    let r = cfg.set(path, value).map_err(|e| e.to_string()).and_then(|_| source.build(cfg)).and_then(|mut sim| {
+        // In steps, so that a cancel stops the run soon.
+        while sim.step(1 << 18).map_err(|e| e.to_string())? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
+        }
+        Ok(sim.stats())
+    });
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     match r {
         Ok(st) => {
             // Over all cores, like `simpipe sweep`.
@@ -195,12 +245,39 @@ fn run_point(base: &SimConfig, source: &Source, path: &str, value: &str, max_ins
         }
         Err(e) => pt.error = Some(e),
     }
-    pt
+    Some(pt)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cancel stops every thread of a sweep of long runs within moments,
+    /// and keeps nothing it did not finish.
+    #[test]
+    fn a_cancelled_sweep_stops_its_threads() {
+        let src = ".text\n_start:\n  li t0, 0\n  li t1, 2000000000\n1:\n  addi t0, t0, 1\n  blt t0, t1, 1b\n  li a7, 93\n  ecall\n";
+        let source = Source::Program {
+            prog: simpipe_core::sim::Program::RiscvAsm(src.into()),
+            name: "long".into(),
+            args: vec![],
+        };
+        let mut s = SweepState { values: "16, 32, 64, 128".into(), max_insts: 0, ..Default::default() };
+        s.start(simpipe_core::config::preset("ooo-small").unwrap(), source);
+        assert!(s.running);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        s.cancel();
+        assert!(!s.running);
+        assert!(s.cancelled);
+        let t0 = std::time::Instant::now();
+        while s.live_threads() > 0 && t0.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(s.live_threads(), 0, "threads still running {:?} after the cancel", t0.elapsed());
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+        assert!(s.results.iter().all(|r| r.is_none()), "no point of a two-billion-iteration loop finished");
+        s.poll();
+    }
 
     #[test]
     fn value_lists() {

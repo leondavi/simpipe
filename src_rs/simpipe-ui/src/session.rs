@@ -116,9 +116,31 @@ pub fn clamp_scale(s: f32) -> f32 {
     }
 }
 
-/// Parse a saved session; anything unreadable gives the defaults.
+/// Parse a saved session field by field: a field that no longer reads
+/// (another version, a hand edit) falls back to its default and the others
+/// are kept; a recent file that does not read is dropped.
 pub fn parse(text: &str) -> Saved {
-    let mut s: Saved = serde_json::from_str(text).unwrap_or_default();
+    let mut s = Saved::default();
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(text) else { return s };
+    fn field<T: serde::de::DeserializeOwned>(m: &serde_json::Map<String, Value>, k: &str, into: &mut T) {
+        if let Some(v) = m.get(k).and_then(|v| serde_json::from_value(v.clone()).ok()) {
+            *into = v;
+        }
+    }
+    if let Some(Value::Object(st)) = m.get("settings") {
+        field(st, "ui_scale", &mut s.settings.ui_scale);
+        field(st, "reopen_last", &mut s.settings.reopen_last);
+    }
+    if let Some(Value::Array(r)) = m.get("recent") {
+        s.recent.0 = r.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
+    }
+    field(&m, "mode", &mut s.mode);
+    field(&m, "preset", &mut s.preset);
+    field(&m, "cfg", &mut s.cfg);
+    field(&m, "gpu_preset", &mut s.gpu_preset);
+    field(&m, "gpu_cfg", &mut s.gpu_cfg);
+    field(&m, "last_program", &mut s.last_program);
+    field(&m, "speed_idx", &mut s.speed_idx);
     s.settings.ui_scale = clamp_scale(s.settings.ui_scale);
     s.recent.0.truncate(RECENT_MAX);
     s
@@ -138,6 +160,24 @@ pub struct Session {
     pub settings_open: bool,
     /// The scale applied to the context last.
     applied_scale: Option<f32>,
+    /// The minimum window size sent last (points).
+    min_size: Option<egui::Vec2>,
+}
+
+/// The smallest content the layout is designed for, in points: the window's
+/// minimum size grows with the interface scale to keep it (within the
+/// monitor), and never goes below 1100 x 680 screen points.
+pub const CONTENT_MIN: egui::Vec2 = egui::vec2(720.0, 460.0);
+
+/// The minimum window size in points at interface scale `zoom` on a
+/// monitor of `monitor` points.
+pub fn min_window(zoom: f32, monitor: Option<egui::Vec2>) -> egui::Vec2 {
+    let zoom = zoom.max(0.1);
+    let want = egui::vec2((1100.0 / zoom).max(CONTENT_MIN.x), (680.0 / zoom).max(CONTENT_MIN.y));
+    match monitor {
+        Some(m) if m.x > 0.0 && m.y > 0.0 => want.min(m * 0.92),
+        _ => want,
+    }
 }
 
 /// Platform name of the command modifier, for shortcut hints.
@@ -270,6 +310,12 @@ impl App {
         if self.session.capture {
             return;
         }
+        // The minimum window size follows the scale.
+        let min = min_window(ctx.zoom_factor(), ctx.input(|i| i.viewport().monitor_size));
+        if self.session.min_size.is_none_or(|m| (m - min).length() > 0.5) {
+            self.session.min_size = Some(min);
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min));
+        }
         let z = ctx.zoom_factor();
         let want = self.session.settings.ui_scale;
         if self.session.applied_scale != Some(want) {
@@ -375,8 +421,10 @@ impl App {
             .min_height(room.min(780.0))
             .vscroll(true)
             .anchor(Align2::CENTER_TOP, vec2(0.0, 64.0))
+            .frame(crate::theme::dialog_frame())
             .show(ctx, |ui| {
-                ui.set_width(600.0);
+                // Narrow windows (or a large scale): as wide as there is room.
+                ui.set_width(600.0f32.min(ctx.content_rect().width() - 80.0).max(280.0));
                 ui.label(theme::caption("Interface scale"));
                 let cur = self.session.settings.ui_scale;
                 ui.horizontal_wrapped(|ui| {
@@ -511,6 +559,7 @@ pub fn shortcut_list() -> Vec<(String, String)> {
         (format!("{c}+E"), "Export the run's statistics (JSON)"),
         (format!("{c}+Shift+E"), "Export the window as an image (PNG)"),
         (format!("{c}+Enter"), "Launch the kernel (GPU mode)"),
+        (format!("{c}+F"), "Filter the pipeline diagram (Pipeline tab)"),
         (format!("{c}+1 .. {c}+8"), "Go to the first .. eighth tab"),
         (format!("{c}+9"), "Go to the last tab"),
         ("Ctrl+Tab".into(), "Next tab (Ctrl+Shift+Tab: previous)"),
@@ -519,6 +568,9 @@ pub fn shortcut_list() -> Vec<(String, String)> {
         ("Tab / Shift+Tab".into(), "Move the keyboard focus between controls"),
         ("Enter or Space".into(), "Press the focused button"),
         ("Ctrl+wheel".into(), "Zoom the pipeline diagram"),
+        ("Arrow keys".into(), "Cores tab: move between the cores"),
+        ("Enter / Esc".into(), "Cores tab: open / close the selected core's details"),
+        ("P / C".into(), "Cores tab: the selected core's pipeline / its code at the PC"),
     ]
     .into_iter()
     .map(|(k, d)| (k, d.to_string()))
@@ -600,6 +652,43 @@ mod tests {
         assert!(parse("{\"settings\": {\"ui_scale\": 0.1}}").settings.reopen_last, "missing fields default");
     }
 
+    /// One unreadable field no longer drops the whole session.
+    #[test]
+    fn sessions_restore_field_by_field() {
+        let mut s = Saved { mode: "gpu".into(), preset: "ooo-small".into(), ..Default::default() };
+        s.settings.reopen_last = false;
+        s.settings.ui_scale = 1.5;
+        s.recent.push(Path::new("/nonexistent/a.elf"), RecentKind::Program);
+        s.recent.push(Path::new("/nonexistent/b.json"), RecentKind::Config);
+        s.last_program = Some("/nonexistent/a.elf".into());
+        let mut v = serde_json::to_value(&s).unwrap();
+        v["speed_idx"] = serde_json::json!("fast");
+        v["settings"]["ui_scale"] = serde_json::json!("big");
+        v["recent"].as_array_mut().unwrap().push(serde_json::json!({"path": 3, "kind": "Program"}));
+        v["recent"].as_array_mut().unwrap().insert(0, serde_json::json!({"path": "/x", "kind": "Nope"}));
+        let back = parse(&v.to_string());
+        assert_eq!(back.speed_idx, None, "the bad field takes its default");
+        assert_eq!(back.settings.ui_scale, 1.0);
+        assert!(!back.settings.reopen_last, "its neighbour is kept");
+        assert_eq!((back.mode.as_str(), back.preset.as_str()), ("gpu", "ooo-small"));
+        assert_eq!(back.last_program, s.last_program);
+        assert_eq!(back.recent, s.recent, "unreadable recent files are dropped, the others kept");
+    }
+
+    #[test]
+    fn the_minimum_window_keeps_room_for_the_layout() {
+        // 100%: 1100 x 680 points, as before.
+        assert_eq!(min_window(1.0, None), egui::vec2(1100.0, 680.0));
+        // 200%: the content still gets 720 x 460 points (1440 x 920 on screen).
+        assert_eq!(min_window(2.0, None), CONTENT_MIN);
+        // 75%: never below 1100 x 680 screen points.
+        let m = min_window(0.75, None) * 0.75;
+        assert!((m.x - 1100.0).abs() < 0.01 && (m.y - 680.0).abs() < 0.01);
+        // A small monitor caps it.
+        let small = min_window(2.0, Some(egui::vec2(700.0, 420.0)));
+        assert!(small.x <= 700.0 * 0.92 + 1e-3 && small.y <= 420.0 * 0.92 + 1e-3);
+    }
+
     #[test]
     fn scales_stay_in_range() {
         assert_eq!(clamp_scale(f32::NAN), 1.0);
@@ -616,5 +705,6 @@ mod tests {
         assert!(list.iter().any(|(k, _)| *k == sc("E")));
         assert!(list.iter().any(|(k, _)| *k == sc("R")));
         assert!(list.iter().any(|(k, _)| *k == sc("O")));
+        assert!(list.iter().any(|(k, _)| *k == sc("F")), "the pipeline filter");
     }
 }

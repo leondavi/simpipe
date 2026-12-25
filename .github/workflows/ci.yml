@@ -159,7 +159,7 @@ jobs:
         run: |
           shopt -s nullglob globstar
           shellcheck --version
-          shellcheck -S warning docs/install.sh packaging/**/*.sh scripts/*.sh
+          shellcheck -S warning packaging/**/*.sh scripts/*.sh
 
   deny:
     name: cargo-deny

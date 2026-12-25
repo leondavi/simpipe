@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 # The version is needed to publish on crates.io; keep it equal to the
 # workspace version.
-simpipe-core = { path = "../simpipe-core", version = "0.1.4" }
+simpipe-core = { path = "../simpipe-core", version = "0.1.5" }
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

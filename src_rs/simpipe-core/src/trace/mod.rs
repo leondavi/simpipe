@@ -68,36 +68,50 @@ impl Gem5CsvTrace {
         Ok(Gem5CsvTrace { rows, pos: 0, mem: GuestMemory::new(), empty: Vec::new() })
     }
 
-    /// Load all `<prefix><n>.csv` files of a directory in numeric order, or a single file.
+    /// Load a single trace file, or every `<prefix>*.csv` file of a
+    /// directory concatenated in thread order (see [`Gem5CsvTrace::threads_in_dir`]).
     pub fn from_path(path: &str, prefix: &str) -> SimResult<Self> {
         let p = std::path::Path::new(path);
         if p.is_file() {
             let text = std::fs::read_to_string(p).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
             return Self::from_csv(&text);
         }
-        let mut files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(p)
+        let rows = Self::threads_in_dir(path, prefix)?.into_iter().flat_map(|t| t.rows).collect();
+        Ok(Gem5CsvTrace { rows, pos: 0, mem: GuestMemory::new(), empty: Vec::new() })
+    }
+
+    /// The per-thread traces of a directory of `<prefix>*.csv` files, in
+    /// ascending thread id. Files are named `histtab_tid_<tid>_ctr_<n>.csv`:
+    /// the files of one thread id are the consecutive parts of its trace and
+    /// are joined in ascending `<n>`. A file name without a `tid_<tid>` field
+    /// is one thread's whole trace, ordered by its trailing number.
+    pub fn threads_in_dir(path: &str, prefix: &str) -> SimResult<Vec<Self>> {
+        let mut files: Vec<((u64, u64), std::path::PathBuf)> = std::fs::read_dir(path)
             .map_err(|e| SimError::Load(format!("{path}: {e}")))?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|f| {
                 let n = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 n.ends_with(".csv") && n.starts_with(prefix)
             })
-            .map(|f| {
-                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
-                let num = stem.rsplit('_').next().and_then(|s| s.parse().ok()).unwrap_or(0);
-                (num, f)
-            })
+            .map(|f| (trace_file_key(f.file_stem().and_then(|s| s.to_str()).unwrap_or("")), f))
             .collect();
+        // Equal keys (`a_1.csv`, `b_1.csv`) fall back to the file name.
         files.sort();
-        let mut all = Vec::new();
-        for (_, f) in files {
-            let text = std::fs::read_to_string(&f).map_err(|e| SimError::Load(e.to_string()))?;
-            all.extend(Self::from_csv(&text)?.rows);
+        let mut threads: Vec<(u64, Self)> = Vec::new();
+        for ((tid, _), f) in files {
+            let text = std::fs::read_to_string(&f).map_err(|e| SimError::Load(format!("{}: {e}", f.display())))?;
+            let part = Self::from_csv(&text)?.rows;
+            match threads.last_mut() {
+                Some((t, trace)) if *t == tid => trace.rows.extend(part),
+                _ => {
+                    threads.push((tid, Gem5CsvTrace { rows: part, pos: 0, mem: GuestMemory::new(), empty: Vec::new() }))
+                }
+            }
         }
-        if all.is_empty() {
+        if threads.iter().all(|(_, t)| t.rows.is_empty()) {
             return Err(SimError::Load(format!("no `{prefix}*.csv` traces in {path}")));
         }
-        Ok(Gem5CsvTrace { rows: all, pos: 0, mem: GuestMemory::new(), empty: Vec::new() })
+        Ok(threads.into_iter().map(|(_, t)| t).collect())
     }
 
     pub fn len(&self) -> usize {
@@ -108,6 +122,18 @@ impl Gem5CsvTrace {
     }
     pub fn truncate(&mut self, n: usize) {
         self.rows.truncate(n);
+    }
+}
+
+/// `(thread id, part)` of a trace file stem: `histtab_tid_3_ctr_1` is part 1
+/// of thread 3; a stem without a `tid` field is thread `<trailing number>`.
+fn trace_file_key(stem: &str) -> (u64, u64) {
+    let fields: Vec<&str> = stem.split('_').collect();
+    let after = |key: &str| fields.windows(2).find(|w| w[0] == key).and_then(|w| w[1].parse().ok());
+    let trailing = fields.last().and_then(|s| s.parse().ok()).unwrap_or(0);
+    match after("tid") {
+        Some(tid) => (tid, after("ctr").unwrap_or(trailing)),
+        None => (trailing, 0),
     }
 }
 
@@ -230,5 +256,18 @@ mod tests {
         assert_eq!(out[2].src_iter().collect::<Vec<_>>(), [15]);
         let b = out[2].branch.unwrap();
         assert!(b.taken && b.target == 4096);
+    }
+
+    #[test]
+    fn trace_files_order_by_thread_then_part() {
+        assert_eq!(trace_file_key("histtab_tid_0_ctr_0"), (0, 0));
+        assert_eq!(trace_file_key("histtab_tid_12_ctr_3"), (12, 3));
+        assert_eq!(trace_file_key("histtab_tid_2"), (2, 2));
+        assert_eq!(trace_file_key("trace_7"), (7, 0));
+        assert_eq!(trace_file_key("trace"), (0, 0));
+        let mut keys = ["histtab_tid_10_ctr_0", "histtab_tid_2_ctr_1", "histtab_tid_2_ctr_0", "histtab_tid_1_ctr_9"]
+            .map(trace_file_key);
+        keys.sort();
+        assert_eq!(keys, [(1, 9), (2, 0), (2, 1), (10, 0)]);
     }
 }

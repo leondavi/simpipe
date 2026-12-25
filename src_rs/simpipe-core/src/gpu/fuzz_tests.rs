@@ -406,7 +406,7 @@ fn config_campaign(seeds: u64) {
     let kernels: Vec<Kernel> = [
         include_str!("../../../../examples/gpu/reduce_shared.simt"),
         include_str!("../../../../examples/gpu/histogram_atomic.simt"),
-        include_str!("../../../../examples/gpu/warp_shuffle_reduce.simt"),
+        include_str!("../../../../examples/gpu/sg_shuffle_reduce.simt"),
         include_str!("../../../../examples/gpu/divergence_demo.simt"),
     ]
     .iter()

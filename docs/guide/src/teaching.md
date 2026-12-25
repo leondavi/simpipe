@@ -1,21 +1,25 @@
 ---
 title: Teaching with simpipe
-description: Ten ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence, GPU memory, and cache coherence and false sharing - with commands, expected observations and discussion questions.
+description: Twelve ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence, GPU memory, cache coherence and false sharing, scaling a parallel program, and GPU barriers and load imbalance - with commands, expected observations and discussion questions.
 lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. The numbers on this page come from a release build. Results are deterministic: the same version, program and preset give the same cycles on any machine, so students can check their runs against a reference run by their instructor. Timing models improve between releases, so rerun a lab to refresh its numbers.
 ---
 
 ## Before the first lab
 
-Students need only the `simpipe` binary (or the GUI) and a clone of the repository; no cross compiler is required because every lab program is RISC-V assembly, a bundled kernel or a bundled binary.
+Students need two things: simpipe itself and a copy of the repository for the lab files. No compiler or cross toolchain is needed, because every lab program is RISC-V assembly, a bundled kernel or a bundled binary.
+
+The one-line installer gives every student the CLI and the GUI in a minute, on macOS, Linux or Windows:
 
 ```shell
-git clone https://github.com/leondavi/simpipe && cd simpipe
-cargo build --release -p simpipe-cli          # the CLI used in every lab
-cargo run --release -p simpipe-ui             # the GUI, for the pipeline view
-alias simpipe=$PWD/target/release/simpipe     # optional
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh
+# Windows (PowerShell): irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
+git clone https://github.com/leondavi/simpipe && cd simpipe    # the lab files
+simpipe --version
 ```
 
-Every lab works from the command line, and the GUI makes most of them visual: load the program, choose the preset in the **Machine** picker, change parameters in the left panel, press **Apply & reset**, and watch the **Pipeline** and **Dashboard** tabs.
+Run the labs from the top of the clone, so that paths such as `examples/riscv/dep_chain.s` resolve; the bundled benchmarks (`coremark`, `mt-pingpong`, `par-matmul`, ...) are found by name from anywhere. Students who prefer to build from source can run `cargo build --release -p simpipe-cli` and `cargo run --release -p simpipe-ui` in the clone instead (see [building from source](quick-start.html#build-from-source)).
+
+Every lab works from the command line, and the GUI makes most of them visual: load the program, choose the preset in the **Machine** picker, change parameters in the left panel, press **Apply & reset**, and watch the **Pipeline** and **Dashboard** tabs. For the multicore and GPU labs, the **Cores** tab shows every core, thread, work-group and sub-group as the run goes.
 
 ## Lab 1: Data hazards and forwarding
 
@@ -381,6 +385,106 @@ MOESI never writes a dirty line back when another core reads it, but every later
 2. The threads never read each other's counters. Which words does the false-sharing classification compare, and why does it work at 8-byte granularity?
 3. Add an interconnect: `-s mem.noc.topology=crossbar -s mem.noc.hop_latency=8`. How much longer is a ping-pong round trip, and how many network traversals does that suggest per hand-off?
 4. Why is MOESI slower here? Which traffic does it save, and for which workloads would that matter more?
+
+## Lab 11: Scaling a parallel program
+
+<ul class="lab-meta"><li>Programs: <code>par-matmul</code>, <code>par-histogram</code>, <code>par-workqueue</code> and the rest of the parallel suite</li><li>Cores: <code>ooo-medium</code>, 1 to 16 cores, mesh interconnect</li><li>About 60 minutes</li></ul>
+
+**Goals.** Measure speedup and parallel efficiency, separate the serial part of a program from its parallel phase with Amdahl's law, and find what stops a program from scaling: contention for shared lines, a single producer, memory bandwidth. The programs are the bundled [parallel benchmark suite](multicore.html#the-parallel-benchmark-suite); each prints a checksum that must not change with the thread count.
+
+{.steps}
+1. **Speedup.** Run the matrix multiply on 1, 2, 4, 8 and 16 cores and write down the cycles of the whole run and of the region of interest (the parallel phase):
+
+   ```shell
+   for n in 1 2 4 8 16; do
+     simpipe run par-matmul -s cores=$n --multithreaded -s mem.noc.topology=mesh -- $n 64 2>&1 |
+       grep -E '^cycles|region of interest'
+   done
+   ```
+2. **Amdahl.** Compute the speedups and efficiencies of both columns, then fit Amdahl's law: plot 1 / *S* against 1 / *n*, a straight line with intercept *f* (or let Python fit it):
+
+   ```python
+   import simpipe as sp
+   for region in ("program", "roi"):
+       res = sp.sweep_cores("par-matmul", [1, 2, 4, 8, 16], args=["{n}", "64"], region=region, mem__noc__topology="mesh")
+       print(res, res.amdahl(), sep="\n")
+   ```
+3. **Contention.** Count 40,000 items into 256 bins with atomic adds on shared bins, then with private histograms merged once, on four cores:
+
+   ```shell
+   simpipe run par-histogram -s cores=4 --multithreaded -s mem.noc.topology=mesh -- 4 40000 atomic
+   simpipe run par-histogram -s cores=4 --multithreaded -s mem.noc.topology=mesh -- 4 40000 private
+   ```
+4. **Task parallelism.** Run the work queue with four workers and read the per-thread lines of the multicore section: `simpipe run par-workqueue -s cores=4 --multithreaded -s mem.noc.topology=mesh -- 4 600`.
+5. **The whole suite.** `python3 examples/multicore/run_suite.py` (half a minute; `--size test` for a few seconds) prints speedup, efficiency, coherence and interconnect tables for all eight programs.
+
+**What to observe.**
+
+| Cores | Whole run | Speedup | Region of interest | Speedup | Efficiency |
+|---|---|---|---|---|---|
+| 1 | 957,984 | 1.00 | 814,146 | 1.00 | 100% |
+| 2 | 556,460 | 1.72 | 410,362 | 1.98 | 99% |
+| 4 | 359,652 | 2.66 | 210,406 | 3.87 | 97% |
+| 8 | 261,683 | 3.66 | 112,076 | 7.26 | 91% |
+| 16 | 219,794 | 4.36 | 67,783 | 12.01 | 75% |
+
+The parallel phase scales almost linearly, the whole program does not: filling the matrices and checking the result take 143,838 cycles on every core count, 15% of the one-core run. Amdahl's law fitted to the whole runs gives *f* = 0.171 and predicts every speedup within 0.06; no core count can beat 1 / *f* = 5.8. Fitted to the region of interest, *f* = 0.016 with a larger error: there the overhead grows with the core count (creating more threads, more cores reading B), which the Karp-Flatt metric shows directly, rising from 0.008 on 2 cores to 0.022 on 16.
+
+The atomic histogram takes 689,703 cycles in its region on four cores, the private one 73,601: 9.4 times longer for the same counts. Its report shows 29,659 coherence misses against 43, and the top false-sharing lines are the bins' lines: eight bins share each 64-byte line, so threads that update different bins still take the line from each other. On one core the atomic version takes 330,319 cycles, so four cores are slower than one.
+
+The work queue's region takes 575,588 cycles on four workers against 1,183,671 on one (2.06x). Every worker blocks on a futex well over a hundred times (126 to 139 waits): the queue is empty while the main thread, the only producer, prepares the next task. The suite's table shows the same program at 2.09 on 8 cores and 1.59 on 16.
+
+**Discussion questions.**
+
+1. Which part of `par-matmul` is serial? Predict the whole-run speedup on 64 cores from your fit, then measure it (`-p ooo-small` keeps the run short).
+2. Why does the region of interest not fit Amdahl's law as well as the whole run? What would a fixed serial part look like in the Karp-Flatt column?
+3. Pad each histogram bin to its own line. Which coherence misses would disappear, and which would remain? How does the private version avoid both?
+4. How would you remove the work queue's bottleneck? Try several producers, or let each worker take a batch of tasks at a time.
+5. `par-stream` speeds up slowly up to 8 cores and then jumps on 16. Use `Stats.cores_table()` and the cache lines of the report to explain both parts (compare the data size with the private L2s).
+
+## Lab 12: Barriers and load imbalance in a work-group
+
+<ul class="lab-meta"><li>Kernel: <code>examples/gpu/barrier_imbalance.simt</code></li><li>GPU: <code>edu-small</code> with one CU</li><li>About 40 minutes</li></ul>
+
+**Goals.** Measure what a work-group barrier costs: the time Sub-Groups (SGs) wait for the last SG of their Work-Group (WG) to arrive, how unequal work and the SG scheduler create that wait, and what a slower barrier release adds.
+
+The kernel runs `phases` phases. In each phase every thread runs a loop of `base + sg * extra` iterations, where `sg` is the index of its SG in the WG, and then waits at `bar.sync`. The scalars are `phases`, `base` and `extra`. Every launch below runs one WG of 256 threads (8 SGs, 4 per scheduler) on one CU.
+
+{.steps}
+1. **Equal work.** Run with `extra = 0`, first with the default greedy-then-oldest scheduler, then with loose round robin:
+
+   ```shell
+   K=examples/gpu/barrier_imbalance.simt
+   simpipe gpu $K -s num_sms=1 --grid 1 --block 256 --buffer u32:256:zero \
+       --scalar 4 --scalar 32 --scalar 0 --profile 0 --show 0
+   simpipe gpu $K -s num_sms=1 --grid 1 --block 256 --buffer u32:256:zero \
+       --scalar 4 --scalar 32 --scalar 0 --profile 0 --show 0 -s scheduler=lrr
+   ```
+2. **Unequal work.** Repeat both with `--scalar 16` as the last scalar: SG 0 now runs 32 iterations per phase and SG 7 runs 144.
+3. **Release latency.** Add `-s barrier.release_latency=20` to the first command (and to the unequal one).
+
+**What to observe.** The summary's `barriers` line and the profile's `barriers:` line give the numbers below (the [results page](results.html#work-group-barriers) explains each field; in the GUI, the GPU Dashboard's **Work-group barriers** card shows the same, and the **Cores** tab shows the SGs gathering at the barrier as you step the launch). The *arrival skew* is the time from the first to the last SG arriving at a barrier instance; the *SG wait* adds up, over the SGs, the cycles each one waited.
+
+| Run | Cycles | Arrival skew, mean / max | SG wait (SG-cycles) | Barrier slots |
+|---|---|---|---|---|
+| equal work, `gto` | 3,962 | 441.5 / 450 | 7,074 | 0.0% |
+| equal work, `lrr` | 4,161 | 13.0 / 25 | 200 | 0.0% |
+| unequal work, `gto` | 11,759 | 2,391.5 / 2,402 | 42,214 | 7.1% |
+| unequal work, `lrr` | 11,435 | 1,831.5 / 1,836 | 27,516 | 7.7% |
+| equal work, `gto`, release latency 20 | 4,042 | 441.5 / 450 | 7,714 | 2.0% |
+
+With equal work, greedy-then-oldest still lets the two oldest SGs run ahead: the profile's "SG wait by SG index in the WG" reads `1766 1766 1744 1744 23 23 4 4`. Yet no issue slot is lost, because the schedulers keep issuing from the late SGs while the early ones wait. Round robin keeps the SGs in step (a skew of 13 cycles) but is 5% slower here.
+
+With unequal work the wait reads `9566 8734 7886 7054 4487 2823 1664 0` under `gto`: SG 7, which has the most work, never waits, and slots are lost (7.1%) once every SG of a scheduler waits at the barrier.
+
+A release latency of 20 cycles adds exactly 4 x 20 = 80 cycles, once per barrier instance (the summary reports `release latency 80`), and the SG wait grows by 8 SGs x 4 instances x 20 = 640 SG-cycles, with equal and with unequal work. Every thread stores `phases * w * (w - 1) / 2` for its loop length `w`: thread 0 stores 4 x 32 x 31 / 2 = 1,984.
+
+**Discussion questions.**
+
+1. With equal work under `gto`, the SGs arrive up to 450 cycles apart but no issue slot is lost. When would the same skew cost slots? (Think of a WG with one SG per scheduler.)
+2. With unequal work the SGs average 88 iterations per phase. Estimate the cycles if the work were spread evenly. What fraction of the run does the imbalance cost?
+3. Replace `bar.sync` with `bar.sync.dev` (a barrier with a device-scope fence). Why is the fence drain 0? Add a `st.global` just before the barrier and measure the drain.
+4. Where does `--json` put the barrier slots of each SG (`barrier.slots_by_sg`), and why do they add up to the `barrier` share of the issue slots?
 
 ## Tips for instructors
 

@@ -1,18 +1,18 @@
 ---
 title: Energy and power
 description: simpipe's first-order energy and power model - how it turns activity counts into joules and watts, the default per-event energies and static powers, how to change them, and what the numbers can and cannot tell you.
-lede: Every CPU run and GPU launch comes with an estimate of the energy it used, its average power, its energy per instruction and its energy-delay product, broken down by structure. This page explains the model behind those numbers and how far to trust them.
+lede: Every CPU run and GPU launch comes with an estimate of the energy it used, its average power, its energy per instruction and its energy-delay product, broken down by structure. Use it to see which structures dominate and to compare designs on an equal footing. This page explains the model behind those numbers and how far to trust them.
 ---
 
 ## What you get
 
-Every run reports the energy estimate in its statistics, and the text report has a one-line summary:
+You do not have to turn anything on: every run includes the energy estimate in its statistics, and the text report ends with a one-line summary:
 
 ```output
 energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
-`simpipe run --energy` (and `simpipe gpu --energy`) prints the breakdown, largest component first:
+When you want to know where the energy went, `simpipe run --energy` (or `simpipe gpu --energy`) prints the breakdown, largest component first:
 
 ```bash
 simpipe run coremark --energy
@@ -47,6 +47,10 @@ In Python, `stats.energy_breakdown()` returns the components largest first and `
 
 In the GUI, the Architecture tab's **Power** colour mode (next to **Utilization**) colours every block by its share of the energy spent in the window, live or over the whole run: the block with the most power is drawn hottest, and the hover card gives its average power in milliwatts and its share of the total.
 
+### Energy per core
+
+On a multicore machine you often want to know which core spent the energy, for example to see what an idle or blocked thread still costs. `simpipe run --cores-report` has an `energy` column with each core's share: its pipeline structures and its private caches (the components with its `.N` suffix). The DRAM and the shared caches belong to no core, so the column does not add up to the total. The same split is in Python with `sim.cores(energy=True)` (each core's `energy_j`); see [the cores report](results.html#the-cores-report).
+
 ## The model
 
 The energy of a run is
@@ -73,7 +77,7 @@ The counts come from the activity counters the simulator already keeps for its s
 | `dram` | reads, writes, activates (row misses and conflicts) and refreshes (one per channel every `t_refi`) | `dram.read_pj`, `dram.write_pj`, `dram.activate_pj`, `dram.refresh_pj` |
 | static | core leakage (spread over the core's structures), each cache instance, each DRAM channel | `core.static_mw`, `<level>.static_mw`, `dram.static_mw` |
 
-On the GPU the events are SG instructions issued (`cu.issue_pj`), active-thread operations per pipeline (`cu.alu_pj`, `cu.sfu_pj`, `cu.ldst_pj`, `cu.ctrl_pj`), register-file operands per thread instruction (`cu.regfile_pj`), local-memory wavefronts including bank-conflict replays (`cu.local_pj`), matrix-unit multiply-accumulates (`cu.matrix_fp16_pj` for f16 and bf16, `cu.matrix_int8_pj` for 8-bit inputs; the `tmac` instructions themselves are not also charged as ALU work), CU cycles (`cu.clock_pj`), the L1 and L2 caches, bytes through the crossbar to sliced L2s (`xbar.byte_pj`), and DRAM; static power is per CU (`cu.static_mw`, shared among its structures; matrix units take 5% of it per unit, at most 30%, whether or not a kernel uses them), per L1, per L2 slice and per DRAM channel. A sliced L2's access energy is that of one slice. In a [CPU + GPU run](heterogeneous.html) the GPU's energy (`gpu.energy` in the results) sums its kernels without DRAM, because the shared DRAM's energy, GPU traffic included, is in the CPU's report.
+On the GPU the events are SG instructions issued (`cu.issue_pj`), active-thread operations per pipeline (`cu.alu_pj`, `cu.sfu_pj`, `cu.ldst_pj`, `cu.ctrl_pj`), register-file operands per thread instruction (`cu.regfile_pj`), local-memory access rounds including bank-conflict replays (`cu.local_pj`), matrix-unit multiply-accumulates (`cu.matrix_fp16_pj` for f16 and bf16, `cu.matrix_int8_pj` for 8-bit inputs; the `tmac` instructions themselves are not also charged as ALU work), CU cycles (`cu.clock_pj`), the L1 and L2 caches, bytes through the crossbar to sliced L2s (`xbar.byte_pj`), and DRAM; static power is per CU (`cu.static_mw`, shared among its structures; matrix units take 5% of it per unit, at most 30%, whether or not a kernel uses them), per L1, per L2 slice and per DRAM channel. A sliced L2's access energy is that of one slice. In a [CPU + GPU run](heterogeneous.html) the GPU's energy (`gpu.energy` in the results) sums its kernels without DRAM, because the shared DRAM's energy, GPU traffic included, is in the CPU's report.
 
 ## Default values
 
@@ -82,7 +86,7 @@ The defaults are simpipe's own round-number estimates for a **generic 16 nm-clas
 - **Caches.** A lookup costs 18 pJ for 32 KiB, 8 ways and 64-byte lines, growing with the square root of the capacity (longer wires), with the associativity (`0.6 + 0.05 x ways`: ways read in parallel) and with the line size (`0.4 + 0.6 x line / 64`). A line transfer costs the same as a lookup. Leakage is 0.045 mW per KiB.
 - **Core structures.** Each grows with the square root of its size and of its port count, relative to `ooo-medium`: for example `rob_pj = 5 x sqrt(rob_size / 192) x sqrt(rename_width / 4)` and `iq_pj = 10 x sqrt(iq_size / 96) x sqrt(issue_width / 6)`. For `ooo-medium`: fetch 4 pJ and decode 6 pJ per micro-op, rename 8 pJ, ROB 5 pJ and issue queue 10 pJ per access, load/store queue 8 pJ, register file 3 pJ per read and 4 pJ per write, commit 2 pJ, branch predictor about 7 pJ per lookup.
 - **Clock and core leakage.** Proportional to an area estimate of the core (widths, window and queue sizes, physical registers): 60 pJ per cycle and 150 mW for `ooo-medium`.
-- **Functional units**, per 64-bit operation, operand bypass included: integer ALU 1.5 pJ, multiply 6 pJ, divide 20 pJ, FP add 6 pJ, FP multiply 8 pJ, FMA 11 pJ, FP divide 25 pJ, square root 30 pJ, 128-bit SIMD 6 to 15 pJ, address generation 1.5 pJ.
+- **Functional units**, per 64-bit operation, operand bypass included: integer ALU 1.5 pJ, multiply 6 pJ, divide 20 pJ, FP add 6 pJ, FP multiply 8 pJ, FMA 11 pJ, FP divide 25 pJ, square root 30 pJ, 128-bit SIMD 6 to 15 pJ, RISC-V vector operations 5 pJ (permutations) to 40 pJ (divides), address generation 1.5 pJ.
 - **DRAM**: 62.5 pJ per byte read and 68.75 pJ per byte written (4.0 and 4.4 nJ for a 64-byte line), 1.8 nJ per activate, 0.5 uJ per channel refresh and 150 mW of background power per channel.
 
 `simpipe config --energy-table` prints the complete table for a configuration, with every value after your replacements (`energy.table` and `energy.overrides`); the `vdd`, `dynamic_scale` and `static_scale` factors are not folded into the listed values, they multiply the dynamic and static totals (`simpipe config --gpu --energy-table` for a GPU). For `ooo-medium`:
@@ -119,6 +123,12 @@ op.branch_pj                1.500 pJ  functional unit, one branch operation
 op.jump_pj                  1.500 pJ  functional unit, one jump operation
 op.system_pj                1.500 pJ  functional unit, one system operation
 op.fence_pj                 1.000 pJ  functional unit, one fence operation
+op.vec_alu_pj               6.000 pJ  functional unit, one vec_alu operation
+op.vec_mul_pj              15.000 pJ  functional unit, one vec_mul operation
+op.vec_fp_pj               16.000 pJ  functional unit, one vec_fp operation
+op.vec_div_pj              40.000 pJ  functional unit, one vec_div operation
+op.vec_perm_pj              5.000 pJ  functional unit, one vec_perm operation
+op.prefetch_pj              1.500 pJ  functional unit, one prefetch operation
 clock_pj                   60.000 pJ  clock tree and pipeline latches, per core cycle
 core.static_mw            150.000 mW  core leakage (shared among its structures), per core
 l1i.access_pj              18.000 pJ  l1i tag and data lookup (demand, upper-level prefetch, victim)
@@ -159,7 +169,7 @@ simpipe run coremark -s 'energy.overrides={"dram.static_mw": 80}' --energy
 
 ## What the numbers mean, and what they do not
 
-This is a **first-order model**. Use it to compare configurations, programs and code changes on one simulator, and to see which structures dominate; do not read its absolute values as the power of a real chip.
+This is a **first-order model**. It is good at showing, for example, that on CoreMark the DRAM's background power and the L3's leakage take almost a third of the energy, although the program barely touches either. Use it to compare configurations, programs and code changes on one simulator, and to see which structures dominate; do not read its absolute values as the power of a real chip.
 
 - The per-event energies are generic estimates, not calibrated against a circuit model, a process design kit or silicon. Expect absolute errors of a factor of two or more; ratios between similar configurations are much more reliable than absolute values.
 - Every event of a kind costs the same: data-dependent switching, partial-line accesses, bank and way prediction, and clock gating beyond "idle structures leak but do not switch" are not modelled. The clock tree is charged every cycle.

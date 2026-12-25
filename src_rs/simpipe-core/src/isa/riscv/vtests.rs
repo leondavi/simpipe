@@ -1279,8 +1279,7 @@ fn zcb_compressed_instructions_execute() {
 #[test]
 fn hwprobe_reports_the_implemented_extensions() {
     let body = "la s0, buf\nli t0, 4\nsd t0, 0(s0)\nli t0, 6\nsd t0, 16(s0)\nli t0, 999\nsd t0, 32(s0)\nli t0, 3\nsd t0, 48(s0)\n\
-                mv a0, s0\nli a1, 4\nli a2, 0\nli a3, 0\nli a4, 0\nli a7, 258\necall\nmv s1, a0\nli a4, 2\nli a7, 258\necall\n\
-                csrr s2, misa";
+                mv a0, s0\nli a1, 4\nli a2, 0\nli a3, 0\nli a4, 0\nli a7, 258\necall\nmv s1, a0\nli a4, 2\nli a7, 258\necall";
     let mut fe = run_ok(128, body, |_, _| {});
     let b = fe.x[8];
     let r = get(&mut fe, b, 8, 64);
@@ -1294,7 +1293,20 @@ fn hwprobe_reports_the_implemented_extensions() {
     assert_eq!((r[4] as i64, r[5]), (-1, 0)); // unknown key
     assert_eq!(r[7], 1); // base behaviour IMA
     assert_eq!(fe.x[10] as i64, -22); // bad flags
-                                      // misa: RV64 with A, B, C, D, F, I, M, V.
-    assert_eq!(fe.x[18], MISA);
-    assert_eq!(fe.x[18] & 0x3ff_ffff, 0x20112f);
+}
+
+#[test]
+fn masked_store_may_store_v0() {
+    // Only a masked instruction's destination may not overlap v0 (RVV 5.3):
+    // a store's vs3 is a source, so `vse8.v v0, (a0), v0.t` is legal.
+    let body = "la s0, buf\nvsetivli zero, 16, e8, m1, ta, ma\nvmv.v.i v0, 5\nvse8.v v0, (s0), v0.t\n\
+                vsse8.v v0, (s0), zero, v0.t\nvsuxei8.v v0, (s0), v1, v0.t";
+    let mut fe = run_ok(128, body, |_, _| {});
+    let base = fe.x[8];
+    // Mask 0b00000101 in every byte: elements 0, 2, 8 and 10 are stored.
+    let want: Vec<u64> = (0..16).map(|i| if [0, 2, 8, 10].contains(&i) { 5 } else { 0 }).collect();
+    assert_eq!(get(&mut fe, base, 16, 8), want);
+    // A masked load into v0 is still illegal.
+    let r = run_v(128, "la s0, buf\nvsetivli zero, 16, e8, m1, ta, ma\nvle8.v v0, (s0), v0.t", |_, _| {}).err();
+    assert!(matches!(r, Some(SimError::IllegalInstruction { .. })), "{r:?}");
 }

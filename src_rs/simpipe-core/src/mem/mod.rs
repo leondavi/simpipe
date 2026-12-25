@@ -2,6 +2,7 @@
 pub mod cache;
 mod calendar;
 pub mod coherence;
+mod directory;
 pub mod dram;
 pub mod dram_presets;
 #[cfg(test)]

@@ -44,6 +44,8 @@ pub struct Ittage {
     folds: Vec<[Folded; 3]>,
     saved_hist: GHist,
     saved_folds: Vec<[Folded; 3]>,
+    /// Histories of other hardware threads (`save_history`).
+    slots: Vec<(GHist, Vec<[Folded; 3]>)>,
     rng: u32,
     tick: u32,
 }
@@ -66,6 +68,7 @@ impl Ittage {
             hist,
             folds: lens.iter().map(|&l| [Folded::new(l, tb), Folded::new(l, tg), Folded::new(l, tg - 1)]).collect(),
             saved_folds: Vec::new(),
+            slots: Vec::new(),
             rng: 0x2468_ace1,
             tick: 0,
         }
@@ -125,10 +128,13 @@ impl Ittage {
 
     fn push_bit(&mut self, b: bool) {
         self.hist.push(b);
+        // The three folds of a table share its history length.
+        let newb = self.hist.get(0);
         for f in self.folds.iter_mut() {
-            f[0].update(&self.hist);
-            f[1].update(&self.hist);
-            f[2].update(&self.hist);
+            let oldb = self.hist.get(f[0].orig_len());
+            f[0].update_bits(newb, oldb);
+            f[1].update_bits(newb, oldb);
+            f[2].update_bits(newb, oldb);
         }
     }
 }
@@ -218,5 +224,21 @@ impl IndirectPredictor for Ittage {
     fn restore(&mut self) {
         self.hist.clone_from(&self.saved_hist);
         self.folds.clone_from(&self.saved_folds);
+    }
+
+    fn save_history(&mut self, slot: usize) {
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, (self.hist.clone(), self.folds.clone()));
+        }
+        let s = &mut self.slots[slot];
+        s.0.clone_from(&self.hist);
+        s.1.clone_from(&self.folds);
+    }
+
+    fn load_history(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get(slot) {
+            self.hist.clone_from(&s.0);
+            self.folds.clone_from(&s.1);
+        }
     }
 }

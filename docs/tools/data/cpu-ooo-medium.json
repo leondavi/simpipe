@@ -20,7 +20,7 @@
     "store_drain_width": 1,
     "int_phys_regs": 180,
     "fp_phys_regs": 160,
-    "vec_phys_regs": 64,
+    "vec_phys_regs": 0,
     "mispredict_penalty": 4,
     "decode_redirect_penalty": 2,
     "mem_dep": "store_sets",
@@ -244,7 +244,18 @@
         ]
       }
     ],
-    "wrong_path": false
+    "wrong_path": false,
+    "threads": 1,
+    "smt": {
+      "fetch_policy": "icount",
+      "bpred_history": "per_thread",
+      "rob": "partitioned",
+      "iq": "shared",
+      "lq": "partitioned",
+      "sq": "partitioned",
+      "regs": "shared",
+      "store_buffer": "partitioned"
+    }
   },
   "inorder": {
     "threads": 1,
@@ -593,6 +604,9 @@
       "t_wtr": 22,
       "t_wtr_l": 0,
       "t_rtw": 22,
+      "t_cwl": 30,
+      "t_wr": 45,
+      "t_rtp": 23,
       "t_refi": 23400,
       "t_rfc": 1050,
       "banks": 16,
@@ -612,14 +626,17 @@
     "phys_alloc": "identity",
     "coherence": {
       "protocol": "mesi",
-      "dir_latency": 20
+      "dir_latency": 20,
+      "directory_entries": 0,
+      "directory_assoc": 8
     },
     "noc": {
       "topology": "none",
       "l3_slices": 0,
       "hop_latency": 2,
       "link_bytes": 32,
-      "mesh_columns": 0
+      "mesh_columns": 0,
+      "mc_placement": "none"
     }
   },
   "sim": {
@@ -630,6 +647,7 @@
     "roi_only": false,
     "pipeview_capacity": 0,
     "sample_interval": 0,
+    "max_samples": 65536,
     "profile": false,
     "echo_stdout": false,
     "deadlock_cycles": 1000000,
@@ -642,7 +660,13 @@
       "interval_insts": 1000000
     },
     "multithreaded": false,
-    "thread_quantum": 100000
+    "thread_quantum": 100000,
+    "thread_placement": "spread",
+    "os": {
+      "syscall_cycles": 0,
+      "context_switch_cycles": 0,
+      "futex_wake_cycles": 0
+    }
   },
   "gpu": {
     "preset": "",

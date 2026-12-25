@@ -152,6 +152,51 @@ def test_kernel_errors_surface_from_step():
     assert not dev.busy
 
 
+def test_cores_snapshot_of_a_stepped_launch():
+    dev = gpu.Device("edu-tiny")
+    # SG 1 of each WG spins before the barrier; SG 0 arrives at once.
+    k = gpu.Kernel(
+        """
+.kernel late
+    mov r1, %tid.x
+    shr r1, r1, 3
+    mov r2, 0
+    setp.eq.u32 p0, r1, 0
+    @p0 bra SYNC
+SPIN:
+    add r2, r2, 1
+    setp.lt.u32 p1, r2, 30
+    @p1 bra SPIN
+SYNC:
+    bar.sync 0
+    add r3, r2, 1
+"""
+    )
+    run = dev.begin(k, grid=1, block=16)
+    snap = run.cores()
+    assert snap["cycle"] == 0 and snap["exec_model"] == "simt" and len(snap["cus"]) == 1
+    while snap["cus"][0]["states"]["barrier"] == 0:
+        assert run.step(1)
+        snap = run.cores(cu=0)
+    cu = snap["cus"][0]
+    assert cu["resident_wgs"] == 1 and cu["live_sgs"] == 2
+    assert cu["wgs"][0]["barriers"] == [{"kind": "barrier", "id": 0, "arrived": 1, "expected": 2, "waiting": 1}]
+    sgs = [sg for sched in cu["schedulers"] for sg in sched["sgs"]]
+    waiting = [sg for sg in sgs if sg["state"] == "barrier"]
+    assert len(waiting) == 1 and waiting[0]["barrier"] == 0 and waiting[0]["stall"] == "barrier"
+    assert waiting[0]["instr"].startswith("bar.sync")
+    assert all(sg["active_lanes"] == 8 and sg["pc"] in snap["instrs"] for sg in sgs)
+    assert waiting[0]["recent_pcs"][-1] == waiting[0]["pc"]
+    # Run to the end: the final state has no resident WGs.
+    while run.step(50):
+        pass
+    fin = run.cores()
+    assert fin["done"] and fin["wgs_done"] == 1 and fin["cus"][0]["resident_wgs"] == 0
+    assert sum(c["insts"] for c in fin["cus"]) == run.finish().warp_insts
+    with pytest.raises(RuntimeError, match="over"):
+        run.cores()
+
+
 # ------------------------------------------------------------ guest memory
 def test_symbols_and_memory_reads():
     sim = sp.Simulator(SUM, "ooo-small")
@@ -228,10 +273,10 @@ def _public(obj):
 
 
 def test_every_public_function_and_class_has_a_docstring():
-    import simpipe.config, simpipe.gpu, simpipe.legacy, simpipe.sim, simpipe.simpoint, simpipe.stats, simpipe.sweep  # noqa: E401
+    import simpipe.config, simpipe.gpu, simpipe.legacy, simpipe.multicore, simpipe.sim, simpipe.simpoint, simpipe.stats, simpipe.sweep  # noqa: E401
 
     missing = []
-    mods = (simpipe.config, simpipe.gpu, simpipe.legacy, simpipe.sim, simpipe.simpoint, simpipe.stats, simpipe.sweep, sp)
+    mods = (simpipe.config, simpipe.gpu, simpipe.legacy, simpipe.multicore, simpipe.sim, simpipe.simpoint, simpipe.stats, simpipe.sweep, sp)
     for mod in mods:
         for name, obj in _public(mod):
             if getattr(obj, "__module__", None) != mod.__name__:

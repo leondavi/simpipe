@@ -20,11 +20,11 @@ from __future__ import annotations
 import json
 import numbers
 import struct
-from typing import Any, Callable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from . import _core
 from .config import GpuConfig
-from .stats import GpuStats
+from .stats import GpuStats, Record
 
 Dim = Union[int, Tuple[int, ...], List[int]]
 
@@ -219,13 +219,24 @@ class Device:
         """
         return tuple(self._gpu.occupancy(kernel._k, _dim3(block)))  # type: ignore[return-value]
 
-    def launch(self, kernel: Union[Kernel, str], grid: Dim, block: Dim, args: Sequence[Any] = ()) -> GpuStats:
+    def launch(
+        self,
+        kernel: Union[Kernel, str],
+        grid: Dim,
+        block: Dim,
+        args: Sequence[Any] = (),
+        cooperative: bool = False,
+    ) -> GpuStats:
         """Launch ``kernel`` on ``grid`` WGs of ``block`` threads each.
 
-        ``args`` may mix buffers, ints and floats.
+        ``args`` may mix buffers, ints and floats. With ``cooperative=True``
+        every WG of the grid is resident at once, so the kernel may
+        synchronize the whole grid with ``grid.sync``; a grid larger than
+        the device holds at once raises ``ValueError``.
         """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
-        self.last_stats = GpuStats.from_json(self._gpu.launch(k._k, _dim3(grid), _dim3(block), _params(args)))
+        js = self._gpu.launch(k._k, _dim3(grid), _dim3(block), _params(args), bool(cooperative))
+        self.last_stats = GpuStats.from_json(js)
         return self.last_stats
 
     def begin(self, kernel: Union[Kernel, str], grid: Dim, block: Dim, args: Sequence[Any] = ()) -> "LaunchRun":
@@ -315,6 +326,59 @@ class LaunchRun:
         fields; timeline windows still open are left out)."""
         return GpuStats.from_json(self._run.stats())
 
+    def cores(self, cu: Union[int, Sequence[int], None] = None) -> Dict[str, Any]:
+        """The compute units at this point of the launch, as a dict.
+
+        Every CU carries its counts, pipelines, L1 and totals; the WGs and
+        SGs of the CUs selected by ``cu`` (an index or a list of them; all
+        when ``None``) are included too. Taking it does not change the
+        launch. After the launch ended (:meth:`step` returned ``False``) it
+        gives the final state, until :meth:`finish` or :meth:`abandon`.
+
+        Keys of the result: ``cycle``, ``done``, ``kernel``, ``exec_model``,
+        the per-CU limits (``max_sgs_per_cu``, ``max_wgs_per_cu``,
+        ``regs_per_cu``, ``local_mem_per_cu``, ...), ``wgs_total`` /
+        ``wgs_dispatched`` / ``wgs_done``, ``instrs`` (``{pc: text}`` of
+        the instructions referred to) and ``cus``. Each CU has ``id``,
+        ``resident_wgs``, ``live_sgs``, ``occupancy``, ``regs_used``,
+        ``local_mem_used``, ``states`` (SG counts by state and stall
+        reason), ``issued_now``, ``pipes`` (``name``, ``units``,
+        ``busy_now``, ``busy_cycles``), ``l1``, ``insts``,
+        ``active_cycles``, ``wgs_done``, ``schedulers`` and ``wgs``. A
+        scheduler has ``index``, ``resident``, ``now`` and ``total`` (issue
+        slots by reason), ``last_issued`` and ``sgs``. A WG has ``id``,
+        ``pos``, ``sgs``, ``live_sgs``, ``resident_cycles``, ``issued`` and
+        ``barriers`` (``kind``, ``id``, ``arrived``, ``expected``, ``waiting``:
+        named barriers, the WG collective and the grid barrier). An SG
+        has ``slot``, ``scheduler``, ``wg``, ``index_in_wg``, ``state``
+        (``ready``, ``issued``, ``stalled``, ``barrier`` or ``done``),
+        ``stall`` (``scoreboard``, ``memory``, ``pipeline``, ``throttle``,
+        ``barrier``, ``wg_collective``, ``grid``, ``collective`` or
+        ``None``), ``wait`` (what a waiting SG waits at: ``kind`` -
+        ``barrier``, ``collective`` or ``grid`` -, ``id``, ``arrived``,
+        ``expected``), ``ready_in``, ``pc``,
+        ``instr`` (the text at ``pc``), ``active_mask``, ``active_lanes``,
+        ``live_mask``, ``barrier``, ``issued``, ``last_issue``,
+        ``recent_pcs`` (oldest first), ``paths`` (divergence: the SIMT
+        reconvergence stack or the ITS lane groups) and ``convergence``
+        (ITS convergence barriers). Under MIMD every SG is one thread and
+        every scheduler one core.
+        """
+        if cu is None:
+            sel: Optional[List[int]] = None
+        elif isinstance(cu, int):
+            sel = [cu]
+        else:
+            sel = [int(c) for c in cu]
+        snap: Dict[str, Any] = json.loads(self._run.cores(sel))
+        texts = {i["pc"]: i["text"] for i in snap.get("instrs", [])}
+        snap["instrs"] = texts
+        for c in snap["cus"]:
+            for sc in c["schedulers"]:
+                for sg in sc["sgs"]:
+                    sg["instr"] = texts.get(sg["pc"]) if sg["pc"] is not None else None
+        return snap
+
     def read(self, buf: Buffer, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any:
         """Read the first ``n`` values of ``buf`` as the launch has written
         them so far (like :meth:`Buffer.read`)."""
@@ -333,6 +397,15 @@ class LaunchRun:
                 if numpy:
                     raise
         return vals
+
+    def barrier_waits(self) -> List[Record]:
+        """The Sub-Groups (SGs) that wait at a work-group barrier now, CU by
+        CU. Each entry has ``cu``, ``sg_slot``, ``wg_slot``, ``sg_in_wg``,
+        the barrier ``id`` and ``pc``, ``since`` (arrival cycle),
+        ``release_at`` (``None`` while the barrier waits for arrivals, else
+        the cycle the SG resumes after the fence drain and release latency),
+        ``arrived`` and ``need``."""
+        return [Record.wrap(w) for w in json.loads(self._run.barrier_waits())]
 
     def run_with(self, callback: Callable[["LaunchRun"], Optional[bool]], every: int = 1000) -> GpuStats:
         """Run to the end, calling ``callback(run)`` every ``every`` cycles;

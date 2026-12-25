@@ -87,3 +87,7 @@ __pycache__/
 # License notices of the Python extension's crates, written at package time
 # by scripts/third_party_licenses.py
 /src_py/simpipe/THIRD-PARTY-LICENSES.txt
+
+# OpenMP runtime sources and builds (examples/multicore/build_openmp.sh)
+examples/multicore/.openmp-build/
+examples/multicore/build/

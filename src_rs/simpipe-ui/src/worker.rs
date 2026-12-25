@@ -3,11 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use simpipe_core::config::SimConfig;
-use simpipe_core::gpu::{Gpu, GpuConfig, LaunchStats};
+use simpipe_core::gpu::{Gpu, GpuConfig, GpuCoresSnapshot, LaunchRun, LaunchStats};
 use simpipe_core::isa::RegValue;
 use simpipe_core::pipeview::PipeRecord;
 use simpipe_core::sim::{Program, Simulation};
@@ -161,9 +162,20 @@ pub enum Cmd {
         chunk: u64,
         speed: GpuSpeed,
         run: bool,
+        /// Tags every event of the launch, so that the UI drops those of a
+        /// launch it abandoned (a restart).
+        epoch: u64,
     },
     /// Control the current GPU launch session.
     Gpu(GpuCmd),
+    /// The hardware thread (core, thread) whose registers, PC and code the
+    /// snapshots carry (Registers and Code tabs).
+    SetContext(usize, usize),
+    /// The core whose pipeline the snapshots record (Pipeline tab).
+    SetPipelineCore(usize),
+    /// The core shown in detail on the Cores tab: its recent PCs come
+    /// with disassembly.
+    SetCoresFocus(Option<usize>),
 }
 
 /// How fast a running GPU launch advances.
@@ -214,20 +226,38 @@ pub enum GpuCmd {
     Speed(GpuSpeed),
     /// Abandon the launch.
     Stop,
+    /// The CU whose WGs and SGs the snapshots carry (the Cores tab's
+    /// selection); a paused launch sends a fresh snapshot.
+    Detail(u32),
 }
 
 /// A live view of a GPU launch between chunks.
 pub struct GpuSnap {
-    pub stats: LaunchStats,
+    /// The launch it belongs to (`Cmd::GpuLaunch::epoch`).
+    pub epoch: u64,
+    pub stats: Arc<LaunchStats>,
     pub buffers: Vec<(BufSpec, Vec<u32>)>,
     pub running: bool,
+    /// The compute units (the Cores tab).
+    pub cores: Option<Box<GpuCoresSnapshot>>,
 }
 
-#[derive(Clone)]
 pub struct Snapshot {
     pub stats: SimStats,
+    /// Every core's statistics combined (`SimStats::all_cores`), computed
+    /// once per snapshot instead of once per frame.
+    pub all_cores: simpipe_core::stats::CoreStats,
     pub pipeview: Vec<PipeRecord>,
-    pub output: String,
+    /// Program output since the previous snapshot (the UI appends it).
+    pub output_new: String,
+    /// The output starts over (a new or reset run): the UI clears it first.
+    pub output_reset: bool,
+    /// Output bytes left out before `output_new`: the middle of a long
+    /// output that the simulator does not keep, or what is beyond the
+    /// [`CONSOLE_KEEP`] bytes the UI keeps.
+    pub output_skipped: u64,
+    /// The hardware thread of `regs`, `pc` and `code`: (core, thread).
+    pub ctx: (usize, usize),
     pub regs: Vec<RegValue>,
     pub pc: u64,
     pub code: Vec<(u64, String)>,
@@ -240,14 +270,127 @@ pub struct Snapshot {
     /// The snapshot follows a single step or a slow-speed tick: the UI
     /// highlights what changed since the previous snapshot.
     pub fine: bool,
+    /// Every core and thread (Cores tab), shared so that copies are cheap.
+    pub cores: std::sync::Arc<simpipe_core::cores::CoresSnapshot>,
+    /// The core of `pipeview` (see `Cmd::SetPipelineCore`).
+    pub pipe_core: usize,
+    /// Disassembly of the focused core's recent PCs (`Cmd::SetCoresFocus`).
+    pub cores_disasm: std::collections::HashMap<u64, String>,
 }
 
 /// Cycles stepped at most while waiting for instructions to commit.
 pub const STEP_INSTS_CAP_CYCLES: u64 = 200_000;
 
+/// Bytes of program output the Console keeps (the most recent ones).
+pub const CONSOLE_KEEP: usize = 1 << 20;
+
+/// The last `keep` bytes of `s` or a little more, cut at a character
+/// boundary; returns the bytes removed.
+pub fn keep_tail(s: &mut String, keep: usize) -> usize {
+    if s.len() <= keep {
+        return 0;
+    }
+    let mut cut = s.len() - keep;
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.drain(..cut);
+    cut
+}
+
+/// A one-item mailbox from the simulation threads to the UI. A new value
+/// replaces one the UI has not taken yet, so a UI that paints rarely (a
+/// minimized window) holds one snapshot instead of a growing queue.
+pub struct Mailbox<T>(Arc<Mutex<Option<Box<T>>>>);
+
+impl<T> Clone for Mailbox<T> {
+    fn clone(&self) -> Self {
+        Mailbox(self.0.clone())
+    }
+}
+
+impl<T> Default for Mailbox<T> {
+    fn default() -> Self {
+        Mailbox(Arc::new(Mutex::new(None)))
+    }
+}
+
+impl<T> Mailbox<T> {
+    /// Store `v`; `merge` folds the value it replaces into it. Returns true
+    /// if the mailbox was empty, that is, the UI needs a notification.
+    pub fn put(&self, mut v: Box<T>, merge: impl FnOnce(Box<T>, &mut T)) -> bool {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = match slot.take() {
+            Some(old) => {
+                merge(old, &mut v);
+                false
+            }
+            None => true,
+        };
+        *slot = Some(v);
+        empty
+    }
+
+    pub fn take(&self) -> Option<Box<T>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+/// The mark the Console shows where program output was left out.
+pub fn gap_note(bytes: u64) -> String {
+    format!("\n[simpipe: {bytes} bytes of program output not kept]\n")
+}
+
+/// Merge a snapshot the UI never took into the next one: its output comes
+/// first (a gap between them marked in the text), within the Console's
+/// limit.
+fn merge_snapshots(old: Box<Snapshot>, new: &mut Snapshot) {
+    if new.output_reset {
+        return;
+    }
+    let mut out = old.output_new;
+    if new.output_skipped > 0 && !out.is_empty() {
+        out.push_str(&gap_note(new.output_skipped));
+    }
+    out.push_str(&new.output_new);
+    let before = if out.is_empty() { new.output_skipped } else { 0 };
+    new.output_skipped = old.output_skipped + before + keep_tail(&mut out, CONSOLE_KEEP) as u64;
+    new.output_new = out;
+    new.output_reset = old.output_reset;
+}
+
+/// A GPU snapshot never replaces one of a newer launch.
+#[allow(clippy::boxed_local)] // the mailbox's merge signature
+fn merge_gpu(old: Box<GpuSnap>, new: &mut GpuSnap) {
+    if old.epoch > new.epoch {
+        *new = *old;
+    }
+}
+
 pub struct GpuResult {
-    pub stats: LaunchStats,
+    pub stats: Arc<LaunchStats>,
     pub buffers: Vec<(BufSpec, Vec<u32>)>,
+    /// The compute units: live between steps, the final state at the end.
+    pub cores: Option<Box<GpuCoresSnapshot>>,
+}
+
+/// GPUs with at most this many SG slots in all carry every CU's WGs and
+/// SGs in their snapshots; larger ones only those of the selected CU.
+pub const CORES_DETAIL_ALL_SLOTS: u64 = 2048;
+
+/// The Cores tab's snapshot of a running launch: every CU's summary, and
+/// the WGs and SGs of all CUs on small GPUs or of CU `detail` otherwise.
+pub fn cores_snapshot(run: &LaunchRun, cfg: &GpuConfig, detail: u32) -> GpuCoresSnapshot {
+    // Under MIMD every thread is a slot.
+    let per_cu = match cfg.exec_model {
+        simpipe_core::gpu::ExecModel::Mimd => cfg.max_warps_per_sm as u64 * cfg.warp_size as u64,
+        _ => cfg.max_warps_per_sm as u64,
+    };
+    if cfg.num_sms as u64 * per_cu <= CORES_DETAIL_ALL_SLOTS {
+        run.cores_snapshot()
+    } else {
+        run.cores_snapshot_for(&[detail])
+    }
 }
 
 pub enum Event {
@@ -257,28 +400,37 @@ pub enum Event {
     },
     /// A user-facing notice (shown as a toast).
     Notice(String),
-    Snapshot(Box<Snapshot>),
+    /// A new snapshot is waiting in [`WorkerHandle::snapshots`].
+    Snapshot,
     Log(String),
     Error(String),
     Kanata(String),
-    GpuDone(Box<GpuResult>),
-    GpuError(String),
-    GpuSnapshot(Box<GpuSnap>),
+    /// A launch ended, with its epoch.
+    GpuDone(u64, Box<GpuResult>),
+    GpuError(u64, String),
+    /// A new GPU snapshot is waiting in [`WorkerHandle::gpu_snapshots`].
+    GpuSnapshot,
 }
 
 pub struct WorkerHandle {
     pub tx: Sender<Cmd>,
     pub rx: Receiver<Event>,
+    /// The latest CPU snapshot (announced by `Event::Snapshot`).
+    pub snapshots: Mailbox<Snapshot>,
+    /// The latest GPU snapshot (announced by `Event::GpuSnapshot`).
+    pub gpu_snapshots: Mailbox<GpuSnap>,
 }
 
 pub fn spawn(repaint: impl Fn() + Send + Sync + 'static) -> WorkerHandle {
     let (tx, crx) = mpsc::channel::<Cmd>();
     let (etx, rx) = mpsc::channel::<Event>();
+    let (snapshots, gpu_snapshots) = (Mailbox::default(), Mailbox::default());
+    let (s, g) = (snapshots.clone(), gpu_snapshots.clone());
     thread::Builder::new()
         .name("simpipe-worker".into())
-        .spawn(move || Worker::new(etx, std::sync::Arc::new(repaint)).run(crx))
+        .spawn(move || Worker::new(etx, std::sync::Arc::new(repaint), s, g).run(crx))
         .expect("spawn worker thread");
-    WorkerHandle { tx, rx }
+    WorkerHandle { tx, rx, snapshots, gpu_snapshots }
 }
 
 type Repaint = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -302,6 +454,17 @@ struct Worker {
     fine: bool,
     /// Command channel of the GPU launch session, if one is alive.
     gpu: Option<Sender<GpuCmd>>,
+    /// The Pipeline tab's core, and the Cores tab's focused core.
+    pipe_core: usize,
+    cores_focus: Option<usize>,
+    /// The Registers and Code tabs' hardware thread.
+    ctx: (usize, usize),
+    snapshots: Mailbox<Snapshot>,
+    gpu_snapshots: Mailbox<GpuSnap>,
+    /// Program output bytes already sent, and whether the next snapshot
+    /// starts the output over.
+    out_sent: u64,
+    out_reset: bool,
 }
 
 impl Worker {
@@ -310,7 +473,7 @@ impl Worker {
         move || r()
     }
 
-    fn new(tx: Sender<Event>, repaint: Repaint) -> Self {
+    fn new(tx: Sender<Event>, repaint: Repaint, snapshots: Mailbox<Snapshot>, gpu_snapshots: Mailbox<GpuSnap>) -> Self {
         Worker {
             tx,
             repaint,
@@ -327,6 +490,13 @@ impl Worker {
             chunk: 20_000,
             fine: false,
             gpu: None,
+            pipe_core: 0,
+            cores_focus: None,
+            ctx: (0, 0),
+            snapshots,
+            gpu_snapshots,
+            out_sent: 0,
+            out_reset: true,
         }
     }
 
@@ -447,11 +617,11 @@ impl Worker {
             }
             Cmd::Kanata => {
                 if let Some(sim) = self.sim.as_mut() {
-                    let k = sim.kanata(0);
+                    let k = sim.kanata(self.pipe_core.min(sim.num_cores().saturating_sub(1)));
                     self.send(Event::Kanata(k));
                 }
             }
-            Cmd::GpuLaunch { cfg, source, grid, block, buffers, scalars, chunk, speed, run } => {
+            Cmd::GpuLaunch { cfg, source, grid, block, buffers, scalars, chunk, speed, run, epoch } => {
                 // GPU launches run on their own thread so CPU commands stay
                 // responsive; a new launch abandons the previous one.
                 if let Some(old) = self.gpu.take() {
@@ -460,16 +630,25 @@ impl Worker {
                 let (gtx, grx) = mpsc::channel();
                 self.gpu = Some(gtx);
                 let tx = self.tx.clone();
+                let mailbox = self.gpu_snapshots.clone();
                 let repaint = self.repaint_handle();
                 thread::Builder::new()
                     .name("simpipe-gpu".into())
                     .spawn(move || {
-                        let s =
-                            GpuSession { tx: tx.clone(), repaint: &repaint, chunk: chunk.max(1), speed, running: run };
+                        let s = GpuSession {
+                            tx: tx.clone(),
+                            mailbox,
+                            epoch,
+                            repaint: &repaint,
+                            chunk: chunk.max(1),
+                            speed,
+                            running: run,
+                            detail: 0,
+                        };
                         if let Some(r) = s.run(*cfg, &source, grid, block, &buffers, &scalars, grx) {
                             let _ = tx.send(match r {
-                                Ok(res) => Event::GpuDone(Box::new(res)),
-                                Err(e) => Event::GpuError(e),
+                                Ok(res) => Event::GpuDone(epoch, Box::new(res)),
+                                Err(e) => Event::GpuError(epoch, e),
                             });
                         }
                         repaint();
@@ -483,12 +662,33 @@ impl Worker {
                     }
                 }
             }
+            Cmd::SetPipelineCore(k) => {
+                self.pipe_core = k;
+                if !self.running {
+                    self.snapshot();
+                }
+            }
+            Cmd::SetCoresFocus(k) => {
+                self.cores_focus = k;
+                if !self.running {
+                    self.snapshot();
+                }
+            }
+            Cmd::SetContext(core, thread) => {
+                self.ctx = (core, thread);
+                if !self.running {
+                    self.snapshot();
+                }
+            }
         }
     }
 
     fn rebuild(&mut self) {
         let (Some(src), Some(cfg)) = (self.source.clone(), self.cfg.clone()) else { return };
         let t = Instant::now();
+        // The output starts over with the new run.
+        self.out_sent = 0;
+        self.out_reset = true;
         match src.build(cfg) {
             Ok(sim) => {
                 let symbols = sim.symbols.clone();
@@ -620,7 +820,13 @@ impl Worker {
         let fine = std::mem::take(&mut self.fine);
         let Some(sim) = self.sim.as_mut() else { return };
         let stats = sim.stats();
-        let pc = sim.pc(0, 0);
+        let mut cores = sim.cores_snapshot();
+        cores.attach_energy(&stats.energy);
+        // The Registers and Code tabs' hardware thread, within the machine.
+        let core = self.ctx.0.min(cores.cores.len().saturating_sub(1));
+        let nctx = cores.cores.get(core).map(|c| c.contexts.len()).unwrap_or(1);
+        let ctx = (core, self.ctx.1.min(nctx.saturating_sub(1)));
+        let pc = sim.pc(ctx.0, ctx.1);
         let center = focus.unwrap_or(pc);
         // Start the listing at the enclosing symbol when it is close, so that
         // variable-length encodings stay aligned.
@@ -635,14 +841,46 @@ impl Worker {
             .take(40)
             .map(|p| (p.pc, sim.disasm(p.pc, 1).first().map(|d| d.1.clone()).unwrap_or_default()))
             .collect();
+        let pipe_core = self.pipe_core.min(sim.num_cores().saturating_sub(1));
+        // Only the output added since the previous snapshot, at most the
+        // part the Console keeps. Positions count every byte the program
+        // wrote, so they stay valid when the simulator drops the middle of a
+        // long output; the bytes it dropped arrive as a gap.
+        let written = sim.output_written();
+        let from = self.out_sent.min(written);
+        let (skipped, bytes) = sim.output_since(from, CONSOLE_KEEP);
+        let end = from + skipped + bytes.len() as u64;
+        // A character cut at the very end waits for the next snapshot.
+        let valid = match std::str::from_utf8(&bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) if e.error_len().is_none() && end == written => e.valid_up_to(),
+            Err(_) => bytes.len(),
+        };
+        let output_new = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+        let output_skipped = skipped;
+        self.out_sent = from + skipped + valid as u64;
+        let output_reset = std::mem::take(&mut self.out_reset);
+        let mut cores_disasm = std::collections::HashMap::new();
+        if let Some(c) = self.cores_focus.and_then(|k| cores.cores.get(k)) {
+            for pc in c.contexts.iter().flat_map(|h| h.recent_pcs.iter()) {
+                cores_disasm.entry(*pc).or_insert_with(|| sim.disasm(*pc, 1).pop().map(|d| d.1).unwrap_or_default());
+            }
+        }
         let snap = Snapshot {
+            all_cores: stats.all_cores(),
             committed: sim.committed_insts(),
             fine,
             cycle: sim.now,
             done: sim.is_done(),
-            pipeview: sim.pipeview(0),
-            output: sim.output(),
-            regs: sim.regs(0, 0),
+            pipeview: sim.pipeview(pipe_core),
+            cores: std::sync::Arc::new(cores),
+            pipe_core,
+            cores_disasm,
+            output_new,
+            output_reset,
+            output_skipped,
+            ctx,
+            regs: sim.regs(ctx.0, ctx.1),
             pc,
             code,
             hot,
@@ -650,17 +888,26 @@ impl Worker {
             stats,
         };
         self.last_snapshot = Instant::now();
-        self.send(Event::Snapshot(Box::new(snap)));
+        if self.snapshots.put(Box::new(snap), merge_snapshots) {
+            self.send(Event::Snapshot);
+        } else {
+            (self.repaint)();
+        }
     }
 }
 
 /// One GPU launch driven chunk by chunk on its own thread.
 struct GpuSession<'r> {
     tx: Sender<Event>,
+    mailbox: Mailbox<GpuSnap>,
+    /// See `Cmd::GpuLaunch::epoch`.
+    epoch: u64,
     repaint: &'r (dyn Fn() + Send),
     chunk: u64,
     speed: GpuSpeed,
     running: bool,
+    /// See `GpuCmd::Detail`.
+    detail: u32,
 }
 
 impl GpuSession<'_> {
@@ -677,6 +924,7 @@ impl GpuSession<'_> {
         scalars: &[u32],
         rx: Receiver<GpuCmd>,
     ) -> Option<Result<GpuResult, String>> {
+        let snap_cfg = cfg.clone();
         let setup = || -> Result<(Gpu, simpipe_core::gpu::Kernel, Vec<u32>, Vec<u64>), String> {
             let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
             let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
@@ -704,11 +952,20 @@ impl GpuSession<'_> {
             Err(e) => return Some(Err(e.to_string())),
         };
         let mut last_snap: Option<Instant> = None;
-        let snap = |run: &simpipe_core::gpu::LaunchRun, running: bool, tx: &Sender<Event>| {
-            let s = GpuSnap { stats: run.stats(), buffers: read(&|a, n| run.read_u32s(a, n)), running };
-            let _ = tx.send(Event::GpuSnapshot(Box::new(s)));
+        let (mailbox, epoch) = (self.mailbox.clone(), self.epoch);
+        let snap = |run: &LaunchRun, running: bool, tx: &Sender<Event>, detail: u32| {
+            let s = GpuSnap {
+                epoch,
+                stats: Arc::new(run.stats()),
+                buffers: read(&|a, n| run.read_u32s(a, n)),
+                running,
+                cores: Some(Box::new(cores_snapshot(run, &snap_cfg, detail))),
+            };
+            if mailbox.put(Box::new(s), merge_gpu) {
+                let _ = tx.send(Event::GpuSnapshot);
+            }
         };
-        snap(&run, self.running, &self.tx);
+        snap(&run, self.running, &self.tx, self.detail);
         (self.repaint)();
         loop {
             // Commands: poll while running, wait while paused.
@@ -730,13 +987,21 @@ impl GpuSession<'_> {
                 Some(GpuCmd::Run) => self.running = true,
                 Some(GpuCmd::Pause) => {
                     self.running = false;
-                    snap(&run, false, &self.tx);
+                    snap(&run, false, &self.tx, self.detail);
                     (self.repaint)();
                 }
                 Some(GpuCmd::Step) => step_once = !self.running,
                 Some(GpuCmd::Chunk(n)) => self.chunk = n.max(1),
                 Some(GpuCmd::Speed(s)) => self.speed = s,
                 Some(GpuCmd::Stop) => return None,
+                Some(GpuCmd::Detail(cu)) => {
+                    let changed = cu != self.detail;
+                    self.detail = cu;
+                    if changed && !self.running {
+                        snap(&run, false, &self.tx, self.detail);
+                        (self.repaint)();
+                    }
+                }
                 None => {}
             }
             if !(self.running || step_once) {
@@ -746,22 +1011,25 @@ impl GpuSession<'_> {
             // An error ends the launch; `finish` reports it.
             let more: bool = run.step(self.chunk).unwrap_or_default();
             if !more {
-                // Finished (or failed): the final statistics and buffers.
+                // Finished (or failed): the final statistics, compute units
+                // and buffers.
+                let cores = run.is_done().then(|| Box::new(run.cores_snapshot()));
                 let r = run.finish().map_err(|e| e.to_string());
                 return Some(r.map(|stats| {
                     GpuResult {
-                        stats,
+                        stats: Arc::new(stats),
                         buffers: buffers
                             .iter()
                             .zip(&addrs)
                             .map(|(b, &a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16))))
                             .collect(),
+                        cores,
                     }
                 }));
             }
             match self.speed.interval() {
                 Some(dt) if self.running => {
-                    snap(&run, true, &self.tx);
+                    snap(&run, true, &self.tx, self.detail);
                     (self.repaint)();
                     // Sleep in short slices so that commands stay responsive.
                     let until = t0 + dt;
@@ -770,10 +1038,11 @@ impl GpuSession<'_> {
                             Ok(GpuCmd::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
                             Ok(GpuCmd::Pause) => {
                                 self.running = false;
-                                snap(&run, false, &self.tx);
+                                snap(&run, false, &self.tx, self.detail);
                                 (self.repaint)();
                                 break;
                             }
+                            Ok(GpuCmd::Detail(cu)) => self.detail = cu,
                             Ok(GpuCmd::Chunk(n)) => self.chunk = n.max(1),
                             Ok(GpuCmd::Speed(s)) => {
                                 self.speed = s;
@@ -787,7 +1056,7 @@ impl GpuSession<'_> {
                 _ => {
                     // Single steps refresh at once; a fast run every ~60 ms.
                     if step_once || last_snap.is_none_or(|t| t.elapsed() >= Duration::from_millis(60)) {
-                        snap(&run, self.running, &self.tx);
+                        snap(&run, self.running, &self.tx, self.detail);
                         (self.repaint)();
                         last_snap = Some(Instant::now());
                     }
@@ -820,7 +1089,7 @@ fn gpu_launch(
     params.extend_from_slice(scalars);
     let stats = gpu.launch(&k, grid, block, &params).map_err(|e| e.to_string())?;
     let out = buffers.iter().zip(addrs).map(|(b, a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect();
-    Ok(GpuResult { stats, buffers: out })
+    Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None })
 }
 
 #[cfg(test)]
@@ -906,13 +1175,14 @@ mod tests {
             chunk: 100,
             speed: GpuSpeed::Max,
             run: false,
+            epoch: 1,
         })
         .unwrap();
         let next = |h: &WorkerHandle| loop {
             match h.rx.recv_timeout(Duration::from_secs(20)).expect("an event") {
-                Event::GpuSnapshot(s) => return Ok(s),
-                Event::GpuDone(r) => return Err(r),
-                Event::GpuError(e) => panic!("{e}"),
+                Event::GpuSnapshot => return Ok(h.gpu_snapshots.take().expect("a GPU snapshot")),
+                Event::GpuDone(_, r) => return Err(r),
+                Event::GpuError(_, e) => panic!("{e}"),
                 _ => {}
             }
         };
@@ -954,7 +1224,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut finished = false;
         while Instant::now() < deadline {
-            if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_secs(1)) {
+            if let Some(s) = snapshot_event(&h, h.rx.recv_timeout(Duration::from_secs(1))) {
                 if s.done {
                     assert!(s.stats.ipc > 0.0);
                     assert_eq!(s.pipeview.len(), 64);
@@ -976,15 +1246,57 @@ mod tests {
         h.tx.send(Cmd::Load { source: src, cfg: Box::new(cfg) }).unwrap();
     }
 
+    /// The snapshot an event announces.
+    fn snapshot_event(h: &WorkerHandle, ev: Result<Event, RecvTimeoutError>) -> Option<Box<Snapshot>> {
+        match ev {
+            Ok(Event::Snapshot) => Some(h.snapshots.take().expect("an announced snapshot")),
+            _ => None,
+        }
+    }
+
     /// Next snapshot event (skipping logs and notices).
     fn next_snapshot(h: &WorkerHandle) -> Box<Snapshot> {
         let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
-            if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_secs(1)) {
+            if let Some(s) = snapshot_event(h, h.rx.recv_timeout(Duration::from_secs(1))) {
                 return s;
             }
         }
         panic!("no snapshot");
+    }
+
+    /// Snapshots carry every core, record the chosen core's pipeline and
+    /// disassemble the focused core's recent PCs.
+    #[test]
+    fn snapshots_carry_the_cores_and_follow_the_pipeline_core() {
+        let h = spawn(|| {});
+        let src = Source::Program {
+            prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
+            name: "demo".into(),
+            args: vec![],
+        };
+        let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
+        cfg.cores = 2;
+        cfg.sim.pipeview_capacity = 64;
+        h.tx.send(Cmd::Load { source: src, cfg: Box::new(cfg) }).unwrap();
+        let s0 = next_snapshot(&h);
+        assert_eq!(s0.cores.cores.len(), 2);
+        assert_eq!(s0.pipe_core, 0);
+        h.tx.send(Cmd::SetPipelineCore(1)).unwrap();
+        let s1 = next_snapshot(&h);
+        assert_eq!(s1.pipe_core, 1);
+        h.tx.send(Cmd::SetCoresFocus(Some(1))).unwrap();
+        let _ = next_snapshot(&h);
+        h.tx.send(Cmd::Step(400)).unwrap();
+        let s2 = next_snapshot(&h);
+        assert_eq!(s2.cycle, 400);
+        assert!(s2.pipeview.iter().all(|r| r.tid == 1), "core 1's hardware thread");
+        let trail = &s2.cores.cores[1].contexts[0].recent_pcs;
+        assert!(!trail.is_empty());
+        assert!(trail.iter().all(|pc| s2.cores_disasm.get(pc).is_some_and(|d| !d.is_empty())));
+        // A core beyond the machine falls back to the last one.
+        h.tx.send(Cmd::SetPipelineCore(9)).unwrap();
+        assert_eq!(next_snapshot(&h).pipe_core, 1);
     }
 
     #[test]
@@ -1024,13 +1336,220 @@ mod tests {
         let t0 = Instant::now();
         let mut last = 0;
         while t0.elapsed() < Duration::from_millis(1050) {
-            if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_millis(100)) {
+            if let Some(s) = snapshot_event(&h, h.rx.recv_timeout(Duration::from_millis(100))) {
                 last = s.cycle;
             }
         }
         h.tx.send(Cmd::Pause).unwrap();
         // About 10 cycles in one second (the first is immediate).
         assert!((8..=13).contains(&last), "{last} cycles at 10 cycles/s");
+    }
+
+    /// A UI that does not take the snapshots (a minimized window) holds one
+    /// pending snapshot, not a queue; its output is merged, not lost.
+    #[test]
+    fn snapshots_never_pile_up() {
+        let h = spawn(|| {});
+        let src = ".data\nm: .ascii \"ab\"\n.text\n_start:\n  li s0, 3000\n1:\n  li a7, 64\n  li a0, 1\n  la a1, m\n  \
+                   li a2, 2\n  ecall\n  addi s0, s0, -1\n  bnez s0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n";
+        let prog = Program::RiscvAsm(src.into());
+        let source = Source::Program { prog: prog.clone(), name: "ab".into(), args: vec![] };
+        let cfg = simpipe_core::config::preset("ooo-small").unwrap();
+        h.tx.send(Cmd::Load { source, cfg: Box::new(cfg.clone()) }).unwrap();
+        // Many snapshots, none taken.
+        for _ in 0..200 {
+            h.tx.send(Cmd::Step(97)).unwrap();
+        }
+        h.tx.send(Cmd::Run).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut announced = 0;
+        let mut stopped = false;
+        while Instant::now() < deadline && !stopped {
+            match h.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Event::Snapshot) => announced += 1,
+                Ok(Event::Log(m)) => stopped = m.starts_with("stopped"),
+                _ => {}
+            }
+        }
+        assert!(stopped, "the run finishes");
+        std::thread::sleep(Duration::from_millis(100));
+        while let Ok(e) = h.rx.try_recv() {
+            announced += usize::from(matches!(e, Event::Snapshot));
+        }
+        assert_eq!(announced, 1, "one snapshot announced while none was taken");
+        let done = h.snapshots.take().filter(|s| s.done);
+        assert!(h.snapshots.take().is_none(), "one pending snapshot");
+        let s = done.expect("the run finishes");
+        assert!(announced <= 2, "{announced} snapshots announced while none was taken");
+        // Its output covers the whole run: the snapshots it replaced were merged into it.
+        let mut sim = Simulation::new(cfg, &prog, &["ab".to_string()]).unwrap();
+        let st = sim.run().unwrap();
+        assert!(st.exit_code == Some(0));
+        assert!(s.output_reset, "the first snapshot of the run started the output");
+        assert_eq!(s.output_new, sim.output());
+    }
+
+    /// Program output arrives in increments that add up to the whole.
+    #[test]
+    fn output_arrives_in_increments() {
+        let h = spawn(|| {});
+        let src =
+            ".data\nm: .ascii \"line\\n\"\n.text\n_start:\n  li s0, 400\n1:\n  li a7, 64\n  li a0, 1\n  la a1, m\n  \
+                   li a2, 5\n  ecall\n  addi s0, s0, -1\n  bnez s0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n";
+        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: "lines".into(), args: vec![] };
+        h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
+        let mut console = crate::app::Console::default();
+        let mut pieces = 0;
+        loop {
+            let mut s = next_snapshot(&h);
+            if !s.output_new.is_empty() {
+                pieces += 1;
+            }
+            assert!(s.output_new.len() < 2000, "only the new output: {} bytes", s.output_new.len());
+            console.take(&mut s);
+            if s.done {
+                break;
+            }
+            h.tx.send(Cmd::Step(300)).unwrap();
+        }
+        assert!(pieces > 5, "{pieces} increments");
+        assert_eq!(console.text, "line\n".repeat(400));
+        // A reset starts the output over.
+        h.tx.send(Cmd::Reset).unwrap();
+        let mut s = next_snapshot(&h);
+        assert!(s.output_reset);
+        console.take(&mut s);
+        assert!(console.text.is_empty());
+    }
+
+    /// 26 MiB of output, read late: the simulator dropped its middle. The
+    /// increments say so with a gap, and the Console ends with the
+    /// program's last bytes.
+    #[test]
+    fn truncated_output_reaches_the_console_with_its_gap() {
+        let h = spawn(|| {});
+        let src = ".data\n.align 3\nbuf: .space 65536\n.text\n_start:\n  la t0, buf\n  li t1, 0\n  li t3, 26\n  \
+                   lui s4, 16\nfill:\n  remu t2, t1, t3\n  addi t2, t2, 97\n  add t4, t0, t1\n  sb t2, 0(t4)\n  addi t1, t1, 1\n  \
+                   blt t1, s4, fill\n  li s0, 416\nwrite:\n  li a7, 64\n  li a0, 1\n  la a1, buf\n  mv a2, s4\n  \
+                   ecall\n  addi s0, s0, -1\n  bnez s0, write\n  li a7, 93\n  li a0, 0\n  ecall\n";
+        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: "big".into(), args: vec![] };
+        h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
+        let mut console = crate::app::Console::default();
+        let mut s = next_snapshot(&h);
+        console.take(&mut s);
+        // The whole program in one step, then one more snapshot.
+        h.tx.send(Cmd::Step(50_000_000)).unwrap();
+        let mut s = next_snapshot(&h);
+        assert!(s.done);
+        let first = s.output_skipped;
+        assert!(s.output_new.len() <= CONSOLE_KEEP);
+        console.take(&mut s);
+        h.tx.send(Cmd::SetCodeFocus(None)).unwrap();
+        let mut s = next_snapshot(&h);
+        assert!(s.output_skipped > 0, "the dropped middle arrives as a gap");
+        assert!(s.output_new.len() <= CONSOLE_KEEP);
+        console.take(&mut s);
+        let total = 26u64 << 20;
+        let text = console.text.as_bytes();
+        assert!(text.len() <= CONSOLE_KEEP + 100);
+        // The last bytes are the program's last bytes.
+        let tail = &text[text.len() - 4096..];
+        for (k, b) in tail.iter().enumerate() {
+            let pos = total - 4096 + k as u64;
+            assert_eq!(*b as u64, (pos % 65536) % 26 + 97);
+        }
+        assert!(console.skipped >= total - 2 * CONSOLE_KEEP as u64 - (8 << 20) && first > 0, "{}", console.skipped);
+    }
+
+    /// The Registers and Code tabs' hardware thread: its registers and PC,
+    /// within the machine.
+    #[test]
+    fn snapshots_follow_the_chosen_hardware_thread() {
+        let h = spawn(|| {});
+        let src = Source::Program {
+            prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
+            name: "demo".into(),
+            args: vec![],
+        };
+        let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
+        cfg.cores = 2;
+        // The same machine simulated directly, for the expected registers.
+        let mut sim = src.build(cfg.clone()).unwrap();
+        sim.step(500).unwrap();
+        let regs = |v: &[RegValue]| v.iter().map(|r| (r.name.clone(), r.value)).collect::<Vec<_>>();
+        h.tx.send(Cmd::Load { source: src, cfg: Box::new(cfg) }).unwrap();
+        assert_eq!(next_snapshot(&h).ctx, (0, 0));
+        h.tx.send(Cmd::Step(500)).unwrap();
+        let s0 = next_snapshot(&h);
+        h.tx.send(Cmd::SetContext(1, 0)).unwrap();
+        let s1 = next_snapshot(&h);
+        assert_eq!(s1.ctx, (1, 0));
+        assert_eq!(s1.cycle, s0.cycle);
+        assert_eq!(s1.pc, s1.cores.cores[1].contexts[0].pc, "core 1's PC");
+        assert_eq!(regs(&s0.regs), regs(&sim.regs(0, 0)));
+        assert_eq!(regs(&s1.regs), regs(&sim.regs(1, 0)), "core 1's registers");
+        assert_eq!((s0.pc, s1.pc), (sim.pc(0, 0), sim.pc(1, 0)));
+        // Beyond the machine: the last core and its last thread.
+        h.tx.send(Cmd::SetContext(7, 5)).unwrap();
+        assert_eq!(next_snapshot(&h).ctx, (1, 0));
+    }
+
+    /// Every GPU event carries its launch's epoch, and a stale launch's
+    /// snapshot never replaces a newer one's.
+    #[test]
+    fn gpu_events_carry_their_launch() {
+        let src = crate::demos::DEMOS.iter().find(|d| d.kind == crate::demos::DemoKind::Simt).unwrap().source;
+        let bufs = vec![
+            BufSpec { ty: BufType::F32, count: 256, init: "iota".into() },
+            BufSpec { ty: BufType::F32, count: 256, init: "2".into() },
+            BufSpec { ty: BufType::F32, count: 256, init: "zero".into() },
+        ];
+        let h = spawn(|| {});
+        let launch = |epoch: u64, run: bool| Cmd::GpuLaunch {
+            cfg: Box::new(simpipe_core::gpu::preset("edu-tiny").unwrap()),
+            source: src.into(),
+            grid: [2, 1, 1],
+            block: [128, 1, 1],
+            buffers: bufs.clone(),
+            scalars: vec![256],
+            chunk: 50,
+            speed: GpuSpeed::Max,
+            run,
+            epoch,
+        };
+        // A restart: the first launch is abandoned at once.
+        h.tx.send(launch(1, true)).unwrap();
+        h.tx.send(launch(2, false)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut latest = None;
+        while Instant::now() < deadline {
+            match h.rx.recv_timeout(Duration::from_millis(300)) {
+                Ok(Event::GpuSnapshot) => {
+                    // What the app shows: it accepts only the current launch's
+                    // snapshots (`gpu_event_current`); a late one from the
+                    // abandoned launch may still arrive and is ignored there.
+                    if let Some(s) = h.gpu_snapshots.take() {
+                        if crate::app::gpu_event_current(true, 2, s.epoch) {
+                            latest = Some(s.epoch);
+                        }
+                    }
+                }
+                Ok(Event::GpuDone(e, _)) | Ok(Event::GpuError(e, _)) => assert_eq!(e, 1, "only launch 1 can end"),
+                Ok(_) => {}
+                Err(_) if latest == Some(2) => break,
+                Err(_) => {}
+            }
+        }
+        assert_eq!(latest, Some(2), "the paused second launch's snapshot is the last one shown");
+        // The mailbox keeps the newer launch's snapshot over a stale one.
+        let m: Mailbox<GpuSnap> = Mailbox::default();
+        let snap = |epoch| {
+            Box::new(GpuSnap { epoch, stats: Default::default(), buffers: vec![], running: false, cores: None })
+        };
+        assert!(m.put(snap(5), merge_gpu));
+        assert!(!m.put(snap(4), merge_gpu), "still pending: no second notice");
+        assert_eq!(m.take().map(|s| s.epoch), Some(5));
+        assert!(m.take().is_none());
     }
 
     #[test]
@@ -1053,7 +1572,7 @@ mod tests {
         let wait_done = |h: &WorkerHandle| {
             let deadline = Instant::now() + Duration::from_secs(30);
             while Instant::now() < deadline {
-                if let Ok(Event::Snapshot(s)) = h.rx.recv_timeout(Duration::from_secs(1)) {
+                if let Some(s) = snapshot_event(h, h.rx.recv_timeout(Duration::from_secs(1))) {
                     if s.done {
                         return Some(s.stats.insts);
                     }

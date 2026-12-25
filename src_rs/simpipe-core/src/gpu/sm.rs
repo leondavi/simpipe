@@ -16,19 +16,22 @@ use crate::mem::{AccessKind, GuestMemory, MemSystem};
 use crate::par;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Memory-coalescing segment size (bytes).
 const COALESCE_BYTES: u64 = 128;
 use crate::types::{SimError, SimResult};
 
 // Execution-model front ends (ITS, MIMD) and their statistics.
+mod barrier;
 mod ext;
 mod its;
 mod memory;
 mod mimd;
 mod models;
 mod prof;
+mod snapshot;
+mod sync;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -37,14 +40,31 @@ struct Entry {
     mask: u64,
 }
 
+/// The fields the schedulers read every cycle come first, in one cache
+/// line (`repr(C)` keeps the order): an SG that waits is skipped after
+/// reading `live`, `wake` and `wreason`.
 #[derive(Clone, Default)]
+#[repr(C)]
 struct Warp {
+    /// Lower bound on the next cycle this warp can issue (from its last check).
+    wake: u64,
+    next_issue: u64,
     live: bool,
-    block: usize,
+    at_barrier: bool,
+    wreason: Option<Reason>,
     /// Warp index within its block.
     wib: u32,
-    age: u64,
+    /// PC of the last barrier instruction this SG executed (the profile
+    /// charges barrier stalls to it).
+    bar_pc: u32,
     stack: Vec<Entry>,
+    /// SIMT: when the operands of its next instruction are ready (all of
+    /// them, and the memory results among them), for the instruction at
+    /// this PC. Its registers only change when it issues, so this holds
+    /// until then (see `Engine::check_simt`).
+    rdy: Option<(u32, u64, u64)>,
+    block: usize,
+    age: u64,
     regs: Vec<u32>,
     preds: [u64; 8],
     reg_ready: Vec<u64>,
@@ -52,20 +72,16 @@ struct Warp {
     pred_ready: [u64; 8],
     /// Completion of the latest outstanding memory operation (for exit/membar).
     drain_ready: u64,
-    next_issue: u64,
-    at_barrier: bool,
-    /// Lower bound on the next cycle this warp can issue (from its last check).
-    wake: u64,
-    wreason: Option<Reason>,
     /// Execution-model state (unused under SIMT).
     x: models::WarpExt,
     /// Barrier id and thread count (0 = every live SG) of the last barrier
     /// instruction this SG executed.
     bar_id: u8,
     bar_need: u32,
-    /// PC of that barrier instruction (the profile charges barrier stalls
-    /// to it).
-    bar_pc: u32,
+    /// Barrier timing: arrival cycle, resume cycle, fence.
+    bt: barrier::SgBar,
+    /// What it issued, for snapshots (see `gpu::snapshot`).
+    track: snapshot::Track,
 }
 
 impl Warp {
@@ -93,9 +109,13 @@ struct Block {
     ctaid: [u32; 3],
     live_warps: u32,
     /// The WG's barriers by id.
-    bars: [ext::BarState; ext::NUM_BARRIERS],
+    bars: [barrier::BarState; barrier::NUM_BARRIERS],
+    /// Barrier bookkeeping, the WG collective and the grid barrier.
+    sync: sync::WgSync,
     shared: Vec<u8>,
     warps: Vec<usize>,
+    /// Cycle it was dispatched at.
+    born: u64,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +125,23 @@ struct Sched {
     /// Last issued warp slot.
     last: Option<usize>,
     order: Vec<usize>,
+    /// SIMT: the outcome of its last evaluated cycle, when it issued
+    /// nothing (see `SchedMemo`).
+    memo: Option<SchedMemo>,
+}
+
+/// The outcome of a scheduler's cycle in which it issued nothing. Every SG
+/// it holds then waits until `until` or later, so each cycle before
+/// `until` looks the same: the same SGs in the same order with the same
+/// cached stall reasons. That holds while nothing outside the scheduler
+/// wakes one of its SGs or adds one, which bumps `Sm::sched_epoch`.
+#[derive(Clone, Copy)]
+struct SchedMemo {
+    until: u64,
+    epoch: u64,
+    /// The SG its issue slots were charged to (None: idle), as
+    /// `SmProfile::set` takes it: (PC, reason, slots, index in its WG).
+    stall: Option<(u32, Reason, u64, u32)>,
 }
 
 #[derive(Clone, Default)]
@@ -117,6 +154,8 @@ struct TimelineAcc {
     /// Cumulative activity (pipelines alu/sfu/ldst, shared memory, memory
     /// requests) at the start of the window.
     mark: [u64; 5],
+    /// SG-cycles at barriers in the window.
+    bar_warp_cycles: u64,
 }
 
 #[derive(Clone)]
@@ -174,9 +213,39 @@ struct Sm {
     /// relaxed memory model: an L1 invalidation (fence or acquire) issued
     /// this cycle, applied with the memory instructions.
     fence: bool,
+    /// WG barrier statistics and resume bookkeeping.
+    bar: barrier::BarrierAcc,
+    /// Grid-barrier state of this CU (cooperative launches).
+    gs: sync::SmSync,
+    /// Bumped when an SG may become eligible earlier than its scheduler
+    /// last saw (a WG dispatched, a barrier released, a pipeline stall
+    /// turned into a throttle): invalidates every `SchedMemo`.
+    sched_epoch: u64,
 }
 
 impl Sm {
+    /// Add the instruction counts of this SM to `st`: from its
+    /// per-instruction profile, which counts the executions and the active
+    /// lanes of each instruction of kernel `k`.
+    fn add_instruction_counts(&self, k: &Kernel, st: &mut LaunchStats) {
+        for (ins, c) in k.instrs.iter().zip(&self.prof.pcs) {
+            if c.execs == 0 {
+                continue;
+            }
+            st.warp_insts += c.execs;
+            st.thread_insts += c.threads;
+            let mix = &mut st.unit_mix;
+            *match ins.unit() {
+                Unit::Alu => &mut mix.alu,
+                Unit::Sfu => &mut mix.sfu,
+                Unit::Ldst => &mut mix.ldst,
+                Unit::Ctrl => &mut mix.ctrl,
+                Unit::Matrix => &mut mix.matrix,
+            } += c.execs;
+            st.flops.count(ins.op, ins.ty, ins.src_ty, c.execs, c.threads);
+        }
+    }
+
     /// Cumulative activity in the order of `TimelineAcc::mark`.
     fn activity_mark(&self) -> [u64; 5] {
         let p = self.pipe_total;
@@ -198,6 +267,7 @@ impl Sm {
             pipe_busy: [d(0), d(1), d(2)],
             smem_busy: d(3),
             mem_requests: d(4),
+            barrier_warps: acc.bar_warp_cycles as f64 / acc.cycles.max(1) as f64,
         }
     }
 
@@ -235,6 +305,9 @@ impl Sm {
             l2_req: self.l2_req,
             prof: self.prof.clone(),
             fence: false,
+            bar: self.bar.clone(),
+            gs: Default::default(),
+            sched_epoch: 0,
         }
     }
 
@@ -256,11 +329,13 @@ impl Sm {
 
 /// Per-SM instruction counters; field names match [`LaunchStats`].
 #[derive(Clone, Default)]
+///
+/// The instruction counts (SG and thread instructions, the unit mix and
+/// the arithmetic operations) are derived from the per-instruction profile
+/// when the statistics are taken (see `Sm::add_instruction_counts`), so
+/// that an executed instruction is counted once.
 struct Counters {
-    warp_insts: u64,
-    thread_insts: u64,
     lane_sum: u64,
-    unit_mix: UnitMix,
     branches: u64,
     divergent_branches: u64,
     global_load_insts: u64,
@@ -274,24 +349,17 @@ struct Counters {
     shared_bank_conflicts: u64,
     atomic_insts: u64,
     barriers: u64,
+    wg_collectives: u64,
     /// Cycles the shared-memory banks were occupied (per-SM activity only).
     smem_busy: u64,
-    /// Arithmetic operations by precision.
-    flops: super::profile::FlopCounts,
     /// Local-memory bytes accessed by active lanes.
     local_bytes: u64,
+    /// WGs dispatched to this SM (per-SM only, for snapshots).
+    wgs: u64,
 }
 
 impl Counters {
     fn add_to(&self, st: &mut LaunchStats) {
-        st.warp_insts += self.warp_insts;
-        st.thread_insts += self.thread_insts;
-        st.unit_mix.alu += self.unit_mix.alu;
-        st.unit_mix.sfu += self.unit_mix.sfu;
-        st.unit_mix.ldst += self.unit_mix.ldst;
-        st.unit_mix.ctrl += self.unit_mix.ctrl;
-        st.unit_mix.matrix += self.unit_mix.matrix;
-        st.flops.merge(&self.flops);
         st.mem_bytes.local += self.local_bytes;
         st.branches += self.branches;
         st.divergent_branches += self.divergent_branches;
@@ -306,6 +374,7 @@ impl Counters {
         st.shared_bank_conflicts += self.shared_bank_conflicts;
         st.atomic_insts += self.atomic_insts;
         st.barriers += self.barriers;
+        st.wg_collectives += self.wg_collectives;
     }
 }
 
@@ -364,6 +433,8 @@ struct Ctx<'c> {
     more_blocks: bool,
     /// Evaluate every warp every cycle (no event skipping); for validation.
     no_skip: bool,
+    /// A cooperative launch (`grid.sync` is allowed).
+    coop: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -442,13 +513,10 @@ impl Deps {
             }
         }
         d.unit = unit_kind(ins.unit()).map(|u| u as u8).unwrap_or(NO_UNIT);
-        let relaxed = cfg.memory_model == MemoryModel::Relaxed;
         d.drain = match ins.op {
-            Opcode::Membar => 1,
             Opcode::Exit => 2,
-            // A release store waits for the SG's earlier accesses.
-            Opcode::St(_) if relaxed && ins.flags & MEM_RELEASE != 0 => 1,
-            _ => 0,
+            // Fences, barriers with a fence, releases (see `sync::drain`).
+            _ => sync::drain(cfg, ins).unwrap_or(0),
         };
         d
     }
@@ -456,8 +524,10 @@ impl Deps {
 
 /// Per-launch simulation state.
 pub(crate) struct Engine<'a> {
-    cfg: &'a GpuConfig,
-    k: &'a Kernel,
+    /// Shared, so that a runtime that owns its kernels and configuration
+    /// can lend them to the launches it runs (see `gpu::stream`).
+    cfg: Arc<GpuConfig>,
+    k: Arc<Kernel>,
     deps: Vec<Deps>,
     params: Vec<u32>,
     grid: [u32; 3],
@@ -496,6 +566,9 @@ pub(crate) struct Engine<'a> {
     /// not be dispatched only because of it in the last dispatch.
     cu_mask: Vec<bool>,
     masked_out: bool,
+    /// The launch shares the GPU with older kernels: a CU takes at most a
+    /// fair share of the WGs still to start (see `Engine::dispatch`).
+    cu_fair: bool,
     /// Added to the global addresses the memory system sees (not to the
     /// functional addresses): places device memory in a region of a DRAM
     /// shared with a CPU (see `hetero`).
@@ -508,6 +581,9 @@ pub(crate) struct Engine<'a> {
     drain_at_end: bool,
     /// State of the relaxed memory model (unused under `coherent`).
     mm: memory::Relaxed,
+    /// A cooperative launch (see `set_cooperative`) and its grid barrier.
+    coop: bool,
+    gsync: sync::GridSync,
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
@@ -939,14 +1015,29 @@ struct Exec {
 impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        cfg: &'a GpuConfig,
-        k: &'a Kernel,
+        cfg: &GpuConfig,
+        k: &Kernel,
         params: &[u32],
         grid: [u32; 3],
         block: [u32; 3],
         gmem: &'a mut GuestMemory,
         allocs: &[(u64, u64)],
     ) -> SimResult<Self> {
+        Self::new_shared(Arc::new(cfg.clone()), Arc::new(k.clone()), params, grid, block, gmem, allocs)
+    }
+
+    /// `new` with a configuration and kernel shared with the caller.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_shared(
+        cfg_arc: Arc<GpuConfig>,
+        k_arc: Arc<Kernel>,
+        params: &[u32],
+        grid: [u32; 3],
+        block: [u32; 3],
+        gmem: &'a mut GuestMemory,
+        allocs: &[(u64, u64)],
+    ) -> SimResult<Self> {
+        let (cfg, k) = (&*cfg_arc, &*k_arc);
         cfg.validate()?;
         debug_assert!(
             cfg.exec_model != ExecModel::Mimd || cfg.warp_size == 1,
@@ -1020,8 +1111,11 @@ impl<'a> Engine<'a> {
                     pipe_total: [0; 4],
                     mem_req: 0,
                     l2_req: 0,
-                    prof: prof::SmProfile::new(k.instrs.len(), nsched),
+                    prof: prof::SmProfile::new(k.instrs.len(), nsched, wpb as usize),
                     fence: false,
+                    bar: barrier::BarrierAcc::new(cfg, wpb),
+                    gs: Default::default(),
+                    sched_epoch: 0,
                 }
             })
             .collect();
@@ -1041,10 +1135,13 @@ impl<'a> Engine<'a> {
             .to_string(),
             ..Default::default()
         };
+        let deps = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        let (nregs, lws, mem_next, mm) =
+            (k.regs_used.max(1) as usize, cfg.warp_size, cfg.timeline_interval, memory::Relaxed::new(cfg));
         Ok(Engine {
-            cfg,
-            k,
-            deps: k.instrs.iter().map(|i| Deps::of(i, cfg)).collect(),
+            cfg: cfg_arc,
+            k: k_arc,
+            deps,
             params: params.to_vec(),
             grid,
             block,
@@ -1058,22 +1155,25 @@ impl<'a> Engine<'a> {
             next_block: 0,
             total_blocks: total64 as u32,
             ws,
-            nregs: k.regs_used.max(1) as usize,
+            nregs,
             threads_per_block: tpb,
             warps_per_block: wpb,
             blocks_per_sm: bps,
             age: 0,
             stats,
-            lws: cfg.warp_size,
+            lws,
             no_skip: false,
-            mem_next: cfg.timeline_interval,
+            mem_next,
             t0: 0,
             cu_mask: Vec::new(),
             masked_out: false,
+            cu_fair: false,
             mem_base: 0,
             flush_at_end: true,
             drain_at_end: true,
-            mm: memory::Relaxed::new(cfg),
+            mm,
+            coop: false,
+            gsync: Default::default(),
         })
     }
 
@@ -1108,21 +1208,42 @@ impl<'a> Engine<'a> {
 
     /// Dispatch pending blocks round-robin over the SMs, one block per SM per
     /// round and at most `cta_dispatch_per_cycle` rounds (0 = until full).
-    fn dispatch(&mut self, sms: &[Mutex<Sm>], t: u64) -> bool {
+    fn dispatch(&mut self, sms: &mut Cells, t: u64) -> bool {
         let rounds = match self.cfg.cta_dispatch_per_cycle {
             0 => u32::MAX,
             n => n,
         };
         let mut any = false;
         self.masked_out = false;
+        // Fair share (sharing the GPU with older kernels): a CU takes at
+        // most an even share of the grid over all CUs, and, while some CUs
+        // hold none of this launch's WGs yet (those the older kernels hold
+        // included), at most an even share of the WGs still to start over
+        // them. The WGs then spread over the CUs as they free up, as they
+        // would on an idle GPU, instead of filling the first ones. Never
+        // more than `blocks_per_sm`.
+        let bps = self.blocks_per_sm.max(1);
+        let even = self.total_blocks.div_ceil(sms.len().max(1) as u32).clamp(1, bps);
+        let mut spread = match self.cu_fair {
+            true => sms.all().iter().filter(|c| c.lock().unwrap().nblocks == 0).count() as u32,
+            false => 0,
+        };
         for _ in 0..rounds {
             let mut this_round = false;
-            for (i, cell) in sms.iter().enumerate() {
-                let mut sm = cell.lock().unwrap();
-                if self.next_block < self.total_blocks && sm.nblocks < self.blocks_per_sm {
+            for i in 0..sms.len() {
+                let mut sm = sms.get(i);
+                let cap = match self.cu_fair {
+                    true if spread == 0 => even,
+                    true => (self.total_blocks - self.next_block).div_ceil(spread).clamp(1, even),
+                    false => self.blocks_per_sm,
+                };
+                if self.next_block < self.total_blocks && sm.nblocks < cap {
                     if self.cu_mask.get(i) == Some(&false) {
                         self.masked_out = true;
                         continue;
+                    }
+                    if sm.nblocks == 0 {
+                        spread = spread.saturating_sub(1);
                     }
                     self.dispatch_one(&mut sm, t);
                     this_round = true;
@@ -1188,6 +1309,9 @@ impl<'a> Engine<'a> {
             w.bar_id = 0;
             w.bar_need = 0;
             w.bar_pc = 0;
+            w.bt = Default::default();
+            w.track = Default::default();
+            w.rdy = None;
             sm.sched[slot % nsched].warps.push(slot);
             warps.push(slot);
         }
@@ -1196,12 +1320,16 @@ impl<'a> Engine<'a> {
         blk.ctaid = ctaid;
         blk.live_warps = wpb;
         blk.bars = Default::default();
+        blk.sync.reset();
         blk.shared.clear();
         blk.shared.resize(shared, 0);
         blk.warps = warps;
+        blk.born = t;
+        sm.cnt.wgs += 1;
         sm.nblocks += 1;
         sm.nwarps += wpb;
         sm.wake = sm.wake.min(t);
+        sm.sched_epoch += 1;
     }
 
     fn check(
@@ -1214,13 +1342,51 @@ impl<'a> Engine<'a> {
         t: u64,
     ) -> Check {
         if w.at_barrier {
-            return Check::Stall(Reason::Barrier, u64::MAX);
+            return Check::Stall(Reason::Barrier, w.bt.until);
         }
         if w.next_issue > t {
             return Check::Stall(Reason::Pipeline, w.next_issue);
         }
-        let top = w.stack.last().expect("live warp has a stack");
-        let d = &deps[top.pc as usize];
+        let d = &deps[w.stack.last().expect("live warp has a stack").pc as usize];
+        let (ready, mem_until) = Self::operands_ready(d, w);
+        Self::check_ready(cfg, d, ready, mem_until, units, held, s, t)
+    }
+
+    /// `check` for the SIMT model, with the operand readiness of the SG's
+    /// next instruction cached in `Warp::rdy` (an SG that waits for a
+    /// pipeline is examined again every few cycles).
+    fn check_simt(
+        cfg: &GpuConfig,
+        deps: &[Deps],
+        w: &mut Warp,
+        units: &[Vec<u64>; 4],
+        held: &[bool],
+        s: usize,
+        t: u64,
+    ) -> Check {
+        if w.at_barrier {
+            return Check::Stall(Reason::Barrier, w.bt.until);
+        }
+        if w.next_issue > t {
+            return Check::Stall(Reason::Pipeline, w.next_issue);
+        }
+        let pc = w.stack.last().expect("live warp has a stack").pc;
+        let d = &deps[pc as usize];
+        let (ready, mem_until) = match w.rdy {
+            Some((p, r, m)) if p == pc => (r, m),
+            _ => {
+                let (r, m) = Self::operands_ready(d, w);
+                w.rdy = Some((pc, r, m));
+                (r, m)
+            }
+        };
+        Self::check_ready(cfg, d, ready, mem_until, units, held, s, t)
+    }
+
+    /// When the operands of an instruction with dependences `d` are ready in
+    /// SG `w`: (all of them, the memory results among them).
+    #[inline]
+    fn operands_ready(d: &Deps, w: &Warp) -> (u64, u64) {
         let mut ready = 0u64;
         // Last pending memory result: the stall counts as `memory` until then.
         let mut mem_until = 0u64;
@@ -1255,6 +1421,23 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        (ready, mem_until)
+    }
+
+    /// The rest of `check` once the operands are known to be ready at
+    /// `ready` (memory results at `mem_until`): the stall or the unit.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn check_ready(
+        cfg: &GpuConfig,
+        d: &Deps,
+        ready: u64,
+        mem_until: u64,
+        units: &[Vec<u64>; 4],
+        held: &[bool],
+        s: usize,
+        t: u64,
+    ) -> Check {
         if ready > t {
             // A memory stall becomes a scoreboard stall once the memory
             // results are in, so the warp is re-examined then (the reason
@@ -1270,12 +1453,13 @@ impl<'a> Engine<'a> {
         }
         let us = &units[d.unit as usize];
         let nsched = cfg.schedulers_per_sm as usize;
+        // With at least one unit per scheduler, scheduler `s` owns units
+        // `s`, `s + nsched`, ...; otherwise they are shared.
+        let (first, step) = if us.len() >= nsched { (s, nsched) } else { (0, 1) };
         let mut earliest = u64::MAX;
         let mut throttled = false;
-        for (u, &busy) in us.iter().enumerate() {
-            if us.len() >= nsched && u % nsched != s {
-                continue;
-            }
+        for u in (first..us.len()).step_by(step) {
+            let busy = us[u];
             if busy <= t {
                 return Check::Ready(Some(u));
             }
@@ -1292,7 +1476,7 @@ impl<'a> Engine<'a> {
     /// memory (under the relaxed model the effect depends on the L1
     /// outcome of each sector).
     fn apply_mem_ops(&mut self, sm: &mut Sm) {
-        let (cfg, k, ws, l2, base) = (self.cfg, self.k, self.ws, self.l2, self.mem_base);
+        let (ws, l2, base) = (self.ws, self.l2, self.mem_base);
         let relaxed = self.mm.on;
         let cu = sm.id as usize;
         if relaxed {
@@ -1303,10 +1487,16 @@ impl<'a> Engine<'a> {
                 self.mm.invalidate(cu);
                 self.ms.invalidate_all(sm.l1);
             }
+            if !sm.ops.is_empty() {
+                let l1 = &self.ms.caches[sm.l1];
+                self.mm.trim(cu, |line| l1.contains(line + base));
+            }
         }
         if sm.ops.is_empty() {
             return;
         }
+        let (cfg_arc, k_arc) = (Arc::clone(&self.cfg), Arc::clone(&self.k));
+        let (cfg, k) = (&*cfg_arc, &*k_arc);
         let l1 = sm.l1;
         let line_bytes = COALESCE_BYTES;
         let sector = (cfg.sector_bytes as u64).clamp(4, COALESCE_BYTES);
@@ -1322,7 +1512,7 @@ impl<'a> Engine<'a> {
             let is_store = matches!(ins.op, Opcode::St(_));
             let is_atom = matches!(ins.op, Opcode::Atom(..) | Opcode::Red(..));
             // relaxed: `.cg` and acquire loads read at the L2.
-            let at_l2 = relaxed && ins.flags & (MEM_L2_ONLY | MEM_ACQUIRE) != 0;
+            let at_l2 = relaxed && (ins.flags & MEM_L2_ONLY != 0 || (ins.acquires() && ins.scope().beyond_cu()));
             let lanes = &sm.op_lanes[op.lanes.clone()];
             hits.clear();
             misses.clear();
@@ -1370,7 +1560,13 @@ impl<'a> Engine<'a> {
                         // within a warp, lanes that hit the same address
                         // serialize (one pass per lane on that address), while
                         // distinct addresses of the sector share a pass.
-                        let c = self.ms.access_from(l1, l2, a + base, AccessKind::Read, op.pc as u64, send);
+                        // The request carries the operands of the lanes on
+                        // this sector; the response, their old values.
+                        let n = lanes.iter().filter(|l| l.addr / sector == a / sector).count() as u32;
+                        let size = size as u32;
+                        let nops = if matches!(ins.op, Opcode::Atom(_, AtomOp::Cas)) { 2 } else { 1 };
+                        let ret = if matches!(ins.op, Opcode::Red(..)) { 0 } else { n * size };
+                        let c = self.ms.atomic_from(l1, l2, a + base, n * size * nops, ret, op.pc as u64, send);
                         // The write half of the read-modify-write: the sector
                         // now holds data DRAM does not have, so it is written
                         // back on eviction or at the end of the launch.
@@ -1397,8 +1593,10 @@ impl<'a> Engine<'a> {
                             }
                         }
                     } else if is_store {
-                        // L1 is write-through / no-write-allocate: stores go to L2.
-                        self.ms.access_from(l1, l2, a + base, AccessKind::Write, op.pc as u64, send)
+                        // L1 is write-through / no-write-allocate: stores go to
+                        // L2, with the bytes of the sector they write.
+                        let mask = sector_bytes_written(lanes, a, sector, size * access_elems(ins));
+                        self.ms.store_from(l1, l2, a + base, mask, op.pc as u64, send)
                     } else if at_l2 {
                         self.ms.access_from(l1, l2, a + base, AccessKind::Read, op.pc as u64, send)
                     } else {
@@ -1496,6 +1694,7 @@ impl<'a> Engine<'a> {
             for w in sm.warps.iter_mut().filter(|w| w.wreason == Some(Reason::Pipeline)) {
                 w.wake = 0;
             }
+            sm.sched_epoch += 1;
         }
         sm.ops.clear();
         sm.op_lanes.clear();
@@ -1523,6 +1722,7 @@ impl<'a> Engine<'a> {
             let until = (t0 + left).min(sm.tl.next_boundary);
             let kk = until - t0;
             sm.tl.warp_cycles += nw * kk;
+            sm.tl.bar_warp_cycles += sm.bar.blocked as u64 * kk;
             sm.tl.cycles += kk;
             sm.tl.stalls.add_scaled(r, kk);
             if first {
@@ -1536,6 +1736,18 @@ impl<'a> Engine<'a> {
             }
             t0 = until;
             left -= kk;
+        }
+    }
+
+    /// Account the `lazy = (first cycle, count)` cycles an SM slept through
+    /// without being visited (see `run_cycles`): each one looks like its
+    /// last evaluated cycle, which issued nothing.
+    fn account_lazy(&mut self, sm: &mut Sm, lazy: &mut (u64, u64)) {
+        let (t0, n) = std::mem::take(lazy);
+        if n > 0 {
+            let r = sm.cached;
+            debug_assert_eq!(r.issued, 0, "a sleeping SM issued in its last evaluated cycle");
+            self.account(sm, t0, n, &r, 0);
         }
     }
 
@@ -1615,7 +1827,7 @@ impl<'a> Engine<'a> {
     /// change when a request is made).
     fn run_cycles(
         &mut self,
-        cells: &[Mutex<Sm>],
+        mut cells: Cells,
         deps: &[Deps],
         par: Option<&par::Rounds>,
         p: &mut Progress,
@@ -1645,15 +1857,31 @@ impl<'a> Engine<'a> {
         // idle / drained (its per scheduler statistics are brought up to
         // date at the end).
         let mut visited = vec![false; nsm];
+        // A live SM that is asleep (`t < wake`) and cannot receive a WG
+        // (full, or no WG left to dispatch) is not visited: every cycle it
+        // sleeps looks like its last evaluated one, so its cycles are
+        // counted in `lazy[i] = (first cycle, count)` and accounted in bulk
+        // with its cached slot reasons before anything can change it (it
+        // becomes due, the step ends, or the launch ends). `account` adds up
+        // (see the note on `run_cycles`), and with a timeline, without event
+        // skipping or in a cooperative launch (the grid barrier changes
+        // sleeping CUs) every live SM is visited as before.
+        let mut lazy: Vec<(u64, u64)> = vec![(0, 0); nsm];
+        let mut asleep = vec![false; nsm];
+        let mut full = vec![false; nsm];
+        let can_lazy = !visit_all && !self.no_skip && !self.coop;
         let res = 'run: {
             loop {
                 if self.next_block >= self.total_blocks && !live.contains(&true) {
                     break;
                 }
                 if self.cfg.max_cycles > 0 && t - self.t0 >= self.cfg.max_cycles {
+                    let waits = self.sync_report(cells.all());
                     break 'run Err(SimError::Other(format!(
-                        "kernel `{}` exceeded max_cycles = {}",
-                        self.k.name, self.cfg.max_cycles
+                        "kernel `{}` exceeded max_cycles = {}{}",
+                        self.k.name,
+                        self.cfg.max_cycles,
+                        if waits.is_empty() { String::new() } else { format!("; SGs waiting:\n{waits}") }
                     )));
                 }
                 if t >= limit {
@@ -1669,6 +1897,14 @@ impl<'a> Engine<'a> {
                     self.mem_next += self.cfg.timeline_interval;
                 }
                 let more_blocks = self.next_block < self.total_blocks;
+                // SMs due this cycle account their sleeping cycles before
+                // it is evaluated (by a host thread too), which replaces their
+                // cached slot reasons.
+                for i in 0..nsm {
+                    if lazy[i].1 > 0 && t >= wake[i] {
+                        self.account_lazy(&mut cells.get(i), &mut lazy[i]);
+                    }
+                }
                 if let Some(rounds) = par {
                     let due = (0..nsm).filter(|&i| live[i] && (t >= wake[i] || self.no_skip)).count();
                     if due >= par_min {
@@ -1683,20 +1919,27 @@ impl<'a> Engine<'a> {
                 }
                 let mut progress = false;
                 let mut next_event = u64::MAX;
-                for (i, (cell, slot)) in cells.iter().zip(per_sm.iter_mut()).enumerate() {
+                for (i, slot) in per_sm.iter_mut().enumerate() {
                     visited[i] = live[i] || visit_all;
+                    asleep[i] = can_lazy && live[i] && t < wake[i] && (!more_blocks || full[i]);
+                    if asleep[i] {
+                        // What `Sm::cycle` returns for it: its cached state.
+                        visited[i] = false;
+                        next_event = next_event.min(wake[i]);
+                        continue;
+                    }
                     if !visited[i] {
                         // No warps: the same as `Sm::cycle` for an empty SM.
                         *slot = (idle, 0);
                         continue;
                     }
-                    let mut sm = cell.lock().unwrap();
+                    let mut sm = cells.get(i);
                     let r = match sm.outcome.take() {
                         Some(r) => r,
                         None => {
                             let c = Ctx {
-                                cfg: self.cfg,
-                                k: self.k,
+                                cfg: &self.cfg,
+                                k: &self.k,
                                 deps,
                                 params: &self.params,
                                 allocs: &self.allocs,
@@ -1706,13 +1949,18 @@ impl<'a> Engine<'a> {
                                 lws: self.lws,
                                 more_blocks,
                                 no_skip: self.no_skip,
+                                coop: self.coop,
                             };
                             sm.cycle(&c, t)
                         }
                     };
                     self.apply_mem_ops(&mut sm);
+                    if self.coop {
+                        self.collect_grid_arrivals(&mut sm);
+                    }
                     live[i] = sm.nwarps > 0;
                     wake[i] = sm.wake;
+                    full[i] = sm.nblocks >= self.blocks_per_sm;
                     let (issued, ne, reasons) = match r {
                         Ok(r) => r,
                         Err(e) => {
@@ -1723,15 +1971,25 @@ impl<'a> Engine<'a> {
                     next_event = next_event.min(ne);
                     *slot = (reasons, issued);
                 }
+                if self.coop {
+                    if let Some(rel) = self.complete_grid(cells.all()) {
+                        // The waiting WGs continue at `rel` (see `sync`).
+                        next_event = next_event.min(rel);
+                        for (i, w) in wake.iter_mut().enumerate() {
+                            *w = cells.get(i).wake;
+                        }
+                    }
+                }
                 if self.next_block < self.total_blocks {
                     if t < launch {
                         next_event = next_event.min(launch);
-                    } else if self.dispatch(cells, t) {
+                    } else if self.dispatch(&mut cells, t) {
                         progress = true;
-                        for (i, cell) in cells.iter().enumerate() {
-                            let sm = cell.lock().unwrap();
+                        for i in 0..nsm {
+                            let sm = cells.get(i);
                             live[i] = sm.nwarps > 0;
                             wake[i] = sm.wake;
+                            full[i] = sm.nblocks >= self.blocks_per_sm;
                         }
                     } else if self.masked_out {
                         // Waiting for CUs that other kernels hold.
@@ -1741,16 +1999,20 @@ impl<'a> Engine<'a> {
                 let skip = if progress || (self.no_skip && next_event != u64::MAX) {
                     0
                 } else if next_event == u64::MAX {
-                    break 'run Err(SimError::Other(format!(
-                        "kernel `{}` deadlocked at cycle {t} (SGs waiting at a barrier that can never complete?)",
-                        self.k.name
-                    )));
+                    break 'run Err(self.deadlock_error(cells.all(), t));
                 } else {
                     // A skip ends at `limit` at the latest (see above).
                     next_event.saturating_sub(t + 1).min(limit - t - 1)
                 };
                 let mut empty = 0u64;
-                for (i, (cell, (r, issued))) in cells.iter().zip(per_sm.iter()).enumerate() {
+                for (i, (r, issued)) in per_sm.iter().enumerate() {
+                    if asleep[i] {
+                        if lazy[i].1 == 0 {
+                            lazy[i].0 = t;
+                        }
+                        lazy[i].1 += 1 + skip;
+                        continue;
+                    }
                     if !visited[i] && !live[i] {
                         // Still empty: only its issue slots count (in bulk).
                         empty += 1;
@@ -1762,7 +2024,7 @@ impl<'a> Engine<'a> {
                         }
                         continue;
                     }
-                    let mut sm = cell.lock().unwrap();
+                    let mut sm = cells.get(i);
                     if !visited[i] {
                         // Received a block this cycle: what `Sm::cycle` would
                         // have recorded for it while it was empty.
@@ -1779,13 +2041,20 @@ impl<'a> Engine<'a> {
                 self.stats.stalls.add_scaled(&idle, empty * (1 + skip));
                 t += 1 + skip;
             }
-            for (cell, &e) in cells.iter().zip(empty_cycles.iter()) {
-                cell.lock().unwrap().settle_empty(e, slots, nsched);
+            for (i, &e) in empty_cycles.iter().enumerate() {
+                cells.get(i).settle_empty(e, slots, nsched);
             }
             self.write_back_at_end(t);
             p.done = true;
             Ok(true)
         };
+        // However the loop ended (the launch ended, the step reached
+        // `limit`, an error), the statistics see every sleeping cycle.
+        for (i, l) in lazy.iter_mut().enumerate() {
+            if l.1 > 0 {
+                self.account_lazy(&mut cells.get(i), l);
+            }
+        }
         p.t = t;
         p.live = live;
         p.wake = wake;
@@ -1814,6 +2083,7 @@ impl<'a> Engine<'a> {
         st.timeline.sort_by_key(|s| (s.cycle, s.sm));
         for sm in sms.iter() {
             sm.cnt.add_to(&mut st);
+            sm.add_instruction_counts(&self.k, &mut st);
         }
         let lane_sum: u64 = sms.iter().map(|s| s.cnt.lane_sum).sum();
         let t = t - self.t0;
@@ -1870,22 +2140,24 @@ impl<'a> Engine<'a> {
         (st.l2, st.l2_slices, st.xbar) = super::noc::l2_stats(&self.ms, &self.l2s);
         st.l2_hit_rate = if st.l2.accesses == 0 { 0.0 } else { st.l2.hits as f64 / st.l2.accesses as f64 };
         st.dram = self.ms.dram.snapshot(t);
-        models::finish(self.cfg, self.lws, sms, &mut st);
+        models::finish(&self.cfg, self.lws, sms, &mut st);
+        barrier::finish(sms, &mut st);
         self.profile(&mut st, sms, t);
-        st.energy = crate::energy::gpu_report(self.cfg, &st);
+        st.energy = crate::energy::gpu_report(&self.cfg, &st);
         st
     }
 
     /// The per-instruction profile, memory bytes per level and roofline.
     fn profile(&self, st: &mut LaunchStats, sms: &[Sm], t: u64) {
-        let k = self.k;
+        let k = &*self.k;
         st.mem_bytes.l1 = st.l1.accesses * self.cfg.l1.line_bytes as u64;
         st.mem_bytes.l2 = st.l2.accesses * self.cfg.l2.line_bytes as u64;
         st.mem_bytes.dram = st.dram.bytes;
         // The DRAM bytes include the write-back after the end of the launch,
         // so the rates are taken over the launch and the write-back.
-        st.roofline = super::profile::roofline(self.cfg, t + st.l2_flush_cycles, &st.flops, &st.mem_bytes);
+        st.roofline = super::profile::roofline(&self.cfg, t + st.l2_flush_cycles, &st.flops, &st.mem_bytes);
         st.stale_loads = self.mm.stale_loads;
+        st.grid_syncs = self.gsync.completed;
         let label = |pc: u32| k.label_at(pc).map(str::to_string).unwrap_or_else(|| format!("@{pc}"));
         st.pc_profile = k
             .instrs
@@ -1908,10 +2180,71 @@ impl<'a> Engine<'a> {
                     p.sectors += c.sectors;
                     p.transactions += c.transactions;
                     p.bank_conflicts += c.bank_conflicts;
+                    p.barrier_wait += c.barrier_wait;
                 }
                 p
             })
             .collect();
+    }
+}
+
+/// The SMs as the cycle loop sees them: owned while it runs alone (no
+/// locking), shared with the host threads of a parallel step (each SM is
+/// locked while it is used; the threads only run between the loop's
+/// accesses, so the locks are never contended).
+enum Cells<'x> {
+    Own(&'x mut [Mutex<Sm>]),
+    Shared(&'x [Mutex<Sm>]),
+}
+
+/// One SM of `Cells`, borrowed or locked.
+enum SmRef<'g> {
+    Own(&'g mut Sm),
+    Locked(std::sync::MutexGuard<'g, Sm>),
+}
+
+impl std::ops::Deref for SmRef<'_> {
+    type Target = Sm;
+    #[inline]
+    fn deref(&self) -> &Sm {
+        match self {
+            SmRef::Own(s) => s,
+            SmRef::Locked(g) => g,
+        }
+    }
+}
+
+impl std::ops::DerefMut for SmRef<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Sm {
+        match self {
+            SmRef::Own(s) => s,
+            SmRef::Locked(g) => g,
+        }
+    }
+}
+
+impl Cells<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.all().len()
+    }
+
+    /// SM `i`.
+    #[inline]
+    fn get(&mut self, i: usize) -> SmRef<'_> {
+        match self {
+            Cells::Own(c) => SmRef::Own(c[i].get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)),
+            Cells::Shared(c) => SmRef::Locked(c[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner)),
+        }
+    }
+
+    /// Every SM, to lock one by one.
+    fn all(&self) -> &[Mutex<Sm>] {
+        match self {
+            Cells::Own(c) => c,
+            Cells::Shared(c) => c,
+        }
     }
 }
 
@@ -1964,7 +2297,7 @@ impl<'a> Stepper<'a> {
         let Stepper { eng, cells, deps, prog } = self;
         let threads = if parallel { eng.host_threads(cells.len()) } else { 1 };
         if threads <= 1 {
-            return eng.run_cycles(cells, deps, None, prog, limit);
+            return eng.run_cycles(Cells::Own(cells), deps, None, prog, limit);
         }
         // SMs only touch their own state during a cycle (global memory is
         // deferred, see `MemOp`), so the SMs that have work in a cycle are
@@ -1972,14 +2305,15 @@ impl<'a> Stepper<'a> {
         // sequentially in SM order.
         let (params, allocs) = (eng.params.clone(), eng.allocs.clone());
         let (params, allocs) = (&params[..], &allocs[..]);
-        let (cfg, k, grid, block, ws, lws, no_skip) =
-            (eng.cfg, eng.k, eng.grid, eng.block, eng.ws, eng.lws, eng.no_skip);
+        let (cfg_arc, k_arc) = (Arc::clone(&eng.cfg), Arc::clone(&eng.k));
+        let (cfg, k, grid, block, ws, lws, no_skip, coop) =
+            (&*cfg_arc, &*k_arc, eng.grid, eng.block, eng.ws, eng.lws, eng.no_skip, eng.coop);
         let (cells, deps) = (&*cells, &*deps);
         // A round per cycle; its tag carries the cycle and `more_blocks`.
         let task = |smi: usize, tag: u64| {
             let t = tag >> 1;
             let more_blocks = tag & 1 == 1;
-            let c = Ctx { cfg, k, deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip };
+            let c = Ctx { cfg, k, deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip, coop };
             let mut sm = cells[smi].lock().unwrap();
             if sm.nwarps > 0 && (t >= sm.wake || no_skip) {
                 let r = sm.cycle(&c, t);
@@ -1987,7 +2321,7 @@ impl<'a> Stepper<'a> {
             }
         };
         par::with_rounds(threads - 1, cells.len(), &task, |rounds| {
-            eng.run_cycles(cells, deps, Some(rounds), prog, limit)
+            eng.run_cycles(Cells::Shared(cells), deps, Some(rounds), prog, limit)
         })
     }
 
@@ -1999,7 +2333,7 @@ impl<'a> Stepper<'a> {
         let (p, eng) = (&self.prog, &self.eng);
         let mut st = eng.stats.clone();
         if !p.done {
-            let cfg = eng.cfg;
+            let cfg = &*eng.cfg;
             let slots = cfg.schedulers_per_sm as u64 * cfg.issue_width as u64;
             for (sm, &e) in sms.iter_mut().zip(&p.empty_cycles) {
                 sm.settle_empty(e, slots, cfg.schedulers_per_sm as u64);
@@ -2032,9 +2366,13 @@ impl<'a> Stepper<'a> {
     }
 
     /// Restrict the CUs that may receive new WGs (`mask[i]` false: CU `i`
-    /// takes none).
-    pub(crate) fn set_cu_mask(&mut self, mask: Vec<bool>) {
+    /// takes none; empty: every CU). With `fair` (a kernel sharing the GPU
+    /// with older ones) a CU also takes at most a fair share of the WGs
+    /// still to start (see `Engine::dispatch`), from then on: a kernel left
+    /// alone keeps spreading its WGs evenly over the CUs.
+    pub(crate) fn set_cu_share(&mut self, mask: Vec<bool>, fair: bool) {
         self.eng.cu_mask = mask;
+        self.eng.cu_fair |= fair;
     }
 
     /// Write the dirty L2 lines back now (a launch made with
@@ -2054,6 +2392,11 @@ impl<'a> Stepper<'a> {
         let st = std::mem::take(&mut eng.stats);
         let stats = eng.summarize(st, &mut sms, prog.t, true);
         Ok((stats, eng.ms, eng.gmem))
+    }
+
+    /// Drop the launch where it is; return its global memory reference.
+    pub(crate) fn into_memory(self) -> &'a mut GuestMemory {
+        self.eng.gmem
     }
 
     /// Run the launch to its end; return its statistics and memory system.
@@ -2080,6 +2423,9 @@ impl Sm {
                 return Ok((0, sm.wake, sm.cached));
             }
         }
+        if self.gs.grid_release <= t {
+            self.release_grid(t);
+        }
         let mut reasons = StallBreakdown::default();
         if self.nwarps == 0 {
             let slots = (nsched as u64) * width as u64;
@@ -2094,8 +2440,33 @@ impl Sm {
         }
         let mut issued_total = 0;
         let mut next_event = u64::MAX;
+        // Schedulers that issued nothing repeat their last outcome until
+        // one of their SGs can change (SIMT; ITS and MIMD examine lane
+        // groups and threads of other SGs).
+        let memo_ok = c.cfg.exec_model == ExecModel::Simt && !c.no_skip && !c.coop;
         for s in 0..nsched {
             let before = reasons;
+            if memo_ok {
+                if let Some(m) = self.sched[s].memo {
+                    if t < m.until && m.epoch == self.sched_epoch {
+                        let w = width as u64;
+                        match m.stall.map(|x| x.1) {
+                            Some(Reason::Scoreboard) => reasons.scoreboard += w,
+                            Some(Reason::Memory) => reasons.memory += w,
+                            Some(Reason::Pipeline) => reasons.pipeline += w,
+                            Some(Reason::MemThrottle) => reasons.mem_throttle += w,
+                            Some(Reason::Barrier) => reasons.barrier += w,
+                            None => reasons.idle += w,
+                        }
+                        self.prof.set(s, m.stall);
+                        self.mx.set_sched(s, &reasons, &before);
+                        next_event = next_event.min(m.until);
+                        continue;
+                    }
+                }
+            }
+            // This scheduler's next event, merged into the SM's at the end.
+            let sm_next = std::mem::replace(&mut next_event, u64::MAX);
             let mut order = std::mem::take(&mut self.sched[s].order);
             order.clear();
             {
@@ -2133,9 +2504,12 @@ impl Sm {
                 }
             }
             let mut issued = 0u32;
-            let mut first_reason: Option<Reason> = None;
-            // The instruction the first stalled candidate waits at.
-            let mut first_pc = 0u32;
+            // The first stalled candidate: its reason, the instruction it
+            // waits at and its index in its WG. SGs at a barrier have left
+            // the ready pool: the slots are charged to the first one only
+            // when no other candidate stalled (see `barrier`).
+            let mut first: Option<(Reason, u32, u32)> = None;
+            let mut first_bar: Option<(u32, u32)> = None;
             let mut demote: Vec<usize> = Vec::new();
             for &wi in &order {
                 if issued >= width {
@@ -2150,10 +2524,7 @@ impl Sm {
                 if w.wake > t && !c.no_skip {
                     // Cached: nothing this warp depends on can change before `wake`.
                     if let Some(r) = w.wreason {
-                        if first_reason.is_none() {
-                            first_reason = Some(r);
-                            first_pc = w.stall_pc();
-                        }
+                        note_stall(&mut first, &mut first_bar, r, w);
                     }
                     if c.cfg.scheduler == SchedPolicy::TwoLevel && w.long_stalled(t) {
                         demote.push(wi);
@@ -2162,7 +2533,10 @@ impl Sm {
                     continue;
                 }
                 let chk = match c.cfg.exec_model {
-                    ExecModel::Simt => Engine::check(c.cfg, c.deps, w, &sm.units, &sm.ldst_held, s, t),
+                    ExecModel::Simt => {
+                        let sm = &mut *self;
+                        Engine::check_simt(c.cfg, c.deps, &mut sm.warps[wi], &sm.units, &sm.ldst_held, s, t)
+                    }
                     _ => models::check(self, c, wi, s, t),
                 };
                 match chk {
@@ -2172,10 +2546,7 @@ impl Sm {
                         self.sched[s].last = Some(wi);
                     }
                     Check::Stall(r, e) => {
-                        if first_reason.is_none() {
-                            first_reason = Some(r);
-                            first_pc = self.warps[wi].stall_pc();
-                        }
+                        note_stall(&mut first, &mut first_bar, r, &self.warps[wi]);
                         next_event = next_event.min(e);
                         let w = &mut self.warps[wi];
                         w.wake = e;
@@ -2219,10 +2590,11 @@ impl Sm {
                 }
             }
             self.sched[s].order = order;
-            reasons.issued += issued as u64;
             let rest = (width - issued) as u64;
+            reasons.issued += issued as u64;
+            let first = first.or(first_bar.map(|(pc, sg)| (Reason::Barrier, pc, sg)));
             if rest > 0 {
-                match first_reason {
+                match first.map(|f| f.0) {
                     Some(Reason::Scoreboard) => reasons.scoreboard += rest,
                     Some(Reason::Memory) => reasons.memory += rest,
                     Some(Reason::Pipeline) => reasons.pipeline += rest,
@@ -2231,13 +2603,32 @@ impl Sm {
                     None => reasons.idle += rest,
                 }
             }
-            self.prof.set(s, first_reason.map(|r| (first_pc, r, rest)));
+            let stall = first.map(|(r, pc, sg)| (pc, r, rest, sg));
+            self.prof.set(s, stall);
             self.mx.set_sched(s, &reasons, &before);
             issued_total += issued;
+            if memo_ok {
+                self.sched[s].memo = if issued == 0 && !useful {
+                    Some(SchedMemo { until: next_event, epoch: self.sched_epoch, stall })
+                } else {
+                    None
+                };
+            }
+            next_event = next_event.min(sm_next);
         }
         if issued_total > 0 {
             next_event = next_event.min(t + 1);
         }
+        // SGs whose barrier completed with a delay leave it at the end of
+        // the cycle before they resume, which must therefore be simulated.
+        if self.bar.wake <= t + 1 {
+            self.resume_barriers(t + 1);
+        }
+        if self.bar.wake != u64::MAX {
+            next_event = next_event.min(self.bar.wake - 1);
+        }
+        // A scheduled release of the grid barrier (see `sync`).
+        next_event = next_event.min(self.gs.grid_release);
         let sm = &mut *self;
         sm.wake = next_event;
         sm.cached = reasons;
@@ -2246,6 +2637,7 @@ impl Sm {
 
     fn issue(&mut self, c: &Ctx, wi: usize, unit: Option<usize>, t: u64) -> SimResult<()> {
         let group = models::issuing_group(&self.warps[wi]);
+        self.warps[wi].track.record(group.0, t);
         let nops = self.ops.len();
         let mut ex = self.exec(c, wi, t)?;
         if self.ops.len() > nops {
@@ -2276,6 +2668,14 @@ impl Sm {
         w.next_issue = w.next_issue.max(t + 1);
         w.wake = t + 1;
         w.wreason = None;
+        // Its registers change when it issues (and when its memory
+        // instructions are applied at the end of this cycle).
+        w.rdy = None;
+        if ex.barrier || ex.arrive || ex.done {
+            // May complete a barrier or a collective: SGs of other
+            // schedulers leave it.
+            sm.sched_epoch += 1;
+        }
         if ex.barrier || ex.arrive {
             let (id, need) = (w.bar_id, w.bar_need);
             self.arrive_at_barrier(wi, id, need, !ex.barrier, t);
@@ -2283,24 +2683,10 @@ impl Sm {
         if ex.done {
             self.retire_warp(c, wi, t);
         }
-        Ok(())
-    }
-
-    fn release_barrier(&mut self, bslot: usize, id: u8, t: u64) {
-        let sm = &mut *self;
-        let warps = std::mem::take(&mut sm.blocks[bslot].warps);
-        for &w in &warps {
-            let wp = &mut sm.warps[w];
-            if wp.live && wp.at_barrier && wp.bar_id == id {
-                wp.at_barrier = false;
-                wp.next_issue = wp.next_issue.max(t + 1);
-                wp.wake = 0;
-                wp.x.release_barrier();
-            }
+        if let Some(msg) = self.gs.err.take() {
+            return Err(SimError::Other(format!("kernel `{}` {msg}", c.k.name)));
         }
-        sm.blocks[bslot].warps = warps;
-        sm.blocks[bslot].bars[id as usize] = ext::BarState::default();
-        self.cnt.barriers += 1;
+        Ok(())
     }
 
     fn retire_warp(&mut self, c: &Ctx, wi: usize, t: u64) {
@@ -2347,10 +2733,10 @@ impl Sm {
             None => mask,
         };
         let st = &mut sm.cnt;
-        st.warp_insts += 1;
-        st.thread_insts += gmask.count_ones() as u64;
+        // The SG and thread instruction counts, the unit mix and the
+        // arithmetic operations derive from these two (see
+        // `Sm::add_instruction_counts`).
         st.lane_sum += mask.count_ones() as u64;
-        st.flops.count(ins.op, ins.ty, ins.src_ty, gmask.count_ones() as u64);
         let pcp = &mut sm.prof.pcs[pc];
         pcp.execs += 1;
         pcp.threads += gmask.count_ones() as u64;
@@ -2367,19 +2753,20 @@ impl Sm {
             clock: t as u32,
         };
         let unit = ins.unit();
-        match unit {
-            Unit::Alu => st.unit_mix.alu += 1,
-            Unit::Sfu => st.unit_mix.sfu += 1,
-            Unit::Ldst => st.unit_mix.ldst += 1,
-            Unit::Ctrl => st.unit_mix.ctrl += 1,
-            Unit::Matrix => st.unit_mix.matrix += 1,
-        }
         let mut lat: u64 = match unit {
             Unit::Alu => cfg.alu.latency as u64,
             Unit::Sfu => cfg.sfu.latency as u64,
             Unit::Ldst => cfg.ldst.latency as u64,
             Unit::Ctrl => 1,
             Unit::Matrix => cfg.matrix.latency as u64,
+        };
+        // A unit narrower than the SG takes ceil(SG size / lanes) passes
+        // over it; its results are complete after the last one, so the
+        // result latency (which includes the passes) is at least that.
+        let passes = match unit {
+            Unit::Alu => ws.div_ceil(cfg.alu.lanes as usize) as u64,
+            Unit::Sfu => ws.div_ceil(cfg.sfu.lanes as usize) as u64,
+            _ => 1,
         };
         let mut busy = 0u64;
         let mut res = Exec { busy: 0, kind: unit_kind(unit), done: false, barrier: false, arrive: false };
@@ -2443,10 +2830,19 @@ impl Sm {
                 let full = gmask == lane_mask(ws);
                 let (op, ty) = (ins.op, ins.ty);
                 let (va, vb, vc) = (&va, &vb, &vc);
-                let mut apply = |fun: &dyn Fn(u32, u32, u32) -> u32| {
+                // Generic, so that each operation's lane loop is compiled
+                // with the operation inlined.
+                #[inline(always)]
+                fn lanes<F: Fn(u32, u32, u32) -> u32>(
+                    dst: &mut [u32],
+                    (va, vb, vc): (&[u32; 64], &[u32; 64], &[u32; 64]),
+                    full: bool,
+                    gmask: u64,
+                    fun: F,
+                ) {
                     if full {
-                        for lane in 0..ws {
-                            dst[lane] = fun(va[lane], vb[lane], vc[lane]);
+                        for (lane, d) in dst.iter_mut().enumerate() {
+                            *d = fun(va[lane], vb[lane], vc[lane]);
                         }
                     } else {
                         let mut m = gmask;
@@ -2456,7 +2852,13 @@ impl Sm {
                             dst[lane] = fun(va[lane], vb[lane], vc[lane]);
                         }
                     }
-                };
+                }
+                let srcs = (va, vb, vc);
+                macro_rules! apply {
+                    ($f:expr) => {
+                        lanes(dst, srcs, full, gmask, $f)
+                    };
+                }
                 match op {
                     O::Bfi => {
                         // Four sources: the field length comes from `vd`.
@@ -2467,17 +2869,17 @@ impl Sm {
                             dst[lane] = ext::alu(op, ty, ins.src_ty, va[lane], vb[lane], vc[lane], vd[lane]);
                         }
                     }
-                    _ if ext::is_ext_alu(op, ty) => apply(&|a, bv, c| ext::alu(op, ty, ins.src_ty, a, bv, c, 0)),
-                    O::Cvt => apply(&|a, bv, _| ext::cvt(a, bv, ty, ins.src_ty, ins.rnd)),
-                    O::Selp => apply(&|a, bv, c| if c != 0 { a } else { bv }),
-                    O::Mov => apply(&|a, _, _| a),
-                    O::Add if !ty.is_float() => apply(&|a, bv, _| a.wrapping_add(bv)),
-                    O::Add => apply(&|a, bv, _| b(f(a) + f(bv))),
-                    O::Fma => apply(&|a, bv, c| b(libm::fmaf(f(a), f(bv), f(c)))),
-                    O::Shl => apply(&|a, bv, _| if bv >= 32 { 0 } else { a << bv }),
-                    _ => apply(&|a, bv, c| alu(op, ty, a, bv, c)),
+                    _ if ext::is_ext_alu(op, ty) => apply!(|a, bv, c| ext::alu(op, ty, ins.src_ty, a, bv, c, 0)),
+                    O::Cvt => apply!(|a, bv, _| ext::cvt(a, bv, ty, ins.src_ty, ins.rnd)),
+                    O::Selp => apply!(|a, bv, c| if c != 0 { a } else { bv }),
+                    O::Mov => apply!(|a, _, _| a),
+                    O::Add if !ty.is_float() => apply!(|a, bv, _| a.wrapping_add(bv)),
+                    O::Add => apply!(|a, bv, _| b(f(a) + f(bv))),
+                    O::Fma => apply!(|a, bv, c| b(libm::fmaf(f(a), f(bv), f(c)))),
+                    O::Shl => apply!(|a, bv, _| if bv >= 32 { 0 } else { a << bv }),
+                    _ => apply!(|a, bv, c| alu(op, ty, a, bv, c)),
                 }
-                w.reg_ready[d] = t + lat;
+                w.reg_ready[d] = t + lat.max(passes);
                 w.reg_mem[d] = false;
             }
             O::Setp(c) => {
@@ -2496,7 +2898,7 @@ impl Sm {
                     }
                 }
                 w.preds[d] = (w.preds[d] & !gmask) | bits;
-                w.pred_ready[d] = t + lat;
+                w.pred_ready[d] = t + lat.max(passes);
             }
             O::Vote(mode) => {
                 lat = cfg.shfl_latency as u64;
@@ -2514,14 +2916,14 @@ impl Sm {
                             m &= m - 1;
                             w.regs[d * ws + lane] = pv as u32;
                         }
-                        w.reg_ready[d] = t + lat;
+                        w.reg_ready[d] = t + lat.max(passes);
                         w.reg_mem[d] = false;
                     }
                     VoteMode::Any | VoteMode::All => {
                         let d = ins.dst_pred().unwrap() as usize;
                         let r = vote_any_all(mode, pv, gmask);
                         w.preds[d] = (w.preds[d] & !gmask) | if r { gmask } else { 0 };
-                        w.pred_ready[d] = t + lat;
+                        w.pred_ready[d] = t + lat.max(passes);
                     }
                 }
             }
@@ -2545,7 +2947,7 @@ impl Sm {
                     };
                     w.regs[d * ws + lane] = v;
                 }
-                w.reg_ready[d] = t + lat;
+                w.reg_ready[d] = t + lat.max(passes);
                 w.reg_mem[d] = false;
             }
             O::SgReduce(_) | O::SgScan(..) => {
@@ -2561,7 +2963,7 @@ impl Sm {
                     m &= m - 1;
                     w.regs[d * ws + lane] = out[lane];
                 }
-                w.reg_ready[d] = t + lat;
+                w.reg_ready[d] = t + lat.max(passes);
                 w.reg_mem[d] = false;
             }
             O::Ld(Space::Param) => {
@@ -2577,7 +2979,7 @@ impl Sm {
                     m &= m - 1;
                     w.regs[d * ws + lane] = v;
                 }
-                w.reg_ready[d] = t + lat;
+                w.reg_ready[d] = t + lat.max(passes);
                 w.reg_mem[d] = false;
             }
             O::Ld(space) | O::St(space) | O::Atom(space, _) | O::Red(space, _) => {
@@ -2723,7 +3125,7 @@ impl Sm {
                         lanes: first_lane..op_lanes.len(),
                         lines: first_line..op_lines.len(),
                     });
-                    if cfg.memory_model == MemoryModel::Relaxed && ins.flags & MEM_ACQUIRE != 0 {
+                    if sync::acquire_invalidates(cfg, ins) {
                         *fence = true;
                     }
                 } else {
@@ -2736,13 +3138,16 @@ impl Sm {
                         if nact > 0 {
                             st.atomic_insts += 1;
                         }
-                        let mut addrs: Vec<u64> = Vec::with_capacity(nact as usize);
+                        // One address per active lane (at most 64).
+                        let mut abuf = [0u64; 64];
+                        let mut na = 0usize;
                         let mut m = gmask;
                         while m != 0 {
                             let lane = m.trailing_zeros() as usize;
                             m &= m - 1;
                             let a = lane_addr[lane];
-                            addrs.push(a);
+                            abuf[na] = a;
+                            na += 1;
                             let bv = opv(w, &ins.srcs[1], lane, ws, &sp);
                             let cv = opv(w, &ins.srcs[2], lane, ws, &sp);
                             let old = u32::from_le_bytes(shared[a as usize..a as usize + 4].try_into().unwrap());
@@ -2752,6 +3157,7 @@ impl Sm {
                                 w.regs[d as usize * ws + lane] = old;
                             }
                         }
+                        let addrs = &mut abuf[..na];
                         addrs.sort_unstable();
                         let mut run = 1u64;
                         for i in 1..addrs.len() {
@@ -2762,6 +3168,10 @@ impl Sm {
                                 run = 1;
                             }
                         }
+                        // An acquire beyond the CU orders global memory too.
+                        if nact > 0 && sync::acquire_invalidates(cfg, ins) {
+                            *fence = true;
+                        }
                     } else {
                         let mut m = gmask;
                         while m != 0 {
@@ -2769,12 +3179,24 @@ impl Sm {
                             m &= m - 1;
                             for e in 0..vn as usize {
                                 let a = (lane_addr[lane] + e as u64 * size) as usize;
+                                // Fixed-size copies for the common sizes (no
+                                // copy loop per lane).
                                 if is_store {
                                     let bytes = store_val(w, lane, e).to_le_bytes();
-                                    shared[a..a + size as usize].copy_from_slice(&bytes[..size as usize]);
+                                    match size {
+                                        4 => shared[a..a + 4].copy_from_slice(&bytes),
+                                        2 => shared[a..a + 2].copy_from_slice(&bytes[..2]),
+                                        1 => shared[a] = bytes[0],
+                                        _ => shared[a..a + size as usize].copy_from_slice(&bytes[..size as usize]),
+                                    }
                                 } else {
                                     let mut bytes = [0u8; 4];
-                                    bytes[..size as usize].copy_from_slice(&shared[a..a + size as usize]);
+                                    match size {
+                                        4 => bytes.copy_from_slice(&shared[a..a + 4]),
+                                        2 => bytes[..2].copy_from_slice(&shared[a..a + 2]),
+                                        1 => bytes[0] = shared[a],
+                                        _ => bytes[..size as usize].copy_from_slice(&shared[a..a + size as usize]),
+                                    }
                                     let raw = u32::from_le_bytes(bytes);
                                     w.regs[(d.unwrap() as usize + e) * ws + lane] = load_value(raw, ins.ty);
                                 }
@@ -2790,19 +3212,46 @@ impl Sm {
                         st.local_bytes += nact * bytes;
                         let bank_bytes = cfg.shared_bank_bytes as u64;
                         let banks = cfg.shared_banks as u64;
-                        let mut words: Vec<u64> = Vec::with_capacity((nact * vn) as usize);
+                        // The distinct bank words the lanes touch, and how
+                        // many fall in each bank: in stack buffers when they
+                        // fit (no allocation per access).
+                        let mut wbuf = [0u64; 256];
+                        let mut wvec: Vec<u64> = Vec::new();
+                        let small = nact * (bytes / bank_bytes + 2) <= wbuf.len() as u64;
+                        let mut nw = 0usize;
                         let mut m = gmask;
                         while m != 0 {
                             let lane = m.trailing_zeros() as usize;
                             m &= m - 1;
                             // Every bank word the lane's bytes touch.
                             let (lo, hi) = (lane_addr[lane], lane_addr[lane] + bytes);
-                            words.extend(lo / bank_bytes..hi.div_ceil(bank_bytes));
+                            for wd in lo / bank_bytes..hi.div_ceil(bank_bytes) {
+                                if small {
+                                    wbuf[nw] = wd;
+                                    nw += 1;
+                                } else {
+                                    wvec.push(wd);
+                                }
+                            }
                         }
+                        let words: &mut [u64] = if small { &mut wbuf[..nw] } else { &mut wvec[..] };
                         words.sort_unstable();
-                        words.dedup();
-                        let mut per_bank = vec![0u32; banks as usize];
-                        for &wd in &words {
+                        let mut nd = 0usize;
+                        for i in 0..words.len() {
+                            if nd == 0 || words[i] != words[nd - 1] {
+                                words[nd] = words[i];
+                                nd += 1;
+                            }
+                        }
+                        let mut pbuf = [0u32; 128];
+                        let mut pvec: Vec<u32>;
+                        let per_bank: &mut [u32] = if banks as usize <= pbuf.len() {
+                            &mut pbuf[..banks as usize]
+                        } else {
+                            pvec = vec![0u32; banks as usize];
+                            &mut pvec[..]
+                        };
+                        for &wd in &words[..nd] {
                             per_bank[(wd % banks) as usize] += 1;
                         }
                         let degree = per_bank.iter().copied().max().unwrap_or(1).max(1) as u64;
@@ -2837,7 +3286,10 @@ impl Sm {
                     // A partial SG (the last SG of a WG whose size is not a
                     // multiple of the SG size) or a diverged one: name the
                     // SG, not a lane that may not exist.
-                    let partial = mask != lane_mask(ws);
+                    // The WG's last SG has fewer lanes when the WG size is not
+                    // a multiple of the SG size.
+                    let tpb = c.block[0] * c.block[1] * c.block[2];
+                    let partial = tpb.saturating_sub(sp.wib * ws as u32) < ws as u32;
                     return Err(SimError::Other(format!(
                         "kernel `{}` line {} (pc {pc}): tmac needs a full, converged SG, but only {} of {ws} lanes are active ({}) [WG ({},{},{}) SG {}]",
                         k.name,
@@ -2846,7 +3298,7 @@ impl Sm {
                         if partial {
                             "the SG is partial: make the WG size a multiple of the SG size"
                         } else {
-                            "the SG has diverged or the guard is false for some lanes"
+                            "the SG has diverged, some of its lanes exited, or the guard is false for some lanes"
                         },
                         ctaid[0],
                         ctaid[1],
@@ -2917,19 +3369,54 @@ impl Sm {
                         format!("barrier thread count {count} must be a multiple of the SG size ({ws}) and at most the WG size ({tpb})"),
                     ));
                 }
+                let need = count / ws as u32;
+                let blk = &mut blocks[bslot];
+                if let Err(msg) = sync::check_sync(c, blk, w, pc, id, need, ins.op == O::BarArrive) {
+                    return Err(SimError::Other(format!("kernel `{}` line {} (pc {pc}): {msg}", k.name, ins.line)));
+                }
+                if ins.flags & MEM_FENCE != 0 && ins.scope().beyond_cu() {
+                    blk.sync.mark_dev_fence(id);
+                }
                 w.bar_id = id;
-                w.bar_need = count / ws as u32;
+                w.bar_need = need;
                 w.bar_pc = pc as u32;
+                // A fenced barrier completes once the arriving SGs' memory
+                // operations have (see `barrier`).
+                w.bt.fence = barrier::carries_fence(ins);
                 if ins.op == O::Bar {
                     res.barrier = true;
                 } else {
                     res.arrive = true;
                 }
             }
+            O::WgReduce(_) | O::WgScan(..) | O::WgBcast | O::GridSync => {
+                let blk = &mut blocks[bslot];
+                let at =
+                    |msg: String| SimError::Other(format!("kernel `{}` line {} (pc {pc}): {msg}", k.name, ins.line));
+                let id = if ins.op == O::GridSync {
+                    if !c.coop {
+                        return Err(at("grid.sync needs a cooperative launch (Gpu::launch_cooperative, \
+                             `simpipe gpu --cooperative`, Device.launch(..., cooperative=True))"
+                            .into()));
+                    }
+                    sync::GRID_ID
+                } else {
+                    sync::COLL_ID
+                };
+                sync::check_sync(c, blk, w, pc, id, 0, false).map_err(at)?;
+                if ins.op != O::GridSync {
+                    sync::exec_collective(c, blk, w, ins, pc, gmask, &sp).map_err(at)?;
+                }
+                w.bar_id = id;
+                w.bar_need = 0;
+                w.bar_pc = pc as u32;
+                res.barrier = true;
+            }
             O::Membar => {
-                // relaxed: a fence also invalidates the CU's L1, so later
-                // loads see what other CUs stored before it.
-                if cfg.memory_model == MemoryModel::Relaxed && gmask != 0 {
+                // relaxed: an acquire fence beyond the CU also invalidates
+                // the CU's L1, so later loads see what other CUs stored
+                // before it (see `sync`).
+                if sync::acquire_invalidates(cfg, ins) && gmask != 0 {
                     *fence = true;
                 }
             }
@@ -2939,6 +3426,26 @@ impl Sm {
         res.done = w.stack.is_empty();
         res.busy = busy;
         Ok(res)
+    }
+}
+
+/// A barrier instruction carries a memory fence (for tests outside `sm`).
+#[cfg(test)]
+pub(crate) fn barrier_carries_fence(ins: &Instr) -> bool {
+    barrier::carries_fence(ins)
+}
+
+/// Record a stalled candidate for the issue-slot attribution of a scheduler:
+/// the first one that stalled for a reason other than a barrier, and the
+/// first one at a barrier.
+#[inline]
+fn note_stall(first: &mut Option<(Reason, u32, u32)>, first_bar: &mut Option<(u32, u32)>, r: Reason, w: &Warp) {
+    if r == Reason::Barrier {
+        if first_bar.is_none() && first.is_none() {
+            *first_bar = Some((w.stall_pc(), w.wib));
+        }
+    } else if first.is_none() {
+        *first = Some((r, w.stall_pc(), w.wib));
     }
 }
 
@@ -2952,6 +3459,27 @@ fn max_same(addrs: impl Iterator<Item = u64>) -> u64 {
         best = best.max(run);
     }
     best.max(1)
+}
+
+/// Elements a lane moves with a memory instruction (`n` for a vector access).
+fn access_elems(ins: &Instr) -> u64 {
+    match (ins.dst, ins.srcs[1]) {
+        (Operand::Vec { n, .. }, _) | (_, Operand::Vec { n, .. }) => n as u64,
+        _ => 1,
+    }
+}
+
+/// The bytes of the sector at `a` (`sector` bytes, at most 128) that the
+/// lanes write with accesses of `span` bytes: bit `i` is byte `a + i`.
+fn sector_bytes_written(lanes: &[MemLane], a: u64, sector: u64, span: u64) -> u128 {
+    let mut m = 0u128;
+    for l in lanes {
+        let (lo, hi) = (l.addr.max(a), (l.addr + span).min(a + sector));
+        if lo < hi {
+            m |= (u128::MAX >> (128 - (hi - lo))) << (lo - a);
+        }
+    }
+    m
 }
 
 /// True if `[a, a+size)` lies inside one allocation (sorted by address).

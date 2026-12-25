@@ -1,21 +1,10 @@
 //! Execution of the bit-manipulation, 16-bit float, dot-product and matrix
-//! instructions, named WG barriers, and the launch-time checks they need.
+//! instructions, the operands of named WG barriers (their timing is in
+//! `barrier.rs`), and the launch-time checks they need.
 
 use super::*;
 use crate::gpu::f16::{self, HalfOp};
 use crate::gpu::matrix::{self, Frag};
-
-/// Barrier ids per WG (`bar.sync 0` .. `bar.sync 15`).
-pub(super) const NUM_BARRIERS: usize = 16;
-
-/// One WG barrier.
-#[derive(Clone, Copy, Default)]
-pub(super) struct BarState {
-    /// SGs that arrived (waiting at `bar.sync` or passed by `bar.arrive`).
-    pub(super) arrived: u32,
-    /// SGs the barrier waits for (0: every live SG of the WG).
-    pub(super) need: u32,
-}
 
 /// True for the instructions this module computes (on the ALU).
 #[inline]
@@ -210,42 +199,9 @@ pub(super) fn barrier_operands(ins: &Instr) -> (u8, u32) {
     (imm(&ins.srcs[0]) as u8, imm(&ins.srcs[1]))
 }
 
-impl Sm {
-    /// SG `wi` arrived at barrier `id` of its WG (waiting there unless
-    /// `arrive`); release the barrier once all its SGs have arrived.
-    pub(super) fn arrive_at_barrier(&mut self, wi: usize, id: u8, need: u32, arrive: bool, t: u64) {
-        let bslot = self.warps[wi].block;
-        if !arrive {
-            self.warps[wi].at_barrier = true;
-        }
-        let blk = &mut self.blocks[bslot];
-        let b = &mut blk.bars[id as usize];
-        b.arrived += 1;
-        if need > 0 {
-            b.need = need;
-        }
-        let need = if b.need > 0 { b.need } else { blk.live_warps };
-        if b.arrived >= need {
-            self.release_barrier(bslot, id, t);
-        }
-    }
-
-    /// An SG of WG `bslot` exited: barriers that wait for every live SG may
-    /// now be complete.
-    pub(super) fn recheck_barriers(&mut self, bslot: usize, t: u64) {
-        for id in 0..NUM_BARRIERS {
-            let blk = &self.blocks[bslot];
-            let b = blk.bars[id];
-            if b.arrived > 0 && b.need == 0 && b.arrived >= blk.live_warps {
-                self.release_barrier(bslot, id as u8, t);
-            }
-        }
-    }
-}
-
 /// The identity of a reduction: 0 for add, the largest value for min, the
 /// smallest for max (the value an exclusive scan gives its first lane).
-fn identity(op: AtomOp, ty: Ty) -> u32 {
+pub(super) fn identity(op: AtomOp, ty: Ty) -> u32 {
     match (op, ty) {
         (AtomOp::Min, Ty::F32) => f32::INFINITY.to_bits(),
         (AtomOp::Max, Ty::F32) => f32::NEG_INFINITY.to_bits(),
@@ -256,7 +212,7 @@ fn identity(op: AtomOp, ty: Ty) -> u32 {
     }
 }
 
-fn combine(op: AtomOp, ty: Ty, a: u32, b: u32) -> u32 {
+pub(super) fn combine(op: AtomOp, ty: Ty, a: u32, b: u32) -> u32 {
     match (op, ty) {
         (AtomOp::Add, Ty::F32) => super::b(f(a) + f(b)),
         (AtomOp::Add, _) => a.wrapping_add(b),

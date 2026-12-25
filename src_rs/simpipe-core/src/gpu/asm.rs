@@ -117,8 +117,13 @@ fn parse_imm(s: &str, ty: Ty, line: usize) -> SimResult<u32> {
                 return Ok((v as f32).to_bits());
             }
         }
-        let t = s.trim_end_matches('f');
-        return t.parse::<f32>().map(f32::to_bits).map_err(|_| err(line, format!("bad float immediate `{s}`")));
+        // `inf`, `-inf`, `infinity` and `nan` as they are; else an optional
+        // `f` suffix (`1.5f`).
+        return s
+            .parse::<f32>()
+            .or_else(|_| s.strip_suffix('f').unwrap_or(s).parse::<f32>())
+            .map(f32::to_bits)
+            .map_err(|_| err(line, format!("bad float immediate `{s}`")));
     }
     if looks_float && !s.starts_with("0x") {
         return Err(err(line, format!("float immediate `{s}` used with integer type .{}", ty.name())));
@@ -301,6 +306,16 @@ fn packed_ok(op: Opcode) -> bool {
 
 const SPACES: &[&str] = &["global", "shared", "param"];
 
+/// Memory scopes of orderings, fences and atomics (`.cta` and `.gl` are the
+/// older names of `.wg` and `.dev`).
+const SCOPES: &[&str] = &["sg", "wg", "cta", "dev", "gl", "sys"];
+
+/// Scopes of the memory fence a barrier can include.
+const FENCE_SCOPES: &[&str] = &["wg", "cta", "dev", "gl", "sys"];
+
+/// Memory orderings of atomics.
+const ORDERS: &[&str] = &["relaxed", "acquire", "release", "acq_rel", "sc"];
+
 const SETP_CMPS: &[&str] =
     &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
 
@@ -308,20 +323,21 @@ const SETP_CMPS: &[&str] =
 fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
     use Opcode as O;
     match op {
-        O::Ld(_) => &[SPACES, VECTORS, &["acquire"]],
-        O::St(_) => &[SPACES, VECTORS, &["release"]],
-        O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"]],
-        O::Red(..) => &[SPACES, &["add", "min", "max", "and", "or", "xor"]],
+        O::Ld(_) => &[SPACES, VECTORS, &["acquire"], SCOPES],
+        O::St(_) => &[SPACES, VECTORS, &["release"], SCOPES],
+        O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"], ORDERS, SCOPES],
+        O::Red(..) => &[SPACES, &["add", "min", "max", "and", "or", "xor"], &["relaxed", "release"], SCOPES],
         O::Tmac(_) => &[&["m8n8k8", "m16n16k16"]],
-        O::BarArrive => &[&["arrive"]],
-        O::SgReduce(_) => &[&["add", "min", "max"]],
-        O::SgScan(..) => &[&["add", "min", "max"], &["incl", "excl"]],
+        O::Bar => &[FENCE_SCOPES],
+        O::BarArrive => &[&["arrive"], FENCE_SCOPES],
+        O::SgReduce(_) | O::WgReduce(_) => &[&["add", "min", "max"]],
+        O::SgScan(..) | O::WgScan(..) => &[&["add", "min", "max"], &["incl", "excl"]],
         O::Setp(_) => &[SETP_CMPS],
         O::Mul | O::MulHi => &[&["hi"]],
         O::Cvt => &[&["rni", "rzi", "rmi", "rpi", "rn", "rz", "rm", "rp"]],
         O::Vote(_) => &[&["any", "all", "ballot"]],
         O::Shfl(_) => &[&["idx", "up", "down", "bfly", "xor"]],
-        O::Membar => &[&["cta", "gl", "sys"]],
+        O::Membar => &[&["acquire", "release", "acq_rel", "sc"], SCOPES],
         _ => &[],
     }
 }
@@ -334,7 +350,7 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
     let mut seen = vec![None::<&str>; groups.len()];
     let mut ntypes = 0;
     let narrow_ok = matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_) | O::Cvt | O::Dot4 | O::Tmac(_));
-    let typeless = matches!(op, O::Bra | O::Bar | O::BarArrive | O::Membar | O::Exit | O::Nop);
+    let typeless = matches!(op, O::Bra | O::Bar | O::BarArrive | O::Membar | O::Exit | O::Nop | O::GridSync);
     for m in mods {
         let m = m.as_str();
         if let Some(t) = Ty::parse(m) {
@@ -654,17 +670,21 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
                 _ => return Err(err(line, "red needs an operation: .add .min .max .and .or .xor")),
             }
         }
-        "sgreduce" | "sgscan" => {
+        "sgreduce" | "sgscan" | "wgreduce" | "wgscan" => {
             let a = match atom_op {
                 Some(a @ (AtomOp::Add | AtomOp::Min | AtomOp::Max)) => a,
                 _ => return Err(err(line, format!("{base} needs an operation: .add .min .max"))),
             };
-            if base == "sgreduce" {
-                O::SgReduce(a)
-            } else {
-                O::SgScan(a, has("excl"))
+            match base.as_str() {
+                "sgreduce" => O::SgReduce(a),
+                "sgscan" => O::SgScan(a, has("excl")),
+                "wgreduce" => O::WgReduce(a),
+                _ => O::WgScan(a, has("excl")),
             }
         }
+        "wgbcast" => O::WgBcast,
+        "grid" if has("sync") => O::GridSync,
+        "grid" => return Err(err(line, "the grid barrier is written `grid.sync`")),
         "popc" => O::Popc,
         "clz" => O::Clz,
         "brev" => O::Brev,
@@ -703,6 +723,15 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     };
 
     check_modifiers(op, &base, mn, &mods, line)?;
+    if guard.is_some() && matches!(op, O::Bar | O::BarArrive | O::GridSync) {
+        return Err(err(
+            line,
+            format!(
+                "`{mn}` cannot be guarded: every SG that reaches a barrier takes part in it whatever its predicate; \
+                 branch around the barrier instead"
+            ),
+        ));
+    }
     let mut ins = Instr::new(op, mn, line as u32);
     ins.guard = guard;
     let default_ty = match op {
@@ -716,11 +745,37 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     if has("release") {
         ins.flags |= MEM_RELEASE;
     }
+    if has("acq_rel") {
+        ins.flags |= MEM_ACQUIRE | MEM_RELEASE;
+    }
+    if has("sc") || (op == O::Membar && ins.flags == 0) {
+        // A fence without an ordering is sequentially consistent.
+        ins.flags |= MEM_ACQUIRE | MEM_RELEASE | MEM_SC;
+    }
     if has("cg") && op == O::Ld(Space::Global) {
         ins.flags |= MEM_L2_ONLY;
     }
-    if ins.flags & (MEM_ACQUIRE | MEM_RELEASE) != 0 && !matches!(op, O::Ld(Space::Global) | O::St(Space::Global)) {
+    if ins.flags & (MEM_ACQUIRE | MEM_RELEASE) != 0
+        && matches!(op, O::Ld(_) | O::St(_))
+        && !matches!(op, O::Ld(Space::Global) | O::St(Space::Global))
+    {
         return Err(err(line, format!("`{mn}`: .acquire is for ld.global and .release for st.global")));
+    }
+    let scope = mods.iter().find_map(|m| MemScope::parse(m));
+    if let Some(sc) = scope {
+        if matches!(op, O::Ld(_) | O::St(_)) && ins.flags & (MEM_ACQUIRE | MEM_RELEASE) == 0 {
+            return Err(err(
+                line,
+                format!(
+                    "`{mn}`: a scope applies to an ordering: write ld.global.acquire.{0} or st.global.release.{0}",
+                    sc.name()
+                ),
+            ));
+        }
+        ins.flags |= sc.flags();
+        if matches!(op, O::Bar | O::BarArrive) {
+            ins.flags |= MEM_FENCE;
+        }
     }
     let vec_n: u8 = if has("v4") {
         4
@@ -810,7 +865,9 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     if matches!(op, O::Popc | O::Clz | O::Brev | O::Bfi | O::Perm) && !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::B32) {
         return Err(err(line, format!("`{base}` operates on .b32 (or .u32 .s32)")));
     }
-    if matches!(op, O::SgReduce(_) | O::SgScan(..)) && !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::F32) {
+    if matches!(op, O::SgReduce(_) | O::SgScan(..) | O::WgReduce(_) | O::WgScan(..))
+        && !matches!(ins.ty, Ty::U32 | Ty::S32 | Ty::F32)
+    {
         return Err(err(line, format!("`{base}` operates on .u32, .s32 or .f32")));
     }
     if op == O::Bfe && !matches!(ins.ty, Ty::U32 | Ty::S32) {
@@ -854,7 +911,9 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
         | O::Clz
         | O::Brev
         | O::SgReduce(_)
-        | O::SgScan(..) => {
+        | O::SgScan(..)
+        | O::WgReduce(_)
+        | O::WgScan(..) => {
             expect_n(&ops, 2, line, mn)?;
             ins.dst = ctx.reg(&ops[0])?;
             ins.srcs[0] = ctx.value(&ops[1])?;
@@ -998,7 +1057,13 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
                 ins.srcs[1] = Operand::Imm(c as u32);
             }
         }
-        O::Membar | O::Exit | O::Nop => expect_n(&ops, 0, line, mn)?,
+        O::Membar | O::Exit | O::Nop | O::GridSync => expect_n(&ops, 0, line, mn)?,
+        O::WgBcast => {
+            expect_n(&ops, 3, line, mn)?;
+            ins.dst = ctx.reg(&ops[0])?;
+            ins.srcs[0] = ctx.value(&ops[1])?;
+            ins.srcs[1] = val(Ty::U32, &ops[2], line)?;
+        }
         O::Vote(VoteMode::Ballot) => {
             expect_n(&ops, 2, line, mn)?;
             ins.dst = ctx.reg(&ops[0])?;
@@ -1060,10 +1125,17 @@ pub fn compute_reconvergence(instrs: &mut [Instr]) {
         .enumerate()
         .map(|(i, ins)| {
             let next = if i + 1 < n { i + 1 } else { exit };
+            // A conditional branch to an unguarded `exit` (an OpenCL early
+            // `return`) is a guarded exit: the lanes that take it leave.
+            let to_exit = |t: u32| instrs.get(t as usize).is_some_and(|x| x.op == Opcode::Exit && x.guard.is_none());
             match ins.op {
+                Opcode::Bra if ins.guard.is_some() && to_exit(ins.target) => vec![next],
                 Opcode::Bra if ins.guard.is_some() => vec![ins.target as usize, next],
                 Opcode::Bra => vec![ins.target as usize],
-                Opcode::Exit if ins.guard.is_some() => vec![exit, next],
+                // Lanes that exit leave every SIMT stack entry (and ITS
+                // convergence barrier), so the exit edge of a guarded `exit`
+                // does not constrain where the other lanes reconverge.
+                Opcode::Exit if ins.guard.is_some() => vec![next],
                 Opcode::Exit => vec![exit],
                 _ => vec![next],
             }
@@ -1082,10 +1154,11 @@ pub fn compute_reconvergence(instrs: &mut [Instr]) {
     pdom[exit] = vec![0; words];
     pdom[exit][exit / 64] |= 1 << (exit % 64);
     let mut changed = true;
+    let mut acc = full.clone();
     while changed {
         changed = false;
         for i in (0..n).rev() {
-            let mut acc = full.clone();
+            acc.copy_from_slice(&full);
             for &s in &succs[i] {
                 for w in 0..words {
                     acc[w] &= pdom[s][w];
@@ -1093,21 +1166,27 @@ pub fn compute_reconvergence(instrs: &mut [Instr]) {
             }
             acc[i / 64] |= 1 << (i % 64);
             if acc != pdom[i] {
-                pdom[i] = acc;
+                pdom[i].copy_from_slice(&acc);
                 changed = true;
             }
         }
     }
-    let count = |v: &Vec<u64>| v.iter().map(|w| w.count_ones()).sum::<u32>();
+    let sizes: Vec<u32> = pdom.iter().map(|v| v.iter().map(|w| w.count_ones()).sum::<u32>()).collect();
     for i in 0..n {
         if !instrs[i].is_cond_branch() {
             continue;
         }
         // Closest strict post-dominator == the one with the largest pdom set.
         let mut best: Option<(usize, u32)> = None;
-        for d in 0..=n {
-            if d != i && pdom[i][d / 64] >> (d % 64) & 1 == 1 {
-                let c = count(&pdom[d]);
+        for (wi, &word) in pdom[i].iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let d = wi * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if d == i {
+                    continue;
+                }
+                let c = sizes[d];
                 if best.map(|(_, bc)| c > bc).unwrap_or(true) {
                     best = Some((d, c));
                 }
@@ -1250,6 +1329,124 @@ mod tests {
         assert_eq!(br.reconv, 7, "{}", k.disasm());
         assert!(k.disasm().contains("reconverge at JOIN"));
         assert_eq!(k.regs_used, 4);
+    }
+
+    /// The reconvergence point of every branch: the closest strict
+    /// post-dominator, computed directly from the definition (the nodes on
+    /// every path from the branch to the exit), with no shortcut.
+    fn reference_reconvergence(instrs: &[Instr]) -> Vec<u32> {
+        let n = instrs.len();
+        let succs = |i: usize| -> Vec<usize> {
+            let next = i + 1;
+            let t = instrs[i].target as usize;
+            let to_exit = t < n && instrs[t].op == Opcode::Exit && instrs[t].guard.is_none();
+            match instrs[i].op {
+                Opcode::Bra if instrs[i].guard.is_some() && to_exit => vec![next],
+                Opcode::Bra if instrs[i].guard.is_some() => vec![instrs[i].target as usize, next],
+                Opcode::Bra => vec![instrs[i].target as usize],
+                // The lanes that take a guarded exit leave the SG.
+                Opcode::Exit if instrs[i].guard.is_some() => vec![next],
+                Opcode::Exit => vec![n],
+                _ => vec![next],
+            }
+        };
+        // d post-dominates i: every path from i reaches the exit through d
+        // (i cannot reach the exit with d removed).
+        let reaches_exit_avoiding = |i: usize, d: usize| -> bool {
+            let mut seen = vec![false; n + 1];
+            let mut stack = vec![i];
+            while let Some(x) = stack.pop() {
+                if x == n {
+                    return true;
+                }
+                if x == d || seen[x] {
+                    continue;
+                }
+                seen[x] = true;
+                stack.extend(succs(x).into_iter().map(|y| y.min(n)));
+            }
+            false
+        };
+        (0..n)
+            .map(|i| {
+                if !instrs[i].is_cond_branch() || !reaches_exit_avoiding(i, usize::MAX) {
+                    return instrs[i].reconv;
+                }
+                let pdoms: Vec<usize> = (0..n).filter(|&d| d != i && !reaches_exit_avoiding(i, d)).collect();
+                // The closest one is post-dominated by all the others.
+                pdoms
+                    .iter()
+                    .copied()
+                    .find(|&d| pdoms.iter().all(|&e| e == d || !reaches_exit_avoiding(d, e)))
+                    .map_or(NO_PC, |d| d as u32)
+            })
+            .collect()
+    }
+
+    /// Random branchy kernels (forward and backward branches, early exits):
+    /// the reconvergence points match the definition; and a large kernel
+    /// assembles quickly (the analysis is not cubic in its length).
+    #[test]
+    fn reconvergence_matches_definition_on_random_kernels() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for round in 0..200 {
+            let len = 4 + rnd(60) as usize;
+            let mut src = String::from("mov r0, %laneid\nsetp.lt.u32 p0, r0, 5\n");
+            for i in 0..len {
+                src.push_str(&format!("L{i}:\n"));
+                match rnd(10) {
+                    0..=2 => src.push_str(&format!("@p0 bra L{}\n", rnd(len as u64))),
+                    3 => src.push_str(&format!("@!p0 bra L{}\n", rnd(len as u64))),
+                    4 => src.push_str("@p0 exit\n"),
+                    5 if rnd(4) == 0 => src.push_str(&format!("bra L{}\n", rnd(len as u64))),
+                    _ => src.push_str("add r1, r1, 1\n"),
+                }
+            }
+            let k = assemble(&src).unwrap();
+            let want = reference_reconvergence(&k.instrs);
+            let got: Vec<u32> = k.instrs.iter().map(|i| i.reconv).collect();
+            assert_eq!(got, want, "round {round}:\n{}", k.disasm());
+        }
+        let mut big = String::from("mov r0, %laneid\nsetp.lt.u32 p0, r0, 5\n");
+        for i in 0..16000 {
+            big.push_str(&format!("L{i}:\n"));
+            big.push_str(if i % 4 == 0 { "@p0 bra L0\n" } else { "add r1, r1, 1\n" });
+        }
+        let t0 = std::time::Instant::now();
+        let k = assemble(&big).unwrap();
+        assert_eq!(k.instrs.len(), 16003);
+        // About 0.03 s; the cubic search took seconds. Not checked in
+        // coverage-instrumented builds (LLVM_PROFILE_FILE set), which run
+        // much slower.
+        if std::env::var_os("LLVM_PROFILE_FILE").is_none() {
+            assert!(t0.elapsed().as_secs_f64() < 1.5, "assembling took {:?}", t0.elapsed());
+        }
+    }
+
+    /// Float immediates: infinities and NaN as the docs allow, and an `f`
+    /// suffix.
+    #[test]
+    fn float_immediates_accept_infinities() {
+        for (txt, want) in [
+            ("inf", f32::INFINITY.to_bits()),
+            ("-inf", f32::NEG_INFINITY.to_bits()),
+            ("infinity", f32::INFINITY.to_bits()),
+            ("1.5f", 1.5f32.to_bits()),
+            ("-2.25", (-2.25f32).to_bits()),
+            ("0f3f800000", 1.0f32.to_bits()),
+        ] {
+            assert_eq!(parse_imm(txt, Ty::F32, 1).unwrap(), want, "{txt}");
+        }
+        assert!(f32::from_bits(parse_imm("nan", Ty::F32, 1).unwrap()).is_nan());
+        assert!(parse_imm("infx", Ty::F32, 1).is_err());
+        let k = assemble("mov.f32 r0, -inf\nmin.f32 r1, r0, inf\n").unwrap();
+        assert_eq!(k.instrs.len(), 3);
     }
 
     #[test]

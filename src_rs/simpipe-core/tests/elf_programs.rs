@@ -55,8 +55,10 @@ fn bundled_benchmarks_pass_their_self_checks() {
             let (mut fe, _) = prog.frontend(&["bench".to_string()], &[], false).unwrap();
             // Strict memory: no benchmark touches a page it never mapped.
             fe.set_memory_protection(true, 512);
-            if path.file_name().unwrap().to_str().unwrap().starts_with("mt-") {
-                // Multithreaded examples: their threads take turns on one context.
+            let file = path.file_name().unwrap().to_str().unwrap();
+            if file.starts_with("mt-") || file.starts_with("par-") || file.starts_with("omp-") {
+                // Multithreaded examples, the parallel suite and the OpenMP
+                // kernels: their threads take turns on one context.
                 let (_, proc) = simpipe_core::threads::run_functional(fe, 2_000_000_000, 10_000)
                     .unwrap_or_else(|e| panic!("{p}: {e}"));
                 let proc = simpipe_core::threads::locked(&proc);

@@ -407,7 +407,27 @@ pub struct BranchUnit {
     scratch: Pending,
     /// State saved by `checkpoint`, valid while a wrong path is fetched.
     spec: Option<Box<SpecState>>,
+    /// Simultaneous threads (see [`BranchUnit::set_threads`]).
+    smt: Option<Box<SmtHistories>>,
     pub stats: BpredStats,
+}
+
+/// Histories of the simultaneous threads of an out-of-order core. The
+/// tables are shared; with `per_thread` each thread also has its own
+/// global, path and predictor-private histories: the live state of the
+/// `active` thread is the branch unit's own, the others wait in their
+/// slots (slot `t`), and slot `n + t` holds thread `t`'s wrong-path
+/// checkpoint. Without it one history interleaves every thread's outcomes,
+/// and wrong-path fetch reads it without changing it (repairing it would
+/// also undo the other threads' updates).
+#[derive(Clone)]
+struct SmtHistories {
+    n: usize,
+    per_thread: bool,
+    active: usize,
+    hist: Vec<History>,
+    /// Return stacks saved at each thread's wrong-path checkpoint.
+    ras: Vec<Ras>,
 }
 
 impl Clone for BranchUnit {
@@ -426,6 +446,7 @@ impl Clone for BranchUnit {
             pending: self.pending.clone(),
             scratch: self.scratch,
             spec: self.spec.clone(),
+            smt: self.smt.clone(),
             stats: self.stats.clone(),
         }
     }
@@ -461,9 +482,66 @@ impl BranchUnit {
             pending: Vec::new(),
             scratch: Pending { pc: 0, taken: false, target: 0, kind: MetaKind::None, meta: PredMeta::default() },
             spec: None,
+            smt: None,
             stats: BpredStats::default(),
             cfg,
         }
+    }
+
+    /// Serve `n` simultaneous hardware threads (an out-of-order core with
+    /// `ooo.threads = n`), with their own branch histories when
+    /// `per_thread_history` (see [`SmtHistories`]). Call it before the
+    /// first prediction. One thread needs nothing.
+    pub fn set_threads(&mut self, n: usize, per_thread_history: bool) {
+        if n <= 1 {
+            self.smt = None;
+            return;
+        }
+        let ras = Ras::new(self.cfg.ras_entries as usize);
+        if self.ras.len() < n {
+            self.ras.resize(n, ras.clone());
+        }
+        let mut hist = Vec::new();
+        if per_thread_history {
+            // Every thread and every checkpoint starts from the empty history.
+            hist = vec![self.hist.clone(); 2 * n];
+            for slot in 0..2 * n {
+                self.dir.save_history(slot);
+                self.ind.save_history(slot);
+            }
+        }
+        self.smt =
+            Some(Box::new(SmtHistories { n, per_thread: per_thread_history, active: 0, hist, ras: vec![ras; n] }));
+    }
+
+    /// Make thread `tid`'s histories the live ones (per-thread histories).
+    #[inline]
+    fn select(&mut self, tid: usize) {
+        if let Some(s) = self.smt.as_deref() {
+            if s.per_thread && s.active != tid {
+                self.switch_history(tid, tid);
+            }
+        }
+    }
+
+    /// Park the active thread's histories in its slot and load `slot` as
+    /// the live histories of thread `tid`.
+    #[cold]
+    #[inline(never)]
+    fn switch_history(&mut self, tid: usize, slot: usize) {
+        let Some(s) = self.smt.as_deref_mut() else { return };
+        let a = s.active;
+        if a < s.n && a != tid {
+            s.hist[a].clone_from(&self.hist);
+            self.dir.save_history(a);
+            self.ind.save_history(a);
+        }
+        if let Some(h) = s.hist.get(slot) {
+            self.hist.clone_from(h);
+            self.dir.load_history(slot);
+            self.ind.load_history(slot);
+        }
+        s.active = tid;
     }
 
     #[inline]
@@ -576,6 +654,7 @@ impl BranchUnit {
     }
 
     fn predict_inner(&mut self, tid: usize, pc: Addr, ret: Addr, info: &BranchInfo, defer: bool) -> Prediction {
+        self.select(tid);
         self.stats.branches += 1;
         if tid >= self.ras.len() {
             self.ras.resize(tid + 1, Ras::new(self.cfg.ras_entries as usize));
@@ -700,6 +779,21 @@ impl BranchUnit {
         if tid >= self.ras.len() {
             self.ras.resize(tid + 1, Ras::new(self.cfg.ras_entries as usize));
         }
+        if self.smt.is_some() {
+            self.select(tid);
+            let ras = &self.ras[tid];
+            let Some(s) = self.smt.as_deref_mut() else { return };
+            if let Some(r) = s.ras.get_mut(tid) {
+                r.clone_from(ras);
+            }
+            if s.per_thread {
+                let slot = s.n + tid;
+                s.hist[slot].clone_from(&self.hist);
+                self.dir.save_history(slot);
+                self.ind.save_history(slot);
+            }
+            return;
+        }
         match self.spec.as_mut() {
             Some(s) => {
                 s.tid = tid;
@@ -712,8 +806,19 @@ impl BranchUnit {
         self.ind.checkpoint();
     }
 
-    /// Put back the state saved by the last [`BranchUnit::checkpoint`].
-    pub fn restore(&mut self) {
+    /// Put back the state saved by the last [`BranchUnit::checkpoint`] of
+    /// thread `tid`.
+    pub fn restore(&mut self, tid: usize) {
+        if let Some(s) = self.smt.as_deref() {
+            if let (Some(saved), Some(r)) = (s.ras.get(tid), self.ras.get_mut(tid)) {
+                r.clone_from(saved);
+            }
+            if s.per_thread {
+                let slot = s.n + tid;
+                self.switch_history(tid, slot);
+            }
+            return;
+        }
         let Some(s) = self.spec.as_mut() else { return };
         self.hist.clone_from(&s.hist);
         self.ras[s.tid].clone_from(&s.ras);
@@ -733,6 +838,7 @@ impl BranchUnit {
         if tid >= self.ras.len() {
             self.ras.resize(tid + 1, Ras::new(self.cfg.ras_entries as usize));
         }
+        self.select(tid);
         let btb = self.btb_peek(pc);
         let mut meta = PredMeta::default();
         let (taken, next) = match info.kind {
@@ -753,7 +859,11 @@ impl BranchUnit {
         if info.kind.is_call() {
             self.ras[tid].push(fallthrough);
         }
-        self.update_histories(pc, info.kind, taken, next);
+        // A history shared by simultaneous threads is not changed by one
+        // thread's wrong path (see `SmtHistories`).
+        if self.smt.as_deref().is_none_or(|s| s.per_thread) {
+            self.update_histories(pc, info.kind, taken, next);
+        }
         next
     }
 
@@ -906,6 +1016,89 @@ mod tests {
         assert_eq!(b.predict(1, 0x9010, 0, &ret(0x2004)).outcome, Outcome::Correct);
     }
 
+    /// Outcomes of a branch at `pc` predicted for thread `tid`.
+    fn smt_step(b: &mut BranchUnit, tid: usize, pc: Addr, taken: bool) -> bool {
+        let info = BranchInfo { kind: BranchKind::Cond, taken, target: pc + 0x40 };
+        b.predict(tid, pc, pc + 4, &info).outcome == Outcome::Mispredict
+    }
+
+    /// With per-thread histories over shared tables, a thread's periodic
+    /// branch is predicted as well next to a thread of random branches as
+    /// alone; one shared history can let the random outcomes break it.
+    #[test]
+    fn simultaneous_threads_keep_their_own_histories() {
+        for kind in [DirKind::Gshare, DirKind::Tage, DirKind::TageScL, DirKind::Perceptron] {
+            let run = |other: bool, per_thread: bool| {
+                let mut b = BranchUnit::new(BpredConfig { kind, update_at: UpdateAt::Fetch, ..Default::default() });
+                b.set_threads(2, per_thread);
+                let mut lcg = 12345u64;
+                let mut miss = 0;
+                for i in 0..6000u64 {
+                    // Thread 0: taken three times, then not taken.
+                    let m = smt_step(&mut b, 0, 0x1000, i % 4 != 3);
+                    if i >= 2000 {
+                        miss += m as u32;
+                    }
+                    if other {
+                        lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        smt_step(&mut b, 1, 0x7_3000, lcg >> 63 == 1);
+                    }
+                }
+                miss
+            };
+            let (alone, per, shared) = (run(false, true), run(true, true), run(true, false));
+            assert!(per <= alone + 20, "{kind:?}: {per} mispredictions next to another thread, {alone} alone");
+            // gshare indexes with the newest 16 outcomes only: half of them
+            // random in a shared history, so the pattern is lost (TAGE and the
+            // perceptron learn it anyway from longer histories).
+            if kind == DirKind::Gshare {
+                assert!(shared > 4 * per + 100, "{kind:?}: shared history {shared}, per-thread {per}");
+            }
+        }
+    }
+
+    /// A thread's wrong path and its repair leave every other thread's
+    /// history alone: the same sequence with and without a wrong path in
+    /// between predicts identically afterwards.
+    #[test]
+    fn a_threads_wrong_path_is_repaired_without_touching_the_others() {
+        for per_thread in [true, false] {
+            let mk = || {
+                let mut b = BranchUnit::new(BpredConfig {
+                    kind: DirKind::Tage,
+                    update_at: UpdateAt::Fetch,
+                    ..Default::default()
+                });
+                b.set_threads(2, per_thread);
+                b
+            };
+            let (mut a, mut r) = (mk(), mk());
+            let pattern = |i: u64| !i.is_multiple_of(3);
+            let mut outs = (vec![], vec![]);
+            for i in 0..3000u64 {
+                if i == 1500 {
+                    // Thread 0 mispredicts and fetches a wrong path while
+                    // thread 1 keeps predicting.
+                    a.checkpoint(0);
+                    let w = BranchInfo { kind: BranchKind::Cond, taken: true, target: 0x9000 };
+                    let call = BranchInfo { kind: BranchKind::Call, taken: true, target: 0xa000 };
+                    for k in 0..20 {
+                        a.predict_wrong_path(0, 0x8000 + 8 * k, 0x8004 + 8 * k, &w);
+                        a.predict_wrong_path(0, 0x8800 + 8 * k, 0x8804 + 8 * k, &call);
+                        smt_step(&mut a, 1, 0x5000, pattern(k));
+                        smt_step(&mut r, 1, 0x5000, pattern(k));
+                    }
+                    a.restore(0);
+                }
+                for (b, o) in [(&mut a, &mut outs.0), (&mut r, &mut outs.1)] {
+                    o.push(smt_step(b, 0, 0x1000, pattern(i)));
+                    o.push(smt_step(b, 1, 0x2000, !pattern(i)));
+                }
+            }
+            assert_eq!(outs.0, outs.1, "per-thread histories: {per_thread}");
+        }
+    }
+
     #[test]
     fn mispredictions_report_the_wrong_path_start() {
         let mut b = BranchUnit::new(BpredConfig { kind: DirKind::StaticNotTaken, ..Default::default() });
@@ -974,7 +1167,7 @@ mod tests {
                         let wi = BranchInfo { kind: k, taken: r & 16 != 0, target: wpc ^ 0x340 };
                         wpc = b.predict_wrong_path(0, wpc, wpc + 4, &wi);
                     }
-                    b.restore();
+                    b.restore(0);
                 }
                 a.commit(0, pc);
                 b.commit(0, pc);

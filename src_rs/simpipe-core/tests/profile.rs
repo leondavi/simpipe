@@ -85,10 +85,15 @@ fn check_conservation(st: &SimStats, what: &str, ooo: bool) {
     assert_eq!(sum(&|p| p.mispredicts), c.bpred.mispredicts, "{what}: mispredictions");
     for p in &st.profile {
         assert!(p.l1d_misses >= p.l2_misses && p.l2_misses >= p.l3_misses, "{what}: {p:?}");
-        if ooo {
-            let parts = p.stall_l1 + p.stall_l2 + p.stall_l3 + p.stall_dram + p.stall_store + p.stall_core;
-            assert_eq!(parts, p.stall_cycles, "{what}: {p:?}");
-        }
+        let parts = p.stall_l1 + p.stall_l2 + p.stall_l3 + p.stall_dram + p.stall_store + p.stall_core;
+        assert_eq!(parts, p.stall_cycles, "{what}: {p:?}");
+    }
+    if !ooo {
+        // At most one head per thread is charged per cycle, and a cycle is
+        // either a stall or bad speculation for it.
+        let threads = c.threads.len().max(1) as u64;
+        let charged = sum(&|p| p.stall_cycles + p.bad_spec_cycles);
+        assert!(charged <= st.cycles * threads, "{what}: {charged} > {} x {threads}", st.cycles);
     }
     let td = &c.topdown;
     assert_eq!(
@@ -167,4 +172,43 @@ fn misses_are_attributed_through_l3_slices() {
     assert_eq!((ld.loads, ld.l1d_misses, ld.l2_misses, ld.l3_misses), (2000, 2000, 2000, 2000));
     let td = &st.cores[0].topdown;
     assert!(td.memory_dram * 10 > td.backend_memory * 9, "{td:?}");
+}
+
+/// In-order cores charge a cycle to the head of a thread's queue only when
+/// it is fetched and cannot issue, by cause: the consumer of a load that
+/// misses everywhere waits for memory, not for its place in the queue.
+#[test]
+fn inorder_stalls_are_charged_to_the_waiting_head() {
+    let src = "
+    .text
+_start:
+    li   s0, 0x40000000
+    li   s1, 4096
+    li   t6, 2000
+loop:
+    ld   t0, 0(s0)
+    add  t1, t1, t0
+    add  s0, s0, s1
+    addi t6, t6, -1
+    bnez t6, loop
+    li   a0, 0
+    li   a7, 93
+    ecall
+";
+    for model in ["inorder-scalar", "inorder-dual"] {
+        let mut cfg = profiled(model);
+        no_prefetch(&mut cfg);
+        let st = run(cfg, &Program::RiscvAsm(src.into()));
+        let add = entry(&st, 0x10010);
+        let total: u64 = st.profile.iter().map(|p| p.stall_cycles).sum();
+        assert!(total <= st.cycles, "{model}: {total} > {}", st.cycles);
+        assert!(add.stall_dram * 10 > add.stall_cycles * 9, "{model}: {add:?}");
+        // Nearly every cycle is the consumer's wait for memory.
+        assert!(add.stall_cycles * 10 > st.cycles * 8, "{model}: {add:?} of {}", st.cycles);
+        // The loop branch is predicted after warm-up; its few recoveries are
+        // charged to it.
+        let bnez = entry(&st, 0x1001c);
+        assert_eq!(st.profile.iter().map(|p| p.bad_spec_cycles).sum::<u64>(), bnez.bad_spec_cycles, "{model}");
+        assert!(bnez.bad_spec_cycles > 0, "{model}");
+    }
 }

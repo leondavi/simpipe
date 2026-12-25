@@ -33,23 +33,107 @@
 //! (commit and squash move nothing), operand wakeup is event-driven
 //! (producer → consumer lists, a wake heap and an age-ordered ready bitmap)
 //! and the load/store queues are indexed by address block, so the cost per
-//! cycle is independent of the window size.
+//!
+//! Simultaneous multithreading (`threads` > 1): every hardware thread has
+//! its own micro-op stream, rename map, return stack, fetch buffer, reorder
+//! buffer ring, load/store queues and store buffer; the issue queue,
+//! functional units, caches, branch tables and physical registers serve all
+//! of them. Fetch serves one thread per cycle (round robin or ICOUNT),
+//! rename and commit fill their width from the threads in turn, and select
+//! issues the oldest ready micro-ops of any thread. Each sized structure is
+//! either one pool or split into equal per-thread shares (`smt`). A
+//! misprediction or memory-order violation squashes only its own thread, and
+//! memory disambiguation, forwarding and serialization are per thread.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
 use crate::bpred::{BranchUnit, Outcome};
-use crate::config::{MemDepPolicy, OooConfig};
-use crate::cpu::{covers, mem_level, overlaps, CoreMemPorts, FuTable, MissProbe, PcAcc, ThreadCtx};
+use crate::config::{MemDepPolicy, OooConfig, SmtBpredHistory, SmtFetchPolicy, SmtSharing};
+use crate::cpu::{
+    covers, mem_level, overlaps, CoreMemPorts, FuTable, HwThreadRun, HwThreadState, MissProbe, PcAcc, ThreadCtx,
+};
 use crate::mem::guest::FastMap;
 use crate::mem::MemSystem;
 use crate::pipeview::PipeView;
-use crate::stats::{CoreActivity, CoreStats, PcProfile, ThreadStats};
+use crate::stats::{CoreActivity, CoreStats, DispatchStalls, PcProfile, SmtThreadStats, ThreadStats, TopDown};
 use crate::types::*;
+
+pub(crate) mod inspect;
 
 const NONE: u64 = u64::MAX;
 const NOT_DONE: Cycle = Cycle::MAX;
 const NWAIT: usize = 6;
+/// A micro-op id carries its hardware thread in its top bits: thread `t`
+/// numbers its micro-ops from `t << TID_SHIFT`, so ids of one thread are
+/// consecutive and those of thread 0 are plain sequence numbers.
+const TID_SHIFT: u32 = 56;
+const ID_MASK: u64 = (1 << TID_SHIFT) - 1;
+
+/// Hardware thread of a micro-op id.
+#[inline(always)]
+fn tid_of(id: u64) -> usize {
+    (id >> TID_SHIFT) as usize
+}
+
+/// Both ids belong to the same hardware thread.
+#[inline(always)]
+fn same_thread(a: u64, b: u64) -> bool {
+    (a ^ b) >> TID_SHIFT == 0
+}
+
+/// Hardware thread of a micro-op id in a core compiled for several
+/// threads (`S`), or 0.
+#[inline(always)]
+fn tid<const S: bool>(id: u64) -> usize {
+    if S {
+        tid_of(id)
+    } else {
+        0
+    }
+}
+
+/// [`same_thread`] in a core compiled for several threads (`S`).
+#[inline(always)]
+fn same<const S: bool>(a: u64, b: u64) -> bool {
+    !S || same_thread(a, b)
+}
+
+/// Hardware thread `t` of a core, as a place (it borrows only the thread
+/// fields); with `S` false (one thread) it is thread 0, reached directly.
+macro_rules! hr {
+    ($s:ident, $t:expr) => {
+        (*if !S || $t == 0 { &$s.hart0 } else { &$s.more[$t - 1] })
+    };
+}
+
+/// [`hr`] for writing.
+macro_rules! hw {
+    ($s:ident, $t:expr) => {
+        (*if !S || $t == 0 { &mut $s.hart0 } else { &mut $s.more[$t - 1] })
+    };
+}
+
+/// Every hardware thread of a core, in order.
+macro_rules! harts {
+    ($s:ident) => {
+        std::iter::once(&$s.hart0).chain($s.more.iter())
+    };
+}
+
+/// [`harts`] for writing.
+macro_rules! harts_mut {
+    ($s:ident) => {
+        std::iter::once(&mut $s.hart0).chain($s.more.iter_mut())
+    };
+}
+
+/// Address-space offset of hardware thread `t` (bits 56..63, above guest
+/// addresses and the per-core offsets), so that independent programs on
+/// the threads of one core do not alias in its caches. Thread 0 has none.
+fn thread_space(t: usize) -> u64 {
+    (t as u64) << 56
+}
 
 #[derive(Clone)]
 struct FetchEntry {
@@ -122,7 +206,7 @@ fn blocks(m: MemInfo) -> std::ops::RangeInclusive<u64> {
 
 /// Hashed buckets of uop ids keyed by 8-byte address block. Bucket vectors
 /// keep their capacity, so steady state performs no allocation. Collisions
-/// only add candidates (callers re-check real overlap).
+/// only add candidates (callers re-check real overlap and the thread).
 struct AddrIndex {
     buckets: Vec<Vec<u64>>,
     mask: usize,
@@ -226,18 +310,175 @@ impl StoreSets {
     }
 }
 
+/// Per-thread counters of a simultaneously multithreaded core (kept only
+/// with more than one thread; one thread reports the core's own).
+#[derive(Clone, Default)]
+struct HartAcc {
+    insts: u64,
+    uops: u64,
+    fused_retired: u64,
+    /// Cycle after the thread's last micro-op left the core (0 = running).
+    cycles: u64,
+    fetch_cycles: u64,
+    fetched: u64,
+    renamed: u64,
+    squashed: u64,
+    mispredicts: u64,
+    rob_occ: u64,
+    iq_occ: u64,
+    topdown: TopDown,
+    stalls: DispatchStalls,
+}
+
+/// One hardware thread of the core: its micro-op stream and every
+/// structure that follows its program order.
+struct Hart {
+    ctx: ThreadCtx,
+    fetch_q: VecDeque<FetchEntry>,
+    /// Its reorder-buffer ring: ids `head_id..next_id` (see `TID_SHIFT`).
+    head_id: u64,
+    next_id: u64,
+    /// Its ready micro-ops in the core's ready bitmap.
+    ready_count: usize,
+    /// Its renamed micro-ops not yet issued.
+    iq_len: usize,
+    unissued_stores: usize,
+    lq: VecDeque<u64>,
+    sq: VecDeque<u64>,
+    /// Committed stores waiting to write the L1D: (write done, address).
+    store_buf: VecDeque<(Cycle, MemInfo)>,
+    rat: Vec<u64>,
+    int_inflight: u32,
+    fp_inflight: u32,
+    vec_inflight: u32,
+    fetch_stall_until: Cycle,
+    fetch_waiting_mispredict: bool,
+    fetch_block_on: u64,
+    badspec_until: Cycle,
+    /// Dispatch-stall counter bumped in the last simulated cycle (0 = none),
+    /// replayed for skipped idle cycles.
+    last_stall: u8,
+    /// Original misprediction flags of replayed uops (front = next fetched).
+    replay_flags: VecDeque<bool>,
+    last_line: u64,
+    /// Line an I-cache stall was waiting for, and when it arrives.
+    pending_line: (u64, Cycle),
+    serialize_inflight: u32,
+    /// Fetching the wrong path of a misprediction (`cfg.wrong_path`).
+    wp_active: bool,
+    /// ROB id of that mispredicted branch once renamed (NONE before).
+    wp_branch: u64,
+    /// The wrong path's stop was counted.
+    wp_stop_counted: bool,
+    /// PC of the last mispredicted branch or squashed load (profile:
+    /// bad-speculation cycles).
+    last_badspec_pc: Addr,
+    /// The last simulated cycle (repeated for skipped idle cycles):
+    /// micro-ops renamed, rename blocked by a back-end resource, commit
+    /// blocked by a full store buffer.
+    renamed: usize,
+    backend_block: bool,
+    sb_full: bool,
+    /// Every micro-op of the thread has left the core and its stream ended.
+    done: bool,
+    acc: HartAcc,
+}
+
+impl Hart {
+    fn new(t: usize, ctx: ThreadCtx, cfg: &OooConfig) -> Self {
+        let base = (t as u64) << TID_SHIFT;
+        Hart {
+            ctx,
+            fetch_q: VecDeque::with_capacity(cfg.fetch_buffer as usize + 16),
+            head_id: base,
+            next_id: base,
+            ready_count: 0,
+            iq_len: 0,
+            unissued_stores: 0,
+            lq: VecDeque::with_capacity(cfg.lq_size as usize),
+            sq: VecDeque::with_capacity(cfg.sq_size as usize),
+            store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
+            rat: vec![NONE; MAX_ARCH_REGS],
+            int_inflight: 0,
+            fp_inflight: 0,
+            vec_inflight: 0,
+            fetch_stall_until: 0,
+            fetch_waiting_mispredict: false,
+            fetch_block_on: NONE,
+            badspec_until: 0,
+            last_stall: 0,
+            replay_flags: Default::default(),
+            last_line: u64::MAX,
+            pending_line: (u64::MAX, 0),
+            serialize_inflight: 0,
+            wp_active: false,
+            wp_branch: NONE,
+            wp_stop_counted: false,
+            last_badspec_pc: 0,
+            renamed: 0,
+            backend_block: false,
+            sb_full: false,
+            done: false,
+            acc: HartAcc::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn rob_len(&self) -> usize {
+        (self.next_id - self.head_id) as usize
+    }
+}
+
+/// Per-thread entry limits of the partitioned structures (`usize::MAX`
+/// where the structure is one pool).
+#[derive(Clone, Copy)]
+struct Shares {
+    rob: usize,
+    iq: usize,
+    lq: usize,
+    sq: usize,
+    store_buffer: usize,
+    int_regs: u32,
+    fp_regs: u32,
+    vec_regs: u32,
+}
+
+/// Bump the dispatch-stall counter `code` (see `Hart::last_stall`).
+#[inline]
+fn bump_stall(st: &mut DispatchStalls, code: u8, k: u64) {
+    match code {
+        1 => st.serialize += k,
+        2 => st.rob_full += k,
+        3 => st.iq_full += k,
+        4 => st.lq_full += k,
+        5 => st.sq_full += k,
+        6 => st.int_regs_full += k,
+        7 => st.fp_regs_full += k,
+        8 => st.vec_regs_full += k,
+        _ => {}
+    }
+}
+
 pub struct OooCore {
     pub cfg: OooConfig,
     pub core_id: u32,
-    pub thread: ThreadCtx,
+    /// Hardware thread 0, threads 1.. and how many there are (thread 0 is
+    /// a field of its own so the single-threaded core reaches it directly).
+    hart0: Hart,
+    more: Vec<Hart>,
+    n: usize,
     pub ports: CoreMemPorts,
     pub bpred: BranchUnit,
     fus: FuTable,
-    fetch_q: VecDeque<FetchEntry>,
+    /// Reorder-buffer entries of every thread: thread `t`'s ring is the
+    /// slots `t << cap_shift ..`, indexed by `id & mask`.
     rob: Vec<Entry>,
     mask: u64,
-    head_id: u64,
-    next_id: u64,
+    cap_shift: u32,
+    /// Rename order of the next micro-op over all threads, and of each
+    /// reorder-buffer slot's micro-op (several threads: oldest-first select).
+    age: u64,
+    ages: Vec<u64>,
     /// Age-ordered ready bitmap over ROB slots.
     ready_bits: Vec<u64>,
     ready_count: usize,
@@ -247,43 +488,26 @@ pub struct OooCore {
     wait_overflow: Vec<(u64, u64)>,
     /// Completion times of issued uops (for idle skipping).
     completions: BinaryHeap<Reverse<Cycle>>,
-    iq_len: usize,
     st_index: AddrIndex,
     ld_index: AddrIndex,
-    unissued_stores: usize,
-    lq: VecDeque<u64>,
-    sq: VecDeque<u64>,
-    /// Committed stores waiting to write the L1D: (write done, address).
-    store_buf: VecDeque<(Cycle, MemInfo)>,
     sb_last: Cycle,
     /// Stores started in cycle `sb_last` (at most `store_drain_width`).
     sb_started: u32,
-    rat: Vec<u64>,
-    int_inflight: u32,
-    fp_inflight: u32,
     int_free: u32,
     fp_free: u32,
-    vec_inflight: u32,
     vec_free: u32,
+    /// Per-thread limits of the partitioned structures.
+    shares: Shares,
+    /// More than one hardware thread.
+    smt: bool,
+    /// Thread served first by fetch (round robin), rename and commit.
+    fetch_rr: usize,
+    rename_rr: usize,
+    commit_rr: usize,
     /// The frontend has vector registers (64..96 are x86 temporaries otherwise).
     has_vregs: bool,
     /// Flags register sharing the physical entry of an integer result (x86).
     flags_reg: ArchReg,
-    fetch_stall_until: Cycle,
-    fetch_waiting_mispredict: bool,
-    fetch_block_on: u64,
-    badspec_until: Cycle,
-    /// Dispatch-stall counter bumped in the last simulated cycle (0 = none),
-    /// replayed for skipped idle cycles.
-    last_stall: u8,
-    /// Original misprediction flags of replayed uops (front = next fetched).
-    replay_flags: std::collections::VecDeque<bool>,
-    last_backend_block: bool,
-    last_sb_full: bool,
-    last_line: u64,
-    /// Line an I-cache stall was waiting for, and when it arrives.
-    pending_line: (u64, Cycle),
-    serialize_inflight: u32,
     store_sets: StoreSets,
     pub pipeview: PipeView,
     pub stats: CoreStats,
@@ -300,79 +524,89 @@ pub struct OooCore {
     /// Committed branches that were renamed fused with the instruction
     /// before them: they used no rename slot (top-down `retiring`).
     fused_retired: u64,
-    /// Fetching the wrong path of a misprediction (`cfg.wrong_path`).
-    wp_active: bool,
-    /// ROB id of that mispredicted branch once renamed (NONE before).
-    wp_branch: u64,
-    /// The wrong path's stop was counted.
-    wp_stop_counted: bool,
     /// Cache levels on the L1D's path (for top-down memory levels).
     mem_levels: u8,
     /// The L1D's path through the hierarchy, built at the first load.
     probe: Option<MissProbe>,
-    /// PC of the last mispredicted branch or squashed load (profile:
-    /// bad-speculation cycles).
-    last_badspec_pc: Addr,
 }
 
 impl OooCore {
+    /// A core running `threads`, one stream per hardware thread (1 to 8;
+    /// the simulation builds `cfg.threads` of them).
     pub fn new(
         core_id: u32,
         cfg: OooConfig,
-        thread: ThreadCtx,
+        threads: Vec<ThreadCtx>,
         ports: CoreMemPorts,
-        bpred: BranchUnit,
+        mut bpred: BranchUnit,
         pipeview_cap: usize,
         profile: bool,
     ) -> Self {
-        // Architectural registers reserved out of the physical files.
-        let int_free = cfg.int_phys_regs.saturating_sub(thread.fe.arch_int_regs()).max(1);
-        let fp_free = cfg.fp_phys_regs.saturating_sub(thread.fe.arch_fp_regs()).max(1);
-        let vec_free = cfg.vec_phys_regs.saturating_sub(thread.fe.arch_vec_regs()).max(1);
-        let flags_reg = thread.fe.flags_reg().unwrap_or(REG_NONE);
+        assert!((1..=8).contains(&threads.len()), "an out-of-order core runs 1 to 8 hardware threads");
+        let n = threads.len();
+        let fe0 = &threads[0].fe;
+        // Architectural registers of every thread reserved out of the
+        // physical files.
+        let reserve = |phys: u32, arch: u32| phys.saturating_sub(arch * n as u32).max(1);
+        let int_free = reserve(cfg.int_phys_regs, fe0.arch_int_regs());
+        let fp_free = reserve(cfg.fp_phys_regs, fe0.arch_fp_regs());
+        let vec_free = reserve(cfg.vec_regs(), fe0.arch_vec_regs());
+        let has_vregs = fe0.arch_vec_regs() > 0;
+        let flags_reg = fe0.flags_reg().unwrap_or(REG_NONE);
         let cap = (cfg.rob_size.max(2) as usize).next_power_of_two().max(64);
         let idx_buckets = ((cfg.lq_size.max(cfg.sq_size) as usize) * 8).clamp(256, 1 << 16);
+        let smt = n > 1;
+        let part = |s: SmtSharing| smt && s == SmtSharing::Partitioned;
+        let share = |s: SmtSharing, size: u32| if part(s) { (size as usize / n).max(1) } else { usize::MAX };
+        let reg_share = |free: u32| if part(cfg.smt.regs) { (free / n as u32).max(1) } else { u32::MAX };
+        let shares = Shares {
+            rob: share(cfg.smt.rob, cfg.rob_size),
+            iq: share(cfg.smt.iq, cfg.iq_size),
+            lq: share(cfg.smt.lq, cfg.lq_size),
+            sq: share(cfg.smt.sq, cfg.sq_size),
+            store_buffer: share(cfg.smt.store_buffer, cfg.store_buffer),
+            int_regs: reg_share(int_free),
+            fp_regs: reg_share(fp_free),
+            vec_regs: reg_share(vec_free),
+        };
+        if smt {
+            bpred.set_threads(n, cfg.smt.bpred_history == SmtBpredHistory::PerThread);
+        }
+        let mut harts = threads.into_iter().enumerate().map(|(t, mut ctx)| {
+            ctx.addr_space = thread_space(t);
+            Hart::new(t, ctx, &cfg)
+        });
+        let hart0 = harts.next().expect("one thread");
+        let more = harts.collect();
         OooCore {
+            hart0,
+            more,
+            n,
             fus: FuTable::new(&cfg.fus),
-            fetch_q: VecDeque::with_capacity(cfg.fetch_buffer as usize + 16),
-            rob: vec![Entry::empty(); cap],
+            rob: vec![Entry::empty(); cap * n],
             mask: cap as u64 - 1,
-            head_id: 0,
-            next_id: 0,
-            ready_bits: vec![0; cap.div_ceil(64)],
+            cap_shift: cap.trailing_zeros(),
+            age: 0,
+            ages: if smt { vec![0; cap * n] } else { Vec::new() },
+            ready_bits: vec![0; (cap * n).div_ceil(64)],
             ready_count: 0,
             wake_heap: BinaryHeap::with_capacity(cfg.iq_size as usize),
             wait_overflow: Vec::new(),
             completions: BinaryHeap::with_capacity(cfg.rob_size as usize),
-            iq_len: 0,
             st_index: AddrIndex::new(idx_buckets),
             ld_index: AddrIndex::new(idx_buckets),
-            unissued_stores: 0,
-            lq: VecDeque::with_capacity(cfg.lq_size as usize),
-            sq: VecDeque::with_capacity(cfg.sq_size as usize),
-            store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
             sb_last: 0,
             sb_started: 0,
-            rat: vec![NONE; MAX_ARCH_REGS],
-            int_inflight: 0,
-            fp_inflight: 0,
             int_free,
             fp_free,
-            vec_inflight: 0,
             vec_free,
-            has_vregs: thread.fe.arch_vec_regs() > 0,
+            shares,
+            smt,
+            fetch_rr: n - 1,
+            rename_rr: 0,
+            commit_rr: 0,
+            has_vregs,
             flags_reg,
-            fetch_stall_until: 0,
-            fetch_waiting_mispredict: false,
-            fetch_block_on: NONE,
-            badspec_until: 0,
-            last_stall: 0,
-            replay_flags: Default::default(),
-            last_backend_block: false,
-            last_sb_full: false,
-            last_line: u64::MAX,
-            pending_line: (u64::MAX, 0),
-            serialize_inflight: 0,
             store_sets: StoreSets::new(),
             pipeview: PipeView::new(pipeview_cap),
             stats: CoreStats { core: core_id, model: "ooo".into(), ..Default::default() },
@@ -392,72 +626,196 @@ impl OooCore {
             last_commit: 0,
             done: false,
             fused_retired: 0,
-            wp_active: false,
-            wp_branch: NONE,
-            wp_stop_counted: false,
             mem_levels: 1,
             probe: None,
-            last_badspec_pc: 0,
             core_id,
             cfg,
-            thread,
             ports,
             bpred,
         }
     }
 
+    /// The hardware threads' micro-op streams, in thread order.
+    pub fn threads_mut(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {
+        std::iter::once(&mut self.hart0.ctx).chain(self.more.iter_mut().map(|h| &mut h.ctx))
+    }
+
+    /// Completion times kept for idle skipping: only micro-ops in flight,
+    /// so never more than the window holds (a bound the tests check).
+    #[doc(hidden)]
+    pub fn pending_completions(&self) -> usize {
+        self.completions.len()
+    }
+
+    /// Hardware thread `t` (inspection; the simulation uses `hr!`).
+    fn hart(&self, t: usize) -> &Hart {
+        if t == 0 {
+            &self.hart0
+        } else {
+            &self.more[t - 1]
+        }
+    }
+
+    /// [`OooCore::hart`] for writing.
+    fn hart_mut(&mut self, t: usize) -> &mut Hart {
+        if t == 0 {
+            &mut self.hart0
+        } else {
+            &mut self.more[t - 1]
+        }
+    }
+
+    /// The capacity thread `t` may fill of a structure of `size` entries
+    /// that is partitioned (`share`, `usize::MAX` when shared).
+    fn cap_of(share: usize, size: usize) -> usize {
+        if share == usize::MAX {
+            size
+        } else {
+            share
+        }
+    }
+
+    /// Hardware threads of this core.
+    pub fn num_threads(&self) -> usize {
+        self.n
+    }
+
+    /// The parts functional warming needs: the branch unit, every thread's
+    /// stream (index = the thread's number in the core) and the memory ports.
+    pub fn warm_parts(&mut self) -> (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) {
+        (&mut self.bpred, harts_mut!(self).map(|h| &mut h.ctx).collect(), self.ports)
+    }
+
+    /// What each hardware thread is doing now (see [`HwThreadState`]).
+    pub fn hw_threads(&self) -> Vec<HwThreadState> {
+        harts!(self)
+            .enumerate()
+            .map(|(t, h)| {
+                let state = if h.done {
+                    HwThreadRun::Done
+                } else if h.ctx.waiting() && h.rob_len() == 0 {
+                    HwThreadRun::Waiting
+                } else if h.wp_active {
+                    HwThreadRun::WrongPath
+                } else if h.fetch_waiting_mispredict || h.fetch_block_on != NONE {
+                    HwThreadRun::Recovering
+                } else {
+                    HwThreadRun::Active
+                };
+                HwThreadState {
+                    core: self.core_id,
+                    thread: t as u32,
+                    tid: h.ctx.tid,
+                    pc: h.ctx.fe.pc(),
+                    state,
+                    insts: if self.smt { h.acc.insts } else { self.stats.insts },
+                    rob: h.rob_len() as u32,
+                    iq: h.iq_len as u32,
+                    lq: h.lq.len() as u32,
+                    sq: h.sq.len() as u32,
+                    store_buffer: h.store_buf.len() as u32,
+                    fetch_queue: h.fetch_q.len() as u32,
+                }
+            })
+            .collect()
+    }
+
     #[inline(always)]
-    fn entry(&self, id: u64) -> &Entry {
-        &self.rob[(id & self.mask) as usize]
+    fn slot<const S: bool>(&self, id: u64) -> usize {
+        (tid::<S>(id) << self.cap_shift) | (id & self.mask) as usize
     }
     #[inline(always)]
-    fn entry_mut(&mut self, id: u64) -> &mut Entry {
-        let m = self.mask;
-        &mut self.rob[(id & m) as usize]
+    fn entry<const S: bool>(&self, id: u64) -> &Entry {
+        &self.rob[self.slot::<S>(id)]
     }
     #[inline(always)]
-    fn in_rob(&self, id: u64) -> bool {
-        id >= self.head_id && id < self.next_id
+    fn entry_mut<const S: bool>(&mut self, id: u64) -> &mut Entry {
+        let s = self.slot::<S>(id);
+        &mut self.rob[s]
     }
+    #[inline(always)]
+    fn in_rob<const S: bool>(&self, id: u64) -> bool {
+        let h = &hr!(self, tid::<S>(id));
+        id >= h.head_id && id < h.next_id
+    }
+    /// Hardware threads, known to be 1 in the single-threaded build.
+    #[inline(always)]
+    fn nt<const S: bool>(&self) -> usize {
+        if S {
+            self.n
+        } else {
+            1
+        }
+    }
+
+    /// Reorder-buffer entries in use (all threads).
     #[inline]
     pub fn rob_len(&self) -> usize {
-        (self.next_id - self.head_id) as usize
+        const S: bool = true;
+        self.total::<S, _>(|h| h.rob_len())
+    }
+
+    /// `f` summed over the hardware threads.
+    #[inline(always)]
+    fn total<const S: bool, F: Fn(&Hart) -> usize>(&self, f: F) -> usize {
+        if !S {
+            f(&self.hart0)
+        } else {
+            f(&self.hart0) + self.more.iter().map(f).sum::<usize>()
+        }
+    }
+
+    /// Record id of a micro-op in the pipeline view, unique over threads
+    /// (the plain sequence number with one thread).
+    #[inline]
+    fn pv_id(&self, id: u64) -> u64 {
+        const S: bool = true;
+        (id & ID_MASK) * self.n as u64 + tid::<S>(id) as u64
     }
 
     #[inline]
-    fn set_ready(&mut self, id: u64) {
-        let s = (id & self.mask) as usize;
+    fn set_ready<const S: bool>(&mut self, id: u64) {
+        let s = self.slot::<S>(id);
         let w = &mut self.ready_bits[s >> 6];
         let bit = 1u64 << (s & 63);
         if *w & bit == 0 {
             *w |= bit;
             self.ready_count += 1;
+            if S {
+                hw!(self, tid::<S>(id)).ready_count += 1;
+            }
         }
     }
     #[inline]
-    fn clear_ready(&mut self, id: u64) {
-        let s = (id & self.mask) as usize;
+    fn clear_ready<const S: bool>(&mut self, id: u64) {
+        let s = self.slot::<S>(id);
         let w = &mut self.ready_bits[s >> 6];
         let bit = 1u64 << (s & 63);
         if *w & bit != 0 {
             *w &= !bit;
             self.ready_count -= 1;
+            if S {
+                hw!(self, tid::<S>(id)).ready_count -= 1;
+            }
         }
     }
 
-    /// Ready entries in age order (bounded by `max`).
-    fn ready_in_age_order(&self, out: &mut Vec<u64>, max: usize) {
-        out.clear();
-        if self.ready_count == 0 {
+    /// Append thread `t`'s ready entries in age order (at most `max`).
+    fn ready_in_age_order<const S: bool>(&self, t: usize, out: &mut Vec<u64>, max: usize) {
+        let h = &hr!(self, t);
+        // (One thread: the core's count is the thread's.)
+        let ready = if S { h.ready_count } else { self.ready_count };
+        if ready == 0 {
             return;
         }
-        let cap = self.rob.len();
-        let head = (self.head_id & self.mask) as usize;
-        let len = self.rob_len();
+        let cap = 1usize << self.cap_shift;
+        let base = t << self.cap_shift;
+        let head = (h.head_id & self.mask) as usize;
+        let len = h.rob_len();
         let mut found = 0;
         let mut off = 0usize;
-        while off < len && found < self.ready_count && out.len() < max {
-            let slot = (head + off) & (cap - 1);
+        while off < len && found < ready && found < max {
+            let slot = base + ((head + off) & (cap - 1));
             let word = self.ready_bits[slot >> 6] >> (slot & 63);
             if word == 0 {
                 // Skip to the next word boundary.
@@ -469,33 +827,76 @@ impl OooCore {
             if off >= len {
                 break;
             }
-            out.push(self.head_id + off as u64);
+            out.push(h.head_id + off as u64);
             found += 1;
             off += 1;
         }
     }
 
+    /// The store buffer cannot take another store of thread `t`.
+    #[inline]
+    fn store_buffer_full<const S: bool>(&self, t: usize) -> bool {
+        if S && self.shares.store_buffer != usize::MAX {
+            hr!(self, t).store_buf.len() >= self.shares.store_buffer
+        } else {
+            self.total::<S, _>(|h| h.store_buf.len()) >= self.cfg.store_buffer.max(1) as usize
+        }
+    }
+
     // ------------------------------------------------------------- commit
-    fn commit(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
-        let mut n = 0;
-        let mut slots = 0;
-        let mut sb_full = false;
-        while let Some(&(t, _)) = self.store_buf.front() {
-            if t <= now {
-                self.store_buf.pop_front();
-            } else {
-                break;
+    fn commit<const S: bool>(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
+        for t in 0..self.nt::<S>() {
+            let h = &mut hw!(self, t);
+            h.sb_full = false;
+            while let Some(&(t, _)) = h.store_buf.front() {
+                if t <= now {
+                    h.store_buf.pop_front();
+                } else {
+                    break;
+                }
             }
         }
-        while self.head_id < self.next_id {
-            let id = self.head_id;
+        let mut slots = 0;
+        let n = self.nt::<S>();
+        let committed = if n == 1 {
+            self.commit_thread::<S>(0, now, mem, &mut slots)
+        } else {
+            // The commit width goes to the threads in turn, starting with a
+            // different one every cycle something commits.
+            let start = self.commit_rr;
+            let mut c = 0;
+            for k in 0..n {
+                c += self.commit_thread::<S>((start + k) % n, now, mem, &mut slots);
+            }
+            if c > 0 {
+                self.commit_rr = (start + 1) % n;
+            }
+            c
+        };
+        if committed > 0 {
+            self.last_commit = now;
+        }
+        committed
+    }
+
+    /// Commit thread `t`'s oldest micro-ops in program order while commit
+    /// slots remain; returns how many committed.
+    fn commit_thread<const S: bool>(&mut self, t: usize, now: Cycle, mem: &mut MemSystem, slots: &mut usize) -> usize {
+        let width = self.cfg.commit_width as usize;
+        if *slots >= width {
+            return 0;
+        }
+        let mut n = 0;
+        let space = if S { hr!(self, t).ctx.addr_space } else { 0 };
+        while hr!(self, t).head_id < hr!(self, t).next_id {
+            let id = hr!(self, t).head_id;
             // A fused branch retires in the slot of the instruction before it.
-            let fused = self.entry(id).fused && n > 0;
-            if slots >= self.cfg.commit_width as usize && !fused {
+            let fused = self.entry::<S>(id).fused && n > 0;
+            if *slots >= width && !fused {
                 break;
             }
             let (issued, complete, is_store) = {
-                let e = self.entry(id);
+                let e = self.entry::<S>(id);
                 // An atomic performed its write at the head (see `issue`).
                 (e.issued, e.complete, e.uop.class == OpClass::Store)
             };
@@ -503,14 +904,16 @@ impl OooCore {
                 break;
             }
             if is_store {
-                if self.store_buf.len() >= self.cfg.store_buffer.max(1) as usize {
-                    sb_full = true;
+                if self.store_buffer_full::<S>(t) {
+                    hw!(self, t).sb_full = true;
                     self.stats.stalls.store_buffer_full += 1;
+                    if S {
+                        hw!(self, t).acc.stalls.store_buffer_full += 1;
+                    }
                     break;
                 }
-                let e = self.entry(id);
-                let m = e.uop.mem.unwrap_or(MemInfo { addr: 0, size: 8 });
-                let pc = e.uop.pc;
+                let e = self.entry::<S>(id);
+                let (mem_info, pc) = (e.uop.mem, e.uop.pc);
                 // The store buffer writes up to `store_drain_width` stores
                 // to the L1D per cycle, in program order.
                 let start = if self.sb_last >= now && self.sb_started < self.cfg.store_drain_width.max(1) {
@@ -521,22 +924,29 @@ impl OooCore {
                     self.sb_last = now.max(self.sb_last + 1);
                     self.sb_last
                 };
-                let done = match self.profile.as_mut() {
-                    Some(p) => {
-                        let (done, depth) = self.ports.store_depth(mem, m.addr, pc, start);
-                        p.entry(pc).or_default().miss(depth);
-                        done
-                    }
-                    None => self.ports.store(mem, m.addr, pc, start),
-                };
-                self.store_buf.push_back((done, m));
+                // A store without an address (trace input) takes its drain
+                // slot but writes nothing the model can place.
+                if let Some(m) = mem_info {
+                    let addr = m.addr.wrapping_add(space);
+                    let done = match self.profile.as_mut() {
+                        Some(p) => {
+                            let (done, depth) = self.ports.store_depth(mem, addr, pc, start);
+                            p.entry(pc).or_default().miss(depth);
+                            done
+                        }
+                        None => self.ports.store(mem, addr, pc, start),
+                    };
+                    hw!(self, t).store_buf.push_back((done, m));
+                }
             }
-            self.head_id += 1;
-            let e = &self.rob[(id & self.mask) as usize];
+            hw!(self, t).head_id += 1;
+            let s = self.slot::<S>(id);
+            let e = &self.rob[s];
             debug_assert!(!e.wp, "a wrong-path micro-op reached commit");
             let uop = e.uop;
+            let h = &mut hw!(self, t);
             if uop.is_load() {
-                self.lq.pop_front();
+                h.lq.pop_front();
                 if let Some(m) = uop.mem {
                     self.ld_index.remove(m, id);
                 }
@@ -548,20 +958,20 @@ impl OooCore {
                 }
             }
             if uop.branch.is_some() && uop.class.is_ctrl() {
-                self.bpred.commit(0, uop.pc);
+                self.bpred.commit(t, uop.pc);
             }
             if uop.is_store() {
                 self.stats.stores += 1;
-                self.sq.pop_front();
+                h.sq.pop_front();
                 if let Some(m) = uop.mem {
                     self.st_index.remove(m, id);
                 }
             }
-            self.int_inflight -= e.int_dsts as u32;
-            self.fp_inflight -= e.fp_dsts as u32;
-            self.vec_inflight -= e.vec_dsts as u32;
+            h.int_inflight -= e.int_dsts as u32;
+            h.fp_inflight -= e.fp_dsts as u32;
+            h.vec_inflight -= e.vec_dsts as u32;
             if uop.serialize {
-                self.serialize_inflight -= 1;
+                h.serialize_inflight -= 1;
             }
             self.stats.uops += 1;
             if e.fused {
@@ -569,6 +979,11 @@ impl OooCore {
             }
             if uop.last_uop {
                 self.stats.insts += 1;
+            }
+            if S {
+                h.acc.uops += 1;
+                h.acc.fused_retired += e.fused as u64;
+                h.acc.insts += uop.last_uop as u64;
             }
             self.op_mix[uop.class.idx()] += 1;
             if let Some(p) = self.profile.as_mut() {
@@ -586,33 +1001,33 @@ impl OooCore {
                 }
             }
             if self.pipeview.enabled() {
-                let e = &self.rob[(id & self.mask) as usize];
+                let e = &self.rob[s];
                 let mut st = e.stages;
                 st[5] = now;
                 // A mispredicted branch redirects fetch when it completes.
                 let (mp, ml) = (e.mispredicted.then_some(st[4]), e.mem_lat);
-                self.pipeview.push(id, self.thread.tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
+                let (pid, tid) = (self.pv_id(id), hr!(self, t).ctx.tid);
+                self.pipeview.push(pid, tid, uop.seq, uop.pc, uop.uop_idx, uop.class, st, false, mp, ml);
             }
             n += 1;
             if !fused {
-                slots += 1;
+                *slots += 1;
             }
         }
-        if n > 0 {
-            self.last_commit = now;
-        } else if self.head_id < self.next_id {
-            self.profile_head_stall(sb_full, 1);
+        if n == 0 && hr!(self, t).head_id < hr!(self, t).next_id {
+            let sb_full = hr!(self, t).sb_full;
+            self.profile_head_stall::<S>(t, sb_full, 1);
         }
-        (n, sb_full)
+        n
     }
 
-    /// Charge `k` cycles in which nothing committed to the PC at the head of
-    /// the window, by cause (per-PC profile).
-    fn profile_head_stall(&mut self, sb_full: bool, k: u64) {
+    /// Charge `k` cycles in which thread `t` committed nothing to the PC at
+    /// the head of its window, by cause (per-PC profile).
+    fn profile_head_stall<const S: bool>(&mut self, t: usize, sb_full: bool, k: u64) {
         if self.profile.is_none() {
             return;
         }
-        let e = &self.rob[(self.head_id & self.mask) as usize];
+        let e = self.entry::<S>(hr!(self, t).head_id);
         let cause = if sb_full {
             4
         } else if e.uop.is_load() && e.issued && e.fwd_from == NONE {
@@ -630,16 +1045,16 @@ impl OooCore {
 
     // -------------------------------------------------------------- issue
     /// Wake the consumers of `id`, which completes at `complete`.
-    fn wake_consumers(&mut self, id: u64, complete: Cycle) {
+    fn wake_consumers<const S: bool>(&mut self, id: u64, complete: Cycle) {
         let (ws, n) = {
-            let e = self.entry(id);
+            let e = self.entry::<S>(id);
             (e.waiters, e.nwait as usize)
         };
         let wake = |me: &mut Self, w: u64| {
-            if !me.in_rob(w) {
+            if !me.in_rob::<S>(w) {
                 return;
             }
-            let c = me.entry_mut(w);
+            let c = me.entry_mut::<S>(w);
             c.pending -= 1;
             c.ready_at = c.ready_at.max(complete);
             if c.pending == 0 {
@@ -663,55 +1078,64 @@ impl OooCore {
         }
     }
 
-    fn issue(&mut self, now: Cycle, mem: &mut MemSystem, scratch: &mut Vec<u64>) -> usize {
+    fn issue<const S: bool>(&mut self, now: Cycle, mem: &mut MemSystem, scratch: &mut Vec<u64>) -> usize {
         while let Some(&Reverse((t, id))) = self.wake_heap.peek() {
             if t > now {
                 break;
             }
             self.wake_heap.pop();
-            if self.in_rob(id) && !self.entry(id).issued {
-                self.set_ready(id);
+            if self.in_rob::<S>(id) && !self.entry::<S>(id).issued {
+                self.set_ready::<S>(id);
             }
         }
         if self.ready_count == 0 {
             return 0;
         }
         let width = self.cfg.issue_width as usize;
-        // Examine at most a bounded number of ready candidates per cycle
-        // (select logic scans oldest-first).
-        // Select examines every ready entry (oldest first) up to the IQ size.
-        self.ready_in_age_order(scratch, self.cfg.iq_size as usize + width);
+        // Select examines every ready entry (oldest first) up to the IQ
+        // size, over all threads.
+        let max = self.cfg.iq_size as usize + width;
+        scratch.clear();
+        for t in 0..self.nt::<S>() {
+            self.ready_in_age_order::<S>(t, scratch, max);
+        }
+        if S {
+            scratch.sort_unstable_by_key(|&id| self.ages[self.slot::<S>(id)]);
+        }
         let mut issued = 0;
-        let mut violation: Option<(u64, Cycle)> = None;
+        // The oldest memory-order violation of each thread.
+        let mut violation: [Option<(u64, Cycle)>; 8] = [None; 8];
         for &id in scratch.iter() {
             if issued >= width {
                 break;
             }
+            let t = tid::<S>(id);
             let (class, serialize, is_load) = {
-                let e = self.entry(id);
+                let e = self.entry::<S>(id);
                 (e.uop.class, e.uop.serialize, e.uop.is_load())
             };
-            if (serialize || class == OpClass::Atomic) && id != self.head_id {
+            if (serialize || class == OpClass::Atomic) && id != hr!(self, t).head_id {
                 continue;
             }
-            // An atomic performs at the head once every older store has left
-            // the store buffer (a locked RMW / AMO is a full barrier for
-            // stores on x86-TSO and in common RISC-V implementations).
-            if class == OpClass::Atomic && self.store_buf.iter().any(|&(t, _)| t > now) {
+            // An atomic performs at the head once every older store of its
+            // thread has left the store buffer (a locked RMW / AMO is a full
+            // barrier for stores on x86-TSO and in common RISC-V
+            // implementations).
+            if class == OpClass::Atomic && hr!(self, t).store_buf.iter().any(|&(t, _)| t > now) {
                 continue;
             }
             let mut fwd = NONE;
             let mut sb_fwd = false;
             if is_load && class != OpClass::Atomic {
-                match self.disambiguate(id) {
+                match self.disambiguate::<S>(id) {
                     Some(f) => fwd = f,
                     None => continue,
                 }
                 // No older store in the window: committed stores still in the
                 // store buffer forward their data, or block a partially
                 // overlapping load until they have written the L1D.
-                if fwd == NONE && !self.store_buf.is_empty() {
-                    match self.store_buffer_lookup(id, now) {
+                if fwd == NONE && !hr!(self, t).store_buf.is_empty() {
+                    match self.store_buffer_lookup::<S>(id, now) {
                         Some(true) => sb_fwd = true,
                         Some(false) => continue,
                         None => {}
@@ -719,21 +1143,35 @@ impl OooCore {
                 }
             }
             let Some(lat) = self.fus.try_issue(class, now) else { continue };
-            let uop = self.entry(id).uop;
+            let uop = self.entry::<S>(id).uop;
+            let space = if S { hr!(self, t).ctx.addr_space } else { 0 };
+            let mut note_violation = |v: Option<u64>| {
+                if let Some(v) = v {
+                    let slot = &mut violation[tid::<S>(v)];
+                    if slot.map(|(vid, _)| v < vid).unwrap_or(true) {
+                        *slot = Some((v, now + lat as u64));
+                    }
+                }
+            };
             let complete = match class {
+                // Trace input without addresses: an L1 hit, as in the
+                // in-order core.
+                OpClass::Load | OpClass::Atomic if uop.mem.is_none() => {
+                    now + lat as u64 + self.ports.l1d_latency as u64
+                }
                 OpClass::Load => {
-                    let m = uop.mem.unwrap();
+                    let m = uop.mem.expect("address checked above");
                     if fwd != NONE {
                         // Forwarding from the store queue takes about as long as
                         // an L1 hit, and cannot finish before the store data
                         // exists.
-                        let sc = self.entry(fwd).complete;
+                        let sc = self.entry::<S>(fwd).complete;
                         (now + lat as u64 + self.cfg.store_forward_latency as u64).max(sc + 1)
                     } else if sb_fwd {
                         now + lat as u64 + self.cfg.store_forward_latency as u64
                     } else {
-                        let (t, depth) = self.load_depth(mem, m.addr, uop.pc, now + lat as u64);
-                        let e = self.entry_mut(id);
+                        let (t, depth) = self.load_depth(mem, m.addr.wrapping_add(space), uop.pc, now + lat as u64);
+                        let e = self.entry_mut::<S>(id);
                         e.mem_depth = depth;
                         if e.wp {
                             self.count_wrong_path_load(depth);
@@ -744,27 +1182,25 @@ impl OooCore {
                 OpClass::Atomic => {
                     // An AMO also writes memory: younger loads that bypassed
                     // it are memory-order violations.
-                    if let Some(v) = self.check_violation(id) {
-                        if violation.map(|(vid, _)| v < vid).unwrap_or(true) {
-                            violation = Some((v, now + lat as u64));
-                        }
-                    }
-                    let m = uop.mem.unwrap();
-                    let (data, depth) = self.load_depth_x(mem, m.addr, uop.pc, now + lat as u64, true);
-                    self.entry_mut(id).mem_depth = depth;
+                    note_violation(self.check_violation::<S>(id));
+                    let m = uop.mem.expect("address checked above");
+                    let addr = m.addr.wrapping_add(space);
+                    let (data, depth) = self.load_depth_x(mem, addr, uop.pc, now + lat as u64, true);
+                    self.entry_mut::<S>(id).mem_depth = depth;
                     // The write hits the line just obtained and completes the
                     // read-modify-write in the cache, not via the store buffer.
-                    self.ports.store(mem, m.addr, uop.pc, data);
+                    self.ports.store(mem, addr, uop.pc, data);
                     data + 1
                 }
                 OpClass::Prefetch => {
                     // A software prefetch starts the line fill; nothing waits for it.
                     if let Some(m) = uop.mem {
-                        if self.entry(id).wp {
-                            let (_, depth) = self.load_depth(mem, m.addr, uop.pc, now + lat as u64);
+                        let addr = m.addr.wrapping_add(space);
+                        if self.entry::<S>(id).wp {
+                            let (_, depth) = self.load_depth(mem, addr, uop.pc, now + lat as u64);
                             self.count_wrong_path_load(depth);
                         } else {
-                            self.ports.load(mem, m.addr, uop.pc, now + lat as u64);
+                            self.ports.load(mem, addr, uop.pc, now + lat as u64);
                         }
                     }
                     now + lat as u64
@@ -772,20 +1208,16 @@ impl OooCore {
                 OpClass::Store => {
                     // Address now known: detect younger loads that already
                     // executed with stale data.
-                    if let Some(v) = self.check_violation(id) {
-                        if violation.map(|(vid, _)| v < vid).unwrap_or(true) {
-                            violation = Some((v, now + lat as u64));
-                        }
-                    }
+                    note_violation(self.check_violation::<S>(id));
                     now + lat as u64
                 }
                 _ => now + lat as u64,
             };
-            let head = self.head_id;
-            if self.entry(id).wp {
+            let head = hr!(self, t).head_id;
+            if self.entry::<S>(id).wp {
                 self.stats.wrong_path.executed += 1;
             }
-            let e = self.entry_mut(id);
+            let e = self.entry_mut::<S>(id);
             e.issued = true;
             e.complete = complete;
             e.stages[3] = now;
@@ -799,18 +1231,24 @@ impl OooCore {
                     self.ld_index.add(m, id);
                 }
             }
+            let h = &mut hw!(self, t);
             if uop.is_store() {
-                self.unissued_stores -= 1;
+                h.unissued_stores -= 1;
             }
-            self.clear_ready(id);
+            h.iq_len -= 1;
+            self.clear_ready::<S>(id);
             self.completions.push(Reverse(complete));
-            self.wake_consumers(id, complete);
+            self.wake_consumers::<S>(id, complete);
             issued += 1;
         }
-        self.iq_len -= issued;
-        if let Some((load_id, when)) = violation {
-            self.squash_from(load_id, when + self.cfg.mispredict_penalty as u64);
-            self.stats.stalls.memory_order_violations += 1;
+        for v in violation.iter().take(self.nt::<S>()) {
+            if let Some((load_id, when)) = *v {
+                self.squash_from::<S>(load_id, when + self.cfg.mispredict_penalty as u64);
+                self.stats.stalls.memory_order_violations += 1;
+                if S {
+                    hw!(self, tid::<S>(load_id)).acc.stalls.memory_order_violations += 1;
+                }
+            }
         }
         issued
     }
@@ -850,22 +1288,25 @@ impl OooCore {
     }
 
     /// Decide whether a load may issue. `Some(store)` forwards from that
-    /// store, `Some(NONE)` reads the cache, `None` must wait.
-    fn disambiguate(&self, load_id: u64) -> Option<u64> {
-        let le = self.entry(load_id);
-        let lm = le.uop.mem.unwrap();
-        if self.unissued_stores > 0 {
+    /// store, `Some(NONE)` reads the cache, `None` must wait. Only the
+    /// load's own thread's stores are considered.
+    fn disambiguate<const S: bool>(&self, load_id: u64) -> Option<u64> {
+        let le = self.entry::<S>(load_id);
+        // Without an address (trace input) nothing orders the load.
+        let Some(lm) = le.uop.mem else { return Some(NONE) };
+        let h = &hr!(self, tid::<S>(load_id));
+        if h.unissued_stores > 0 {
             match self.cfg.mem_dep {
                 MemDepPolicy::Conservative => {
-                    if self.sq.iter().take_while(|&&s| s < load_id).any(|&s| !self.entry(s).issued) {
+                    if h.sq.iter().take_while(|&&s| s < load_id).any(|&s| !self.entry::<S>(s).issued) {
                         return None;
                     }
                 }
                 MemDepPolicy::StoreSets => {
                     let lset = self.store_sets.set_of(le.uop.pc);
                     if lset != 0
-                        && self.sq.iter().take_while(|&&s| s < load_id).any(|&s| {
-                            let e = self.entry(s);
+                        && h.sq.iter().take_while(|&&s| s < load_id).any(|&s| {
+                            let e = self.entry::<S>(s);
                             !e.issued && self.store_sets.set_of(e.uop.pc) == lset
                         })
                     {
@@ -878,8 +1319,9 @@ impl OooCore {
         // Youngest older store whose bytes overlap the load.
         let mut youngest = NONE;
         self.st_index.for_each(lm, |sid| {
-            if sid < load_id && self.in_rob(sid) && (youngest == NONE || sid > youngest) {
-                let sm = self.entry(sid).uop.mem.unwrap();
+            if same::<S>(sid, load_id) && sid < load_id && self.in_rob::<S>(sid) && (youngest == NONE || sid > youngest)
+            {
+                let sm = self.entry::<S>(sid).uop.mem.unwrap();
                 if overlaps(sm.addr, sm.size, lm.addr, lm.size) {
                     youngest = sid;
                 }
@@ -888,7 +1330,7 @@ impl OooCore {
         if youngest == NONE {
             return Some(NONE);
         }
-        let s = self.entry(youngest);
+        let s = self.entry::<S>(youngest);
         if !s.issued {
             return match self.cfg.mem_dep {
                 MemDepPolicy::Oracle | MemDepPolicy::Conservative => None,
@@ -905,37 +1347,38 @@ impl OooCore {
         }
     }
 
-    /// Youngest committed store still in the store buffer that overlaps the
-    /// load: `Some(true)` if it covers the load (forward), `Some(false)` if it
-    /// overlaps only partially (wait until it has written the L1D), `None`
-    /// if there is none.
-    fn store_buffer_lookup(&self, load_id: u64, now: Cycle) -> Option<bool> {
-        let lm = self.entry(load_id).uop.mem.unwrap();
-        self.store_buf
+    /// Youngest committed store of the load's thread still in the store
+    /// buffer that overlaps the load: `Some(true)` if it covers the load
+    /// (forward), `Some(false)` if it overlaps only partially (wait until it
+    /// has written the L1D), `None` if there is none.
+    fn store_buffer_lookup<const S: bool>(&self, load_id: u64, now: Cycle) -> Option<bool> {
+        let lm = self.entry::<S>(load_id).uop.mem?;
+        hr!(self, tid::<S>(load_id))
+            .store_buf
             .iter()
             .rev()
             .find(|&&(t, sm)| t > now && overlaps(sm.addr, sm.size, lm.addr, lm.size))
             .map(|&(_, sm)| covers(sm.addr, sm.size, lm.addr, lm.size))
     }
 
-    /// A store just resolved its address: find the oldest younger load that
-    /// already executed without seeing it.
-    fn check_violation(&mut self, store_id: u64) -> Option<u64> {
+    /// A store just resolved its address: find the oldest younger load of
+    /// its thread that already executed without seeing it.
+    fn check_violation<const S: bool>(&mut self, store_id: u64) -> Option<u64> {
         if self.cfg.mem_dep != MemDepPolicy::StoreSets {
             return None;
         }
-        let s = self.entry(store_id);
+        let s = self.entry::<S>(store_id);
         // The wrong path is squashed anyway: its stores and loads neither
         // cause violations nor train the store sets.
         if s.wp {
             return None;
         }
-        let sm = s.uop.mem.unwrap();
+        let sm = s.uop.mem?;
         let spc = s.uop.pc;
         let mut oldest = NONE;
         self.ld_index.for_each(sm, |lid| {
-            if lid > store_id && lid < oldest && self.in_rob(lid) {
-                let l = self.entry(lid);
+            if lid > store_id && lid < oldest && same::<S>(lid, store_id) && self.in_rob::<S>(lid) {
+                let l = self.entry::<S>(lid);
                 let lm = l.uop.mem.unwrap();
                 if l.issued
                     && !l.wp
@@ -949,68 +1392,77 @@ impl OooCore {
         if oldest == NONE {
             return None;
         }
-        let lpc = self.entry(oldest).uop.pc;
+        let lpc = self.entry::<S>(oldest).uop.pc;
         self.store_sets.train(lpc, spc);
         Some(oldest)
     }
 
-    /// Squash `from_id` and everything younger; re-fetch them at `resume`.
-    /// A wrong path in flight is dropped (not re-fetched) and the frontend
-    /// and predictor state restored first.
-    fn squash_from(&mut self, from_id: u64, resume: Cycle) {
-        let had_wp = self.wp_active;
+    /// Squash `from_id` and everything younger of its thread; re-fetch them
+    /// at `resume`. A wrong path in flight is dropped (not re-fetched) and
+    /// the frontend and predictor state restored first.
+    fn squash_from<const S: bool>(&mut self, from_id: u64, resume: Cycle) {
+        let t = tid::<S>(from_id);
+        let had_wp = hr!(self, t).wp_active;
         if had_wp {
-            self.leave_wrong_path();
+            self.leave_wrong_path::<S>(t);
         }
-        if self.in_rob(from_id) {
-            self.last_badspec_pc = self.entry(from_id).uop.pc;
+        if self.in_rob::<S>(from_id) {
+            hw!(self, t).last_badspec_pc = self.entry::<S>(from_id).uop.pc;
         }
-        self.flush(from_id, resume, true);
+        self.flush::<S>(t, from_id, resume, true);
         if had_wp {
             // A wrong-path I-cache stall does not delay the correct path.
-            self.fetch_stall_until = resume;
-            self.pending_line = (u64::MAX, 0);
+            let h = &mut hw!(self, t);
+            h.fetch_stall_until = resume;
+            h.pending_line = (u64::MAX, 0);
         }
     }
 
-    /// The mispredicted branch whose wrong path is being fetched resolved
-    /// at `at`: squash the wrong path, restore the frontend and predictor,
-    /// and resume fetch on the correct path a redirect penalty later.
+    /// The mispredicted branch whose wrong path thread `t` is fetching
+    /// resolved at `at`: squash the wrong path, restore the frontend and
+    /// predictor, and resume fetch on the correct path a redirect penalty
+    /// later.
     #[cold]
     #[inline(never)]
-    fn squash_wrong_path(&mut self, at: Cycle) {
-        let from = self.wp_branch + 1;
-        self.leave_wrong_path();
+    fn squash_wrong_path<const S: bool>(&mut self, t: usize, at: Cycle) {
+        let from = hr!(self, t).wp_branch + 1;
+        self.leave_wrong_path::<S>(t);
         let resume = at + self.cfg.mispredict_penalty as u64;
-        self.flush(from, resume, false);
-        self.fetch_stall_until = resume;
-        self.pending_line = (u64::MAX, 0);
+        self.flush::<S>(t, from, resume, false);
+        let h = &mut hw!(self, t);
+        h.fetch_stall_until = resume;
+        h.pending_line = (u64::MAX, 0);
     }
 
-    fn leave_wrong_path(&mut self) {
-        self.thread.end_wrong_path();
-        self.bpred.restore();
-        self.wp_active = false;
-        self.wp_branch = NONE;
+    fn leave_wrong_path<const S: bool>(&mut self, t: usize) {
+        let h = &mut hw!(self, t);
+        h.ctx.end_wrong_path();
+        h.wp_active = false;
+        h.wp_branch = NONE;
+        self.bpred.restore(t);
     }
 
-    /// Remove `from_id` and every younger micro-op from the window and the
-    /// fetch queue; with `replay`, the correct-path ones are re-fetched at
-    /// `resume` (wrong-path ones never are).
-    fn flush(&mut self, from_id: u64, resume: Cycle, replay_uops: bool) {
-        let mut replay: Vec<MicroOp> = Vec::with_capacity((self.next_id - from_id) as usize + self.fetch_q.len());
+    /// Remove `from_id` and every younger micro-op of thread `t` from the
+    /// window and its fetch queue; with `replay`, the correct-path ones are
+    /// re-fetched at `resume` (wrong-path ones never are). The other
+    /// threads keep every micro-op.
+    fn flush<const S: bool>(&mut self, t: usize, from_id: u64, resume: Cycle, replay_uops: bool) {
+        let next_id = hr!(self, t).next_id;
+        let mut replay: Vec<MicroOp> = Vec::with_capacity((next_id - from_id) as usize + hr!(self, t).fetch_q.len());
         let mut flags: Vec<bool> = Vec::with_capacity(replay.capacity());
-        let n = self.next_id - from_id;
+        let n = next_id - from_id;
         // Rename slots of the squashed micro-ops (a fused branch used none).
         let mut slots = n;
         let mut correct = 0;
-        for id in from_id..self.next_id {
-            let e = self.rob[(id & self.mask) as usize].clone();
+        let tid = hr!(self, t).ctx.tid;
+        for id in from_id..next_id {
+            let e = self.entry::<S>(id).clone();
+            let h = &mut hw!(self, t);
             if let Some(m) = e.uop.mem {
                 if e.uop.is_store() {
                     self.st_index.remove(m, id);
                     if !e.issued {
-                        self.unissued_stores -= 1;
+                        h.unissued_stores -= 1;
                     }
                 }
                 if e.uop.is_load() && e.issued {
@@ -1018,15 +1470,15 @@ impl OooCore {
                 }
             }
             if !e.issued {
-                self.iq_len -= 1;
+                h.iq_len -= 1;
             }
-            self.clear_ready(id);
-            self.int_inflight -= e.int_dsts as u32;
-            self.fp_inflight -= e.fp_dsts as u32;
-            self.vec_inflight -= e.vec_dsts as u32;
+            h.int_inflight -= e.int_dsts as u32;
+            h.fp_inflight -= e.fp_dsts as u32;
+            h.vec_inflight -= e.vec_dsts as u32;
             if e.uop.serialize {
-                self.serialize_inflight -= 1;
+                h.serialize_inflight -= 1;
             }
+            self.clear_ready::<S>(id);
             if self.pipeview.enabled() {
                 // The flush happens when the violation is detected; fetch
                 // resumes a mispredict penalty later. Stages the micro-op
@@ -1036,18 +1488,8 @@ impl OooCore {
                 st[0] = e.stages[0];
                 st[5] = flush;
                 let mp = e.mispredicted.then_some(st[4]);
-                self.pipeview.push(
-                    id,
-                    self.thread.tid,
-                    e.uop.seq,
-                    e.uop.pc,
-                    e.uop.uop_idx,
-                    e.uop.class,
-                    st,
-                    true,
-                    mp,
-                    e.mem_lat,
-                );
+                let pid = self.pv_id(id);
+                self.pipeview.push(pid, tid, e.uop.seq, e.uop.pc, e.uop.uop_idx, e.uop.class, st, true, mp, e.mem_lat);
             }
             if e.fused {
                 slots -= 1;
@@ -1060,7 +1502,8 @@ impl OooCore {
                 }
             }
         }
-        for f in self.fetch_q.drain(..) {
+        let h = &mut hw!(self, t);
+        for f in h.fetch_q.drain(..) {
             if replay_uops && !f.wp {
                 replay.push(f.uop);
                 flags.push(f.mispredicted);
@@ -1069,22 +1512,29 @@ impl OooCore {
         // Replayed uops keep their original prediction outcome: the predictor
         // already saw them and must not be trained (or the RAS updated) twice.
         if replay_uops {
-            let mut rf: std::collections::VecDeque<bool> = flags.into();
-            rf.append(&mut self.replay_flags);
-            self.replay_flags = rf;
+            let mut rf: VecDeque<bool> = flags.into();
+            rf.append(&mut h.replay_flags);
+            h.replay_flags = rf;
         }
         self.stats.squashed_uops += correct;
         self.stats.topdown.retiring = self.stats.topdown.retiring.saturating_sub(slots);
         self.stats.topdown.bad_speculation += slots;
+        if S {
+            let a = &mut h.acc;
+            a.squashed += correct;
+            a.topdown.retiring = a.topdown.retiring.saturating_sub(slots);
+            a.topdown.bad_speculation += slots;
+        }
         let heap = std::mem::take(&mut self.wake_heap);
-        self.wake_heap = heap.into_iter().filter(|r| r.0 .1 < from_id).collect();
-        self.wait_overflow.retain(|&(p, c)| p < from_id && c < from_id);
-        self.lq.retain(|&id| id < from_id);
-        self.sq.retain(|&id| id < from_id);
-        self.next_id = from_id;
-        self.rat.fill(NONE);
-        for id in self.head_id..self.next_id {
-            let e = &mut self.rob[(id & self.mask) as usize];
+        self.wake_heap = heap.into_iter().filter(|r| !same::<S>(r.0 .1, from_id) || r.0 .1 < from_id).collect();
+        self.wait_overflow.retain(|&(p, c)| !same::<S>(p, from_id) || (p < from_id && c < from_id));
+        h.lq.retain(|&id| id < from_id);
+        h.sq.retain(|&id| id < from_id);
+        h.next_id = from_id;
+        h.rat.fill(NONE);
+        let (head, cap_shift, mask) = (h.head_id, self.cap_shift, self.mask);
+        for id in head..from_id {
+            let e = &mut self.rob[(t << cap_shift) | (id & mask) as usize];
             let mut k = 0;
             for j in 0..e.nwait as usize {
                 if e.waiters[j] < from_id {
@@ -1095,72 +1545,130 @@ impl OooCore {
             e.nwait = k as u8;
             for d in e.uop.dsts {
                 if d != REG_NONE {
-                    self.rat[d as usize] = id;
+                    hw!(self, t).rat[d as usize] = id;
                 }
             }
         }
-        if self.fetch_block_on != NONE && self.fetch_block_on >= from_id {
-            self.fetch_block_on = NONE;
+        let h = &mut hw!(self, t);
+        if h.fetch_block_on != NONE && h.fetch_block_on >= from_id {
+            h.fetch_block_on = NONE;
         }
-        self.fetch_waiting_mispredict = false;
+        h.fetch_waiting_mispredict = false;
         if replay_uops {
-            self.thread.replay(replay.into_iter());
+            h.ctx.replay(replay.into_iter());
         }
-        self.fetch_stall_until = self.fetch_stall_until.max(resume);
-        self.badspec_until = self.badspec_until.max(resume + self.cfg.frontend_latency as u64);
-        self.last_line = u64::MAX;
-        self.pending_line = (u64::MAX, 0);
+        h.fetch_stall_until = h.fetch_stall_until.max(resume);
+        h.badspec_until = h.badspec_until.max(resume + self.cfg.frontend_latency as u64);
+        h.last_line = u64::MAX;
+        h.pending_line = (u64::MAX, 0);
     }
 
     // ------------------------------------------------------------- rename
-    /// Returns (rename slots used, blocked by a backend resource).
-    fn rename(&mut self, now: Cycle) -> (usize, bool) {
-        let mut n = 0;
-        let mut backend_block = false;
+    /// Rename and dispatch up to the rename width over all threads;
+    /// returns the rename slots used.
+    fn rename<const S: bool>(&mut self, now: Cycle) -> usize {
+        let n = self.nt::<S>();
+        let mut used = 0;
+        if n == 1 {
+            hw!(self, 0).renamed = 0;
+            hw!(self, 0).backend_block = false;
+            self.rename_thread::<S>(0, now, &mut used);
+            return used;
+        }
+        for h in harts_mut!(self) {
+            h.renamed = 0;
+            h.backend_block = false;
+        }
+        // Each thread renames in program order until it blocks; the width
+        // left goes to the next, starting with a different thread every
+        // cycle something is renamed.
+        let start = self.rename_rr;
+        for k in 0..n {
+            if used >= self.cfg.rename_width as usize {
+                break;
+            }
+            self.rename_thread::<S>((start + k) % n, now, &mut used);
+        }
+        if used > 0 {
+            self.rename_rr = (start + 1) % n;
+        }
+        used
+    }
+
+    /// Thread `t` is blocked at rename by structure `code` (see `last_stall`).
+    #[inline]
+    fn rename_stall<const S: bool>(&mut self, t: usize, code: u8) {
+        bump_stall(&mut self.stats.stalls, code, 1);
+        let h = &mut hw!(self, t);
+        if S {
+            bump_stall(&mut h.acc.stalls, code, 1);
+        }
+        h.last_stall = code;
+        h.backend_block = true;
+    }
+
+    /// Rename thread `t`'s micro-ops while `used` is below the rename width.
+    fn rename_thread<const S: bool>(&mut self, t: usize, now: Cycle, used: &mut usize) {
         // The next micro-op is a branch fused with the one just renamed.
         let mut fuse_next = false;
-        while n < self.cfg.rename_width as usize || fuse_next {
-            let Some(f) = self.fetch_q.front() else { break };
+        let width = self.cfg.rename_width as usize;
+        let sh = self.shares;
+        while *used < width || fuse_next {
+            let h = &hr!(self, t);
+            let Some(f) = h.fetch_q.front() else { break };
             if f.ready > now {
                 break;
             }
             let u = f.uop;
-            let st = &mut self.stats.stalls;
-            let rob_len = (self.next_id - self.head_id) as usize;
-            // Serializing ops wait for an empty window; fences also wait for
-            // the store buffer to drain.
-            let fence_wait = u.class == OpClass::Fence && !self.store_buf.is_empty();
-            if self.serialize_inflight > 0 || (u.serialize && rob_len > 0) || fence_wait {
-                st.serialize += 1;
-                self.last_stall = 1;
-                backend_block = true;
+            let rob_len = h.rob_len();
+            // Serializing ops wait for their thread's window to empty;
+            // fences also wait for its store buffer to drain.
+            let fence_wait = u.class == OpClass::Fence && !h.store_buf.is_empty();
+            if h.serialize_inflight > 0 || (u.serialize && rob_len > 0) || fence_wait {
+                self.rename_stall::<S>(t, 1);
                 break;
             }
-            if rob_len >= self.cfg.rob_size as usize {
-                st.rob_full += 1;
-                self.last_stall = 2;
-                backend_block = true;
+            let rob_full = if S && sh.rob != usize::MAX {
+                rob_len >= sh.rob
+            } else {
+                self.total::<S, _>(|h| h.rob_len()) >= self.cfg.rob_size as usize
+            };
+            if rob_full {
+                self.rename_stall::<S>(t, 2);
                 break;
             }
-            if self.iq_len >= self.cfg.iq_size as usize {
-                st.iq_full += 1;
-                self.last_stall = 3;
-                backend_block = true;
+            let iq_full = if S && sh.iq != usize::MAX {
+                h.iq_len >= sh.iq
+            } else {
+                self.total::<S, _>(|h| h.iq_len) >= self.cfg.iq_size as usize
+            };
+            if iq_full {
+                self.rename_stall::<S>(t, 3);
                 break;
             }
-            if u.is_load() && self.lq.len() >= self.cfg.lq_size as usize {
-                st.lq_full += 1;
-                self.last_stall = 4;
-                backend_block = true;
-                break;
+            if u.is_load() {
+                let lq_full = if S && sh.lq != usize::MAX {
+                    h.lq.len() >= sh.lq
+                } else {
+                    self.total::<S, _>(|h| h.lq.len()) >= self.cfg.lq_size as usize
+                };
+                if lq_full {
+                    self.rename_stall::<S>(t, 4);
+                    break;
+                }
             }
             // Committed ("senior") stores keep their SQ entry until they drain
             // from the store buffer.
-            if u.is_store() && self.sq.len() + self.store_buf.len() >= self.cfg.sq_size as usize {
-                st.sq_full += 1;
-                self.last_stall = 5;
-                backend_block = true;
-                break;
+            if u.is_store() {
+                let sq_full = if S && sh.sq != usize::MAX {
+                    h.sq.len() + h.store_buf.len() >= sh.sq
+                } else {
+                    self.total::<S, _>(|h| h.sq.len() + h.store_buf.len()) >= self.cfg.sq_size as usize
+                };
+                if sq_full {
+                    self.rename_stall::<S>(t, 5);
+                    break;
+                }
             }
             let (mut ni, mut nf, mut nv) = (0u8, 0u8, 0u8);
             let mut flags_only = false;
@@ -1180,27 +1688,32 @@ impl OooCore {
             if flags_only && ni == 0 {
                 ni = 1;
             }
-            if self.int_inflight + ni as u32 > self.int_free {
-                st.int_regs_full += 1;
-                self.last_stall = 6;
-                backend_block = true;
+            let ((int_used, fp_used, vec_used), (int_cap, fp_cap, vec_cap)) = if S && sh.int_regs != u32::MAX {
+                ((h.int_inflight, h.fp_inflight, h.vec_inflight), (sh.int_regs, sh.fp_regs, sh.vec_regs))
+            } else if S {
+                let used = harts!(self)
+                    .fold((0, 0, 0), |a, h| (a.0 + h.int_inflight, a.1 + h.fp_inflight, a.2 + h.vec_inflight));
+                (used, (self.int_free, self.fp_free, self.vec_free))
+            } else {
+                ((h.int_inflight, h.fp_inflight, h.vec_inflight), (self.int_free, self.fp_free, self.vec_free))
+            };
+            if int_used + ni as u32 > int_cap {
+                self.rename_stall::<S>(t, 6);
                 break;
             }
-            if self.fp_inflight + nf as u32 > self.fp_free {
-                st.fp_regs_full += 1;
-                self.last_stall = 7;
-                backend_block = true;
+            if fp_used + nf as u32 > fp_cap {
+                self.rename_stall::<S>(t, 7);
                 break;
             }
-            if self.vec_inflight + nv as u32 > self.vec_free {
-                st.vec_regs_full += 1;
-                self.last_stall = 8;
-                backend_block = true;
+            if vec_used + nv as u32 > vec_cap {
+                self.rename_stall::<S>(t, 8);
                 break;
             }
-            let f = self.fetch_q.pop_front().unwrap();
-            let id = self.next_id;
-            self.next_id += 1;
+            let h = &mut hw!(self, t);
+            let f = h.fetch_q.pop_front().unwrap();
+            let id = h.next_id;
+            h.next_id += 1;
+            let head = h.head_id;
             // Link to producers.
             let mut pending = 0u8;
             let mut ready_at: Cycle = 0;
@@ -1209,12 +1722,12 @@ impl OooCore {
                 if *r == REG_NONE {
                     continue;
                 }
-                let p = self.rat[*r as usize];
-                if p == NONE || p < self.head_id || seen[..k].contains(&p) {
+                let p = hr!(self, t).rat[*r as usize];
+                if p == NONE || p < head || seen[..k].contains(&p) {
                     continue;
                 }
                 seen[k] = p;
-                let pe = self.entry_mut(p);
+                let pe = self.entry_mut::<S>(p);
                 if pe.issued {
                     ready_at = ready_at.max(pe.complete);
                 } else {
@@ -1227,19 +1740,26 @@ impl OooCore {
                     }
                 }
             }
+            let h = &mut hw!(self, t);
             for d in u.dst_iter() {
-                self.rat[d as usize] = id;
+                h.rat[d as usize] = id;
             }
-            self.int_inflight += ni as u32;
-            self.fp_inflight += nf as u32;
-            self.vec_inflight += nv as u32;
+            h.int_inflight += ni as u32;
+            h.fp_inflight += nf as u32;
+            h.vec_inflight += nv as u32;
             if u.serialize {
-                self.serialize_inflight += 1;
+                h.serialize_inflight += 1;
             }
             let decode = (f.fetch_cycle + 1).min(now);
             let is_nop = u.class == OpClass::Nop;
+            // Age orders the threads' micro-ops for select (one thread: ids do).
+            if S {
+                let slot = self.slot::<S>(id);
+                self.ages[slot] = self.age;
+                self.age += 1;
+            }
             {
-                let e = self.entry_mut(id);
+                let e = self.entry_mut::<S>(id);
                 e.uop = u;
                 e.id = id;
                 e.issued = is_nop;
@@ -1265,48 +1785,57 @@ impl OooCore {
             if is_nop {
                 self.completions.push(Reverse(now + 1));
             } else {
-                self.iq_len += 1;
+                hw!(self, t).iq_len += 1;
                 if pending == 0 {
-                    self.wake_heap.push(Reverse((ready_at.max(now), id)));
+                    if ready_at <= now {
+                        // Operands already available: ready for the next
+                        // select, exactly as a wake-heap entry due at `now`
+                        // (issue runs before rename, so it cannot issue
+                        // this cycle either way).
+                        self.set_ready::<S>(id);
+                    } else {
+                        self.wake_heap.push(Reverse((ready_at, id)));
+                    }
                 }
             }
             if u.class.is_mem() && self.cfg.mem_dep == MemDepPolicy::StoreSets {
                 self.store_sets.note_mem_op();
             }
+            let h = &mut hw!(self, t);
             if u.is_load() {
-                self.lq.push_back(id);
+                h.lq.push_back(id);
             }
             if u.is_store() {
-                self.sq.push_back(id);
+                h.sq.push_back(id);
                 if let Some(m) = u.mem {
                     self.st_index.add(m, id);
                 }
-                self.unissued_stores += 1;
+                h.unissued_stores += 1;
             }
             if f.mispredicted {
-                if self.wp_active {
+                if h.wp_active {
                     // Its wrong path is being fetched: squash it when it resolves.
-                    self.wp_branch = id;
+                    h.wp_branch = id;
                 } else {
-                    self.fetch_block_on = id;
+                    h.fetch_block_on = id;
                 }
             }
             if fuse_next {
                 fuse_next = false;
             } else {
-                n += 1;
-                fuse_next = self.cfg.macro_fusion && self.fuses_with_next(&u, now);
+                *used += 1;
+                h.renamed += 1;
+                fuse_next = self.cfg.macro_fusion && self.fuses_with_next::<S>(t, &u, now);
             }
         }
-        (n, backend_block)
     }
 
     /// x86 macro-fusion: a single-micro-op ALU instruction that sets the
     /// flags (cmp, test, add, sub, and, inc, dec ...) followed by a
     /// conditional branch on them decodes, renames and retires as one
-    /// micro-op, as on Intel and AMD cores. RISC-V needs no fusion here:
+    /// micro-op, as on many x86-64 cores. RISC-V needs no fusion here:
     /// compare-and-branch is already one instruction.
-    fn fuses_with_next(&self, u: &MicroOp, now: Cycle) -> bool {
+    fn fuses_with_next<const S: bool>(&self, t: usize, u: &MicroOp, now: Cycle) -> bool {
         let flags = self.flags_reg;
         if flags == REG_NONE
             || u.class != OpClass::IntAlu
@@ -1316,7 +1845,7 @@ impl OooCore {
         {
             return false;
         }
-        self.fetch_q.front().is_some_and(|f| {
+        hr!(self, t).fetch_q.front().is_some_and(|f| {
             let b = &f.uop;
             f.ready <= now
                 && b.class == OpClass::Branch
@@ -1328,27 +1857,106 @@ impl OooCore {
     }
 
     // -------------------------------------------------------------- fetch
-    fn fetch(&mut self, now: Cycle, mem: &mut MemSystem) -> usize {
-        // Resolve a pending misprediction once the branch has executed.
-        if self.fetch_block_on != NONE {
-            let id = self.fetch_block_on;
-            if self.in_rob(id) {
-                let e = self.entry(id);
-                if e.issued {
-                    let resume = e.complete + self.cfg.mispredict_penalty as u64;
-                    self.fetch_stall_until = resume;
-                    self.badspec_until = resume + self.cfg.frontend_latency as u64;
-                    self.fetch_block_on = NONE;
-                    self.fetch_waiting_mispredict = false;
-                    self.last_line = u64::MAX;
+    /// Resolve thread `t`'s pending misprediction once the branch has executed.
+    #[inline]
+    fn resolve_fetch_block<const S: bool>(&mut self, t: usize) {
+        let id = hr!(self, t).fetch_block_on;
+        if id == NONE {
+            return;
+        }
+        if self.in_rob::<S>(id) {
+            let e = self.entry::<S>(id);
+            if e.issued {
+                let resume = e.complete + self.cfg.mispredict_penalty as u64;
+                let h = &mut hw!(self, t);
+                h.fetch_stall_until = resume;
+                h.badspec_until = resume + self.cfg.frontend_latency as u64;
+                h.fetch_block_on = NONE;
+                h.fetch_waiting_mispredict = false;
+                h.last_line = u64::MAX;
+            }
+        } else {
+            let h = &mut hw!(self, t);
+            h.fetch_block_on = NONE;
+            h.fetch_waiting_mispredict = false;
+        }
+    }
+
+    /// Fetch for one thread; returns the micro-ops fetched and whether the
+    /// fetch port served a thread with more than one thread (see below).
+    fn fetch<const S: bool>(&mut self, now: Cycle, mem: &mut MemSystem) -> (usize, bool) {
+        let n = self.nt::<S>();
+        if n == 1 {
+            self.resolve_fetch_block::<S>(0);
+            return (self.fetch_thread::<S>(0, now, mem), false);
+        }
+        for t in 0..n {
+            self.resolve_fetch_block::<S>(t);
+        }
+        let Some(t) = self.pick_fetch_thread::<S>(now) else { return (0, false) };
+        self.fetch_rr = t;
+        let uops = self.fetch_thread::<S>(t, now, mem);
+        let a = &mut hw!(self, t).acc;
+        a.fetch_cycles += 1;
+        a.fetched += uops as u64;
+        // The port served a thread, even if an I-cache miss stopped it: the
+        // others may fetch next cycle, so this cycle is not idle.
+        (uops, true)
+    }
+
+    /// The thread the fetch port serves this cycle (several threads): the
+    /// next one in round-robin order that can fetch, or with ICOUNT the one
+    /// with the fewest micro-ops in its fetch buffer and the issue queue
+    /// (ties in round-robin order).
+    fn pick_fetch_thread<const S: bool>(&mut self, now: Cycle) -> Option<usize> {
+        let n = self.nt::<S>();
+        let mut best: Option<(usize, usize)> = None;
+        for k in 1..=n {
+            let t = (self.fetch_rr + k) % n;
+            if !self.can_fetch::<S>(t, now) {
+                continue;
+            }
+            match self.cfg.smt.fetch_policy {
+                SmtFetchPolicy::Rr => return Some(t),
+                SmtFetchPolicy::Icount => {
+                    let h = &hr!(self, t);
+                    let count = h.fetch_q.len() + h.iq_len;
+                    if best.is_none_or(|(c, _)| count < c) {
+                        best = Some((count, t));
+                    }
                 }
-            } else {
-                self.fetch_block_on = NONE;
-                self.fetch_waiting_mispredict = false;
             }
         }
-        if self.fetch_waiting_mispredict || self.fetch_block_on != NONE || now < self.fetch_stall_until {
-            return 0;
+        best.map(|(_, t)| t)
+    }
+
+    /// Thread `t` could fetch this cycle (the checks `fetch_thread` makes
+    /// before its first instruction).
+    fn can_fetch<const S: bool>(&mut self, t: usize, now: Cycle) -> bool {
+        let fetch_buffer = self.cfg.fetch_buffer as usize;
+        let h = &mut hw!(self, t);
+        if h.done || h.fetch_waiting_mispredict || h.fetch_block_on != NONE || now < h.fetch_stall_until {
+            return false;
+        }
+        if h.fetch_q.partition_point(|f| f.ready <= now) >= fetch_buffer {
+            return false;
+        }
+        if h.ctx.peek().is_none() {
+            if h.wp_active && !h.wp_stop_counted {
+                h.wp_stop_counted = true;
+                self.stats.wrong_path.stopped += 1;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn fetch_thread<const S: bool>(&mut self, t: usize, now: Cycle, mem: &mut MemSystem) -> usize {
+        {
+            let h = &hr!(self, t);
+            if h.fetch_waiting_mispredict || h.fetch_block_on != NONE || now < h.fetch_stall_until {
+                return 0;
+            }
         }
         let block_bytes = self.cfg.fetch_block_bytes.max(4) as u64;
         let line_shift = 6;
@@ -1357,18 +1965,20 @@ impl OooCore {
         let mut blocks = 0u32;
         let mut cur_block = u64::MAX;
         let ready = now + self.cfg.frontend_latency as u64;
+        let space = if S { hr!(self, t).ctx.addr_space } else { 0 };
         // The fetch buffer holds instructions that have left the frontend
         // pipeline and wait for rename; those still in flight through the
         // `frontend_latency` stages occupy pipeline latches instead (`ready`
         // never decreases along the queue).
-        let buffered = self.fetch_q.partition_point(|f| f.ready <= now);
+        let buffered = hr!(self, t).fetch_q.partition_point(|f| f.ready <= now);
         while macros < self.cfg.fetch_width as usize {
             if buffered >= self.cfg.fetch_buffer as usize {
                 break;
             }
-            let Some(u) = self.thread.peek() else {
-                if self.wp_active && !self.wp_stop_counted {
-                    self.wp_stop_counted = true;
+            let h = &mut hw!(self, t);
+            let Some(u) = h.ctx.peek() else {
+                if h.wp_active && !h.wp_stop_counted {
+                    h.wp_stop_counted = true;
                     self.stats.wrong_path.stopped += 1;
                 }
                 break;
@@ -1384,37 +1994,42 @@ impl OooCore {
                     cur_block = blk;
                 }
                 let line = pc >> line_shift;
-                if line != self.last_line {
-                    if line == self.pending_line.0 && now >= self.pending_line.1 {
+                if line != h.last_line {
+                    if line == h.pending_line.0 && now >= h.pending_line.1 {
                         // The line we stalled on has arrived.
-                        self.pending_line = (u64::MAX, 0);
+                        h.pending_line = (u64::MAX, 0);
                     } else {
-                        let t = if self.wp_active {
-                            self.wrong_path_fetch(mem, pc, now)
+                        let t_line = if h.wp_active {
+                            self.wrong_path_fetch(mem, pc.wrapping_add(space), now)
                         } else {
-                            self.ports.fetch(mem, pc, now)
+                            self.ports.fetch(mem, pc.wrapping_add(space), now)
                         };
                         let hit_t = now + self.ports.l1i_latency as u64;
-                        if t > hit_t {
-                            let resume = t - self.ports.l1i_latency as u64;
-                            self.fetch_stall_until = resume;
-                            self.pending_line = (line, resume);
-                            self.stats.stalls.icache_stall += t - hit_t;
+                        if t_line > hit_t {
+                            let resume = t_line - self.ports.l1i_latency as u64;
+                            let h = &mut hw!(self, t);
+                            h.fetch_stall_until = resume;
+                            h.pending_line = (line, resume);
+                            self.stats.stalls.icache_stall += t_line - hit_t;
+                            if S {
+                                h.acc.stalls.icache_stall += t_line - hit_t;
+                            }
                             break;
                         }
                     }
-                    self.last_line = line;
+                    hw!(self, t).last_line = line;
                 }
             }
             // Fetch the whole macro-instruction (all of its uops).
             let mut stop = false;
             loop {
-                let u = self.thread.pop().unwrap();
+                let h = &mut hw!(self, t);
+                let u = h.ctx.pop().unwrap();
                 let mut mispredicted = false;
-                let wp = self.wp_active;
-                let replayed = if wp { None } else { self.replay_flags.pop_front() };
+                let wp = h.wp_active;
+                let replayed = if wp { None } else { h.replay_flags.pop_front() };
                 if let (Some(b), true) = (u.branch, wp) {
-                    if u.class.is_ctrl() && self.wrong_path_branch(&u, &b) {
+                    if u.class.is_ctrl() && self.wrong_path_branch::<S>(t, &u, &b) {
                         cur_block = u64::MAX;
                     }
                 } else if let Some(b) = u.branch {
@@ -1426,39 +2041,45 @@ impl OooCore {
                             Some(false) => (Outcome::Correct, 0, None),
                             None => {
                                 let ret = u.pc + u.inst_bytes as u64;
-                                let p = self.bpred.predict(0, u.pc, ret, &b);
+                                let p = self.bpred.predict(t, u.pc, ret, &b);
                                 (p.outcome, p.bubble, Some(p.next_pc))
                             }
                         };
                         match o {
                             Outcome::Mispredict => {
                                 mispredicted = true;
-                                self.last_badspec_pc = u.pc;
+                                let h = &mut hw!(self, t);
+                                h.last_badspec_pc = u.pc;
+                                if S && replayed.is_none() {
+                                    h.acc.mispredicts += 1;
+                                }
                                 match next_pc {
                                     // Follow the predicted path. A replayed
                                     // branch (its prediction is gone) and a
                                     // frontend without wrong-path support
                                     // stall fetch instead.
-                                    Some(npc) if self.cfg.wrong_path && u.last_uop && self.enter_wrong_path(npc) => {
+                                    Some(npc)
+                                        if self.cfg.wrong_path && u.last_uop && self.enter_wrong_path::<S>(t, npc) =>
+                                    {
                                         if npc != u.pc + u.inst_bytes as u64 {
                                             cur_block = u64::MAX;
                                         }
                                     }
                                     _ => {
-                                        self.fetch_waiting_mispredict = true;
+                                        hw!(self, t).fetch_waiting_mispredict = true;
                                         stop = true;
                                     }
                                 }
                             }
                             Outcome::DecodeRedirect => {
-                                self.fetch_stall_until = now + 1 + self.cfg.decode_redirect_penalty as u64;
+                                hw!(self, t).fetch_stall_until = now + 1 + self.cfg.decode_redirect_penalty as u64;
                                 stop = true;
                             }
                             Outcome::Correct => {
                                 if bubble > 0 {
                                     // Target from the main BTB: fetch resumes
                                     // `bubble` cycles later.
-                                    self.fetch_stall_until = now + 1 + bubble as u64;
+                                    hw!(self, t).fetch_stall_until = now + 1 + bubble as u64;
                                     stop = true;
                                 } else if b.taken {
                                     cur_block = u64::MAX;
@@ -1468,7 +2089,7 @@ impl OooCore {
                     }
                 }
                 let last = u.last_uop;
-                self.fetch_q.push_back(FetchEntry { uop: u, fetch_cycle: now, ready, mispredicted, wp });
+                hw!(self, t).fetch_q.push_back(FetchEntry { uop: u, fetch_cycle: now, ready, mispredicted, wp });
                 if wp {
                     self.stats.wrong_path.fetched += 1;
                 }
@@ -1476,7 +2097,7 @@ impl OooCore {
                 if last {
                     break;
                 }
-                match self.thread.peek() {
+                match hw!(self, t).ctx.peek() {
                     Some(n) if !n.first_uop() => continue,
                     _ => break,
                 }
@@ -1489,31 +2110,33 @@ impl OooCore {
         uops
     }
 
-    /// Start fetching the wrong path of the misprediction just fetched at
-    /// `pc`; false if the thread cannot (fetch then stalls).
+    /// Start fetching thread `t`'s wrong path of the misprediction just
+    /// fetched at `pc`; false if the thread cannot (fetch then stalls).
     #[cold]
     #[inline(never)]
-    fn enter_wrong_path(&mut self, pc: Addr) -> bool {
-        if !self.thread.begin_wrong_path(pc) {
+    fn enter_wrong_path<const S: bool>(&mut self, t: usize, pc: Addr) -> bool {
+        let h = &mut hw!(self, t);
+        if !h.ctx.begin_wrong_path(pc) {
             return false;
         }
-        self.bpred.checkpoint(0);
-        self.wp_active = true;
-        self.wp_branch = NONE;
-        self.wp_stop_counted = false;
+        h.wp_active = true;
+        h.wp_branch = NONE;
+        h.wp_stop_counted = false;
+        self.bpred.checkpoint(t);
         self.stats.wrong_path.episodes += 1;
         true
     }
 
-    /// A control micro-op on the wrong path: follow the predictor, which
-    /// only reads its tables here. True if fetch leaves the fall-through.
+    /// A control micro-op on thread `t`'s wrong path: follow the predictor,
+    /// which only reads its tables here. True if fetch leaves the
+    /// fall-through.
     #[cold]
     #[inline(never)]
-    fn wrong_path_branch(&mut self, u: &MicroOp, b: &BranchInfo) -> bool {
+    fn wrong_path_branch<const S: bool>(&mut self, t: usize, u: &MicroOp, b: &BranchInfo) -> bool {
         let fall = u.pc + u.inst_bytes as u64;
-        let next = self.bpred.predict_wrong_path(0, u.pc, fall, b);
+        let next = self.bpred.predict_wrong_path(t, u.pc, fall, b);
         if next != u.next_pc() {
-            self.thread.redirect_wrong_path(next);
+            hw!(self, t).ctx.redirect_wrong_path(next);
         }
         next != fall
     }
@@ -1539,32 +2162,49 @@ impl OooCore {
         t
     }
 
-    /// Re-activate a core that drained because its stream hit a limit.
+    /// Re-activate a core that drained because its streams hit a limit.
     pub fn resume(&mut self) {
         self.done = false;
-        self.last_line = u64::MAX;
+        for h in harts_mut!(self) {
+            h.last_line = u64::MAX;
+            h.done = false;
+            h.acc.cycles = 0;
+        }
     }
 
     /// Simulate one cycle. Returns true if any stage made progress.
     pub fn tick(&mut self, now: Cycle, mem: &mut MemSystem) -> bool {
+        if self.smt {
+            self.tick_g::<true>(now, mem)
+        } else {
+            self.tick_g::<false>(now, mem)
+        }
+    }
+
+    /// [`OooCore::tick`]; `S`: more than one thread (the single-threaded
+    /// core is compiled without the thread bookkeeping).
+    fn tick_g<const S: bool>(&mut self, now: Cycle, mem: &mut MemSystem) -> bool {
         if self.done {
             return false;
         }
-        self.last_stall = 0;
-        if self.wp_active && self.wp_branch != NONE {
-            let e = self.entry(self.wp_branch);
-            if e.issued && e.complete <= now {
-                let at = e.complete;
-                self.squash_wrong_path(at);
+        for t in 0..self.nt::<S>() {
+            let h = &mut hw!(self, t);
+            h.last_stall = 0;
+            if h.wp_active && h.wp_branch != NONE {
+                let e = self.entry::<S>(hr!(self, t).wp_branch);
+                if e.issued && e.complete <= now {
+                    let at = e.complete;
+                    self.squash_wrong_path::<S>(t, at);
+                }
             }
         }
-        let (committed, sb_full) = self.commit(now, mem);
+        let committed = self.commit::<S>(now, mem);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let issued = self.issue(now, mem, &mut scratch);
+        let issued = self.issue::<S>(now, mem, &mut scratch);
         self.scratch = scratch;
-        let (renamed, backend_block) = self.rename(now);
-        let fetched = self.fetch(now, mem);
-        self.account(now, renamed, backend_block, sb_full, 1);
+        let renamed = self.rename::<S>(now);
+        let (fetched, fetch_busy) = self.fetch::<S>(now, mem);
+        self.account::<S>(now, false, 1);
         let a = &mut self.act;
         a.fetched += fetched as u64;
         a.renamed += renamed as u64;
@@ -1572,107 +2212,210 @@ impl OooCore {
         CoreActivity::bump(&mut a.fetch_hist, fetched, 1);
         CoreActivity::bump(&mut a.issue_hist, issued, 1);
         CoreActivity::bump(&mut a.commit_hist, committed, 1);
-        self.last_backend_block = backend_block;
-        self.last_sb_full = sb_full;
-        if self.head_id == self.next_id
-            && self.fetch_q.is_empty()
-            && self.store_buf.is_empty()
-            && self.thread.finished()
-        {
+        // Completions at or before `now` can never be a future event: drop
+        // them so the heap holds only in-flight micro-ops (otherwise it grows
+        // by one entry per micro-op while the core never idles).
+        while self.completions.peek().is_some_and(|&Reverse(c)| c <= now) {
+            self.completions.pop();
+        }
+        let mut all_done = true;
+        for t in 0..self.nt::<S>() {
+            let h = &mut hw!(self, t);
+            if !h.done {
+                if h.head_id == h.next_id && h.fetch_q.is_empty() && h.store_buf.is_empty() && h.ctx.finished() {
+                    h.done = true;
+                    h.acc.cycles = now + 1;
+                } else {
+                    all_done = false;
+                }
+            }
+        }
+        if all_done {
             self.done = true;
             self.stats.cycles = now + 1;
         }
-        committed + issued + renamed + fetched > 0
+        committed + issued + renamed + fetched > 0 || fetch_busy
     }
 
-    /// Top-down slot accounting for `k` identical cycles.
-    fn account(&mut self, now: Cycle, renamed: usize, backend_block: bool, sb_full: bool, k: u64) {
+    /// Top-down slot accounting for `k` identical cycles (`idle`: skipped
+    /// cycles, which rename nothing).
+    fn account<const S: bool>(&mut self, now: Cycle, idle: bool, k: u64) {
         let w = self.cfg.rename_width as u64;
-        let rob_len = self.rob_len() as u64;
-        let head_mem = rob_len > 0 && {
-            let e = self.entry(self.head_id);
+        let renamed = if idle { 0 } else { self.total::<S, _>(|h| h.renamed) as u64 };
+        let td = &mut self.stats.topdown;
+        td.slots += w * k;
+        td.retiring += renamed * k;
+        // Slots lost per cycle.
+        let lost = w - renamed;
+        if !S {
+            if lost > 0 {
+                self.classify::<S>(0, now, lost * k, renamed == 0, k);
+            }
+        } else {
+            for h in harts_mut!(self) {
+                let r = if idle { 0 } else { h.renamed as u64 };
+                h.acc.renamed += r * k;
+                h.acc.topdown.slots += r * k;
+                h.acc.topdown.retiring += r * k;
+            }
+            // The lost slots are shared equally by the running threads
+            // (remainder to the lowest-numbered), each share classified by
+            // what holds that thread back.
+            let live = harts!(self).filter(|h| !h.done).count() as u64;
+            if lost > 0 && live > 0 {
+                let (base, rem) = (lost / live, lost % live);
+                let mut i = 0;
+                for t in 0..self.nt::<S>() {
+                    if hr!(self, t).done {
+                        continue;
+                    }
+                    let share = base + (i < rem) as u64;
+                    i += 1;
+                    if share > 0 {
+                        let starved = idle || hr!(self, t).renamed == 0;
+                        hw!(self, t).acc.topdown.slots += share * k;
+                        self.classify::<S>(t, now, share * k, starved, k);
+                    }
+                }
+            }
+        }
+        let rob_len = self.total::<S, _>(|h| h.rob_len()) as u64;
+        let iq_len = self.total::<S, _>(|h| h.iq_len) as u64;
+        self.rob_occ_acc += rob_len * k;
+        self.iq_occ_acc += iq_len * k;
+        if S {
+            for h in harts_mut!(self) {
+                h.acc.rob_occ += h.rob_len() as u64 * k;
+                h.acc.iq_occ += h.iq_len as u64 * k;
+            }
+        }
+        let fq = self.total::<S, _>(|h| h.fetch_q.len()) as u64;
+        let lq = self.total::<S, _>(|h| h.lq.len()) as u64;
+        let sq = self.total::<S, _>(|h| h.sq.len()) as u64;
+        let sb = self.total::<S, _>(|h| h.store_buf.len()) as u64;
+        let int = self.total::<S, _>(|h| h.int_inflight as usize) as u64;
+        let fp = self.total::<S, _>(|h| h.fp_inflight as usize) as u64;
+        let vec = self.total::<S, _>(|h| h.vec_inflight as usize) as u64;
+        let a = &mut self.act;
+        CoreActivity::bump(&mut a.rename_hist, renamed as usize, k);
+        a.fetch_queue_occ += fq * k;
+        a.lq_occ += lq * k;
+        a.sq_occ += sq * k;
+        a.store_buffer_occ += sb * k;
+        a.int_regs_occ += int * k;
+        a.fp_regs_occ += fp * k;
+        a.vec_regs_occ += vec * k;
+    }
+
+    /// Classify `lost` rename slots of thread `t` (over `k` cycles; its
+    /// front end delivered nothing if `starved`) by what holds it back.
+    #[inline]
+    fn classify<const S: bool>(&mut self, t: usize, now: Cycle, lost: u64, starved: bool, k: u64) {
+        let h = &hr!(self, t);
+        let head_mem = h.rob_len() > 0 && {
+            let e = self.entry::<S>(h.head_id);
             e.uop.class.is_mem() && e.complete > now
         };
         // Slots the wrong path occupies or starves are bad speculation.
-        let wrong_path = self.wp_active && self.fetch_q.front().is_none_or(|f| f.wp);
-        let td = &mut self.stats.topdown;
-        td.slots += w * k;
-        td.retiring += renamed as u64 * k;
-        let lost = (w - renamed as u64) * k;
-        let mut bad_spec = false;
-        if lost > 0 {
-            if wrong_path {
-                td.bad_speculation += lost;
-                self.stats.stalls.mispredict_recovery += k;
-                bad_spec = true;
-            } else if backend_block || sb_full {
-                if head_mem || sb_full {
-                    td.backend_memory += lost;
-                    // Memory level the oldest micro-op waits for (level 2).
-                    let e = &self.rob[(self.head_id & self.mask) as usize];
-                    let lvl = if !head_mem || e.uop.is_store() {
-                        4
-                    } else if e.uop.is_load() && e.issued && e.fwd_from == NONE {
-                        mem_level(e.mem_depth, self.mem_levels)
-                    } else {
-                        0
-                    };
-                    match lvl {
-                        0 => td.memory_l1 += lost,
-                        1 => td.memory_l2 += lost,
-                        2 => td.memory_l3 += lost,
-                        3 => td.memory_dram += lost,
-                        _ => td.memory_store += lost,
-                    }
+        let wrong_path = h.wp_active && h.fetch_q.front().is_none_or(|f| f.wp);
+        // A fetched, unresolved misprediction: fetch beyond it is wasted
+        // whether it stalls (`fetch_waiting_mispredict`) or follows the
+        // wrong path (`wp_active`), so both modes count the same slots as
+        // bad speculation.
+        let recovering = h.fetch_waiting_mispredict || h.fetch_block_on != NONE || h.wp_active || now < h.badspec_until;
+        // Level 1 category (0 bad speculation, 1 back-end memory, 2 back-end
+        // core, 3 front end) and level 2 (memory: 0 L1, 1 L2, 2 L3, 3
+        // memory, 4 store buffer; front end: 0 latency, 1 bandwidth).
+        let (cat, sub) = if wrong_path {
+            (0, 0)
+        } else if h.backend_block || h.sb_full {
+            if head_mem || h.sb_full {
+                // Memory level the oldest micro-op waits for.
+                let e = self.entry::<S>(h.head_id);
+                let lvl = if !head_mem || e.uop.is_store() {
+                    4
+                } else if e.uop.is_load() && e.issued && e.fwd_from == NONE {
+                    mem_level(e.mem_depth, self.mem_levels)
                 } else {
-                    td.backend_core += lost;
-                }
-            } else if self.fetch_waiting_mispredict || self.fetch_block_on != NONE || now < self.badspec_until {
-                td.bad_speculation += lost;
-                self.stats.stalls.mispredict_recovery += k;
-                bad_spec = true;
+                    0
+                };
+                (1, lvl)
             } else {
+                (2, 0)
+            }
+        } else if recovering {
+            (0, 0)
+        } else {
+            (3, if starved { 0 } else { 1 })
+        };
+        let apply = |td: &mut TopDown, st: &mut DispatchStalls| match cat {
+            0 => {
+                td.bad_speculation += lost;
+                st.mispredict_recovery += k;
+            }
+            1 => {
+                td.backend_memory += lost;
+                match sub {
+                    0 => td.memory_l1 += lost,
+                    1 => td.memory_l2 += lost,
+                    2 => td.memory_l3 += lost,
+                    3 => td.memory_dram += lost,
+                    _ => td.memory_store += lost,
+                }
+            }
+            2 => td.backend_core += lost,
+            _ => {
                 td.frontend_bound += lost;
-                if renamed == 0 {
+                if sub == 0 {
                     td.frontend_latency += lost;
                 } else {
                     td.frontend_bandwidth += lost;
                 }
-                self.stats.stalls.fetch_empty += k;
+                st.fetch_empty += k;
             }
+        };
+        apply(&mut self.stats.topdown, &mut self.stats.stalls);
+        if S {
+            let a = &mut hw!(self, t).acc;
+            apply(&mut a.topdown, &mut a.stalls);
         }
-        if bad_spec {
-            let pc = self.last_badspec_pc;
+        if cat == 0 {
+            let pc = hr!(self, t).last_badspec_pc;
             if let Some(p) = self.profile.as_mut() {
                 p.entry(pc).or_default().bad_spec += k;
             }
         }
-        self.rob_occ_acc += rob_len * k;
-        self.iq_occ_acc += self.iq_len as u64 * k;
-        let a = &mut self.act;
-        CoreActivity::bump(&mut a.rename_hist, renamed, k);
-        a.fetch_queue_occ += self.fetch_q.len() as u64 * k;
-        a.lq_occ += self.lq.len() as u64 * k;
-        a.sq_occ += self.sq.len() as u64 * k;
-        a.store_buffer_occ += self.store_buf.len() as u64 * k;
-        a.int_regs_occ += self.int_inflight as u64 * k;
-        a.fp_regs_occ += self.fp_inflight as u64 * k;
-        a.vec_regs_occ += self.vec_inflight as u64 * k;
     }
 
     /// Earliest future cycle at which something can change (for idle skipping).
     pub fn next_event(&mut self, now: Cycle) -> Cycle {
+        if self.smt {
+            self.next_event_g::<true>(now)
+        } else {
+            self.next_event_g::<false>(now)
+        }
+    }
+
+    fn next_event_g<const S: bool>(&mut self, now: Cycle) -> Cycle {
         let mut t = Cycle::MAX;
-        if self.fetch_stall_until > now {
-            t = t.min(self.fetch_stall_until);
-        }
-        // The top-down classification changes when the recovery window ends.
-        if self.badspec_until > now {
-            t = t.min(self.badspec_until);
-        }
-        if let Some(f) = self.fetch_q.front() {
-            if f.ready > now {
-                t = t.min(f.ready);
+        for k in 0..self.nt::<S>() {
+            let h = &hr!(self, k);
+            if h.fetch_stall_until > now {
+                t = t.min(h.fetch_stall_until);
+            }
+            // The top-down classification changes when the recovery window ends.
+            if h.badspec_until > now {
+                t = t.min(h.badspec_until);
+            }
+            if let Some(f) = h.fetch_q.front() {
+                if f.ready > now {
+                    t = t.min(f.ready);
+                }
+            }
+            if let Some(&(s, _)) = h.store_buf.front() {
+                if s > now {
+                    t = t.min(s);
+                }
             }
         }
         while let Some(&Reverse(c)) = self.completions.peek() {
@@ -1686,71 +2429,75 @@ impl OooCore {
         if let Some(&Reverse((c, _))) = self.wake_heap.peek() {
             t = t.min(c.max(now + 1));
         }
-        if let Some(&(s, _)) = self.store_buf.front() {
-            if s > now {
-                t = t.min(s);
-            }
-        }
-        // A load blocked by a partially overlapping store-buffer entry
-        // retries when that entry (not necessarily the oldest) drains.
         if self.ready_count > 0 {
-            for &(s, _) in &self.store_buf {
-                if s > now {
-                    t = t.min(s);
+            // A load blocked by a partially overlapping store-buffer entry
+            // retries when that entry (not necessarily the oldest) drains.
+            for k in 0..self.nt::<S>() {
+                let h = &hr!(self, k);
+                for &(s, _) in &h.store_buf {
+                    if s > now {
+                        t = t.min(s);
+                    }
                 }
             }
-        }
-        // A ready micro-op may wait for a busy functional unit: any pool
-        // can have an issue interval (dividers, `interval`, non-pipelined
-        // operations), so every pool's next free unit is an event.
-        if self.ready_count > 0 {
+            // A ready micro-op may wait for a busy functional unit: any pool
+            // can have an issue interval (dividers, `interval`, non-pipelined
+            // operations), so every pool's next free unit is an event.
             let f = self.fus.next_free_after(now);
             if f > now {
                 t = t.min(f);
             }
         }
-        if t == Cycle::MAX && !self.thread.waiting() {
+        // (Cycle::MAX with only waiting contexts: idle until the scheduler
+        // gives one a thread, which ticks the core.)
+        if t == Cycle::MAX && (0..self.nt::<S>()).any(|k| !hr!(self, k).done && !hr!(self, k).ctx.waiting()) {
             now + 1
         } else {
-            // (Cycle::MAX with a waiting context: idle until the scheduler
-            // gives it a thread, which ticks the core.)
             t
         }
     }
 
     /// Account for `k` skipped idle cycles starting after `now`.
     pub fn skip_idle(&mut self, now: Cycle, k: u64) {
+        if self.smt {
+            self.skip_idle_g::<true>(now, k)
+        } else {
+            self.skip_idle_g::<false>(now, k)
+        }
+    }
+
+    fn skip_idle_g<const S: bool>(&mut self, now: Cycle, k: u64) {
         if k == 0 || self.done {
             return;
         }
         // Nothing changes during skipped cycles, so each one repeats exactly
         // what the last simulated cycle recorded.
-        self.account(now, 0, self.last_backend_block, self.last_sb_full, k);
+        self.account::<S>(now, true, k);
         let a = &mut self.act;
         CoreActivity::bump(&mut a.fetch_hist, 0, k);
         CoreActivity::bump(&mut a.issue_hist, 0, k);
         CoreActivity::bump(&mut a.commit_hist, 0, k);
-        if self.last_sb_full {
-            self.stats.stalls.store_buffer_full += k;
-        }
-        let st = &mut self.stats.stalls;
-        match self.last_stall {
-            1 => st.serialize += k,
-            2 => st.rob_full += k,
-            3 => st.iq_full += k,
-            4 => st.lq_full += k,
-            5 => st.sq_full += k,
-            6 => st.int_regs_full += k,
-            7 => st.fp_regs_full += k,
-            8 => st.vec_regs_full += k,
-            _ => {}
-        }
-        if self.head_id < self.next_id {
-            self.profile_head_stall(self.last_sb_full, k);
+        for t in 0..self.nt::<S>() {
+            let h = &mut hw!(self, t);
+            let (sb_full, code) = (h.sb_full, h.last_stall);
+            if sb_full {
+                self.stats.stalls.store_buffer_full += k;
+            }
+            bump_stall(&mut self.stats.stalls, code, k);
+            if S {
+                if sb_full {
+                    h.acc.stalls.store_buffer_full += k;
+                }
+                bump_stall(&mut h.acc.stalls, code, k);
+            }
+            if h.head_id < h.next_id {
+                self.profile_head_stall::<S>(t, sb_full, k);
+            }
         }
     }
 
     pub fn finalize(&mut self, cycles: Cycle) -> CoreStats {
+        const S: bool = true;
         let mut s = self.stats.clone();
         if s.cycles == 0 {
             s.cycles = cycles;
@@ -1779,14 +2526,68 @@ impl OooCore {
             fu_unit_busy: self.fus.unit_busy(),
             ..self.act.clone()
         };
-        s.threads = vec![ThreadStats {
-            tid: self.thread.tid,
-            insts: s.insts,
-            uops: s.uops,
-            exit_code: self.thread.fe.exit_code(),
-        }];
+        if !self.smt {
+            s.threads = vec![ThreadStats {
+                tid: hr!(self, 0).ctx.tid,
+                insts: s.insts,
+                uops: s.uops,
+                exit_code: hr!(self, 0).ctx.fe.exit_code(),
+            }];
+        } else {
+            s.threads = harts!(self)
+                .map(|h| ThreadStats {
+                    tid: h.ctx.tid,
+                    insts: h.acc.insts,
+                    uops: h.acc.uops,
+                    exit_code: h.ctx.fe.exit_code(),
+                })
+                .collect();
+            s.smt_threads = self.smt_stats(s.cycles);
+        }
         s.finalize();
         s
+    }
+
+    /// Per-thread statistics of a simultaneously multithreaded core.
+    fn smt_stats(&self, cycles: u64) -> Vec<SmtThreadStats> {
+        let fetch_total: u64 = harts!(self).map(|h| h.acc.fetch_cycles).sum();
+        let rob_total = self.rob_occ_acc.max(1) as f64;
+        let iq_total = self.iq_occ_acc.max(1) as f64;
+        let cycles = cycles.max(1);
+        harts!(self)
+            .enumerate()
+            .map(|(t, h)| {
+                let a = &h.acc;
+                let mut td = a.topdown.clone();
+                // As for the core: slots of micro-ops still in flight are
+                // back-end bound until they commit.
+                let in_flight = td.retiring.saturating_sub(a.uops - a.fused_retired);
+                td.retiring -= in_flight;
+                td.backend_core += in_flight;
+                let own = if a.cycles > 0 { a.cycles } else { cycles };
+                SmtThreadStats {
+                    thread: t as u32,
+                    tid: h.ctx.tid,
+                    cycles: own,
+                    insts: a.insts,
+                    uops: a.uops,
+                    ipc: a.insts as f64 / own as f64,
+                    fetch_cycles: a.fetch_cycles,
+                    fetch_share: if fetch_total > 0 { a.fetch_cycles as f64 / fetch_total as f64 } else { 0.0 },
+                    fetched_uops: a.fetched,
+                    renamed_uops: a.renamed,
+                    squashed_uops: a.squashed,
+                    mispredicts: a.mispredicts,
+                    avg_rob_occupancy: a.rob_occ as f64 / cycles as f64,
+                    avg_iq_occupancy: a.iq_occ as f64 / cycles as f64,
+                    rob_share: a.rob_occ as f64 / rob_total,
+                    iq_share: a.iq_occ as f64 / iq_total,
+                    topdown: td,
+                    stalls: a.stalls.clone(),
+                    exit_code: h.ctx.fe.exit_code(),
+                }
+            })
+            .collect()
     }
 
     pub fn profile(&self) -> Vec<PcProfile> {
@@ -1835,7 +2636,7 @@ mod tests {
         let core = OooCore::new(
             0,
             cfg.clone(),
-            ThreadCtx::new(0, Box::new(rv)),
+            vec![ThreadCtx::new(0, Box::new(rv))],
             ports(),
             BranchUnit::new(BpredConfig::default()),
             0,
@@ -1846,7 +2647,7 @@ mod tests {
         let core = OooCore::new(
             0,
             cfg,
-            ThreadCtx::new(0, Box::new(x86)),
+            vec![ThreadCtx::new(0, Box::new(x86))],
             ports(),
             BranchUnit::new(BpredConfig::default()),
             0,

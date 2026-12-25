@@ -66,6 +66,7 @@ pub mod nr {
 
 const EINVAL: i64 = -22;
 const ENOMEM: i64 = -12;
+const EFAULT: i64 = -14;
 
 /// The `gpu` section of a CPU configuration.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -123,10 +124,17 @@ pub fn gpu_config_with(preset: &str, set: &[String]) -> SimResult<GpuConfig> {
 pub struct HeteroStats {
     /// GPU configuration name.
     pub gpu: String,
-    /// Every finished launch, in completion order. The `dram` counters of
-    /// a launch are those of the shared DRAM during the launch (CPU traffic
-    /// included).
+    /// The first finished launches (up to 256), in completion order, with
+    /// their full statistics except the per-CU timeline. The `dram`
+    /// counters of a launch are those of the shared DRAM during the launch
+    /// (CPU traffic included). Every launch counts in `launches`,
+    /// `kernel_totals` and `energy`.
     pub kernels: Vec<LaunchStats>,
+    /// Finished launches in all.
+    pub launches: u64,
+    /// Every finished launch, totalled per kernel (in the order the kernels
+    /// first finished).
+    pub kernel_totals: Vec<KernelTotals>,
     /// Every command the program queued, in order.
     pub commands: Vec<CommandTiming>,
     pub link: LinkStats,
@@ -139,58 +147,94 @@ pub struct HeteroStats {
     pub energy: crate::energy::EnergyReport,
 }
 
-/// The kernels' energy without their DRAM components (see `HeteroStats::energy`).
-fn gpu_energy(kernels: &[LaunchStats]) -> crate::energy::EnergyReport {
-    use crate::energy::{EnergyComponent, EnergyReport};
-    let mut parts: Vec<EnergyComponent> = Vec::new();
-    let (mut seconds, mut insts) = (0.0, 0u64);
-    for k in kernels {
-        seconds += k.energy.seconds;
-        insts += k.warp_insts;
+/// Totals of every launch of one kernel in a heterogeneous run.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KernelTotals {
+    pub kernel: String,
+    pub launches: u64,
+    pub cycles: u64,
+    pub warp_insts: u64,
+    pub thread_insts: u64,
+    pub dram_reads: u64,
+    pub dram_writes: u64,
+}
+
+/// Launches whose full statistics a heterogeneous run keeps (the first
+/// ones): a program that launches kernels in a loop would otherwise make
+/// the host hold about 15 KB per launch.
+const FULL_LAUNCHES: usize = 256;
+
+/// The statistics of finished launches, folded as they finish.
+#[derive(Default)]
+struct Finished {
+    kept: Vec<LaunchStats>,
+    launches: u64,
+    totals: Vec<KernelTotals>,
+    /// The kernels' energy without their DRAM components (see
+    /// `HeteroStats::energy`): seconds, SG instructions, components.
+    seconds: f64,
+    insts: u64,
+    parts: Vec<crate::energy::EnergyComponent>,
+}
+
+impl Finished {
+    fn add(&mut self, mut k: LaunchStats) {
+        self.launches += 1;
+        self.seconds += k.energy.seconds;
+        self.insts += k.warp_insts;
         for c in k.energy.components.iter().filter(|c| c.name != "dram" && !c.name.starts_with("dram.")) {
-            match parts.iter_mut().find(|p| p.name == c.name) {
+            match self.parts.iter_mut().find(|p| p.name == c.name) {
                 Some(p) => {
                     p.dynamic_j += c.dynamic_j;
                     p.static_j += c.static_j;
                 }
-                None => parts.push(c.clone()),
+                None => self.parts.push(c.clone()),
             }
         }
+        let i = match self.totals.iter().position(|t| t.kernel == k.kernel) {
+            Some(i) => i,
+            None => {
+                self.totals.push(KernelTotals { kernel: k.kernel.clone(), ..Default::default() });
+                self.totals.len() - 1
+            }
+        };
+        let t = &mut self.totals[i];
+        t.launches += 1;
+        t.cycles += k.cycles;
+        t.warp_insts += k.warp_insts;
+        t.thread_insts += k.thread_insts;
+        t.dram_reads += k.dram.reads;
+        t.dram_writes += k.dram.writes;
+        if self.kept.len() < FULL_LAUNCHES {
+            k.timeline = Vec::new();
+            self.kept.push(k);
+        }
     }
-    let dynamic_j: f64 = parts.iter().map(|c| c.dynamic_j).sum();
-    let static_j: f64 = parts.iter().map(|c| c.static_j).sum();
-    let total_j = dynamic_j + static_j;
-    EnergyReport {
-        seconds,
-        total_j,
-        dynamic_j,
-        static_j,
-        avg_power_w: if seconds > 0.0 { total_j / seconds } else { 0.0 },
-        energy_per_inst_nj: if insts > 0 { total_j * 1e9 / insts as f64 } else { 0.0 },
-        edp_js: total_j * seconds,
-        components: parts,
-        note: "GPU kernels only; the shared DRAM is in the CPU report".into(),
+
+    fn energy(&self) -> crate::energy::EnergyReport {
+        let (seconds, insts, parts) = (self.seconds, self.insts, &self.parts);
+        let dynamic_j: f64 = parts.iter().map(|c| c.dynamic_j).sum();
+        let static_j: f64 = parts.iter().map(|c| c.static_j).sum();
+        let total_j = dynamic_j + static_j;
+        crate::energy::EnergyReport {
+            seconds,
+            total_j,
+            dynamic_j,
+            static_j,
+            avg_power_w: if seconds > 0.0 { total_j / seconds } else { 0.0 },
+            energy_per_inst_nj: if insts > 0 { total_j * 1e9 / insts as f64 } else { 0.0 },
+            edp_js: total_j * seconds,
+            components: parts.clone(),
+            note: "GPU kernels only; the shared DRAM is in the CPU report".into(),
+        }
     }
 }
 
-/// Interned kernels and configurations: launches borrow them for the whole
-/// run, so they live as long as the process (one copy of each distinct
-/// value).
-static KERNELS: Mutex<Vec<&'static Kernel>> = Mutex::new(Vec::new());
-static CONFIGS: Mutex<Vec<&'static GpuConfig>> = Mutex::new(Vec::new());
 /// Global-memory placeholders lent to launches (see `gpu::stream`), reused
-/// from device to device.
+/// from device to device: at most one per stream of the devices that exist
+/// at once.
 static SCRATCH: Mutex<Vec<&'static mut GuestMemory>> = Mutex::new(Vec::new());
-
-fn intern<T: PartialEq + Clone>(table: &Mutex<Vec<&'static T>>, v: &T) -> &'static T {
-    let mut t = table.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(&x) = t.iter().find(|&&x| x == v) {
-        return x;
-    }
-    let x: &'static T = Box::leak(Box::new(v.clone()));
-    t.push(x);
-    x
-}
 
 fn scratch(n: usize) -> Vec<&'static mut GuestMemory> {
     let mut pool = SCRATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -199,28 +243,35 @@ fn scratch(n: usize) -> Vec<&'static mut GuestMemory> {
 
 /// Streams a program may use (one kernel at a time per stream).
 const STREAMS: usize = 8;
-/// Largest single copy (256 MiB), queued upload data at once (1 GiB) and
-/// kernels a program may load: limits on what one guest can make the host
-/// hold.
+/// Largest single copy (256 MiB), queued upload data at once (1 GiB),
+/// download data queued or finished but not yet delivered to the guest
+/// (1 GiB) and kernels a program may load: limits on what one guest can
+/// make the host hold.
 const MAX_COPY: u64 = 1 << 28;
 const MAX_QUEUED_UPLOADS: u64 = 1 << 30;
+/// (The unit tests use a smaller download limit, to keep their memory low.)
+const MAX_QUEUED_DOWNLOADS: u64 = if cfg!(test) { 4 << 20 } else { 1 << 30 };
 const MAX_KERNELS: usize = 1024;
 
 struct Pending {
     id: usize,
     stream: usize,
     host: u64,
+    len: u64,
 }
 
 /// The device of a heterogeneous simulation.
 pub struct HeteroDevice {
-    cfg: &'static GpuConfig,
+    cfg: GpuConfig,
     rt: Runtime<'static>,
-    kernels: Vec<&'static Kernel>,
+    /// The kernels the program loaded (dropped with the device).
+    kernels: Vec<Arc<Kernel>>,
     alloc_top: u64,
     downloads: Vec<Pending>,
     /// Finished downloads not yet delivered: (stream, host pointer, data).
     ready: Vec<(usize, u64, Vec<u8>)>,
+    /// Statistics of the finished launches.
+    finished: Finished,
 }
 
 impl Drop for HeteroDevice {
@@ -245,18 +296,19 @@ impl DeviceHandle {
     /// A device of configuration `cfg`.
     pub fn new(cfg: &GpuConfig) -> SimResult<Self> {
         cfg.validate()?;
-        let eff = intern(&CONFIGS, &*cfg.effective());
-        let ms = crate::gpu::noc::build(eff).ms;
+        let eff = Arc::new(cfg.effective().into_owned());
+        let ms = crate::gpu::noc::build(&eff).ms;
         let mut rt =
             Runtime::new(eff, cfg.warp_size, cfg.host_link, GuestMemory::new(), Vec::new(), ms, scratch(STREAMS));
         rt.share_dram_at(GPU_MEM_BASE);
         Ok(DeviceHandle(Arc::new(Mutex::new(HeteroDevice {
-            cfg: intern(&CONFIGS, cfg),
+            cfg: cfg.clone(),
             rt,
             kernels: Vec::new(),
             alloc_top: GLOBAL_BASE,
             downloads: Vec::new(),
             ready: Vec::new(),
+            finished: Finished::default(),
         }))))
     }
 
@@ -271,9 +323,10 @@ impl DeviceHandle {
         if d.rt.now >= now {
             return Ok(());
         }
-        d.rt.advance_to(now, Some(dram))?;
+        let res = d.rt.advance_to(now, Some(dram));
         d.collect_downloads();
-        Ok(())
+        d.collect_launches();
+        res
     }
 
     /// The first cycle at which the device needs simulating (None: idle).
@@ -282,18 +335,18 @@ impl DeviceHandle {
     }
 
     pub fn stats(&self) -> HeteroStats {
-        let d = self.lock();
-        let mut kernels: Vec<LaunchStats> = d.rt.finished.iter().map(|(_, s)| s.clone()).collect();
-        for k in &mut kernels {
-            k.timeline.clear();
-        }
+        let mut d = self.lock();
+        d.collect_launches();
+        let f = &d.finished;
         HeteroStats {
             gpu: d.cfg.name.clone(),
+            kernels: f.kept.clone(),
+            launches: f.launches,
+            kernel_totals: f.totals.clone(),
             commands: d.rt.timings.clone(),
             link: d.rt.link_stats.clone(),
             allocated_bytes: d.rt.allocs.iter().map(|a| a.1).sum(),
-            energy: gpu_energy(&kernels),
-            kernels,
+            energy: f.energy(),
         }
     }
 
@@ -311,6 +364,9 @@ impl DeviceHandle {
                 if a[3] > MAX_COPY || !d.in_device(a[1], a[3]) {
                     return EINVAL;
                 }
+                if a[2] == 0 || !mem.range_accessible(a[2], a[3]) {
+                    return EFAULT;
+                }
                 // Queued uploads hold a copy of their data until they complete.
                 if d.rt.queued_upload_bytes() + a[3] > MAX_QUEUED_UPLOADS {
                     return ENOMEM;
@@ -325,10 +381,18 @@ impl DeviceHandle {
                 if a[3] > MAX_COPY || !d.in_device(a[2], a[3]) {
                     return EINVAL;
                 }
+                if a[1] == 0 || !mem.range_accessible(a[1], a[3]) {
+                    return EFAULT;
+                }
+                // A download holds its data from when it runs until the
+                // guest collects it (`GPU_QUERY`).
+                if d.download_bytes() + a[3] > MAX_QUEUED_DOWNLOADS {
+                    return ENOMEM;
+                }
                 let label = format!("{:#x} ({} B)", a[2], a[3]);
                 match d.rt.submit(s, Command::Download { addr: a[2], len: a[3] }, label) {
                     Ok(id) => {
-                        d.downloads.push(Pending { id, stream: s, host: a[1] });
+                        d.downloads.push(Pending { id, stream: s, host: a[1], len: a[3] });
                         0
                     }
                     Err(_) => EINVAL,
@@ -336,9 +400,12 @@ impl DeviceHandle {
             }
             nr::GPU_LAUNCH => {
                 let Some(s) = stream(a[0]) else { return EINVAL };
-                let Some(&k) = d.kernels.get(a[1] as usize) else { return EINVAL };
+                let Some(k) = d.kernels.get(a[1] as usize).cloned() else { return EINVAL };
                 if a[4] > 256 {
                     return EINVAL;
+                }
+                if a[2] == 0 || !mem.range_accessible(a[2], 24) || (a[4] > 0 && !mem.range_accessible(a[3], 4 * a[4])) {
+                    return EFAULT;
                 }
                 let dim: Vec<u32> = (0..6).map(|i| mem.read_u32(a[2].wrapping_add(4 * i))).collect();
                 // Sizes the device can never run are refused here, with
@@ -352,13 +419,13 @@ impl DeviceHandle {
                     return EINVAL;
                 }
                 let params: Vec<u32> = (0..a[4]).map(|i| mem.read_u32(a[3].wrapping_add(4 * i))).collect();
+                let label = k.name.clone();
                 let cmd = Command::Launch {
                     kernel: k,
                     grid: [dim[0], dim[1], dim[2]],
                     block: [dim[3], dim[4], dim[5]],
                     params,
                 };
-                let label = k.name.clone();
                 d.submit(s, cmd, label)
             }
             nr::GPU_QUERY => {
@@ -392,15 +459,27 @@ impl DeviceHandle {
 }
 
 impl HeteroDevice {
-    fn submit(&mut self, s: usize, cmd: Command<'static>, label: String) -> i64 {
+    fn submit(&mut self, s: usize, cmd: Command, label: String) -> i64 {
         match self.rt.submit(s, cmd, label) {
             Ok(_) => 0,
             Err(_) => EINVAL,
         }
     }
 
+    /// Bytes of the downloads queued, running or finished and not yet
+    /// delivered.
+    fn download_bytes(&self) -> u64 {
+        self.downloads.iter().map(|p| p.len).sum::<u64>() + self.ready.iter().map(|r| r.2.len() as u64).sum::<u64>()
+    }
+
+    /// `len` bytes at `addr` lie within one allocation (not across two, nor
+    /// in the guard between them).
     fn in_device(&self, addr: u64, len: u64) -> bool {
-        addr >= GLOBAL_BASE && addr.checked_add(len).is_some_and(|e| e <= self.alloc_top)
+        let Some(end) = addr.checked_add(len) else { return false };
+        // Allocations are made at increasing addresses.
+        let allocs = &self.rt.allocs;
+        let i = allocs.partition_point(|&(s, _)| s <= addr);
+        i > 0 && end <= allocs[i - 1].0 + allocs[i - 1].1
     }
 
     /// Reserve `bytes` of device memory (256-byte aligned, followed by an
@@ -449,10 +528,22 @@ impl HeteroDevice {
         };
         match k {
             Some(k) => {
-                self.kernels.push(intern(&KERNELS, &k));
+                // One copy of each distinct kernel the program loads.
+                let k = match self.kernels.iter().find(|x| ***x == k) {
+                    Some(x) => Arc::clone(x),
+                    None => Arc::new(k),
+                };
+                self.kernels.push(k);
                 (self.kernels.len() - 1) as i64
             }
             None => EINVAL,
+        }
+    }
+
+    /// Fold the statistics of the launches that finished into `finished`.
+    fn collect_launches(&mut self) {
+        for (_, st) in std::mem::take(&mut self.rt.finished) {
+            self.finished.add(st);
         }
     }
 
@@ -590,5 +681,140 @@ mod tests {
             }
         }
         assert_eq!(ok, (MAX_QUEUED_UPLOADS / MAX_COPY) as i32);
+    }
+
+    /// The device owns the kernels it loaded (one copy per distinct kernel)
+    /// and frees them when it is dropped, with a launch still running; the
+    /// running launch's placeholder memory goes back to the pool.
+    #[test]
+    fn dropping_a_device_frees_its_kernels() {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
+        m.write_bytes(0x3000, b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0");
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 1);
+        let k = {
+            let dev = d.lock();
+            assert!(Arc::ptr_eq(&dev.kernels[0], &dev.kernels[1]), "one copy of a kernel loaded twice");
+            Arc::downgrade(&dev.kernels[0])
+        };
+        m.write_u32(0x1000, buf as u32);
+        let p = dims(&mut m, [1, 1, 1, 1, 1, 1]);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, p, 0x1000, 1, 0], &mut m), 0);
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        d.advance(2, &mut dram).unwrap();
+        {
+            let mut dev = d.lock();
+            assert_eq!(dev.rt.kernels_running(), 1, "the launch is still running");
+            // Every placeholder is recovered, the running launch's too.
+            let all = dev.rt.take_scratch();
+            assert_eq!(all.len(), STREAMS);
+            assert_eq!(dev.rt.kernels_running(), 0);
+            SCRATCH.lock().unwrap().extend(all);
+        }
+        drop(d);
+        assert!(k.upgrade().is_none(), "the kernel is freed with the device");
+    }
+
+    /// Copies stay within one allocation, and host pointers the guest
+    /// cannot access give EFAULT.
+    #[test]
+    fn copies_check_allocations_and_host_pointers() {
+        let (d, mut m) = dev();
+        let a = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
+        let b = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
+        for (dst, len) in [(a, 65), (a + 32, 64), (a + 64, 4), (b - 4, 8), (b + 60, 8)] {
+            assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, dst, 0x1000, len, 0, 0], &mut m), EINVAL, "upload {dst:#x} {len}");
+            assert_eq!(
+                d.syscall(nr::GPU_DOWNLOAD, [0, 0x1000, dst, len, 0, 0], &mut m),
+                EINVAL,
+                "download {dst:#x} {len}"
+            );
+        }
+        assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0x1000, 64, 0, 0], &mut m), 0);
+        assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, b + 60, 0x1000, 4, 0, 0], &mut m), 0);
+        // Null and unmapped host pointers (strict guest memory).
+        assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0, 4, 0, 0], &mut m), EFAULT);
+        assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0, a, 4, 0, 0], &mut m), EFAULT);
+        let mut strict = GuestMemory::new();
+        strict.map_region(0x1000, 0x1000);
+        strict.set_strict(true);
+        assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0x1000, 64, 0, 0], &mut strict), 0);
+        assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0x1fe0, 64, 0, 0], &mut strict), EFAULT);
+        assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x9000, a, 4, 0, 0], &mut strict), EFAULT);
+        m.write_bytes(0x3000, b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0");
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, 0x9000, 0x1000, 1, 0], &mut strict), EFAULT);
+        assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, 0x1000, 0x9000, 1, 0], &mut strict), EFAULT);
+        assert!(!strict.has_fault(), "refused before touching guest memory");
+    }
+
+    /// A program that launches kernels in a loop: the first launches keep
+    /// their full statistics, every launch counts in the totals and the
+    /// energy.
+    #[test]
+    fn launch_statistics_are_bounded() {
+        let (d, mut m) = dev();
+        let buf = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
+        let src = b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0";
+        m.write_bytes(0x3000, src);
+        assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
+        m.write_u32(0x1000, buf as u32);
+        let p = dims(&mut m, [1, 1, 1, 1, 1, 1]);
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        let n = FULL_LAUNCHES as u64 + 44;
+        let mut now = 0;
+        for _ in 0..n {
+            assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, p, 0x1000, 1, 0], &mut m), 0);
+            while let Some(e) = d.next_event() {
+                now = now.max(e) + 1;
+                d.advance(now, &mut dram).unwrap();
+            }
+        }
+        let st = d.stats();
+        assert_eq!(st.launches, n);
+        assert_eq!(st.kernels.len(), FULL_LAUNCHES);
+        assert!(st.kernels.iter().all(|k| k.timeline.is_empty()));
+        assert_eq!(st.kernel_totals.len(), 1);
+        let t = &st.kernel_totals[0];
+        assert_eq!((t.kernel.as_str(), t.launches), ("k", n));
+        assert_eq!(t.warp_insts, n * st.kernels[0].warp_insts);
+        let kept_cycles: u64 = st.kernels.iter().map(|k| k.cycles).sum();
+        let min_cycles = st.kernels.iter().map(|k| k.cycles).min().unwrap();
+        assert!(t.cycles >= kept_cycles + (n - FULL_LAUNCHES as u64) * min_cycles);
+        // The energy counts every launch, not only the kept ones.
+        let kept_seconds: f64 = st.kernels.iter().map(|k| k.energy.seconds).sum();
+        let min_seconds = st.kernels.iter().map(|k| k.energy.seconds).fold(f64::MAX, f64::min);
+        assert!(st.energy.seconds >= kept_seconds + 0.999 * (n - FULL_LAUNCHES as u64) as f64 * min_seconds);
+        assert!(st.energy.total_j > 0.0);
+    }
+
+    /// Downloads hold their data until the guest collects it: queued and
+    /// undelivered download bytes are bounded (ENOMEM past the limit), and
+    /// collecting them frees room again.
+    #[test]
+    fn queued_downloads_are_bounded() {
+        let (d, mut m) = dev();
+        const CHUNK: u64 = 1 << 20;
+        let buf = d.syscall(nr::GPU_ALLOC, [CHUNK, 0, 0, 0, 0, 0], &mut m) as u64;
+        let fits = (MAX_QUEUED_DOWNLOADS / CHUNK) as usize;
+        for i in 0..fits {
+            assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x10_0000, buf, CHUNK, 0, 0], &mut m), 0, "download {i}");
+        }
+        assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x10_0000, buf, 64, 0, 0], &mut m), ENOMEM);
+        // Finished but not collected: still held.
+        let mut dram = crate::mem::Dram::new(crate::config::preset("ooo-small").unwrap().mem.dram);
+        let mut now = 1u64 << 20;
+        while d.next_event().is_some() {
+            d.advance(now, &mut dram).unwrap();
+            now *= 2;
+        }
+        assert_eq!(d.lock().download_bytes(), MAX_QUEUED_DOWNLOADS);
+        assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x10_0000, buf, 64, 0, 0], &mut m), ENOMEM);
+        // Delivered to the guest: room again.
+        let mut small = GuestMemory::new();
+        assert_eq!(d.syscall(nr::GPU_QUERY, [u64::MAX, 0, 0, 0, 0, 0], &mut small), 1);
+        assert_eq!(d.lock().download_bytes(), 0);
+        assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x10_0000, buf, 64, 0, 0], &mut m), 0);
     }
 }

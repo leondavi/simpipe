@@ -9,8 +9,8 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.4
-date-released: 2026-12-24
+version: 0.1.5
+date-released: 2026-12-25
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"
 url: "https://leondavi.github.io/simpipe"
@@ -30,3 +30,21 @@ abstract: >-
   (RV64GC) and x86-64 Linux binaries, models multithreaded in-order and
   out-of-order cores, a multi-level cache hierarchy with DRAM, modern branch
   predictors, and an open SIMT GPU for research and teaching.
+references:
+  - type: software
+    title: "simpipe (original Python model)"
+    abstract: >-
+      The original simpipe (v1): a cycle-level, multithreaded in-order CPU
+      pipeline model in Python that replays instruction traces sampled from
+      gem5. simpipe grew out of it and runs its traces and parameters with
+      `simpipe legacy`.
+    authors:
+      - family-names: Leon
+        given-names: David
+        website: "https://github.com/leondavi"
+      - family-names: Eni
+        given-names: Yossi
+        website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
+    year: 2020
+    repository-code: "https://github.com/leondavi/legacy_simpipe"
+    url: "https://github.com/leondavi/legacy_simpipe"

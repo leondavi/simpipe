@@ -97,7 +97,9 @@ pub struct ThreadStats {
 pub struct PcProfile {
     pub pc: Addr,
     pub count: u64,
-    /// Cycles this PC sat at the head of the commit window without committing.
+    /// Cycles this PC sat at the head of the commit window without committing
+    /// (out-of-order cores), or at the head of its thread's issue queue,
+    /// fetched but unable to issue (in-order cores).
     pub stall_cycles: u64,
     /// Committed loads and stores of this PC that missed in the L1D, and of
     /// those the ones that also missed in the L2 and in the L3 (or the
@@ -116,10 +118,11 @@ pub struct PcProfile {
     pub loads: u64,
     #[serde(default)]
     pub avg_load_latency: f64,
-    /// `stall_cycles` by cause (out-of-order cores; they sum to
-    /// `stall_cycles`): the head is a load served by the L1D, the L2, the L3
-    /// or memory, the store buffer is full, or the head waits for operands
-    /// or a functional unit (`stall_core`).
+    /// `stall_cycles` by cause (they sum to `stall_cycles`): the head is a
+    /// load (out-of-order) or waits for one (in-order) served by the L1D,
+    /// the L2, the L3 or memory, the store buffer is full (in-order: or must
+    /// drain first), or the head waits for operands or a functional unit
+    /// (`stall_core`).
     #[serde(default)]
     pub stall_l1: u64,
     #[serde(default)]
@@ -133,7 +136,7 @@ pub struct PcProfile {
     #[serde(default)]
     pub stall_core: u64,
     /// Cycles lost to the misprediction recovery of this branch (fetch
-    /// blocked or on the wrong path, then the redirect), out-of-order cores.
+    /// blocked or on the wrong path, then the redirect), in thread-cycles.
     #[serde(default)]
     pub bad_spec_cycles: u64,
 }
@@ -322,6 +325,47 @@ pub struct CoreStats {
     /// Wrong-path execution (out-of-order cores with `ooo.wrong_path`).
     #[serde(default)]
     pub wrong_path: WrongPathStats,
+    /// Per hardware thread of a simultaneously multithreaded out-of-order
+    /// core (`ooo.threads` > 1; empty otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smt_threads: Vec<SmtThreadStats>,
+}
+
+/// One hardware thread of a simultaneously multithreaded out-of-order core.
+/// Its top-down slots are its own renamed micro-ops plus an equal share of
+/// the core's lost slots, so the threads' slots sum to the core's; its
+/// dispatch stalls count the cycles this thread was held back.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SmtThreadStats {
+    /// The thread's number within its core, and its hardware thread id.
+    pub thread: u32,
+    pub tid: u32,
+    /// Cycles until the thread's last instruction left the core (the run's
+    /// cycles while it runs).
+    pub cycles: u64,
+    pub insts: u64,
+    pub uops: u64,
+    /// `insts / cycles`.
+    pub ipc: f64,
+    /// Cycles the fetch port served this thread, and their fraction of all
+    /// fetch cycles (the fetch-slot split).
+    pub fetch_cycles: u64,
+    pub fetch_share: f64,
+    pub fetched_uops: u64,
+    pub renamed_uops: u64,
+    pub squashed_uops: u64,
+    /// Branch mispredictions of this thread.
+    pub mispredicts: u64,
+    /// Mean reorder-buffer and issue-queue entries held, and the fraction of
+    /// the core's occupancy (entries x cycles) they are.
+    pub avg_rob_occupancy: f64,
+    pub avg_iq_occupancy: f64,
+    pub rob_share: f64,
+    pub iq_share: f64,
+    pub topdown: TopDown,
+    pub stalls: DispatchStalls,
+    pub exit_code: Option<i64>,
 }
 
 impl CoreStats {
@@ -449,6 +493,9 @@ pub struct SimStats {
     /// Energy and power estimate (first-order model, see `energy`).
     #[serde(default)]
     pub energy: crate::energy::EnergyReport,
+    /// Region of interest of a multithreaded run (see `multicore`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roi: Option<crate::multicore::RoiStats>,
 }
 
 impl SimStats {
@@ -591,7 +638,14 @@ impl SimStats {
 
     /// Human-readable summary report.
     pub fn report(&self) -> String {
+        self.report_with(false)
+    }
+
+    /// The summary report; `full_threads` lists every core and thread of a
+    /// multithreaded run instead of the busiest ones (`--threads-report`).
+    pub fn report_with(&self, full_threads: bool) -> String {
         use std::fmt::Write;
+        let compact = crate::multicore::compact(self, full_threads);
         let mut s = String::new();
         let _ = writeln!(s, "==================== simpipe report ====================");
         let _ = writeln!(s, "config        : {} ({})", self.config_name, self.isa);
@@ -603,7 +657,7 @@ impl SimStats {
         let _ = writeln!(s, "instructions  : {}", self.insts);
         let _ = writeln!(s, "IPC           : {:.4}", self.ipc);
         let _ = writeln!(s, "host time     : {:.3}s ({:.1} KIPS)", self.host_seconds, self.kips);
-        for c in &self.cores {
+        for c in self.cores.iter().take(if compact { 0 } else { usize::MAX }) {
             let _ = writeln!(s, "--- core {} [{}]", c.core, c.model);
             let _ = writeln!(s, "  IPC {:.4}  CPI {:.4}  uops {}  squashed {}", c.ipc, c.cpi, c.uops, c.squashed_uops);
             let _ = writeln!(
@@ -633,6 +687,24 @@ impl SimStats {
                     c.avg_rob_occupancy, c.avg_iq_occupancy, c.avg_load_latency, c.store_forwards
                 );
             }
+            for t in &c.smt_threads {
+                let f = t.topdown.fractions();
+                let _ = writeln!(
+                    s,
+                    "  thread {}: IPC {:.4}  insts {}  fetch {:.1}%  ROB {:.1}%  IQ {:.1}%  retiring {:.1}%  bad-spec \
+                     {:.1}%  frontend {:.1}%  backend {:.1}%",
+                    t.thread,
+                    t.ipc,
+                    t.insts,
+                    t.fetch_share * 100.0,
+                    t.rob_share * 100.0,
+                    t.iq_share * 100.0,
+                    f[0].1 * 100.0,
+                    f[1].1 * 100.0,
+                    f[2].1 * 100.0,
+                    (f[3].1 + f[4].1) * 100.0
+                );
+            }
             let w = &c.wrong_path;
             if w.episodes > 0 {
                 let _ = writeln!(
@@ -642,7 +714,10 @@ impl SimStats {
                 );
             }
         }
-        for c in &self.caches {
+        if compact {
+            s.push_str(&crate::multicore::cache_summary(self));
+        }
+        for c in self.caches.iter().take(if compact { 0 } else { usize::MAX }) {
             let _ = writeln!(
                 s,
                 "{:<5} accesses {:>10}  miss rate {:>6.2}%  MPKI {:>7.2}  mshr-merge {}  prefetch {}/{} useful",
@@ -666,15 +741,7 @@ impl SimStats {
                 d.total_latency as f64 / (d.reads + d.writes).max(1) as f64
             );
         }
-        if let Some(t) = &self.threading {
-            let _ = writeln!(
-                s,
-                "threads: {} created on {} contexts  switches {}  preemptions {}  migrations {}  futex waits {}",
-                t.threads_created, t.contexts, t.context_switches, t.preemptions, t.migrations, t.futex_waits
-            );
-            let per: Vec<String> = t.threads.iter().map(|th| format!("{}:{}", th.tid, th.insts)).collect();
-            let _ = writeln!(s, "  instructions per thread (tid:insts) {}", per.join(" "));
-        }
+        s.push_str(&crate::multicore::report_section(self, full_threads));
         if let Some(c) = &self.coherence {
             let _ = writeln!(
                 s,
@@ -692,6 +759,7 @@ impl SimStats {
             for (a, n) in c.false_sharing_lines.iter().take(3) {
                 let _ = writeln!(s, "  false sharing: line 0x{a:x} {n} misses");
             }
+            crate::mem::coherence::report_more(c, &mut s);
         }
         if let Some(n) = &self.noc {
             let _ = writeln!(
@@ -703,6 +771,7 @@ impl SimStats {
                 n.avg_latency(),
                 n.contention_cycles
             );
+            crate::mem::coherence::report_noc(n, self.cycles, &mut s);
         }
         let e = &self.energy;
         if e.total_j > 0.0 {

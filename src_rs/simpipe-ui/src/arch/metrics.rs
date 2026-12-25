@@ -379,6 +379,14 @@ impl CpuEval<'_> {
         self.cfg.model == CoreModel::Ooo
     }
 
+    /// Architectural registers kept out of each physical file: the ISA's,
+    /// once per simultaneous thread of an out-of-order core.
+    fn arch_reserved(&self) -> (u32, u32, u32) {
+        let (ai, af, av) = self.w.arch_regs;
+        let n = if self.ooo() { self.cfg.ooo.threads.max(1) } else { 1 };
+        (ai * n, af * n, av * n)
+    }
+
     fn core(&self, k: u16) -> Option<&CoreCtr> {
         self.w.cores.get(k as usize)
     }
@@ -523,7 +531,7 @@ impl CpuEval<'_> {
         let a = &c.act;
         let o = &self.cfg.ooo;
         let io = &self.cfg.inorder;
-        let (ai, af, av) = self.w.arch_regs;
+        let (ai, af, av) = self.arch_reserved();
         match p {
             Probe::DirPred(_) => Reading::with(
                 ratio(c.bp.cond_branches as f64, cy * self.bp_slots()),
@@ -544,7 +552,11 @@ impl CpuEval<'_> {
                 Reading::of(ratio((c.cycles - a.fetch_hist.first().copied().unwrap_or(0).min(c.cycles)) as f64, cy))
             }
             Probe::FetchQueue(_) => {
-                let cap = if self.ooo() { o.fetch_buffer as f64 } else { (io.threads * io.fetch_queue) as f64 };
+                let cap = if self.ooo() {
+                    (o.fetch_buffer * o.threads.max(1)) as f64
+                } else {
+                    (io.threads * io.fetch_queue) as f64
+                };
                 Reading::of(ratio(a.fetch_queue_occ as f64, cy * cap))
             }
             Probe::DecodeLane(_, i) => Reading::of(lane_share(&a.fetch_hist, i as usize, c.cycles)),
@@ -560,7 +572,7 @@ impl CpuEval<'_> {
             }
             Probe::IntRegs(_) => Reading::of(ratio(a.int_regs_occ as f64, cy * rename_pool(o.int_phys_regs, ai))),
             Probe::FpRegs(_) => Reading::of(ratio(a.fp_regs_occ as f64, cy * rename_pool(o.fp_phys_regs, af))),
-            Probe::VecRegs(_) => Reading::of(ratio(a.vec_regs_occ as f64, cy * rename_pool(o.vec_phys_regs, av))),
+            Probe::VecRegs(_) => Reading::of(ratio(a.vec_regs_occ as f64, cy * rename_pool(o.vec_regs(), av))),
             Probe::Port(_, pool, u) => {
                 let b = a.fu_unit_busy.get(pool as usize).and_then(|v| v.get(u as usize)).copied().unwrap_or(0);
                 Reading::of(ratio(b as f64, cy))
@@ -650,7 +662,7 @@ impl CpuEval<'_> {
         let cy = c.cycles;
         let a = &c.act;
         let o = &self.cfg.ooo;
-        let (ai, af, av) = self.w.arch_regs;
+        let (ai, af, av) = self.arch_reserved();
         let mut row = |l: &str, s: String| v.push((l.to_string(), s));
         match p {
             Probe::DirPred(_) => {
@@ -708,7 +720,7 @@ impl CpuEval<'_> {
                 let (occ, cap, arch) = match p {
                     Probe::IntRegs(_) => (a.int_regs_occ, o.int_phys_regs, ai),
                     Probe::FpRegs(_) => (a.fp_regs_occ, o.fp_phys_regs, af),
-                    _ => (a.vec_regs_occ, o.vec_phys_regs, av),
+                    _ => (a.vec_regs_occ, o.vec_regs(), av),
                 };
                 row("Mean renamed registers", format!("{:.1}", occ as f64 / cy.max(1) as f64));
                 row(
@@ -755,7 +767,8 @@ impl CpuEval<'_> {
             Probe::Thread(_, t) => {
                 row("Micro-ops issued", num(c.thread_uops.get(t as usize).copied().unwrap_or(0)));
                 row("Instructions", num(c.thread_insts.get(t as usize).copied().unwrap_or(0)));
-                row("Definition", "the thread's issued micro-ops / (cycles x issue width)".into());
+                let what = if self.ooo() { "committed" } else { "issued" };
+                row("Definition", format!("the thread's {what} micro-ops / (cycles x issue width)"));
             }
             Probe::FlowLoads(_) => {
                 row("Loads", num(c.loads));
@@ -1374,7 +1387,7 @@ pub(crate) mod tests {
         let free = |phys: u32, arch: u32| (phys - arch) as u64 * 1000;
         w.cores[0].act.int_regs_occ = free(o.int_phys_regs, 31);
         w.cores[0].act.fp_regs_occ = free(o.fp_phys_regs, 32);
-        w.cores[0].act.vec_regs_occ = free(o.vec_phys_regs, 32);
+        w.cores[0].act.vec_regs_occ = free(o.vec_regs(), 32);
         w.arch_regs = Isa::Riscv.arch_regs();
         let e = CpuEval { cfg: &cfg, w: &w };
         for p in [Probe::IntRegs(0), Probe::FpRegs(0), Probe::VecRegs(0)] {

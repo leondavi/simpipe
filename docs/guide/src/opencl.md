@@ -1,12 +1,12 @@
 ---
 title: OpenCL kernels
 badge: New
-description: Write GPU kernels for simpipe in OpenCL C. Kernels are compiled with the open-source clang to SPIR-V and translated into simpipe's SIMT ISA - no CUDA or vendor tools.
-lede: You can write simpipe GPU kernels in OpenCL C, the open, C-based kernel language. simpipe compiles them with the open-source clang to SPIR-V, the Khronos Group's open intermediate format, and translates the SPIR-V into its own SIMT ISA. No CUDA, no vendor driver and no GPU are needed.
+description: Write GPU kernels for simpipe in OpenCL C - sub-group and work-group functions, barriers, fences and atomics with memory scopes included. Kernels are compiled with the open-source clang to SPIR-V and translated into simpipe's SIMT ISA, with no vendor tools.
+lede: Hand-written assembly is the best way to see how a GPU works, but not the fastest way to write a parallel algorithm. For that, write your simpipe kernels in OpenCL C, the open, C-based kernel language. simpipe compiles them with the open-source clang to SPIR-V, the Khronos Group's open intermediate format, and translates the SPIR-V into its own SIMT ISA. You need no vendor driver, no vendor toolkit and no GPU.
 ---
 
-:::new This feature is new
-OpenCL support is new in simpipe and is being completed right now. This page documents the agreed interface; details of the generated code may still change. Please report kernels that do not compile or translate as you expect on the [issue tracker](https://github.com/leondavi/simpipe/issues).
+:::new Work-group functions and memory scopes
+OpenCL kernels can now use the work-group functions (`work_group_reduce_add` and friends), `work_group_barrier` with a memory scope, `mem_fence` and `atomic_work_item_fence`, and SPIR-V atomics keep their ordering and scope. The translator keeps growing: if a kernel does not compile or translate as you expect, please report it on the [issue tracker](https://github.com/leondavi/simpipe/issues).
 :::
 
 ## How it works
@@ -90,19 +90,20 @@ __kernel void vector_add(__global const float *a, __global const float *b,
 }
 ```
 
-Launch it exactly like a SIMT kernel. The buffers map to the `__global` pointer parameters in order, and the scalar to `n`:
+Launch it exactly like a SIMT kernel; simpipe compiles it on the fly. The buffers map to the `__global` pointer parameters in order, and the scalar to `n`:
 
 ```shell
 simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
     --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
 ```
 
-```text
+```output
 kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
 cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
 occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
-L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 0
+L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
+L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
 issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
@@ -110,13 +111,13 @@ buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 ```
 
-`buffer 2` holds `a + b`. The output has the same form as for `.simt` kernels: cycles, IPC, SIMD efficiency, occupancy and its limiter, coalescing, cache statistics, the issue-slot breakdown and the first elements of each buffer. The [GPU guide](gpu-simt.html) explains every number.
+`buffer 2` holds `a + b`. The output has the same form as for `.simt` kernels: cycles, IPC, SIMD efficiency, occupancy and its limiter, coalescing, cache statistics, the issue-slot breakdown and the first elements of each buffer. The [GPU guide](gpu-simt.html) explains every number. The compiled kernel even beats the hand-written `vector_add.simt` slightly (965 cycles against 998): its translation reads the special registers directly as operands and computes each address with one `mad`, so it issues 480 SG instructions instead of 608.
 
 simpipe uses OpenCL's names for the execution hierarchy. `--grid` is the number of **Work-Groups (WGs)** and `--block` (or `--wg`) the **WG size** (the local size); the global size is their product. Each **work-item** is a simpipe thread, the threads of a WG run in **Sub-Groups (SGs)** of `warp_size` lanes, each WG runs on one **Compute Unit (CU)**, and its `__local` arrays live in the CU's **local memory**.
 
 ## Seeing the generated SIMT
 
-`simpipe opencl` shows what the GPU will run:
+Curious what the compiler made of your kernel? `simpipe opencl` shows what the GPU will run:
 
 ```shell
 simpipe opencl examples/gpu/opencl/vector_add.cl                 # print the SIMT assembly
@@ -125,9 +126,9 @@ simpipe opencl examples/gpu/opencl/vector_add.cl --listing       # assembled lis
 simpipe opencl kernels.cl --kernel matmul_tiled                  # pick one kernel from a file
 ```
 
-For `vector_add`, the translation looks like this. It is **illustrative**: the exact registers, block labels and instruction choices depend on the clang version and on the translator, which is still evolving.
+For `vector_add` the translation looks like this (with comments added on the right). The exact registers, block labels and instruction choices depend on the clang version and on the translator, so yours may differ slightly.
 
-```simt title="vector_add.simt (generated, illustrative)"
+```simt title="vector_add.simt (generated)"
 // Generated by simpipe from SPIR-V (OpenCL C kernel `vector_add`).
 // Parameters (ld.param index):
 //   [0] __global pointer (buffer address)
@@ -155,7 +156,7 @@ BB2:
     exit
 ```
 
-Compare it with the hand-written [`vector_add.simt`](gpu-simt.html#your-first-kernel-vector-add): the structure is the same. Each SPIR-V basic block becomes a labelled block, `get_global_id(0)` becomes one `mad`, and the `if` becomes a guarded branch whose reconvergence point (`BB2`) the assembler computes. You can save the output with `-o`, edit it by hand, and run the `.simt` file: a good way to learn what a compiler does.
+Compare it with the hand-written [`vector_add.simt`](gpu-simt.html#your-first-kernel-vector-add): the structure is the same. Each SPIR-V basic block becomes a labelled block, `get_global_id(0)` becomes one `mad`, and the `if` becomes a guarded branch whose reconvergence point (`BB2`) the assembler computes. Save the output with `-o`, edit it by hand and run the `.simt` file: it is a good way to learn what a compiler does.
 
 ## Using OpenCL from Python
 
@@ -206,25 +207,31 @@ The translator covers the subset of OpenCL C 1.2 that classic GPU kernels use.
 | Supported | |
 |---|---|
 | Work-item functions | `get_global_id`, `get_local_id`, `get_group_id`, `get_local_size`, `get_num_groups`, `get_global_size` |
-| Types | `int`, `uint`, `float`, and narrower integers in memory (`char`, `uchar`, `short`, `ushort`) |
+| Types | `int`, `uint`, `float`, `bool`, `long` and `ulong` in registers (see [64-bit integers](#64-bit-integers)), narrower integers (`char`, `uchar`, `short`, `ushort`), and vectors of them (`float4` and so on, split into components) |
 | Arithmetic | Integer and float arithmetic, comparisons, bitwise operations, shifts, conversions |
-| Math builtins | `fabs`, `fmin`, `fmax`, `clamp`, `mix`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod`, `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
+| Math builtins | `fabs`, `fmin`, `fmax`, `clamp`, `mix`, `copysign`, `floor`, `ceil`, `trunc`, `rint`, `round`, `fmod` (exact), `sqrt`, `rsqrt`, `sin`, `cos`, `tan`, `exp`, `exp2`, `exp10`, `log`, `log2`, `log10`, `pow`, `pown`, `powr`, `mad`, `fma`, and their `native_` and `half_` forms |
 | Integer builtins | `abs`, `abs_diff`, `min`, `max`, `clamp`, `mul_hi`, `mad24`, `mul24`, `clz`, `ctz`, `popcount`, `rotate` |
-| Sub-groups | The `cl_khr_subgroups`, `cl_khr_subgroup_shuffle` and `cl_khr_subgroup_shuffle_relative` functions on `int`, `uint` and `float` (see [Sub-groups](#sub-groups)) |
+| Vector loads and stores | `vload2`, `vload3`, `vload4`, ... and `vstore2`, `vstore3`, `vstore4`, ... on `__global` and `__local` pointers |
 | Control flow | `if`/`else`, loops, `break`, `continue` |
 | Memory | `__global` buffers and `__local` arrays declared inside the kernel; private scalar variables live in registers |
-| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE)` and `barrier(CLK_GLOBAL_MEM_FENCE)` |
-| Atomics | `atomic_add`, `atomic_sub`, `atomic_inc`, `atomic_dec`, `atomic_min`, `atomic_max`, `atomic_xchg`, `atomic_cmpxchg` on `__global` and `__local` 32-bit integers |
+| Sub-groups | The `cl_khr_subgroups`, `cl_khr_subgroup_shuffle` and `cl_khr_subgroup_shuffle_relative` functions on `int`, `uint` and `float` (see [Sub-groups](#sub-groups)) |
+| Work-groups | `work_group_reduce_*`, `work_group_scan_inclusive_*`, `work_group_scan_exclusive_*` (`add`, `min`, `max`), `work_group_broadcast` (1 to 3 ids), `work_group_any` and `work_group_all`, on `int`, `uint` and `float` (see [Work-group functions](#work-group-functions)) |
+| Synchronization | `barrier` and `work_group_barrier` (with a memory scope), `mem_fence`, `read_mem_fence`, `write_mem_fence`, `atomic_work_item_fence` (see [Fences and memory scopes](#fences-and-memory-scopes)) |
+| Atomics | `atomic_add`, `atomic_sub`, `atomic_inc`, `atomic_dec`, `atomic_min`, `atomic_max`, `atomic_xchg`, `atomic_cmpxchg`, `atomic_and`, `atomic_or`, `atomic_xor` on `__global` and `__local` 32-bit integers |
 
 | Not supported | Why |
 |---|---|
 | `double` | The SIMT ISA has 32-bit registers only |
-| 64-bit integer arithmetic (`long`, `ulong`) | Same reason. Pointers are 32-bit device addresses |
+| 64-bit integers in memory (`long` buffers) and in atomics, 64-bit division of values beyond 32 bits | Registers are 32 bits wide; see [64-bit integers](#64-bit-integers) |
 | Images and samplers | The GPU model has no texture units |
 | `printf` | No device-side output; read results from buffers instead |
 | Private arrays, `__constant` program-scope data | Use `__local` memory or registers, and pass constants as a `__global` buffer |
 
-When a kernel uses something outside the subset, the translator stops with an error that names the unsupported operation.
+When a kernel uses something outside the subset, the translator stops with an error that names the unsupported operation, with one exception, which is computed without an error:
+
+| Known limitation | Example | What to do |
+|---|---|---|
+| A 64-bit sum or difference of sign-extended `int` values is computed in 32 bits, as clang's `int` loop counters and indices are | `long d = (long)a - (long)b;` with `int a = 2000000000, b = -2000000000` gives -294967296, not 4000000000 | Keep the arithmetic in `int` when the result fits. When it may not, give the operation an operand that is a genuine 64-bit value, built from its halves (`long x = ((long)(a >> 31) << 32) \| (uint)a;`) or produced by a product (`(long)b * k` with `k` a run-time `long`). Sums of `uint` values widened with `(ulong)` are always exact. See [64-bit integers](#64-bit-integers) |
 
 ### Bit operations
 
@@ -238,6 +245,25 @@ When a kernel uses something outside the subset, the translator stops with an er
 | `rotate(x, n)` | `shl`, `shr`, `or` | `n` is taken modulo the width, so a negative `n` rotates right |
 
 `ctz` is an OpenCL C 2.0 built-in. simpipe declares it for OpenCL C 1.2, so `ctz` works in any kernel.
+
+### 64-bit integers
+
+Registers are 32 bits wide and device addresses are 32-bit, so a `long` or `ulong` value lives in one register (its low half) plus, where that half can matter, a second one for its high half. clang writes `size_t` arithmetic (work-item ids, indices, pointer offsets) in 64 bits; such values only feed addresses and truncations and compile to the same 32-bit instructions as `int` code. The high half is computed only where something reads it.
+
+| On `long` and `ulong` | Result |
+|---|---|
+| `+`, `-`, `*`, unary `-`, `~`, `&`, `\|`, `^`, `<<` and `>>` (by a constant or a variable), comparisons, `?:`, casts to and from `int`, `uint` and `float` | Exact. Products, shifts, 64-bit constants and sums that can leave the 32-bit range get a high half: `mul.hi`, an add with carry, a two-word shift or comparison |
+| `abs`, `abs_diff`, `min`, `max`, `clamp`, `popcount`, `clz`, `ctz`, `rotate` | Exact |
+| `/` and `%` | Exact when both operands are 32-bit values of one signedness cast to 64 bits (`(ulong)a / (ulong)b`, `(long)x % (long)y`); otherwise rejected with an error |
+| `long` buffers, 64-bit atomics, sub-group and work-group functions, `mul_hi`, `convert_long_sat` | Rejected with an error |
+
+One assumption remains, the one OpenCL C makes for `int`, whose overflow is undefined: a sum or difference with a sign-extended `int` operand, and a 64-bit loop counter stepped by a constant or by a signed value, are assumed to stay within 32 bits. clang widens `int` indices, loop counters and loop bounds to 64 bits, and the assumption keeps them on their 32-bit code. Genuine `long` arithmetic on `int` values compiles to the same SPIR-V, so `(long)x - (long)y` for two `int` values is computed in 32 bits too, without an error: with `x = 2000000000` and `y = -2000000000` it gives -294967296 instead of 4000000000. When such a result can leave the `int` range, keep one operand a genuine 64-bit value. Build it from its halves, `((long)(x >> 31) << 32) | (uint)x`, or make it the product of a multiplication by a run-time value. Constant tricks do not help, because clang folds `(long)x * 1L` and casts through `ulong` back to the same code. A run-time check could catch the case, for example a debug mode that compares the high word of such a sum with the sign of its low word and reports a mismatch, but the translator does not do this. Every other sum is computed exactly, including those of `uint` values (`(ulong)a + b`). A `long` kernel parameter takes a 32-bit value from the host, sign-extended.
+
+### Math precision
+
+`exp2`, `log2`, `sin`, `cos`, `sqrt` and `rsqrt` are one SFU instruction each, and the SFU instructions are modelled as correctly rounded or nearly so. `exp`, `exp10` and the `pow` functions need more: `ex2(x * log2(e))` drops the low bits of the product, which costs tens of ulp for large arguments. Their full-precision forms reduce the argument first, and `pow` computes the logarithm of the base in two floats, so they meet OpenCL 1.2's bounds (3 ulp for `exp` and `exp10`, 16 for `pow`, `pown` and `powr`; below 1 ulp as measured). That takes instructions: about 25 for `exp` and `exp10` (one `ex2`), and about 90 for `pow` (one `lg2`, two `ex2` and two divisions). The `native_` and `half_` forms keep the single SFU sequence; use them where speed matters more than the last bits.
+
+`fmod` is exact for all operands, as IEEE 754 defines it: it reduces the integer significands 8 bits per step with `rem.u32` in a short loop, which runs once per 8 bits of exponent difference (not at all when the exponents are equal).
 
 ## Sub-groups
 
@@ -272,10 +298,10 @@ clang turns the calls into SPIR-V group instructions, which simpipe translates a
 | `sub_group_scan_inclusive_{add,min,max}(T x)` | `sgscan.{add,min,max}` |
 | `sub_group_scan_exclusive_{add,min,max}(T x)` | `sgscan.excl.{add,min,max}` |
 | `sub_group_broadcast(T x, uint id)`, `sub_group_shuffle(T x, uint id)` | `shfl.idx` |
-| `sub_group_shuffle_xor(T x, uint mask)` | `shfl.bfly` |
+| `sub_group_shuffle_xor(T x, uint mask)` | `shfl.bfly` (another name for `shfl.xor`) |
 | `sub_group_shuffle_up(T x, uint delta)`, `sub_group_shuffle_down(T x, uint delta)` | `shfl.up`, `shfl.down` |
 | `sub_group_any(int p)`, `sub_group_all(int p)` | `vote.any`, `vote.all` (result 1 or 0) |
-| `sub_group_barrier(flags)` | `vote.any` on a dead predicate, plus `membar` for `CLK_GLOBAL_MEM_FENCE` |
+| `sub_group_barrier(flags [, scope])` | `vote.any` on a dead predicate, plus `membar.acq_rel.sg` for `CLK_GLOBAL_MEM_FENCE` (or at `scope`) |
 
 The details:
 
@@ -283,9 +309,83 @@ The details:
 * **Results.** Reductions and scans run in lane order, so a `float` sum is the same on every run. The exclusive scans start from the identity: 0 for `add`, the type's largest value for `min` (`+INFINITY` for `float`) and its smallest for `max` (`-INFINITY`).
 * **Shuffles.** A source lane outside the SG, or one that is not in the partial last SG, returns the caller's own value (the OpenCL result is undefined there).
 * **`sub_group_barrier`.** Under SIMT the lanes of an SG run in lockstep, but under the `its` and `mimd` [execution models](gpu-simt.html#divergence-and-automatic-reconvergence) they do not. The barrier is therefore a cheap SG collective, at which every thread of the SG waits under `mimd`. Local memory needs no fence: the SGs of a CU see its accesses in order.
-* **Types.** Values must be `int`, `uint` or `float`. A 64-bit value such as `get_local_id(0)` (a `size_t`) is rejected with an error: cast it to `uint` first. The work-group functions (`work_group_reduce_add` and so on) are not supported.
+* **Types.** Values must be `int`, `uint` or `float`. A 64-bit value such as `get_local_id(0)` (a `size_t`) is rejected with an error: cast it to `uint` first.
 
 The SG size is not fixed at compile time: one translated kernel runs with any `warp_size`, and `get_sub_group_size()` follows the configuration.
+
+## Work-group functions
+
+Written by hand, a sum, a maximum or a prefix sum over a whole work-group takes local memory, a loop and a barrier per step. The OpenCL C 2.0 work-group functions do it in one call, and simpipe accepts them in OpenCL C 1.2 kernels too (it declares them for you). Each call becomes a single WG collective instruction: every work-item contributes its value, its SG waits until every SG of the WG has arrived (as at a barrier), and the results are computed as SG reductions followed by a reduction of the SG partials.
+
+Save this kernel as `normalize.cl`:
+
+```opencl title="normalize.cl: divide by the WG's maximum"
+__kernel void normalize(__global float *x) {
+    size_t i = get_global_id(0);
+    float m = work_group_reduce_max(x[i]);
+    x[i] = x[i] / m;
+}
+```
+
+and run it on two WGs of 100 work-items, which is deliberately not a multiple of the SG size:
+
+```shell
+simpipe gpu normalize.cl --grid 2 --block 100 --buffer f32:200:iota
+```
+
+```output
+buffer 0 (f32[200]): [0, 0.01010101, 0.02020202, 0.030303031, 0.04040404, 0.05050505, 0.060606062, 0.07070707, ...]
+```
+
+The first WG holds 0 to 99, so each value is divided by 99. `simpipe opencl normalize.cl` shows the single `wgreduce.max.f32` it became. The functions and their instructions:
+
+| Function | SIMT |
+|---|---|
+| `work_group_reduce_{add,min,max}(T x)` | `wgreduce.{add,min,max}` |
+| `work_group_scan_inclusive_{add,min,max}(T x)` | `wgscan.{add,min,max}` |
+| `work_group_scan_exclusive_{add,min,max}(T x)` | `wgscan.excl.{add,min,max}` |
+| `work_group_broadcast(T x, size_t id [, id_y [, id_z]])` | the linear id `x + size_x * (y + size_y * z)`, then `wgbcast` |
+| `work_group_any(int p)`, `work_group_all(int p)` | `wgreduce.max` / `wgreduce.min` of `p != 0` (result 1 or 0) |
+
+What to know:
+
+* **Any WG size.** The WG size need not be a multiple of the SG size, and the WG may be 2-D or 3-D: work-items are ordered by their linear local id.
+* **Results.** Each SG combines its work-items in order, then the SG partials are combined in SG order, so a `float` sum is the same on every run and on every execution model. The exclusive scans start from the identity, as for sub-groups.
+* **Cost.** The SGs wait for each other as at `barrier()`; the results are ready `2 * shared_latency + shfl_latency * (log2(SG size) + log2(SGs per WG))` cycles after the last SG arrived, the latency of the composition they replace. `wg_collectives` in the statistics counts them.
+* **Rules.** As OpenCL requires, every work-item of the WG must reach the same work-group function: SGs at different ones stop the kernel with an error. `work_group_broadcast` from a work-item outside the WG, or one that exited before the call, is an error.
+
+## Fences and memory scopes
+
+A barrier, a fence and an atomic each order memory for some set of work-items: their **scope**, which is the SG, the WG, the device, or the device and the host. simpipe keeps the scope through the translation, so each one costs what it should. A WG-scope fence waits for the work-item's earlier memory operations and nothing more. Under `memory_model = "relaxed"`, only an acquire at device scope also discards the CU's L1 copies, since the SGs of a WG share one L1. Under the default coherent model the fences change no results, but they still cost the wait. The [GPU guide](gpu-simt.html) explains the scopes from the hardware side.
+
+| OpenCL C | SIMT |
+|---|---|
+| `barrier(CLK_LOCAL_MEM_FENCE)` | `bar.sync` |
+| `barrier(CLK_GLOBAL_MEM_FENCE)` (with or without the local flag) | `bar.sync.wg`: the barrier completes once the WG's outstanding accesses have |
+| `work_group_barrier(flags, memory_scope_device)` with the global flag | `bar.sync.dev`: under `relaxed` also invalidates the L1 when it releases |
+| `mem_fence(flags)`, `read_mem_fence(flags)`, `write_mem_fence(flags)` | `membar.acq_rel.wg`, `membar.acquire.wg`, `membar.release.wg` |
+| `atomic_work_item_fence(flags, order, scope)` | `membar.ORDER.SCOPE` (local memory alone: at most `.wg`) |
+| OpenCL 1.2 atomics (`atomic_add`, ...) | relaxed: `atom.OP` (performed at the L2) |
+| SPIR-V atomics with an ordering (OpenCL C 2.0) | `atom.OP.ORDER.SCOPE`; an atomic load becomes `ld.global.acquire.SCOPE`, or `ld.global.cg` when relaxed at device scope; an atomic store `st.global.release.SCOPE` |
+
+One practical consequence: `barrier(CLK_GLOBAL_MEM_FENCE)` waits for the WG's outstanding global accesses before it releases, so it can cost more than `barrier(CLK_LOCAL_MEM_FENCE)`. Use the local flag when the work-items only share `__local` memory.
+
+Release and acquire through a flag between WGs, which may run on different CUs, look like this:
+
+```opencl title="Publish a value to another WG"
+// producer
+data[0] = 42;
+atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+atomic_xchg(flag, 1);
+// consumer
+while (atomic_add(flag, 0) == 0) {}
+atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+int v = data[0];
+```
+
+Under the relaxed model the consumer's acquire fence matters: without it, a copy of `data[0]` read earlier can still sit in its CU's L1. The hand-written [`message_passing.simt`](gpu-simt.html#fences-and-memory-scopes) shows exactly that stale read.
+
+The OpenCL C 2.0 explicit atomics (`atomic_load_explicit` and so on) need OpenCL C 2.0, which simpipe's compiler front end does not use; a `.spv` file compiled elsewhere is translated with its orderings and scopes.
 
 ## The examples
 
@@ -304,7 +404,7 @@ For the 2-D matrix kernels, launch a 2-D grid, for example `--grid 4,4 --block 1
 
 [`examples/gpu/opencl/suite`](https://github.com/leondavi/simpipe/tree/master/examples/gpu/opencl/suite) holds nine larger kernels written for simpipe: breadth-first search, a 2-D heat-diffusion stencil, the k-means assignment step, a histogram, a prefix sum, sparse matrix-vector multiplication (CSR), an n-body force step, a dense neural-network layer (forward and weight update) and a Needleman-Wunsch dynamic-programming wavefront. Each one has host code that builds its input, runs it and checks the result bit for bit against a CPU reference. Run them all on several GPU presets and get a table of cycles, IPC, L2 hit rate and DRAM traffic with
 
-```bash
+```shell
 python3 examples/gpu/opencl/suite/run_suite.py edu-tiny edu-small research-medium
 ```
 

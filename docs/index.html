@@ -108,13 +108,14 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.4 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.5 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
-      simpipe is a fast, flexible and accurate micro-architecture simulator. Its Rust engine runs
-      unmodified RISC-V (RV64GC) and x86-64 Linux binaries on multithreaded in-order and
-      out-of-order cores, with a full cache hierarchy, DRAM, modern branch predictors and an open
-      SIMT GPU. No gem5 required. Drive it from the command line, from Python, or from a native GUI.
+      simpipe shows you how fast a program would run on a given machine, and why. Its Rust engine
+      runs unmodified RISC-V and x86-64 Linux binaries, single-threaded or multithreaded, on
+      in-order, out-of-order and SMT cores with caches, coherence, DRAM and modern branch
+      predictors, and it includes an open SIMT GPU. No gem5, no traces, no images. Drive it from
+      the command line, from Python, or from a native desktop app.
     </p>
     <div class="hero__ctas">
       <a class="btn btn--primary btn--lg" href="#start">Get started<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
@@ -124,10 +125,10 @@
     </div>
     <div class="install-chip">
       <span class="install-chip__prompt" aria-hidden="true">$</span>
-      <code class="install-chip__cmd">curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh</code>
-      <button class="copy-btn" type="button" data-copy-text="curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button>
+      <code class="install-chip__cmd">curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh</code>
+      <button class="copy-btn" type="button" data-copy-text="curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button>
     </div>
-    <p class="install-chip__note">One command installs simpipe on macOS and Linux. Then run <code>simpipe run coremark</code>. <a href="#start" data-open-tab="tab-install">Windows and more ways to install</a></p>
+    <p class="install-chip__note">One line installs simpipe on macOS and Linux; then try <code>simpipe run coremark</code>. <a href="#start" data-open-tab="tab-install">Windows and other ways to install</a></p>
     <ul class="hero__tags" aria-label="Highlights">
       <li>Rust engine</li><li>Python API</li><li>Native GUI</li><li>RISC-V &middot; x86-64 &middot; SIMT</li><li>Deterministic</li>
     </ul>
@@ -136,35 +137,34 @@
       <div class="term__bar">
         <span class="term__dots" aria-hidden="true"><i></i><i></i><i></i></span>
         <span class="term__title">simpipe run &mdash; ooo-medium</span>
-        <button class="copy-btn copy-btn--bar" type="button" data-copy-text="simpipe run examples/riscv/build/kernels -p ooo-medium" aria-label="Copy command">
+        <button class="copy-btn copy-btn--bar" type="button" data-copy-text="simpipe run mem-bfs -p ooo-medium" aria-label="Copy command">
           <svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy command</span>
         </button>
       </div>
-<pre class="term__body" tabindex="0"><code><span class="t-p">$</span> <span class="t-cmd">simpipe run examples/riscv/build/kernels -p ooo-medium</span>
-<span class="t-out">matmul  2673362.590</span>
-<span class="t-out">stream  1245184</span>
-<span class="t-dim">...</span>
+<pre class="term__body" tabindex="0"><code><span class="t-p">$</span> <span class="t-cmd">simpipe run mem-bfs -p ooo-medium</span>
+<span class="t-out">mem-bfs small vertices=4096 edges=16384 sources=2 reached=4096 checksum=929be34dc23e979b</span>
+<span class="t-dim">==================== simpipe report ====================</span>
 <span class="t-k">config        :</span> ooo-medium (riscv)
-<span class="t-k">cycles        :</span> <span class="t-n">27352580</span>
-<span class="t-k">instructions  :</span> <span class="t-n">35273087</span>
-<span class="t-k">IPC           :</span> <span class="t-hi">1.2896</span>
+<span class="t-k">cycles        :</span> <span class="t-n">2780465</span>
+<span class="t-k">instructions  :</span> <span class="t-n">3518199</span>
+<span class="t-k">IPC           :</span> <span class="t-hi">1.2653</span>
 <span class="t-dim">--- core 0 [ooo]</span>
-  <span class="t-k">branches</span> 4401198  <span class="t-k">mispredicts</span> 455207  <span class="t-k">MPKI</span> 12.91  <span class="t-k">accuracy</span> 89.66%
-  <span class="t-k">top-down:</span> <span class="td-ret">retiring 32.2%</span>  <span class="td-bad">bad-spec 30.6%</span>  <span class="td-fe">frontend 3.1%</span>  <span class="td-mem">backend-mem 30.2%</span>  <span class="td-core">backend-core 3.8%</span>
-  <span class="t-k">avg ROB occ</span> 77.8  <span class="t-k">IQ occ</span> 35.3  <span class="t-k">avg load latency</span> 9.6  <span class="t-k">store-&gt;load forwards</span> 12157
-<span class="t-k">l1d</span>   accesses    8044180  miss rate  15.51%  MPKI   35.37  mshr-merge 818915  prefetch 99492/84527 useful
-<span class="t-k">l2</span>    accesses     772157  miss rate  24.72%  MPKI    5.41  mshr-merge 47962  prefetch 60907/48588 useful
-<span class="t-k">dram</span>  reads 17803  writes 0  row-hit 92.4%  avg latency 100.5</code></pre>
+  <span class="t-k">branches</span> 718255  <span class="t-k">mispredicts</span> 50533  <span class="t-k">MPKI</span> 14.36  <span class="t-k">accuracy</span> 92.96%
+  <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.6%</span>  <span class="td-bad">bad-spec 49.7%</span>  <span class="td-fe">frontend 5.0%</span>  <span class="td-mem">backend-mem 9.6%</span>  <span class="td-core">backend-core 4.1%</span>
+  <span class="t-k">avg ROB occ</span> 55.9  <span class="t-k">IQ occ</span> 27.2  <span class="t-k">avg load latency</span> 5.7  <span class="t-k">store-&gt;load forwards</span> 4067
+<span class="t-k">l1d</span>   accesses     919482  miss rate  17.47%  MPKI   45.65  mshr-merge 91803  prefetch 23707/6832 useful
+<span class="t-k">l2</span>    accesses     111979  miss rate   1.77%  MPKI    0.56  mshr-merge 266  prefetch 965/852 useful
+<span class="t-k">dram</span>  reads 6926  writes 0  row-hit 67.4%  avg latency 112.3</code></pre>
       <div class="term__foot">
         <span class="term__foot-label">Top-down slots</span>
-        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 32.2 percent, bad speculation 30.6 percent, frontend bound 3.1 percent, backend memory 30.2 percent, backend core 3.8 percent">
-          <span class="td-ret" style="--w:32.2"></span><span class="td-bad" style="--w:30.6"></span><span class="td-fe" style="--w:3.1"></span><span class="td-mem" style="--w:30.2"></span><span class="td-core" style="--w:3.8"></span>
+        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 31.6 percent, bad speculation 49.7 percent, frontend bound 5.0 percent, backend memory 9.6 percent, backend core 4.1 percent">
+          <span class="td-ret" style="--w:31.6"></span><span class="td-bad" style="--w:49.7"></span><span class="td-fe" style="--w:5.0"></span><span class="td-mem" style="--w:9.6"></span><span class="td-core" style="--w:4.1"></span>
         </div>
         <ul class="tdlegend" aria-hidden="true">
           <li class="td-ret">retiring</li><li class="td-bad">bad speculation</li><li class="td-fe">frontend</li><li class="td-mem">backend memory</li><li class="td-core">backend core</li>
         </ul>
       </div>
-      <figcaption id="term-cap" class="sr-only">Real output of simpipe running the bundled RISC-V kernel suite on the ooo-medium preset.</figcaption>
+      <figcaption id="term-cap" class="sr-only">Output of simpipe running the bundled breadth-first-search benchmark, mem-bfs, on the ooo-medium preset: half of the issue slots are lost to branch mispredictions.</figcaption>
     </figure>
   </div>
 </section>
@@ -238,40 +238,65 @@
   </div>
 </section>
 
-<!-- ============================== NEW IN 0.1.4 ============================== -->
+<!-- ============================== NEW IN 0.1.5 ============================== -->
 <section class="section" id="new" aria-labelledby="new-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.4</p>
-      <h2 id="new-title">Threads, vectors, energy and a fuller GPU</h2>
-      <p class="section__lede">Multithreaded programs on coherent multi-core systems, the RISC-V vector extension, a first-order energy model, wrong-path execution, checkpoints and SimPoint, and a GPU with 16-bit floats, a matrix unit, streams and a CPU that drives it.</p>
+      <p class="eyebrow">New in 0.1.5</p>
+      <h2 id="new-title">Many threads, many cores, many sub-groups</h2>
+      <p class="section__lede">This release is about parallel code. OpenMP and POSIX threads behave as they would on a machine, out-of-order cores run several hardware threads, chips grow to dozens of coherent cores, and GPU work-groups synchronize with scoped fences, collectives and a grid-wide barrier. A new Cores tab lets you watch all of it live.</p>
     </header>
     <div class="features">
       <article class="feature">
-        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
-        <h3>Multithreaded programs</h3>
-        <p>One pthreads program runs as a single process whose threads share its memory and run on every core, with deterministic scheduling.</p>
-        <ul class="feature__list"><li>MESI or MOESI directory coherence</li><li>Crossbar, ring or mesh interconnect with L3 slices</li><li>True and false sharing counted per core</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
-        <h3>RISC-V vectors and more</h3>
-        <p>The V extension 1.0 with configurable VLEN and a beat-based vector unit, checked against a reference emulator.</p>
-        <ul class="feature__list"><li>Zbs, Zbc, Zfh, Zvfh, Zicbo*, Zcb</li><li>Programs read simulated cycles and time</li><li>DDR5, LPDDR5 and HBM2E DRAM presets</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
-        <h3>Energy and deeper analysis</h3>
-        <p>Energy, power and energy-delay product for every run, a Power view of the chip, and top-down analysis to level 2.</p>
-        <ul class="feature__list"><li>Wrong-path execution on the out-of-order core</li><li>Per-PC cache misses, mispredictions, stall causes</li><li>Checkpoints and SimPoint</li></ul>
-      </article>
-      <article class="feature">
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
-        <h3>A fuller GPU</h3>
-        <p>FP16 and BF16 arithmetic, an original matrix unit, a kernel profile with a roofline, and a GPU that a simulated CPU program drives.</p>
-        <ul class="feature__list"><li>L2 slices behind a crossbar</li><li>Streams, timed copies, concurrent kernels</li><li>OpenCL sub-group functions and a benchmark suite</li></ul>
+        <h3>Work-group synchronization</h3>
+        <p>Fences, barriers and atomics take a memory scope and an ordering, so a kernel pays only for the visibility it asks for.</p>
+        <ul class="feature__list"><li>Scopes <code>.sg</code>, <code>.wg</code>, <code>.dev</code>, <code>.sys</code></li><li>WG reduce, scan and broadcast, and OpenCL <code>work_group_*</code></li><li><code>grid.sync</code> with cooperative launches</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span>
+        <h3>Barriers you can measure</h3>
+        <p>A timing model for barrier arrival and release, with the skew, the fence drain and the wait of every SG index.</p>
+        <ul class="feature__list"><li>A Work-group barriers card on the GPU dashboard</li><li>Deadlocks name the WG, the barrier and the SGs</li><li>A new lab on load imbalance in a WG</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+        <h3>OpenMP and POSIX threads</h3>
+        <p>Statically linked OpenMP programs run with GCC's and LLVM's runtimes, and timed waits and sleeps take simulated time.</p>
+        <ul class="feature__list"><li>Affinity honoured, compact or spread placement</li><li>Optional cost of system calls and context switches</li><li>A row of statistics for every thread</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+        <h3>SMT in the out-of-order core</h3>
+        <p>Up to eight hardware threads issue in the same cycles and share the issue queue, functional units and caches.</p>
+        <ul class="feature__list"><li>Each structure shared or partitioned</li><li>ICOUNT or round-robin fetch</li><li>Per-thread IPC, occupancy and top-down</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
+        <h3>Bigger chips</h3>
+        <p>A coherence directory of fixed size that evicts and back-invalidates, and memory controllers placed on the network.</p>
+        <ul class="feature__list"><li>Memory latency grows with hop distance</li><li>A report that stays short at 64 cores</li><li>Many-core runs up to 24% faster</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
+        <h3>The Cores tab</h3>
+        <p>Every core, hardware thread and software thread at a glance in CPU mode; every CU, WG and SG in GPU mode.</p>
+        <ul class="feature__list"><li>PCs, states, stalls and window occupancy, live</li><li>WGs gathering at their barriers</li><li>The same data from <code>--cores-report</code> and Python</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
+        <h3>A parallel benchmark suite</h3>
+        <p>Eight self-checking <code>par-*</code> programs for both ISAs, from a matrix multiply to a work queue.</p>
+        <ul class="feature__list"><li><code>run_suite.py</code> sweeps 1 to 16 cores</li><li>Speedup, efficiency and Amdahl fits in Python</li><li>Region-of-interest cycles for threaded runs</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+        <h3>simpipe v1, now in Rust</h3>
+        <p><code>simpipe legacy</code> runs experiments written for the original Python model natively, with no Python installation.</p>
+        <ul class="feature__list"><li>The v1 parameter names, as they were</li><li>The original regression permutations, in parallel</li><li>The Python model lives on in <a href="https://github.com/leondavi/legacy_simpipe">legacy_simpipe</a></li></ul>
       </article>
     </div>
+    <p class="section__foot">Still fresh from 0.1.4: multithreaded programs on coherent cores with an interconnect, programs that read simulated time, DRAM presets, checkpoints and SimPoint, the RISC-V vector extension, wrong-path execution, an energy model, and a GPU with FP16, a matrix unit, a roofline profile, L2 slices, streams and a CPU that drives it. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
   </div>
 </section>
 
@@ -281,14 +306,14 @@
     <header class="section__head">
       <p class="eyebrow">Features</p>
       <h2 id="features-title">A complete machine, every parameter in reach</h2>
-      <p class="section__lede">simpipe is functional-first: an ISA frontend executes the program exactly, and the timing models decide only <em>when</em> things happen. Program output, exit codes and instruction counts are identical under every configuration.</p>
+      <p class="section__lede">simpipe is functional-first: an ISA frontend executes the program exactly, and the timing models decide only <em>when</em> things happen. So you can change any parameter and trust that the program still computes the same thing: output, exit code and instruction count stay identical under every configuration.</p>
     </header>
     <div class="features">
       <article class="feature">
         <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
         <h3>CPU models</h3>
-        <p>A multithreaded in-order pipeline with RR, EVENT, COARSE and ICOUNT thread selection, and an out-of-order superscalar core.</p>
-        <ul class="feature__list"><li>ROB, unified scheduler, event-driven wakeup</li><li>LSQ with store-set dependence prediction</li><li>Store-to-load forwarding, violation replay</li><li>Physical register pressure, FU pools</li></ul>
+        <p>A multithreaded in-order pipeline with RR, EVENT, COARSE and ICOUNT thread selection, and an out-of-order superscalar core with optional SMT.</p>
+        <ul class="feature__list"><li>ROB, unified scheduler, event-driven wakeup</li><li>LSQ with store-set dependence prediction</li><li>Store-to-load forwarding, violation replay</li><li>Physical register pressure, FU pools</li><li>Up to 8 SMT threads, shared or partitioned</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
@@ -300,19 +325,19 @@
         <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-binary"/></svg></span>
         <h3>Execution-driven, no traces</h3>
         <p>Static Linux ELF executables run directly, with deterministic syscall emulation that makes every run reproducible bit for bit.</p>
-        <ul class="feature__list"><li>RV64GCV (vector 1.0) + Zba, Zbb, Zbs, Zbc, Zicond, Zfh, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl libc, printf, qsort, libm run bit-exact</li><li>ROI markers, warm-up and fast-forward</li></ul>
+        <ul class="feature__list"><li>RV64GCV (vector 1.0) + Zba, Zbb, Zbs, Zbc, Zicond, Zfh, built-in assembler</li><li>x86-64 with CISC-to-micro-op cracking</li><li>musl and glibc, pthreads and OpenMP</li><li>ROI markers, warm-up, fast-forward, checkpoints</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
         <h3>Open SIMT GPU</h3>
         <p>A contemporary GPU-style device for teaching and research that models no vendor product, so every parameter is visible.</p>
-        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>Compute units (CUs) with LRR, GTO and two-level sub-group (SG) schedulers</li><li>Coalescing and local-memory bank conflicts</li><li>Occupancy limits, L1, sliced L2 with a crossbar, DRAM</li><li>FP16/BF16, a matrix unit, streams and timed copies</li></ul>
+        <ul class="feature__list"><li>SIMT stack with automatic reconvergence, plus ITS and MIMD execution models</li><li>Compute units (CUs) with LRR, GTO and two-level sub-group (SG) schedulers</li><li>Coalescing and local-memory bank conflicts</li><li>Scoped fences, timed barriers, WG collectives, grid sync</li><li>Occupancy limits, L1, sliced L2 with a crossbar, DRAM</li><li>FP16/BF16, a matrix unit, streams and timed copies</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-chart"/></svg></span>
         <h3>Analysis built in</h3>
         <p>Understand <em>why</em> a design performs the way it does, not only how fast it is.</p>
-        <ul class="feature__list"><li>Top-down slot accounting, level 2</li><li>Per-PC profiles: stall causes, misses, mispredictions</li><li>Time series</li><li>Konata pipeline logs</li><li>Dispatch stalls, op mix, JSON stats</li></ul>
+        <ul class="feature__list"><li>Top-down slot accounting, level 2</li><li>Per-PC profiles: stall causes, misses, mispredictions</li><li>Per-core and per-thread tables, coherence and network traffic</li><li>Time series, energy and power</li><li>Konata pipeline logs, JSON stats</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
@@ -324,13 +349,13 @@
         <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
         <h3>Python API</h3>
         <p><code>import simpipe</code> gives you presets, dotted-path overrides validated by the engine, stepping and inspection.</p>
-        <ul class="feature__list"><li>Parallel sweeps with the GIL released</li><li>Results straight into pandas DataFrames</li><li>Register, disassembly and pipeline access</li><li>GPU device, buffers and kernel launches</li></ul>
+        <ul class="feature__list"><li>Parallel sweeps with the GIL released</li><li>Results straight into pandas DataFrames</li><li>Core-count sweeps with Amdahl fits</li><li>Register, disassembly, pipeline and core snapshots</li><li>GPU device, buffers and kernel launches</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
         <h3>Native desktop GUI</h3>
         <p>An egui app whose simulation runs on a background worker, so the interface never blocks.</p>
-        <ul class="feature__list"><li>Live dashboard and Konata-style pipeline</li><li>Code view with stall heat, registers, memory</li><li>Schema-driven config editor with diffs</li><li>Sweeps, GPU kernel editor and buffers</li></ul>
+        <ul class="feature__list"><li>Live dashboard and Konata-style pipeline</li><li>Cores tab: every core and thread, every CU and SG</li><li>The chip as a live heat map</li><li>Code view with stall heat, registers, memory</li><li>Schema-driven config editor with diffs</li><li>Sweeps, comparisons, GPU kernel editor and buffers</li></ul>
       </article>
     </div>
   </div>
@@ -493,7 +518,7 @@
     <header class="section__head">
       <p class="eyebrow">Screenshot tour</p>
       <h2 id="gallery-title">A desktop app that shows the machine at work</h2>
-      <p class="section__lede">Select a view to preview it. Open any screenshot full size with the expand button, then browse with the arrow keys.</p>
+      <p class="section__lede">Pick a view on the left to preview it. The expand button opens any screenshot full size, and the arrow keys browse the rest.</p>
     </header>
     <div class="tour" data-tour>
       <div class="tour__list" role="tablist" aria-label="GUI views" aria-orientation="vertical">
@@ -505,6 +530,12 @@
           <span class="tour__name">Dashboard</span><span class="tour__desc">KPIs, top-down breakdown, IPC and miss-rate time series</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/02-cpu-pipeline.png" data-alt="Konata-style pipeline diagram of in-flight micro-ops with per-stage colours">
           <span class="tour__name">Pipeline</span><span class="tour__desc">Konata-style diagram, long-latency loads, squashes and mispredicts</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/22-cpu-cores-4core.png" data-alt="Cores tab: four core cards with IPC rings, thread chips, program counters, occupancy bars and stall badges, and the software threads with their placement over time">
+          <span class="tour__name">Cores</span><span class="tour__desc">Every core and thread: PCs, states, stalls and placement</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/23-cpu-cores-16core.png" data-alt="Cores tab with sixteen out-of-order cores running a multithreaded stencil: a card per core with its IPC, oldest instruction and ROB, IQ and LSQ occupancy, next to the detail panel of core 5">
+          <span class="tour__name">Cores, 16 cores</span><span class="tour__desc">Scales to many cores; click a card for its detail</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/21-cpu-cores.png" data-alt="Core detail panel of a single out-of-order core: its current stall, IPC over recent intervals, the hardware thread, the oldest instructions in the window with why each one waits, and the recently committed PCs">
+          <span class="tour__name">Core detail</span><span class="tour__desc">The oldest instructions in flight and why each waits</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/03-cpu-code.png" data-alt="Disassembly view with symbols and per-instruction stall heat">
           <span class="tour__name">Code</span><span class="tour__desc">Disassembly with symbols and stall heat</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/04-cpu-registers.png" data-alt="Register file view with change highlighting">
@@ -515,6 +546,10 @@
           <span class="tour__name">Console</span><span class="tour__desc">Program output and event log</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/07-cpu-sweep.png" data-alt="Parameter sweep plotted against IPC">
           <span class="tour__name">Sweep</span><span class="tour__desc">Any parameter, parallel runs, CSV export</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/17-cpu-architecture.png" data-alt="Architecture tab: a top view of the out-of-order core, its caches and memory controller, each block coloured by utilization">
+          <span class="tour__name">Architecture</span><span class="tour__desc">The chip as a live heat map of utilization or power</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/19-cpu-compare.png" data-alt="Compare tab: the same program on two machines, with the speedup, a table of key statistics and their differences, and overlaid IPC over time">
+          <span class="tour__name">Compare</span><span class="tour__desc">Two runs side by side, with deltas and time series</span></button>
         <p class="tour__group">GPU mode</p>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/08-gpu-kernel.png" data-alt="GPU kernel editor with syntax highlighting and live assembly listing showing reconvergence points">
           <span class="tour__name">Kernel editor</span><span class="tour__desc">Live assembly with reconvergence points</span></button>
@@ -522,12 +557,14 @@
           <span class="tour__name">Launch</span><span class="tour__desc">Grid, work-group size, buffers and scalars</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-CU IPC">
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/gpu-cores-barrier.png" data-alt="Cores tab in GPU mode during a paused launch of a reduction: four CUs, the selected CU's work-groups with one gathering at barrier 0 (7 of 8 SGs arrived), its schedulers, and a table of its sub-groups with their instructions, active lanes and what each waits on">
+          <span class="tour__name">Cores</span><span class="tour__desc">Every CU, WG and SG; WGs gathering at barriers</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/25-gpu-cores-live.png" data-alt="Cores tab in GPU mode during a tiled matrix multiply on 16 CUs: a grid of compute units with their pipelines, the selected CU's occupancy, local memory, registers and pipeline utilization, and its sub-groups">
+          <span class="tour__name">Cores, 16 CUs</span><span class="tour__desc">Occupancy, resources and pipelines of each CU, live</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/18-gpu-architecture.png" data-alt="Architecture tab in GPU mode: four compute units with their schedulers, ALU, SFU, LD/ST and matrix pipelines, local memory and L1, around the shared L2 and four memory controllers, coloured by utilization">
+          <span class="tour__name">Architecture</span><span class="tour__desc">The device as a heat map, down to each CU's units</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/11-gpu-buffers.png" data-alt="GPU buffer viewer showing device memory contents">
           <span class="tour__name">Buffers</span><span class="tour__desc">Inspect device memory after a launch</span></button>
-        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/17-cpu-architecture.png" data-alt="Architecture tab: a top view of the out-of-order core, its caches and memory controller, each block coloured by utilization">
-          <span class="tour__name">Architecture</span><span class="tour__desc">The chip as a live heat map of utilization or power</span></button>
-        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/19-cpu-compare.png" data-alt="Compare tab: the same program on two machines, with the speedup, a table of key statistics and their differences, and overlaid IPC over time">
-          <span class="tour__name">Compare</span><span class="tour__desc">Two runs side by side, with deltas and time series</span></button>
       </div>
       <div class="tour__stage" role="tabpanel" aria-live="polite">
         <div class="tour__frame">
@@ -536,7 +573,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg>
           </button>
         </div>
-        <p class="tour__caption"><span class="tour__count">1 / 14</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
+        <p class="tour__caption"><span class="tour__count">1 / 20</span><span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span></p>
       </div>
     </div>
   </div>
@@ -558,7 +595,7 @@
     <header class="section__head">
       <p class="eyebrow">Get started</p>
       <h2 id="start-title">Running in a few minutes</h2>
-      <p class="section__lede">One command installs the simulator, the desktop app and the bundled benchmarks on macOS, Linux and Windows. No compiler, no Rust, no cloning.</p>
+      <p class="section__lede">One line installs the simulator, the desktop app and the bundled benchmarks on macOS, Linux or Windows. You don't need a compiler, Rust or a checkout.</p>
     </header>
 
     <div class="tabs" data-tabs>
@@ -573,50 +610,55 @@
 
       <div role="tabpanel" id="panel-install" aria-labelledby="tab-install" class="tabs__panel">
         <div class="code">
-          <div class="code__bar"><span class="code__lang">macOS and Linux &middot; one command</span><button class="copy-btn" type="button" data-copy-text="curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh</code></pre>
+          <div class="code__bar"><span class="code__lang">macOS and Linux &middot; one command</span><button class="copy-btn" type="button" data-copy-text="curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh</code></pre>
         </div>
         <div class="code">
-          <div class="code__bar"><span class="code__lang">Windows &middot; PowerShell</span><button class="copy-btn" type="button" data-copy-text="irm https://leondavi.github.io/simpipe/install.ps1 | iex" aria-label="Copy the Windows install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>irm https://leondavi.github.io/simpipe/install.ps1 | iex</code></pre>
+          <div class="code__bar"><span class="code__lang">Windows &middot; PowerShell</span><button class="copy-btn" type="button" data-copy-text="irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex" aria-label="Copy the Windows install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex</code></pre>
         </div>
         <div class="code">
-          <div class="code__bar"><span class="code__lang">then</span><button class="copy-btn" type="button" aria-label="Copy first commands"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>simpipe run coremark        <span class="c"># CoreMark on a 4-wide out-of-order core</span>
-simpipe-ui                  <span class="c"># the desktop app (on macOS: open -a simpipe)</span></code></pre>
+          <div class="code__bar"><span class="code__lang">then try</span><button class="copy-btn" type="button" aria-label="Copy first commands"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>simpipe run coremark        <span class="c"># CoreMark on a 4-wide out-of-order core, with a full report</span>
+simpipe-ui                  <span class="c"># the desktop app (on macOS you can also use: open -a simpipe)</span></code></pre>
         </div>
-        <p class="tabs__note">The script finds the latest release for your system and installs it: on macOS, <code>simpipe.app</code> in Applications and the <code>simpipe</code> command; on Debian and Ubuntu, the <code>.deb</code> package through apt; on other Linux distributions such as Fedora and Arch, the portable tarball into <code>~/.local</code> (or <code>/usr/local</code> as root); on Windows, the programs in <code>%LOCALAPPDATA%\simpipe</code>, on your PATH and in the Start menu, without administrator rights. On macOS and Linux it may ask for your password once. Read <a href="install.sh">install.sh</a> or <a href="install.ps1">install.ps1</a>.</p>
+        <p class="tabs__note">The script picks the latest release for your system. On macOS you get <code>simpipe.app</code> in Applications and the <code>simpipe</code> command; on Debian and Ubuntu, the <code>.deb</code> package through apt; on other Linux distributions such as Fedora and Arch, the portable tarball in <code>~/.local</code> (or <code>/usr/local</code> as root); on Windows, the programs in <code>%LOCALAPPDATA%\simpipe</code>, on your PATH and in the Start menu, with no administrator rights. On macOS and Linux it may ask for your password once. You're welcome to read <a href="https://github.com/leondavi/simpipe/blob/master/scripts/install.sh">install.sh</a> or <a href="https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1">install.ps1</a> first.</p>
+        <h3 class="dl-heading">Python</h3>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">Python 3.9+ &middot; Linux, macOS, Windows</span><button class="copy-btn" type="button" aria-label="Copy the pip install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5</code></pre>
+        </div>
         <h3 class="dl-heading">Or download an installer</h3>
         <div class="dl-grid">
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe_0.1.4-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe_0.1.4-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.4-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe_0.1.5-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe_0.1.5-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.5-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
-            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.4-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.5-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
           </div>
           <div class="dl-card" data-os="windows">
             <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.4/simpipe-0.1.4-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.zip)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.5/simpipe-0.1.5-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.zip)</a>
             <p class="dl-card__note">Unzip anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>; the examples are next to them. The programs are not signed, so SmartScreen may warn: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.4">release page</a>. For Python, see the Python tab. On other systems, build <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.5">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -631,6 +673,9 @@ simpipe presets
 simpipe config ooo-medium --toml
 simpipe run prog.elf -p ooo-medium -s ooo.rob_size=256 -s mem.l3=null
 
+<span class="c"># a pthreads program as one process on 4 coherent cores</span>
+simpipe run par-matmul -s cores=4 --multithreaded -- 4 64
+
 <span class="c"># a GPU kernel on the open SIMT GPU</span>
 simpipe gpu vector_add.simt --grid 4 --block 256 \
     --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024</code></pre>
@@ -642,7 +687,7 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4</code></pre>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -745,7 +790,7 @@ pip install maturin &amp;&amp; maturin develop     <span class="c"># the Python 
         <span class="level__n">1</span>
         <div>
           <h3>Functional correctness</h3>
-          <p>Every frontend is checked against native execution. Real compiled programs (musl libc, <code>printf</code>, <code>qsort</code>, libm, SSE2 doubles, CRC, sorting, matrix multiply) produce byte-identical output and exit codes, and every timing configuration commits exactly the functional instruction count.</p>
+          <p>Every frontend is checked against native execution. Compiled C programs (musl libc, <code>printf</code>, <code>qsort</code>, libm, SSE2 doubles, CRC, sorting, matrix multiply) produce byte-identical output and exit codes, and every timing configuration commits exactly the functional instruction count.</p>
         </div>
       </article>
       <article class="level">
@@ -846,12 +891,13 @@ maturin develop &amp;&amp; pytest</code></pre>
       <article class="teach__card">
         <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-history"/></svg></span>
         <h3>Compatible with simpipe v1</h3>
-        <p>The original Python model is kept verbatim in <code>src_py/legacy</code>, and its gem5 CSV traces replay on the new in-order pipeline with exact register dependencies. Every v1 parameter maps onto the new configuration, and the original regression permutations still run.</p>
+        <p>The original Python model, by David Leon and Yossi Eni, lives on at <a href="https://github.com/leondavi/legacy_simpipe" rel="noopener">leondavi/legacy_simpipe</a>. <code>simpipe legacy</code> replays its gem5 traces on the new in-order pipeline with its own parameter names, and runs the original regression permutations in parallel, with no Python needed. From Python, <code>simpipe.legacy</code> gives the same results.</p>
         <div class="code code--flush code--compact">
-<pre tabindex="0"><code><span class="k">from</span> simpipe <span class="k">import</span> legacy
-stats = legacy.run(<span class="s">"data/histtab_tid_0_ctr_0.csv"</span>,
-                   NUM_THREADS=4, ISSUE_POLICY=<span class="s">"EVENT"</span>)
-rows = legacy.regression(<span class="s">"data/histtab_tid_0_ctr_0.csv"</span>)</code></pre>
+<pre tabindex="0"><code>simpipe legacy params      <span class="c"># v1 parameters, mapping</span>
+T=legacy/traces/histtab_tid_0_ctr_0.csv    <span class="c"># bundled</span>
+simpipe legacy run $T -P NUM_THREADS=4 \
+    -P ISSUE_POLICY=EVENT
+simpipe legacy regression $T   <span class="c"># 324 points</span></code></pre>
         </div>
       </article>
 
@@ -866,7 +912,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
         </div>
       </article>
     </div>
-    <p class="teach__more"><a class="btn btn--ghost" href="guide/teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Ten ready-to-use labs with commands and questions<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
+    <p class="teach__more"><a class="btn btn--ghost" href="guide/teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>Twelve ready-to-use labs with commands and questions<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></p>
   </div>
 </section>
 
@@ -877,7 +923,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.4) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.5) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
     </div>
@@ -887,7 +933,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.4</span>},
+  version = {<span class="s">0.1.5</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -901,13 +947,14 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
     <header class="section__head">
       <p class="eyebrow">Limitations</p>
       <h2 id="limits-title">Know what is modelled</h2>
-      <p class="section__lede">Stated plainly, so results are interpreted correctly.</p>
+      <p class="section__lede">Every model simplifies somewhere. Here is where simpipe does, so you can read its results with the right caveats.</p>
     </header>
     <ul class="limits">
       <li><h3>Wrong path</h3><p>Off by default: a misprediction costs fetch blocking until resolution plus the redirect penalty, and the wrong path does not touch the caches. With <code>ooo.wrong_path</code> the out-of-order core fetches and executes it (predictor tables are only read on the wrong path; it stops at system calls).</p></li>
-      <li><h3>Multi-core</h3><p>Multithreaded (pthreads) programs share memory with MESI or MOESI coherence and an optional crossbar, ring or mesh. Execution is sequentially consistent in fetch order (coherence decides timing only), and there is no operating-system cost for scheduling or system calls.</p></li>
+      <li><h3>Multi-core</h3><p>Multithreaded pthreads and OpenMP programs share memory with MESI or MOESI coherence and an optional crossbar, ring or mesh. Execution is sequentially consistent in fetch order (coherence decides timing only). The directory is unbounded and operating-system costs are zero unless you configure them, and signals are not delivered to individual threads.</p></li>
+      <li><h3>Linux emulation</h3><p>User mode only: one process, or one per hardware thread, with no <code>fork</code>. Signals are not delivered to handlers, and files live in memory (<code>--file</code> and <code>--mount</code> in, <code>--out-dir</code> out). Programs read simulated time.</p></li>
       <li><h3>x86-64</h3><p>No AVX/VEX, SSE3+ or 0F38/0F3A opcodes, and no x87 transcendentals; the rest of the x87 FPU is exact. The decode front end (length, uop cache) is reduced to width parameters; macro-fusion is modelled at rename and commit.</p></li>
-      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and one L2 by default; <code>l2_slices</code> splits it into address-interleaved slices behind a crossbar (<code>xbar</code>).</p></li>
+      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and one L2 by default; <code>l2_slices</code> splits it into address-interleaved slices behind a crossbar (<code>xbar</code>). Atomics are performed at the L2 whatever their scope.</p></li>
     </ul>
   </div>
 </section>

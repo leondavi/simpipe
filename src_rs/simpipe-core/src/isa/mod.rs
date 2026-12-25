@@ -53,6 +53,12 @@ pub trait Frontend: Send {
     /// Program output (stdout and stderr interleaved).
     fn output(&self) -> &[u8];
 
+    /// The capture behind [`Frontend::output`], when the output can be
+    /// truncated in the middle (programs with a Linux environment).
+    fn output_capture(&self) -> Option<&crate::syscall::capture::OutputCapture> {
+        None
+    }
+
     /// Architectural register state.
     fn regs(&self) -> Vec<RegValue>;
 
@@ -89,7 +95,8 @@ pub trait Frontend: Send {
         None
     }
 
-    /// Hardware thread id seen by the program (RISC-V `mhartid`).
+    /// The hardware thread an independent program runs on, which `getcpu`
+    /// reports (a multithreaded process reports its thread's context).
     fn set_hart_id(&mut self, _id: u64) {}
 
     /// Unimplemented syscalls the program made: number -> count.
@@ -264,4 +271,13 @@ pub fn run_functional(fe: &mut dyn Frontend, max_insts: u64) -> SimResult<u64> {
         n += 1;
     }
     Ok(n)
+}
+
+/// After `getcpu` of an independent program (which reports CPU 0), write the
+/// hardware thread it runs on to `*cpu`. A multithreaded process's thread
+/// table already reported the context the thread runs on.
+pub(crate) fn report_cpu(env: &crate::syscall::LinuxEnv, mem: &mut crate::mem::GuestMemory, cpu: u64, hart: u64) {
+    if env.threads.is_none() && cpu != 0 {
+        mem.write_u32(cpu, hart as u32);
+    }
 }

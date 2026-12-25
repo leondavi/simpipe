@@ -353,6 +353,17 @@ pub enum Opcode {
     /// SG-wide prefix scan (add, min or max) over the active lanes in lane
     /// order; `true` for the exclusive form.
     SgScan(AtomOp, bool),
+    /// WG-wide reduction (add, min or max) over the active lanes of every
+    /// SG of the WG; every contributing lane receives the result. The SG
+    /// waits until every live SG of its WG has arrived (as at `bar.sync`).
+    WgReduce(AtomOp),
+    /// WG-wide prefix scan in work-item order; `true` for the exclusive form.
+    WgScan(AtomOp, bool),
+    /// WG-wide broadcast: `wgbcast d, a, id` gives every contributing lane
+    /// the value `a` of the work-item with linear local id `id`.
+    WgBcast,
+    /// Grid-wide barrier of a cooperative launch (`grid.sync`).
+    GridSync,
 }
 
 /// Execution resource an instruction is issued to.
@@ -456,6 +467,78 @@ pub const MEM_ACQUIRE: u8 = 1;
 pub const MEM_RELEASE: u8 = 2;
 /// `Instr::flags`: a load cached at the L2 only (`.cg`).
 pub const MEM_L2_ONLY: u8 = 4;
+/// `Instr::flags`: the memory scope of an ordering, a fence or an atomic
+/// (two bits, see [`MemScope`]; 0 is the device scope).
+pub const MEM_SCOPE_SHIFT: u8 = 3;
+pub const MEM_SCOPE_MASK: u8 = 3 << MEM_SCOPE_SHIFT;
+/// `Instr::flags`: sequentially consistent ordering (`.sc`; with
+/// `MEM_ACQUIRE | MEM_RELEASE`).
+pub const MEM_SC: u8 = 32;
+/// `Instr::flags`: a barrier that is also a memory fence at its scope
+/// (`bar.sync.wg`, `bar.sync.dev`, ...).
+pub const MEM_FENCE: u8 = 64;
+
+/// The set of threads an ordering, fence or atomic makes memory accesses
+/// visible to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MemScope {
+    /// The threads of one SG.
+    Sg,
+    /// The threads of one WG (they share a CU and its L1).
+    Wg,
+    /// Every thread of the device.
+    Dev,
+    /// The device and the host.
+    Sys,
+}
+
+impl MemScope {
+    /// The scope stored in `Instr::flags`.
+    pub fn of_flags(flags: u8) -> MemScope {
+        match (flags & MEM_SCOPE_MASK) >> MEM_SCOPE_SHIFT {
+            1 => MemScope::Sg,
+            2 => MemScope::Wg,
+            3 => MemScope::Sys,
+            _ => MemScope::Dev,
+        }
+    }
+    /// The scope as bits of `Instr::flags`.
+    pub fn flags(self) -> u8 {
+        (match self {
+            MemScope::Dev => 0,
+            MemScope::Sg => 1,
+            MemScope::Wg => 2,
+            MemScope::Sys => 3,
+        }) << MEM_SCOPE_SHIFT
+    }
+    /// The assembler modifier.
+    pub fn name(self) -> &'static str {
+        match self {
+            MemScope::Sg => "sg",
+            MemScope::Wg => "wg",
+            MemScope::Dev => "dev",
+            MemScope::Sys => "sys",
+        }
+    }
+    /// A modifier naming a scope (`.cta` and `.gl` are the older names of
+    /// `.wg` and `.dev`).
+    pub fn parse(s: &str) -> Option<MemScope> {
+        Some(match s {
+            "sg" => MemScope::Sg,
+            "wg" | "cta" => MemScope::Wg,
+            "dev" | "gl" => MemScope::Dev,
+            "sys" => MemScope::Sys,
+            _ => return None,
+        })
+    }
+    /// Reaches beyond the CU: other CUs' accesses become visible only through
+    /// the L2, so under the relaxed memory model an acquire at this scope
+    /// invalidates the CU's L1 and a release waits for earlier accesses.
+    #[inline]
+    pub fn beyond_cu(self) -> bool {
+        self >= MemScope::Dev
+    }
+}
 
 pub const NO_PC: u32 = u32::MAX;
 
@@ -503,6 +586,31 @@ impl Instr {
         }
     }
 
+    /// Memory scope of the instruction's ordering, fence or atomic.
+    #[inline]
+    pub fn scope(&self) -> MemScope {
+        MemScope::of_flags(self.flags)
+    }
+
+    /// Has acquire semantics (`.acquire`, `.acq_rel`, `.sc`, or a fence
+    /// that includes them).
+    #[inline]
+    pub fn acquires(&self) -> bool {
+        self.flags & MEM_ACQUIRE != 0
+    }
+
+    /// Has release semantics.
+    #[inline]
+    pub fn releases(&self) -> bool {
+        self.flags & MEM_RELEASE != 0
+    }
+
+    /// True for the WG collectives (`wgreduce`, `wgscan`, `wgbcast`).
+    #[inline]
+    pub fn is_wg_collective(&self) -> bool {
+        matches!(self.op, Opcode::WgReduce(_) | Opcode::WgScan(..) | Opcode::WgBcast)
+    }
+
     pub fn unit(&self) -> Unit {
         use Opcode::*;
         match self.op {
@@ -511,6 +619,7 @@ impl Instr {
             Ld(Space::Param) => Unit::Alu,
             Ld(_) | St(_) | Atom(..) | Red(..) => Unit::Ldst,
             Bra | Bar | BarArrive | Membar | Exit | Nop => Unit::Ctrl,
+            WgReduce(_) | WgScan(..) | WgBcast | GridSync => Unit::Ctrl,
             Tmac(_) => Unit::Matrix,
             _ => Unit::Alu,
         }

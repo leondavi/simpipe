@@ -12,7 +12,8 @@
 //! that arrive out of time order (common in a latency-returning model, e.g.
 //! a miss that waited for an MSHR) are handled correctly.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 use serde::{Deserialize, Serialize};
 
@@ -57,7 +58,10 @@ pub enum WriteMiss {
     #[default]
     Fetch,
     /// Write-validate: allocate the line dirty without fetching it (GPU L2
-    /// with byte masks, full-line streaming stores).
+    /// with byte masks, full-line streaming stores). The cache remembers
+    /// which bytes of such a line were written: a read of a line that a
+    /// partial store installed misses and fetches the line from the next
+    /// level, after which the whole line is valid.
     Validate,
     /// No-write-allocate: forward the write to the next level.
     NoAllocate,
@@ -202,6 +206,25 @@ struct MshrEntry {
     ready: Cycle,
     /// Allocated by this cache's prefetcher.
     prefetch: bool,
+    /// Cache levels below this one the line's fetch missed (its depth
+    /// below this level): a request merging into the entry missed them too,
+    /// since its data comes from where the fetch found it.
+    depth: u8,
+}
+
+/// The in-flight misses to one line, in allocation order: the first inline
+/// (a line almost never has more than one), any later ones in `rest`.
+#[derive(Clone)]
+struct MshrLine {
+    first: MshrEntry,
+    rest: Vec<MshrEntry>,
+}
+
+impl MshrLine {
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &MshrEntry> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
 }
 
 /// Prefetches that may wait for a free MSHR at once (the prefetch queue);
@@ -219,15 +242,15 @@ pub struct Cache {
     policy: Box<dyn ReplacementPolicy>,
     /// In-flight misses, indexed by line; each line's entries in allocation
     /// order. Entries live until their data arrives.
-    mshr: FastMap<u64, Vec<MshrEntry>>,
-    /// Number of entries in `mshr`.
+    mshr: FastMap<u64, MshrLine>,
+    /// Number of entries held (including those of lines invalidated while
+    /// in flight, which keep their MSHR but are no longer in `mshr`).
     mshr_n: usize,
-    /// The entries ordered by (ready, alloc), and a multiset of their
-    /// allocation times (kept in step with `mshr`, for `mshr_slot`).
-    mshr_by_ready: BTreeSet<(Cycle, Cycle, u64, u64)>,
-    mshr_allocs: BTreeMap<Cycle, u32>,
-    /// Tie-breaker making `mshr_by_ready` keys unique.
-    mshr_seq: u64,
+    /// Every held entry as `(ready, alloc, line)`, soonest data first: frees
+    /// the entries when their data arrives, and is what `mshr_slot` scans.
+    mshr_by_ready: BinaryHeap<Reverse<(Cycle, Cycle, u64)>>,
+    /// Scratch buffer of `mshr_slot`.
+    mshr_scratch: Vec<Cycle>,
     /// Port reservations per cycle.
     ports: Calendar,
     /// Prefetcher (None: no prefetching), its accuracy feedback and a
@@ -241,6 +264,11 @@ pub struct Cache {
     /// Slice of a sliced level (see `mem::xbar`): `(slices, interleave in
     /// lines)`; the set index skips the slice-select digits.
     slicing: Option<(u64, u64)>,
+    /// Resident lines that only partly hold valid data (installed by a
+    /// partial store under write-validate, without a fetch): the mask of
+    /// their valid bytes, one bit per byte (per `line_bytes / 128` bytes
+    /// for lines longer than 128 bytes). Empty in every other cache.
+    partial: FastMap<u64, u128>,
 }
 
 impl Cache {
@@ -261,9 +289,8 @@ impl Cache {
             policy: policy::build(cfg.replacement.name(), &g),
             mshr: FastMap::default(),
             mshr_n: 0,
-            mshr_by_ready: BTreeSet::new(),
-            mshr_allocs: BTreeMap::new(),
-            mshr_seq: 0,
+            mshr_by_ready: BinaryHeap::new(),
+            mshr_scratch: Vec::new(),
             ports: Calendar::new(cfg.ports),
             prefetcher,
             throttle: Throttle::new(cfg.prefetch_throttle),
@@ -271,8 +298,86 @@ impl Cache {
             stats: CacheStats::default(),
             next,
             slicing: None,
+            partial: FastMap::default(),
             cfg,
         }
+    }
+
+    /// Bits of a line's valid mask (one per byte up to 128-byte lines).
+    #[inline]
+    fn mask_bits(&self) -> u32 {
+        1 << self.line_shift.min(7)
+    }
+
+    /// The valid mask of a fully valid line.
+    #[inline]
+    fn full_mask(&self) -> u128 {
+        match self.mask_bits() {
+            128 => u128::MAX,
+            n => (1u128 << n) - 1,
+        }
+    }
+
+    /// The part of line `line` that a store of the bytes `m` (bit `i`: byte
+    /// `a + i`) writes, as a valid mask of the line: a bit is set when all
+    /// of its bytes are written.
+    fn store_mask(&self, line: u64, a: Addr, m: u128) -> u128 {
+        let base = line << self.line_shift;
+        let lb = 1u64 << self.line_shift;
+        if lb <= 128 {
+            let lm = if a >= base {
+                let d = a - base;
+                if d >= 128 {
+                    0
+                } else {
+                    m << d
+                }
+            } else {
+                let d = base - a;
+                if d >= 128 {
+                    0
+                } else {
+                    m >> d
+                }
+            };
+            return lm & self.full_mask();
+        }
+        // Lines longer than 128 bytes: one bit per `lb / 128` bytes.
+        let chunk = lb / 128;
+        let mut out = 0u128;
+        for c in 0..128u64 {
+            let (lo, hi) = (base + c * chunk, base + (c + 1) * chunk);
+            if lo >= a && hi <= a + 128 {
+                let bits = (u128::MAX >> (128 - chunk)) << (lo - a);
+                if m & bits == bits {
+                    out |= 1 << c;
+                }
+            }
+        }
+        out
+    }
+
+    /// Record that a store wrote `lm` (a valid mask) of resident line
+    /// `line`: a partly valid line becomes fully valid once every byte has
+    /// been written. `fresh`: the line was installed by this store.
+    fn note_store(&mut self, line: u64, lm: u128, fresh: bool) {
+        let full = self.full_mask();
+        if fresh {
+            if lm != full {
+                self.partial.insert(line, lm);
+            }
+        } else if let Some(v) = self.partial.get_mut(&line) {
+            *v |= lm;
+            if *v == full {
+                self.partial.remove(&line);
+            }
+        }
+    }
+
+    /// Whether resident line `line` is only partly valid.
+    #[inline]
+    fn is_partial(&self, line: u64) -> bool {
+        !self.partial.is_empty() && self.partial.contains_key(&line)
     }
 
     /// Index sets by `line / d`: for a slice of a cache interleaved over `d`
@@ -338,6 +443,9 @@ impl Cache {
             }
         };
         let old = self.lines[base + way];
+        if old.tag != INVALID && !self.partial.is_empty() {
+            self.partial.remove(&old.tag);
+        }
         self.lines[base + way] = Line { tag: a.line, pc: a.pc as u32, dirty, prefetched: a.prefetch };
         self.policy.on_fill(set, way, a);
         (old.tag != INVALID).then_some(Victim { line: old.tag, dirty: old.dirty, pc: old.pc as Addr })
@@ -349,6 +457,9 @@ impl Cache {
         let dirty = self.lines[i].dirty;
         self.policy.on_evict(i / self.ways, i % self.ways);
         self.lines[i] = EMPTY_LINE;
+        if !self.partial.is_empty() {
+            self.partial.remove(&line);
+        }
         Some(dirty)
     }
 
@@ -371,63 +482,62 @@ impl Cache {
         if self.mshr_n < n {
             return now;
         }
-        // The misses live at `t` (alloc <= t < ready; every entry has
-        // alloc <= ready) number #{alloc <= t} - #{ready <= t}.
-        let (by_ready, allocs) = (&self.mshr_by_ready, &self.mshr_allocs);
+        // The misses live at `t` are those with alloc <= t < ready (every
+        // entry has alloc <= ready, and every entry with ready <= now has
+        // just expired).
         let mut t = now;
+        let heap = &self.mshr_by_ready;
+        let mut later = std::mem::take(&mut self.mshr_scratch);
         // Each step moves to the next completion; a long backlog of future
         // allocations is resolved approximately after a bounded number.
         for _ in 0..=self.mshr_n.min(32) {
-            let after = (t + 1, 0, 0, 0);
-            let first = by_ready.range(..after).count();
-            let live = allocs.range(..=t).map(|(_, &c)| c as usize).sum::<usize>() - first;
+            later.clear();
+            later.extend(heap.iter().filter(|&&Reverse((r, a, _))| a <= t && r > t).map(|&Reverse((r, _, _))| r));
+            let live = later.len();
             if live < n {
                 break;
             }
             // Wait until (live - n + 1) of the live misses have completed:
             // the (live - n)-th smallest completion among the live misses.
             let k = live - n;
-            t = by_ready
-                .range(after..)
-                .filter(|&&(_, a, _, _)| a <= t)
-                .nth(k)
-                .map(|&(r, _, _, _)| r)
-                .expect("live misses are among the pending ones");
+            t = *later.select_nth_unstable(k).1;
         }
+        self.mshr_scratch = later;
         t
     }
 
     /// Free the entries whose data arrived by `now`.
     #[inline]
     fn mshr_expire(&mut self, now: Cycle) {
-        while let Some(&(r, a, _, line)) = self.mshr_by_ready.first() {
+        while let Some(&Reverse((r, _, line))) = self.mshr_by_ready.peek() {
             if r > now {
                 break;
             }
-            self.mshr_by_ready.pop_first();
-            if let Some(c) = self.mshr_allocs.get_mut(&a) {
-                *c -= 1;
-                if *c == 0 {
-                    self.mshr_allocs.remove(&a);
-                }
-            }
-            if let Some(v) = self.mshr.get_mut(&line) {
-                v.retain(|e| e.ready > now);
-                if v.is_empty() {
-                    self.mshr.remove(&line);
-                }
-            }
+            self.mshr_by_ready.pop();
             self.mshr_n -= 1;
+            if let Some(l) = self.mshr.get_mut(&line) {
+                l.rest.retain(|e| e.ready > now);
+                if l.first.ready <= now {
+                    if l.rest.is_empty() {
+                        self.mshr.remove(&line);
+                    } else {
+                        l.first = l.rest.remove(0);
+                    }
+                }
+            }
         }
     }
 
     fn mshr_push(&mut self, e: MshrEntry) {
         self.stats.mshr_busy_cycles += e.ready.saturating_sub(e.alloc);
         debug_assert!(e.ready >= e.alloc);
-        self.mshr_seq += 1;
-        self.mshr_by_ready.insert((e.ready, e.alloc, self.mshr_seq, e.line));
-        *self.mshr_allocs.entry(e.alloc).or_insert(0) += 1;
-        self.mshr.entry(e.line).or_default().push(e);
+        self.mshr_by_ready.push(Reverse((e.ready, e.alloc, e.line)));
+        match self.mshr.get_mut(&e.line) {
+            Some(l) => l.rest.push(e),
+            None => {
+                self.mshr.insert(e.line, MshrLine { first: e, rest: Vec::new() });
+            }
+        }
         self.mshr_n += 1;
     }
 
@@ -435,8 +545,6 @@ impl Cache {
         self.mshr.clear();
         self.mshr_n = 0;
         self.mshr_by_ready.clear();
-        self.mshr_allocs.clear();
-        self.mshr_seq = 0;
     }
 
     /// An upper level's prefetch found a line this level prefetched.
@@ -453,7 +561,7 @@ impl Cache {
     /// Prefetches allocated for a future cycle (waiting in the prefetch queue).
     #[inline]
     fn queued_prefetches(&self, now: Cycle) -> usize {
-        self.mshr.values().flatten().filter(|e| e.prefetch && e.alloc > now).count()
+        self.mshr.values().flat_map(MshrLine::iter).filter(|e| e.prefetch && e.alloc > now).count()
     }
 
     /// Probe without changing state (for inspection).
@@ -502,6 +610,7 @@ impl Cache {
             }
         }
         self.lines.fill(EMPTY_LINE);
+        self.partial.clear();
     }
 }
 
@@ -550,10 +659,14 @@ pub struct MemSystem {
     pub uncore: Option<Box<super::coherence::Uncore>>,
     /// Crossbar in front of a sliced level, if any (see [`MemSystem::set_crossbar`]).
     pub xbar: Option<Box<super::xbar::Crossbar>>,
-    /// Demand misses of every cache level together (each demand access
-    /// misses at most once per level): the difference across one access is
-    /// how many levels it missed, whichever slice or path served it.
+    /// Demand misses of every cache level together: the difference across
+    /// one access is how many levels it missed, whichever slice or path
+    /// served it. A demand access that merges into an in-flight miss counts
+    /// the levels below that the miss's own fetch missed as well.
     pub demand_misses: u64,
+    /// The same count for prefetch requests sent down by upper levels (the
+    /// depth of a prefetch's fetch, recorded in its MSHR).
+    prefetch_misses: u64,
     /// The caches whose misses each cache serves (its upper levels).
     pub(super) uppers: Vec<Vec<usize>>,
     /// Set when an exclusive level hands a dirty line up to the requester
@@ -562,6 +675,12 @@ pub struct MemSystem {
     /// The slices of a sliced L3 (interleaved by line address; see
     /// [`super::coherence`]): a slice's prefetches go to their home slice.
     pub(super) l3_slices: Vec<usize>,
+    /// The on-chip interconnect between the cores, the L3 slices and
+    /// (optionally) the memory controllers (see [`super::noc`]).
+    pub(super) noc: Option<Box<super::noc::Noc>>,
+    /// The bytes the store being simulated writes, `(first byte, mask)`
+    /// (see [`MemSystem::store_from`]); `None`: a whole line.
+    pub(super) store_bytes: Option<(Addr, u128)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -584,6 +703,9 @@ impl MemSystem {
             uncore: None,
             xbar: None,
             demand_misses: 0,
+            prefetch_misses: 0,
+            noc: None,
+            store_bytes: None,
         }
     }
 
@@ -672,6 +794,8 @@ impl MemSystem {
     ) -> Cycle {
         let write = kind == AccessKind::Write;
         let demand = !is_prefetch && !upper_prefetch;
+        // The bytes a partial store writes (only the first level it reaches).
+        let cover = if write { self.store_bytes.take() } else { None };
         // An exclusive level serving an upper level: the line moves up.
         let moves_up =
             !is_prefetch && self.caches[node].cfg.inclusion == Inclusion::Exclusive && !self.uppers[node].is_empty();
@@ -692,12 +816,14 @@ impl MemSystem {
             }
         }
         // In-flight miss to the same line: merge.
-        if let Some(ready) = c.mshr.get(&line).and_then(|v| v.iter().find(|e| e.ready > start)).map(|e| e.ready) {
+        if let Some((ready, below)) =
+            c.mshr.get(&line).and_then(|v| v.iter().find(|e| e.ready > start)).map(|e| (e.ready, e.depth as u64))
+        {
             let mut trigger = false;
             if demand {
                 c.stats.misses += 1;
                 c.stats.mshr_merges += 1;
-                self.demand_misses += 1;
+                self.demand_misses += 1 + below;
                 if let Some(i) = c.find(line) {
                     if c.lines[i].prefetched {
                         c.stats.useful_prefetches += 1;
@@ -712,6 +838,7 @@ impl MemSystem {
                 }
             } else if upper_prefetch {
                 c.upper_prefetch_hit(line);
+                self.prefetch_misses += 1 + below;
             }
             // The line moves up; its dirty bit travels with the reply (kept
             // apart from this level's own prefetches, which use the same
@@ -724,8 +851,18 @@ impl MemSystem {
             self.moved_dirty = handed;
             return done;
         }
-        if let Some(i) = c.find(line) {
+        // A read of a line that a partial store installed without a fetch
+        // misses: the line is fetched from the next level and stays (dirty).
+        let refill = !write && c.is_partial(line);
+        if let Some(i) = c.find(line).filter(|_| !refill) {
             let mut trigger = false;
+            if write {
+                let lm = match cover {
+                    Some((a, m)) => c.store_mask(line, a, m),
+                    None => c.full_mask(),
+                };
+                c.note_store(line, lm, false);
+            }
             if upper_prefetch {
                 c.upper_prefetch_hit(line);
             }
@@ -767,9 +904,16 @@ impl MemSystem {
             self.demand_misses += 1;
         } else {
             c.stats.prefetch_request_misses += 1;
+            self.prefetch_misses += 1;
         }
         let fill = LineAccess { line, pc, prefetch: is_prefetch, writeback: false };
-        if demand {
+        if refill {
+            // The line stays where it is: a demand access promotes it.
+            if demand {
+                let i = c.find(line).expect("a partly valid line is resident");
+                c.touch(i, pc);
+            }
+        } else if demand {
             let set = c.set_of(line);
             c.policy.on_miss(set, &fill);
         }
@@ -777,7 +921,13 @@ impl MemSystem {
             // No fetch: either allocate dirty (write-validate) or forward.
             let done = start + hit_lat;
             if c.cfg.write_miss == WriteMiss::Validate {
-                if let Some(v) = c.install(&fill, true) {
+                let lm = match cover {
+                    Some((a, m)) => c.store_mask(line, a, m),
+                    None => c.full_mask(),
+                };
+                let v = c.install(&fill, true);
+                c.note_store(line, lm, true);
+                if let Some(v) = v {
                     self.evicted(node, v, done);
                 }
             } else {
@@ -791,11 +941,14 @@ impl MemSystem {
             c.stats.mshr_stall_cycles += slot - start;
         }
         let req_time = slot + hit_lat;
+        let before = if demand { self.demand_misses } else { self.prefetch_misses };
         let ready = self.fetch_line(node, next, line_base, line_bytes, pc, req_time, is_prefetch || upper_prefetch);
+        let after = if demand { self.demand_misses } else { self.prefetch_misses };
+        let depth = after.wrapping_sub(before).min(u8::MAX as u64) as u8;
         // A dirty line handed up by an exclusive level below.
         let dirty_below = std::mem::take(&mut self.moved_dirty);
         let c = &mut self.caches[node];
-        c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch });
+        c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch, depth });
         if let Some(pf) = c.prefetcher.as_mut() {
             pf.on_fill(line, ready, is_prefetch);
         }
@@ -807,10 +960,19 @@ impl MemSystem {
             if demand {
                 self.maybe_prefetch(node, addr, pc, now, true);
             }
-            self.moved_dirty = dirty_below;
+            let here = refill && self.caches[node].invalidate(line).unwrap_or(false);
+            self.moved_dirty = dirty_below || here;
             return ready;
         }
-        if let Some(v) = c.install(&fill, write || dirty_below) {
+        if refill {
+            // The fill completes the line, which keeps its dirty bit.
+            c.partial.remove(&line);
+            if dirty_below {
+                if let Some(i) = c.find(line) {
+                    c.lines[i].dirty = true;
+                }
+            }
+        } else if let Some(v) = c.install(&fill, write || dirty_below) {
             self.evicted(node, v, req_time);
         }
         if demand {
@@ -885,7 +1047,7 @@ impl MemSystem {
         }
         match next {
             Some(n) => self.writeback_via(from, n, addr, bytes, now),
-            None => self.dram.write(addr, bytes, now),
+            None => self.dram_write(from, addr, bytes, now),
         }
     }
 
@@ -903,6 +1065,9 @@ impl MemSystem {
             // its reuse (as in ChampSim's replacement policies).
             c.stats.hits += 1;
             c.lines[i].dirty = true;
+            if !c.partial.is_empty() {
+                c.partial.remove(&line);
+            }
             return;
         }
         c.stats.misses += 1;
@@ -992,6 +1157,9 @@ impl MemSystem {
         if let Some(x) = &mut self.xbar {
             x.reset_stats();
         }
+        if let Some(n) = self.noc.as_mut() {
+            n.reset_stats();
+        }
     }
 
     /// Clear all timing state (MSHRs, ports, DRAM banks) but keep contents.
@@ -1009,6 +1177,9 @@ impl MemSystem {
         self.dram.floor = 0;
         if let Some(u) = self.uncore.as_mut() {
             u.reset_timing();
+        }
+        if let Some(n) = self.noc.as_mut() {
+            n.reset_timing();
         }
     }
 }
@@ -1045,6 +1216,44 @@ mod tests {
         let t2 = m.access(l1, 0x2010, AccessKind::Read, 0, 1);
         assert_eq!(t1, t2);
         assert_eq!(m.caches[l1].stats.mshr_merges, 1);
+    }
+
+    /// A demand access merging into an in-flight miss is served from where
+    /// that miss's fetch found the line: it missed the levels below too.
+    #[test]
+    fn mshr_merges_count_the_depth_of_the_fetch() {
+        // Demand into a demand miss: L1 merge + L2 miss = 2 levels.
+        let (mut m, l1) = sys();
+        m.access(l1, 0x2000, AccessKind::Read, 0, 0);
+        let before = m.demand_misses;
+        m.access(l1, 0x2010, AccessKind::Read, 0, 1);
+        assert_eq!(m.demand_misses - before, 2);
+        // Demand into a late L1 prefetch that went to memory.
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(
+            CacheConfig { name: "l2".into(), size_kb: 256, hit_latency: 12, mshrs: 16, ..Default::default() },
+            None,
+        );
+        let l1 = m.add_cache(
+            CacheConfig { name: "l1".into(), prefetcher: Prefetcher::NextLine { degree: 1 }, ..Default::default() },
+            Some(l2),
+        );
+        m.access(l1, 0x4000, AccessKind::Read, 0, 0);
+        assert_eq!(m.caches[l1].stats.prefetches, 1);
+        let before = m.demand_misses;
+        m.access(l1, 0x4040, AccessKind::Read, 0, 2);
+        assert_eq!(m.caches[l1].stats.late_prefetches, 1);
+        assert_eq!(m.demand_misses - before, 2, "the prefetch missed the L2: memory");
+        // Once its data has arrived it is an L1 hit.
+        let before = m.demand_misses;
+        m.access(l1, 0x4048, AccessKind::Read, 0, 10_000);
+        assert_eq!(m.demand_misses - before, 0);
+        // A late prefetch that hit the L2 is an L2 hit for the demand.
+        m.access(l2, 0x8040, AccessKind::Read, 0, 10_000);
+        m.access(l1, 0x8000, AccessKind::Read, 0, 20_000);
+        let before = m.demand_misses;
+        m.access(l1, 0x8040, AccessKind::Read, 0, 20_002);
+        assert_eq!(m.demand_misses - before, 1);
     }
 
     #[test]
@@ -1167,6 +1376,62 @@ mod tests {
             m.access(l2, i * 64, AccessKind::Write, 0, i);
         }
         assert_eq!(m.dram.stats.reads, 0);
+    }
+
+    /// Write-validate remembers the bytes a store wrote: a read of a line
+    /// that partial stores did not complete misses and fetches it (once:
+    /// the line is then valid), whole-line stores need no fetch, and partly
+    /// valid dirty lines are written back like any other dirty line.
+    #[test]
+    fn write_validate_tracks_partial_lines() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let line = |name: &str, wm| CacheConfig {
+            name: name.into(),
+            size_kb: 16,
+            line_bytes: 32,
+            write_miss: wm,
+            ..Default::default()
+        };
+        let l2 = m.add_cache(line("l2", WriteMiss::Validate), None);
+        let l1 = m.add_cache(line("l1", WriteMiss::NoAllocate), Some(l2));
+        let mut t = 0;
+        let mut step = || {
+            t += 1000;
+            t
+        };
+        // Lines 0..8: one 4-byte word written, then read twice.
+        for i in 0..8u64 {
+            m.store_from(l1, l2, i * 32 + 8, 0xf, 0, step());
+        }
+        for i in 0..8u64 {
+            m.access_from(l1, l2, i * 32, AccessKind::Read, 0, step());
+            m.access_from(l1, l2, i * 32 + 16, AccessKind::Read, 0, step());
+        }
+        assert_eq!(m.dram.stats.reads, 8, "one fill per partly written line");
+        // Lines 8..16: written whole by one store; lines 16..24 by two halves.
+        for i in 8..16u64 {
+            m.store_from(l1, l2, i * 32, u32::MAX as u128, 0, step());
+        }
+        for i in 16..24u64 {
+            m.store_from(l1, l2, i * 32, 0xffff, 0, step());
+            m.store_from(l1, l2, i * 32 + 16, 0xffff, 0, step());
+        }
+        // A plain write (no byte mask) writes the whole line.
+        m.access_from(l1, l2, 24 * 32, AccessKind::Write, 0, step());
+        for i in 8..25u64 {
+            m.access_from(l1, l2, i * 32, AccessKind::Read, 0, step());
+        }
+        assert_eq!(m.dram.stats.reads, 8, "complete lines hit");
+        // Lines 32..36 stay partly valid and dirty: each is written back once.
+        for i in 32..36u64 {
+            m.store_from(l1, l2, i * 32, 0x1, 0, step());
+        }
+        assert_eq!(m.write_back_dirty(l2, step()), 25 + 4);
+        assert_eq!(m.dram.stats.writes, 29);
+        // Clean but still partly valid: a read still has to fetch.
+        m.access_from(l1, l2, 32 * 32, AccessKind::Read, 0, step());
+        assert_eq!(m.dram.stats.reads, 9);
+        assert!(m.caches[l2].partial.len() == 3);
     }
 
     /// A three-level hierarchy with prefetchers at L1 (stride) and L2/L3

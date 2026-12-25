@@ -49,10 +49,73 @@ impl Operand {
     }
 }
 
+/// Which full 128-bit move an `SseMov::Vec128` is: its mnemonic, and
+/// whether a memory operand must be 16-byte aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mov128 {
+    Ups,
+    Upd,
+    Aps,
+    Apd,
+    Dqu,
+    Dqa,
+    Ntps,
+    Ntpd,
+    Ntdq,
+}
+
+impl Mov128 {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mov128::Ups => "movups",
+            Mov128::Upd => "movupd",
+            Mov128::Aps => "movaps",
+            Mov128::Apd => "movapd",
+            Mov128::Dqu => "movdqu",
+            Mov128::Dqa => "movdqa",
+            Mov128::Ntps => "movntps",
+            Mov128::Ntpd => "movntpd",
+            Mov128::Ntdq => "movntdq",
+        }
+    }
+
+    /// Only the unaligned moves accept any address.
+    pub fn aligned(self) -> bool {
+        !matches!(self, Mov128::Ups | Mov128::Upd | Mov128::Dqu)
+    }
+}
+
+/// Does a memory operand of this (legacy SSE) instruction have to be
+/// 16-byte aligned? It does for every 128-bit memory operand except those
+/// of the unaligned moves; scalar and 64-bit operands (movss, movq, movlps,
+/// cvtps2pd, ...) may be anywhere.
+pub fn needs_m128_alignment(op: Op) -> bool {
+    match op {
+        Op::SseMov(SseMov::Vec128(k)) => k.aligned(),
+        Op::SseArith { packed, .. } | Op::SseCmp { packed, .. } => packed,
+        // cvtdq2pd and cvtps2pd read an m64.
+        Op::Cvtp(k) => !matches!(k, 0 | 6),
+        Op::SseLogic(_)
+        | Op::Padd(_)
+        | Op::Psub(_)
+        | Op::Pcmpeq(_)
+        | Op::Pcmpgt(_)
+        | Op::Punpck { .. }
+        | Op::Pshufd
+        | Op::Pshufw { .. }
+        | Op::Pshift { .. }
+        | Op::Pmuludq
+        | Op::PInt(_)
+        | Op::Shufp { .. } => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SseMov {
-    /// Full 128-bit move (movaps/movups/movapd/movupd/movdqa/movdqu).
-    Vec128,
+    /// Full 128-bit move (movaps/movups/movapd/movupd/movdqa/movdqu and the
+    /// non-temporal stores).
+    Vec128(Mov128),
     /// movss/movsd: reg-reg merges low lane; load zeroes upper; store writes low.
     Scalar(u8),
     /// movd/movq gpr/mem -> xmm (zero-extend).
@@ -234,7 +297,9 @@ pub struct Inst {
     pub len: u8,
     /// Operand size in bytes (1, 2, 4, 8, 16 for vector).
     pub size: u8,
-    /// Source size for movzx/movsx/cvt and similar.
+    /// Source size for movzx/movsx/cvt and similar; for the string
+    /// instructions and jrcxz, the address size (4: a 0x67 prefix selects
+    /// ECX/ESI/EDI, 0: RCX/RSI/RDI).
     pub size2: u8,
     pub dst: Operand,
     pub src: Operand,
@@ -623,6 +688,7 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
             i = Inst::new(kind);
             i.size = if op & 1 == 0 { 1 } else { vsize };
             i.rep = pf.rep;
+            i.size2 = if pf.addr32 { 4 } else { 0 };
         }
         0xa8 => {
             i = Inst::new(Op::Test);
@@ -695,6 +761,7 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
         0xe3 => {
             i = Inst::new(Op::Jrcxz);
             i.size = 8;
+            i.size2 = if pf.addr32 { 4 } else { 0 };
             i.src = Operand::Imm(c.i8()?);
         }
         0xe8 => {
@@ -795,6 +862,11 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
         // 16-bit stack operations (66 prefix) are not modelled.
         return Err(unsupported(pc, "16-bit push/pop".into()));
     }
+    // The architectural limit: a longer instruction faults (#GP) and does
+    // not execute.
+    if c.p > 15 {
+        return Err(ud(pc, bytes));
+    }
     i.len = c.p as u8;
     i.lock = pf.lock;
     // LOCK is only valid on read-modify-write instructions with a memory
@@ -863,7 +935,7 @@ fn decode_0f(
             let kind = match pf.rep {
                 1 => SseMov::Scalar(4),
                 2 => SseMov::Scalar(8),
-                _ => SseMov::Vec128,
+                _ => SseMov::Vec128(if pf.opsize { Mov128::Upd } else { Mov128::Ups }),
             };
             i = x_xm!(Op::SseMov(kind), 16);
             if op == 0x11 {
@@ -886,7 +958,7 @@ fn decode_0f(
             }
         }
         0x28 | 0x29 => {
-            i = x_xm!(Op::SseMov(SseMov::Vec128), 16);
+            i = x_xm!(Op::SseMov(SseMov::Vec128(if pf.opsize { Mov128::Apd } else { Mov128::Aps })), 16);
             if op == 0x29 {
                 std::mem::swap(&mut i.dst, &mut i.src);
             }
@@ -1018,7 +1090,7 @@ fn decode_0f(
             if !(pf.opsize || pf.rep == 1) {
                 return Err(unsupported(pc, "mmx movq".into()));
             }
-            i = x_xm!(Op::SseMov(SseMov::Vec128), 16);
+            i = x_xm!(Op::SseMov(SseMov::Vec128(if pf.rep == 1 { Mov128::Dqu } else { Mov128::Dqa })), 16);
             if op == 0x7f {
                 std::mem::swap(&mut i.dst, &mut i.src);
             }
@@ -1153,7 +1225,12 @@ fn decode_0f(
                 i.dst = m.rm_op;
                 i.src = Operand::Reg(m.reg);
             } else {
-                i = x_xm!(Op::SseMov(SseMov::Vec128), 16);
+                let k = match (op, pf.opsize) {
+                    (0xe7, _) => Mov128::Ntdq,
+                    (_, true) => Mov128::Ntpd,
+                    _ => Mov128::Ntps,
+                };
+                i = x_xm!(Op::SseMov(SseMov::Vec128(k)), 16);
                 std::mem::swap(&mut i.dst, &mut i.src);
             }
             if !i.dst.is_mem() || pf.rep != 0 {

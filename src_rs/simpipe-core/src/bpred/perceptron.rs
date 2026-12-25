@@ -40,6 +40,8 @@ pub struct Perceptron {
     /// Newest history bits (bit 0 of word 0 = newest outcome).
     hist: [u64; HIST_WORDS],
     saved: [u64; HIST_WORDS],
+    /// Histories of other hardware threads (`save_history`).
+    slots: Vec<[u64; HIST_WORDS]>,
     theta: i32,
     tc: i32,
 }
@@ -61,6 +63,7 @@ impl Perceptron {
             seg,
             hist: [0; HIST_WORDS],
             saved: [0; HIST_WORDS],
+            slots: Vec::new(),
             // The classic threshold for n + 1 weights, then adapted.
             theta: (1.93 * (n + 1) as f64 + 14.0) as i32,
             tc: 0,
@@ -146,5 +149,13 @@ impl DirPredictor for Perceptron {
 
     fn restore(&mut self) {
         self.hist = self.saved;
+    }
+
+    fn save_history(&mut self, slot: usize) {
+        slot_save(&mut self.slots, slot, &self.hist);
+    }
+
+    fn load_history(&mut self, slot: usize) {
+        slot_load(&self.slots, slot, &mut self.hist);
     }
 }

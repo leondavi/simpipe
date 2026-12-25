@@ -23,7 +23,7 @@ breaks that, for example:
 - an ELF file, assembly source, SPIR-V module, OpenCL kernel, configuration file
   or statistics file that makes simpipe, the Python package or the desktop app
   execute attacker-controlled code or corrupt memory;
-- a problem in the installers (`docs/install.sh`, the `.deb`, `.pkg` or `.dmg`
+- a problem in the installers (`scripts/install.sh`, the `.deb`, `.pkg` or `.dmg`
   packages, or the Python wheels) that could compromise the machine installing them.
 
 A guest program that makes the simulator stop with an error, run for a long time

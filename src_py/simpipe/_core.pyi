@@ -25,6 +25,11 @@ __all__ = [
     "gpu_config_to_toml",
     "gpu_preset_config",
     "gpu_presets",
+    "legacy_config",
+    "legacy_params",
+    "legacy_regression",
+    "legacy_rgr",
+    "legacy_run",
     "normalize_config",
     "opencl_available",
     "preset_config",
@@ -63,7 +68,8 @@ class Simulation:
     def step(self, cycles: int) -> bool:
         """Advance at most ``cycles`` cycles; ``True`` while not finished."""
     def run(self) -> str:
-        """Run to completion; statistics as JSON."""
+        """Run to completion; statistics as JSON. Ctrl-C raises
+        ``KeyboardInterrupt`` and leaves the simulation where it stopped."""
     def run_sampled(self) -> str:
         """SMARTS sampled run (``sim.sampling``); sampled statistics as JSON."""
     def stats(self) -> str:
@@ -71,23 +77,32 @@ class Simulation:
     def report(self) -> str:
         """Human-readable report."""
     def output(self) -> str:
-        """Program output of thread 0 of core 0."""
+        """Program output of thread 0 of core 0 (the first and last 8 MiB
+        of a longer output, with a note in between)."""
     def regs(self, core: int = 0, thread: int = 0) -> List[Tuple[str, int]]:
         """Architectural registers of a hardware thread as (name, value) pairs."""
     def pc(self, core: int = 0, thread: int = 0) -> int:
         """Current PC of a hardware thread."""
+    def thread_snapshot(self) -> str:
+        """Every hardware context and software thread right now, as JSON."""
     def disasm(self, pc: int, n: int = 16) -> List[Tuple[int, str]]:
         """Disassemble ``n`` instructions from ``pc`` as (address, text) pairs."""
     def pipeview(self, core: int = 0) -> str:
         """Recorded pipeline window as a JSON list of records."""
     def kanata(self, core: int = 0) -> str:
         """Kanata (Konata) log of the recorded pipeline window."""
+    def cores(self, window: int = 8, trail: int = 16, registers: bool = True, energy: bool = False) -> str:
+        """Every core and thread right now as JSON: ``window`` oldest
+        in-flight instructions per core, ``trail`` recent PCs per hardware
+        thread, stack and thread pointers with ``registers``, per-core
+        energy with ``energy``."""
     def symbols(self) -> Dict[str, int]:
         """Program symbols as ``{name: address}``."""
     def config_json(self) -> str:
         """The complete configuration (JSON)."""
     def read_mem(self, addr: int, n: int, core: int = 0, thread: int = 0) -> bytes:
-        """``n`` bytes of a hardware thread's guest memory at ``addr``."""
+        """``n`` bytes of a hardware thread's guest memory at ``addr`` (at
+        most 1 GiB; ``ValueError`` past the end of the address space)."""
     def write_mem(self, addr: int, data: bytes, core: int = 0, thread: int = 0) -> None:
         """Write ``data`` into a hardware thread's guest memory at ``addr``."""
     def written_files(self, core: int = 0, thread: int = 0) -> Dict[str, bytes]:
@@ -171,8 +186,11 @@ class Gpu:
         """Read ``n`` signed 32-bit integers at ``addr``."""
     def occupancy(self, kernel: Kernel, block: _Dim3) -> Tuple[int, str, float]:
         """``(WGs per CU, limiter, fraction)`` for WG size ``block``."""
-    def launch(self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int]) -> str:
-        """Launch a kernel; statistics as JSON."""
+    def launch(
+        self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int], cooperative: bool = False
+    ) -> str:
+        """Launch a kernel (cooperatively: every WG resident at once, so it
+        may use ``grid.sync``); statistics as JSON."""
     def begin_launch(self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int]) -> "GpuLaunch":
         """Start a launch that advances in steps; the device belongs to it
         until it is finished or abandoned."""
@@ -207,6 +225,12 @@ class GpuLaunch:
         """Statistics of the cycles simulated so far (JSON)."""
     def read_u32(self, addr: int, n: int) -> List[int]:
         """``n`` 32-bit words of global memory at ``addr``, as written so far."""
+    def barrier_waits(self) -> str:
+        """The SGs that wait at a work-group barrier now (JSON list)."""
+
+    def cores(self, cus: Optional[Sequence[int]] = None) -> str:
+        """The compute units at this point (JSON): every CU, with the WGs and
+        SGs of the CUs in ``cus`` (all when ``None``)."""
     def finish(self) -> str:
         """Run to the end; the final statistics (JSON). Gives the device back."""
     def abandon(self) -> None:
@@ -311,3 +335,20 @@ def version() -> str:
     """The simpipe version."""
 def opencl_available() -> bool:
     """Whether a SPIR-V capable clang for OpenCL C was found."""
+
+def legacy_params() -> str:
+    """The v1 parameter table as JSON: a list of objects with ``name``,
+    ``aliases``, ``default``, ``values``, ``maps_to`` and ``about``."""
+def legacy_rgr() -> str:
+    """The original regression permutations as JSON: ``[[name, [values]], ...]``."""
+def legacy_config(params_json: str) -> str:
+    """The engine configuration (JSON) that v1 parameters (a JSON object)
+    translate to."""
+def legacy_run(trace: str, params_json: str, max_insts: int = 0) -> str:
+    """Replay a gem5 trace with v1 parameters (a JSON object); returns the
+    statistics as JSON. Releases the GIL."""
+def legacy_regression(trace: str, rgr_json: str, params_json: str = "{}", max_insts: int = 0, jobs: int = 0) -> str:
+    """Run every point of the permutations (``[[name, [values]], ...]`` as
+    JSON) over the base parameters on a gem5 trace, in parallel on ``jobs``
+    threads (0: all). Returns the rows as a JSON list, in permutation order.
+    Releases the GIL."""

@@ -104,7 +104,7 @@ impl LinuxEnv {
         env.brk = d.u64()?;
         env.brk_base = d.u64()?;
         env.mmap_top = d.u64()?;
-        env.stdout = d.bytes()?.to_vec();
+        env.stdout = capture::OutputCapture::from_kept(d.bytes()?.to_vec());
         env.stdin = d.bytes()?.to_vec();
         env.stdin_pos = d.u64()? as usize;
         if env.stdin_pos > env.stdin.len() || env.brk < env.brk_base {
@@ -193,7 +193,17 @@ fn save_fs(e: &mut Enc, fs: &GuestFs) {
     e.u64(fs.inodes.len() as u64);
     for (k, n) in &fs.inodes {
         e.u64(*k);
-        e.bytes(&n.data);
+        // The whole file, its sparse tail as zeros (the format of a file
+        // that has none).
+        e.u64(n.size);
+        e.raw(&n.data);
+        let zeros = [0u8; 4096];
+        let mut gap = n.size - n.data.len() as u64;
+        while gap > 0 {
+            let k = gap.min(zeros.len() as u64);
+            e.raw(&zeros[..k as usize]);
+            gap -= k;
+        }
         e.u64(n.ino);
         e.u32(n.mode);
         e.u32(n.nlink);
@@ -244,9 +254,13 @@ fn restore_fs(d: &mut Dec) -> SimResult<GuestFs> {
     let n = d.len(32)?;
     for _ in 0..n {
         let k = d.u64()?;
-        let data = std::sync::Arc::new(d.bytes()?.to_vec());
+        let bytes = d.bytes()?;
+        // Trailing zeros come back sparse.
+        let have = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        let data = std::sync::Arc::new(bytes[..have].to_vec());
+        let size = bytes.len() as u64;
         let (ino, mode, nlink) = (d.u64()?, d.u32()?, d.u32()?);
-        fs.inodes.insert(k, Inode { data, ino, mode, nlink });
+        fs.inodes.insert(k, Inode { data, size, ino, mode, nlink });
     }
     let n = d.len(29)?;
     for _ in 0..n {
@@ -277,5 +291,19 @@ fn restore_fs(d: &mut Dec) -> SimResult<GuestFs> {
     if !(tree_ok && open_ok && keys_ok) {
         return Err(bad("file system"));
     }
+    // Files still as given share their input's data again, and the rest
+    // count as written.
+    for (path, e) in &fs.tree {
+        if let (Entry::File(k), Some(f)) = (e, fs.inputs.iter().find(|f| &f.path == path)) {
+            let n = fs.inodes.get_mut(k).unwrap();
+            if n.size == f.data.len() as u64
+                && f.data[..n.data.len()] == n.data[..]
+                && f.data[n.data.len()..].iter().all(|&b| b == 0)
+            {
+                n.data = f.data.clone();
+            }
+        }
+    }
+    fs.held = fs.inodes.keys().map(|&k| fs.held_by(k)).sum();
     Ok(fs)
 }

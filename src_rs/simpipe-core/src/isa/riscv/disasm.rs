@@ -23,8 +23,21 @@ fn csr_name(c: u16) -> String {
         0xc00 => "cycle".into(),
         0xc01 => "time".into(),
         0xc02 => "instret".into(),
+        0xf11 => "mvendorid".into(),
+        0xf12 => "marchid".into(),
+        0xf13 => "mimpid".into(),
         0xf14 => "mhartid".into(),
+        0x300 => "mstatus".into(),
         0x301 => "misa".into(),
+        0x304 => "mie".into(),
+        0x305 => "mtvec".into(),
+        0x340 => "mscratch".into(),
+        0x341 => "mepc".into(),
+        0x342 => "mcause".into(),
+        0x343 => "mtval".into(),
+        0x344 => "mip".into(),
+        0xb00 => "mcycle".into(),
+        0xb02 => "minstret".into(),
         0x008 => "vstart".into(),
         0x009 => "vxsat".into(),
         0x00a => "vxrm".into(),
@@ -95,6 +108,8 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
         ADDIW if i.imm == 0 => format!("sext.w {}, {}", x(i.rd), x(i.rs1)),
         XORI if i.imm == -1 => format!("not {}, {}", x(i.rd), x(i.rs1)),
         SUB if i.rs1 == 0 => format!("neg {}, {}", x(i.rd), x(i.rs2)),
+        // c.mv expands to add rd, zero, rs2.
+        ADD if i.len == 2 && i.rs1 == 0 => format!("mv {}, {}", x(i.rd), x(i.rs2)),
         FENCE => {
             let (fm, pred, succ) = (i.raw >> 28, (i.raw >> 24) & 0xf, (i.raw >> 20) & 0xf);
             match (fm, pred, succ) {

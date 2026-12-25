@@ -11,8 +11,13 @@
 //! directory decides what each access costs and which cached copies it
 //! invalidates.
 //!
-//! The directory is sparse and unbounded (one entry per line ever cached,
-//! no back-invalidations); an entry records the cores that may hold the line
+//! The directory is sparse. By default it is unbounded: a line has an entry
+//! while any core may hold it, and entries are freed when the last copy
+//! leaves with a write-back. With `mem.coherence.directory_entries` it is
+//! bounded and set-associative (see [`super::directory`]): a line that
+//! needs an entry in a full set evicts one, and the home invalidates the
+//! copies the evicted entry tracked (back-invalidation, off the critical
+//! path of the request). An entry records the cores that may hold the line
 //! and, if one core holds it exclusively, that core and whether its copy is
 //! clean (E), dirty (M) or dirty and shared (O, MOESI only). Clean copies
 //! are evicted silently, so the sharer set may name cores that no longer
@@ -46,9 +51,14 @@
 //! request for a line whose previous transfer, upgrade or invalidation has
 //! not completed waits for it (the transient states of a real protocol), so
 //! a contended line moves between cores at most once per transaction
-//! latency. The directory state itself changes when the request is
-//! simulated (accesses are simulated in nearly increasing time order, cycle
-//! by cycle).
+//! latency. The directory state itself, and the copies a request
+//! invalidates, change when the request is simulated (accesses are
+//! simulated in nearly increasing time order, cycle by cycle). Changing the
+//! copies only when the invalidation reaches each core follows the hop
+//! latencies more closely, but with functional-first execution and stores
+//! timed when they commit it lets cores keep writing lines they have given
+//! away, and the cost of false sharing disappears; see the guide's
+//! multicore page.
 //!
 //! Misses on a line this core lost to another core's write are coherence
 //! misses. They are classified at 8-byte granularity: if the core now uses
@@ -63,15 +73,18 @@
 //! slice indexes its sets with the line address divided by the slice
 //! count, so all of its sets are used) and every request, data response,
 //! write-back, forward, invalidation and acknowledgement crosses the
-//! [`super::noc`] network, with hop latency and link contention.
+//! [`super::noc`] network, with hop latency and link contention. With
+//! `mem.noc.mc_placement`, the memory controllers sit on the network too,
+//! and the slices' misses and write-backs to memory cross it.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use super::cache::{AccessKind, Cache, MemSystem};
+use super::directory::DirTags;
 use super::guest::FastMap;
-use super::noc::{Endpoint, Noc, NocStats, Topology, CTRL_BYTES};
+use super::noc::{Endpoint, McPlacement, Noc, Topology, CTRL_BYTES};
 use crate::types::{Addr, Cycle};
 
 /// Coherence protocol of the private caches.
@@ -107,11 +120,17 @@ pub struct CoherenceConfig {
     /// Directory lookup latency when there is no L3 (with an L3 the lookup
     /// takes the slice's hit latency).
     pub dir_latency: u32,
+    /// Directory entries (0: unbounded, an entry for every line ever
+    /// cached). A bounded directory that needs an entry for a new line
+    /// evicts one and invalidates the copies it tracked.
+    pub directory_entries: u32,
+    /// Ways of each set of a bounded directory.
+    pub directory_assoc: u32,
 }
 
 impl Default for CoherenceConfig {
     fn default() -> Self {
-        CoherenceConfig { protocol: Protocol::Mesi, dir_latency: 20 }
+        CoherenceConfig { protocol: Protocol::Mesi, dir_latency: 20, directory_entries: 0, directory_assoc: 8 }
     }
 }
 
@@ -144,6 +163,31 @@ pub struct CoherenceStats {
     /// The lines with the most false-sharing misses: (address, misses),
     /// most first (at most 8).
     pub false_sharing_lines: Vec<(u64, u64)>,
+    /// Copies invalidated in each core's caches (by other cores' writes and
+    /// by directory evictions).
+    pub core_invalidations: Vec<u64>,
+    /// Entries of a bounded directory (0: unbounded).
+    pub dir_capacity: u64,
+    /// Directory entries in use at the end, and at most at once.
+    pub dir_entries: u64,
+    pub dir_peak_entries: u64,
+    /// Entries a bounded directory evicted to make room for another line.
+    pub dir_evictions: u64,
+    /// Cached copies those evictions invalidated (back-invalidations).
+    pub dir_back_invalidations: u64,
+    /// Dirty copies those evictions wrote back to the L3 (or memory).
+    pub dir_eviction_writebacks: u64,
+}
+
+impl CoherenceStats {
+    /// The `n` cores with the largest values of `v`, largest first, as
+    /// (core, value); zeros are left out.
+    pub fn top_cores(v: &[u64], n: usize) -> Vec<(usize, u64)> {
+        let mut t: Vec<(usize, u64)> = v.iter().copied().enumerate().filter(|&(_, x)| x > 0).collect();
+        t.sort_by_key(|&(c, x)| (std::cmp::Reverse(x), c));
+        t.truncate(n);
+        t
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,9 +205,6 @@ struct DirEntry {
     /// Cores that may hold the line (the owner included).
     sharers: u64,
     owner: Option<(u8, Own)>,
-    /// Cores that lost the line to a write, with the 8-byte words other
-    /// cores have written since.
-    lost: Vec<(u8, u64)>,
     /// When the line's last ownership transaction completes: the directory
     /// handles one transaction per line at a time (transient states).
     busy: Cycle,
@@ -198,10 +239,99 @@ pub struct Uncore {
     line_bytes: u32,
     words: u32,
     dir: FastMap<u64, DirEntry>,
-    noc: Option<Noc>,
+    /// Most entries `dir` held at once.
+    dir_peak: usize,
+    /// Per line with an entry: the cores that lost the line to a write,
+    /// with the 8-byte words other cores have written since (kept apart
+    /// from the entries, which it would triple in size, as few lines have
+    /// any).
+    lost: FastMap<u64, Vec<(u8, u64)>>,
+    /// The entries of a bounded directory (`None`: unbounded).
+    tags: Option<DirTags>,
     cur: Option<Req>,
     stats: CoherenceStats,
     fs_lines: BTreeMap<u64, u64>,
+}
+
+/// Cores named in a per-core summary line of the text report.
+const REPORT_TOP: usize = 4;
+
+/// "core 3 120, core 7 99, ..." for the cores with the largest values.
+fn top_list(v: &[u64]) -> String {
+    let top = CoherenceStats::top_cores(v, REPORT_TOP);
+    let mut out = top.iter().map(|(c, x)| format!("core {c} {x}")).collect::<Vec<_>>().join(", ");
+    if v.len() > top.len() {
+        let mean = v.iter().sum::<u64>() as f64 / v.len().max(1) as f64;
+        out.push_str(&format!(" (mean of {} cores {mean:.1})", v.len()));
+    }
+    out
+}
+
+/// Lines of the text report after the coherence summary: the directory's
+/// occupancy and evictions, and the cores with the most coherence misses
+/// and invalidations (a few names, so it stays readable at 64 cores).
+pub fn report_more(c: &CoherenceStats, s: &mut String) {
+    use std::fmt::Write;
+    if c.dir_capacity > 0 {
+        let _ = writeln!(
+            s,
+            "  directory: {} of {} entries in use (peak {})  evictions {}  back-invalidations {} (dirty {})",
+            c.dir_entries,
+            c.dir_capacity,
+            c.dir_peak_entries,
+            c.dir_evictions,
+            c.dir_back_invalidations,
+            c.dir_eviction_writebacks
+        );
+    } else if c.dir_peak_entries > 0 {
+        let _ = writeln!(s, "  directory: unbounded, {} entries in use (peak {})", c.dir_entries, c.dir_peak_entries);
+    }
+    if c.core_coherence_misses.len() > 1 && c.coherence_misses > 0 {
+        let _ = writeln!(s, "  most coherence misses: {}", top_list(&c.core_coherence_misses));
+    }
+    if c.core_invalidations.len() > 1 && c.core_invalidations.iter().any(|&x| x > 0) {
+        let _ = writeln!(s, "  most invalidations received: {}", top_list(&c.core_invalidations));
+    }
+}
+
+/// Lines of the text report after the interconnect summary: link
+/// utilization (the mean and the busiest few links) and the memory
+/// controllers' traffic.
+pub fn report_noc(n: &super::noc::NocStats, cycles: u64, s: &mut String) {
+    use std::fmt::Write;
+    let flits: u64 = n.link_flits.iter().sum();
+    if flits > 0 {
+        let links = n.real_links().max(1);
+        let mean = flits as f64 / (links as f64 * cycles.max(1) as f64);
+        let busiest: Vec<String> = n
+            .busiest_links(REPORT_TOP)
+            .iter()
+            .map(|&(l, _)| format!("{} {:.1}%", n.link_name(l), n.link_utilization(l, cycles) * 100.0))
+            .collect();
+        let _ = writeln!(s, "  links: {links}, mean utilization {:.2}%, busiest {}", mean * 100.0, busiest.join(", "));
+    }
+    if !n.mc_tiles.is_empty() {
+        let tiles: Vec<String> = n.mc_tiles.iter().map(|t| t.to_string()).collect();
+        let _ = writeln!(
+            s,
+            "  memory controllers at routers {}: {} messages, avg hops {:.2}",
+            tiles.join(", "),
+            n.mc_messages,
+            n.mc_hops as f64 / n.mc_messages.max(1) as f64
+        );
+    }
+}
+
+/// The cores of a core bit set, lowest first.
+#[inline]
+fn bits(mut set: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (set != 0).then(|| {
+            let c = set.trailing_zeros() as usize;
+            set &= set - 1;
+            c
+        })
+    })
 }
 
 /// L3 slices of a configuration (1 = monolithic).
@@ -238,6 +368,26 @@ pub fn check(cfg: &crate::config::SimConfig, errs: &mut Vec<String>) {
     }
     if n.mesh_columns > 256 {
         errs.push(format!("mem.noc.mesh_columns must be <= 256 (got {})", n.mesh_columns));
+    }
+    if n.mc_placement != McPlacement::None && n.topology == Topology::None {
+        errs.push(format!("mem.noc.mc_placement = {} needs an interconnect (mem.noc.topology)", n.mc_placement.name()));
+    }
+    let c = &m.coherence;
+    if c.directory_entries > 0 {
+        if c.directory_assoc == 0 || c.directory_assoc > c.directory_entries {
+            errs.push(format!(
+                "mem.coherence.directory_assoc must be between 1 and mem.coherence.directory_entries ({}), got {}",
+                c.directory_entries, c.directory_assoc
+            ));
+        } else if !c.directory_entries.is_multiple_of(c.directory_assoc) {
+            errs.push(format!(
+                "mem.coherence.directory_entries ({}) must be a multiple of mem.coherence.directory_assoc ({})",
+                c.directory_entries, c.directory_assoc
+            ));
+        }
+        if c.directory_entries > 1 << 26 {
+            errs.push(format!("mem.coherence.directory_entries must be <= 67108864 (got {})", c.directory_entries));
+        }
     }
     let slices = l3_slices(cfg);
     if let (Some(l3), true) = (&m.l3, slices > 1) {
@@ -325,8 +475,15 @@ pub fn attach(mem: &mut MemSystem, cfg: &crate::config::SimConfig, cache_core: &
         })
         .collect();
     let line_bytes = cfg.mem.l1d.line_bytes.max(8).next_power_of_two();
-    let noc = (topology != Topology::None).then(|| Noc::new(&cfg.mem.noc, cores, slices.len()));
+    mem.noc = (topology != Topology::None).then(|| {
+        let mut n = Noc::with_mcs(&cfg.mem.noc, cores, slices.len(), cfg.mem.dram.channels.max(1) as usize);
+        n.set_slice_nodes(slices.clone());
+        Box::new(n)
+    });
     let protocol = if coherent { cfg.mem.coherence.protocol } else { Protocol::None };
+    let cc = &cfg.mem.coherence;
+    let tags = (protocol != Protocol::None && cc.directory_entries > 0)
+        .then(|| DirTags::new(cc.directory_entries, cc.directory_assoc));
     mem.uncore = Some(Box::new(Uncore {
         node_core: cache_core.clone(),
         core_nodes,
@@ -338,15 +495,16 @@ pub fn attach(mem: &mut MemSystem, cfg: &crate::config::SimConfig, cache_core: &
         line_bytes,
         words: (line_bytes / 8).min(64),
         dir: FastMap::default(),
-        noc,
+        dir_peak: 0,
+        lost: FastMap::default(),
+        tags,
         cur: None,
-        stats: CoherenceStats {
-            protocol: protocol.name().into(),
-            core_coherence_misses: vec![0; cores],
-            ..Default::default()
-        },
+        stats: CoherenceStats::default(),
         fs_lines: BTreeMap::new(),
     }));
+    if let Some(u) = mem.uncore.as_mut() {
+        u.reset_stats();
+    }
 }
 
 impl Uncore {
@@ -368,13 +526,6 @@ impl Uncore {
         }
     }
 
-    fn send(&mut self, a: Endpoint, b: Endpoint, bytes: u32, t: Cycle, floor: Cycle) -> Cycle {
-        match self.noc.as_mut() {
-            Some(n) => n.send(a, b, bytes, t, floor),
-            None => t,
-        }
-    }
-
     fn data_bytes(&self) -> u32 {
         self.line_bytes + CTRL_BYTES
     }
@@ -382,8 +533,8 @@ impl Uncore {
     /// Record a write of `word` of `line` by `core` for the false-sharing
     /// classification of the cores that lost the line.
     fn note_write(&mut self, core: usize, line: u64, word: u32) {
-        if let Some(e) = self.dir.get_mut(&line) {
-            for (v, m) in e.lost.iter_mut() {
+        if let Some(lost) = self.lost.get_mut(&line) {
+            for (v, m) in lost.iter_mut() {
                 if *v as usize != core {
                     *m |= 1 << word;
                 }
@@ -394,9 +545,14 @@ impl Uncore {
     /// If `core` lost the line to another core's write since it last had
     /// it, this access is a coherence miss: count it (if `demand`) as true
     /// or false sharing, by whether another core wrote `word` since.
-    fn coherence_miss(&mut self, e: &mut DirEntry, core: usize, word: u32, line_base: Addr, demand: bool) {
-        let Some(i) = e.lost.iter().position(|&(c, _)| c as usize == core) else { return };
-        let (_, written) = e.lost.swap_remove(i);
+    fn coherence_miss(&mut self, core: usize, word: u32, line_base: Addr, demand: bool) {
+        let line = line_base >> self.line_shift;
+        let Some(lost) = self.lost.get_mut(&line) else { return };
+        let Some(i) = lost.iter().position(|&(c, _)| c as usize == core) else { return };
+        let (_, written) = lost.swap_remove(i);
+        if lost.is_empty() {
+            self.lost.remove(&line);
+        }
         if demand {
             self.stats.coherence_misses += 1;
             self.stats.core_coherence_misses[core] += 1;
@@ -409,12 +565,38 @@ impl Uncore {
         }
     }
 
+    /// Record that `core` lost `line` to a write of `word` (unless it had
+    /// already lost it).
+    fn note_lost(&mut self, core: usize, line: u64, word: u32) {
+        let lost = self.lost.entry(line).or_default();
+        if !lost.iter().any(|&(c, _)| c as usize == core) {
+            lost.push((core as u8, 1 << word));
+        }
+    }
+
+    /// Put the entry of `line` back into the directory.
+    fn put(&mut self, line: u64, e: DirEntry) {
+        self.dir.insert(line, e);
+        self.dir_peak = self.dir_peak.max(self.dir.len());
+    }
+
     /// Coherence statistics (`None` without coherence).
     pub fn coherence_stats(&self) -> Option<CoherenceStats> {
         if self.protocol == Protocol::None {
             return None;
         }
         let mut s = self.stats.clone();
+        match &self.tags {
+            Some(t) => {
+                s.dir_capacity = t.capacity() as u64;
+                s.dir_entries = t.used() as u64;
+                s.dir_peak_entries = t.peak as u64;
+            }
+            None => {
+                s.dir_entries = self.dir.len() as u64;
+                s.dir_peak_entries = self.dir_peak as u64;
+            }
+        }
         let mut top: Vec<(u64, u64)> = self.fs_lines.iter().map(|(&a, &n)| (a, n)).collect();
         top.sort_by_key(|&(a, n)| (std::cmp::Reverse(n), a));
         top.truncate(8);
@@ -422,32 +604,70 @@ impl Uncore {
         Some(s)
     }
 
-    /// Interconnect statistics (`None` without an interconnect).
-    pub fn noc_stats(&self) -> Option<NocStats> {
-        self.noc.as_ref().map(|n| n.stats.clone())
-    }
-
     pub(super) fn reset_stats(&mut self) {
         let cores = self.core_nodes.len();
         self.stats = CoherenceStats {
             protocol: self.protocol.name().into(),
             core_coherence_misses: vec![0; cores],
+            core_invalidations: vec![0; cores],
             ..Default::default()
         };
         self.fs_lines.clear();
-        if let Some(n) = self.noc.as_mut() {
-            n.reset_stats();
+        if let Some(t) = self.tags.as_mut() {
+            t.peak = t.used();
         }
+        self.dir_peak = self.dir.len();
     }
 
-    pub(super) fn reset_timing(&mut self) {
-        if let Some(n) = self.noc.as_mut() {
-            n.reset_timing();
-        }
-    }
+    pub(super) fn reset_timing(&mut self) {}
 }
 
 impl MemSystem {
+    /// Send a message over the interconnect at `t`; returns when its last
+    /// flit arrives (`t` without an interconnect).
+    #[inline]
+    fn send(&mut self, a: Endpoint, b: Endpoint, bytes: u32, t: Cycle) -> Cycle {
+        let floor = self.floor;
+        match self.noc.as_mut() {
+            Some(n) => n.send(a, b, bytes, t, floor),
+            None => t,
+        }
+    }
+
+    /// Interconnect statistics (`None` without an interconnect).
+    pub fn noc_stats(&self) -> Option<super::noc::NocStats> {
+        self.noc.as_ref().map(|n| n.stats.clone())
+    }
+
+    /// The memory controller of the line at `addr` and the slice that
+    /// `node` is, when `node` is an L3 slice and the controllers sit on the
+    /// interconnect.
+    fn mc_route(&self, node: usize, addr: Addr) -> Option<(usize, usize)> {
+        let n = self.noc.as_deref().filter(|n| n.has_mcs())?;
+        let s = n.slice_of(node)?;
+        Some((s, n.mc_of(self.dram.map(addr).0)))
+    }
+
+    /// A read of the line at `addr` from memory by cache `node`: over the
+    /// interconnect to the line's controller and back when `node` is an L3
+    /// slice and the controllers sit on the network.
+    pub(super) fn dram_read(&mut self, node: usize, addr: Addr, bytes: u32, t: Cycle) -> Cycle {
+        let Some((s, mc)) = self.mc_route(node, addr) else { return self.dram.access(addr, bytes, false, t) };
+        let at = self.send(Endpoint::Slice(s), Endpoint::Mc(mc), CTRL_BYTES, t);
+        let r = self.dram.access(addr, bytes, false, at);
+        self.send(Endpoint::Mc(mc), Endpoint::Slice(s), bytes + CTRL_BYTES, r)
+    }
+
+    /// A write-back of the line at `addr` to memory by cache `node` (over
+    /// the interconnect as for [`MemSystem::dram_read`]).
+    pub(super) fn dram_write(&mut self, node: usize, addr: Addr, bytes: u32, t: Cycle) {
+        let t = match self.mc_route(node, addr) {
+            Some((s, mc)) => self.send(Endpoint::Slice(s), Endpoint::Mc(mc), bytes + CTRL_BYTES, t),
+            None => t,
+        };
+        self.dram.write(addr, bytes, t);
+    }
+
     /// A core's access through the uncore: the private caches as usual,
     /// then ownership for a write (or `exclusive` read) that hit a line the
     /// core does not own.
@@ -500,7 +720,7 @@ impl MemSystem {
             // (`access_via` is a plain access otherwise).
             return match next {
                 Some(n) => self.access_via(node, n, line_base, AccessKind::Read, bytes, pc, t, prefetch),
-                None => self.dram.access(line_base, bytes, false, t),
+                None => self.dram_read(node, line_base, bytes, t),
             };
         };
         let mut u = self.uncore.take().expect("uncore");
@@ -557,7 +777,6 @@ impl MemSystem {
     fn invalidate_sharers(
         &mut self,
         u: &mut Uncore,
-        e: &mut DirEntry,
         others: u64,
         core: usize,
         home: Endpoint,
@@ -565,24 +784,74 @@ impl MemSystem {
         line_base: Addr,
         t_dir: Cycle,
     ) -> Cycle {
-        let floor = self.floor;
         let mut done = t_dir;
-        for s in (0..64).filter(|s| others >> s & 1 != 0) {
-            let ti = u.send(home, Endpoint::Core(s), CTRL_BYTES, t_dir, floor);
+        for s in bits(others) {
+            let ti = self.send(home, Endpoint::Core(s), CTRL_BYTES, t_dir);
             let probe = ti + self.caches[u.boundary[s]].cfg.hit_latency as Cycle;
-            let ack = u.send(Endpoint::Core(s), Endpoint::Core(core), CTRL_BYTES, probe, floor);
+            let ack = self.send(Endpoint::Core(s), Endpoint::Core(core), CTRL_BYTES, probe);
             done = done.max(ack);
             // A sharer that evicted its clean copy silently only answers
             // the probe: nothing is invalidated and it loses nothing.
             if self.holds(u, s, line_base) {
                 self.invalidate_in(u, s, line_base);
                 u.stats.invalidations += 1;
-                if !e.lost.iter().any(|&(c, _)| c as usize == s) {
-                    e.lost.push((s as u8, 1 << word));
-                }
+                u.stats.core_invalidations[s] += 1;
+                u.note_lost(s, line_base >> u.line_shift, word);
             }
         }
         done
+    }
+
+    /// Give `line` an entry in a bounded directory at `t` (the directory
+    /// lookup of a request): a full set gives up another line's entry and
+    /// invalidates its copies. Nothing to do in an unbounded directory.
+    fn dir_alloc(&mut self, u: &mut Uncore, line: u64, t: Cycle) {
+        let Some(tags) = u.tags.as_mut() else { return };
+        let dir = &u.dir;
+        let rank = |l: u64| match dir.get(&l) {
+            Some(e) if e.busy > t => 2,
+            Some(e) if e.sharers != 0 || e.owner.is_some() => 1,
+            _ => 0,
+        };
+        if let Some(victim) = tags.insert(line, rank) {
+            self.dir_evict(u, victim, t);
+        }
+    }
+
+    /// A bounded directory gives up the entry of `line` at `t`: the home
+    /// sends an invalidation to every core the entry names; each probes its
+    /// caches and acknowledges to the home, with the data if its copy was
+    /// dirty (written back to the L3, or to memory without one). The
+    /// eviction is off the critical path of the request that caused it.
+    fn dir_evict(&mut self, u: &mut Uncore, line: u64, t: Cycle) {
+        let Some(e) = u.dir.remove(&line) else { return };
+        u.lost.remove(&line);
+        u.stats.dir_evictions += 1;
+        let line_base = line << u.line_shift;
+        let home = u.home(line);
+        let hep = Endpoint::Slice(home.unwrap_or(0));
+        let bytes = u.line_bytes;
+        let named = e.sharers | e.owner.map_or(0, |(o, _)| 1u64 << o);
+        for s in bits(named) {
+            let ti = self.send(hep, Endpoint::Core(s), CTRL_BYTES, t);
+            let probe = ti + self.caches[u.boundary[s]].cfg.hit_latency as Cycle;
+            // Silently evicted clean copies only answer the probe.
+            if !self.holds(u, s, line_base) {
+                self.send(Endpoint::Core(s), hep, CTRL_BYTES, probe);
+                continue;
+            }
+            let dirty = self.dirty_in(u, s, line_base);
+            self.invalidate_in(u, s, line_base);
+            u.stats.dir_back_invalidations += 1;
+            u.stats.core_invalidations[s] += 1;
+            if dirty {
+                u.stats.dir_eviction_writebacks += 1;
+                let tw = self.send(Endpoint::Core(s), hep, u.data_bytes(), probe);
+                self.write_home(u, home, line_base, bytes, tw);
+            } else {
+                self.send(Endpoint::Core(s), hep, CTRL_BYTES, probe);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -596,7 +865,6 @@ impl MemSystem {
         t: Cycle,
         prefetch: bool,
     ) -> Cycle {
-        let floor = self.floor;
         let line = line_base >> u.line_shift;
         let me = Endpoint::Core(core);
         let home = u.home(line);
@@ -609,24 +877,25 @@ impl MemSystem {
                 r.done = true;
             }
         }
-        let t_req = u.send(me, hep, CTRL_BYTES, t, floor);
+        let t_req = self.send(me, hep, CTRL_BYTES, t);
         if u.protocol == Protocol::None {
             let r = self.read_home(u, home, line_base, bytes, pc, t_req, prefetch);
-            return u.send(hep, me, data, r, floor);
+            return self.send(hep, me, data, r);
         }
         let rfo = req.is_some_and(|r| r.rfo);
         let word = req.map_or(0, |r| r.word);
         u.stats.dir_requests += 1;
-        let mut e = u.dir.remove(&line).unwrap_or_default();
         let dir_lat = match home {
             Some(s) => self.caches[u.slices[s]].cfg.hit_latency as Cycle,
             None => u.dir_latency,
         };
+        self.dir_alloc(u, line, t_req + dir_lat);
+        let mut e = u.dir.remove(&line).unwrap_or_default();
         // A request waits for the line's transaction in progress.
         let t_req = t_req.max(e.busy.saturating_sub(dir_lat));
         let t_dir = t_req + dir_lat;
         let bit = 1u64 << core;
-        u.coherence_miss(&mut e, core, word, line_base, req.is_some());
+        u.coherence_miss(core, word, line_base, req.is_some());
         // An owner that no longer holds the line (a silent eviction, or this
         // core's own line coming back) no longer owns it.
         if let Some((o, _)) = e.owner {
@@ -640,17 +909,22 @@ impl MemSystem {
                 // Cache-to-cache transfer from the owner.
                 let o = o as usize;
                 let oep = Endpoint::Core(o);
-                let t_fwd = u.send(hep, oep, CTRL_BYTES, t_dir, floor);
+                let t_fwd = self.send(hep, oep, CTRL_BYTES, t_dir);
                 let t_src = t_fwd + self.caches[u.boundary[o]].cfg.hit_latency as Cycle;
                 u.stats.c2c_transfers += 1;
                 if rfo {
                     self.invalidate_in(u, o, line_base);
                     u.stats.invalidations += 1;
-                    e.lost.push((o as u8, 1 << word));
+                    u.stats.core_invalidations[o] += 1;
+                    u.note_lost(o, line, word);
                     e.sharers &= !(1 << o);
                     e.owner = None;
                 } else {
-                    u.stats.downgrades += 1;
+                    // An owned (O) line serving another reader stays owned:
+                    // no state change, so no downgrade.
+                    if own != Own::O {
+                        u.stats.downgrades += 1;
+                    }
                     let dirty = own == Own::O || self.dirty_in(u, o, line_base);
                     if dirty && u.protocol == Protocol::Moesi {
                         e.owner = Some((o as u8, Own::O));
@@ -661,22 +935,22 @@ impl MemSystem {
                                 self.caches[n].clean(line_base);
                             }
                             u.stats.downgrade_writebacks += 1;
-                            let tw = u.send(oep, hep, data, t_src, floor);
+                            let tw = self.send(oep, hep, data, t_src);
                             self.write_home(u, home, line_base, bytes, tw);
                         }
                         e.owner = None;
                     }
                 }
-                u.send(oep, me, data, t_src, floor)
+                self.send(oep, me, data, t_src)
             }
             None => {
                 let r = self.read_home(u, home, line_base, bytes, pc, t_req, prefetch);
-                u.send(hep, me, data, r, floor)
+                self.send(hep, me, data, r)
             }
         };
         let ready = if rfo {
             let others = e.sharers & !bit;
-            let acks = self.invalidate_sharers(u, &mut e, others, core, hep, word, line_base, t_dir);
+            let acks = self.invalidate_sharers(u, others, core, hep, word, line_base, t_dir);
             e.sharers = bit;
             e.owner = Some((core as u8, Own::M));
             t_data.max(acks)
@@ -691,36 +965,36 @@ impl MemSystem {
         if transfer || rfo {
             e.busy = e.busy.max(ready);
         }
-        u.dir.insert(line, e);
+        u.put(line, e);
         ready
     }
 
     /// Ownership for a write that hit `core`'s private caches at `t`.
     fn upgrade(&mut self, u: &mut Uncore, core: usize, line: u64, word: u32, t: Cycle) -> Cycle {
+        self.dir_alloc(u, line, t);
         let mut e = u.dir.remove(&line).unwrap_or_default();
         // (A core that lost the line misses instead of reaching here; this
         // only keeps the bookkeeping consistent.)
-        u.coherence_miss(&mut e, core, word, line << u.line_shift, true);
+        u.coherence_miss(core, word, line << u.line_shift, true);
         let ready = match e.owner {
             Some((o, Own::E | Own::M)) if o as usize == core => t,
             _ => {
-                let floor = self.floor;
                 u.stats.upgrades += 1;
                 u.stats.dir_requests += 1;
                 let me = Endpoint::Core(core);
                 let home = u.home(line);
                 let hep = Endpoint::Slice(home.unwrap_or(0));
-                let t_req = u.send(me, hep, CTRL_BYTES, t, floor);
+                let t_req = self.send(me, hep, CTRL_BYTES, t);
                 let dir_lat = match home {
                     Some(s) => self.caches[u.slices[s]].cfg.hit_latency as Cycle,
                     None => u.dir_latency,
                 };
                 let t_dir = (t_req + dir_lat).max(e.busy);
-                let grant = u.send(hep, me, CTRL_BYTES, t_dir, floor);
+                let grant = self.send(hep, me, CTRL_BYTES, t_dir);
                 let owner_bit = e.owner.map_or(0, |(o, _)| 1u64 << o);
                 let others = (e.sharers | owner_bit) & !(1u64 << core);
                 let line_base = line << u.line_shift;
-                let acks = self.invalidate_sharers(u, &mut e, others, core, hep, word, line_base, t_dir);
+                let acks = self.invalidate_sharers(u, others, core, hep, word, line_base, t_dir);
                 let done = grant.max(acks);
                 e.busy = e.busy.max(done);
                 done
@@ -728,7 +1002,7 @@ impl MemSystem {
         };
         e.sharers = 1u64 << core;
         e.owner = Some((core as u8, Own::M));
-        u.dir.insert(line, e);
+        u.put(line, e);
         ready
     }
 
@@ -753,12 +1027,21 @@ impl MemSystem {
                     e.owner = None;
                 }
                 e.sharers &= !(1u64 << core);
+                // The directory frees the entry of a line no core holds any
+                // more, unless it still has a transaction in progress or
+                // coherence-miss history to keep. (A missing entry reads as
+                // an empty one, so this changes no result.)
+                if e.sharers == 0 && e.owner.is_none() && e.busy <= self.floor && !u.lost.contains_key(&line) {
+                    u.dir.remove(&line);
+                    if let Some(tags) = u.tags.as_mut() {
+                        tags.remove(line);
+                    }
+                }
             }
         }
         let home = u.home(line);
-        let floor = self.floor;
         let data = u.data_bytes();
-        let ta = u.send(Endpoint::Core(core), Endpoint::Slice(home.unwrap_or(0)), data, t, floor);
+        let ta = self.send(Endpoint::Core(core), Endpoint::Slice(home.unwrap_or(0)), data, t);
         Some((u, home, ta))
     }
 
@@ -801,11 +1084,22 @@ mod tests {
     /// Two (or more) cores with private L1D and L2 and a shared L3, as the
     /// simulator builds them; returns the memory system and the L1Ds.
     fn system(cores: u32, protocol: Protocol, topology: Topology) -> (MemSystem, Vec<usize>) {
+        system_with(cores, protocol, topology, |_| {})
+    }
+
+    /// As [`system`], with further changes to the configuration.
+    fn system_with(
+        cores: u32,
+        protocol: Protocol,
+        topology: Topology,
+        f: impl FnOnce(&mut SimConfig),
+    ) -> (MemSystem, Vec<usize>) {
         let mut cfg = SimConfig { cores, ..Default::default() };
         cfg.sim.multithreaded = true;
         cfg.mem.coherence.protocol = protocol;
         cfg.mem.noc.topology = topology;
-        let mut m = MemSystem::new(DramConfig::default());
+        f(&mut cfg);
+        let mut m = MemSystem::new(cfg.mem.dram.clone());
         let l3c = CacheConfig {
             name: "l3".into(),
             size_kb: 1024,
@@ -945,7 +1239,7 @@ mod tests {
         // Its invalidation leaves on the clockwise link 0 -> 1 in the same
         // cycle as core 1's: one cycle of contention.
         assert_eq!(lat, 4 + 30 + 2 * 2 + 12 + 2 * 2 + 1);
-        assert_eq!(m.uncore.as_ref().unwrap().noc_stats().unwrap().contention_cycles, 1);
+        assert_eq!(m.noc_stats().unwrap().contention_cycles, 1);
     }
 
     #[test]
@@ -960,7 +1254,7 @@ mod tests {
         // The slice is a quarter of the L3 but a cold miss costs the same
         // there; the difference is the interconnect: 2 + (2 + 2) cycles.
         assert_eq!(t - base, 2 + 2 + 2);
-        let n = m.uncore.as_ref().unwrap().noc_stats().unwrap();
+        let n = m.noc_stats().unwrap();
         assert_eq!(n.hops, 2);
     }
 
@@ -1084,5 +1378,228 @@ mod tests {
                 assert_eq!(m.caches[s].stats.misses, 256, "pass {pass}, slice {}", m.caches[s].cfg.name);
             }
         }
+    }
+
+    /// A bounded directory smaller than the cores' combined footprint: each
+    /// new line beyond its capacity evicts the least recently used entry and
+    /// invalidates the copy it tracked, and the core that loses it misses
+    /// again (a directory-capacity miss, not a coherence miss).
+    #[test]
+    fn a_small_directory_back_invalidates_at_the_predicted_rate() {
+        // 64 entries, fully associative; two cores read 64 distinct lines
+        // each, which fit easily in their private caches.
+        let (mut m, l1) = system_with(2, Protocol::Mesi, Topology::None, |c| {
+            c.mem.coherence.directory_entries = 64;
+            c.mem.coherence.directory_assoc = 64;
+        });
+        let line = |c: u64, i: u64| A + (c * 64 + i) * 64;
+        let mut t = 0;
+        for i in 0..64 {
+            t = m.access(l1[0], line(0, i), AccessKind::Read, 0, t + 10);
+        }
+        let s = stats(&m);
+        assert_eq!((s.dir_entries, s.dir_evictions, s.dir_capacity), (64, 0, 64));
+        // Every line of core 1 takes the entry of core 0's oldest line.
+        for i in 0..64 {
+            t = m.access(l1[1], line(1, i), AccessKind::Read, 0, t + 10);
+        }
+        let s = stats(&m);
+        assert_eq!((s.dir_evictions, s.dir_back_invalidations), (64, 64));
+        assert_eq!(s.core_invalidations, vec![64, 0]);
+        // Core 0's lines are gone from its caches: re-reading them misses
+        // all the way to the directory, and evicts core 1's lines in turn.
+        let l2 = m.caches[l1[0]].next.unwrap();
+        let before = m.caches[l2].stats.misses;
+        for i in 0..64 {
+            t = m.access(l1[0], line(0, i), AccessKind::Read, 0, t + 10);
+        }
+        assert_eq!(m.caches[l2].stats.misses - before, 64);
+        let s = stats(&m);
+        assert_eq!((s.dir_evictions, s.dir_back_invalidations), (128, 128));
+        assert_eq!(s.core_invalidations, vec![64, 64]);
+        assert_eq!(s.coherence_misses, 0);
+        assert_eq!((s.dir_entries, s.dir_peak_entries), (64, 64));
+    }
+
+    /// Set conflicts: lines that map to one set of a set-associative
+    /// directory compete for its ways while the other sets stay empty.
+    /// Dirty copies are written back when their entry is evicted.
+    #[test]
+    fn directory_sets_conflict_and_evicted_dirty_copies_are_written_back() {
+        // 256 entries in 64 sets of 4 ways; lines 64 apart share a set.
+        let (mut m, l1) = system_with(2, Protocol::Mesi, Topology::None, |c| {
+            c.mem.coherence.directory_entries = 256;
+            c.mem.coherence.directory_assoc = 4;
+        });
+        let mut t = 0;
+        // Core 0 writes 3 lines of set 0, core 1 writes 3 more: 2 evictions
+        // of core 0's oldest (dirty) lines.
+        for k in 0..6u64 {
+            t = m.access(l1[(k / 3) as usize], A + k * 64 * 64, AccessKind::Write, 0, t + 10);
+        }
+        let s = stats(&m);
+        assert_eq!((s.dir_evictions, s.dir_back_invalidations, s.dir_eviction_writebacks), (2, 2, 2));
+        assert_eq!(s.dir_entries, 4);
+        assert!(!m.caches[l1[0]].contains(A) && !m.caches[l1[0]].contains(A + 64 * 64));
+        assert!(m.caches[l1[0]].contains(A + 2 * 64 * 64));
+        // Lines of other sets need no eviction.
+        for k in 0..60u64 {
+            t = m.access(l1[0], A + 64 + k * 64, AccessKind::Read, 0, t + 10);
+        }
+        assert_eq!(stats(&m).dir_evictions, 2);
+    }
+
+    /// An unbounded directory (the default) never evicts and keeps an entry
+    /// for every line ever cached.
+    #[test]
+    fn the_unbounded_directory_never_evicts() {
+        let (mut m, l1) = system(2, Protocol::Mesi, Topology::None);
+        let mut t = 0;
+        for i in 0..2000u64 {
+            t = m.access(l1[(i % 2) as usize], A + i * 64, AccessKind::Read, 0, t + 10);
+        }
+        let s = stats(&m);
+        assert_eq!((s.dir_capacity, s.dir_evictions, s.dir_entries), (0, 0, 2000));
+    }
+
+    /// Memory controllers on a mesh: a cold read pays two extra trips
+    /// between the line's home slice and its controller, so the latency
+    /// grows with the hop distance between them, by exactly
+    /// 2 x hops x hop_latency plus the flits of the data reply.
+    #[test]
+    fn dram_latency_grows_with_the_distance_to_the_memory_controller() {
+        let cold = |placement: McPlacement, a: Addr| {
+            let (mut m, l1) = system_with(16, Protocol::Mesi, Topology::Mesh, |c| {
+                c.mem.noc.mc_placement = placement;
+            });
+            let t = m.access(l1[0], a, AccessKind::Read, 0, 0);
+            (t, m.noc_stats().unwrap())
+        };
+        // One DRAM channel: one controller, at the top-left corner (tile 0).
+        let mut last = None;
+        for s in 0..16u64 {
+            // Line s lives in slice s, on tile s of the 4x4 mesh.
+            let a = A + s * 64;
+            let (base, _) = cold(McPlacement::None, a);
+            let (t, n) = cold(McPlacement::Corners, a);
+            assert_eq!(n.mc_tiles, vec![0]);
+            let hops = s % 4 + s / 4;
+            // Request (1 flit) and reply (3 flits of 32 bytes): each hop
+            // costs 2 cycles; the reply's tail adds 2 cycles if it moves.
+            let extra = 2 * hops * 2 + if hops > 0 { 2 } else { 0 };
+            assert_eq!(t - base, extra, "slice {s}");
+            assert_eq!((n.mc_messages, n.mc_hops), (2, 2 * hops));
+            if s % 4 == 3 {
+                // Along a row the latency only grows.
+                assert!(last.is_none_or(|l| t > l));
+            }
+            last = Some(t);
+        }
+        // Edges: the controller sits mid-way along the top edge.
+        let (_, n) = cold(McPlacement::Edges, A);
+        assert_eq!(n.mc_tiles, vec![1]);
+    }
+
+    /// Controllers spread over the channels: corners take the diagonal
+    /// first, edges spread along the perimeter, a ring spreads evenly.
+    #[test]
+    fn memory_controller_placement() {
+        use crate::mem::noc::mc_tiles;
+        let (c, e) = (McPlacement::Corners, McPlacement::Edges);
+        assert_eq!(mc_tiles(Topology::Mesh, c, 16, 4, 2), vec![0, 15]);
+        assert_eq!(mc_tiles(Topology::Mesh, c, 16, 4, 4), vec![0, 15, 3, 12]);
+        // The middles of the edges of a 4x4 mesh: (1,0), (2,3), (0,2), (3,1).
+        assert_eq!(mc_tiles(Topology::Mesh, e, 16, 4, 4), vec![1, 14, 8, 7]);
+        // More than four spread along the 12 routers of the perimeter.
+        assert_eq!(mc_tiles(Topology::Mesh, e, 16, 4, 6), vec![1, 3, 11, 14, 12, 4]);
+        assert_eq!(mc_tiles(Topology::Ring, c, 8, 1, 2), vec![0, 4]);
+        assert_eq!(mc_tiles(Topology::Ring, e, 8, 1, 2), vec![2, 6]);
+        assert_eq!(mc_tiles(Topology::Mesh, McPlacement::None, 16, 4, 4), Vec::<usize>::new());
+        // Write-backs from the slices reach the controllers over the network.
+        let (mut m, l1) = system_with(4, Protocol::Mesi, Topology::Ring, |cfg| {
+            cfg.mem.noc.mc_placement = McPlacement::Corners;
+            cfg.mem.dram.channels = 2;
+        });
+        let mut t = 0;
+        for i in 0..64u64 {
+            t = m.access(l1[0], A + i * 64, AccessKind::Read, 0, t + 10);
+        }
+        let n = m.noc_stats().unwrap();
+        assert_eq!(n.mc_tiles, vec![0, 2]);
+        assert_eq!(n.mc_messages, 128);
+    }
+
+    /// MOESI: an owner that keeps supplying a dirty line stays Owned, so
+    /// only the first reader causes a downgrade (M to O); the later ones
+    /// change no state.
+    #[test]
+    fn moesi_counts_one_downgrade_per_state_change() {
+        let (mut m, l1) = system(4, Protocol::Moesi, Topology::None);
+        let mut t = m.access(l1[0], A, AccessKind::Write, 0, 0);
+        for &l in &l1[1..] {
+            t = m.access(l, A, AccessKind::Read, 0, t + 10);
+        }
+        let s = stats(&m);
+        assert_eq!((s.c2c_transfers, s.downgrades, s.downgrade_writebacks), (3, 1, 0));
+        // MESI downgrades the owner once too (M to S, with a write-back).
+        let (mut m, l1) = system(4, Protocol::Mesi, Topology::None);
+        let mut t = m.access(l1[0], A, AccessKind::Write, 0, 0);
+        for &l in &l1[1..] {
+            t = m.access(l, A, AccessKind::Read, 0, t + 10);
+        }
+        assert_eq!(stats(&m).downgrades, 1);
+    }
+
+    /// The directory frees the entries of lines no core holds any more, so
+    /// its host memory follows the cores' caches instead of every line ever
+    /// touched: a core writing 8,192 lines (twice its L2) leaves entries
+    /// only for the lines its caches still hold.
+    #[test]
+    fn entries_of_lines_no_core_holds_are_freed() {
+        let (mut m, l1) = system(2, Protocol::Mesi, Topology::None);
+        let mut t = 0;
+        for i in 0..8192u64 {
+            // (The simulator promises each cycle that no earlier request
+            // will come: an entry is freed once its transaction is over.)
+            m.advance(t);
+            t = m.access(l1[0], A + i * 64, AccessKind::Write, 0, t + 10);
+        }
+        let s = stats(&m);
+        let held = (0..8192u64).filter(|&i| m.holds(m.uncore.as_ref().unwrap(), 0, A + i * 64)).count() as u64;
+        assert_eq!(s.dir_entries, held);
+        assert!(held <= 4096 + 512, "{held} lines held");
+        assert_eq!(s.dir_peak_entries, held.max(s.dir_peak_entries));
+        assert!(s.dir_peak_entries < 8192);
+    }
+
+    /// The new keys are validated with errors that name them.
+    #[test]
+    fn directory_and_controller_keys_are_validated() {
+        let errs = |f: &dyn Fn(&mut SimConfig)| {
+            let mut c = SimConfig { cores: 4, ..Default::default() };
+            c.sim.multithreaded = true;
+            f(&mut c);
+            match c.validate() {
+                Ok(()) => String::new(),
+                Err(e) => e.to_string(),
+            }
+        };
+        assert!(errs(&|c| c.mem.coherence.directory_entries = 4096).is_empty());
+        assert!(errs(&|c| {
+            c.mem.coherence.directory_entries = 4;
+            c.mem.coherence.directory_assoc = 8;
+        })
+        .contains("mem.coherence.directory_assoc"));
+        assert!(errs(&|c| {
+            c.mem.coherence.directory_entries = 100;
+            c.mem.coherence.directory_assoc = 8;
+        })
+        .contains("multiple of mem.coherence.directory_assoc"));
+        assert!(errs(&|c| c.mem.noc.mc_placement = McPlacement::Corners).contains("mem.noc.mc_placement"));
+        assert!(errs(&|c| {
+            c.mem.noc.topology = Topology::Mesh;
+            c.mem.noc.mc_placement = McPlacement::Edges;
+        })
+        .is_empty());
     }
 }

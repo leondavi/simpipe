@@ -104,6 +104,9 @@ pub struct GuestMemory {
     strict: bool,
     /// Most pages that may be allocated.
     max_pages: usize,
+    /// Pages' worth of memory the program holds outside its pages (the
+    /// files it wrote), which count against `max_pages` too.
+    reserved_pages: usize,
     /// First invalid access not yet collected by `take_fault`.
     fault: Option<MemFault>,
     /// Page that absorbs writes refused by the limit or strict mode.
@@ -159,6 +162,7 @@ impl GuestMemory {
             regions: BTreeMap::new(),
             strict: false,
             max_pages: DEFAULT_MAX_PAGES,
+            reserved_pages: 0,
             fault: None,
             sink: None,
             spec: None,
@@ -249,6 +253,22 @@ impl GuestMemory {
         self.max_pages = if n == 0 { usize::MAX } else { n };
     }
 
+    /// Count `bytes` the program holds outside its pages (its files) against
+    /// the page limit: pages and those bytes share the budget of
+    /// [`GuestMemory::set_max_pages`].
+    pub fn set_reserved_bytes(&mut self, bytes: u64) {
+        self.reserved_pages = usize::try_from(bytes.div_ceil(PAGE_SIZE as u64)).unwrap_or(usize::MAX);
+    }
+
+    /// Bytes the program may hold outside its pages: the page limit less
+    /// the pages allocated (`u64::MAX` without a limit).
+    pub fn bytes_outside_pages(&self) -> u64 {
+        if self.max_pages == usize::MAX {
+            return u64::MAX;
+        }
+        (self.max_pages.saturating_sub(self.num_pages()) as u64).saturating_mul(PAGE_SIZE as u64)
+    }
+
     /// The first invalid access since the last call, if any.
     pub fn take_fault(&mut self) -> Option<MemFault> {
         self.fault.take()
@@ -306,6 +326,25 @@ impl GuestMemory {
                 self.regions.insert(hi, e);
             }
         }
+    }
+
+    /// The guest may access the `len` bytes at `addr`: the range does not
+    /// wrap and, in strict mode, every page of it is in a mapped region or
+    /// allocated (a system call given such a range returns `EFAULT`).
+    pub fn range_accessible(&self, addr: u64, len: u64) -> bool {
+        let Some(end) = addr.checked_add(len) else { return false };
+        if !self.strict || len == 0 {
+            return true;
+        }
+        let mut page = addr >> PAGE_BITS;
+        while page <= (end - 1) >> PAGE_BITS {
+            let a = (page << PAGE_BITS).max(addr);
+            if !self.in_region(a) && !self.is_mapped(a) {
+                return false;
+            }
+            page += 1;
+        }
+        true
     }
 
     /// `addr` lies in a mapped region.
@@ -417,7 +456,7 @@ impl GuestMemory {
         if self.refuse(addr, true) {
             return self.sink();
         }
-        if self.num_pages() >= self.max_pages {
+        if self.num_pages().saturating_add(self.reserved_pages) >= self.max_pages {
             self.fault.get_or_insert(MemFault::Limit { addr, max_pages: self.max_pages });
             return self.sink();
         }

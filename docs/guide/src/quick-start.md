@@ -1,45 +1,85 @@
 ---
 title: Quick start
-description: Install simpipe with one command, run a first benchmark, open the GUI and write a first Python script.
-lede: From a fresh machine to your first top-down breakdown in about five minutes. One command installs everything on macOS, Linux and Windows; no compiler or Rust needed.
+description: Install simpipe with one command, run a first benchmark, try a multithreaded program, open the GUI and write a first Python script.
+lede: From a fresh machine to your first top-down breakdown in about five minutes. One line installs everything on macOS, Linux and Windows, and you don't need a compiler, Rust or Python to start.
 ---
 
 ## 1. Install simpipe
 
-On macOS or Linux, open a terminal and run:
+Open a terminal and paste the line for your system.
+
+On **macOS or Linux**:
 
 ```shell
-curl -fsSL https://leondavi.github.io/simpipe/install.sh | sh
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh
 ```
 
-On Windows (x86-64), open PowerShell and run:
+On **Windows** (x86-64), in PowerShell:
 
 ```powershell
-irm https://leondavi.github.io/simpipe/install.ps1 | iex
+irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
-The script downloads the latest release for your system and installs it:
-
-- macOS (11 or newer, Apple silicon or Intel): `simpipe.app` in Applications and the `simpipe` command.
-- Debian 12+, Ubuntu 22.04+ and their derivatives (x86-64 or ARM64): the `.deb` package, installed through apt, with `simpipe`, `simpipe-ui` and a menu entry.
-- Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch (x86-64 or ARM64): the portable tarball, unpacked into `~/.local`, or into `/usr/local` when the script runs as root or with sudo. `SIMPIPE_PREFIX=DIR` picks another folder.
-- Windows 10 or newer: `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, added to your user PATH and to the Start menu. No administrator rights are needed; `uninstall.ps1` in that folder removes it again.
-
-On macOS and Linux it may ask for your password once. You can read [install.sh](../install.sh) or [install.ps1](../install.ps1) before running them. Every package also installs the manual page (`man simpipe`) and completions for bash, zsh and fish; `simpipe completions <shell>` prints them, also for PowerShell.
-
-Check that it worked:
+That's it. Check that it worked:
 
 ```shell
 simpipe --version
 ```
 
-:::note Other ways to install
-Prefer to download yourself? Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture (`tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`), and a `.zip` for Windows (unzip anywhere and run `simpipe.exe`). A macOS file downloaded with a browser is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, SmartScreen may warn about the unsigned programs from a downloaded zip: click **More info**, then **Run anyway**. For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`). On other systems, [build from source](#build-from-source).
-:::
+The script downloads the latest release for your system and installs the `simpipe` command, the desktop app and the bundled programs:
 
-## 2. Meet the bundled benchmarks
+| System | What you get |
+|---|---|
+| macOS 11 or newer, Apple silicon or Intel | `simpipe.app` in Applications and the `simpipe` command |
+| Debian 12+, Ubuntu 22.04+ and their derivatives, x86-64 or ARM64 | the `.deb` package, installed through apt, with `simpipe`, `simpipe-ui` and a menu entry |
+| Other Linux distributions with glibc 2.35 or newer, such as Fedora and Arch, x86-64 or ARM64 | the portable tarball, unpacked into `~/.local`, or into `/usr/local` when the script runs as root or with sudo; `SIMPIPE_PREFIX=DIR` picks another folder |
+| Windows 10 or newer | `simpipe.exe`, `simpipe-ui.exe` and the examples in `%LOCALAPPDATA%\simpipe`, on your user PATH and in the Start menu, with no administrator rights; `uninstall.ps1` in that folder removes it again |
 
-simpipe ships prebuilt static Linux binaries of CoreMark, Dhrystone and 17 Embench-IoT programs, for RISC-V and x86-64, and `simpipe` finds them by name. `simpipe run nosuch` lists them all.
+On macOS and Linux it may ask for your password once. You're welcome to read [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) or [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1) before running them. Every package also installs the manual page (`man simpipe`) and completions for bash, zsh and fish; `simpipe completions <shell>` prints them, PowerShell included.
+
+### The Python package
+
+If you want to drive simpipe from Python or a notebook, install the package from the release (Python 3.9 or newer, on Linux x86-64 or ARM64, macOS and Windows x86-64). A virtual environment keeps it tidy:
+
+```shell
+python3 -m venv .venv && source .venv/bin/activate
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.5
+```
+
+Step 7 below writes a first script with it.
+
+### Download an installer yourself
+
+Every [release](https://github.com/leondavi/simpipe/releases/latest) has a `.dmg` and a `.pkg` for macOS, a `.deb` and a portable `.tar.gz` for each Linux architecture, and a `.zip` for Windows. Unpack the tarball with `tar -xzf simpipe-*.tar.gz -C ~/.local --strip-components=1`, and unzip the Windows archive anywhere and run `simpipe.exe`.
+
+Downloaded files take one extra step that the one-line installers avoid. On macOS, the app is not notarized, so macOS blocks it the first time: open it once, then click **Open Anyway** in System Settings › Privacy & Security. On Windows, SmartScreen may warn about the unsigned programs: click **More info**, then **Run anyway**.
+
+For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
+
+### Build from source
+
+Build simpipe yourself on other systems, to follow the newest changes, or to change it. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with [rustup](https://rustup.rs), then:
+
+```shell
+git clone https://github.com/leondavi/simpipe
+cd simpipe
+cargo build --release                      # the CLI: target/release/simpipe
+cargo run --release -p simpipe-ui          # the desktop app
+pip install maturin && maturin develop     # the Python package, into the active environment
+```
+
+On Linux, building the desktop app also needs the keyboard library headers, for example `sudo apt-get install -y libxkbcommon-dev` on Debian or Ubuntu. From a checkout, the examples on these pages work with paths such as `examples/bin/riscv/coremark` as well as by name.
+
+## 2. Meet the bundled programs
+
+simpipe ships prebuilt static Linux binaries for RISC-V and x86-64, and `simpipe` finds them by name, so you can start experimenting before you write a line of code:
+
+- CoreMark, Dhrystone and 17 Embench-IoT benchmarks (`coremark`, `embench-crc32`, ...);
+- loop and memory kernels (`loop-matmul`, `mem-chase`, `mem-bfs`, ...);
+- multithreaded programs: small pthreads demos (`mt-*`) and a parallel benchmark suite (`par-*`) (OpenMP programs run too; build the example kernels with `examples/multicore/build_openmp.sh`, see [OpenMP](multicore.html#openmp));
+- the assembly teaching demos (`dep_chain.s`, `branchy.s`, ...) and the GPU kernels (`vector_add.simt`, ...).
+
+`x86/NAME` picks the x86-64 build of a program, and `simpipe run nosuch` lists every name.
 
 ## 3. Run your first benchmark
 
@@ -94,9 +134,9 @@ energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy
 CoreMark refuses to publish an official score for a run shorter than ten seconds. The bundled build runs only 10 iterations so that detailed simulation stays fast. The run is correct when the four CRCs read `0xe9f5`, `0xe714`, `0x1fd7` and `0x8e3a`, as above.
 :::
 
-Here is how to read the most important lines. The [understanding results](results.html) page explains all of them.
+The lines that matter most at first are these; the [understanding results](results.html) page explains the rest.
 
-| Line | Meaning |
+| Line | What it tells you |
 |---|---|
 | `cycles`, `instructions`, `IPC` | 3.56 million instructions in 1.46 million cycles: 2.44 instructions per cycle |
 | `branches ... MPKI 1.61` | 1.61 branch mispredictions per thousand instructions; TAGE predicts 99.24% of branches correctly |
@@ -112,7 +152,7 @@ simpipe run coremark -p ooo-medium -s ooo.rob_size=32 -q
 simpipe run x86/coremark -p ooo-medium -q      # the x86-64 build
 ```
 
-`-q` prints only the summary line. `-s` overrides any parameter by its dotted path. `x86/NAME` picks the x86-64 build of a benchmark.
+`-q` prints only the summary line, and `-s` overrides any parameter by its dotted path. Every parameter has a default you can look up with `simpipe config ooo-medium --toml` or in the [configuration reference](configuration.html).
 
 ## 4. Run your own assembly
 
@@ -141,28 +181,50 @@ simpipe run hello.s
 
 The first line of the output is `Hello from simpipe!`, followed by the report. The [running programs](running-programs.html) page shows how to compile C for RISC-V and x86-64.
 
-## 5. Open the GUI
+## 5. Run a multithreaded program
+
+`--multithreaded` runs a pthreads or OpenMP program as one process whose threads share memory and spread over the cores, with coherent private caches. Here `mt-psum` sums an array with four threads on four cores:
+
+```shell
+simpipe run mt-psum -s cores=4 --multithreaded -- 4 65536
+```
+
+Everything after `--` goes to the program: here, the thread count and the array size. The report gains a multicore section with one line per core and one per software thread:
+
+```output title="output (excerpt)"
+--- multicore: 4 cores x 1 hardware thread, 5 software threads (4 created) on 4 contexts
+  scheduling: switches 7  preemptions 0  migrations 1  futex waits 3  wakeups 3
+  core     IPC         insts   share  L1D miss  coh. misses
+     0   1.252        266240   25.1%    52.85%            6
+     1   1.234        262519   24.8%    54.45%            9
+     2   1.256        267388   25.3%    53.30%           20
+     3   1.234        262519   24.8%    54.00%            5
+  4 busy cores: IPC min 1.234 mean 1.244 max 1.256  load imbalance (max/mean insts) 1.01
+  thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
+    1000          8588    0.8%   0.338  0,2              4      1       3   12.0%    0.0%    0.0%   88.0%    0.0%    0.0%    0.0%
+    1001        262519   24.8%   1.746  1                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1002        262519   24.8%   1.951  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1003        262519   24.8%   1.499  3                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1004        262521   24.8%   1.384  0                1      0       0   99.3%    0.7%    0.0%    0.0%    0.0%    0.0%    0.0%
+```
+
+The work is split evenly (load imbalance 1.01), and the main thread, 1000, spends 88% of its life in a futex wait: it is joining the workers. The [multithreaded programs](multicore.html) page goes much further, from false sharing to scaling curves.
+
+## 6. Open the GUI
 
 ```shell
 simpipe-ui            # Linux; on macOS: open -a simpipe, or simpipe in Applications
 ```
 
-The welcome screen lists built-in demos and the bundled benchmarks. Click a card: the program loads and runs at a speed you can follow, and every view fills in live. Open the **Pipeline** tab to see each instruction move through the stages. The [GUI tour](gui.html) explains every view.
+The welcome screen lists built-in demos and the bundled benchmarks. Click a card: the program loads and runs at a speed you can follow, and every view fills in live. Open the **Pipeline** tab to watch each instruction move through the stages, or the **Cores** tab to see every core and thread at once. The [GUI tour](gui.html) explains every view.
 
 <figure class="shot"><a href="../assets/screenshots/00-home.png"><img src="../assets/screenshots/00-home.png" width="1600" height="900" loading="lazy" alt="The simpipe welcome screen with built-in demo cards and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks"></a><figcaption>The welcome screen. Click any card to load and run it.</figcaption></figure>
 
 On Linux you can also open a file directly: `simpipe-ui hello.s`.
 
-## 6. Your first Python script
+## 7. Your first Python script
 
-The Python package wraps the same engine. Install it from the release (Python 3.9 or newer, on Linux x86-64 or ARM64 and macOS):
-
-```shell
-python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.4
-```
-
-Then compare how much instruction-level parallelism each core extracts from the bundled `dep_chain.s` demo:
+The Python package (installed in step 1) wraps the same engine. This script compares how much instruction-level parallelism each core extracts from the bundled `dep_chain.s` demo:
 
 ```python title="first.py"
 import simpipe as sp
@@ -182,25 +244,13 @@ ooo-large       IPC 1.98  cycles 20217
 
 Half of `dep_chain.s` is one long chain of dependent adds that no machine can speed up; the other half has eight independent chains that a wider out-of-order core can overlap. The [Python guide](python.html) covers configurations, sweeps and statistics in depth.
 
-## Build from source
-
-Use this for other systems, the newest changes, or to change simpipe itself. Install Rust 1.87 or newer (1.96 or newer for the desktop app) with [rustup](https://rustup.rs), then:
-
-```shell
-git clone https://github.com/leondavi/simpipe
-cd simpipe
-cargo build --release                      # the CLI: target/release/simpipe
-cargo run --release -p simpipe-ui          # the desktop app
-pip install maturin && maturin develop     # the Python package, into the active environment
-```
-
-On Linux, building the desktop app also needs the keyboard library headers, for example `sudo apt-get install -y libxkbcommon-dev` on Debian or Ubuntu. From a checkout, the examples on these pages work with paths such as `examples/bin/riscv/coremark` as well as by name.
-
 ## Where to go next
 
 <div class="cards">
-<a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Read the pipeline diagram and the dashboards.</span></span></a>
+<a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Read the pipeline diagram, the Cores tab and the dashboards.</span></span></a>
 <a class="card" href="running-programs.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Running programs</strong><span>Benchmarks, assembly, C with zig, ROI markers.</span></span></a>
+<a class="card" href="multicore.html"><svg class="icon" aria-hidden="true"><use href="#i-cpu"/></svg><span><strong>Multithreaded programs</strong><span>Threads, OpenMP, coherence, SMT and scaling.</span></span></a>
 <a class="card" href="results.html"><svg class="icon" aria-hidden="true"><use href="#i-chart"/></svg><span><strong>Understanding results</strong><span>IPC, top-down, MPKI and cache statistics explained.</span></span></a>
 <a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Your first SIMT kernel.</span></span></a>
+<a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Twelve labs with commands and questions.</span></span></a>
 </div>

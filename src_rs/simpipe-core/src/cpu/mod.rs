@@ -10,6 +10,53 @@ use crate::isa::Frontend;
 use crate::mem::{AccessKind, MemSystem};
 use crate::types::{Addr, Cycle, MicroOp, OpClass, SimError, SimResult};
 
+/// What a hardware thread is doing (see [`HwThreadState`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HwThreadRun {
+    /// Fetching and executing its program.
+    #[default]
+    Active,
+    /// Fetch waits for a mispredicted branch to resolve.
+    Recovering,
+    /// Fetching down the wrong path of a misprediction (`ooo.wrong_path`).
+    WrongPath,
+    /// A hardware context of a multithreaded process with no software
+    /// thread to run.
+    Waiting,
+    /// Its program ended (or its instruction limit was reached) and every
+    /// instruction has left the core.
+    Done,
+}
+
+/// A snapshot of one hardware thread of a core: where it is and how much of
+/// the core it holds. In-order cores report no reorder buffer or queues
+/// beyond their fetch queue.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HwThreadState {
+    pub core: u32,
+    /// The thread's number within its core.
+    pub thread: u32,
+    /// Hardware thread id over the whole machine (the hart id programs see).
+    pub tid: u32,
+    /// Next instruction the thread's frontend executes.
+    pub pc: Addr,
+    pub state: HwThreadRun,
+    /// Instructions committed by this thread.
+    pub insts: u64,
+    /// Entries the thread holds in the reorder buffer, the issue queue, the
+    /// load and store queues, the store buffer and its fetch buffer.
+    pub rob: u32,
+    pub iq: u32,
+    pub lq: u32,
+    pub sq: u32,
+    pub store_buffer: u32,
+    /// Micro-ops fetched and not yet renamed or issued (out-of-order: in
+    /// the fetch buffer or still in the frontend pipeline stages).
+    pub fetch_queue: u32,
+}
+
 /// A hardware thread's correct-path micro-op stream, backed by a
 /// functional frontend. Squashed micro-ops can be pushed back to the front
 /// so they are re-fetched exactly (memory-order violation replay).
@@ -140,7 +187,11 @@ impl ThreadCtx {
                         break;
                     }
                     self.pulled += 1;
-                    self.pending.extend(self.scratch.drain(..));
+                    if let [u] = self.scratch[..] {
+                        self.pending.push_back(u);
+                    } else {
+                        self.pending.extend(self.scratch.drain(..));
+                    }
                     if self.stop_at_roi_end {
                         let ev = self.fe.roi_events();
                         if ev.len() > self.roi_seen {

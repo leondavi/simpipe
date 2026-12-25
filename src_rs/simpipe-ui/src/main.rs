@@ -10,8 +10,11 @@ mod catalog;
 mod compare;
 mod compare_view;
 mod config_editor;
+mod cores_tab;
+mod cores_widgets;
 mod demos;
 mod export;
+mod gpu_cores;
 mod gpu_profile;
 mod gpu_view;
 mod pipeline;
@@ -43,8 +46,14 @@ fn main() -> eframe::Result {
     let capture_store =
         capture.then(|| std::env::temp_dir().join(format!("simpipe-ui-capture-{}", std::process::id())));
     let sized = std::env::var_os("SIMPIPE_UI_SIZE").is_some();
+    let mut viewport = eframe::egui::ViewportBuilder::default();
+    if capture {
+        // A covered window stops getting frames on some systems, which
+        // would stall the capture: keep it above other windows.
+        viewport = viewport.with_always_on_top();
+    }
     let opts = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("simpipe")
             .with_app_id("simpipe")
             .with_inner_size(size)

@@ -150,9 +150,11 @@ const TABLE: &[Enc] = {
         e(FCVT_L_D, F1, 0x53, 7, 0x61, 2, true), e(FCVT_LU_D, F1, 0x53, 7, 0x61, 3, true),
         e(FCVT_S_W, F1, 0x53, 7, 0x68, 0, true), e(FCVT_S_WU, F1, 0x53, 7, 0x68, 1, true),
         e(FCVT_S_L, F1, 0x53, 7, 0x68, 2, true), e(FCVT_S_LU, F1, 0x53, 7, 0x68, 3, true),
-        e(FCVT_D_W, F1, 0x53, 7, 0x69, 0, true), e(FCVT_D_WU, F1, 0x53, 7, 0x69, 1, true),
+        // Exact conversions (fcvt.d.w, fcvt.d.wu, fcvt.d.s) never round: rne
+        // by default, as GNU as encodes them.
+        e(FCVT_D_W, F1, 0x53, 0, 0x69, 0, true), e(FCVT_D_WU, F1, 0x53, 0, 0x69, 1, true),
         e(FCVT_D_L, F1, 0x53, 7, 0x69, 2, true), e(FCVT_D_LU, F1, 0x53, 7, 0x69, 3, true),
-        e(FCVT_S_D, F1, 0x53, 7, 0x20, 1, true), e(FCVT_D_S, F1, 0x53, 7, 0x21, 0, true),
+        e(FCVT_S_D, F1, 0x53, 7, 0x20, 1, true), e(FCVT_D_S, F1, 0x53, 0, 0x21, 0, true),
         e(FMV_X_W, F1, 0x53, 0, 0x70, 0, false), e(FCLASS_S, F1, 0x53, 1, 0x70, 0, false),
         e(FMV_X_D, F1, 0x53, 0, 0x71, 0, false), e(FCLASS_D, F1, 0x53, 1, 0x71, 0, false),
         e(FMV_W_X, F1, 0x53, 0, 0x78, 0, false), e(FMV_D_X, F1, 0x53, 0, 0x79, 0, false),
@@ -274,8 +276,22 @@ fn csr_num(s: &str) -> Option<u32> {
         "cycle" => 0xc00,
         "time" => 0xc01,
         "instret" => 0xc02,
+        // Machine-mode CSRs (they trap in user mode, but assemble).
+        "mvendorid" => 0xf11,
+        "marchid" => 0xf12,
+        "mimpid" => 0xf13,
         "mhartid" => 0xf14,
+        "mstatus" => 0x300,
         "misa" => 0x301,
+        "mie" => 0x304,
+        "mtvec" => 0x305,
+        "mscratch" => 0x340,
+        "mepc" => 0x341,
+        "mcause" => 0x342,
+        "mtval" => 0x343,
+        "mip" => 0x344,
+        "mcycle" => 0xb00,
+        "minstret" => 0xb02,
         "vstart" => 0x008,
         "vxsat" => 0x009,
         "vxrm" => 0x00a,
@@ -999,6 +1015,19 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             let en = enc(if mnem == "neg" { "sub" } else { "subw" });
             return Ok(vec![r_type(&en, reg_x(&ops[0], line)?, 0, reg_x(&ops[1], line)?)]);
         }
+        "zext.b" => {
+            need(2)?;
+            return Ok(vec![enc_i(0x13, 7, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 255)]);
+        }
+        "sgt" | "sgtu" => {
+            need(3)?;
+            let en = enc(if mnem == "sgt" { "slt" } else { "sltu" });
+            return Ok(vec![r_type(&en, reg_x(&ops[0], line)?, reg_x(&ops[2], line)?, reg_x(&ops[1], line)?)]);
+        }
+        "unimp" => {
+            need(0)?;
+            return Ok(vec![0xc000_1073]); // csrrw zero, cycle, zero
+        }
         "sext.w" => {
             need(2)?;
             return Ok(vec![enc_i(0x1b, 0, reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, 0)]);
@@ -1059,7 +1088,47 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
             need(0)?;
             return Ok(vec![enc_i(0x67, 0, 0, 1, 0)]);
         }
-        "fmv.s" | "fmv.d" | "fabs.s" | "fabs.d" | "fneg.s" | "fneg.d" => {
+        "fgt.s" | "fgt.d" | "fgt.h" | "fge.s" | "fge.d" | "fge.h" => {
+            // fgt a, b is flt b, a; fge a, b is fle b, a.
+            need(3)?;
+            let base = if mnem.starts_with("fgt") { "flt" } else { "fle" };
+            let en = enc(&format!("{base}{}", &mnem[3..]));
+            return Ok(vec![r_type(&en, reg_x(&ops[0], line)?, reg_f(&ops[2], line)?, reg_f(&ops[1], line)?)]);
+        }
+        "frflags" | "frrm" | "frcsr" => {
+            need(1)?;
+            let c = match mnem {
+                "frflags" => 1,
+                "frrm" => 2,
+                _ => 3,
+            };
+            return Ok(vec![(c << 20) | (2 << 12) | ((reg_x(&ops[0], line)? as u32) << 7) | 0x73]);
+        }
+        "fsflags" | "fsrm" | "fscsr" | "fsflagsi" | "fsrmi" => {
+            // fsflags [rd,] rs: csrrw rd, fflags, rs (rd = zero when omitted);
+            // the `i` forms take a 5-bit immediate (csrrwi).
+            if ops.is_empty() || ops.len() > 2 {
+                return Err(err(line, format!("`{mnem}` expects 1 or 2 operands, got {}", ops.len())));
+            }
+            let c = match mnem.trim_end_matches('i') {
+                "fsflags" => 1,
+                "fsrm" => 2,
+                _ => 3,
+            };
+            let rd = if ops.len() == 2 { reg_x(&ops[0], line)? } else { 0 } as u32;
+            let src = &ops[ops.len() - 1];
+            let (f3, field) = if mnem.ends_with('i') {
+                let v = ev(src)?;
+                if !(0..32).contains(&v) {
+                    return Err(err(line, format!("CSR immediate {v} out of range [0, 31]")));
+                }
+                (5, v as u32)
+            } else {
+                (1, reg_x(src, line)? as u32)
+            };
+            return Ok(vec![(c << 20) | (field << 15) | (f3 << 12) | (rd << 7) | 0x73]);
+        }
+        "fmv.h" | "fabs.h" | "fneg.h" | "fmv.s" | "fmv.d" | "fabs.s" | "fabs.d" | "fneg.s" | "fneg.d" => {
             need(2)?;
             let (d, s) = (reg_f(&ops[0], line)?, reg_f(&ops[1], line)?);
             let sfx = &mnem[mnem.len() - 1..];
@@ -1507,5 +1576,48 @@ mod tests {
             crate::isa::run_functional(&mut fe, 100).unwrap();
             assert_eq!(fe.x[10] as i64, v, "li {v}");
         }
+    }
+
+    #[test]
+    fn standard_pseudo_instructions_match_gnu_as() {
+        // Encodings as GNU as produces them.
+        let cases: &[(&str, u32)] = &[
+            ("fcvt.d.w fa0, a0", 0xd205_0553), // exact: rm = rne, not dyn
+            ("fcvt.d.wu fa0, a0", 0xd215_0553),
+            ("fcvt.d.s fa0, fa1", 0x4205_8553),
+            ("fcvt.d.w fa0, a0, rtz", 0xd205_1553),
+            ("zext.b a0, a1", 0x0ff5_f513),
+            ("frflags a0", 0x0010_2573),
+            ("fsflags a1", 0x0015_9073),
+            ("fsflags a0, a1", 0x0015_9573),
+            ("frrm a0", 0x0020_2573),
+            ("fsrm a1", 0x0025_9073),
+            ("frcsr a0", 0x0030_2573),
+            ("fscsr a1", 0x0035_9073),
+            ("fscsr a0, a1", 0x0035_9573),
+            ("fsrmi 3", 0x0021_d073),
+            ("fsflagsi a0, 1", 0x0010_d573),
+            ("fgt.s a0, fa1, fa2", 0xa0b6_1553),
+            ("fge.d a0, fa1, fa2", 0xa2b6_0553),
+            ("sgt a0, a1, a2", 0x00b6_2533),
+            ("sgtu a0, a1, a2", 0x00b6_3533),
+            ("unimp", 0xc000_1073),
+            ("csrr a0, mcycle", 0xb000_2573),
+        ];
+        for &(src, want) in cases {
+            assert_eq!(words(src), [want], "{src}: got {:#010x}", words(src)[0]);
+        }
+        // fgt/fge compute what they say.
+        let p = assemble(
+            "li t0, 2\nfcvt.d.w fa1, t0\nli t0, 1\nfcvt.d.w fa2, t0\nfgt.d a0, fa1, fa2\nfge.d a1, fa2, fa1\n\
+             li t0, 0x1ff\nzext.b a2, t0\nfsflagsi 5\nfrflags a3\nebreak",
+        )
+        .unwrap();
+        let mut mem = GuestMemory::new();
+        let img = p.load(&mut mem);
+        let mut fe = super::super::RiscvFrontend::new(mem, &img, &[], &[]).unwrap();
+        crate::isa::run_functional(&mut fe, 100).unwrap();
+        assert_eq!((fe.x[10], fe.x[11], fe.x[12], fe.x[13]), (1, 0, 0xff, 5));
+        assert!(assemble("fsrmi 32").is_err());
     }
 }

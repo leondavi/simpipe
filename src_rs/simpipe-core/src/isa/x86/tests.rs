@@ -1074,12 +1074,108 @@ fn cpuid_reports_only_implemented_features() {
     assert_eq!(ecx & ((1 << 19) | (1 << 20) | (1 << 28)), 0, "SSE4.1/4.2/AVX");
     assert_ne!(ecx & (1 << 23), 0, "POPCNT");
     assert_eq!(edx & (3 << 25), 3 << 25, "SSE/SSE2");
-    // Leaf 7 and the extended leaves report nothing beyond the maximum.
-    let fe = x86(&[0x0f, 0xa2], |fe| {
-        fe.gpr[0] = 7;
-        fe.gpr[1] = 0;
+    // A leaf above the maximum basic (4) or extended (0x8000_0001) leaf
+    // returns the highest basic leaf, as on hardware.
+    let leaf = |l: u64, sub: u64| {
+        let fe = x86(&[0x0f, 0xa2], |fe| (fe.gpr[0], fe.gpr[1]) = (l, sub));
+        (fe.gpr[0], fe.gpr[3], fe.gpr[1], fe.gpr[2])
+    };
+    for sub in 0..5 {
+        assert_eq!(leaf(7, sub), leaf(4, sub));
+        assert_eq!(leaf(0x8000_0008, sub), leaf(4, sub));
+    }
+    assert_ne!(leaf(7, 0), (0, 0, 0, 0));
+}
+
+#[test]
+fn popf_keeps_the_user_writable_id_and_ac_flags() {
+    // pushfq; pop rax; or rax, 0x240000 (ID | AC); push rax; popfq; pushfq; pop rbx
+    let fe = x86(&[0x9c, 0x58, 0x48, 0x0d, 0x00, 0x00, 0x24, 0x00, 0x50, 0x9d, 0x9c, 0x5b], |_| {});
+    assert_eq!(fe.gpr[3] & 0x24_0000, 0x24_0000);
+    // ... and clears them again; system flags (IF, IOPL, TF) stay as they were.
+    let fe = x86(&[0x6a, 0x00, 0x9d, 0x9c, 0x5b], |fe| fe.rflags |= 0x24_0000); // push 0; popfq; pushfq; pop rbx
+    assert_eq!(fe.gpr[3], 0x202);
+}
+
+#[test]
+fn bsf_bsr_with_a_zero_source_keep_the_destination() {
+    let run = |code: &[u8]| x86(code, |fe| (fe.gpr[0], fe.gpr[1]) = (0xdead_beef_0000_1234, 0));
+    for (code, want) in [
+        (&[0x0f, 0xbc, 0xc1][..], 0x1234), // bsf eax, ecx: a 32-bit write zero-extends
+        (&[0x0f, 0xbd, 0xc1], 0x1234),     // bsr eax, ecx
+        (&[0x48, 0x0f, 0xbc, 0xc1], 0xdead_beef_0000_1234), // bsf rax, rcx: unchanged
+        (&[0x66, 0x0f, 0xbd, 0xc1], 0xdead_beef_0000_1234), // bsr ax, cx: unchanged
+    ] {
+        let fe = run(code);
+        assert_eq!(fe.gpr[0], want, "{code:x?}");
+        assert_ne!(fe.rflags & ZF, 0);
+    }
+}
+
+#[test]
+fn readlink_and_readlinkat_report_no_links() {
+    // As on RISC-V: there are no symbolic links, so every path is ENOENT.
+    for (n, args) in [(267u64, [AT_FDCWD32, 0x7000_0000, 0x7000_1000, 64]), (89, [0x7000_0000, 0x7000_1000, 64, 0])] {
+        let fe = x86(&[0x0f, 0x05], |fe| {
+            fe.mem.write_bytes(0x7000_0000, b"/proc/self/exe\0");
+            (fe.gpr[0], fe.gpr[7], fe.gpr[6], fe.gpr[2], fe.gpr[10]) = (n, args[0], args[1], args[2], args[3]);
+        });
+        assert_eq!(fe.gpr[0] as i64, -2, "syscall {n}");
+    }
+}
+
+/// AT_FDCWD as x86-64 glibc passes it: the int -100 zero-extended.
+const AT_FDCWD32: u64 = 0xffff_ff9c;
+
+#[test]
+fn relative_paths_and_heterogeneous_calls_reach_the_environment() {
+    // openat(AT_FDCWD zero-extended, "rel.txt", O_WRONLY | O_CREAT) succeeds.
+    let fe = x86(&[0x0f, 0x05], |fe| {
+        fe.mem.write_bytes(0x7000_0000, b"rel.txt\0");
+        (fe.gpr[0], fe.gpr[7], fe.gpr[6], fe.gpr[2], fe.gpr[10]) = (257, AT_FDCWD32, 0x7000_0000, 0o101, 0o644);
     });
-    assert_eq!((fe.gpr[0], fe.gpr[3], fe.gpr[1], fe.gpr[2]), (0, 0, 0, 0));
+    assert_eq!(fe.gpr[0], 3);
+    // The device calls of heterogeneous mode reach the attached GPU: alloc
+    // returns a device address, query of every stream (-1) reports idle,
+    // and a bad stream is EINVAL (not ENOSYS).
+    let dev = crate::hetero::DeviceHandle::new(&crate::gpu::preset("edu-tiny").unwrap()).unwrap();
+    let call = |n: u64, a0: u64| {
+        let dev = dev.clone();
+        x86(&[0x0f, 0x05], move |fe| {
+            fe.attach_gpu(dev);
+            (fe.gpr[0], fe.gpr[7]) = (n, a0);
+        })
+        .gpr[0] as i64
+    };
+    use crate::hetero::nr::{GPU_ALLOC, GPU_QUERY};
+    assert!(call(GPU_ALLOC, 64) > 0);
+    assert_eq!(call(GPU_QUERY, u64::MAX), 1);
+    assert_eq!(call(GPU_QUERY, 99), -22);
+}
+
+/// Leaf 2 points to leaf 4, whose subleaves describe the caches (the sizes
+/// C libraries tune memcpy with): ways * partitions * line * sets bytes.
+#[test]
+fn cpuid_describes_the_caches() {
+    let leaf = |l: u64, sub: u64| {
+        let fe = x86(&[0x0f, 0xa2], |fe| {
+            fe.gpr[0] = l;
+            fe.gpr[1] = sub;
+        });
+        (fe.gpr[0] as u32, fe.gpr[3] as u32, fe.gpr[1] as u32, fe.gpr[2] as u32)
+    };
+    assert_eq!(leaf(0, 0).0, 4, "maximum leaf");
+    assert_eq!(leaf(2, 0), (0xff01, 0, 0, 0));
+    let mut found = vec![];
+    for sub in 0.. {
+        let (a, b, c, _) = leaf(4, sub);
+        if a & 31 == 0 {
+            break;
+        }
+        let bytes = ((b >> 22) + 1) * (((b >> 12) & 0x3ff) + 1) * ((b & 0xfff) + 1) * (c + 1);
+        found.push((a & 31, (a >> 5) & 7, bytes / 1024));
+    }
+    assert_eq!(found, [(1, 1, 32), (2, 1, 32), (3, 2, 512), (3, 3, 4096)]);
 }
 
 #[test]
@@ -3326,4 +3422,202 @@ fn random_instruction_sequences_never_panic() {
     }
     assert!(steps > iters, "too few instructions executed: {steps}");
     assert!(fails.is_empty(), "{} panics:\n{}", fails.len(), fails.join("\n"));
+}
+
+#[test]
+fn rep_string_iterations_follow_the_microop_contract() {
+    // rep stosb x3: each iteration is one dynamic instruction whose store
+    // writes no register, with the pointer and count updates as ALU
+    // micro-ops and a branch back to the instruction while it repeats.
+    let (fe, per) = x86_uops(&[0xf3, 0xaa], |fe| {
+        fe.gpr[7] = DATA;
+        fe.gpr[1] = 3;
+        fe.gpr[0] = 0x5a;
+    });
+    assert_eq!((fe.gpr[1], fe.gpr[7]), (0, DATA + 3));
+    let it: Vec<&Vec<MicroOp>> = per.iter().filter(|v| v[0].pc == BASE).collect();
+    assert_eq!(it.len(), 3);
+    for (k, v) in it.iter().enumerate() {
+        let classes: Vec<OpClass> = v.iter().map(|u| u.class).collect();
+        assert_eq!(classes, [OpClass::Store, OpClass::IntAlu, OpClass::IntAlu, OpClass::Branch]);
+        assert_eq!(v[0].dst_iter().count(), 0, "the store writes no register");
+        assert_eq!(v[0].mem.unwrap().addr, DATA + k as u64);
+        assert_eq!(v[1].dst_iter().collect::<Vec<_>>(), [7]);
+        assert_eq!(v[2].dst_iter().collect::<Vec<_>>(), [1]);
+        let b = v[3].branch.unwrap();
+        assert_eq!((b.kind, b.taken, b.target), (BranchKind::Cond, k < 2, BASE));
+    }
+    // A comparing rep also waits for the flags; rcx = 0 exits at once.
+    let (_, per) = x86_uops(&[0xf3, 0xa6], |fe| {
+        fe.mem.write_bytes(DATA, b"ab");
+        fe.mem.write_bytes(DATA + 8, b"aX");
+        fe.gpr[6] = DATA;
+        fe.gpr[7] = DATA + 8;
+        fe.gpr[1] = 5;
+    });
+    let it: Vec<&Vec<MicroOp>> = per.iter().filter(|v| v[0].pc == BASE).collect();
+    assert_eq!(it.len(), 2);
+    let last = it[1].last().unwrap();
+    assert_eq!(last.src_iter().collect::<Vec<_>>(), [1, REG_RFLAGS]);
+    assert!(!last.branch.unwrap().taken);
+    let (_, per) = x86_uops(&[0xf3, 0xa4], |fe| fe.gpr[1] = 0);
+    let u = &per[0];
+    assert_eq!(u.len(), 1);
+    assert_eq!(u[0].class, OpClass::Branch);
+    assert!(!u[0].branch.unwrap().taken);
+}
+
+#[test]
+fn address_size_prefix_on_string_ops_and_jecxz() {
+    // f3 67 a4: rep movsb with ECX/ESI/EDI; the upper halves are ignored
+    // and the registers are written back as 32-bit values.
+    let mut fe = x86(&[0xf3, 0x67, 0xa4], |fe| {
+        fe.mem.write_bytes(DATA, b"ABCDEFGH");
+        fe.gpr[1] = 0x1_0000_0002;
+        fe.gpr[6] = 0x5_0000_0000 | DATA;
+        fe.gpr[7] = 0x5_0000_0000 | (DATA + 0x100);
+    });
+    let mut b = [0u8; 4];
+    fe.mem.read_bytes(DATA + 0x100, &mut b);
+    assert_eq!(&b, b"AB\0\0");
+    assert_eq!((fe.gpr[1], fe.gpr[6], fe.gpr[7]), (0, DATA + 2, DATA + 0x102));
+    // ECX = 0 with RCX != 0: the 32-bit rep does nothing.
+    let fe = x86(&[0xf3, 0x67, 0xaa], |fe| {
+        fe.gpr[1] = 0x1_0000_0000;
+        fe.gpr[7] = DATA;
+    });
+    assert_eq!((fe.gpr[1], fe.gpr[7]), (0x1_0000_0000, DATA));
+    // 67 e3: jecxz tests ECX only (taken when RCX = 1 << 32); plain jrcxz
+    // tests all of RCX.
+    let (_, per) = x86_uops(&[0x67, 0xe3, 0x00], |fe| fe.gpr[1] = 1 << 32);
+    assert!(per[0][0].branch.unwrap().taken);
+    let (_, per) = x86_uops(&[0xe3, 0x00], |fe| fe.gpr[1] = 1 << 32);
+    assert!(!per[0][0].branch.unwrap().taken);
+}
+
+#[test]
+fn roi_marker_syscall_as_simpipe_roi_h_emits_it() {
+    // simpipe_roi.h on x86-64: syscall with rax = 0x5150 and the flag in rdi.
+    let h = include_str!("../../../../../examples/third_party/simpipe_roi.h");
+    assert!(h.contains("__x86_64__") && h.contains("0x5150L"), "the header marks x86-64 too");
+    let fe = x86(
+        &[
+            0xb8, 0x50, 0x51, 0, 0, // mov eax, 0x5150
+            0xbf, 1, 0, 0, 0, // mov edi, 1
+            0x0f, 0x05, // syscall
+            0xb8, 0x50, 0x51, 0, 0, // mov eax, 0x5150
+            0x31, 0xff, // xor edi, edi
+            0x0f, 0x05, // syscall
+        ],
+        |_| {},
+    );
+    let ev: Vec<bool> = Frontend::roi_events(&fe).iter().map(|e| e.1).collect();
+    assert_eq!(ev, [true, false]);
+}
+
+#[test]
+fn x87_memory_operand_nans_and_denormals_follow_the_priority_rules() {
+    const QNAN: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff]; // the indefinite
+    const SNAN: [u8; 10] = [1, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x7f];
+    // fld tbyte [rbx]; <op> [rbx+16]; fstp tbyte [rbx+32]. Returns the
+    // result and the exception flags.
+    let run = |st0: [u8; 10], op: &[u8], m: u64| {
+        let mut code = vec![0xdb, 0x2b];
+        code.extend_from_slice(op);
+        code.extend_from_slice(&[0xdb, 0x7b, 0x20]);
+        let mut fe = x86(&code, |fe| {
+            fe.gpr[3] = DATA;
+            fe.mem.write_bytes(DATA, &st0);
+            fe.mem.write_u64(DATA + 16, m);
+        });
+        let mut b = [0u8; 10];
+        fe.mem.read_bytes(DATA + 32, &mut b);
+        (F80::from_bytes(&b), fe.fpu.status() & 0x3f)
+    };
+    let fadd_m32 = [0xd8, 0x43, 0x10];
+    let fmul_m64 = [0xdc, 0x4b, 0x10];
+    let fsubr_m32 = [0xd8, 0x6b, 0x10];
+    // A QNaN in ST(0) wins over a signalling NaN operand (SDM table 4-7);
+    // the operand still raises IE.
+    let qnan = F80::from_bytes(&QNAN);
+    assert_eq!(run(QNAN, &fadd_m32, 0x7f80_0001), (qnan, 0x01));
+    assert_eq!(run(QNAN, &fmul_m64, 0x7ff0_0000_0000_0001), (qnan, 0x01));
+    assert_eq!(run(QNAN, &fsubr_m32, 0x7f80_0001), (qnan, 0x01));
+    // Two quiet NaNs: the larger significand.
+    assert_eq!(run(QNAN, &fadd_m32, 0x7fc0_0001), (F80::new(false, 0x7fff, 0xc000_0100_0000_0000), 0));
+    // A NaN operand takes priority over the denormal-operand exception.
+    let quiet_snan = F80::new(false, 0x7fff, 0xc000_0000_0000_0001);
+    assert_eq!(run(SNAN, &fadd_m32, 1), (quiet_snan, 0x01));
+    assert_eq!(run(QNAN, &fmul_m64, 1), (qnan, 0));
+    // A denormal with an ordinary ST(0) raises DE.
+    let one = [0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f];
+    assert_eq!(run(one, &fmul_m64, 1).1 & 0x03, 0x02);
+}
+
+#[test]
+fn x86_instructions_over_15_bytes_fault() {
+    // Ten CS prefixes, then add rax, 1 (REX.W 05 imm32): 16 bytes.
+    let mut long = vec![0x2e; 10];
+    long.extend_from_slice(&[0x48, 0x05, 0x01, 0x00, 0x00, 0x00]);
+    assert!(matches!(x86_err(&long, |_| {}), SimError::IllegalInstruction { .. }));
+    // Nine prefixes: 15 bytes, which is allowed.
+    let fe = x86(&long[1..], |_| {});
+    assert_eq!(fe.gpr[0], 1);
+}
+
+#[test]
+fn legacy_sse_m128_operands_must_be_aligned() {
+    let at = |off: u64| move |fe: &mut X86Frontend| fe.gpr[3] = DATA + off;
+    let gp = |code: &[u8]| {
+        let e = x86_err(code, at(8));
+        assert!(e.to_string().contains("#GP") && e.to_string().contains("misaligned"), "{code:x?}: {e}");
+    };
+    gp(&[0x0f, 0x28, 0x03]); // movaps xmm0, [rbx]
+    gp(&[0x66, 0x0f, 0x29, 0x03]); // movapd [rbx], xmm0
+    gp(&[0x66, 0x0f, 0x6f, 0x03]); // movdqa xmm0, [rbx]
+    gp(&[0x0f, 0x2b, 0x03]); // movntps [rbx], xmm0
+    gp(&[0x0f, 0x58, 0x03]); // addps xmm0, [rbx]
+    gp(&[0x66, 0x0f, 0xfe, 0x03]); // paddd xmm0, [rbx]
+    gp(&[0x66, 0x0f, 0xef, 0x03]); // pxor xmm0, [rbx]
+    gp(&[0x66, 0x0f, 0x70, 0x03, 0x1b]); // pshufd xmm0, [rbx], 0x1b
+    gp(&[0x66, 0x0f, 0x60, 0x03]); // punpcklbw xmm0, [rbx]
+                                   // Unaligned moves, scalar and 64-bit operands may be anywhere.
+    for code in [
+        &[0x0f, 0x10, 0x03][..],   // movups xmm0, [rbx]
+        &[0x66, 0x0f, 0x11, 0x03], // movupd [rbx], xmm0
+        &[0xf3, 0x0f, 0x6f, 0x03], // movdqu xmm0, [rbx]
+        &[0xf3, 0x0f, 0x58, 0x03], // addss xmm0, [rbx]
+        &[0xf2, 0x0f, 0x10, 0x03], // movsd xmm0, [rbx]
+        &[0x0f, 0x5a, 0x03],       // cvtps2pd xmm0, [rbx]
+        &[0x0f, 0x12, 0x03],       // movlps xmm0, [rbx]
+        &[0x66, 0x0f, 0x2f, 0x03], // comisd xmm0, [rbx]
+    ] {
+        let mut fe = X86Frontend::from_code(code, BASE);
+        at(8)(&mut fe);
+        let mut v = Vec::new();
+        fe.step(&mut v).unwrap_or_else(|e| panic!("{code:x?}: {e}"));
+    }
+    // Aligned operands are fine.
+    let fe = x86(&[0x66, 0x0f, 0xfe, 0x03], |fe| {
+        fe.gpr[3] = DATA;
+        fe.mem.write_u32(DATA, 7);
+    });
+    assert_eq!(fe.xmm[0] as u32, 7);
+}
+
+#[test]
+fn full_width_sse_moves_disassemble_with_their_own_names() {
+    for (code, want) in [
+        (&[0x0f, 0x28, 0x03][..], "movaps xmm0, xmmword ptr [rbx]"),
+        (&[0x66, 0x0f, 0x29, 0x03], "movapd xmmword ptr [rbx], xmm0"),
+        (&[0x0f, 0x10, 0x03], "movups xmm0, xmmword ptr [rbx]"),
+        (&[0x66, 0x0f, 0x11, 0x03], "movupd xmmword ptr [rbx], xmm0"),
+        (&[0x66, 0x0f, 0x6f, 0xc1], "movdqa xmm0, xmm1"),
+        (&[0xf3, 0x0f, 0x7f, 0x03], "movdqu xmmword ptr [rbx], xmm0"),
+        (&[0x66, 0x0f, 0xe7, 0x03], "movntdq xmmword ptr [rbx], xmm0"),
+        (&[0x0f, 0x2b, 0x03], "movntps xmmword ptr [rbx], xmm0"),
+    ] {
+        let mut fe = X86Frontend::from_code(code, BASE);
+        assert_eq!(fe.disasm(BASE).0, want, "{code:x?}");
+    }
 }

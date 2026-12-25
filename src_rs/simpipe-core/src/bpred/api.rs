@@ -74,6 +74,13 @@ pub trait DirPredictor: Send + DirClone {
     fn checkpoint(&mut self) {}
     /// Put back the state saved by the last `checkpoint`.
     fn restore(&mut self) {}
+    /// Copy the state `update_history` changes into history slot `slot`
+    /// (simultaneous threads with their own histories keep one slot per
+    /// thread and one per thread's wrong-path checkpoint). The branch unit
+    /// first saves every slot it will use, before any prediction.
+    fn save_history(&mut self, _slot: usize) {}
+    /// Make the state saved in `slot` the current one.
+    fn load_history(&mut self, _slot: usize) {}
 }
 
 /// An indirect-branch target predictor (indirect jumps and calls; returns
@@ -87,6 +94,10 @@ pub trait IndirectPredictor: Send + IndClone {
     fn update_history(&mut self, _h: &History, _pc: Addr, _kind: BranchKind, _taken: bool, _next: Addr) {}
     fn checkpoint(&mut self) {}
     fn restore(&mut self) {}
+    /// See [`DirPredictor::save_history`].
+    fn save_history(&mut self, _slot: usize) {}
+    /// See [`DirPredictor::load_history`].
+    fn load_history(&mut self, _slot: usize) {}
 }
 
 /// Cloning of boxed predictors; implemented for every `Clone` predictor.
@@ -118,6 +129,24 @@ pub struct Registration<P: ?Sized> {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// Copy `v` into history slot `slot` of `slots` (see
+/// [`DirPredictor::save_history`]), growing the slots as needed.
+#[inline]
+pub fn slot_save<T: Clone>(slots: &mut Vec<T>, slot: usize, v: &T) {
+    if slots.len() <= slot {
+        slots.resize(slot + 1, v.clone());
+    }
+    slots[slot].clone_from(v);
+}
+
+/// Copy history slot `slot` into `v` (unchanged if the slot was never saved).
+#[inline]
+pub fn slot_load<T: Clone>(slots: &[T], slot: usize, v: &mut T) {
+    if let Some(s) = slots.get(slot) {
+        v.clone_from(s);
+    }
+}
 
 /// Saturating up/down counter in `0..=max`.
 #[inline]
@@ -195,7 +224,10 @@ impl GHist {
     }
     #[inline]
     pub fn push(&mut self, taken: bool) {
-        self.head = (self.head + 1) % self.len;
+        self.head += 1;
+        if self.head == self.len {
+            self.head = 0;
+        }
         let (w, b) = (self.head / 64, self.head % 64);
         if taken {
             self.bits[w] |= 1 << b;
@@ -206,7 +238,8 @@ impl GHist {
     /// The bit pushed `age` pushes ago (0 = newest).
     #[inline]
     pub fn get(&self, age: usize) -> u64 {
-        let i = (self.head + self.len - age) % self.len;
+        // `age <= len` (callers ask for ages within the capacity).
+        let i = if age <= self.head { self.head - age } else { self.head + self.len - age };
         (self.bits[i / 64] >> (i % 64)) & 1
     }
     /// Bits kept.
@@ -232,8 +265,17 @@ impl Folded {
     /// Call after the newest bit was pushed into `h`.
     #[inline]
     pub fn update(&mut self, h: &GHist) {
-        let newb = h.get(0);
-        let oldb = h.get(self.orig_len);
+        self.update_bits(h.get(0), h.get(self.orig_len));
+    }
+    /// History length folded.
+    #[inline]
+    pub fn orig_len(&self) -> usize {
+        self.orig_len
+    }
+    /// [`Folded::update`] with the newest bit and the bit leaving the
+    /// window (`orig_len` pushes ago) already read.
+    #[inline]
+    pub fn update_bits(&mut self, newb: u64, oldb: u64) {
         self.comp = (self.comp << 1) | newb;
         self.comp ^= oldb << self.outpoint;
         self.comp ^= self.comp >> self.comp_len;

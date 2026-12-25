@@ -123,7 +123,7 @@ jobs:
           $env:SIMPIPE_DOWNLOAD_BASE = "http://127.0.0.1:8765"
           $env:SIMPIPE_INSTALL_DIR = "$env:RUNNER_TEMP/simpipe"
           $env:SIMPIPE_NO_MODIFY_PATH = "1"
-          ./docs/install.ps1
+          ./scripts/install.ps1
           & "$env:RUNNER_TEMP/simpipe/simpipe.exe" run coremark -q
           if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
           Stop-Process -Id $server.Id
@@ -205,12 +205,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - name: Attach to the release
         run: |
+          # The one-line installers ship with every release, so
+          # releases/latest/download/install.sh always matches the latest
+          # packages, and releases/download/vX.Y.Z/install.sh pins a version.
+          cp scripts/install.sh scripts/install.ps1 dist/
           cd dist
           sha256sum -- * > SHA256SUMS-packages
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
@@ -218,9 +225,9 @@ jobs:
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber -- *
 
   # Upload the wheels and the source distribution to PyPI with trusted
-  # publishing (no token). Off until the owner sets the repository variable
-  # PYPI_PUBLISH to true and creates the `pypi` environment (Settings >
-  # Environments; add required reviewers to approve each upload).
+  # publishing (no token). Off until the repository variable PYPI_PUBLISH
+  # is true and the `pypi` environment exists (Settings > Environments;
+  # add required reviewers to approve each upload).
   pypi:
     needs: [wheels, sdist]
     if: vars.PYPI_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
@@ -245,8 +252,8 @@ jobs:
           packages-dir: dist
 
   # The container image ghcr.io/leondavi/simpipe (CLI and examples), built
-  # natively per architecture. Off until the owner sets the repository
-  # variable DOCKER_PUBLISH to true.
+  # natively per architecture. Off until the repository variable
+  # DOCKER_PUBLISH is true.
   docker:
     name: docker (${{ matrix.arch }})
     if: vars.DOCKER_PUBLISH == 'true' && startsWith(github.ref, 'refs/tags/v')
