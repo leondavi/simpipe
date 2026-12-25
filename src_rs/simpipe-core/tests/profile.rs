@@ -212,3 +212,56 @@ loop:
         assert!(bnez.bad_spec_cycles > 0, "{model}");
     }
 }
+
+/// Threads of one program on several cores run the same code: the profile
+/// has one entry per PC (it listed one per core, and a view keyed by PC
+/// kept only one of them), with every counter summed over the cores and
+/// the mean load latency weighted by each core's loads.
+#[test]
+fn multicore_profiles_have_one_entry_per_pc() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bin/riscv/mt-psum");
+    let p = Program::from_file(path).unwrap();
+    for model in ["ooo-small", "inorder-dual"] {
+        let mut cfg = profiled(model);
+        cfg.cores = 4;
+        cfg.sim.multithreaded = true;
+        let argv: Vec<String> = ["mt-psum", "4", "4000"].iter().map(|s| s.to_string()).collect();
+        let mut sim = Simulation::new(cfg, &p, &argv).unwrap();
+        let st = sim.run().unwrap();
+        assert!(sim.output().ends_with("ok\n"), "{}", sim.output());
+        let mut pcs: Vec<u64> = st.profile.iter().map(|e| e.pc).collect();
+        let n = pcs.len();
+        pcs.sort_unstable();
+        pcs.dedup();
+        assert_eq!(pcs.len(), n, "{model}: duplicate PCs");
+        // Totals over the cores: every committed instruction and load.
+        assert_eq!(st.profile.iter().map(|e| e.count).sum::<u64>(), st.insts, "{model}");
+        let loads: u64 = st.cores.iter().map(|c| c.loads).sum();
+        assert_eq!(st.profile.iter().map(|e| e.loads).sum::<u64>(), loads, "{model}");
+        // Several cores ran the summing loop.
+        assert!(st.cores.iter().filter(|c| c.insts > 10_000).count() >= 3, "{model}");
+        for e in &st.profile {
+            let parts = e.stall_l1 + e.stall_l2 + e.stall_l3 + e.stall_dram + e.stall_store + e.stall_core;
+            assert_eq!(parts, e.stall_cycles, "{model}: {e:?}");
+            assert!(e.loads > 0 || e.avg_load_latency == 0.0, "{model}: {e:?}");
+        }
+    }
+}
+
+#[test]
+fn merging_profiles_weights_the_load_latency_by_loads() {
+    let e = |pc, count, loads, lat: f64, store| PcProfile {
+        pc,
+        count,
+        loads,
+        avg_load_latency: lat,
+        stall_cycles: store,
+        stall_store: store,
+        ..PcProfile::default()
+    };
+    let m = PcProfile::merge_by_pc(vec![e(0x20, 5, 0, 0.0, 0), e(0x10, 10, 10, 4.0, 3), e(0x10, 30, 30, 8.0, 1)]);
+    assert_eq!(m.len(), 2);
+    assert_eq!((m[0].pc, m[0].count, m[0].loads, m[0].avg_load_latency), (0x10, 40, 40, 7.0));
+    assert_eq!((m[0].stall_cycles, m[0].stall_store), (4, 4));
+    assert_eq!(m[1], e(0x20, 5, 0, 0.0, 0));
+}

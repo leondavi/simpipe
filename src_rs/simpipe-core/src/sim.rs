@@ -41,10 +41,17 @@ pub enum Program {
 /// runs are reproducible. Entries given by the user override or extend it.
 pub const DEFAULT_ENV: [&str; 3] = ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C"];
 
-/// Cycles [`Simulation::run`] advances per [`Simulation::step`]: a caller
-/// that runs in steps of this size (to poll for interruption between them)
-/// does exactly what `run` does.
+/// Cycles [`Simulation::run`] advances per step ([`Simulation::run_step`],
+/// which may go further while every core sleeps): a caller that runs in
+/// steps of any size (to poll for interruption between them) gets the
+/// results of `run`.
 pub const RUN_STEP: u64 = 1 << 20;
+
+/// The last cycle a run reaches, whatever `sim.max_cycles` (0 included):
+/// about 4.3 days of simulated time at 3 GHz. Only jumps over sleeps get
+/// there (simulating that many busy cycles would take years), and below it
+/// counters of cycles times a width cannot overflow.
+pub const MAX_CYCLES: u64 = 1 << 50;
 
 /// The guest environment: [`DEFAULT_ENV`] with `extra` `KEY=VALUE` entries
 /// replacing same-named defaults or appended.
@@ -685,13 +692,29 @@ impl Simulation {
     /// Advance the simulation by at most `max_cycles` cycles.
     /// Returns `Ok(true)` while the simulation can continue.
     pub fn step(&mut self, max_cycles: u64) -> SimResult<bool> {
+        self.step_inner(max_cycles, false)
+    }
+
+    /// One step of [`Simulation::run`]: up to [`RUN_STEP`] cycles, or
+    /// further when every live core is idle until a timer (a sleep or timed
+    /// wait of a multithreaded process) beyond them, which is then reached
+    /// at once. The cycles skipped change nothing, so the results are those
+    /// of stepping through them, and a long sleep costs no host time.
+    pub fn run_step(&mut self) -> SimResult<bool> {
+        self.step_inner(RUN_STEP, true)
+    }
+
+    fn step_inner(&mut self, max_cycles: u64, past_limit: bool) -> SimResult<bool> {
         if self.is_done() {
             return Ok(false);
         }
         let t0 = Instant::now();
         self.host_start.get_or_insert(t0);
         let limit = self.now.saturating_add(max_cycles);
-        let max_cyc = self.cfg.sim.max_cycles;
+        let max_cyc = match self.cfg.sim.max_cycles {
+            0 => MAX_CYCLES,
+            m => m.min(MAX_CYCLES),
+        };
         let max_insts = self.cfg.sim.max_insts;
         let deadlock = self.cfg.sim.deadlock_cycles;
         let mut interval = self.sample_every;
@@ -786,8 +809,12 @@ impl Simulation {
                 self.take_sample(now);
                 interval = self.sample_every;
             }
-            if max_cyc > 0 && now + 1 >= max_cyc {
-                self.stop_reason = Some("max_cycles reached".into());
+            if now + 1 >= max_cyc {
+                self.stop_reason = Some(if (1..=MAX_CYCLES).contains(&self.cfg.sim.max_cycles) {
+                    "max_cycles reached".into()
+                } else {
+                    format!("cycle limit reached ({MAX_CYCLES} cycles)")
+                });
                 self.now += 1;
                 break Ok(());
             }
@@ -832,18 +859,23 @@ impl Simulation {
             }
             // Jump to the next cycle at which some core has work.
             let next = self.wake.iter().zip(&alive).filter(|(_, &a)| a).map(|(&w, _)| w).min();
-            let mut next = next.unwrap_or(now + 1).min(limit);
+            let mut next = next.unwrap_or(now + 1);
             if let Some(e) = self.gpu.as_ref().and_then(|g| g.next_event()) {
                 next = next.min(e.max(now + 1));
             }
+            let mut timer = u64::MAX;
             if let Some(p) = &self.process {
-                next = next.min(p.next_timer().max(now + 1));
+                timer = p.next_timer();
+                next = next.min(timer.max(now + 1));
             }
             if let Some(q) = now.checked_div(interval) {
-                next = next.min((q + 1) * interval);
+                next = next.min((q + 1).saturating_mul(interval));
             }
-            if max_cyc > 0 {
-                next = next.min(max_cyc.saturating_sub(1));
+            next = next.min(max_cyc - 1);
+            // Past the step's end only while a timer is pending (which also
+            // keeps the deadlock check off): nothing happens before `next`.
+            if !(past_limit && timer != u64::MAX && next > limit) {
+                next = next.min(limit);
             }
             self.now = next.max(now + 1);
         };
@@ -939,7 +971,9 @@ impl Simulation {
         self.sample_raw.push([acc, miss, mp]);
         self.sample_last = (now, insts, acc, miss, mp);
         self.record_core_history(now);
-        let cap = self.cfg.sim.max_samples;
+        // An odd cap counts as the even number below it: the series is
+        // full at an even count, so every merged sample covers two windows.
+        let cap = self.cfg.sim.max_samples & !1;
         if cap >= 2 && self.samples.len() as u64 >= cap {
             self.coarsen_samples();
         }
@@ -1102,7 +1136,7 @@ impl Simulation {
 
     /// Run to completion (or until a stop condition) and return statistics.
     pub fn run(&mut self) -> SimResult<SimStats> {
-        while self.step(RUN_STEP)? {}
+        while self.run_step()? {}
         Ok(self.stats())
     }
 
@@ -1122,6 +1156,10 @@ impl Simulation {
                     profile.extend(core.profile());
                 }
             }
+        }
+        if self.cores.len() > 1 {
+            // Threads on different cores run the same code: one entry per PC.
+            profile = PcProfile::merge_by_pc(profile);
         }
         profile.sort_by_key(|p| std::cmp::Reverse(p.stall_cycles + p.count));
         let insts: u64 = cores.iter().map(|c| c.insts).sum();
