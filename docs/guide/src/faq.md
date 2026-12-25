@@ -20,7 +20,7 @@ On Windows (x86-64), in PowerShell:
 irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 ```
 
-The script picks the right package for your system: `simpipe.app` and the `simpipe` command on macOS, the `.deb` through apt on Debian and Ubuntu, the portable tarball on other Linux distributions, and a per-user install with a Start menu entry on Windows (no administrator rights needed). Then check it with `simpipe --version`. The [quick start](quick-start.html#1-install-simpipe) lists what goes where, and the scripts are short enough to read first: [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) and [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1).
+The script picks the right package for your system: `simpipe.app` and the `simpipe` command on macOS, the `.deb` through apt on Debian and Ubuntu, the portable tarball on other Linux distributions, and a per-user install with a Start menu entry on Windows (no administrator rights needed). On Windows you can also download the `.msi` installer from the [release](https://github.com/leondavi/simpipe/releases/latest) and double-click it; the [quick start](quick-start.html#the-windows-installer-msi) walks through its few screens. Then check it with `simpipe --version`. The [quick start](quick-start.html#1-install-simpipe) lists what goes where, and the scripts are short enough to read first: [install.sh](https://github.com/leondavi/simpipe/blob/master/scripts/install.sh) and [install.ps1](https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1).
 
 ### Do I need Python?
 
@@ -40,8 +40,15 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 | `SIMPIPE_VERSION` | all | Install this version instead of the latest |
 | `SIMPIPE_PREFIX` | Linux | Unpack the portable tarball into this folder (also on Debian and Ubuntu, instead of the `.deb`) |
 | `SIMPIPE_APP_DIR`, `SIMPIPE_BIN_DIR` | macOS | Where to put `simpipe.app`, and where to link the `simpipe` command |
-| `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` |
+| `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` (or, with the `.msi`, `%LOCALAPPDATA%\Programs\simpipe`) |
 | `SIMPIPE_NO_MODIFY_PATH` | Windows | Set to 1 to leave your user PATH alone |
+| `SIMPIPE_USE_MSI` | Windows | Set to 1 to install with the `.msi` installer, so simpipe is listed in Settings › Apps. Once simpipe is installed from the `.msi`, the script keeps using it |
+
+In PowerShell, set them before the command, for example `$env:SIMPIPE_USE_MSI=1; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex`.
+
+### Windows says "Windows protected your PC"
+
+That is Microsoft Defender SmartScreen. It warns about programs that are new to it and not signed with a code-signing certificate, and simpipe's `.msi` and `.zip` aren't signed yet. Click **More info**, check that the app is `simpipe-<version>-windows-x86_64.msi` (publisher: unknown), then click **Run anyway**. Edge or Chrome may also hold the download back at first; choose **Keep** in the downloads list. Files that `install.ps1` downloads don't get the warning, because the browser marks downloads and PowerShell doesn't. Every file's SHA-256 is in `SHA256SUMS-packages` on the release page if you want to check the download: `Get-FileHash simpipe-<version>-windows-x86_64.msi`.
 
 ### "simpipe: command not found" after installing
 
@@ -49,12 +56,13 @@ The command went into a folder that is not on your PATH yet, usually `~/.local/b
 
 ### How do I update or uninstall simpipe?
 
-To update, run the same one-line command again: it installs the latest release over the old one. To uninstall:
+To update, run the same one-line command again: it installs the latest release over the old one. If you installed the `.msi`, run the newer `.msi` (or the one-line command, which then updates through the `.msi`). To uninstall:
 
 - **Debian and Ubuntu:** `sudo apt remove simpipe`.
 - **Other Linux:** the installer prints the `rm` command for its prefix at the end of the install.
 - **macOS:** delete `simpipe.app` from Applications and the `simpipe` link (`/usr/local/bin/simpipe` or `~/.local/bin/simpipe`).
-- **Windows:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
+- **Windows, installed with the `.msi`:** Settings › Apps › Installed apps › simpipe › **Uninstall**, or `msiexec /x simpipe-<version>-windows-x86_64.msi /qn`.
+- **Windows, installed with the script:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
 
 ## Programs that will not run
 
@@ -295,7 +303,7 @@ See [Synchronizing the whole grid](gpu-simt.html#synchronizing-the-whole-grid).
 
 ### Which platforms are supported?
 
-Linux, macOS and Windows, and CI tests every change on all three. Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`), other Linux distributions (a portable `.tar.gz`) and Windows on x86-64 (a `.zip`), which the [one-line installers](#how-do-i-install-simpipe) pick for you, plus Python wheels for Linux, macOS and Windows. Anywhere else a current Rust runs (1.87 or newer; 1.96 for the desktop app), you can [build from source](quick-start.html#build-from-source). The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
+Linux, macOS and Windows, and CI tests every change on all three. Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`), other Linux distributions (a portable `.tar.gz`) and Windows on x86-64 (an `.msi` installer and a `.zip`), which the [one-line installers](#how-do-i-install-simpipe) pick for you, plus Python wheels for Linux, macOS and Windows. Anywhere else a current Rust runs (1.87 or newer; 1.96 for the desktop app), you can [build from source](quick-start.html#build-from-source). The prebuilt benchmark binaries are Linux executables, which simpipe runs on any host.
 
 ### Which version am I running?
 

@@ -4,7 +4,7 @@ name: Packages
 # - Linux: .deb packages for Debian/Ubuntu and portable tarballs for other
 #   distributions (x86-64, ARM64), built on Ubuntu 22.04 for an old glibc;
 # - macOS: the .dmg and .pkg, and a tarball for Homebrew (universal);
-# - Windows: a zip (x86-64);
+# - Windows: the .msi installer and a zip (x86-64);
 # - Python: wheels (Linux x86-64 and ARM64, macOS universal2, Windows
 #   x86-64) and the source distribution.
 # On a version tag they are attached to that tag's GitHub release (a draft
@@ -103,34 +103,82 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    env:
+      # Code signing stays off until these secrets exist; see
+      # packaging/windows/sign.ps1 for the other ways to sign.
+      SIMPIPE_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+      SIMPIPE_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The WiX Toolset, which build-msi.ps1 installs, is a .NET tool.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
       # Builds the zip and runs the CLI from it once.
       - run: pwsh -NoProfile -File packaging/windows/build-zip.ps1
-      - name: Test the installer script against the zip
+      # The .msi, from the same folder, checked by the Windows Installer
+      # consistency checks (ICEs).
+      - name: Build the Windows installer (.msi)
+        run: pwsh -NoProfile -File packaging/windows/build-msi.ps1 -NoBuild
+      - name: Build a higher-versioned copy of the .msi, to test upgrades
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $parts = ($version -split "[-+]")[0] -split "\."
+          $newer = "{0}.{1}.{2}" -f $parts[0], $parts[1], ([int]$parts[2] + 1)
+          ./packaging/windows/build-msi.ps1 -NoBuild -SkipValidation -MsiVersion $newer -Out "$env:RUNNER_TEMP/upgrade/simpipe-upgrade.msi"
+      # Silent install, the files, PATH, the shortcuts, Add/Remove Programs,
+      # `simpipe run coremark`, an upgrade that keeps the options, a refused
+      # downgrade, a per-machine install, and a clean uninstall each time.
+      - name: Test the .msi
+        shell: powershell
+        run: |
+          $msi = (Get-Item dist/*.msi).FullName
+          ./packaging/windows/test-msi.ps1 -Msi $msi -UpgradeMsi "$env:RUNNER_TEMP/upgrade/simpipe-upgrade.msi" -PerMachine
+      - name: Test the installer script against the zip and the .msi
         shell: pwsh
         run: |
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/mirror/v$version" | Out-Null
-          Copy-Item dist/*.zip "$env:RUNNER_TEMP/mirror/v$version/"
+          Copy-Item dist/*.zip, dist/*.msi "$env:RUNNER_TEMP/mirror/v$version/"
           $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "$env:RUNNER_TEMP/mirror" -PassThru
           Start-Sleep -Seconds 3
           $env:SIMPIPE_VERSION = $version
           $env:SIMPIPE_DOWNLOAD_BASE = "http://127.0.0.1:8765"
+
+          # The zip, the default.
           $env:SIMPIPE_INSTALL_DIR = "$env:RUNNER_TEMP/simpipe"
           $env:SIMPIPE_NO_MODIFY_PATH = "1"
           ./scripts/install.ps1
           & "$env:RUNNER_TEMP/simpipe/simpipe.exe" run coremark -q
           if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+          Remove-Item Env:SIMPIPE_INSTALL_DIR, Env:SIMPIPE_NO_MODIFY_PATH
+
+          # The .msi when asked for, then again without asking: an .msi
+          # install is updated with the .msi.
+          $env:SIMPIPE_USE_MSI = "1"
+          ./scripts/install.ps1
+          Remove-Item Env:SIMPIPE_USE_MSI
+          ./scripts/install.ps1
+          $dir = (Get-ItemProperty -Path "HKCU:\Software\simpipe" -Name InstallDir).InstallDir
+          if ($dir.TrimEnd("\") -ne (Join-Path $env:LOCALAPPDATA "Programs\simpipe")) { throw "the .msi installed into $dir" }
+          if (Test-Path (Join-Path $env:LOCALAPPDATA "simpipe\simpipe.exe")) { throw "a zip install was made next to the .msi one" }
+          & (Join-Path $dir "simpipe.exe") run coremark -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+          $p = Start-Process msiexec.exe -ArgumentList "/x", "`"$((Get-Item dist/*.msi).FullName)`"", "/qn" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
+          if (Test-Path $dir) { throw "$dir is still there after the uninstall" }
           Stop-Process -Id $server.Id
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.msi
 
   wheels:
     name: wheel (${{ matrix.name }})
