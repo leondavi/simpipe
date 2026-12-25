@@ -521,9 +521,6 @@ impl X86Frontend {
         r
     }
 
-    // ----- decode cache ---------------------------------------------------
-
-    #[inline]
     /// One instruction: [`Frontend::step`] with `emit`, and without it the
     /// same execution with no micro-ops built ([`Frontend::step_untimed`]).
     #[inline(always)]
@@ -561,6 +558,9 @@ impl X86Frontend {
         Ok(true)
     }
 
+    // ----- decode cache ---------------------------------------------------
+
+    #[inline]
     fn fetch_decode(&mut self) -> SimResult<Inst> {
         let pc = self.rip;
         let slot = (pc as usize ^ (pc >> 12) as usize) & (DCACHE_SIZE - 1);
