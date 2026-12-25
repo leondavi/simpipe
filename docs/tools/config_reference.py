@@ -235,7 +235,7 @@ GPU: dict[str, tuple[str, str, str]] = {
     "kernel_launch_latency": ("int", "Fixed cycles paid by every kernel launch before the first WG starts.", "0 to 5000"),
     "host_threads": ("int", "Host threads that simulate CUs in parallel (0 = automatic). Results are identical for any value.", "0 to the host core count"),
     "exec_model": ("enum", "Execution model: `simt` (lockstep SGs with a reconvergence stack), `its` (independent thread scheduling: per-thread PCs with convergence barriers) or `mimd` (every thread an independent scalar context).", "`simt`, `its`, `mimd`"),
-    "its": ("table", "ITS settings: `yield_backedges` = backward branches the running lanes may take, with no lane arriving at a convergence barrier in between, before the waiting lanes are released (forward progress; default 2).", "`yield_backedges` 1 to 64"),
+    "its": ("table", "ITS settings: `yield_backedges` = backward branches of a loop that reads memory the running lanes may take with unchanged registers (a spin), with no lane arriving at a convergence barrier in between, before the waiting lanes are released (forward progress; default 2). A loop whose registers change yields after 32 times as many; loops that compute in registers never yield.", "`yield_backedges` 1 to 64"),
     "mimd": ("table", "MIMD settings: `cores_per_sm` (scalar cores per CU; 0 = ALU units x lanes), `threads_per_core` (0 = SIMT thread capacity / cores), `thread_policy` (`rr` or `gto`), `coalesce_window` (cycles; 0 = no merging of requests from different threads).", "see the GPU README"),
     "l1": ("cache", "Per-CU L1 data cache (write-through, no-write-allocate).", "see cache fields"),
     "l2": ("cache", "L2 shared by all CUs (write-back, write-validate).", "see cache fields"),

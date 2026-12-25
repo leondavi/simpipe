@@ -88,7 +88,7 @@ cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
 occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
@@ -224,7 +224,7 @@ cycles 2470  SG-insts 10928  IPC 4.424  SIMD eff 96.0%
 occupancy achieved 69.8% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 128/0  transactions 512/0  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 1
-L2 write-back at end: 1 lines in 122 cycles (not in the cycle count)
+L2 write-back at end: 1 lines in 98 cycles (not in the cycle count)
 barriers 144  arrival skew mean 68.8 max 462  SG wait 42573 cycles  release latency 0  fence drain 0
 issue slots: issued 55.3% scoreboard 14.2% memory 8.3% pipeline 4.5% mem_throttle 0.0% barrier 4.9% idle 11.0% drained 1.8%
 
@@ -310,7 +310,7 @@ cycles 2935  SG-insts 1990  IPC 0.678  SIMD eff 98.1%
 occupancy achieved 24.4% / theoretical 100.0% (limited by SGs, 8 WGs/CU)
 global ld/st 158/9  transactions 626/9  coalescing 98.8%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 1.3%  DRAM reads 625 writes 2
-L2 write-back at end: 2 lines in 122 cycles (not in the cycle count)
+L2 write-back at end: 2 lines in 98 cycles (not in the cycle count)
 issue slots: issued 8.5% scoreboard 9.2% memory 47.6% pipeline 2.2% mem_throttle 0.0% barrier 15.2% idle 7.4% drained 10.0%
 
 buffer 0 (u32[5000]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -405,7 +405,7 @@ cycles 423  SG-insts 120  IPC 0.284  SIMD eff 71.7%
 occupancy achieved 6.2% / theoretical 50.0% (limited by WGs, 8 WGs/CU)
 global ld/st 0/4  transactions 0/16  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 0 writes 16
-L2 write-back at end: 16 lines in 150 cycles (not in the cycle count)
+L2 write-back at end: 16 lines in 126 cycles (not in the cycle count)
 issue slots: issued 3.5% scoreboard 7.0% memory 14.1% pipeline 1.7% mem_throttle 0.0% barrier 0.0% idle 47.5% drained 26.2%
 
 buffer 0 (u32[128]): [40, 24, 40, 24, 40, 24, 40, 24, ...]
@@ -601,7 +601,7 @@ cycles 2031  SG-insts 1088  IPC 0.536  SIMD eff 100.0%
 occupancy achieved 12.4% / theoretical 25.0% (limited by WGs, 8 WGs/CU)
 global ld/st 128/32  transactions 2048/1024  coalescing 83.3%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 22.2%  DRAM reads 512 writes 512
-L2 write-back at end: 512 lines in 396 cycles (not in the cycle count)
+L2 write-back at end: 512 lines in 372 cycles (not in the cycle count)
 issue slots: issued 6.7% scoreboard 4.3% memory 68.3% pipeline 9.6% mem_throttle 0.0% barrier 0.0% idle 9.9% drained 1.3%
 
 buffer 0 (u32[2048]): [1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, ...]
@@ -638,7 +638,7 @@ simpipe gpu examples/gpu/matmul_matrix_unit.simt --grid 4,4 --block 32 \
 ```output
 operations: fp32 0  fp16 0  bf16 0  int8 0  matrix fp16 524288  matrix int8 0  (sfu 0)
 bytes: local 0  L1 65536  L2 73728  DRAM 32768
-roofline: matrix_fp16 302.4 GOP/s of 2867.2 peak (216.02 op/cycle of 2048); DRAM 18.9 GB/s of 89.6; intensity 16.000 op/B (ridge 32.00): memory bound, 21.1% of attainable
+roofline: matrix_fp16 305.5 GOP/s of 2867.2 peak (218.18 op/cycle of 2048); DRAM 19.1 GB/s of 89.6; intensity 16.000 op/B (ridge 32.00): memory bound, 21.3% of attainable
   pc  line instruction                            slots% SG-insts  lanes   scorebd    memory  pipeline  throttle   barrier sectors  bankc
   32    52 tmac.m16n16k16.f32.f16 {r16..r23}, {r~  69.1%       64   32.0         0      9912         0         0         0       0      0
   43    64 exit                                     8.3%       16   32.0         0      1184         0         0         0       0      0
@@ -701,7 +701,7 @@ occupancy achieved 87.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 1024/512  transactions 4096/2048  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 4096 writes 2048
 L2 slices 4  accesses per slice 1536..1536  port stalls 0  crossbar contention 13265
-L2 write-back at end: 2048 lines in 1164 cycles (not in the cycle count)
+L2 write-back at end: 2048 lines in 1140 cycles (not in the cycle count)
 issue slots: issued 35.8% scoreboard 9.1% memory 27.4% pipeline 14.2% mem_throttle 5.5% barrier 0.0% idle 6.1% drained 1.8%
 ```
 
@@ -798,25 +798,25 @@ simpipe gpu --plan overlap.toml
 ```
 
 ```output
-plan: 8 commands, 11604 cycles
+plan: 8 commands, 11612 cycles
   [  0] stream 0  upload   0x10000000 (16384 B)              0 .. 2838       (2838 cycles, 16384 bytes)
   [  1] stream 0  upload   0x10004100 (16384 B)           2838 .. 5714       (2876 cycles, 16384 bytes)
-  [  2] stream 0  launch   vector_add                     5714 .. 7328       (1614 cycles)
-  [  3] stream 0  download 0x10008200 (16384 B)           7328 .. 10166      (2838 cycles, 16384 bytes)
+  [  2] stream 0  launch   vector_add                     5714 .. 7336       (1622 cycles)
+  [  3] stream 0  download 0x10008200 (16384 B)           7336 .. 10174      (2838 cycles, 16384 bytes)
   [  4] stream 1  upload   0x1000c300 (16384 B)              0 .. 4276       (4276 cycles, 16384 bytes)
   [  5] stream 1  upload   0x10010400 (16384 B)           4276 .. 7152       (2876 cycles, 16384 bytes)
-  [  6] stream 1  launch   saxpy                          7152 .. 8731       (1579 cycles)
-  [  7] stream 1  download 0x10010400 (16384 B)           8731 .. 11604      (2873 cycles, 16384 bytes)
+  [  6] stream 1  launch   saxpy                          7152 .. 8739       (1587 cycles)
+  [  7] stream 1  download 0x10010400 (16384 B)           8739 .. 11612      (2873 cycles, 16384 bytes)
 host link: 4 uploads (65536 B), 2 downloads (32768 B)
-kernel vector_add: 1614 cycles, IPC 1.507, L2 hit 0.0%
-kernel saxpy: 1579 cycles, IPC 1.459, L2 hit 33.1%
+kernel vector_add: 1622 cycles, IPC 1.499, L2 hit 0.0%
+kernel saxpy: 1587 cycles, IPC 1.452, L2 hit 33.1%
 c (f32[4096]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 y (f32[4096]): [2.7674, 1.9382, 2.8727999, 2.1984, 1.2416, 1.7674, 2.4234, 1.5234001, ...]
 ```
 
-Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but `vadd` runs while stream 1 is still uploading, and `saxpy` while stream 0 downloads. `--json FILE` writes the whole result, with the statistics of every kernel. A buffer's `init` is its host data (`zero`, `iota`, `ones`, `rand` with an optional `seed`, a number, or a list); device buffers start at zero until an `upload`. Launch arguments are buffer names, integers or floats.
+Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but `vadd` runs while stream 1 is still uploading, and `saxpy` while stream 0 downloads. `--json FILE` writes the whole result, with the statistics of every kernel. A buffer's `init` is its host data (`zero`, `iota`, `ones`, `rand` with an optional `seed`, a number, or a list); device buffers start at zero until an `upload`. Launch arguments are buffer names, integers or floats. A launch the GPU can never run (a WG that does not fit on a CU, too few arguments, or a kernel that uses `grid.sync`: streams have no cooperative launch) is refused before the plan starts.
 
-How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most `ceil(WGs / CUs)` of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.
+How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most `ceil(WGs / CUs)` of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Once one of its WGs has finished while older kernels still hold CUs, those CUs are taken to be held for good, and the shares go over the CUs left: a younger kernel that has only one free CU for a long time fills it up to the occupancy limit. Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.
 
 From Python:
 

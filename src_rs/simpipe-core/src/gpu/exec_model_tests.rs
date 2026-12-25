@@ -215,11 +215,12 @@ fn its_loops_with_divergent_trip_counts_reconverge_at_the_exit() {
 }
 
 /// SG collectives after a loop with divergent trip counts (lane `l` runs
-/// `10 l` iterations): whatever the lanes did in the loop, `sgreduce` counts
-/// all 32 lanes and `shfl` reads lane 31's count, under every model. Under
-/// ITS the lanes that left the loop early are released by yields (the gaps
-/// between exits exceed `yield_backedges`); they used to run the collectives
-/// on their own and see a partial SG (7 lanes instead of 32).
+/// `100 l` iterations, each reading memory): whatever the lanes did in the
+/// loop, `sgreduce` counts all 32 lanes and `shfl` reads lane 31's count,
+/// under every model. Under ITS with a small `yield_backedges` the lanes
+/// that left the loop early are released by yields (the gaps between exits
+/// exceed `YIELD_DRIFT * yield_backedges` iterations); they used to run the
+/// collectives on their own and see a partial SG (7 lanes instead of 32).
 #[test]
 fn its_collectives_wait_for_lanes_released_by_yields() {
     let k = assemble(
@@ -227,12 +228,14 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
         .kernel its_yield
         ld.param r0, [0]
         mov r1, %laneid
-        mul.lo.u32 r2, r1, 10
+        mul.lo.u32 r2, r1, 100
         mov r3, 0
     LOOP:
         setp.ge.u32 p0, r3, r2
         @p0 bra DONE
+        ld.global.u32 r8, [r0]
         add r3, r3, 1
+        add r3, r3, r8
         bra LOOP
     DONE:
         sgreduce.add.u32 r4, 1
@@ -247,7 +250,7 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
         ",
     )
     .unwrap();
-    let want: Vec<u32> = (0..32).flat_map(|_| [32, 310, u32::MAX, 0]).collect();
+    let want: Vec<u32> = (0..32).flat_map(|_| [32, 3100, u32::MAX, 0]).collect();
     let mut runs = vec![];
     for (model, yb) in
         [(ExecModel::Simt, 2), (ExecModel::Mimd, 2), (ExecModel::Its, 1), (ExecModel::Its, 2), (ExecModel::Its, 64)]
@@ -261,6 +264,87 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
         runs.push(st.its_yields);
     }
     assert!(runs[2] > 0 && runs[3] > 0, "the ITS runs yield: {runs:?}");
+    assert_eq!(runs[4], 0, "gaps of 100 iterations stay below 64 x 32: {runs:?}");
+}
+
+/// Lane `l` runs `gap * l` iterations of a loop, then 40 straight-line
+/// instructions. Lanes leave the loop `gap` iterations apart, more than
+/// `yield_backedges` (2), yet nothing waits for the lanes waiting at the
+/// exit: a loop that computes in registers ends on its own, and one that
+/// reads memory changes its registers every iteration. ITS therefore issues
+/// exactly what SIMT issues and reconverges once, with no yield. (Counting
+/// every back edge without an arrival, the waiting lanes used to be
+/// released after two iterations and ran the 40 instructions one by one:
+/// 3.7x the SG instructions at gap 3.)
+#[test]
+fn its_loops_with_sparse_divergent_exits_issue_as_simt() {
+    for load in [false, true] {
+        let body = if load { "ld.global.u32 r7, [r0]\n add r5, r5, r7\n" } else { "" };
+        let src = format!(
+            ".kernel sparse
+            ld.param r0, [0]
+            ld.param r1, [1]
+            mov r2, %laneid
+            mul.lo.u32 r3, r2, r1
+            mov r4, 0
+            mov r5, 0
+        L:
+            setp.ge.u32 p0, r4, r3
+            @p0 bra D
+            {body}
+            add r5, r5, r4
+            add r4, r4, 1
+            bra L
+        D:
+            {}
+            mov r6, %tid.x
+            shl r6, r6, 2
+            add r6, r6, r0
+            st.global.u32 [r6], r5",
+            "add r5, r5, 3\n".repeat(40)
+        );
+        let k = assemble(&src).unwrap();
+        for gap in [3u32, 8, 20] {
+            let mut runs = vec![];
+            for model in [ExecModel::Simt, ExecModel::Its] {
+                let mut g = Gpu::new(cfg("edu-small", model)).unwrap();
+                let d = g.alloc(4 * 32);
+                let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32, gap]).unwrap();
+                let n = |l: u32| l * gap;
+                let want: Vec<u32> = (0..32).map(|l| n(l) * n(l).saturating_sub(1) / 2 + 120).collect();
+                assert_eq!(g.read_u32s(d, 32), want, "{model:?} gap {gap} load {load}");
+                runs.push(st);
+            }
+            let (simt, its) = (&runs[0], &runs[1]);
+            assert_eq!(its.its_yields, 0, "gap {gap} load {load}");
+            assert_eq!(its.warp_insts, simt.warp_insts, "gap {gap} load {load}");
+            assert_eq!(its.cycles, simt.cycles, "gap {gap} load {load}");
+        }
+    }
+}
+
+/// A spin lock whose spinning lanes also count their attempts: their
+/// registers change every iteration, so it is not detected as a spin, yet
+/// the waiting lock holder is still released (after `YIELD_DRIFT` times
+/// `yield_backedges` iterations) and every lane enters the critical section.
+#[test]
+fn its_spin_lock_counting_attempts_still_completes() {
+    let src = SPIN_LOCK.replace("LOCK:\n", "LOCK:\n    add r6, r6, 1\n");
+    assert_ne!(src, SPIN_LOCK);
+    let k = assemble(&src).unwrap();
+    let mut cycles = vec![];
+    for (counting, k) in [(false, assemble(SPIN_LOCK).unwrap()), (true, k)] {
+        let mut c = cfg("edu-small", ExecModel::Its);
+        c.max_cycles = 5_000_000;
+        let mut g = Gpu::new(c).unwrap();
+        let (lock, counter) = (g.alloc(4), g.alloc(4));
+        let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[lock as u32, counter as u32]).unwrap();
+        assert_eq!(g.read_u32s(counter, 1)[0], 32, "counting {counting}");
+        assert!(st.its_yields >= 31, "counting {counting}: yields {}", st.its_yields);
+        cycles.push(st.cycles);
+    }
+    // The detected spin passes the lock on sooner.
+    assert!(cycles[0] < cycles[1], "{cycles:?}");
 }
 
 /// Every thread loads `in[tid * stride]` and stores it to `out[tid]`.

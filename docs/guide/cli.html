@@ -160,12 +160,12 @@ simpipe run examples/riscv/build/kernels -- crc 2                <span class="c"
 <p>Each line shows the PC, how often it committed, the cycles it spent at the head of the ROB blocking retirement, how many of its loads and stores missed in the L1D, L2 and L3, how often it was a mispredicted branch, the mean latency of its loads, the nearest symbol and the disassembly, and in brackets the main reason for its stall cycles. Stripped binaries (such as the bundled benchmarks) show no symbol names.</p>
 <p><code>--profile-sort</code> picks the column to rank by. The loads that miss the most:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run examples/riscv/pointer_chase.s --profile 3 --profile-sort misses -q</code></pre></div>
-<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>ooo-medium: cycles=2380217 insts=100972 ipc=0.0424 kips=2946
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>ooo-medium: cycles=2374910 insts=100972 ipc=0.0425 kips=3627
 --- hottest PCs by misses (stall = head-of-window stall cycles, top cause in brackets)
           pc      count      stall L1D-miss  L2-miss  L3-miss  mispred  ld-lat  function                     instruction
-     0x10038      20000    2146741    19973    11998    11998        0   108.4  walk+0x0                     ld a0, 0(a0)  [DRAM 93%]
-     0x10018       8192     197330     8192        9        9        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
-     0x10028          1        284        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]</code></pre></div>
+     0x10038      20000    2139802    19980    19980    19980        0   108.0  walk+0x0                     ld a0, 0(a0)  [DRAM 100%]
+     0x10018       8192     199496     8189     8188     8188        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
+     0x10028          1        269        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]</code></pre></div>
 <p>The <a href="results.html#per-instruction-profile">per-instruction profile</a> section explains every column.</p>
 <h3 id="pipeline-logs-for-konata">Pipeline logs for Konata<a class="anchor" href="#pipeline-logs-for-konata" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h3>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run examples/riscv/dep_chain.s --kanata dep.kanata --pipeview 2000 -q</code></pre></div>
@@ -297,7 +297,7 @@ cycles 998  SG-insts 608  IPC 0.609  SIMD eff 100.0%
 occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
-L2 write-back at end: 128 lines in 246 cycles (not in the cycle count)
+L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]

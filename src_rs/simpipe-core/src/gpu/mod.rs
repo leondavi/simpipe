@@ -355,13 +355,10 @@ impl Gpu {
         cooperative: bool,
     ) -> SimResult<LaunchRun<'a>> {
         if !cooperative {
-            if let Some(ins) = k.instrs.iter().find(|i| i.op == isa::Opcode::GridSync) {
-                return Err(SimError::Config(format!(
-                    "kernel `{}` uses grid.sync (line {}): launch it cooperatively (Gpu::launch_cooperative, \
-                     `simpipe gpu --cooperative`, Device.launch(..., cooperative=True))",
-                    k.name, ins.line
-                )));
-            }
+            sm::needs_cooperative(
+                k,
+                "Gpu::launch_cooperative, `simpipe gpu --cooperative`, Device.launch(..., cooperative=True)",
+            )?;
         }
         let Gpu { cfg, mem, allocations, last_stats, warm, derived, .. } = self;
         let cfg: &'a GpuConfig = cfg;

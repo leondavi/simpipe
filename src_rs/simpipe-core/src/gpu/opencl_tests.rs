@@ -983,9 +983,11 @@ fn opencl_saturating_and_rounding_conversions() {
     let want: Vec<i32> = vec![255, -4, -3, -3, -4, -128, i32::MAX, 0, -32768, 65535, i32::MIN, 255, 7, 2];
     assert_eq!(got, want.iter().map(|&v| v as u32).collect::<Vec<_>>());
     // Integer-to-integer saturation arrives without its source signedness
-    // from clang's SPIR-V backend: rejected rather than guessed.
+    // from clang's SPIR-V backend; the prelude defines the plain forms (see
+    // `opencl_saturating_integer_conversions_are_exact`), and the forms with
+    // a rounding mode are rejected rather than guessed.
     let e = Kernel::from_opencl(
-        "__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat(in[0]); }",
+        "__kernel void k(__global char *o, __global const int *in) { o[0] = convert_char_sat_rte(in[0]); }",
         None,
     )
     .unwrap_err()
@@ -1020,8 +1022,8 @@ fn opencl_unsupported_builtins_and_instructions_are_named() {
     let cases = [
         (
             "__kernel void k(__global float *o, __global int *c) {
-                uint i = get_global_id(0); o[i] = select(o[i], o[i + 1], c[i]); }",
-            "`select` (OpenCL.std #187)",
+                uint i = get_global_id(0); o[i] = remainder(o[i], o[i + 1]); }",
+            "`remainder` (OpenCL.std #51)",
         ),
         ("__kernel void k(__global float4 *o) { o[0] = (float4)(length(o[1])); }", "`length` (OpenCL.std #106)"),
         ("__kernel void k(__global int4 *o) { o[0].x = any(o[1]); }", "OpAny"),
@@ -2364,5 +2366,423 @@ fn early_return_in_a_loop_then_barrier() {
         g.launch(&k, [1, 1, 1], [64, 1, 1], &[inp as u32, out as u32]).unwrap();
         let want: Vec<u32> = (0..64).map(|t| (t + 33) % 64).collect();
         assert_eq!(g.read_u32s(out, 64), want, "{model:?}");
+    }
+}
+
+/// Edge values and random words, for the integer built-in tests.
+fn int_inputs(n: usize, seed: u32) -> Vec<u32> {
+    let mut v = vec![0, 1, 2, 0x7f, 0x80, 0xff, 0x100, 0x7fff, 0x8000, 0xffff, 0x1_0000, 0x7fff_ffff, 0x8000_0000];
+    v.extend([0x8000_0001, 0xffff_ffff, 0xffff_fffe, 0xffff_ff80, 0xffff_ff7f, 0xffff_8000, 0xffff_7fff, 0x1234_5678]);
+    v.extend(rnd(n - v.len(), seed));
+    v
+}
+
+/// The C type of an integer test value, its width and signedness.
+const ITYPES: [(&str, u32, bool); 6] = [
+    ("char", 8, true),
+    ("uchar", 8, false),
+    ("short", 16, true),
+    ("ushort", 16, false),
+    ("int", 32, true),
+    ("uint", 32, false),
+];
+
+/// The value of the low `w` bits of `x`, sign- or zero-extended.
+fn ext(x: u32, w: u32, signed: bool) -> i64 {
+    let m = if w == 32 { u32::MAX } else { (1 << w) - 1 };
+    let v = x & m;
+    if signed && w < 32 && v >> (w - 1) == 1 {
+        v as i64 - (1i64 << w)
+    } else if signed && w == 32 {
+        v as i32 as i64
+    } else {
+        v as i64
+    }
+}
+
+fn range(w: u32, signed: bool) -> (i64, i64) {
+    if signed {
+        (-(1i64 << (w - 1)), (1i64 << (w - 1)) - 1)
+    } else {
+        (0, (1i64 << w) - 1)
+    }
+}
+
+/// `convert_D_sat(S)` between every pair of 8- to 32-bit integer types,
+/// scalar and in vectors, and from and to 64-bit values, against the exact
+/// clamped value. (clang's SPIR-V backend loses the source signedness of
+/// these conversions; they used to be rejected.)
+#[test]
+fn opencl_saturating_integer_conversions_are_exact() {
+    if !have_compiler() {
+        return;
+    }
+    let mut body = String::new();
+    let mut k = 0;
+    for (d, _, _) in ITYPES {
+        for (s, _, _) in ITYPES {
+            body.push_str(&format!("r[{k}] = (uint)convert_{d}_sat(({s})a);\n"));
+            k += 1;
+        }
+    }
+    // Vectors, and 64-bit sources and destinations.
+    body.push_str(&format!(
+        "char4 v = convert_char4_sat((int4)((int)a, ~(int)a, (int)b, (int)(a ^ b)));
+        r[{k}] = as_uint(v);
+        ushort2 u = convert_ushort2_sat((uint2)(a, b));
+        r[{}] = (uint)u.x | ((uint)u.y << 16);
+        long l = (long)(int)a * 3L;
+        r[{}] = (uint)convert_int_sat(l); r[{}] = convert_uint_sat(l);
+        r[{}] = (uint)(convert_long_sat(a) >> 1); r[{}] = (uint)(convert_ulong_sat((int)a) >> 1);\n",
+        k + 1,
+        k + 2,
+        k + 3,
+        k + 4,
+        k + 5
+    ));
+    let per = k + 6;
+    let src = format!(
+        "__kernel void k(__global uint *o, __global const uint *in) {{
+        uint i = get_global_id(0); uint a = in[2 * i], b = in[2 * i + 1];
+        __global uint *r = o + {per} * i;
+        {body} }}"
+    );
+    let inp = int_inputs(2 * 64, 5);
+    let n = inp.len() / 2;
+    let got = run1(&src, &inp, per * n, n as u32);
+    let sat = |v: i64, w: u32, s: bool| {
+        let (lo, hi) = range(w, s);
+        v.clamp(lo, hi)
+    };
+    for i in 0..n {
+        let (a, b) = (inp[2 * i], inp[2 * i + 1]);
+        let mut want = vec![];
+        for (_, dw, ds) in ITYPES {
+            for (_, sw, ss) in ITYPES {
+                // The result widened to uint as C does: from its own type.
+                want.push(sat(ext(a, sw, ss), dw, ds) as u32);
+            }
+        }
+        let c = |v: i64| sat(v, 8, true) as u8 as u32;
+        let sa = a as i32 as i64;
+        want.push(c(sa) | c(!sa) << 8 | c(b as i32 as i64) << 16 | c((a ^ b) as i32 as i64) << 24);
+        want.push(sat(a as i64, 16, false) as u32 | (sat(b as i64, 16, false) as u32) << 16);
+        let l = sa * 3;
+        want.push(l.clamp(i32::MIN as i64, i32::MAX as i64) as u32);
+        want.push(l.clamp(0, u32::MAX as i64) as u32);
+        want.push((a as i64 >> 1) as u32);
+        want.push(((sa.max(0) as u64) >> 1) as u32);
+        assert_eq!(&got[per * i..per * (i + 1)], &want[..], "a={a:#x} b={b:#x}");
+    }
+}
+
+/// `add_sat`, `sub_sat`, `hadd`, `rhadd`, `mad_sat` and `upsample` on every
+/// 8- to 32-bit integer type, against exact arithmetic. (They used to be
+/// rejected as unsupported built-ins.)
+#[test]
+fn opencl_saturating_and_halving_integer_builtins() {
+    if !have_compiler() {
+        return;
+    }
+    let mut body = String::new();
+    let mut k = 0;
+    for (t, _, _) in ITYPES {
+        for f in ["add_sat(x, y)", "sub_sat(x, y)", "hadd(x, y)", "rhadd(x, y)", "mad_sat(x, y, z)"] {
+            body.push_str(&format!("{{ {t} x = ({t})a, y = ({t})b, z = ({t})c; r[{k}] = (uint){f}; }}\n"));
+            k += 1;
+        }
+    }
+    body.push_str(&format!(
+        "r[{k}] = (uint)(int)upsample((char)a, (uchar)b); r[{}] = (uint)upsample((ushort)a, (ushort)b);
+        long u = upsample((int)a, b); r[{}] = (uint)u; r[{}] = (uint)(u >> 32);
+        r[{}] = (uint)(upsample(a, b) >> 16);\n",
+        k + 1,
+        k + 2,
+        k + 3,
+        k + 4
+    ));
+    let per = k + 5;
+    let src = format!(
+        "__kernel void k(__global uint *o, __global const uint *in) {{
+        uint i = get_global_id(0); uint a = in[3 * i], b = in[3 * i + 1], c = in[3 * i + 2];
+        __global uint *r = o + {per} * i;
+        {body} }}"
+    );
+    let mut inp = int_inputs(3 * 64, 9);
+    inp.extend(int_inputs(21, 1).iter().rev());
+    inp.truncate(inp.len() / 3 * 3);
+    let n = inp.len() / 3;
+    let got = run1(&src, &inp, per * n, n as u32);
+    for i in 0..n {
+        let (a, b, c) = (inp[3 * i], inp[3 * i + 1], inp[3 * i + 2]);
+        let mut want = vec![];
+        for (_, w, s) in ITYPES {
+            let (x, y, z) = (ext(a, w, s), ext(b, w, s), ext(c, w, s));
+            let (lo, hi) = range(w, s);
+            // As the result's type widened to uint.
+            let wrap = |v: i64| ext(v as u32, w, s) as u32;
+            want.push(wrap((x + y).clamp(lo, hi)));
+            want.push(wrap((x - y).clamp(lo, hi)));
+            want.push(wrap((x + y) >> 1));
+            want.push(wrap((x + y + 1) >> 1));
+            want.push(wrap((x as i128 * y as i128 + z as i128).clamp(lo as i128, hi as i128) as i64));
+        }
+        want.push(((a as u8 as i8 as i32) << 8 | b as u8 as i32) as i16 as i32 as u32);
+        want.push((a & 0xffff) << 16 | (b & 0xffff));
+        let u = ((a as i32 as i64) << 32) | b as i64;
+        want.push(u as u32);
+        want.push((u >> 32) as u32);
+        want.push(((((a as u64) << 32) | b as u64) >> 16) as u32);
+        assert_eq!(&got[per * i..per * (i + 1)], &want[..], "a={a:#x} b={b:#x} c={c:#x}");
+    }
+}
+
+/// `select` and `bitselect` on scalars and vectors; `isinf`, `isfinite`,
+/// `isnan`, `isnormal` and `signbit` (1 or 0 on scalars, -1 or 0 per
+/// component on vectors); `fdim`, `step`, `sign` and `ldexp`, bit-exact
+/// against the host. (They used to be rejected.)
+#[test]
+fn opencl_select_float_classification_and_float_builtins() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0);
+        uint a = in[2 * i], b = in[2 * i + 1];
+        float x = as_float(a), y = as_float(b);
+        int sa = (int)a, sb = (int)b;
+        __global uint *r = o + 20 * i;
+        r[0] = (uint)select(sa, sb, sa < sb);
+        r[1] = select(a, b, (uint)(a & 0x100));
+        r[2] = as_uint(select(x, y, (int)(b >> 31)));
+        int4 m = select((int4)(sa, sb, 1, 2), (int4)(sb, sa, 3, 4), (int4)(sa, sb, 0, -1));
+        r[3] = (uint)(m.x ^ (m.y * 3) ^ (m.z * 5) ^ (m.w * 7));
+        r[4] = bitselect(a, b, a ^ 0x0f0f0f0fu);
+        r[5] = as_uint(bitselect(x, y, as_float(0x807fffffu)));
+        r[6] = isinf(x) | isfinite(x) << 1 | isnan(x) << 2 | isnormal(x) << 3 | signbit(x) << 4;
+        int4 c = isinf((float4)(x, y, x, y)) & (int4)(1, 2, 4, 8);
+        int4 d = signbit((float4)(x, y, -x, -y)) & (int4)(1, 2, 4, 8);
+        r[7] = (uint)(c.x | c.y | c.z | c.w) | (uint)(d.x | d.y | d.z | d.w) << 4;
+        r[8] = as_uint(fdim(x, y));
+        r[9] = as_uint(step(x, y));
+        r[10] = as_uint(sign(x));
+        r[11] = as_uint(ldexp(x, sb % 300));
+        r[12] = as_uint(ldexp(y, -(int)(a & 255)));
+        float4 l = ldexp((float4)(x, y, x, y), (int4)(1, -1, 127, -149));
+        r[13] = as_uint(l.x); r[14] = as_uint(l.y); r[15] = as_uint(l.z); r[16] = as_uint(l.w);
+        r[17] = as_uint(sign((float4)(y, x, y, x)).x);
+        r[18] = as_uint(fdim((float2)(x, y), (float2)(y, x)).y);
+        r[19] = as_uint(step(0.5f, x));
+    }";
+    let fl: Vec<f32> = vec![
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        1.5,
+        -2.5,
+        3e9,
+        -3e9,
+        1e30,
+        -1e30,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        -f32::NAN,
+        f32::MIN_POSITIVE,
+        -f32::MIN_POSITIVE,
+        1e-40,
+        -1e-40,
+        f32::MAX,
+        -f32::MAX,
+        1e-45,
+        0.1,
+        7.25,
+    ];
+    let mut inp: Vec<u32> = vec![];
+    for (j, x) in fl.iter().enumerate() {
+        inp.push(x.to_bits());
+        inp.push(fl[(j * 7 + 3) % fl.len()].to_bits());
+    }
+    inp.extend(int_inputs(2 * 40, 3).into_iter().take(2 * 40));
+    let n = inp.len() / 2;
+    let got = run1(src, &inp, 20 * n, n as u32);
+    // NaN results compare as NaN, whatever their payload.
+    let same = |g: u32, w: f32| if w.is_nan() { f32::from_bits(g).is_nan() } else { g == w.to_bits() };
+    let fdim = |x: f32, y: f32| {
+        if x.is_nan() || y.is_nan() {
+            f32::NAN
+        } else if x > y {
+            x - y
+        } else {
+            0.0
+        }
+    };
+    let step = |e: f32, x: f32| if x < e { 0.0f32 } else { 1.0 };
+    let sign = |x: f32| {
+        if x.is_nan() {
+            0.0
+        } else if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            x
+        }
+    };
+    let ldexp = |x: f32, k: i32| (x as f64 * 2f64.powi(k)) as f32;
+    for i in 0..n {
+        let (a, b) = (inp[2 * i], inp[2 * i + 1]);
+        let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+        let (sa, sb) = (a as i32, b as i32);
+        let msb = |v: i32| v < 0;
+        let m = [if msb(sa) { sb } else { sa }, if msb(sb) { sa } else { sb }, 1, if msb(-1) { 4 } else { 2 }];
+        let class = |x: f32| {
+            x.is_infinite() as u32
+                | (x.is_finite() as u32) << 1
+                | (x.is_nan() as u32) << 2
+                | (x.is_normal() as u32) << 3
+                | (x.is_sign_negative() as u32) << 4
+        };
+        let inf = (x.is_infinite() as u32) | (y.is_infinite() as u32) << 1 | (x.is_infinite() as u32) << 2;
+        let inf = inf | (y.is_infinite() as u32) << 3;
+        let sg = |v: f32| v.is_sign_negative() as u32;
+        let sgn = sg(x) | sg(y) << 1 | sg(-x) << 2 | sg(-y) << 3;
+        let r = &got[20 * i..20 * i + 20];
+        let ctx = format!("x={x:e} ({a:#x}) y={y:e} ({b:#x})");
+        assert_eq!(r[0], if sa < sb { sb } else { sa } as u32, "{ctx}");
+        assert_eq!(r[1], if a & 0x100 != 0 { b } else { a }, "{ctx}");
+        assert_eq!(r[2], if b >> 31 != 0 { b } else { a }, "{ctx}");
+        assert_eq!(r[3], (m[0] ^ m[1].wrapping_mul(3) ^ (m[2] * 5) ^ (m[3] * 7)) as u32, "{ctx}");
+        let c = a ^ 0x0f0f_0f0f;
+        assert_eq!(r[4], (a & !c) | (b & c), "{ctx}");
+        assert_eq!(r[5], (a & !0x807f_ffff) | (b & 0x807f_ffff), "{ctx}");
+        assert_eq!(r[6], class(x), "{ctx}");
+        assert_eq!(r[7], inf | sgn << 4, "{ctx}");
+        assert!(same(r[8], fdim(x, y)), "fdim {ctx}: {:#x}", r[8]);
+        assert!(same(r[9], step(x, y)), "step {ctx}: {:#x}", r[9]);
+        assert!(same(r[10], sign(x)), "sign {ctx}: {:#x}", r[10]);
+        assert!(same(r[11], ldexp(x, sb % 300)), "ldexp {ctx} k={}: {:#x}", sb % 300, r[11]);
+        assert!(same(r[12], ldexp(y, -((a & 255) as i32))), "ldexp {ctx}: {:#x}", r[12]);
+        for (j, k) in [1, -1, 127, -149].into_iter().enumerate() {
+            let v = if j % 2 == 0 { x } else { y };
+            assert!(same(r[13 + j], ldexp(v, k)), "ldexp {ctx} k={k}: {:#x}", r[13 + j]);
+        }
+        assert!(same(r[17], sign(y)), "{ctx}");
+        assert!(same(r[18], fdim(y, x)), "{ctx}");
+        assert!(same(r[19], step(0.5, x)), "{ctx}");
+    }
+}
+
+/// `get_work_dim`: the highest dimension with more than one work-item (it
+/// used to be rejected as "SPIR-V BuiltIn 30").
+#[test]
+fn opencl_work_dim() {
+    if !have_compiler() {
+        return;
+    }
+    let k = cl(
+        "__kernel void k(__global uint *o) {
+        size_t l = (get_global_id(2) * get_global_size(1) + get_global_id(1)) * get_global_size(0) + get_global_id(0);
+        o[l] = get_work_dim() * 100000 + (uint)l + get_global_offset(0); }",
+        None,
+    );
+    for (grid, block, dim) in [([2, 1, 1], [8, 1, 1], 1), ([2, 3, 1], [4, 2, 1], 2), ([1, 2, 2], [2, 1, 3], 3)] {
+        let mut g = dev();
+        let n: u32 = grid.iter().zip(&block).map(|(g, b)| g * b).product();
+        let o = g.alloc(4 * n as u64);
+        g.launch(&k, grid, block, &[o as u32]).unwrap();
+        let want: Vec<u32> = (0..n).map(|l| dim * 100000 + l).collect();
+        assert_eq!(g.read_u32s(o, n as usize), want, "grid {grid:?} block {block:?}");
+    }
+}
+
+/// clang turns a `switch` that picks constants into a lookup in a
+/// program-scope constant array; loads from it select among its values.
+/// (Such kernels used to be rejected.)
+#[test]
+fn opencl_switch_lookup_tables() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0); uint a = in[i];
+        uint r; switch (a & 7) { case 0: r = 11; break; case 1: r = 22; break; case 2: r = 33; break;
+            case 5: r = 55; break; default: r = 77; }
+        float f; switch ((a >> 3) & 3) { case 0: f = 0.5f; break; case 1: f = -1.25f; break; case 2: f = 3.0f; break;
+            default: f = 1e10f; }
+        uchar c; switch ((a >> 5) & 7) { case 0: c = 200; break; case 1: c = 3; break; case 2: c = 7; break;
+            case 3: c = 90; break; case 4: c = 1; break; default: c = 255; }
+        o[3 * i] = r; o[3 * i + 1] = as_uint(f); o[3 * i + 2] = c; }";
+    let simt = opencl::to_simt(src, None).unwrap();
+    assert!(!simt.contains("ld.global.u32 r") || simt.matches("ld.global").count() == 1, "{simt}");
+    let inp: Vec<u32> = (0..256).collect();
+    let got = run1(src, &inp, 3 * 256, 256);
+    for (i, &a) in inp.iter().enumerate() {
+        let r = match a & 7 {
+            0 => 11,
+            1 => 22,
+            2 => 33,
+            5 => 55,
+            _ => 77,
+        };
+        let f: f32 = match (a >> 3) & 3 {
+            0 => 0.5,
+            1 => -1.25,
+            2 => 3.0,
+            _ => 1e10,
+        };
+        let c = match (a >> 5) & 7 {
+            0 => 200,
+            1 => 3,
+            2 => 7,
+            3 => 90,
+            4 => 1,
+            _ => 255,
+        };
+        assert_eq!(&got[3 * i..3 * i + 3], &[r, f.to_bits(), c], "a={a}");
+    }
+}
+
+/// `long` sums, differences and negations of `int` and `uint` values cast
+/// to 64 bits are exact, also where the result needs 33 bits; they used to
+/// be computed in 32 bits.
+#[test]
+fn opencl_64_bit_sums_of_extended_values_are_exact() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        uint i = get_global_id(0); uint a = in[2 * i], b = in[2 * i + 1];
+        int sa = (int)a, sb = (int)b;
+        __global uint *r = o + 9 * i;
+        r[0] = (uint)(((long)sa + (long)sb) >> 32);
+        r[1] = (uint)(((long)sa - (long)sb) >> 32);
+        r[2] = (uint)(((long)sa + (long)b) >> 32);
+        r[3] = (uint)(((long)sa + 1) >> 31);
+        r[4] = (uint)((-(long)sa) >> 31);
+        r[5] = (uint)(((long)sa - 7) >> 32);
+        r[6] = (uint)((long)sa + (long)sb > 0L);
+        r[7] = (uint)((long)sa + 1 > (long)sa);
+        r[8] = (uint)(((long)sa - (long)b) >> 33); }";
+    let inp = int_inputs(2 * 64, 13);
+    let n = inp.len() / 2;
+    let got = run1(src, &inp, 9 * n, n as u32);
+    for i in 0..n {
+        let (a, b) = (inp[2 * i], inp[2 * i + 1]);
+        let (sa, sb) = (a as i32 as i64, b as i32 as i64);
+        let want = [
+            ((sa + sb) >> 32) as u32,
+            ((sa - sb) >> 32) as u32,
+            ((sa + b as i64) >> 32) as u32,
+            ((sa + 1) >> 31) as u32,
+            ((-sa) >> 31) as u32,
+            ((sa - 7) >> 32) as u32,
+            (sa + sb > 0) as u32,
+            1,
+            ((sa - b as i64) >> 33) as u32,
+        ];
+        assert_eq!(&got[9 * i..9 * i + 9], &want, "a={a:#x} b={b:#x}");
     }
 }
