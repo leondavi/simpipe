@@ -27,6 +27,15 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# Any error stops the build with its line and the call stack.
+trap {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage
+    Write-Host "Call stack:"
+    Write-Host $_.ScriptStackTrace
+    exit 1
+}
+
 # The WiX Toolset release the installer is built and tested with.
 $WixVersion = "6.0.2"
 
@@ -58,7 +67,9 @@ if (-not (Test-Path (Join-Path $Stage "simpipe.exe"))) {
     $zipArgs = @{}
     if ($Target) { $zipArgs.Target = $Target }
     if ($NoBuild) { $zipArgs.NoBuild = $true }
+    $global:LASTEXITCODE = 0
     & (Join-Path $PSScriptRoot "build-zip.ps1") @zipArgs
+    if ($LASTEXITCODE -ne 0) { throw "build-zip.ps1 failed with exit code $LASTEXITCODE" }
     Set-Location $Root
 }
 foreach ($f in "simpipe.exe", "simpipe-ui.exe", "simpipe.ico", "LICENSE.txt", "THIRD-PARTY-LICENSES.txt") {

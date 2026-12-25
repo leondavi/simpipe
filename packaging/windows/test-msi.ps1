@@ -17,6 +17,15 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+# Any error stops the test with its line and the call stack.
+trap {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host $_.InvocationInfo.PositionMessage
+    Write-Host "Call stack:"
+    Write-Host $_.ScriptStackTrace
+    exit 1
+}
+
 $Msi = (Resolve-Path $Msi).Path
 if ($UpgradeMsi) { $UpgradeMsi = (Resolve-Path $UpgradeMsi).Path }
 $Logs = Join-Path ([IO.Path]::GetTempPath()) "simpipe-msi-logs"
@@ -47,8 +56,11 @@ function Get-PathEntries([string]$Scope) {
 }
 
 # The Windows Installer API, late bound (works in Windows PowerShell 5.1 and 7).
+# Returning a collection from a function unrolls it (an empty one becomes
+# $null), so the StringList of RelatedProducts is fetched without Invoke-Com.
 $Installer = New-Object -ComObject WindowsInstaller.Installer
 function Invoke-Com($Object, [string]$Name, [string]$Kind, [object[]]$Arguments) {
+    if ($null -eq $Object) { throw "Windows Installer API: $Name called on nothing" }
     return $Object.GetType().InvokeMember($Name, $Kind, $null, $Object, $Arguments)
 }
 
@@ -57,6 +69,7 @@ function Get-MsiProperty([string]$Path, [string]$Property) {
     $view = Invoke-Com $db "OpenView" "InvokeMethod" @("SELECT Value FROM Property WHERE Property = '$Property'")
     Invoke-Com $view "Execute" "InvokeMethod" $null | Out-Null
     $record = Invoke-Com $view "Fetch" "InvokeMethod" $null
+    if ($null -eq $record) { Fail "$Path has no property $Property" }
     $value = Invoke-Com $record "StringData" "GetProperty" @(1)
     Invoke-Com $view "Close" "InvokeMethod" $null | Out-Null
     return $value
@@ -65,8 +78,9 @@ function Get-MsiProperty([string]$Path, [string]$Property) {
 # The installed products of this UpgradeCode, as Add/Remove Programs lists
 # them, with their registration details.
 function Get-ArpEntries {
-    $list = Invoke-Com $Installer "RelatedProducts" "GetProperty" @($UpgradeCode)
-    $count = Invoke-Com $list "Count" "GetProperty" $null
+    $list = $Installer.GetType().InvokeMember("RelatedProducts", "GetProperty", $null, $Installer, @($UpgradeCode))
+    if ($null -eq $list) { Fail "the Windows Installer API returned no product list" }
+    $count = [int](Invoke-Com $list "Count" "GetProperty" $null)
     $codes = @(for ($i = 0; $i -lt $count; $i++) { Invoke-Com $list "Item" "GetProperty" @($i) })
     return @(foreach ($code in $codes) {
         $info = @{ ProductCode = $code }
@@ -92,7 +106,7 @@ function Test-Installed {
     }
     Ok "files in $Dir"
 
-    $entries = Get-PathEntries $Scope
+    $entries = @(Get-PathEntries $Scope)
     $count = @($entries | Where-Object { $_ -eq $Dir }).Count
     if ($count -ne 1) { Fail "$Dir is $count times on the $Scope PATH: $($entries -join ';')" }
     Ok "$Dir is on the $Scope PATH"
@@ -109,7 +123,7 @@ function Test-Installed {
     if (-not $Desktop -and (Test-Path $desktopLnk)) { Fail "an unrequested desktop shortcut $desktopLnk" }
     Ok "desktop shortcut: $Desktop"
 
-    $arp = Get-ArpEntries
+    $arp = @(Get-ArpEntries)
     if ($arp.Count -ne 1) { Fail "$($arp.Count) simpipe products are installed" }
     $e = $arp[0]
     if ($e.ProductName -ne "simpipe") { Fail "the product name is $($e.ProductName)" }
@@ -125,7 +139,7 @@ function Test-Installed {
     # from another folder: the bundled benchmarks are found next to it.
     $saved = $env:Path
     try {
-        $env:Path = ((Get-PathEntries "Machine") + (Get-PathEntries "User")) -join ";"
+        $env:Path = (@(Get-PathEntries "Machine") + @(Get-PathEntries "User")) -join ";"
         $cmd = Get-Command simpipe -ErrorAction SilentlyContinue
         if (-not $cmd) { Fail "simpipe is not found on PATH" }
         if ((Split-Path $cmd.Source) -ne $Dir) { Fail "PATH finds $($cmd.Source)" }
@@ -145,12 +159,12 @@ function Test-Removed {
     param([string]$Dir, [string]$Scope)
     $Dir = $Dir.TrimEnd("\")
     if (Test-Path $Dir) { Fail "$Dir is still there: $((Get-ChildItem -Recurse $Dir | Select-Object -First 10) -join ', ')" }
-    if ((Get-PathEntries $Scope) -contains $Dir) { Fail "$Dir is still on the $Scope PATH" }
+    if (@(Get-PathEntries $Scope) -contains $Dir) { Fail "$Dir is still on the $Scope PATH" }
     foreach ($folder in "Programs", "CommonPrograms", "Desktop", "CommonDesktopDirectory") {
         $lnk = Join-Path ([Environment]::GetFolderPath($folder)) "simpipe.lnk"
         if (Test-Path $lnk) { Fail "$lnk is still there" }
     }
-    if ((Get-ArpEntries).Count -ne 0) { Fail "simpipe is still in Add/Remove Programs" }
+    if (@(Get-ArpEntries).Count -ne 0) { Fail "simpipe is still in Add/Remove Programs" }
     $root = if ($Scope -eq "Machine") { "HKLM:" } else { "HKCU:" }
     if (Test-Path "$root\Software\simpipe") { Fail "$root\Software\simpipe is still there" }
     Ok "nothing left of $Dir"
@@ -158,7 +172,7 @@ function Test-Removed {
 
 $UpgradeCode = Get-MsiProperty $Msi "UpgradeCode"
 $version = Get-MsiProperty $Msi "ProductVersion"
-if ((Get-ArpEntries).Count -ne 0) { Fail "simpipe is already installed here; uninstall it first" }
+if (@(Get-ArpEntries).Count -ne 0) { Fail "simpipe is already installed here; uninstall it first" }
 $userDir = Join-Path $env:LOCALAPPDATA "Programs\simpipe"
 
 Write-Host "== per-user install with the defaults ($version)"
@@ -177,7 +191,7 @@ if ($UpgradeMsi) {
     Test-Installed -Dir $custom -Scope "User" -Version $newVersion -Desktop $true
 
     Write-Host "== an older installer is refused"
-    Invoke-Msiexec @("/i", "`"$Msi`"") -Expect @(1603) | Out-Null
+    Invoke-Msiexec @("/i", "`"$Msi`"") -Expect @(1603, 1638) | Out-Null
     Test-Installed -Dir $custom -Scope "User" -Version $newVersion -Desktop $true
 
     Invoke-Msiexec @("/x", "`"$UpgradeMsi`"") | Out-Null
@@ -189,7 +203,7 @@ if ($PerMachine) {
     Write-Host "== per-machine install (ALLUSERS=1)"
     Invoke-Msiexec @("/i", "`"$Msi`"", "ALLUSERS=1") | Out-Null
     Test-Installed -Dir $machineDir -Scope "Machine" -Version $version -Desktop $false
-    if ((Get-PathEntries "User") -contains $machineDir) { Fail "the per-machine install changed the user PATH" }
+    if (@(Get-PathEntries "User") -contains $machineDir) { Fail "the per-machine install changed the user PATH" }
     Invoke-Msiexec @("/x", "`"$Msi`"") | Out-Null
     Test-Removed -Dir $machineDir -Scope "Machine"
 }

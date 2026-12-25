@@ -30,6 +30,14 @@
     $ProgressPreference = "SilentlyContinue"   # much faster downloads in PowerShell 5.1
     Set-StrictMode -Version Latest
 
+    # On an error, say where it happened before stopping.
+    trap {
+        Write-Host "simpipe install failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host $_.InvocationInfo.PositionMessage
+        Write-Host $_.ScriptStackTrace
+        break
+    }
+
     $Repo = "leondavi/simpipe"
     $Base = if ($env:SIMPIPE_DOWNLOAD_BASE) { $env:SIMPIPE_DOWNLOAD_BASE.TrimEnd("/") } else { "https://github.com/$Repo/releases/download" }
     $OnWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or (Get-Variable IsWindows -ValueOnly -ErrorAction SilentlyContinue)

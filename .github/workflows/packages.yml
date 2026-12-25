@@ -137,8 +137,9 @@ jobs:
       - name: Test the .msi
         shell: powershell
         run: |
-          $msi = (Get-Item dist/*.msi).FullName
+          $msi = @(Get-Item dist/*.msi)[0].FullName
           ./packaging/windows/test-msi.ps1 -Msi $msi -UpgradeMsi "$env:RUNNER_TEMP/upgrade/simpipe-upgrade.msi" -PerMachine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test the installer script against the zip and the .msi
         shell: pwsh
         run: |
@@ -169,7 +170,7 @@ jobs:
           if (Test-Path (Join-Path $env:LOCALAPPDATA "simpipe\simpipe.exe")) { throw "a zip install was made next to the .msi one" }
           & (Join-Path $dir "simpipe.exe") run coremark -q
           if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
-          $p = Start-Process msiexec.exe -ArgumentList "/x", "`"$((Get-Item dist/*.msi).FullName)`"", "/qn" -Wait -PassThru
+          $p = Start-Process msiexec.exe -ArgumentList "/x", "`"$(@(Get-Item dist/*.msi)[0].FullName)`"", "/qn" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "uninstall failed: $($p.ExitCode)" }
           if (Test-Path $dir) { throw "$dir is still there after the uninstall" }
           Stop-Process -Id $server.Id
