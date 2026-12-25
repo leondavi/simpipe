@@ -127,7 +127,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "sim.strict_memory": ("bool", "Stop with an error at a load or store to a page the program never mapped (outside its ELF segments, stack, heap and mmaps), such as a null or wild pointer. Off: such loads read zero and stores create the page.", "`true`, `false`"),
     "sim.max_guest_mem_mb": ("int", "Stop with an error when the memory a program has written exceeds this many MiB, per hardware thread, instead of exhausting the host (0 = no limit). The files it writes share the limit (writes beyond it fail with ENOSPC).", "512 to 65536"),
     "sim.sample_interval": ("int", "Time-series sample interval in cycles (0 = off).", "0, 1000 to 100000"),
-    "sim.max_samples": ("int", "Most time-series samples kept (0 = no limit). When the series reaches it, adjacent samples merge in pairs and the interval doubles, so a long run keeps covering the whole run in a bounded series that equals the one a run with the coarser interval records. The current interval is the spacing of the last two samples.", "0, 2 or more (default 65536)"),
+    "sim.max_samples": ("int", "Most time-series samples kept (0 = no limit). When the series reaches it, adjacent samples merge in pairs and the interval doubles, so a long run keeps covering the whole run in a bounded series that equals the one a run with the coarser interval records. The current interval is the spacing of the last two samples. An odd value merges like the even number below it.", "0, or 2 to 1048576 (default 65536)"),
     "sim.profile": ("bool", "Per-PC cycle attribution profile (hot spots).", "`true`, `false`"),
     "sim.echo_stdout": ("bool", "Echo program output while simulating.", "`true`, `false`"),
     "sim.deadlock_cycles": ("int", "Abort if nothing commits for this many cycles (deadlock guard).", "10^5 to 10^7"),
@@ -156,7 +156,7 @@ CPU: dict[str, tuple[str, str, str]] = {
 
 CACHE: dict[str, tuple[str, str, str]] = {
     "name": ("string", "Name used in reports (`l1i`, `l1d`, `l2`, `l3`).", "any"),
-    "size_kb": ("int", "Capacity in KiB.", "8 to 65536"),
+    "size_kb": ("int", "Capacity in KiB (at most 1 GiB and 16,777,216 lines).", "8 to 65536"),
     "assoc": ("int", "Ways per set.", "1 to 32"),
     "line_bytes": ("int", "Line size in bytes.", "32 to 128"),
     "hit_latency": ("int", "Tag and data access latency in cycles.", "1 to 60"),
@@ -187,7 +187,7 @@ DRAM: dict[str, tuple[str, str, str]] = {
     "t_cwl": ("int", "Write latency (CWL / WL): write data starts this long after its column command (read data after `t_cas`). Added in 0.1.5; default DDR4-3200 CWL 16 tCK.", "8 to 50"),
     "t_wr": ("int", "Write recovery (tWR): a row is precharged no earlier than this long after the end of its last write's data. Added in 0.1.5; default 15 ns.", "24 to 96"),
     "t_rtp": ("int", "Read to precharge (tRTP): a row is precharged no earlier than this long after its last read column. Added in 0.1.5; default 7.5 ns.", "6 to 24"),
-    "t_refi": ("int", "Refresh interval: every channel is refreshed (all banks) this often; 0 disables refresh. DDR4: 7.8 us.", "0, 3000 to 25000"),
+    "t_refi": ("int", "Refresh interval: every channel is refreshed (all banks) this often; 0 disables refresh. DDR4: 7.8 us. It must exceed a refresh plus the longest row cycle (`t_rfc + t_rcd + max(t_ras, max(t_ccd, burst) + max(t_rtp, t_cwl + burst + t_wr)) + t_rp`).", "0, 3000 to 25000"),
     "t_rfc": ("int", "Refresh cycle time: the banks of a channel are unavailable this long per refresh. DDR4 8 Gb: 350 ns.", "200 to 1100"),
     "banks": ("int", "Banks per channel.", "8 to 32"),
     "bank_groups": ("int", "Bank groups per channel; must divide `banks`. Consecutive `interleave_bytes` chunks of a channel rotate through the groups. 1 = no bank groups (the `_l` keys are not used).", "1, 4, 8"),

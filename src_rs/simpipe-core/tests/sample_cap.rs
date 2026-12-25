@@ -137,6 +137,10 @@ fn the_default_cap_and_validation() {
     assert!(bad.validate().unwrap_err().to_string().contains("sim.max_samples"));
     bad.sim.max_samples = 2;
     bad.validate().unwrap();
+    bad.sim.max_samples = config::MAX_SAMPLES;
+    bad.validate().unwrap();
+    bad.sim.max_samples = config::MAX_SAMPLES + 1;
+    assert!(bad.validate().unwrap_err().to_string().contains("sim.max_samples must be <= 1048576"));
     let mut set = config::preset("ooo-small").unwrap();
     set.set("sim.max_samples", "128").unwrap();
     assert_eq!(set.sim.max_samples, 128);

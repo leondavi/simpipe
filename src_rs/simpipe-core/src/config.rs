@@ -999,9 +999,16 @@ impl SimConfig {
             ("ooo.fetch_buffer", o.fetch_buffer),
             ("inorder.fetch_queue", self.inorder.fetch_queue),
             ("inorder.store_buffer", self.inorder.store_buffer),
+            ("ooo.int_phys_regs", o.int_phys_regs),
+            ("ooo.fp_phys_regs", o.fp_phys_regs),
+            ("ooo.vec_phys_regs", o.vec_phys_regs),
         ] {
             need(v <= MAX_QUEUE, format!("{k} must be <= {MAX_QUEUE} (got {v})"));
         }
+        need(
+            self.sim.max_samples <= MAX_SAMPLES,
+            format!("sim.max_samples must be <= {MAX_SAMPLES} (got {})", self.sim.max_samples),
+        );
         need(o.fetch_buffer >= o.fetch_width, "ooo.fetch_buffer must be >= ooo.fetch_width".into());
         need(o.rob_size >= o.rename_width.max(1), "ooo.rob_size must be >= ooo.rename_width".into());
         need(
@@ -1112,8 +1119,27 @@ impl SimConfig {
         if let Some(c) = &m.l3 {
             check_cache("mem.l3", c, &mut errs);
         }
-        check_dram("mem.dram", &m.dram, &mut errs);
-        check_dram_clock("mem.dram", &m.dram, "freq_ghz", self.freq_ghz, &mut errs);
+        // Each core has its own L1s and L2; the L3 is shared.
+        let private: u64 = [Some(&m.l1i), Some(&m.l1d), m.l2.as_ref()].into_iter().flatten().map(cache_lines).sum();
+        let lines = private.saturating_mul(self.cores as u64) + m.l3.as_ref().map_or(0, cache_lines);
+        if lines > MAX_TOTAL_CACHE_LINES {
+            errs.push(format!(
+                "the caches of all {} cores hold {lines} lines together (size_kb x 1024 / line_bytes, the L1s and \
+                 L2 once per core); at most {MAX_TOTAL_CACHE_LINES} (4 GiB of 64-byte lines)",
+                self.cores
+            ));
+        }
+        // The largest transfer the DRAM serves: a line of any cache level
+        // (or of an attached GPU, which shares the DRAM).
+        let gpu_line = self.gpu.gpu_config().ok().flatten().map_or(0, |g| g.l1.line_bytes.max(g.l2.line_bytes));
+        let line = [Some(&m.l1i), Some(&m.l1d), m.l2.as_ref(), m.l3.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|c| c.line_bytes)
+            .fold(gpu_line, u32::max)
+            .min(MAX_LINE_BYTES); // (a longer line has its own error)
+        check_dram("mem.dram", &m.dram, line, &mut errs);
+        check_dram_clock("mem.dram", &m.dram, line, "freq_ghz", self.freq_ghz, &mut errs);
         crate::mem::coherence::check(self, &mut errs);
         crate::energy::check("energy", &self.energy, &crate::energy::cpu_params(self), &mut errs);
         let v = &self.vector;
@@ -1164,8 +1190,33 @@ impl SimConfig {
     }
 }
 
-/// Largest queue, buffer or window size accepted (entries).
+/// Largest queue, buffer, window or register file accepted (entries).
 const MAX_QUEUE: u32 = 1 << 16;
+/// Largest `sim.max_samples` other than 0 (no limit).
+pub const MAX_SAMPLES: u64 = 1 << 20;
+/// Largest cache (`size_kb`): 1 GiB.
+pub const MAX_CACHE_KB: u32 = 1 << 20;
+/// Most lines in one cache (each costs host memory): 1 GiB of 64-byte lines.
+pub const MAX_CACHE_LINES: u64 = 1 << 24;
+/// Most lines in all the caches of a machine together.
+pub const MAX_TOTAL_CACHE_LINES: u64 = 1 << 26;
+/// Largest associativity of a cache.
+pub const MAX_CACHE_WAYS: u32 = 1 << 16;
+/// Largest MSHR count and port count of a cache (1 << 20 stands for
+/// "never limits" in latency studies).
+pub const MAX_CACHE_MSHRS: u32 = 1 << 20;
+/// Longest cache line (bytes).
+pub const MAX_LINE_BYTES: u32 = 4096;
+/// Most DRAM channels, and banks per channel.
+pub const MAX_DRAM_CHANNELS: u32 = 64;
+pub const MAX_DRAM_BANKS: u32 = 1024;
+/// Most units in one functional-unit pool.
+pub const MAX_FU_COUNT: u32 = 1024;
+
+/// Lines of a cache (`size_kb x 1024 / line_bytes`).
+pub fn cache_lines(c: &CacheConfig) -> u64 {
+    c.size_kb as u64 * 1024 / c.line_bytes.max(1) as u64
+}
 
 /// Simultaneous multithreading of the out-of-order core: the thread count,
 /// and a share of at least one entry of every partitioned structure.
@@ -1212,8 +1263,8 @@ fn check_fus(path: &str, fus: &[FuPool], errs: &mut Vec<String>) {
         errs.push(format!("{path} must define at least one functional-unit pool"));
     }
     for (k, p) in fus.iter().enumerate() {
-        if p.count == 0 {
-            errs.push(format!("{path}.{k}.count ({}) must be >= 1", p.name));
+        if p.count == 0 || p.count > MAX_FU_COUNT {
+            errs.push(format!("{path}.{k}.count ({}) must be in 1..={MAX_FU_COUNT} (got {})", p.name, p.count));
         }
         if p.ops.is_empty() {
             errs.push(format!("{path}.{k}.ops ({}) must list at least one op class", p.name));
@@ -1246,6 +1297,25 @@ pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
     if c.ports == 0 {
         errs.push(format!("{path}.ports must be >= 1"));
     }
+    // The tag array is allocated up front.
+    if c.size_kb > MAX_CACHE_KB {
+        errs.push(format!("{path}.size_kb must be <= {MAX_CACHE_KB} (1 GiB; got {})", c.size_kb));
+    } else if c.line_bytes > 0 && cache_lines(c) > MAX_CACHE_LINES {
+        errs.push(format!(
+            "{path} holds {} lines (size_kb x 1024 / line_bytes); at most {MAX_CACHE_LINES} (1 GiB of 64-byte lines)",
+            cache_lines(c)
+        ));
+    }
+    if c.line_bytes > MAX_LINE_BYTES {
+        errs.push(format!("{path}.line_bytes must be <= {MAX_LINE_BYTES} (got {})", c.line_bytes));
+    }
+    for (k, v, max) in
+        [("assoc", c.assoc, MAX_CACHE_WAYS), ("mshrs", c.mshrs, MAX_CACHE_MSHRS), ("ports", c.ports, MAX_CACHE_MSHRS)]
+    {
+        if v > max {
+            errs.push(format!("{path}.{k} must be <= {max} (got {v})"));
+        }
+    }
     if crate::mem::replacement::find(c.replacement.name()).is_none() {
         errs.push(format!(
             "{path}.replacement: unknown policy `{}` (valid: {})",
@@ -1263,11 +1333,37 @@ pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
     }
 }
 
-/// Validate the DRAM model (shared with the GPU configuration).
-pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
+/// The longest time one access can keep a bank busy between two refreshes,
+/// in the units of `d`'s timings: the refresh itself (tRFC), the activate
+/// (tRCD), the column slot (`max(t_ccd, burst)`) and the wait before the
+/// precharge (tRTP after a read, CWL + burst + tWR after a write), or tRAS
+/// if that is longer, and the precharge (tRP). `burst` is the transfer
+/// time of `access_bytes`. The controller places every row cycle inside one
+/// refresh interval, so `t_refi` must exceed this. Returns the cycle and
+/// the burst.
+pub fn dram_row_cycle(d: &DramConfig, access_bytes: u32) -> (u64, u64) {
+    let burst = (access_bytes.max(1) as f64 / d.bytes_per_cycle.max(0.01)).ceil() as u64;
+    let col = (d.t_ccd as u64).max(burst);
+    let pre = (d.t_rtp as u64).max(d.t_cwl as u64 + burst + d.t_wr as u64);
+    (d.t_rfc as u64 + d.t_rcd as u64 + (d.t_ras as u64).max(col + pre) + d.t_rp as u64, burst)
+}
+
+/// Validate the DRAM model (shared with the GPU configuration);
+/// `access_bytes` is the largest transfer it serves (a cache line).
+pub fn check_dram(path: &str, d: &DramConfig, access_bytes: u32, errs: &mut Vec<String>) {
     for (k, v) in [("channels", d.channels), ("banks", d.banks), ("t_ccd", d.t_ccd), ("write_queue", d.write_queue)] {
         if v == 0 {
             errs.push(format!("{path}.{k} must be >= 1"));
+        }
+    }
+    // Per-channel and per-bank state is allocated up front.
+    for (k, v, max) in [
+        ("channels", d.channels, MAX_DRAM_CHANNELS),
+        ("banks", d.banks, MAX_DRAM_BANKS),
+        ("write_queue", d.write_queue, MAX_QUEUE),
+    ] {
+        if v > max {
+            errs.push(format!("{path}.{k} must be <= {max} (got {v})"));
         }
     }
     if !(d.bytes_per_cycle.is_finite() && d.bytes_per_cycle >= 1.0) {
@@ -1279,12 +1375,16 @@ pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
     if d.row_bytes < d.interleave_bytes.max(64) || !d.row_bytes.is_power_of_two() {
         errs.push(format!("{path}.row_bytes must be a power of two >= interleave_bytes (got {})", d.row_bytes));
     }
-    let row_cycle = d.t_rfc as u64 + d.t_ras as u64 + d.t_rp as u64 + d.t_rcd as u64;
-    if d.t_refi != 0 && (d.t_refi as u64) <= row_cycle {
-        errs.push(format!(
-            "{path}.t_refi must be 0 (no refresh) or > t_rfc + t_ras + t_rp + t_rcd = {row_cycle} (got {})",
-            d.t_refi
-        ));
+    if d.t_refi != 0 && d.bytes_per_cycle.is_finite() && d.bytes_per_cycle >= 1.0 {
+        let (row_cycle, burst) = dram_row_cycle(d, access_bytes);
+        if (d.t_refi as u64) <= row_cycle {
+            errs.push(format!(
+                "{path}.t_refi must be 0 (no refresh) or longer than a refresh plus the longest row cycle, t_rfc + \
+                 t_rcd + max(t_ras, max(t_ccd, burst) + max(t_rtp, t_cwl + burst + t_wr)) + t_rp = {row_cycle} \
+                 (burst = {burst} cycles for a {access_bytes}-byte line; got {}): lower the timings or raise t_refi",
+                d.t_refi
+            ));
+        }
     }
     if !crate::mem::DRAM_PRESET_NAMES.contains(&d.preset.as_str()) {
         errs.push(format!(
@@ -1315,7 +1415,14 @@ pub fn check_dram(path: &str, d: &DramConfig, errs: &mut Vec<String>) {
 
 /// Validate the DRAM data rate at the core clock `core_ghz` (the root key
 /// `clock_key`): the bus must move at least 1/16 byte per core cycle.
-pub fn check_dram_clock(path: &str, d: &DramConfig, clock_key: &str, core_ghz: f64, errs: &mut Vec<String>) {
+pub fn check_dram_clock(
+    path: &str,
+    d: &DramConfig,
+    access_bytes: u32,
+    clock_key: &str,
+    core_ghz: f64,
+    errs: &mut Vec<String>,
+) {
     if !(core_ghz > 0.0 && core_ghz.is_finite()) || d.clock_ghz <= 0.0 {
         return;
     }
@@ -1330,11 +1437,12 @@ pub fn check_dram_clock(path: &str, d: &DramConfig, clock_key: &str, core_ghz: f
     // checked in DRAM clocks (at a very low core clock): check them again on
     // the values the controller will use.
     let c = d.at_clock(core_ghz);
-    let row = c.t_rfc as u64 + c.t_ras as u64 + c.t_rp as u64 + c.t_rcd as u64;
-    if c.t_refi != 0 && (c.t_refi as u64) <= row {
+    let (row, _) = dram_row_cycle(&c, access_bytes);
+    // (Reported once: in DRAM cycles by `check_dram` if it fails there.)
+    if c.t_refi != 0 && (c.t_refi as u64) <= row && (d.t_refi as u64) > dram_row_cycle(d, access_bytes).0 {
         errs.push(format!(
-            "{path}: at {clock_key} = {core_ghz} the refresh interval is {} core cycles, not more than t_rfc + t_ras + \
-             t_rp + t_rcd = {row} core cycles after rounding up; raise {clock_key} or {path}.t_refi",
+            "{path}: at {clock_key} = {core_ghz} the refresh interval is {} core cycles, not more than a refresh \
+             plus the longest row cycle ({row} core cycles) after rounding up; raise {clock_key} or {path}.t_refi",
             c.t_refi
         ));
     }

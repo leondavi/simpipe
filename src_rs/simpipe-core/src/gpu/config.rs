@@ -427,6 +427,11 @@ fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramC
 }
 
 /// Names of the built-in presets.
+/// Largest register file of a CU (32-bit registers).
+pub const MAX_REGS_PER_CU: u32 = 1 << 20;
+/// Largest local memory of a CU (bytes).
+pub const MAX_LOCAL_MEM_PER_CU: u32 = 16 << 20;
+
 pub const PRESETS: [&str; 4] = ["edu-tiny", "edu-small", "research-medium", "research-large"];
 
 /// Built-in configurations. They are *like* contemporary GPUs, not models
@@ -567,6 +572,15 @@ impl GpuConfig {
         if self.shared_banks > 1024 {
             return e("at most 1024 shared_banks");
         }
+        if self.regs_per_sm > MAX_REGS_PER_CU {
+            return e(&format!("regs_per_sm must be at most {MAX_REGS_PER_CU} (got {})", self.regs_per_sm));
+        }
+        if self.shared_mem_per_sm > MAX_LOCAL_MEM_PER_CU {
+            return e(&format!(
+                "shared_mem_per_sm (local memory per CU) must be at most {MAX_LOCAL_MEM_PER_CU} bytes (16 MiB; got {})",
+                self.shared_mem_per_sm
+            ));
+        }
         if !self.l1.line_bytes.is_power_of_two() || self.l1.line_bytes < self.sector_bytes {
             return e("l1.line_bytes must be a power of two >= sector_bytes");
         }
@@ -580,6 +594,17 @@ impl GpuConfig {
             if c.inclusion != crate::mem::Inclusion::NonInclusive {
                 errs.push(format!("gpu: {k}.inclusion must be non_inclusive (the GPU L1s are write-through)"));
             }
+        }
+        // Every CU has its own L1.
+        let lines = crate::config::cache_lines(&self.l1)
+            .saturating_mul(self.num_sms as u64)
+            .saturating_add(crate::config::cache_lines(&self.l2));
+        if lines > crate::config::MAX_TOTAL_CACHE_LINES {
+            errs.push(format!(
+                "gpu: the L1s of {} CUs and the L2 hold {lines} lines together; at most {} (4 GiB of 64-byte lines)",
+                self.num_sms,
+                crate::config::MAX_TOTAL_CACHE_LINES
+            ));
         }
         crate::energy::check("gpu: energy", &self.energy, &crate::energy::gpu_params(self), &mut errs);
         if !errs.is_empty() {
@@ -629,8 +654,9 @@ impl GpuConfig {
             return e(&format!("clock_ghz must be > 0 (got {})", self.clock_ghz));
         }
         let mut errs = Vec::new();
-        crate::config::check_dram("dram", &self.dram, &mut errs);
-        crate::config::check_dram_clock("dram", &self.dram, "clock_ghz", self.clock_ghz, &mut errs);
+        let line = self.l1.line_bytes.max(self.l2.line_bytes).max(self.sector_bytes);
+        crate::config::check_dram("dram", &self.dram, line, &mut errs);
+        crate::config::check_dram_clock("dram", &self.dram, line, "clock_ghz", self.clock_ghz, &mut errs);
         if !errs.is_empty() {
             return e(&errs.join("; "));
         }
