@@ -32,6 +32,8 @@ pub const ACCENT_2: C = C::from_rgb(0x3D, 0xD6, 0xC6);
 pub const SUCCESS: C = C::from_rgb(0x4A, 0xDE, 0x9A);
 pub const SUCCESS_FILL: C = C::from_rgb(0x18, 0x79, 0x4E);
 pub const WARN: C = C::from_rgb(0xF7, 0xC0, 0x4A);
+/// Fill of the reset button: orange, so it stands out next to Run and Step.
+pub const RESET_FILL: C = C::from_rgb(0xC2, 0x4E, 0x0C);
 pub const ERROR: C = C::from_rgb(0xFF, 0x7A, 0x7A);
 /// Fill for destructive actions.
 #[allow(dead_code)]
@@ -254,7 +256,7 @@ mod tests {
                 assert!(contrast(c, bg) >= 4.5);
             }
         }
-        for fill in [ACCENT_FILL, SUCCESS_FILL, ERROR_FILL] {
+        for fill in [ACCENT_FILL, SUCCESS_FILL, ERROR_FILL, RESET_FILL] {
             assert!(contrast(ON_FILL, fill) >= 4.5);
         }
         for s in [STAGE[0], STAGE[1], STAGE[3], STAGE_LONG] {

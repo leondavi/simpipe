@@ -92,6 +92,9 @@ pub struct PipelineView {
     matched: usize,
     /// Hardware threads present in the current snapshot.
     tids: Vec<u32>,
+    /// Width of the step readout's slot: it only grows during a run, so the
+    /// controls after it keep still.
+    readout_w: f32,
 }
 
 impl Default for PipelineView {
@@ -115,6 +118,7 @@ impl Default for PipelineView {
             dimmed: Vec::new(),
             matched: 0,
             tids: Vec::new(),
+            readout_w: 0.0,
         }
     }
 }
@@ -460,20 +464,37 @@ impl PipelineView {
         };
         row(ui, &mut |ui: &mut egui::Ui| {
             lead(ui);
-            if self.filter.is_active() {
-                ui.label(theme::caption(&format!(
-                    "{} of {} micro-ops match",
-                    widgets::fmt_sep(self.matched as u64),
-                    widgets::fmt_sep(n as u64)
-                )));
+            // Fixed-width slots: the counts and the step readout change at
+            // every step, and the controls after them must not move.
+            let (text, template) = if self.filter.is_active() {
+                (
+                    format!(
+                        "{} of {} micro-ops match",
+                        widgets::fmt_sep(self.matched as u64),
+                        widgets::fmt_sep(n as u64)
+                    ),
+                    "8,888,888 of 8,888,888 micro-ops match",
+                )
             } else {
-                ui.label(theme::caption(&format!("{} micro-ops", widgets::fmt_sep(n as u64))));
-            }
+                (format!("{} micro-ops", widgets::fmt_sep(n as u64)), "8,888,888 micro-ops")
+            };
+            fixed_slot(ui, caption_width(ui, template).max(caption_width(ui, &text)), |ui| {
+                ui.label(theme::caption(&text));
+            });
             ui.add_space(8.0);
-            if let Some(c) = &self.change {
-                step_readout(ui, c);
-                ui.add_space(4.0);
+            let template = step_readout_width(ui, None);
+            match &self.change {
+                Some(c) => {
+                    self.readout_w = self.readout_w.max(template).max(step_readout_width(ui, Some(c)));
+                    step_readout(ui, c, self.readout_w);
+                }
+                None => {
+                    // No step yet (or a new run): reserve the slot.
+                    self.readout_w = template;
+                    ui.allocate_exact_size(vec2(template, 26.0), Sense::hover());
+                }
             }
+            ui.add_space(4.0);
             let follow_kind = if self.follow { Kind::Primary } else { Kind::Secondary };
             if widgets::button(ui, Some(Icon::Play), "Follow", follow_kind)
                 .on_hover_text("Keep the newest instructions in view")
@@ -1126,7 +1147,58 @@ fn label_job(r: &PipeRecord, fs: f32, max_w: f32) -> LayoutJob {
 }
 
 /// "Cycle N -> M" readout after a single step.
-fn step_readout(ui: &mut egui::Ui, c: &StepChange) {
+/// Width of a caption label showing `text`.
+fn caption_width(ui: &egui::Ui, text: &str) -> f32 {
+    egui::WidgetText::from(theme::caption(text))
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+        .size()
+        .x
+}
+
+/// Lays `add` out left to right in a slot exactly `w` wide.
+fn fixed_slot(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(vec2(w, h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.set_min_size(vec2(w, h));
+        add(ui);
+    });
+}
+
+/// The step readout's parts: "Cycle", the two cycles and the retired note.
+fn step_readout_texts(c: Option<&StepChange>) -> (String, String, String) {
+    match c {
+        Some(c) => (
+            widgets::fmt_sep(c.from_cycle),
+            widgets::fmt_sep(c.to_cycle),
+            match c.committed {
+                0 => "nothing retired".into(),
+                n => format!("{} retired", widgets::fmt_sep(n)),
+            },
+        ),
+        // The slot reserved for the readout: seven-digit cycles and a
+        // four-digit retire count (longer values widen it once).
+        None => ("8,888,888".into(), "8,888,888".into(), "8,888 retired".into()),
+    }
+}
+
+/// Width of the step readout for `c`, or of its reserved slot.
+fn step_readout_width(ui: &egui::Ui, c: Option<&StepChange>) -> f32 {
+    let (from, to, tail) = step_readout_texts(c);
+    let p = ui.painter();
+    let w = |t: String, f: FontId| p.layout_no_wrap(t, f, theme::TEXT).size().x;
+    12.0 + w("Cycle".into(), FontId::new(12.0, theme::semibold()))
+        + 6.0
+        + w(from, FontId::monospace(12.0))
+        + 22.0
+        + w(to, FontId::monospace(12.0))
+        + 14.0
+        + w(tail, FontId::proportional(12.0))
+        + 12.0
+}
+
+/// The step readout at its own width, in a slot `width` wide so the
+/// toolbar keeps still.
+fn step_readout(ui: &mut egui::Ui, c: &StepChange, width: f32) {
     let age = c.at.elapsed().as_secs_f32();
     let fresh = ui.ctx().animate_bool_with_time(ui.scope_id().with("step_fresh"), age < 0.6, 0.4);
     if age < 0.7 {
@@ -1137,20 +1209,12 @@ fn step_readout(ui: &mut egui::Ui, c: &StepChange) {
     let a = ui.painter().layout_no_wrap("Cycle".into(), font.clone(), theme::TEXT_2);
     let b = ui.painter().layout_no_wrap(widgets::fmt_sep(c.from_cycle), mono.clone(), theme::TEXT_2);
     let d = ui.painter().layout_no_wrap(widgets::fmt_sep(c.to_cycle), mono, theme::TEXT);
-    let tail = match (c.to_cycle - c.from_cycle, c.committed) {
-        (_, 0) => "nothing retired".into(),
-        (_, 1) => "1 instruction retired".into(),
-        (_, n) => format!("{} instructions retired", widgets::fmt_sep(n)),
-    };
+    let (_, _, tail) = step_readout_texts(Some(c));
     let t = ui.painter().layout_no_wrap(tail.clone(), FontId::proportional(12.0), theme::TEXT_3);
-    let w = 12.0
-        + a.size().x
-        + 6.0
-        + b.size().x
-        + 22.0
-        + d.size().x
-        + if tail.is_empty() { 12.0 } else { 14.0 + t.size().x + 12.0 };
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+    let natural = step_readout_width(ui, Some(c));
+    let (slot, _) = ui.allocate_exact_size(vec2(width.max(natural), 26.0), Sense::hover());
+    let r = Rect::from_min_size(slot.min, vec2(natural, 26.0));
+    let resp = ui.interact(r, ui.scope_id().with("step_readout"), Sense::hover());
     let p = ui.painter();
     let fill = theme::mix(theme::RAISED, theme::ACCENT, 0.08 + 0.14 * fresh);
     p.rect(
@@ -1180,8 +1244,8 @@ fn step_readout(ui: &mut egui::Ui, c: &StepChange) {
         p.galley(pos2(x, cy - t.size().y / 2.0), t, theme::TEXT_3);
     }
     resp.on_hover_text(
-        "What the last step did. The diagram records micro-ops as they complete; those that completed in this \
-         step glow briefly.",
+        "What the last step did: the cycles it covered and the instructions it retired. The diagram records \
+         micro-ops as they complete; those that completed in this step glow briefly.",
     );
 }
 
@@ -1276,6 +1340,32 @@ mod tests {
 
     fn rec(stages: [u64; 6]) -> PipeRecord {
         PipeRecord { stages, class: "int_alu".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn toolbar_slots_fit_every_realistic_value() {
+        // The micro-op count and the step readout sit in fixed slots so the
+        // controls after them do not move as the numbers change.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let slot = step_readout_width(ui, None);
+            for (from, to, committed) in
+                [(0, 1, 0), (1_346, 1_347, 0), (9_999, 10_000, 1), (8_888_887, 9_999_999, 8_888), (5, 100_005, 1_234)]
+            {
+                let c =
+                    StepChange { from_cycle: from, to_cycle: to, committed, ids: HashSet::new(), at: Instant::now() };
+                let w = step_readout_width(ui, Some(&c));
+                assert!(w <= slot, "{from} -> {to}, {committed} retired: {w} > slot {slot}");
+            }
+            let plain = caption_width(ui, "8,888,888 micro-ops");
+            for n in [0u64, 7, 306, 99_999, 9_999_999] {
+                let w = caption_width(ui, &format!("{} micro-ops", widgets::fmt_sep(n)));
+                assert!(w <= plain, "{n} micro-ops: {w} > {plain}");
+            }
+            let matched = caption_width(ui, "8,888,888 of 8,888,888 micro-ops match");
+            let w = caption_width(ui, "9,999,999 of 9,999,999 micro-ops match");
+            assert!(w <= matched + 0.5, "{w} > {matched}");
+        });
     }
 
     #[test]
