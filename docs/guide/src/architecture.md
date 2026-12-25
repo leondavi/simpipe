@@ -48,6 +48,7 @@ Four design rules shape the code. Keep them in mind when you change it: most of 
 | `pipeview.rs` | Per-instruction stage timelines and Kanata export |
 | `par.rs` | Host-parallel helpers whose results do not depend on the thread count |
 | `examples.rs` | Finds the bundled examples so programs can be run by name |
+| `hostpath.rs` | Host file paths across Windows, macOS and Linux: canonical paths without Windows' `\\?\` prefix, Windows' reserved names and forbidden characters (used by `--out-dir`), extensions in any case |
 
 Build the API documentation of the crate with `python3 docs/tools/build_api.py` (see the [API reference](api.html)).
 
