@@ -29,6 +29,14 @@ pub struct Gem5CsvTrace {
     empty: Vec<u8>,
 }
 
+/// A parse error of trace file `path`, with the file named.
+fn in_file(e: SimError, path: &str) -> SimError {
+    match e {
+        SimError::Load(m) => SimError::Load(format!("{path}: {m}")),
+        e => e,
+    }
+}
+
 impl Gem5CsvTrace {
     /// Parse a trace (one CSV file's text). Reversed traces (newest first,
     /// as dumped by some gem5 scripts) are detected and reordered.
@@ -48,9 +56,15 @@ impl Gem5CsvTrace {
         for (n, l) in lines.enumerate() {
             let f: Vec<&str> = l.split(',').map(|s| s.trim()).collect();
             let get = |c: usize| -> SimResult<u64> {
-                f.get(c)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .ok_or_else(|| SimError::Load(format!("trace row {}: bad field {c}", n + 2)))
+                let v = f.get(c).copied().unwrap_or_default();
+                v.parse::<u64>().map_err(|_| {
+                    let what = if v.is_empty() { "is missing".to_string() } else { format!("is `{v}`") };
+                    SimError::Load(format!(
+                        "trace row {}: column `{}` {what}; it must be a decimal number",
+                        n + 2,
+                        header.get(c).map(String::as_str).unwrap_or("?")
+                    ))
+                })
             };
             rows.push(TraceRow {
                 pc: get(c_pc)?,
@@ -73,8 +87,9 @@ impl Gem5CsvTrace {
     pub fn from_path(path: &str, prefix: &str) -> SimResult<Self> {
         let p = std::path::Path::new(path);
         if p.is_file() {
-            let text = std::fs::read_to_string(p).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
-            return Self::from_csv(&text);
+            let text = crate::hostpath::read_input_string(p, crate::hostpath::MAX_PROGRAM_BYTES)
+                .map_err(|e| SimError::Load(format!("{path}: {e}")))?;
+            return Self::from_csv(&text).map_err(|e| in_file(e, path));
         }
         let rows = Self::threads_in_dir(path, prefix)?.into_iter().flat_map(|t| t.rows).collect();
         Ok(Gem5CsvTrace { rows, pos: 0, mem: GuestMemory::new(), empty: Vec::new() })
@@ -99,8 +114,9 @@ impl Gem5CsvTrace {
         files.sort();
         let mut threads: Vec<(u64, Self)> = Vec::new();
         for ((tid, _), f) in files {
-            let text = std::fs::read_to_string(&f).map_err(|e| SimError::Load(format!("{}: {e}", f.display())))?;
-            let part = Self::from_csv(&text)?.rows;
+            let text = crate::hostpath::read_input_string(&f, crate::hostpath::MAX_PROGRAM_BYTES)
+                .map_err(|e| SimError::Load(format!("{}: {e}", f.display())))?;
+            let part = Self::from_csv(&text).map_err(|e| in_file(e, &f.display().to_string()))?.rows;
             match threads.last_mut() {
                 Some((t, trace)) if *t == tid => trace.rows.extend(part),
                 _ => {
@@ -225,6 +241,21 @@ impl Frontend for Gem5CsvTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_rows_name_the_column_and_the_file() {
+        let e = Gem5CsvTrace::from_csv("pc,m_inst\n4096,zzz\n").err().unwrap().to_string();
+        assert!(e.contains("trace row 2: column `m_inst` is `zzz`; it must be a decimal number"), "{e}");
+        let e = Gem5CsvTrace::from_csv("pc,m_inst\n4096\n").err().unwrap().to_string();
+        assert!(e.contains("column `m_inst` is missing"), "{e}");
+        let dir = std::env::temp_dir().join(format!("simpipe-trace-msg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.csv");
+        std::fs::write(&f, "pc,m_inst\n0x10,19\n").unwrap();
+        let e = Gem5CsvTrace::from_path(&f.to_string_lossy(), "").err().unwrap().to_string();
+        assert!(e.contains("t.csv: trace row 2: column `pc` is `0x10`"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
     #[test]
     fn parses_legacy_trace() {
         let csv = "tick_rec,pc,dpc,pc_req_,dpc_req,m_inst,inst_grp,cname,br_taken\n\

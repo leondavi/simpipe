@@ -13,7 +13,7 @@ Paste this into your `.bib` file:
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.6},
+  version   = {0.1.7},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }
@@ -23,7 +23,7 @@ Paste this into your `.bib` file:
 
 For reference lists in APA style:
 
-<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.6) [Computer software]. https://github.com/leondavi/simpipe</p>
+<p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.7) [Computer software]. https://github.com/leondavi/simpipe</p>
 
 ## CITATION.cff
 
@@ -41,8 +41,8 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.6
-date-released: 2026-12-25
+version: 0.1.7
+date-released: 2026-12-26
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"
 url: "https://leondavi.github.io/simpipe"
@@ -80,13 +80,15 @@ simpipe is free software, released under the [GNU General Public License v3.0 or
 
 ## Third-party software
 
-The bundled benchmarks are open-source programs by other authors, under their own licenses. Their sources are unmodified; the glue that adapts them to simpipe lives separately in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
+The bundled benchmarks are open-source programs by other authors, under their own licenses. The CoreMark, Dhrystone and Embench sources are unmodified; the Benchmarks Game and MachSuite programs keep their upstream kernels with an input size, a self-check and a region of interest added, as their READMEs describe. The glue that adapts them to simpipe lives in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
 
 | Program | Source | License |
 |---|---|---|
 | CoreMark | [EEMBC](https://github.com/eembc/coremark) | Apache-2.0 with EEMBC acceptable-use terms |
 | Dhrystone 2.1 | via [riscv-tests](https://github.com/riscv-software-src/riscv-tests) | BSD-3-Clause |
 | Embench-IoT | [embench-iot](https://github.com/embench/embench-iot) | GPL-3.0-or-later |
+| The Computer Language Benchmarks Game (6 C programs) | [benchmarksgame](https://salsa.debian.org/benchmarksgame-team/benchmarksgame) | BSD-3-Clause |
+| MachSuite (5 kernels) | [MachSuite](https://github.com/breagen/MachSuite) | BSD-3-Clause |
 
 Simulated performance numbers are for research and teaching. They are not official CoreMark scores.
 

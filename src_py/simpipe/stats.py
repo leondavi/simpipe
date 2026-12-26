@@ -76,7 +76,41 @@ class _EnergyMixin:
         return part / total
 
 
-class Stats(_EnergyMixin, Record):
+class _ComponentsMixin:
+    """Custom units and Python hardware components (``simpipe.hw``)."""
+
+    @property
+    def custom_units(self) -> List[Record]:
+        """The custom units' activity (CPU: per core and unit; GPU: per
+        unit, summed over the CUs); empty without custom units."""
+        return list(self.get("custom_units") or [])  # type: ignore[attr-defined]
+
+    @property
+    def python_components(self) -> Dict[str, Record]:
+        """Host-side figures of the Python components, by unit name:
+        ``calls``, ``total_ns``, ``p50_ns``, ``p99_ns``, ``max_ns``,
+        ``share_of_host_time``, ``crc32`` (of every output written),
+        ``escapes``, ``determinism_checks``, ``determinism_mismatches``,
+        ``rss_growth_bytes`` and ``warnings``. Host dependent: leave it out
+        when comparing runs."""
+        return dict(self.get("python_components") or {})  # type: ignore[attr-defined]
+
+    def components_table(self) -> str:
+        """A short text table of :attr:`python_components` (empty string
+        without Python components)."""
+        rows = self.python_components
+        if not rows:
+            return ""
+        lines = [f"{'component':<16} {'calls':>10} {'p50 us':>9} {'p99 us':>9} {'host %':>7}  warnings"]
+        for name, r in sorted(rows.items()):
+            lines.append(
+                f"{name:<16} {r.get('calls', 0):>10} {r.get('p50_ns', 0) / 1e3:>9.2f} {r.get('p99_ns', 0) / 1e3:>9.2f} "
+                f"{100 * r.get('share_of_host_time', 0.0):>6.1f}%  {len(r.get('warnings') or [])}"
+            )
+        return "\n".join(lines)
+
+
+class Stats(_ComponentsMixin, _EnergyMixin, Record):
     """Results of a CPU simulation.
 
     Common fields: ``cycles``, ``insts``, ``ipc``, ``cores`` (per-core
@@ -375,7 +409,7 @@ class Cores(Record):
         return [t for t in pool if t["state"] == state]
 
 
-class GpuStats(_EnergyMixin, Record):
+class GpuStats(_ComponentsMixin, _EnergyMixin, Record):
     """Results of a GPU kernel launch.
 
     Common fields: ``cycles``, ``thread_insts``, ``ipc`` (issue IPC),

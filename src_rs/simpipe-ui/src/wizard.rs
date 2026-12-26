@@ -34,7 +34,11 @@ pub enum ImportKind {
     X86Object,
     Asm,
     Trace,
+    Checkpoint,
     Simt,
+    OpenCl,
+    Spirv,
+    Plan,
     Unknown,
 }
 
@@ -45,7 +49,11 @@ impl ImportKind {
             ImportKind::X86Object => "x86-64 relocatable object",
             ImportKind::Asm => "RISC-V assembly",
             ImportKind::Trace => "gem5 CSV trace",
+            ImportKind::Checkpoint => "Checkpoint",
             ImportKind::Simt => "SIMT GPU kernel",
+            ImportKind::OpenCl => "OpenCL C GPU kernel",
+            ImportKind::Spirv => "SPIR-V GPU kernel",
+            ImportKind::Plan => "GPU launch plan",
             ImportKind::Unknown => "Unrecognized file",
         }
     }
@@ -54,12 +62,46 @@ impl ImportKind {
             ImportKind::Elf | ImportKind::X86Object => Icon::Cpu,
             ImportKind::Asm => Icon::Code,
             ImportKind::Trace => Icon::Wave,
-            ImportKind::Simt => Icon::Gpu,
+            ImportKind::Checkpoint => Icon::Cpu,
+            ImportKind::Simt | ImportKind::OpenCl | ImportKind::Spirv | ImportKind::Plan => Icon::Gpu,
             ImportKind::Unknown => Icon::File,
         }
     }
     pub fn is_gpu(self) -> bool {
-        self == ImportKind::Simt
+        matches!(self, ImportKind::Simt | ImportKind::OpenCl | ImportKind::Spirv | ImportKind::Plan)
+    }
+
+    /// The kind as the saved program metadata names it.
+    pub fn key(self) -> &'static str {
+        match self {
+            ImportKind::Elf => "elf",
+            ImportKind::X86Object => "x86-object",
+            ImportKind::Asm => "riscv-asm",
+            ImportKind::Trace => "gem5-trace",
+            ImportKind::Checkpoint => "checkpoint",
+            ImportKind::Simt => "simt",
+            ImportKind::OpenCl => "opencl",
+            ImportKind::Spirv => "spirv",
+            ImportKind::Plan => "plan",
+            ImportKind::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_key(k: &str) -> ImportKind {
+        [
+            ImportKind::Elf,
+            ImportKind::X86Object,
+            ImportKind::Asm,
+            ImportKind::Trace,
+            ImportKind::Checkpoint,
+            ImportKind::Simt,
+            ImportKind::OpenCl,
+            ImportKind::Spirv,
+            ImportKind::Plan,
+        ]
+        .into_iter()
+        .find(|x| x.key() == k)
+        .unwrap_or(ImportKind::Unknown)
     }
 }
 
@@ -242,6 +284,42 @@ pub fn elf_facts(d: &[u8]) -> Result<ElfFacts, String> {
     Ok(ElfFacts { class64, little, etype, machine, entry, interp, dynamic })
 }
 
+/// The allocated sections of a 64-bit little-endian ELF file (name, size),
+/// in file order; empty when the section table does not read.
+pub fn elf_sections(d: &[u8]) -> Vec<(String, u64)> {
+    let le = true;
+    if d.get(4) != Some(&2) || d.get(5) != Some(&1) {
+        return vec![];
+    }
+    let (Some(shoff), Some(shentsize), Some(shnum), Some(shstrndx)) =
+        (rd64(d, 0x28, le), rd16(d, 0x3a, le), rd16(d, 0x3c, le), rd16(d, 0x3e, le))
+    else {
+        return vec![];
+    };
+    let (shoff, shentsize) = (shoff as usize, shentsize as usize);
+    if shoff == 0 || shentsize < 0x40 || shnum == 0 || shstrndx >= shnum {
+        return vec![];
+    }
+    let hdr = |i: usize| shoff.checked_add(i.checked_mul(shentsize)?);
+    let Some(strtab) = hdr(shstrndx as usize).and_then(|h| rd64(d, h + 0x18, le)) else { return vec![] };
+    let mut out = Vec::new();
+    for i in 0..(shnum as usize).min(4096) {
+        let Some(h) = hdr(i) else { break };
+        let (Some(name), Some(flags), Some(size)) = (rd32(d, h, le), rd64(d, h + 8, le), rd64(d, h + 0x20, le)) else {
+            break;
+        };
+        // SHF_ALLOC: the section is loaded.
+        if flags & 2 == 0 || size == 0 {
+            continue;
+        }
+        let at = strtab as usize + name as usize;
+        let n: String =
+            d.get(at..).unwrap_or(&[]).iter().take_while(|b| **b != 0).take(64).map(|b| *b as char).collect();
+        out.push((n, size));
+    }
+    out
+}
+
 fn machine_name(m: u16) -> String {
     match m {
         EM_RISCV => "RISC-V".into(),
@@ -381,6 +459,23 @@ pub fn inspect_elf(name: &str, data: &[u8]) -> Inspection {
             ins.fact("Entry point", format!("0x{:x}{entry_name}", img.entry));
             ins.fact("Code size", fmt_bytes(code));
             ins.fact("Symbols", widgets::fmt_sep(img.symbols.len() as u64));
+            let secs = elf_sections(data);
+            if !secs.is_empty() {
+                let main: Vec<String> = secs
+                    .iter()
+                    .filter(|(n, _)| {
+                        [".text", ".rodata", ".data", ".bss", ".sdata", ".sbss", ".tdata", ".tbss"]
+                            .contains(&n.as_str())
+                    })
+                    .map(|(n, sz)| format!("{n} {}", fmt_bytes(*sz)))
+                    .collect();
+                let shown = if main.is_empty() {
+                    secs.iter().take(6).map(|(n, sz)| format!("{n} {}", fmt_bytes(*sz))).collect()
+                } else {
+                    main
+                };
+                ins.fact("Sections", format!("{} ({} loaded)", shown.join(", "), secs.len()));
+            }
             if ins.kind == ImportKind::Elf {
                 ins.checks.push(chk(
                     Lv::Ok,
@@ -622,13 +717,90 @@ pub fn inspect_trace(path: &Path) -> Inspection {
     ins
 }
 
+/// Analyse a checkpoint written by `simpipe checkpoint`.
+pub fn inspect_checkpoint(name: &str, data: &[u8]) -> Inspection {
+    let mut ins = Inspection::new(ImportKind::Checkpoint, name, data.len() as u64);
+    match simpipe_core::checkpoint::Checkpoint::from_bytes(data) {
+        Ok(c) => {
+            let m = &c.meta;
+            ins.isa = match c.isa() {
+                Ok(simpipe_core::types::Isa::X86) => "x86-64".into(),
+                Ok(_) => "RISC-V".into(),
+                Err(_) => m.isa.clone(),
+            };
+            ins.fact("ISA", ins.isa.clone());
+            ins.fact("Program", m.program.name.clone());
+            ins.fact("Taken after", format!("{} instructions", widgets::fmt_sep(m.instret)));
+            if !m.args.is_empty() {
+                ins.fact("Arguments", m.args.join(" "));
+            }
+            ins.fact("Written by", format!("simpipe {}", m.simpipe));
+            ins.checks.push(chk(
+                Lv::Ok,
+                "Checkpoint reads",
+                "The program continues from its saved state: memory, registers, open files and arguments.",
+            ));
+            ins.checks.push(chk(
+                Lv::Info,
+                "Arguments are part of the checkpoint",
+                "The arguments, input and environment of the run that wrote it apply; the ones set here are ignored.",
+            ));
+        }
+        Err(e) => ins.checks.push(chk(
+            Lv::Err,
+            "Not a readable checkpoint",
+            e.to_string().trim_start_matches("load error: ").to_string(),
+        )),
+    }
+    ins
+}
+
+/// Analyse an OpenCL C or SPIR-V kernel, or a launch plan: translated to
+/// SIMT, then inspected as a SIMT kernel.
+pub fn inspect_gpu_file(path: &Path, name: &str, size: u64) -> Inspection {
+    let lower = name.to_lowercase();
+    let kind = if lower.ends_with(".spv") {
+        ImportKind::Spirv
+    } else if lower.ends_with(".cl") {
+        ImportKind::OpenCl
+    } else {
+        ImportKind::Plan
+    };
+    match crate::programs::load_gpu_file(path, None) {
+        Ok(g) => {
+            let mut ins = inspect_simt(name, &g.simt);
+            ins.kind = kind;
+            ins.size = size;
+            ins.isa = match kind {
+                ImportKind::Spirv => "SPIR-V (translated to SIMT)".into(),
+                ImportKind::OpenCl => "OpenCL C (translated to SIMT)".into(),
+                _ => "SIMT launch plan".into(),
+            };
+            if let Some(n) = g.note {
+                ins.checks.push(chk(Lv::Info, "A plan opens as its first kernel", n));
+            }
+            ins
+        }
+        Err(e) => {
+            let mut ins = Inspection::new(kind, name, size);
+            let fix =
+                (kind == ImportKind::OpenCl && e.contains("pip install ziglang")).then_some("pip install ziglang");
+            match fix {
+                Some(f) => ins.checks.push(chk_fix(Lv::Err, "No OpenCL C compiler", e, f)),
+                None => ins.checks.push(chk(Lv::Err, "The kernel does not translate", e)),
+            }
+            ins
+        }
+    }
+}
+
 /// Detect the kind of a file and analyse it.
 pub fn inspect_path(path: &Path) -> Inspection {
     let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
     if path.is_dir() {
         return inspect_trace(path);
     }
-    let data = match std::fs::read(path) {
+    let data = match simpipe_core::hostpath::read_input(path, simpipe_core::hostpath::MAX_PROGRAM_BYTES) {
         Ok(d) => d,
         Err(e) => {
             let mut ins = Inspection::new(ImportKind::Unknown, &name, 0);
@@ -639,7 +811,14 @@ pub fn inspect_path(path: &Path) -> Inspection {
     if loader::is_elf(&data) {
         return inspect_elf(&name, &data);
     }
+    if simpipe_core::checkpoint::Checkpoint::is_checkpoint(&data) {
+        return inspect_checkpoint(&name, &data);
+    }
     let lower = name.to_lowercase();
+    if lower.ends_with(".spv") || lower.ends_with(".cl") || (lower.ends_with(".toml") && crate::programs::is_plan(path))
+    {
+        return inspect_gpu_file(path, &name, data.len() as u64);
+    }
     if lower.ends_with(".csv") {
         return inspect_trace(path);
     }
@@ -775,6 +954,8 @@ pub const DRY_MAX_SECS: f64 = 2.0;
 pub struct DryRun {
     pub state: Arc<Mutex<DryState>>,
     cancel: Arc<AtomicBool>,
+    /// The arguments and inputs it ran with.
+    pub inputs: (Vec<String>, crate::worker::RunSpec),
 }
 
 impl DryRun {
@@ -786,14 +967,21 @@ impl DryRun {
     }
 }
 
-fn frontend_for(src: &ImportSource, kind: ImportKind, args: &[String]) -> Result<Box<dyn Frontend>, String> {
+fn frontend_for(
+    src: &ImportSource,
+    kind: ImportKind,
+    args: &[String],
+    io: &crate::worker::RunSpec,
+) -> Result<Box<dyn Frontend>, String> {
+    // The same standard input, environment and files as the real run.
+    let io = io.build()?;
     match (src, kind) {
         (ImportSource::Pasted(t), _) => {
-            Program::RiscvAsm(t.clone()).frontend(args, &[], false).map(|f| f.0).map_err(|e| e.to_string())
+            Program::RiscvAsm(t.clone()).frontend_io(args, &io, false).map(|f| f.0).map_err(|e| e.to_string())
         }
         (ImportSource::File(p), ImportKind::Trace) => open_trace(p).map(|t| Box::new(t) as Box<dyn Frontend>),
         (ImportSource::File(p), _) => Program::from_file(&p.to_string_lossy())
-            .and_then(|prog| prog.frontend(args, &[], false))
+            .and_then(|prog| prog.frontend_io(args, &io, false))
             .map(|f| f.0)
             .map_err(|e| e.to_string()),
     }
@@ -807,82 +995,107 @@ fn first_lines(s: &str, n: usize) -> String {
     out.chars().take(2000).collect()
 }
 
+/// The dry run itself, on its thread (see [`start_dry_run`]).
+fn dry_run_body(
+    st: &Mutex<DryState>,
+    cn: &AtomicBool,
+    src: &ImportSource,
+    kind: ImportKind,
+    args: &[String],
+    io: &crate::worker::RunSpec,
+    repaint: &dyn Fn(),
+) {
+    let t0 = Instant::now();
+    let finish = |f: &mut dyn FnMut(&mut DryState)| {
+        if let Ok(mut s) = st.lock() {
+            f(&mut s);
+            s.running = false;
+            s.secs = t0.elapsed().as_secs_f64();
+        }
+    };
+    let mut fe = match frontend_for(src, kind, args, io) {
+        Ok(f) => f,
+        Err(e) => {
+            finish(&mut |s| s.error = Some(e.trim_start_matches("load error: ").to_string()));
+            repaint();
+            return;
+        }
+    };
+    let chunk = 200_000u64;
+    let mut total = 0u64;
+    loop {
+        match run_functional(fe.as_mut(), chunk) {
+            Ok(n) => {
+                total += n;
+                if let Ok(mut s) = st.lock() {
+                    s.insts = total;
+                    s.secs = t0.elapsed().as_secs_f64();
+                }
+                if n < chunk || fe.exit_code().is_some() {
+                    let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
+                    let exit = fe.exit_code();
+                    finish(&mut |s| {
+                        s.ended = true;
+                        s.exit = exit;
+                        s.output = out.clone();
+                    });
+                    break;
+                }
+                if cn.load(Ordering::Relaxed) {
+                    finish(&mut |s| s.cancelled = true);
+                    break;
+                }
+                if total >= DRY_MAX_INSTS || t0.elapsed().as_secs_f64() >= DRY_MAX_SECS {
+                    let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
+                    finish(&mut |s| {
+                        s.capped = true;
+                        s.output = out.clone();
+                    });
+                    break;
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e} at pc 0x{:x} after {} instructions", fe.pc(), widgets::fmt_sep(fe.instret()));
+                let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
+                let n = fe.instret();
+                finish(&mut |s| {
+                    s.error = Some(msg.clone());
+                    s.output = out.clone();
+                    s.insts = n;
+                });
+                break;
+            }
+        }
+        repaint();
+    }
+    repaint();
+}
+
 /// Run the program functionally on a background thread.
 pub fn start_dry_run(
     src: ImportSource,
     kind: ImportKind,
     args: Vec<String>,
+    io: crate::worker::RunSpec,
     repaint: impl Fn() + Send + 'static,
 ) -> DryRun {
+    let inputs = (args.clone(), io.clone());
     let state = Arc::new(Mutex::new(DryState { running: true, ..Default::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let (st, cn) = (state.clone(), cancel.clone());
     let spawned = std::thread::Builder::new().name("simpipe-dryrun".into()).spawn(move || {
-        let t0 = Instant::now();
-        let finish = |f: &mut dyn FnMut(&mut DryState)| {
-            if let Ok(mut s) = st.lock() {
-                f(&mut s);
-                s.running = false;
-                s.secs = t0.elapsed().as_secs_f64();
-            }
-        };
-        let mut fe = match frontend_for(&src, kind, &args) {
-            Ok(f) => f,
-            Err(e) => {
-                finish(&mut |s| s.error = Some(e.trim_start_matches("load error: ").to_string()));
-                repaint();
-                return;
-            }
-        };
-        let chunk = 200_000u64;
-        let mut total = 0u64;
-        loop {
-            match run_functional(fe.as_mut(), chunk) {
-                Ok(n) => {
-                    total += n;
-                    if let Ok(mut s) = st.lock() {
-                        s.insts = total;
-                        s.secs = t0.elapsed().as_secs_f64();
-                    }
-                    if n < chunk || fe.exit_code().is_some() {
-                        let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
-                        let exit = fe.exit_code();
-                        finish(&mut |s| {
-                            s.ended = true;
-                            s.exit = exit;
-                            s.output = out.clone();
-                        });
-                        break;
-                    }
-                    if cn.load(Ordering::Relaxed) {
-                        finish(&mut |s| s.cancelled = true);
-                        break;
-                    }
-                    if total >= DRY_MAX_INSTS || t0.elapsed().as_secs_f64() >= DRY_MAX_SECS {
-                        let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
-                        finish(&mut |s| {
-                            s.capped = true;
-                            s.output = out.clone();
-                        });
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let msg =
-                        format!("{e} at pc 0x{:x} after {} instructions", fe.pc(), widgets::fmt_sep(fe.instret()));
-                    let out = first_lines(&String::from_utf8_lossy(fe.output()), 10);
-                    let n = fe.instret();
-                    finish(&mut |s| {
-                        s.error = Some(msg.clone());
-                        s.output = out.clone();
-                        s.insts = n;
-                    });
-                    break;
-                }
-            }
+        // A panic in the simulator ends the dry run with an error instead of
+        // leaving it "running".
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            dry_run_body(&st, &cn, &src, kind, &args, &io, &repaint)
+        }));
+        if let Err(p) = r {
+            let mut s = st.lock().unwrap_or_else(|e| e.into_inner());
+            s.running = false;
+            s.error = Some(format!("internal error: {}", crate::worker::panic_text(&*p)));
+            drop(s);
             repaint();
         }
-        repaint();
     });
     if spawned.is_err() {
         if let Ok(mut s) = state.lock() {
@@ -890,7 +1103,7 @@ pub fn start_dry_run(
             s.error = Some("could not start a background thread".into());
         }
     }
-    DryRun { state, cancel }
+    DryRun { state, cancel, inputs }
 }
 
 // ================================================================== wizard
@@ -900,6 +1113,7 @@ pub fn start_dry_run(
 pub enum WizardAction {
     None,
     Browse,
+    BrowseStdin,
     BrowseDir,
     OpenExamples,
     OpenDirect,
@@ -938,6 +1152,24 @@ pub struct Wizard {
     pub paste: String,
     pub dry: Option<DryRun>,
     pub args: String,
+    /// The name shown in the menu ("Your programs") and the title bar.
+    pub name: String,
+    /// What the program does, in the user's words (optional).
+    pub description: String,
+    /// Standard-input file (empty: none).
+    pub stdin: String,
+    /// `KEY=VALUE` lines.
+    pub env: String,
+    /// `guest=host` lines.
+    pub files: String,
+    /// Save the import into "Your programs".
+    pub save: bool,
+    /// The saved program being edited (its metadata file), if any.
+    pub editing: Option<PathBuf>,
+    /// Opened in GPU mode: GPU kernels are offered first.
+    pub gpu: bool,
+    /// The Standard input "Choose..." button was pressed.
+    browse_stdin: bool,
     pub preset: String,
     pub gpu_preset: String,
     pub watchable: bool,
@@ -968,6 +1200,15 @@ impl Default for Wizard {
             paste: String::new(),
             dry: None,
             args: String::new(),
+            name: String::new(),
+            description: String::new(),
+            stdin: String::new(),
+            env: String::new(),
+            files: String::new(),
+            save: true,
+            editing: None,
+            browse_stdin: false,
+            gpu: false,
             preset: "ooo-medium".into(),
             gpu_preset: "edu-small".into(),
             watchable: true,
@@ -1014,6 +1255,12 @@ impl Wizard {
         self.inspection = Some(inspect_path(path));
         self.dry = None;
         self.args.clear();
+        self.name = self.source.as_ref().map(|s| s.name()).unwrap_or_default();
+        self.description.clear();
+        self.stdin.clear();
+        self.env.clear();
+        self.files.clear();
+        self.editing = None;
         self.last_dir = path.parent().map(|p| p.to_path_buf());
         self.focus_next = true;
     }
@@ -1023,6 +1270,9 @@ impl Wizard {
         self.source = Some(ImportSource::Pasted(self.paste.clone()));
         self.inspection = Some(inspect_asm("pasted.s", &self.paste));
         self.dry = None;
+        if self.name.is_empty() {
+            self.name = "pasted.s".into();
+        }
     }
 
     fn cancel_dry(&self) {
@@ -1052,6 +1302,45 @@ impl Wizard {
         split_args(&self.args)
     }
 
+    /// The standard input, environment and files typed in Configure.
+    pub fn run_spec(&self) -> Result<crate::worker::RunSpec, String> {
+        let lines = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect::<Vec<_>>();
+        let mut spec = crate::worker::RunSpec {
+            stdin: Some(self.stdin.trim()).filter(|s| !s.is_empty()).map(PathBuf::from),
+            env: lines(&self.env),
+            files: Vec::new(),
+        };
+        for kv in &spec.env {
+            if !kv.contains('=') || kv.starts_with('=') {
+                return Err(format!("environment: `{kv}` is not KEY=VALUE"));
+            }
+        }
+        for l in lines(&self.files) {
+            let (g, h) = l.split_once('=').ok_or_else(|| format!("files: `{l}` is not guest=host"))?;
+            let (g, h) = (g.trim(), h.trim());
+            if !g.starts_with('/') {
+                return Err(format!("files: the guest path `{g}` must start with /"));
+            }
+            if !Path::new(h).exists() {
+                return Err(format!("files: {h} does not exist"));
+            }
+            spec.files.push((g.to_string(), PathBuf::from(h)));
+        }
+        if let Some(p) = &spec.stdin {
+            if !p.is_file() {
+                return Err(format!("standard input: {} is not a file", p.display()));
+            }
+        }
+        Ok(spec)
+    }
+
+    /// Fill the input fields from a saved run specification.
+    pub fn set_run_spec(&mut self, spec: &crate::worker::RunSpec) {
+        self.stdin = spec.stdin.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        self.env = spec.env.join("\n");
+        self.files = spec.files.iter().map(|(g, h)| format!("{g}={}", h.display())).collect::<Vec<_>>().join("\n");
+    }
+
     pub fn dry_insts(&self) -> Option<u64> {
         let d = self.dry.as_ref()?.snapshot();
         (d.ended || d.capped).then_some(d.insts)
@@ -1067,6 +1356,7 @@ impl Wizard {
                 None => Some("Choose a file first"),
                 _ => None,
             },
+            2 if self.run_spec().is_err() => Some("Fix the input, environment or files above"),
             _ => None,
         }
     }
@@ -1078,7 +1368,18 @@ impl Wizard {
         if self.step == 0 && self.paste_mode {
             self.set_paste();
         }
+        // Review: a dry run of other arguments or inputs measures again.
+        if self.step == 2 && self.dry.as_ref().is_some_and(|d| d.inputs != self.dry_inputs()) {
+            self.start_dry();
+        }
         self.go(self.step + 1, true);
+    }
+
+    /// The arguments (argv[0] included) and inputs a dry run would use now.
+    pub fn dry_inputs(&self) -> (Vec<String>, crate::worker::RunSpec) {
+        let mut argv = vec![self.source.as_ref().map(|s| s.name()).unwrap_or_default()];
+        argv.extend(self.argv());
+        (argv, self.run_spec().unwrap_or_default())
     }
 
     fn back(&mut self) {
@@ -1093,7 +1394,9 @@ impl Wizard {
         let ctx = self.repaint.clone();
         let mut argv = vec![src.name()];
         argv.extend(self.argv());
-        self.dry = Some(start_dry_run(src, self.kind(), argv, move || {
+        // Inputs that do not read yet run without them (Configure says why).
+        let io = self.run_spec().unwrap_or_default();
+        self.dry = Some(start_dry_run(src, self.kind(), argv, io, move || {
             if let Some(c) = &ctx {
                 c.request_repaint();
             }
@@ -1165,6 +1468,9 @@ impl Wizard {
                     });
                 self.footer(ui, w, &mut action);
             });
+        if std::mem::take(&mut self.browse_stdin) {
+            action = WizardAction::BrowseStdin;
+        }
         // Keyboard: Enter = Next / Run (not while typing in a text field), Esc = Cancel.
         let typing = ctx.egui_wants_keyboard_input();
         let (enter, esc) = ctx.input_mut(|i| {
@@ -1200,11 +1506,12 @@ impl Wizard {
         p.text(
             pos2(tile.right() + 14.0, tile.top() - 1.0),
             Align2::LEFT_TOP,
-            "Import a program",
+            if self.gpu { "Import a GPU kernel" } else { "Import a program" },
             FontId::new(18.0, theme::semibold()),
             theme::TEXT,
         );
         let sub = match self.step {
+            0 if self.gpu => "Choose a SIMT, OpenCL C or SPIR-V kernel, or a launch plan.",
             0 => "Choose a program file, or write RISC-V assembly directly.",
             1 => "simpipe checked the program. Review the findings and try a quick dry run.",
             2 => "Pick the machine to simulate and how the run should start.",
@@ -1346,11 +1653,15 @@ impl Wizard {
 
     // ------------------------------------------------------- step 1: choose
     fn step_choose(&mut self, ui: &mut egui::Ui, action: &mut WizardAction) {
-        let sel = usize::from(self.paste_mode);
-        if let Some(i) = widgets::segmented(ui, "wiz_src", &["From a file", "Write assembly"], sel, 30.0) {
-            self.paste_mode = i == 1;
+        if self.gpu {
+            self.paste_mode = false;
+        } else {
+            let sel = usize::from(self.paste_mode);
+            if let Some(i) = widgets::segmented(ui, "wiz_src", &["From a file", "Write assembly"], sel, 30.0) {
+                self.paste_mode = i == 1;
+            }
+            ui.add_space(8.0);
         }
-        ui.add_space(8.0);
         if self.paste_mode {
             ui.label(theme::dim(
                 "Write RISC-V assembly for the built-in assembler: no toolchain needed. \
@@ -1414,7 +1725,11 @@ impl Wizard {
         p.text(
             pos2(c.x, zone.top() + 89.0),
             Align2::CENTER_CENTER,
-            "ELF executable, x86-64 .o, RISC-V .s, gem5 .csv trace or .simt kernel",
+            if self.gpu {
+                "SIMT .simt, OpenCL C .cl, SPIR-V .spv kernel or a .toml launch plan"
+            } else {
+                "ELF executable, x86-64 .o, RISC-V .s, a checkpoint or a gem5 .csv trace"
+            },
             FontId::proportional(12.5),
             theme::TEXT_3,
         );
@@ -1426,9 +1741,10 @@ impl Wizard {
             if widgets::button(ui, Some(Icon::Open), "Browse...", Kind::Primary).clicked() {
                 *action = WizardAction::Browse;
             }
-            if widgets::button(ui, Some(Icon::Wave), "Trace directory...", Kind::Secondary)
-                .on_hover_text("Choose a directory of histtab_tid_*.csv gem5 traces")
-                .clicked()
+            if !self.gpu
+                && widgets::button(ui, Some(Icon::Wave), "Trace directory...", Kind::Secondary)
+                    .on_hover_text("Choose a directory of histtab_tid_*.csv gem5 traces")
+                    .clicked()
             {
                 *action = WizardAction::BrowseDir;
             }
@@ -1472,14 +1788,45 @@ impl Wizard {
         }
         ui.add_space(10.0);
         ui.label(theme::caption("Supported inputs"));
-        let formats: [(Icon, &str, &str, &str); 6] = [
-            (Icon::Cpu, "Static ELF executable", "RISC-V RV64GC or x86-64 Linux, built with -static.", "prog"),
-            (Icon::Cpu, "x86-64 object file", "Output of clang -c; linked in place at _start or main.", "prog.o"),
-            (Icon::Code, "RISC-V assembly", "Assembled by the built-in assembler; no toolchain.", "prog.s"),
-            (Icon::Wave, "gem5 CSV trace", "Legacy traces: one file or a histtab_tid_* directory.", "trace.csv"),
-            (Icon::Gpu, "SIMT GPU kernel", "For the open SIMT GPU model; run from the Launch tab.", "k.simt"),
-            (Icon::Book, "Bundled examples", "CoreMark, Dhrystone, Embench-IoT and demos, ready to run.", ""),
-        ];
+        let formats: [(Icon, &str, &str, &str); 6] = if self.gpu {
+            [
+                (
+                    Icon::Gpu,
+                    "SIMT GPU kernel",
+                    "Assembly for the open SIMT GPU model; launched from the Launch tab.",
+                    "k.simt",
+                ),
+                (Icon::Gpu, "OpenCL C kernel", "Compiled to SPIR-V, then translated to SIMT (needs clang).", "k.cl"),
+                (
+                    Icon::Gpu,
+                    "SPIR-V kernel",
+                    "A compiled OpenCL kernel; translated to SIMT, no compiler needed.",
+                    "k.spv",
+                ),
+                (Icon::Gpu, "Launch plan", "Kernels on streams (TOML); the app opens its first launch.", "plan.toml"),
+                (
+                    Icon::Book,
+                    "Bundled GPU examples",
+                    "Vector add, SAXPY, reductions, matrix multiply and the OpenCL suite.",
+                    "",
+                ),
+                (Icon::Cpu, "CPU programs", "Switch to CPU mode to import ELF files, assembly and traces.", ""),
+            ]
+        } else {
+            [
+                (Icon::Cpu, "Static ELF executable", "RISC-V RV64GC or x86-64 Linux, built with -static.", "prog"),
+                (Icon::Cpu, "x86-64 object file", "Output of clang -c; linked in place at _start or main.", "prog.o"),
+                (Icon::Code, "RISC-V assembly", "Assembled by the built-in assembler; no toolchain.", "prog.s"),
+                (Icon::Wave, "gem5 CSV trace", "Legacy traces: one file or a histtab_tid_* directory.", "trace.csv"),
+                (
+                    Icon::Cpu,
+                    "Checkpoint",
+                    "Written by simpipe checkpoint; continues from its saved state.",
+                    "prog.ckpt",
+                ),
+                (Icon::Book, "Bundled examples", "CoreMark, Dhrystone, Embench-IoT and demos, ready to run.", ""),
+            ]
+        };
         let gap = 10.0;
         let cw = ((ui.available_width() - gap) / 2.0).floor();
         for row in formats.chunks(2) {
@@ -1493,6 +1840,9 @@ impl Wizard {
             });
         }
         ui.add_space(8.0);
+        if self.gpu {
+            return;
+        }
         // Build help.
         let hdr = egui::CollapsingHeader::new(
             RichText::new("How do I build a program for simpipe?").family(theme::semibold()).color(theme::TEXT),
@@ -1748,18 +2098,37 @@ impl Wizard {
     // ---------------------------------------------------- step 3: configure
     fn step_configure(&mut self, ui: &mut egui::Ui) {
         let gpu_kind = self.kind().is_gpu();
-        if !gpu_kind {
+        let kind = self.kind();
+        ui.label(theme::caption("Name"));
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.name)
+                .desired_width(f32::INFINITY)
+                .margin(Margin::symmetric(8, 6))
+                .hint_text("The name in the PROGRAM menu"),
+        );
+        if self.focus_next {
+            r.request_focus();
+            self.focus_next = false;
+        }
+        ui.label(theme::caption("Description"));
+        ui.add(
+            egui::TextEdit::multiline(&mut self.description)
+                .desired_width(f32::INFINITY)
+                .desired_rows(2)
+                .margin(Margin::symmetric(8, 6))
+                .hint_text("What does this program do? (optional)"),
+        );
+        ui.label(theme::hint("Shown when you hover the program in the PROGRAM menu, under Your programs."));
+        ui.add_space(10.0);
+        let takes_input = !gpu_kind && !matches!(kind, ImportKind::Trace | ImportKind::Checkpoint);
+        if takes_input {
             ui.label(theme::caption("Program arguments"));
-            let r = ui.add(
+            ui.add(
                 egui::TextEdit::singleline(&mut self.args)
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(8, 6))
                     .hint_text("Optional, e.g.  -n 100 \"two words\""),
             );
-            if self.focus_next {
-                r.request_focus();
-                self.focus_next = false;
-            }
             let name = self.source.as_ref().map(|s| s.name()).unwrap_or_default();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
@@ -1770,6 +2139,8 @@ impl Wizard {
                 }
                 ui.label(theme::hint("Quotes group words, as in a shell."));
             });
+            ui.add_space(10.0);
+            self.input_card(ui);
             ui.add_space(10.0);
         }
         ui.label(theme::caption("Machine"));
@@ -1930,6 +2301,92 @@ impl Wizard {
             });
     }
 
+    /// Standard input, environment and files (Configure).
+    fn input_card(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::caption("Input and environment"));
+        egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let body_w = ui.available_width() - 150.0;
+                let label = |ui: &mut egui::Ui, text: &str| {
+                    let (r, _) = ui.allocate_exact_size(vec2(150.0, 26.0), Sense::hover());
+                    ui.painter().text(
+                        r.left_center(),
+                        Align2::LEFT_CENTER,
+                        text,
+                        FontId::new(13.0, theme::semibold()),
+                        theme::TEXT_2,
+                    );
+                };
+                ui.horizontal_top(|ui| {
+                    label(ui, "Standard input");
+                    ui.vertical(|ui| {
+                        ui.set_width(body_w);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.stdin)
+                                    .desired_width(body_w - 96.0)
+                                    .margin(Margin::symmetric(8, 5))
+                                    .hint_text("Optional: a file the program reads"),
+                            );
+                            if widgets::button(ui, None, "Choose...", Kind::Secondary).clicked() {
+                                self.browse_stdin = true;
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    label(ui, "Environment");
+                    ui.vertical(|ui| {
+                        ui.set_width(body_w);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.env)
+                                .desired_width(body_w)
+                                .desired_rows(2)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text("KEY=VALUE, one per line"),
+                        );
+                        ui.label(
+                            RichText::new("Set alongside PATH, HOME and LANG; an entry with one of those names replaces it.")
+                                .size(12.0)
+                                .color(theme::TEXT_3),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.horizontal_top(|ui| {
+                    label(ui, "Files");
+                    ui.vertical(|ui| {
+                        ui.set_width(body_w);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.files)
+                                .desired_width(body_w)
+                                .desired_rows(2)
+                                .margin(Margin::symmetric(8, 5))
+                                .hint_text("/guest/path=/host/path, one per line"),
+                        );
+                        ui.label(
+                            RichText::new("Files the program can open; a folder maps with everything in it. Read once, never written.")
+                                .size(12.0)
+                                .color(theme::TEXT_3),
+                        );
+                    });
+                });
+                if let Err(e) = self.run_spec() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        widgets::icon(ui, Icon::Warn, 14.0, theme::ERROR);
+                        ui.label(RichText::new(e).size(12.5).color(theme::ERROR));
+                    });
+                }
+            });
+    }
+
     // ------------------------------------------------------- step 4: review
     fn step_review(&mut self, ui: &mut egui::Ui) {
         let Some(ins) = self.inspection.clone() else { return };
@@ -1946,15 +2403,41 @@ impl Wizard {
             (
                 Icon::File,
                 "Program",
-                ins.name.clone(),
+                if self.name.trim().is_empty() { ins.name.clone() } else { self.name.trim().to_string() },
                 format!(
-                    "{}{}",
+                    "{}{}{}",
                     ins.kind.title(),
-                    if ins.size > 0 { format!(", {}", fmt_bytes(ins.size)) } else { String::new() }
+                    if ins.size > 0 { format!(", {}", fmt_bytes(ins.size)) } else { String::new() },
+                    if self.name.trim() != ins.name && !self.name.trim().is_empty() {
+                        format!(", from {}", ins.name)
+                    } else {
+                        String::new()
+                    }
                 ),
             ),
             (if gpu_kind { Icon::Gpu } else { Icon::Cpu }, "Machine", preset.clone(), preset_desc),
         ];
+        if !self.description.trim().is_empty() {
+            rows.insert(1, (Icon::Info, "Description", self.description.trim().to_string(), String::new()));
+        }
+        let takes_input = !gpu_kind && !matches!(ins.kind, ImportKind::Trace | ImportKind::Checkpoint);
+        if takes_input {
+            if let Ok(spec) = self.run_spec() {
+                let mut parts = Vec::new();
+                if let Some(p) = &spec.stdin {
+                    parts.push(format!("stdin from {}", p.display()));
+                }
+                if !spec.env.is_empty() {
+                    parts.push(spec.env.join(" "));
+                }
+                for (g, h) in &spec.files {
+                    parts.push(format!("{g} from {}", h.display()));
+                }
+                if !parts.is_empty() {
+                    rows.push((Icon::File, "Input", parts.remove(0), parts.join(", ")));
+                }
+            }
+        }
         if !gpu_kind {
             let argv = self.argv();
             rows.push((
@@ -1988,6 +2471,12 @@ impl Wizard {
             rows.push((Icon::Sliders, "Run", speed, opts.join(", ")));
         } else {
             rows.push((Icon::Sliders, "Launch", "From the Launch tab".into(), "grid, WG size and buffers".into()));
+        }
+        if !takes_input && !gpu_kind {
+            let i = rows.iter().position(|r| r.1 == "Arguments");
+            if let Some(i) = i {
+                rows.remove(i);
+            }
         }
         egui::Frame::new()
             .fill(theme::CARD)
@@ -2065,6 +2554,25 @@ impl Wizard {
                         });
                     });
                 });
+        }
+        ui.add_space(10.0);
+        if self.source.is_some() {
+            ui.checkbox(
+                &mut self.save,
+                RichText::new(if self.editing.is_some() {
+                    "Update it in Your programs"
+                } else {
+                    "Save to Your programs"
+                })
+                .color(theme::TEXT),
+            );
+            ui.add(
+                egui::Label::new(theme::hint(format!(
+                    "Keeps the name, description and every setting above in {}, so the PROGRAM menu can run it again.",
+                    crate::programs::store_dir().display()
+                )))
+                .wrap(),
+            );
         }
         ui.add_space(8.0);
         ui.add(
@@ -2426,8 +2934,13 @@ mod tests {
 
     #[test]
     fn dry_run_reports_completion() {
-        let d =
-            start_dry_run(ImportSource::Pasted(EXAMPLE_ASM.into()), ImportKind::Asm, vec!["pasted.s".into()], || {});
+        let d = start_dry_run(
+            ImportSource::Pasted(EXAMPLE_ASM.into()),
+            ImportKind::Asm,
+            vec!["pasted.s".into()],
+            Default::default(),
+            || {},
+        );
         let t0 = Instant::now();
         while d.snapshot().running && t0.elapsed().as_secs() < 10 {
             std::thread::sleep(std::time::Duration::from_millis(5));

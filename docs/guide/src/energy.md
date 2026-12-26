@@ -9,7 +9,7 @@ lede: Every CPU run and GPU launch comes with an estimate of the energy it used,
 You do not have to turn anything on: every run includes the energy estimate in its statistics, and the text report ends with a one-line summary:
 
 ```output
-energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
+energy 0.6313 mJ  avg power 1.300 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
 When you want to know where the energy went, `simpipe run --energy` (or `simpipe gpu --energy`) prints the breakdown, largest component first:
@@ -19,16 +19,16 @@ simpipe run coremark --energy
 ```
 
 ```output
-energy        : 632.445 uJ total (383.605 uJ dynamic, 248.840 uJ static) over 487.693 us
-power         : 1.297 W average  0.177 nJ/inst  EDP 3.084e-7 J*s
-  dram             106.695 uJ   16.9%  (dynamic 33.541 uJ, static 73.154 uJ)
-  l3                90.222 uJ   14.3%  (dynamic 330.152 nJ, static 89.892 uJ)
-  clock             87.785 uJ   13.9%  (dynamic 87.785 uJ, static 0.000 nJ)
-  iq                78.641 uJ   12.4%  (dynamic 71.326 uJ, static 7.315 uJ)
-  regfile           46.629 uJ    7.4%  (dynamic 35.656 uJ, static 10.973 uJ)
-  rob               44.434 uJ    7.0%  (dynamic 35.655 uJ, static 8.778 uJ)
-  rename            35.851 uJ    5.7%  (dynamic 28.535 uJ, static 7.315 uJ)
-  decode            28.723 uJ    4.5%  (dynamic 21.407 uJ, static 7.315 uJ)
+energy        : 631.315 uJ total (383.566 uJ dynamic, 247.750 uJ static) over 485.555 us
+power         : 1.300 W average  0.177 nJ/inst  EDP 3.065e-7 J*s
+  dram             106.369 uJ   16.8%  (dynamic 33.536 uJ, static 72.833 uJ)
+  l3                89.828 uJ   14.2%  (dynamic 330.152 nJ, static 89.497 uJ)
+  clock             87.400 uJ   13.8%  (dynamic 87.400 uJ, static 0.000 nJ)
+  iq                78.613 uJ   12.5%  (dynamic 71.330 uJ, static 7.283 uJ)
+  regfile           46.583 uJ    7.4%  (dynamic 35.658 uJ, static 10.925 uJ)
+  rob               44.398 uJ    7.0%  (dynamic 35.658 uJ, static 8.740 uJ)
+  rename            35.820 uJ    5.7%  (dynamic 28.537 uJ, static 7.283 uJ)
+  decode            28.693 uJ    4.5%  (dynamic 21.410 uJ, static 7.283 uJ)
   ...
 ```
 
@@ -70,14 +70,14 @@ The counts come from the activity counters the simulator already keeps for its s
 | `lsq` | loads twice (insert, store-queue search), stores once | `lsq_pj` |
 | `regfile` | two reads and one write per issued micro-op | `regfile_read_pj`, `regfile_write_pj` |
 | `commit` | committed micro-ops | `commit_pj` |
-| `bpred` | one predictor and BTB lookup per cycle that fetches | `bpred_pj` |
+| `bpred` | one predictor and BTB lookup per cycle that fetches; an in-order core with `inorder.branch_prediction = false` has no predictor, and no `bpred` component (dynamic or static) | `bpred_pj` |
 | `fu.<pool>` | committed operations by class, in the pool that executes the class; micro-ops that executed but did not commit (wrong-path ones with `ooo.wrong_path`, and correct-path ones squashed after they issued) as simple integer operations; squashed micro-ops that never issued cost nothing here | `op.<class>_pj` |
 | `clock` | core cycles | `clock_pj` |
 | each cache | lookups (demand, upper-level prefetch, victim) and line transfers (fills, prefetch fills, dirty evictions) | `<level>.access_pj`, `<level>.fill_pj` |
 | `dram` | reads, writes, activates (row misses and conflicts) and refreshes (one per channel every `t_refi`) | `dram.read_pj`, `dram.write_pj`, `dram.activate_pj`, `dram.refresh_pj` |
 | static | core leakage (spread over the core's structures), each cache instance, each DRAM channel | `core.static_mw`, `<level>.static_mw`, `dram.static_mw` |
 
-On the GPU the events are SG instructions issued (`cu.issue_pj`), active-thread operations per pipeline (`cu.alu_pj`, `cu.sfu_pj`, `cu.ldst_pj`, `cu.ctrl_pj`), register-file operands per thread instruction (`cu.regfile_pj`), local-memory access rounds including bank-conflict replays (`cu.local_pj`), matrix-unit multiply-accumulates (`cu.matrix_fp16_pj` for f16 and bf16, `cu.matrix_int8_pj` for 8-bit inputs; the `tmac` instructions themselves are not also charged as ALU work), CU cycles (`cu.clock_pj`), the L1 and L2 caches, bytes through the crossbar to sliced L2s (`xbar.byte_pj`), and DRAM; static power is per CU (`cu.static_mw`, shared among its structures; matrix units take 5% of it per unit, at most 30%, whether or not a kernel uses them), per L1, per L2 slice and per DRAM channel. A sliced L2's access energy is that of one slice. In a [CPU + GPU run](heterogeneous.html) the GPU's energy (`gpu.energy` in the results) sums its kernels without DRAM, because the shared DRAM's energy, GPU traffic included, is in the CPU's report.
+On the GPU the events are SG instructions issued (`cu.issue_pj`), active-thread operations per pipeline (`cu.alu_pj`, `cu.sfu_pj`, `cu.ldst_pj`, `cu.ctrl_pj`), register-file operands per thread instruction (`cu.regfile_pj`), local-memory bank rounds (`cu.local_pj`, per round of bank accesses: one per access, plus its bank-conflict replays, and a vector access of `n` words per lane takes at least `n`; `local_bank_rounds` counts them), matrix-unit multiply-accumulates (`cu.matrix_fp16_pj` for f16 and bf16, `cu.matrix_int8_pj` for 8-bit inputs; the `tmac` instructions themselves are not also charged as ALU work), CU cycles (`cu.clock_pj`), the L1 and L2 caches, bytes through the crossbar to sliced L2s (`xbar.byte_pj`), and DRAM; static power is per CU (`cu.static_mw`, shared among its structures; matrix units take 5% of it per unit, at most 30%, whether or not a kernel uses them), per L1, per L2 slice and per DRAM channel. A sliced L2's access energy is that of one slice. In a [CPU + GPU run](heterogeneous.html) the GPU's energy (`gpu.energy` in the results) sums its kernels without DRAM, because the shared DRAM's energy, GPU traffic included, is in the CPU's report.
 
 ## Default values
 

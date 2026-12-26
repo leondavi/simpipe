@@ -42,6 +42,15 @@ pub enum Probe {
     L3Slice(u16),
     /// The on-chip interconnect between the cores and the L3 slices.
     Noc,
+    /// One link of the interconnect (its index in `NocStats::link_flits`).
+    NocLink(u16),
+    /// The coherence directory (beside the L3 slices).
+    Directory,
+    /// A router of a ring or mesh (its tile).
+    Router(u16),
+    /// The perfect memory (`mem.perfect`) of a core, or of every core
+    /// (`u16::MAX`).
+    PerfectMem(u16),
     /// A whole core (chip overview).
     Core(u16),
     // ---- CPU wires
@@ -59,6 +68,10 @@ pub enum Probe {
     Sched(u16, u16),
     /// Pipeline unit (cu, kind 0 alu / 1 sfu / 2 ldst / 3 matrix, unit).
     Pipe(u16, u8, u16),
+    /// A custom unit of a CU (CU, unit index in `custom_units`, instance).
+    GpuCustom(u16, u16, u16),
+    /// The custom units of a CU not drawn one by one (CU, first unit index).
+    GpuCustomMore(u16, u16),
     /// All units of a pipeline kind.
     PipeKind(u16, u8),
     RegFile(u16),
@@ -140,6 +153,8 @@ pub struct Block {
     /// Drawn as a neutral frame: its children carry the heat (tiles
     /// holding a miniature floorplan).
     pub frame: bool,
+    /// A custom hardware unit: its accent colour and badge ("RS", "PY").
+    pub accent: Option<(eframe::egui::Color32, &'static str)>,
 }
 
 impl Block {
@@ -159,6 +174,7 @@ impl Block {
             vertical: false,
             mini: false,
             frame: false,
+            accent: None,
         }
     }
     pub fn sub(mut self, s: impl Into<String>) -> Self {
@@ -187,6 +203,10 @@ impl Block {
     }
     pub fn vertical(mut self) -> Self {
         self.vertical = true;
+        self
+    }
+    pub fn accent(mut self, c: eframe::egui::Color32, badge: &'static str) -> Self {
+        self.accent = Some((c, badge));
         self
     }
     pub fn frame(mut self) -> Self {

@@ -32,9 +32,14 @@ pub const ACCENT_2: C = C::from_rgb(0x3D, 0xD6, 0xC6);
 pub const SUCCESS: C = C::from_rgb(0x4A, 0xDE, 0x9A);
 pub const SUCCESS_FILL: C = C::from_rgb(0x18, 0x79, 0x4E);
 pub const WARN: C = C::from_rgb(0xF7, 0xC0, 0x4A);
-/// Fill of the reset button: orange, so it stands out next to Run and Step.
-pub const RESET_FILL: C = C::from_rgb(0xC2, 0x4E, 0x0C);
+/// Fill of the reset button: amber, so it stands out next to Run and Step.
+/// Its symbol is drawn in [`ON_LIGHT`] (white on amber is too faint).
+pub const RESET_FILL: C = C::from_rgb(0xF1, 0xB2, 0x3D);
 pub const ERROR: C = C::from_rgb(0xFF, 0x7A, 0x7A);
+/// Accent of custom hardware units built into simpipe (`builtin:*`, "RS").
+pub const CUSTOM_RS: C = C::from_rgb(0xF2, 0xA9, 0x3B);
+/// Accent of custom hardware units written in Python (`python:*`, "PY").
+pub const CUSTOM_PY: C = C::from_rgb(0xF4, 0x7F, 0xB4);
 /// Fill for destructive actions.
 #[allow(dead_code)]
 pub const ERROR_FILL: C = C::from_rgb(0xB4, 0x23, 0x2B);
@@ -252,13 +257,14 @@ mod tests {
             assert!(contrast(TEXT, bg) >= 7.0);
             assert!(contrast(TEXT_2, bg) >= 4.5);
             assert!(contrast(TEXT_3, bg) >= 4.5, "TEXT_3 on {bg:?}: {}", contrast(TEXT_3, bg));
-            for c in [ACCENT, ACCENT_2, SUCCESS, WARN, ERROR] {
+            for c in [ACCENT, ACCENT_2, SUCCESS, WARN, ERROR, CUSTOM_RS, CUSTOM_PY] {
                 assert!(contrast(c, bg) >= 4.5);
             }
         }
-        for fill in [ACCENT_FILL, SUCCESS_FILL, ERROR_FILL, RESET_FILL] {
+        for fill in [ACCENT_FILL, SUCCESS_FILL, ERROR_FILL] {
             assert!(contrast(ON_FILL, fill) >= 4.5);
         }
+        assert!(contrast(ON_LIGHT, RESET_FILL) >= 4.5);
         for s in [STAGE[0], STAGE[1], STAGE[3], STAGE_LONG] {
             assert!(contrast(ON_LIGHT, s) >= 4.5);
         }

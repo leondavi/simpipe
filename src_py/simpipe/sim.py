@@ -5,18 +5,62 @@ from __future__ import annotations
 import json
 import struct
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union, cast
 
 from . import _core
-from ._text import write_text
+from ._text import read_bytes, write_text
 from .config import Config
 from .stats import Cores, Record, Stats
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .arch._base import Arch
 
 ProgramLike = Union[str, Path, bytes, "Program"]
 
 #: A guest address: an integer, or a symbol name with an optional offset
 #: (``"counter"``, ``"table+16"``).
 Address = Union[int, str]
+
+_R = TypeVar("_R")
+
+
+def _has_python_units(tree: Mapping[str, Any], gpu: bool = False) -> bool:
+    """Whether a configuration tree may name ``python:`` custom units (a
+    cheap check, so that ``simpipe.hw`` is imported only when needed; the
+    engine's scan then lists them). The heterogeneous GPU of a CPU tree can
+    only get units from a ``custom_units...`` key of ``gpu.set``."""
+    units = tree.get("custom_units") if gpu else (tree.get("custom") or {}).get("units")
+    if any("python:" in str(u.get("impl", "")) for u in units or [] if isinstance(u, dict)):
+        return True
+    return not gpu and any(
+        str(kv).partition("=")[0].strip().split(".")[0] == "custom_units" for kv in (tree.get("gpu") or {}).get("set") or []
+    )
+
+
+def _hw_provider(
+    tree: Mapping[str, Any], python_components: Optional[bool], components: Optional[Mapping[str, Any]], gpu: bool = False
+) -> Any:
+    """The ``simpipe.hw`` provider of a configuration with Python units
+    (after the opt-in check), else None."""
+    if not _has_python_units(tree, gpu):
+        return None
+    from .hw import _provider
+
+    return _provider.setup(tree, python_components, components, gpu)
+
+
+def _hw_call(provider: Any, f: Callable[..., _R], *args: Any, **kw: Any) -> _R:
+    """``f(*args, **kw)``, raising a component's failure as a
+    ``ComponentError`` chained from its exception."""
+    if provider is None:
+        return f(*args, **kw)
+    try:
+        return f(*args, **kw)
+    except (RuntimeError, ValueError) as e:
+        from .hw import _provider
+
+        _provider.reraise(provider, e)
+        raise
 
 
 class Program:
@@ -89,7 +133,19 @@ class Program:
         return f"Program({k}={shown})"
 
 
-def _cfg(config: Union[Config, str, Dict[str, Any], None], overrides: Dict[str, Any]) -> Config:
+def _arch_components(config: Any, components: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``components`` plus the in-memory component classes of a
+    ``simpipe.arch`` architecture given as the configuration (those named
+    in ``components`` win)."""
+    classes = getattr(config, "_component_classes", None)
+    found = dict(classes()) if callable(classes) and hasattr(config, "to_config") else {}
+    found.update(components or {})
+    return found or None
+
+
+def _cfg(config: Union[Config, str, Dict[str, Any], "Arch", None], overrides: Dict[str, Any]) -> Config:
+    if config is not None and not isinstance(config, (Config, str, dict)) and hasattr(config, "to_config"):
+        config = config.to_config()  # a simpipe.arch architecture
     if config is None:
         cfg = Config.preset("ooo-medium")
     elif isinstance(config, Config):
@@ -97,10 +153,8 @@ def _cfg(config: Union[Config, str, Dict[str, Any], None], overrides: Dict[str, 
     elif isinstance(config, str):
         cfg = Config.preset(config)
     else:
-        cfg = Config.from_dict(config)
-    for k, v in overrides.items():
-        cfg.set(k.replace("__", "."), v)
-    return cfg
+        cfg = Config.from_dict(cast(Dict[str, Any], config))
+    return cfg.update({k.replace("__", "."): v for k, v in overrides.items()})
 
 
 class Simulator:
@@ -114,30 +168,50 @@ class Simulator:
     def __init__(
         self,
         program: ProgramLike,
-        config: Union[Config, str, Dict[str, Any], None] = None,
+        config: Union[Config, str, Dict[str, Any], "Arch", None] = None,
         args: Sequence[str] = (),
         stdin: Union[bytes, str, None] = None,
         env: Union[Dict[str, str], Sequence[str], None] = None,
         files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
+        python_components: Optional[bool] = None,
+        components: Optional[Mapping[str, Any]] = None,
         **overrides: Any,
     ):
         """Build a simulation of ``program`` (a :class:`Program`, a path,
         a bundled program name, ELF bytes or assembly text) on ``config`` (a
-        :class:`Config`, a preset name or a partial dict; default
-        ``ooo-medium``). ``args`` is the full guest argv (default: the program's file name),
+        :class:`Config`, a ``simpipe.arch`` architecture, a preset name or a
+        partial dict; default ``ooo-medium``). ``args`` is the full guest argv (default: the program's file name),
         ``stdin`` its standard input, ``env`` extra ``KEY=VALUE`` environment
         entries and ``files`` read-only guest files (guest path -> bytes or a
         host path). Keyword overrides use ``__`` for dots
-        (``ooo__rob_size=256``)."""
+        (``ooo__rob_size=256``).
+
+        A configuration with Python custom units (``python:`` in
+        ``custom.units``) needs ``python_components=True`` (or
+        :func:`simpipe.hw.enable`); ``components`` maps unit names to
+        component classes defined in memory (a notebook), which replace the
+        units' ``impl``."""
+        components = _arch_components(config, components)
         self.config = _cfg(config, overrides)
         self.program = Program.coerce(program)
         self._args = list(args)
         self._io = _io_kwargs(stdin, env, files)
+        self._python_components = python_components
+        self._components = dict(components) if components else None
+        self._hw: Any = None
         self._sim = self._build()
 
     def _build(self) -> Any:
-        return _core.Simulation(
-            self.config.to_json(indent=None), args=list(self._args) or None, **self._io, **self.program.kind
+        self._hw = _hw_provider(self.config.to_dict(), self._python_components, self._components)
+        kw: Dict[str, Any] = {} if self._hw is None else {"hw": self._hw}
+        return _hw_call(
+            self._hw,
+            _core.Simulation,
+            self.config.to_json(indent=None),
+            args=list(self._args) or None,
+            **self._io,
+            **self.program.kind,
+            **kw,
         )
 
     # ------------------------------------------------------------ control
@@ -147,7 +221,14 @@ class Simulator:
         Ctrl-C interrupts the run with ``KeyboardInterrupt``; calling
         :meth:`run` again continues where it stopped, with the same results
         as an uninterrupted run."""
-        return Stats.from_json(self._sim.run())
+        return Stats.from_json(_hw_call(self._hw, self._sim.run))
+
+    def interrupt(self) -> None:
+        """Make the :meth:`run` in progress (or the next one) stop with
+        ``KeyboardInterrupt``, as Ctrl-C does, from any thread: Ctrl-C
+        reaches only runs on the main thread. :meth:`run` continues
+        afterwards where it stopped."""
+        self._sim.interrupt()
 
     def run_with(self, callback: Callable[["Simulator"], Optional[bool]], every: int = 10_000) -> Stats:
         """Run to completion, calling ``callback(sim)`` every ``every``
@@ -162,7 +243,7 @@ class Simulator:
         every = int(every)
         if every <= 0:
             raise ValueError("every must be a positive number of cycles")
-        while self._sim.step(every):
+        while _hw_call(self._hw, self._sim.step, every):
             if callback(self) is False:
                 return self.stats
         callback(self)
@@ -184,16 +265,16 @@ class Simulator:
             if warmup is not None:
                 self.config["sim.sampling.detail_warmup_insts"] = int(warmup)
             self._sim = self._build()
-        return Record.wrap(json.loads(self._sim.run_sampled()))
+        return Record.wrap(json.loads(_hw_call(self._hw, self._sim.run_sampled)))
 
     def step(self, cycles: int = 1) -> bool:
         """Advance up to ``cycles`` cycles; returns ``True`` while running."""
-        return self._sim.step(int(cycles))
+        return _hw_call(self._hw, self._sim.step, int(cycles))
 
     def run_until(self, insts: int, chunk: int = 10_000) -> Stats:
         """Run until at least ``insts`` instructions committed (or done)."""
         while not self._sim.done and self._sim.committed < insts:
-            self._sim.step(chunk)
+            _hw_call(self._hw, self._sim.step, chunk)
         return self.stats
 
     # -------------------------------------------------------- inspection
@@ -417,7 +498,7 @@ def _io_kwargs(
     contents of the guest's in-memory file system) for the core API."""
     kw: Dict[str, Any] = {}
     if files is not None:
-        kw["files"] = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else Path(v).read_bytes() for g, v in files.items()}
+        kw["files"] = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else read_bytes(v) for g, v in files.items()}
     if stdin is not None:
         kw["stdin"] = stdin.encode() if isinstance(stdin, str) else bytes(stdin)
     if env is not None:
@@ -433,12 +514,25 @@ def run(
     env: Union[Dict[str, str], Sequence[str], None] = None,
     files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
     out_dir: Union[str, Path, None] = None,
+    python_components: Optional[bool] = None,
+    components: Optional[Mapping[str, Any]] = None,
     **overrides: Any,
 ) -> Stats:
     """Simulate ``program`` and return :class:`Stats` (one-liner). With
     ``out_dir``, the files the program created or changed are written there
-    at their guest paths."""
-    sim = Simulator(program, config, args, stdin=stdin, env=env, files=files, **overrides)
+    at their guest paths. ``python_components`` and ``components`` are
+    those of :class:`Simulator`."""
+    sim = Simulator(
+        program,
+        config,
+        args,
+        stdin=stdin,
+        env=env,
+        files=files,
+        python_components=python_components,
+        components=components,
+        **overrides,
+    )
     stats = sim.run()
     if out_dir is not None:
         sim.write_files(out_dir)

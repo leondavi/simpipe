@@ -3,9 +3,9 @@
 //!
 //! * **Copies** move data over the host link (`GpuConfig::host_link`). A
 //!   copy of `b` bytes occupies its direction of the link for `ceil(b /
-//!   bytes_per_cycle)` cycles and completes `latency` cycles after its last
-//!   byte, so an unloaded copy takes `latency + ceil(b / bytes_per_cycle)`
-//!   cycles. Copies in one direction queue for the link; with
+//!   bytes_per_cycle)` cycles (`bandwidth_gbs / clock_ghz` bytes per GPU
+//!   cycle) and completes `latency` cycles after its last byte, so an
+//!   unloaded copy takes `latency + ceil(b / bytes_per_cycle)` cycles. Copies in one direction queue for the link; with
 //!   `full_duplex`, uploads and downloads overlap. An upload's data reaches
 //!   device memory, and a download's data is read, when the copy completes.
 //!   Copies are limited by the link only: their device-memory traffic is not
@@ -111,13 +111,14 @@ pub struct LinkStats {
     pub download_busy_cycles: u64,
 }
 
-/// Cycles a copy of `bytes` takes on an unloaded link.
-pub fn copy_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
-    (link.latency as u64).saturating_add(transfer_cycles(link, bytes))
+/// GPU cycles a copy of `bytes` takes on an unloaded link, at a GPU clock of
+/// `clock_ghz`.
+pub fn copy_cycles(link: &HostLinkConfig, clock_ghz: f64, bytes: u64) -> u64 {
+    (link.latency as u64).saturating_add(transfer_cycles(link, clock_ghz, bytes))
 }
 
-fn transfer_cycles(link: &HostLinkConfig, bytes: u64) -> u64 {
-    (bytes as f64 / link.bytes_per_cycle).ceil() as u64
+fn transfer_cycles(link: &HostLinkConfig, clock_ghz: f64, bytes: u64) -> u64 {
+    (bytes as f64 / link.bytes_per_cycle(clock_ghz)).ceil() as u64
 }
 
 /// Statistics of the shared memory system at one moment.
@@ -131,7 +132,7 @@ struct MemSnap {
 impl MemSnap {
     fn take(ms: &MemSystem) -> Self {
         MemSnap {
-            caches: ms.caches.iter().map(|c| c.stats.clone()).collect(),
+            caches: ms.caches.iter().map(|c| c.stats_now()).collect(),
             dram: ms.dram.stats.clone(),
             xbar: ms.xbar.as_ref().map(|x| x.stats.clone()),
         }
@@ -139,7 +140,7 @@ impl MemSnap {
 
     fn restore(&self, ms: &mut MemSystem) {
         for (c, s) in ms.caches.iter_mut().zip(&self.caches) {
-            c.stats = s.clone();
+            c.set_stats(s.clone());
         }
         ms.dram.stats = self.dram.clone();
         if let (Some(x), Some(s)) = (ms.xbar.as_mut(), &self.xbar) {
@@ -161,7 +162,10 @@ impl MemSnap {
 }
 
 /// `a - b` for statistics structures: every number, also inside lists and
-/// nested structures, is subtracted (unsigned counters saturate at 0).
+/// nested structures, is subtracted (unsigned counters saturate at 0),
+/// except the values that are not counts: the most MSHR entries live at
+/// once (a maximum, see `Running::peaks`) and what the DRAM channels have
+/// booked ahead (a level), which keep `a`'s value.
 fn sub_stats<T: Serialize + serde::de::DeserializeOwned + Clone>(a: &T, b: &T) -> T {
     use serde_json::Value;
     fn sub(a: &Value, b: &Value) -> Value {
@@ -173,9 +177,14 @@ fn sub_stats<T: Serialize + serde::de::DeserializeOwned + Clone>(a: &T, b: &T) -
             (Value::Array(x), Value::Array(y)) => {
                 Value::Array(x.iter().enumerate().map(|(i, v)| y.get(i).map_or(v.clone(), |w| sub(v, w))).collect())
             }
-            (Value::Object(x), Value::Object(y)) => {
-                Value::Object(x.iter().map(|(k, v)| (k.clone(), y.get(k).map_or(v.clone(), |w| sub(v, w)))).collect())
-            }
+            (Value::Object(x), Value::Object(y)) => Value::Object(
+                x.iter()
+                    .map(|(k, v)| {
+                        let not_count = k == "mshr_peak_live" || k == "channel_busy_ahead";
+                        (k.clone(), y.get(k).filter(|_| !not_count).map_or(v.clone(), |w| sub(v, w)))
+                    })
+                    .collect(),
+            ),
             _ => a.clone(),
         }
     }
@@ -208,6 +217,16 @@ struct Running<'a> {
     stream: usize,
     run: sm::Stepper<'a>,
     snap: MemSnap,
+    /// Per cache, the most MSHR entries live at once since the launch,
+    /// up to the last launch after it (which restarted the caches' peaks).
+    peaks: Vec<u64>,
+}
+
+/// Fold the caches' current MSHR peaks into `peaks`.
+fn fold_peaks(peaks: &mut [u64], ms: &MemSystem) {
+    for (p, c) in peaks.iter_mut().zip(&ms.caches) {
+        *p = (*p).max(c.stats_now().mshr_peak_live);
+    }
 }
 
 /// A device's streams, executed on a clock that the owner advances (see
@@ -257,6 +276,8 @@ pub(crate) struct Runtime<'a> {
     contain: bool,
     /// Launches that failed: (command id, stream, error), in order.
     pub failed: Vec<(usize, usize, String)>,
+    /// The device's custom-unit instances (see `set_units`).
+    units: Option<Arc<sm::DeviceUnits>>,
 }
 
 impl<'a> Runtime<'a> {
@@ -299,7 +320,14 @@ impl<'a> Runtime<'a> {
             shared_dram: false,
             contain: false,
             failed: Vec::new(),
+            units: None,
         }
+    }
+
+    /// The custom-unit instances of the device (`xop`), shared by its
+    /// launches.
+    pub(crate) fn set_units(&mut self, units: Option<Arc<sm::DeviceUnits>>) {
+        self.units = units;
     }
 
     /// Launches running.
@@ -483,7 +511,7 @@ impl<'a> Runtime<'a> {
             }
             Command::Wait { .. } => self.complete(q.id, s, now),
             Command::Upload { addr, data } => {
-                let n = transfer_cycles(&self.link, data.len() as u64);
+                let n = transfer_cycles(&self.link, self.cfg.clock_ghz, data.len() as u64);
                 let free = if self.link.full_duplex { &mut self.up_free } else { &mut self.down_free };
                 let begin = now.max(*free);
                 *free = begin + n;
@@ -495,7 +523,7 @@ impl<'a> Runtime<'a> {
                 self.copies.push(Copy { id: q.id, stream: s, end, upload: Some((addr, data)), download: None });
             }
             Command::Download { addr, len } => {
-                let n = transfer_cycles(&self.link, len);
+                let n = transfer_cycles(&self.link, self.cfg.clock_ghz, len);
                 let begin = now.max(self.down_free);
                 self.down_free = begin + n;
                 self.link_stats.downloads += 1;
@@ -511,15 +539,25 @@ impl<'a> Runtime<'a> {
                 })?;
                 let mut eng =
                     sm::Engine::new_shared(Arc::clone(&self.cfg), kernel, &params, grid, block, scratch, &self.allocs)?;
+                eng.set_units(self.units.as_ref())?;
                 eng.set_logical_warp(self.lws);
                 eng.set_start(now);
                 eng.set_mem_base(self.mem_base);
                 // The L2 is written back once the last running kernel ends
                 // (see `step_kernels`).
                 eng.set_end_write_back(false, !self.shared_dram);
+                // The kernels running keep their MSHR peaks so far; the
+                // caches' peaks start afresh for this one.
+                for r in self.kernels.iter_mut() {
+                    fold_peaks(&mut r.peaks, &self.ms);
+                }
                 let snap = MemSnap::take(&self.ms);
+                for c in self.ms.caches.iter_mut() {
+                    c.restart_mshr_peak();
+                }
+                let peaks = vec![0; self.ms.caches.len()];
                 self.busy[s] = Some(q.id);
-                self.kernels.push(Running { id: q.id, stream: s, run: eng.start(), snap });
+                self.kernels.push(Running { id: q.id, stream: s, run: eng.start(), snap, peaks });
             }
         }
         Ok(())
@@ -656,7 +694,12 @@ impl<'a> Runtime<'a> {
     fn finish_kernel(&mut self, mut k: Running<'a>) -> SimResult<()> {
         let end = k.run.cycle();
         let totals = MemSnap::take(&self.ms);
-        totals.minus(&k.snap).restore(&mut self.ms);
+        let mut own = totals.minus(&k.snap);
+        fold_peaks(&mut k.peaks, &self.ms);
+        for (c, &p) in own.caches.iter_mut().zip(&k.peaks) {
+            c.mshr_peak_live = p;
+        }
+        own.restore(&mut self.ms);
         std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
         let (st, ms, scratch) = k.run.finish_parts()?;
         self.ms = ms;
@@ -860,6 +903,7 @@ impl super::Gpu {
     /// the plan wrote; `last_stats` becomes the statistics of the last
     /// launch to finish.
     pub fn run_plan(&mut self, plan: &Plan) -> SimResult<PlanResult> {
+        let units = self.custom_units()?;
         let eff = self.cfg.effective().into_owned();
         let lws = self.cfg.warp_size;
         let nstreams = plan.streams();
@@ -875,6 +919,7 @@ impl super::Gpu {
             ms,
             placeholders.iter_mut().collect(),
         );
+        rt.set_units(units);
         let label = |c: &PlanCmd| -> String {
             match c {
                 PlanCmd::Upload { addr, data } => format!("{addr:#x} ({} B)", data.len()),
@@ -942,6 +987,6 @@ impl super::Gpu {
 
     /// The time a copy of `bytes` takes on this device's idle host link.
     pub fn copy_cycles(&self, bytes: u64) -> u64 {
-        copy_cycles(&self.cfg.host_link, bytes)
+        copy_cycles(&self.cfg.host_link, self.cfg.clock_ghz, bytes)
     }
 }

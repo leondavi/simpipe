@@ -44,7 +44,7 @@ CPU: dict[str, tuple[str, str, str]] = {
     "ooo.decode_redirect_penalty": ("int", "Bubble when a direct branch misses in the BTB and is redirected at decode.", "0 to 4"),
     "ooo.mem_dep": ("enum", "Memory-dependence policy. `store_sets`: loads speculate and a store-set predictor learns violating pairs. `conservative`: loads wait for every older store address. `oracle`: loads wait only for truly aliasing stores.", "`store_sets`, `conservative`, `oracle`"),
     "ooo.store_forward_latency": ("int", "Store-to-load forwarding latency after address generation.", "1 to 6"),
-    "ooo.macro_fusion": ("bool", "x86: a single-micro-op flag-setting ALU instruction (cmp, test, add, sub, and, inc, dec) followed by a conditional branch on the flags uses one rename slot and one commit slot, as on many x86-64 cores. No effect on RISC-V.", "`true`, `false`"),
+    "ooo.macro_fusion": ("bool", "x86: a single-micro-op flag-setting ALU instruction (cmp, test, add, sub, and, inc, dec) followed by a conditional branch on the flags uses one rename slot and one commit slot, as on many x86-64 cores. Only those slots are saved: the branch still takes its own reorder-buffer entry, issue-queue entry and issue slot, and issues after the flag-setter completes. No effect on RISC-V.", "`true`, `false`"),
     "ooo.fus": ("list", "Functional-unit pools; see the table below.", "see below"),
     "ooo.wrong_path": ("bool", "Wrong-path execution. After a misprediction, fetch follows the predicted path and its instructions are executed speculatively until the branch resolves: they occupy the ROB, issue queue, load/store queues and functional units, and their loads access the caches (pollution and prefetching). The architectural state is restored exactly when the branch resolves, so results and committed instruction counts do not change. `false`: fetch stalls until the branch resolves. See [wrong-path execution](results.html#wrong-path-execution).", "`true`, `false`"),
     "ooo.threads": ("int", "Hardware threads of each out-of-order core (simultaneous multithreading). Each has its own architectural registers, rename map, return-address stack, fetch buffer, reorder-buffer ring, load/store queues and store buffer; `ooo.smt` says how they share the rest. 1 keeps the single-threaded core. Every thread's architectural registers are reserved out of the physical files, so `ooo.threads` x 32 plus 2 must fit in the integer and FP files (the RISC-V vector file grows with the thread count unless `ooo.vec_phys_regs` is set). See [simultaneous multithreading](multicore.html#simultaneous-multithreading).", "1 to 8"),
@@ -83,10 +83,11 @@ CPU: dict[str, tuple[str, str, str]] = {
     "bpred.btb_bubble": ("int", "Fetch bubble cycles after a correctly predicted taken branch whose target comes from the main BTB (a level-0 miss). 0 = every BTB hit is bubble-free.", "0 to 3"),
     "bpred.ras_entries": ("int", "Return-address-stack entries.", "8 to 64"),
     "bpred.indirect_bits": ("int", "log2 of indirect-target predictor entries: the path-history table (`indirect_kind = table`) or the PC-indexed base table of ITTAGE.", "8 to 12"),
-    "bpred.tage_tables": ("int", "TAGE: number of tagged tables.", "4 to 12"),
+    "bpred.tage_tables": ("int", "TAGE (also the TAGE inside `tage_sc_l`): number of tagged tables. Each one hashes the PC, the path history and its global history, compressed by polynomial division, into its index, and tags its entries with the history compressed again; the longest matching table predicts. Storage: 2 bits per base-table entry plus `tage_tag_bits` + 5 bits per tagged entry, 15.1 KiB in `ooo-medium` and 39.5 KiB in `ooo-large`.", "4 to 12"),
     "bpred.tage_table_bits": ("int", "TAGE: log2 entries per tagged table.", "9 to 12"),
-    "bpred.tage_tag_bits": ("int", "TAGE: tag width in bits.", "8 to 12"),
-    "bpred.tage_max_history": ("int", "TAGE: longest global history length (geometric series up to this).", "100 to 1000"),
+    "bpred.tage_tag_bits": ("int", "TAGE: mean tag width in bits. Tags widen with the history length (see `tage_tag_spread`); the tagged tables take `tage_tables` x 2^`tage_table_bits` x (`tage_tag_bits` + 5) bits (15.1 KiB with the base table by default).", "8 to 12"),
+    "bpred.tage_tag_spread": ("int", "TAGE: the shortest-history table's tags are this many bits narrower than `tage_tag_bits`, the longest-history table's this many wider, growing linearly in between (each within 4 to 16). 0 gives every table `tage_tag_bits`.", "0 to 4"),
+    "bpred.tage_max_history": ("int", "TAGE: longest global history length in conditional branches; the tables use a geometric series from 4 up to this. A branch that repeats every n conditional branches is learnt when this is at least n.", "100 to 1000"),
     "bpred.perceptron_tables": ("int", "Perceptron: weight tables besides the PC-indexed bias table. A third of them hash the PC with the newest 2 to 64 history bits (geometric lengths); the others each hash the PC with one equal segment of the history.", "8 to 32"),
     "bpred.perceptron_table_bits": ("int", "Perceptron: log2 weights per table.", "9 to 13"),
     "bpred.perceptron_history": ("int", "Perceptron: global history bits split into the segments; at most 16 times `perceptron_tables`.", "64 to 256"),
@@ -152,6 +153,25 @@ CPU: dict[str, tuple[str, str, str]] = {
     # vector
     "vector.vlen": ("int", "RISC-V VLEN: bits per vector register, a power of two. Programs read it from `vlenb` and through the `vl` that `vsetvli` returns, so compiled vector code adapts to it. ELEN is 64.", "128 to 1024"),
     "vector.datapath_bits": ("int", "Bits of a vector register the vector unit processes per cycle (one beat): `datapath_bits / SEW` elements per cycle. An instruction over a full register takes `vlen / datapath_bits` beats per register of its group.", "64 to vlen"),
+    # custom units
+    "custom.units": ("list", "Custom units of every core, reached by the RISC-V custom-0 instruction `cx.<slot>.<func>` (and the `SIMPIPE_CX` system call): at most four, one per slot. Each entry has the fields of the custom-unit table below.", "0 to 4 entries"),
+}
+
+# Fields of one custom unit (custom.units[i]).
+CUSTOM_UNIT: dict[str, tuple[str, str, str, str]] = {
+    "name": ("string", "-", "Unique name; also the name of the unit's functional-unit pool in the statistics.", "[a-z][a-z0-9_]{0,15}"),
+    "slot": ("int", "0", "funct3 of the `cx` instruction; unique.", "0 to 3"),
+    "impl": ("string", "-", "`builtin:mac_array`, `builtin:dot`, or `python:<module>:<qualname>` (a Python component; needs Python components enabled).", "see the guide"),
+    "params": ("table", "{}", "Parameters of the implementation, for example `{ m = 4, n = 4, k = 16, dtype = \"i8\" }` for `builtin:mac_array`.", "per implementation"),
+    "path": ("string", "\"\"", "Python components: directory put on `sys.path`, relative to the file that sets it.", "a path, or empty"),
+    "count": ("int", "1", "Units per core (calls in flight at once when blocking).", "1 to 64"),
+    "latency": ("int", "1", "Result latency in cycles; a unit may return a different latency per call (built-ins add their compute time).", "1 to 1048576"),
+    "pipelined": ("bool", "true", "A unit accepts a new call every cycle (true) or is busy for the whole latency.", "true, false"),
+    "interval": ("int", "0", "Cycles between calls on one unit (0: from `pipelined`).", "0 to 1048576"),
+    "serialize": ("bool", "false", "The instruction serializes like a fence.", "true, false"),
+    "mem": ("string", "\"cached\"", "`cached`: the lines the unit reads and writes go through the core's L1D when the call issues (misses, MSHRs, coherence and DRAM contention included). `bandwidth`: only the `mem_bytes_per_cycle` term.", "cached, bandwidth"),
+    "mem_bytes_per_cycle": ("float", "0", "`cached`: a throughput cap of the unit's memory port (0 = none). `bandwidth`: the only memory timing (0 = untimed).", "0 to 1024"),
+    "energy_pj": ("float", "0", "Energy of one call (0 = 50 pJ): the `op.customN_pj` parameter of the unit's slot.", "0 to 100000"),
 }
 
 CACHE: dict[str, tuple[str, str, str]] = {
@@ -235,7 +255,7 @@ GPU: dict[str, tuple[str, str, str]] = {
     "kernel_launch_latency": ("int", "Fixed cycles paid by every kernel launch before the first WG starts.", "0 to 5000"),
     "host_threads": ("int", "Host threads that simulate CUs in parallel (0 = automatic). Results are identical for any value.", "0 to the host core count"),
     "exec_model": ("enum", "Execution model: `simt` (lockstep SGs with a reconvergence stack), `its` (independent thread scheduling: per-thread PCs with convergence barriers) or `mimd` (every thread an independent scalar context).", "`simt`, `its`, `mimd`"),
-    "its": ("table", "ITS settings: `yield_backedges` = backward branches of a loop that reads memory the running lanes may take with unchanged registers (a spin), with no lane arriving at a convergence barrier in between, before the waiting lanes are released (forward progress; default 2). A loop whose registers change yields after 32 times as many; loops that compute in registers never yield.", "`yield_backedges` 1 to 64"),
+    "its": ("table", "ITS settings: `yield_backedges` = backward branches of a loop that reads memory the running lanes may take with the loop's watched state unchanged (a spin), with no lane arriving at a convergence barrier in between, before the waiting lanes are released (forward progress; default 2). The watched state is what can end the loop: its branch and exit predicates, the registers they are computed from within the loop, and the results of its loads and atomics (a count of attempts is not watched). A loop whose watched state changes yields after 32 times as many; loops that compute in registers never yield.", "`yield_backedges` 1 to 64"),
     "mimd": ("table", "MIMD settings: `cores_per_sm` (scalar cores per CU; 0 = ALU units x lanes), `threads_per_core` (0 = SIMT thread capacity / cores), `thread_policy` (`rr` or `gto`), `coalesce_window` (cycles; 0 = no merging of requests from different threads).", "see the GPU README"),
     "l1": ("cache", "Per-CU L1 data cache (write-through, no-write-allocate).", "see cache fields"),
     "l2": ("cache", "L2 shared by all CUs (write-back, write-validate).", "see cache fields"),
@@ -245,11 +265,12 @@ GPU: dict[str, tuple[str, str, str]] = {
     "max_cycles": ("int", "Abort the launch after this many cycles (0 = no limit).", "0 or more"),
     "l2_slices": ("int", "Address-interleaved L2 slices. `l2.size_kb`, `l2.ports` and `l2.mshrs` are totals divided among the slices; each slice has its own sets, ports and MSHRs. 1 = one L2.", "1, or the DRAM channel count"),
     "xbar": ("table", "Crossbar between the CUs' L1s and the L2 slices: `latency` (cycles between ports), `port_bytes` (bytes per cycle per port and direction; 0 = unlimited), `interleave_bytes` (bytes per slice before the next; a power of two). The default, latency 0 and unlimited bandwidth, has no timing effect.", "latency 0 to 40, port_bytes 0 or 16 to 128"),
-    "host_link": ("table", "Host-device link of timed copies (streams, launch plans, heterogeneous mode): `latency` (cycles per copy), `bytes_per_cycle` (per direction), `full_duplex` (uploads and downloads overlap). A copy of b bytes takes latency + ceil(b / bytes_per_cycle) cycles.", "latency 500 to 5000, bytes_per_cycle 4 to 64"),
+    "host_link": ("table", "Host-device link of timed copies (streams, launch plans, heterogeneous mode): `latency` (GPU cycles per copy), `bandwidth_gbs` (GB/s per direction, converted to bytes per cycle at `clock_ghz`; files that still give the older `bytes_per_cycle` are converted at their clock), `full_duplex` (uploads and downloads overlap). A copy of b bytes takes latency + ceil(b x clock_ghz / bandwidth_gbs) cycles.", "latency 500 to 5000, bandwidth_gbs 4 to 64"),
     "matrix": ("table", "Matrix unit (`tmac`): `units` per CU split among the schedulers (0 = none), `macs_per_cycle` (f16/bf16 multiply-accumulates per cycle per unit), `int8_macs_per_cycle` (8-bit), `latency` (cycles from the end of a tile's occupancy of `ceil(M*N*K / rate)` cycles to its result).", "units 1 to 4, 64 to 1024 MAC/cycle"),
     "memory_model": ("enum", "Global memory model: `coherent` (every access takes effect at issue) or `relaxed` (stores reach other CUs via the L2, L1 hits can be stale until a fence or acquire).", "`coherent`, `relaxed`"),
     "energy": ("table", "Energy model: the same `vdd`, `dynamic_scale`, `static_scale`, `overrides` and `table` as the CPU `energy` keys; `simpipe config --gpu --energy-table` lists the parameters. Seconds come from the GPU `clock_ghz`.", "see the Energy page"),
     "barrier": ("table", "Work-group barrier timing: `release_latency` = cycles from the completion of a barrier instance (its last arrival, and for `bar.sync.gl` the completion of the arriving SGs' global memory operations) until its waiting SGs can issue again; added once per instance. 0 = they resume the cycle after the last arrival.", "`release_latency` 0 to 40"),
+    "custom_units": ("list", "Custom units reached by `xop.<name>[.<func>] D, A[, B[, C]]`, one table per unit: `name` (lowercase, unique), `impl` (`builtin:tile_mma`, `builtin:sg_dot`, or `python:<module>:<class>` for a Python component, which must be enabled), `params` (for the implementation; `tile_mma`: `m`, `n`, `k` 8 or 16, `input` `f16`/`bf16`/`s8`/`i8`/`u8`, `macs_per_cycle`: with a rate, busy `ceil(m*n*k / macs_per_cycle)` cycles and D ready `latency` cycles after that, as `tmac`), `path` (Python: directory put on `sys.path`, relative to the file), `units` (per CU, split among the schedulers), `latency` (result latency from issue, at least the occupancy), `interval` (cycles a unit is busy per SG instruction), `energy_pj` (per SG instruction; 0 = 50 pJ). Empty = none.", "0 to 4 units"),
 }
 
 
@@ -316,6 +337,7 @@ def config_tables(data: Path) -> str:
         ("gpu: heterogeneous mode", "ref-gpu-attach", "A GPU driven by the CPU program (see the CPU + GPU simulation page).", [k for k in CPU if k.startswith("gpu.")]),
         ("energy: energy and power model", "ref-energy", "Settings of the first-order energy model (see <a href=\"energy.html\">Energy and power</a>).", [k for k in CPU if k.startswith("energy.")]),
         ("vector: RISC-V vector unit", "ref-vector", "The V extension: register length and the width of the vector datapath. The vector functional units are the <code>vec</code> and <code>vecdiv</code> pools in <code>ooo.fus</code> and <code>inorder.fus</code>.", [k for k in CPU if k.startswith("vector.")]),
+        ("custom: custom units", "ref-custom", "Hardware units reached by the custom instruction <code>cx</code>; empty by default.", [k for k in CPU if k.startswith("custom.")]),
     ]
     missing = set()
     seen = set(CPU)
@@ -378,6 +400,12 @@ def config_tables(data: Path) -> str:
                         "units such as dividers). Integer and FP division have their own pools, so a divide does not block the multiplier "
                         "or the FP adders. Index pools by position, for example <code>-s ooo.fus.1.count=2</code> adds a second multiplier."))
     out.append(_table("ooo.fus in ooo-medium", rows, ["Pool", "Count", "Operation classes and latency (cycles)"]))
+    # custom units
+    rows = [[f"<code>{f}</code>", typ, _md_code(default), _md_code(m), _md_code(r)] for f, (typ, default, m, r) in CUSTOM_UNIT.items()]
+    out.append(_section("Custom unit fields: custom.units", "ref-custom-unit",
+                        "One entry of <code>custom.units</code> (an array of tables, <code>[[custom.units]]</code> in TOML). "
+                        "Each unit adds a functional-unit pool named after it, serving the class <code>customN</code> of its slot."))
+    out.append(_table("Custom unit fields", rows, head))
     return "\n".join(out)
 
 

@@ -16,8 +16,13 @@ provides the Python API::
 Modules: :mod:`simpipe.config`, :mod:`simpipe.sim`, :mod:`simpipe.sweep`,
 :mod:`simpipe.gpu`, :mod:`simpipe.stats`, :mod:`simpipe.legacy`,
 :mod:`simpipe.simpoint` (checkpoints and SimPoint), :mod:`simpipe.multicore`
-(per-thread and per-core tables, core-count scaling).
+(per-thread and per-core tables, core-count scaling), :mod:`simpipe.arch`
+(build architectures in Python) and :mod:`simpipe.hw` (hardware components
+in Python), both imported on first use.
 """
+
+import importlib
+from typing import Any
 
 from . import _core
 from . import gpu, legacy, multicore
@@ -31,6 +36,21 @@ from .multicore import sweep_cores
 __version__ = _core.version()
 __author__ = "David Leon"
 
+# Imported on first use (`sp.arch.CpuArch`, `import simpipe.arch`), so that
+# `import simpipe` stays fast.
+_LAZY = ("arch", "hw")
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY:
+        return importlib.import_module(f".{name}", __name__)
+    raise AttributeError(f"module 'simpipe' has no attribute {name!r}")
+
+
+def __dir__() -> list:
+    return sorted(set(globals()) | set(_LAZY))
+
+
 __all__ = [
     "Config",
     "Cores",
@@ -40,6 +60,7 @@ __all__ = [
     "Record",
     "Simulator",
     "Stats",
+    "arch",
     "assemble",
     "bbv",
     "checkpoint",
@@ -51,6 +72,7 @@ __all__ = [
     "gpu",
     "gpu_presets",
     "grid",
+    "hw",
     "legacy",
     "multicore",
     "presets",

@@ -67,8 +67,68 @@ fn strip(rect: Rect, n: usize, gap: f32, horizontal: bool) -> Vec<Rect> {
         .collect()
 }
 
+/// Most custom units drawn one by one in a CU: with more, the first
+/// `MAX_DRAWN_CUSTOM - 1` and a "+N more" block listing the rest.
+pub const MAX_DRAWN_CUSTOM: usize = 6;
+
+/// Custom units drawn one by one, and those the "+N more" block stands for.
+pub fn custom_split(n: usize) -> (usize, usize) {
+    if n > MAX_DRAWN_CUSTOM {
+        (MAX_DRAWN_CUSTOM - 1, n - (MAX_DRAWN_CUSTOM - 1))
+    } else {
+        (n, 0)
+    }
+}
+
+/// A custom unit's title: its name, with its count per CU when above one.
+pub fn custom_title(name: &str, units: u32) -> String {
+    if units > 1 {
+        format!("{name} ×{units}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// A custom unit's details, as the architecture figure shows them:
+/// `builtin:tile_mma` with 2 units and latency 4 is "tile_mma · 2× · 4 cyc".
+pub fn custom_sub(imp: &str, units: u32, latency: u32) -> String {
+    let s = imp.rsplit(':').next().unwrap_or(imp);
+    let short = s.rsplit('.').next().unwrap_or(s);
+    format!("{short} · {}× · {latency} cyc", units.max(1))
+}
+
 /// Most L2 slices drawn one by one (more are drawn as one L2 block).
 const MAX_DRAWN_SLICES: u32 = 64;
+
+/// How many of `n` items to draw when at most `max` fit: all of them, or
+/// `max - 1` and a "+N" mark for the rest (returned as N).
+pub fn capped(n: usize, max: usize) -> (usize, usize) {
+    if n > max {
+        (max - 1, n - (max - 1))
+    } else {
+        (n, 0)
+    }
+}
+
+/// A "+N" mark in `rect` for `more` items not drawn one by one.
+fn more_mark(s: &mut Scene, rect: Rect, more: usize, what: &str) {
+    let mut b = Block::new(rect, format!("+{more}"), Kind::Caption, Probe::None)
+        .name(format!("{more} more {what}"))
+        .label(Label::Title);
+    b.mini = true;
+    s.add(b);
+}
+
+/// Whether every label of a group of cells (`labels` the longest) fits
+/// them: units of a group are labelled all or none.
+fn group_fits(cell: Rect, longest: &str, vertical: bool) -> bool {
+    let need = longest.chars().count() as f32 * 7.0 + 10.0;
+    if vertical {
+        cell.height() >= need && cell.width() >= 14.0
+    } else {
+        cell.width() >= need && cell.height() >= 14.0
+    }
+}
 
 /// CUs per cluster for `n` compute units.
 pub fn cluster_size(n: u32) -> u32 {
@@ -109,16 +169,32 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
             );
         }
     }
-    let mid = r(floor.left(), floor.top() + mc_h + gap * 2.5, floor.width(), floor.height() - 2.0 * (mc_h + gap * 2.5));
-    // L2 spine in the middle.
-    let spine_w = (mid.width() * 0.13).clamp(56.0, 120.0);
-    let spine = r(mid.center().x - spine_w * 0.5, mid.top(), spine_w, mid.height());
-    // A sliced L2 is drawn slice by slice (up to MAX_DRAWN_SLICES), behind
-    // an explicit crossbar; one L2 behind an ideal crossbar is one block.
+    let mut mid =
+        r(floor.left(), floor.top() + mc_h + gap * 2.5, floor.width(), floor.height() - 2.0 * (mc_h + gap * 2.5));
+    // A sliced L2 is drawn slice by slice (up to MAX_DRAWN_SLICES; more as
+    // one block), behind an explicit crossbar, which is drawn whenever it
+    // is not ideal; one L2 behind an ideal crossbar is one block.
     let nslices = cfg.l2_slices.max(1);
-    let sliced = (2..=MAX_DRAWN_SLICES).contains(&nslices) || (nslices == 1 && !cfg.xbar.is_ideal());
+    let sliced = nslices > 1 || !cfg.xbar.is_ideal();
+    let per_slice = (2..=MAX_DRAWN_SLICES).contains(&nslices);
+    let cs = cluster_size(n);
+    let nclusters = n.div_ceil(cs);
+    let xbar = if sliced { gap * 6.0 } else { gap * 3.0 };
+    // L2 spine in the middle; a single cluster sits beside it, the pair
+    // centred on the die.
+    let spine_w = (mid.width() * 0.13).clamp(56.0, 120.0);
+    if nclusters == 1 {
+        let cw = (mid.width() - spine_w - xbar).min(mid.height() * 1.7);
+        let total = cw + xbar + spine_w;
+        mid = r(mid.left() + (mid.width() - total) * 0.5, mid.top(), total, mid.height());
+    }
+    let spine = if nclusters == 1 {
+        r(mid.right() - spine_w, mid.top(), spine_w, mid.height())
+    } else {
+        r(mid.center().x - spine_w * 0.5, mid.top(), spine_w, mid.height())
+    };
     let mut slice_blocks = Vec::new();
-    let l2 = if sliced && nslices > 1 {
+    let l2 = if per_slice {
         let cells = strip(spine, nslices as usize, (gap * 0.5).min(3.0), false);
         let lbl = if cells[0].height() >= 26.0 {
             Label::Full
@@ -153,16 +229,16 @@ fn device(cfg: &GpuConfig, size: Vec2) -> Scene {
         )
     };
     // Clusters on both sides.
-    let cs = cluster_size(n);
-    let nclusters = n.div_ceil(cs);
     let left_n = nclusters.div_ceil(2);
     // Crossbar channel between the clusters and the spine (an explicit
-    // crossbar block on each side when the L2 is sliced).
-    let xbar = if sliced { gap * 6.0 } else { gap * 3.0 };
+    // crossbar block on each side with clusters when it is modelled).
     let xbar_blocks: Vec<usize> = if sliced {
         let w = (xbar - 2.0 * gap).max(6.0);
-        [spine.left() - gap - w, spine.right() + gap]
-            .into_iter()
+        let mut xs = vec![spine.left() - gap - w];
+        if nclusters > left_n {
+            xs.push(spine.right() + gap);
+        }
+        xs.into_iter()
             .map(|x| {
                 let rect = r(x, mid.top(), w, mid.height());
                 let lbl = if w >= 12.0 { Label::Title } else { Label::None };
@@ -303,12 +379,19 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
                 .label(label)
                 .nav(Nav::Cu(i)),
         );
-        // Pipe strip along the bottom: ALU, SFU, LD/ST (and matrix).
+        // Pipe strip along the bottom: ALU, SFU, LD/ST (and matrix, and
+        // the custom units).
         let sh = (tr.height() * 0.2).clamp(3.0, 7.0);
         let st = r(tr.left() + 3.0, tr.bottom() - sh - 3.0, tr.width() - 6.0, sh);
         if tr.height() >= 16.0 {
-            for (k, c) in strip(st, pipe_kinds(cfg), 2.0, true).into_iter().enumerate() {
-                let mut b = Block::new(c, PIPE_NAMES[k], Kind::Port, Probe::PipeKind(i, k as u8));
+            let nk = pipe_kinds(cfg);
+            let custom = usize::from(!cfg.custom_units.is_empty());
+            for (k, c) in strip(st, nk + custom, 2.0, true).into_iter().enumerate() {
+                let mut b = if k < nk {
+                    Block::new(c, PIPE_NAMES[k], Kind::Port, Probe::PipeKind(i, k as u8))
+                } else {
+                    tile_custom(cfg, i, c)
+                };
                 b.mini = true;
                 b.label = Label::None;
                 s.add(b);
@@ -336,20 +419,36 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
             Label::None
         }
     };
-    // Issue units.
-    let nsch = issue_units(cfg).min(if mimd { 64 } else { 16 }) as usize;
-    let cells = if mimd { grid_cells(top_r, nsch, 1.5) } else { strip(top_r, nsch, 3.0, true) };
+    // Issue units (at most 16 schedulers or 64 cores, then a "+N" mark).
+    let total = issue_units(cfg) as usize;
+    let (nsch, more) = capped(total, if mimd { 64 } else { 16 });
+    let cells = if mimd {
+        grid_cells(top_r, nsch + usize::from(more > 0), 1.5)
+    } else {
+        strip(top_r, nsch + usize::from(more > 0), 3.0, true)
+    };
+    let longest = if mimd { String::new() } else { format!("Sched {}", nsch.saturating_sub(1)) };
+    let named = !mimd && cells.first().is_some_and(|c| group_fits(*c, &longest, false));
     for (k, c) in cells.into_iter().enumerate() {
+        if k == nsch {
+            more_mark(s, c, more, if mimd { "MIMD cores" } else { "SG schedulers" });
+            break;
+        }
         let t = if mimd { format!("C{k}") } else { format!("Sched {k}") };
         s.add(
             Block::new(c, t.clone(), Kind::Logic, Probe::Sched(i, k as u16))
                 .name(if mimd { format!("CU {i}, MIMD core {k}") } else { format!("CU {i}, SG scheduler {k}") })
-                .label(if mimd { Label::None } else { lbl(c, &t) }),
+                .label(if named { Label::Title } else { Label::None }),
         );
     }
-    // Pipelines, one block per kind.
+    // Pipelines, one block per kind, then the custom units as one block.
     let nk = pipe_kinds(cfg);
-    let pw = split(mid_r.width() - 3.0 * (nk - 1) as f32, &[0.46, 0.24, 0.30, 0.22][..nk]);
+    let custom = !cfg.custom_units.is_empty();
+    let mut weights = [0.46, 0.24, 0.30, 0.22][..nk].to_vec();
+    if custom {
+        weights.push(0.24);
+    }
+    let pw = split(mid_r.width() - 3.0 * (weights.len() - 1) as f32, &weights);
     let mut x = mid_r.left();
     for (k, name) in PIPE_NAMES.iter().take(nk).enumerate() {
         let c = r(x, mid_r.top(), pw[k], mid_r.height());
@@ -361,6 +460,12 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
                 .label(lbl(c, name))
                 .stripes(units.clamp(1, 16) as u16),
         );
+    }
+    if custom {
+        let c = r(x, mid_r.top(), pw[nk], mid_r.height());
+        let b = tile_custom(cfg, i, c);
+        let label = lbl(c, "Custom");
+        s.add(b.label(label));
     }
     // Memories.
     let bw = split(bot_r.width() - 3.0, &[0.5, 0.5]);
@@ -379,6 +484,20 @@ fn cu_tile(s: &mut Scene, cfg: &GpuConfig, i: u16, tr: Rect) -> usize {
             .grid(2, 1),
     );
     tile
+}
+
+/// A CU tile's custom units as one block: their busy unit-cycles together
+/// (the hover lists each), framed and badged "PY" when any runs in Python,
+/// else "RS".
+fn tile_custom(cfg: &GpuConfig, i: u16, c: Rect) -> Block {
+    let python = cfg.custom_units.iter().any(|u| u.impl_.starts_with("python:"));
+    let (accent, badge) = if python { (crate::theme::CUSTOM_PY, "PY") } else { (crate::theme::CUSTOM_RS, "RS") };
+    let total: u32 = cfg.custom_units.iter().map(|u| u.units.max(1)).sum();
+    let names: Vec<&str> = cfg.custom_units.iter().map(|u| u.name.as_str()).collect();
+    Block::new(c, "Custom", Kind::Port, Probe::GpuCustomMore(i, 0))
+        .name(format!("CU {i}, custom units: {} ({total} per CU)", names.join(", ")))
+        .stripes(total.clamp(1, 16) as u16)
+        .accent(accent, badge)
 }
 
 /// SG schedulers per CU, or MIMD cores.
@@ -445,9 +564,15 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
                 .frame(),
         );
         let inner = r(issue_r.left() + 4.0, issue_r.top() + 20.0, issue_r.width() - 8.0, issue_r.height() - 24.0);
-        let shown = cores.min(256) as usize;
-        for (c, cr) in grid_cells(inner, shown, 2.0).into_iter().enumerate() {
-            let lbl = if cr.width() >= 26.0 && cr.height() >= 14.0 { Label::Title } else { Label::None };
+        let (shown, more) = capped(cores as usize, 256);
+        let cells = grid_cells(inner, shown + usize::from(more > 0), 2.0);
+        let named = cells.first().is_some_and(|c| group_fits(*c, &format!("C{}", shown.saturating_sub(1)), false));
+        for (c, cr) in cells.into_iter().enumerate() {
+            if c == shown {
+                more_mark(&mut s, cr, more, "MIMD cores");
+                break;
+            }
+            let lbl = if named { Label::Title } else { Label::None };
             sched_blocks.push(
                 s.add(
                     Block::new(cr, format!("C{c}"), Kind::Logic, Probe::Sched(i, c as u16))
@@ -459,8 +584,15 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
         let _ = frame_b;
     } else {
         let n = cfg.schedulers_per_sm.max(1) as usize;
-        let per = cfg.max_warps_per_sm / cfg.schedulers_per_sm.max(1);
-        for (k, c) in strip(issue_r, n.min(32), gap, true).into_iter().enumerate() {
+        // SGs go to the schedulers in turn: the first `max % n` hold one more.
+        let (base, rem) = (cfg.max_warps_per_sm as usize / n, cfg.max_warps_per_sm as usize % n);
+        let (shown, more) = capped(n, 32);
+        for (k, c) in strip(issue_r, shown + usize::from(more > 0), gap, true).into_iter().enumerate() {
+            if k == shown {
+                more_mark(&mut s, c, more, "SG schedulers");
+                break;
+            }
+            let per = base + usize::from(k < rem);
             let lbl = if c.width() >= 70.0 {
                 Label::Full
             } else if c.width() >= 30.0 {
@@ -490,19 +622,24 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
     } else {
         format!("{} SGs", cfg.max_warps_per_sm)
     };
+    let sg = if mimd { String::new() } else { format!(" · SG {}", cfg.warp_size) };
     let slots = s.add(
         Block::new(slots_r, if mimd { "Thread slots" } else { "SG slots" }, Kind::Queue, Probe::SgSlots(i))
-            .sub(format!("{cap} · {} WGs", cfg.max_blocks_per_sm))
+            .sub(format!("{cap} · {} WGs{sg}", cfg.max_blocks_per_sm))
             .name(if mimd { "Resident thread contexts" } else { "Resident Sub-Groups (SGs)" })
             .stripes(12),
     );
     // ---- register file and pipelines
     let nk = pipe_kinds(cfg);
-    let cols = if nk > 3 {
-        split(rb.width() - 4.0 * gap, &[0.15, 0.33, 0.16, 0.2, 0.16])
-    } else {
-        split(rb.width() - 3.0 * gap, &[0.17, 0.39, 0.2, 0.24])
-    };
+    // Custom units get a column beside the matrix units: every unit up to
+    // MAX_DRAWN_CUSTOM, beyond it the first ones and a "+N more" block.
+    let ncu = cfg.custom_units.len();
+    let (drawn, more) = custom_split(ncu);
+    let mut weights: Vec<f32> = if nk > 3 { vec![0.15, 0.33, 0.16, 0.2, 0.16] } else { vec![0.17, 0.39, 0.2, 0.24] };
+    if ncu > 0 {
+        weights.push(0.17);
+    }
+    let cols = split(rb.width() - (weights.len() - 1) as f32 * gap, &weights);
     let mut x = rb.left();
     let mut col = |w: f32| {
         let c = r(x, rb.top(), w, rb.height());
@@ -531,24 +668,78 @@ fn cu(cfg: &GpuConfig, i: u16, size: Vec2) -> Scene {
             Block::new(gr, *name, Kind::Logic, Probe::None).sub(sub).name(format!("{name} {what}")).label(Label::Title),
         );
         let inner = r(gr.left() + 3.0, gr.top() + 20.0, gr.width() - 6.0, gr.height() - 23.0);
-        let shown = units.min(256) as usize;
-        let cells = if mimd || shown > 8 { grid_cells(inner, shown, 2.0) } else { strip(inner, shown, 3.0, true) };
+        let (shown, more) = capped(units as usize, 256);
+        let ncells = shown + usize::from(more > 0);
+        let cells = if mimd || ncells > 8 { grid_cells(inner, ncells, 2.0) } else { strip(inner, ncells, 3.0, true) };
+        // Unit names: A0, S0, LS0, M0; the whole group is labelled or none.
+        let abbr = if k == 2 { "LS" } else { &name[..1] };
+        let named = (!mimd || k == 3)
+            && cells.first().is_some_and(|c| {
+                c.height() >= 24.0 && group_fits(*c, &format!("{abbr}{}", shown.saturating_sub(1)), false)
+            });
         let mut first = None;
         for (u, c) in cells.into_iter().enumerate() {
-            let lbl =
-                if c.width() >= 22.0 && c.height() >= 30.0 && (!mimd || k == 3) { Label::Title } else { Label::None };
+            if u == shown {
+                more_mark(&mut s, c, more, &format!("{name} units"));
+                break;
+            }
+            let lbl = if named { Label::Title } else { Label::None };
             let b = s.add(
-                Block::new(
-                    c,
-                    format!("{}{u}", if k == 2 { "LS" } else { &name[..1] }),
-                    Kind::Port,
-                    Probe::Pipe(i, k as u8, u as u16),
-                )
-                .name(format!("{name} unit {u}"))
-                .label(lbl)
-                .stripes(lanes.min(32) as u16),
+                Block::new(c, format!("{abbr}{u}"), Kind::Port, Probe::Pipe(i, k as u8, u as u16))
+                    .name(format!("{name} unit {u}"))
+                    .label(lbl)
+                    .stripes(lanes.min(32) as u16),
             );
             first.get_or_insert(b);
+        }
+        pipe_groups.push((g_i, gr, first.unwrap_or(g_i)));
+    }
+    if ncu > 0 {
+        let gr = col(cols[nk + 1]);
+        let total: u32 = cfg.custom_units.iter().map(|u| u.units.max(1)).sum();
+        let g_i = s.add(
+            Block::new(gr, "Custom", Kind::Logic, Probe::None)
+                .sub(format!("{total} unit{}", if total > 1 { "s" } else { "" }))
+                .name(format!("Custom units (xop): {ncu} kind{}, {total} per CU", if ncu > 1 { "s" } else { "" }))
+                .label(Label::Title),
+        );
+        let inner = r(gr.left() + 3.0, gr.top() + 20.0, gr.width() - 6.0, gr.height() - 23.0);
+        let n = drawn + usize::from(more > 0);
+        // One row per unit while the rows stay tall enough for a label, else a grid.
+        let cells =
+            if inner.height() / n as f32 >= 20.0 { strip(inner, n, 3.0, false) } else { grid_cells(inner, n, 3.0) };
+        let mut first = None;
+        for (j, c) in cells.iter().take(drawn).enumerate() {
+            let cu = &cfg.custom_units[j];
+            let python = cu.impl_.starts_with("python:");
+            let (accent, badge) =
+                if python { (crate::theme::CUSTOM_PY, "PY") } else { (crate::theme::CUSTOM_RS, "RS") };
+            let lbl = if c.width() >= 30.0 && c.height() >= 16.0 { Label::Title } else { Label::None };
+            let b = s.add(
+                Block::new(*c, custom_title(&cu.name, cu.units), Kind::Port, Probe::GpuCustom(i, j as u16, 0))
+                    .sub(custom_sub(&cu.impl_, cu.units, cu.latency))
+                    .name(format!(
+                        "custom unit {}: xop.{}, {} per CU, latency {}, interval {}, {}",
+                        cu.name,
+                        cu.name,
+                        cu.units.max(1),
+                        cu.latency,
+                        cu.interval,
+                        cu.impl_
+                    ))
+                    .label(lbl)
+                    .accent(accent, badge),
+            );
+            first.get_or_insert(b);
+        }
+        if more > 0 {
+            let c = cells[drawn];
+            let lbl = if c.width() >= 30.0 && c.height() >= 16.0 { Label::Title } else { Label::None };
+            s.add(
+                Block::new(c, format!("+{more} more"), Kind::Logic, Probe::GpuCustomMore(i, drawn as u16))
+                    .name(format!("{more} more custom units"))
+                    .label(lbl),
+            );
         }
         pipe_groups.push((g_i, gr, first.unwrap_or(g_i)));
     }
@@ -687,7 +878,18 @@ mod tests {
     use super::*;
     use crate::arch::layout_cpu::tests::check_scene;
     use eframe::egui::vec2;
+    use simpipe_core::gpu::config::GpuCustomUnit;
     use simpipe_core::gpu::preset;
+
+    #[test]
+    fn custom_units_read_as_in_the_figure() {
+        assert_eq!(custom_sub("builtin:tile_mma", 2, 4), "tile_mma · 2× · 4 cyc");
+        assert_eq!(custom_sub("python:pkg.kernels:Conv2d", 0, 12), "Conv2d · 1× · 12 cyc");
+        assert_eq!(custom_title("tmma", 2), "tmma ×2");
+        assert_eq!(custom_title("tmma", 1), "tmma");
+        assert_eq!(custom_split(6), (6, 0));
+        assert_eq!(custom_split(12), (5, 7));
+    }
 
     #[test]
     fn gpu_floorplans_fit_for_every_preset_and_model() {
@@ -719,6 +921,43 @@ mod tests {
                             .count();
                         assert_eq!(have as u32, n, "{what}: pipeline {k} units");
                     }
+                    // Custom units: one accented block each in the CU view.
+                    let mut custom = cfg.clone();
+                    custom.custom_units = vec![
+                        GpuCustomUnit { name: "tmma".into(), impl_: "builtin:tile_mma".into(), ..Default::default() },
+                        GpuCustomUnit { name: "pyu".into(), impl_: "python:m:U".into(), ..Default::default() },
+                    ];
+                    let cs = build(&custom, GpuView::Cu(last), size);
+                    check_scene(&cs, &format!("{what} CU with custom units"));
+                    for (j, badge) in ["RS", "PY"].iter().enumerate() {
+                        let b = cs.blocks.iter().find(|b| b.probe == Probe::GpuCustom(last, j as u16, 0));
+                        assert_eq!(b.and_then(|b| b.accent).map(|a| a.1), Some(*badge), "{what}: custom unit {j}");
+                    }
+                    // Every unit is drawn with its count, up to six; beyond, five and "+N more".
+                    for n in [1usize, 2, 5, 6, 7, 12, 64] {
+                        custom.custom_units = (0..n)
+                            .map(|j| GpuCustomUnit {
+                                name: format!("u{j}"),
+                                impl_: "builtin:tile_mma".into(),
+                                units: 1 + j as u32 % 3,
+                                ..Default::default()
+                            })
+                            .collect();
+                        let cs = build(&custom, GpuView::Cu(last), size);
+                        check_scene(&cs, &format!("{what} CU with {n} custom units"));
+                        let units: Vec<&Block> =
+                            cs.blocks.iter().filter(|b| matches!(b.probe, Probe::GpuCustom(..))).collect();
+                        let (drawn, more) = custom_split(n);
+                        assert_eq!(units.len(), drawn, "{what}: {n} custom units");
+                        assert_eq!(drawn + more, n);
+                        for (j, b) in units.iter().enumerate() {
+                            let k = 1 + j as u32 % 3;
+                            let want = if k > 1 { format!("u{j} ×{k}") } else { format!("u{j}") };
+                            assert_eq!(b.title, want, "{what}: the title names the count");
+                        }
+                        let chip = cs.blocks.iter().find(|b| matches!(b.probe, Probe::GpuCustomMore(..)));
+                        assert_eq!(chip.map(|b| b.title.clone()), (more > 0).then(|| format!("+{more} more")));
+                    }
                     let mut no_matrix = cfg.clone();
                     no_matrix.matrix.units = 0;
                     for v in [GpuView::Device, GpuView::Cu(0)] {
@@ -737,7 +976,9 @@ mod tests {
                     check_scene(&d, &format!("{what} sliced device"));
                     let nsl = d.blocks.iter().filter(|b| matches!(b.probe, Probe::L2Slice(_))).count();
                     assert_eq!(nsl, if sliced.l2_slices > 1 { sliced.l2_slices as usize } else { 0 }, "{what}");
-                    assert_eq!(d.blocks.iter().filter(|b| b.probe == Probe::Xbar).count(), 2, "{what}: crossbar");
+                    // A crossbar on each side that has compute units.
+                    let sides = if cfg.num_sms.div_ceil(cluster_size(cfg.num_sms)) > 1 { 2 } else { 1 };
+                    assert_eq!(d.blocks.iter().filter(|b| b.probe == Probe::Xbar).count(), sides, "{what}: crossbar");
                     let issue = s.blocks.iter().filter(|b| matches!(b.probe, Probe::Sched(..))).count();
                     assert_eq!(
                         issue as u32,
@@ -746,6 +987,58 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_crossbar_is_drawn_whenever_it_is_modelled() {
+        for slices in [1u32, 8, 64, 128] {
+            let mut cfg = preset("research-large").unwrap();
+            cfg.l2_slices = slices;
+            cfg.xbar.port_bytes = 32;
+            let s = build(&cfg, GpuView::Device, vec2(1200.0, 640.0));
+            check_scene(&s, &format!("{slices} slices"));
+            let xb = s.blocks.iter().filter(|b| b.probe == Probe::Xbar).count();
+            assert_eq!(xb, 2, "{slices} slices: a crossbar each side");
+            let drawn = s.blocks.iter().filter(|b| matches!(b.probe, Probe::L2Slice(_))).count();
+            assert_eq!(drawn, if (2..=64).contains(&slices) { slices as usize } else { 0 });
+        }
+    }
+
+    #[test]
+    fn one_cu_sits_in_the_middle() {
+        let cfg = preset("edu-tiny").unwrap();
+        assert_eq!(cfg.num_sms, 1);
+        let s = build(&cfg, GpuView::Device, vec2(1200.0, 640.0));
+        let tile = s.blocks.iter().find(|b| b.probe == Probe::Cu(0)).unwrap().rect;
+        let l2 = s.blocks.iter().find(|b| matches!(b.probe, Probe::L2 | Probe::L2Slice(0))).unwrap().rect;
+        // The CU and the L2 together are centred on the die.
+        let group = tile.union(l2);
+        assert!((group.center().x - s.die.center().x).abs() < s.die.width() * 0.05, "{group:?} in {:?}", s.die);
+        assert!(tile.width() > s.die.width() * 0.3, "the CU uses the room");
+    }
+
+    #[test]
+    fn limits_show_what_is_left_out() {
+        let mut cfg = preset("research-medium").unwrap();
+        cfg.schedulers_per_sm = 40;
+        cfg.max_warps_per_sm = 90;
+        let s = build(&cfg, GpuView::Cu(0), vec2(1400.0, 700.0));
+        let scheds = s.blocks.iter().filter(|b| matches!(b.probe, Probe::Sched(..))).count();
+        assert_eq!(scheds, 31);
+        assert!(s.blocks.iter().any(|b| b.title == "+9"));
+        // 90 SGs over 40 schedulers: the first ten hold three, the others two.
+        let sub = |k: u16| s.blocks.iter().find(|b| b.probe == Probe::Sched(0, k)).unwrap().sub.clone();
+        assert!(sub(9).contains("3 SGs") && sub(10).contains("2 SGs"), "{} / {}", sub(9), sub(10));
+        // The SG width is shown.
+        let slots = s.blocks.iter().find(|b| b.probe == Probe::SgSlots(0)).unwrap();
+        assert!(slots.sub.contains(&format!("SG {}", cfg.warp_size)), "{}", slots.sub);
+        // Unit labels: a whole group or none.
+        for k in 0..3u8 {
+            let units: Vec<&Block> =
+                s.blocks.iter().filter(|b| matches!(b.probe, Probe::Pipe(0, kk, _) if kk == k)).collect();
+            let named = units.iter().filter(|b| b.label != Label::None).count();
+            assert!(named == 0 || named == units.len(), "pipe {k}: {named} of {}", units.len());
         }
     }
 }

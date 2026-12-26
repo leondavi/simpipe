@@ -24,9 +24,108 @@ pub struct Kernel {
     pub params_used: u32,
     /// Label name -> instruction index.
     pub labels: Vec<(String, u32)>,
+    /// Custom-unit names used by `xop` instructions, indexed by
+    /// `Opcode::Xop::name` (resolved against `GpuConfig::custom_units` at
+    /// launch).
+    #[serde(default)]
+    pub xop_names: Vec<String>,
+    /// The kind of every parameter, when the kernel declares them
+    /// (`.params buffer, scalar, ...`; OpenCL and SPIR-V kernels always
+    /// do); empty otherwise. See [`Kernel::bind`].
+    #[serde(default)]
+    pub param_kinds: Vec<ParamKind>,
+}
+
+/// What a kernel parameter holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamKind {
+    /// A buffer's device address (an OpenCL `__global` pointer).
+    Buffer,
+    /// A 32-bit value.
+    Scalar,
+}
+
+/// A launch argument bound to a kernel parameter (see [`Kernel::bind`]):
+/// the `i`-th buffer or the `i`-th scalar, in the order they were given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArgRef {
+    Buffer(usize),
+    Scalar(usize),
 }
 
 impl Kernel {
+    /// Bind `buffers` buffers and `scalars` scalars, given apart (as
+    /// `simpipe gpu --buffer ... --scalar ...` and the app give them), to
+    /// the kernel's parameters: when the kernel declares its parameters'
+    /// kinds, the buffers go to the buffer parameters and the scalars to
+    /// the scalar parameters, each in order, whatever order the parameters
+    /// are declared in, and the counts must match; otherwise the buffers
+    /// come first and the scalars after them.
+    pub fn bind(&self, buffers: usize, scalars: usize) -> SimResult<Vec<ArgRef>> {
+        if self.param_kinds.is_empty() {
+            return Ok((0..buffers).map(ArgRef::Buffer).chain((0..scalars).map(ArgRef::Scalar)).collect());
+        }
+        let nb = self.param_kinds.iter().filter(|&&k| k == ParamKind::Buffer).count();
+        let ns = self.param_kinds.len() - nb;
+        if (nb, ns) != (buffers, scalars) {
+            let kinds: Vec<&str> = self
+                .param_kinds
+                .iter()
+                .map(|k| match k {
+                    ParamKind::Buffer => "buffer",
+                    ParamKind::Scalar => "scalar",
+                })
+                .collect();
+            let n = |c: usize, what: &str| format!("{c} {what}{}", if c == 1 { "" } else { "s" });
+            return Err(SimError::Config(format!(
+                "kernel `{}` takes {} and {} (parameters: {}), but {} and {} were given",
+                self.name,
+                n(nb, "buffer"),
+                n(ns, "scalar"),
+                kinds.join(", "),
+                n(buffers, "buffer"),
+                n(scalars, "scalar")
+            )));
+        }
+        let (mut b, mut s) = (0, 0);
+        Ok(self
+            .param_kinds
+            .iter()
+            .map(|k| match k {
+                ParamKind::Buffer => {
+                    b += 1;
+                    ArgRef::Buffer(b - 1)
+                }
+                ParamKind::Scalar => {
+                    s += 1;
+                    ArgRef::Scalar(s - 1)
+                }
+            })
+            .collect())
+    }
+
+    /// The parameter words of a launch with these buffer addresses and
+    /// scalar values (see [`Kernel::bind`]).
+    pub fn bind_args(&self, buffers: &[u32], scalars: &[u32]) -> SimResult<Vec<u32>> {
+        Ok(self
+            .bind(buffers.len(), scalars.len())?
+            .into_iter()
+            .map(|a| match a {
+                ArgRef::Buffer(i) => buffers[i],
+                ArgRef::Scalar(i) => scalars[i],
+            })
+            .collect())
+    }
+
+    /// The custom unit an `xop` instruction names.
+    pub fn xop_name(&self, ins: &Instr) -> Option<&str> {
+        match ins.op {
+            Opcode::Xop { name, .. } => self.xop_names.get(name as usize).map(String::as_str),
+            _ => None,
+        }
+    }
+
     pub fn label_at(&self, pc: u32) -> Option<&str> {
         self.labels.iter().find(|(_, p)| *p == pc).map(|(n, _)| n.as_str())
     }
@@ -469,6 +568,10 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
     let mut pending: Vec<(usize, String, usize)> = Vec::new(); // (instr idx, label, line)
     let mut shared_bytes = 0u32;
     let mut reg_override: Option<(u32, usize)> = None;
+    let mut xop_names: Vec<String> = Vec::new();
+    let mut param_kinds: Option<(Vec<ParamKind>, usize)> = None;
+    // `.params N` was given (it may not be given with the kinds, nor twice).
+    let mut param_count = false;
 
     for (line, text) in body {
         let line = *line;
@@ -512,14 +615,41 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
             match dname {
                 "shared" => shared_bytes = num()?,
                 "reg" | "regs" => reg_override = Some((num()?, line)),
+                // `.params N`, or the parameters' kinds: `.params buffer,
+                // buffer, scalar`.
+                "param" | "params" if arg.and_then(parse_int).is_none() => {
+                    let list = d[dname.len()..].trim();
+                    let kinds = list
+                        .split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|w| !w.is_empty())
+                        .map(|w| match w {
+                            "buffer" => Ok(ParamKind::Buffer),
+                            "scalar" => Ok(ParamKind::Scalar),
+                            _ => Err(err(
+                                line,
+                                format!(
+                                    "`.{dname}` takes a count or the parameters' kinds (buffer, scalar), found `{w}`"
+                                ),
+                            )),
+                        })
+                        .collect::<SimResult<Vec<_>>>()?;
+                    if kinds.is_empty() || param_kinds.is_some() || param_count {
+                        return Err(err(line, format!("`.{dname}` needs a count or the parameters' kinds, once")));
+                    }
+                    param_kinds = Some((kinds, line));
+                }
                 "param" | "params" => {
                     num()?;
+                    if param_kinds.is_some() || param_count {
+                        return Err(err(line, format!("`.{dname}` needs a count or the parameters' kinds, once")));
+                    }
+                    param_count = true;
                 }
                 _ => return Err(err(line, format!("unknown directive `.{dname}`"))),
             }
             continue;
         }
-        instrs.push(parse_instr(rest, line, instrs.len(), &mut pending)?);
+        instrs.push(parse_instr(rest, line, instrs.len(), &mut pending, &mut xop_names)?);
     }
 
     // Implicit exit so control never falls off the end.
@@ -561,10 +691,89 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
         Some((r, _)) => r,
         None => used.max(1),
     };
-    Ok(Kernel { name: name.to_string(), instrs, regs_used, shared_bytes, params_used: (max_param + 1) as u32, labels })
+    let params_used = (max_param + 1) as u32;
+    let param_kinds = match param_kinds {
+        Some((k, line)) if (k.len() as u32) < params_used => {
+            return Err(err(
+                line,
+                format!("kernel `{name}` reads parameter [{}] but `.params` declares {}", params_used - 1, k.len()),
+            ))
+        }
+        Some((k, _)) => k,
+        None => Vec::new(),
+    };
+    Ok(Kernel { name: name.to_string(), instrs, regs_used, shared_bytes, params_used, labels, xop_names, param_kinds })
 }
 
-fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, String, usize)>) -> SimResult<Instr> {
+/// A custom-unit name: `[a-z][a-z0-9_]{0,15}` (as `custom_units[i].name`).
+pub fn valid_unit_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 16
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// `xop.<name>[.<func>] D, A[, B[, C]]`: an SG-wide operation on the custom
+/// unit `name`. Operands are register vectors (`{r16..r23}`) or single
+/// registers; `func` (default 0) selects the unit's operation.
+fn parse_xop(
+    mn: &str,
+    mods: &[String],
+    ops: &[String],
+    guard: Option<(u8, bool)>,
+    line: usize,
+    xops: &mut Vec<String>,
+) -> SimResult<Instr> {
+    const FORM: &str = "xop.<unit>[.<func>] D, A[, B[, C]]";
+    let name = match mods.first() {
+        Some(n) => n.as_str(),
+        None => return Err(err(line, format!("xop needs a custom unit name: {FORM}"))),
+    };
+    if !valid_unit_name(name) {
+        return Err(err(
+            line,
+            format!("`{mn}`: bad custom unit name `{name}` (lowercase letters, digits and `_`, starting with a letter, at most 16)"),
+        ));
+    }
+    let func = match mods.get(1) {
+        None => 0,
+        Some(f) => match parse_int(f) {
+            Some(v) if (0..=255).contains(&v) => v as u8,
+            _ => return Err(err(line, format!("`{mn}`: the xop function must be a number 0..=255, found `.{f}`"))),
+        },
+    };
+    if mods.len() > 2 {
+        return Err(err(line, format!("`{mn}`: too many modifiers; the form is {FORM}")));
+    }
+    if !(2..=4).contains(&ops.len()) {
+        return Err(err(line, format!("`{mn}` takes a destination and one to three sources: {FORM}")));
+    }
+    let idx = match xops.iter().position(|n| n == name) {
+        Some(i) => i,
+        None if xops.len() < 256 => {
+            xops.push(name.to_string());
+            xops.len() - 1
+        }
+        None => return Err(err(line, "a kernel may name at most 256 custom units")),
+    };
+    let ctx = Ctx { line, ty: Ty::U32 };
+    let mut ins = Instr::new(Opcode::Xop { name: idx as u8, func }, mn, line as u32);
+    ins.guard = guard;
+    ins.dst = ctx.vec(&ops[0])?;
+    for (k, o) in ops[1..].iter().enumerate() {
+        ins.srcs[k] = ctx.vec(o)?;
+    }
+    Ok(ins)
+}
+
+fn parse_instr(
+    text: &str,
+    line: usize,
+    idx: usize,
+    pending: &mut Vec<(usize, String, usize)>,
+    xops: &mut Vec<String>,
+) -> SimResult<Instr> {
     let mut rest = text;
     let mut guard = None;
     if let Some(g) = rest.strip_prefix('@') {
@@ -581,6 +790,10 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
     let mut parts = mn.split('.');
     let base = parts.next().unwrap().to_ascii_lowercase();
     let mods: Vec<String> = parts.map(|s| s.to_ascii_lowercase()).collect();
+    if base == "xop" {
+        // Unit names may look like types or modifiers (`u8`, `add`).
+        return parse_xop(mn, &mods, &ops, guard, line, xops);
+    }
 
     let types: Vec<Ty> = mods.iter().filter_map(|m| Ty::parse(m)).collect();
     let has = |m: &str| mods.iter().any(|x| x == m);
@@ -1058,6 +1271,7 @@ fn parse_instr(text: &str, line: usize, idx: usize, pending: &mut Vec<(usize, St
             }
         }
         O::Membar | O::Exit | O::Nop | O::GridSync => expect_n(&ops, 0, line, mn)?,
+        O::Xop { .. } => unreachable!("xop is parsed by parse_xop"),
         O::WgBcast => {
             expect_n(&ops, 3, line, mn)?;
             ins.dst = ctx.reg(&ops[0])?;
@@ -1202,6 +1416,40 @@ pub fn compute_reconvergence(instrs: &mut [Instr]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `.params` declares the parameters' kinds, and buffers and scalars
+    /// given apart bind to them by kind; without it, buffers come first.
+    #[test]
+    fn params_bind_buffers_and_scalars_by_kind() {
+        use ArgRef::{Buffer as B, Scalar as S};
+        let k = assemble(".kernel s\n.params scalar, scalar, buffer buffer\nld.param r0, [3]\n").unwrap();
+        use ParamKind::{Buffer, Scalar};
+        assert_eq!(k.param_kinds, [Scalar, Scalar, Buffer, Buffer]);
+        assert_eq!(k.bind(2, 2).unwrap(), [S(0), S(1), B(0), B(1)]);
+        assert_eq!(k.bind_args(&[0x100, 0x200], &[7, 9]).unwrap(), [7, 9, 0x100, 0x200]);
+        let e = k.bind(2, 1).unwrap_err().to_string();
+        assert!(
+            e.contains("takes 2 buffers and 2 scalars (parameters: scalar, scalar, buffer, buffer), but 2 buffers and 1 scalar"),
+            "{e}"
+        );
+        // No kinds: buffers first, then scalars, any counts.
+        let plain = assemble(".kernel p\n.params 4\nld.param r0, [3]\n").unwrap();
+        assert!(plain.param_kinds.is_empty());
+        assert_eq!(plain.bind(1, 3).unwrap(), [B(0), S(0), S(1), S(2)]);
+        // Errors: an unknown kind, fewer kinds than parameters read.
+        let e = assemble(".kernel e\n.params buffer, pointer\n").unwrap_err().to_string();
+        assert!(e.contains("line 2") && e.contains("found `pointer`"), "{e}");
+        let e = assemble(".kernel e\n.params buffer\nld.param r0, [1]\n").unwrap_err().to_string();
+        assert!(e.contains("reads parameter [1] but `.params` declares 1"), "{e}");
+        // A count and the kinds, in either order, or either twice.
+        for (a, b) in [("2", "buffer, scalar"), ("buffer, scalar", "2"), ("2", "2"), ("buffer", "buffer")] {
+            let e = assemble(&format!(".kernel e\n.params {a}\n.params {b}\n")).unwrap_err().to_string();
+            assert!(
+                e.contains("line 3") && e.contains("needs a count or the parameters' kinds, once"),
+                "{a} / {b}: {e}"
+            );
+        }
+    }
 
     #[test]
     fn errors_have_line_numbers() {
@@ -1515,6 +1763,65 @@ mod tests {
         assert_eq!(k.instrs.len(), k2.instrs.len());
         for (a, b) in k.instrs.iter().zip(&k2.instrs) {
             assert_eq!((a.op, a.dst, a.srcs, a.ty, a.guard), (b.op, b.dst, b.srcs, b.ty, b.guard));
+        }
+    }
+
+    #[test]
+    fn xop_forms_and_name_table() {
+        let k = assemble(
+            "
+            .kernel x
+            xop.pymma {r16..r23}, {r0..r3}, {r4..r7}, {r8..r15}
+            xop.pymma.3 r30, r1
+            @p1 xop.u8.255 {r40, r41}, r2, {r4..r5}
+            xop.add r31, r1, r2, r3
+            ",
+        )
+        .unwrap();
+        assert_eq!(k.xop_names, ["pymma", "u8", "add"]);
+        assert_eq!(k.instrs[0].op, Opcode::Xop { name: 0, func: 0 });
+        assert_eq!(k.instrs[0].dst, Operand::Vec { base: 16, n: 8 });
+        assert_eq!(k.instrs[0].srcs[2], Operand::Vec { base: 8, n: 8 });
+        assert_eq!(k.instrs[0].unit(), Unit::Custom);
+        assert_eq!(k.instrs[1].op, Opcode::Xop { name: 0, func: 3 });
+        assert_eq!(k.instrs[1].dst, Operand::Vec { base: 30, n: 1 });
+        assert_eq!(k.instrs[1].srcs[1], Operand::None);
+        assert_eq!(k.instrs[2].op, Opcode::Xop { name: 1, func: 255 });
+        assert_eq!(k.instrs[2].guard, Some((1, false)));
+        assert_eq!(k.xop_name(&k.instrs[3]), Some("add"));
+        assert_eq!(k.regs_used, 42);
+        // The pretty-printed program assembles to the same code.
+        let body: String = k
+            .disasm()
+            .lines()
+            .skip(2)
+            .map(|l| l.trim().split_once(char::is_whitespace).map_or("", |(_, r)| r).trim().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let k2 = assemble(&format!(".kernel x\n{body}")).unwrap();
+        assert_eq!(k2.xop_names, k.xop_names);
+        for (a, b) in k.instrs.iter().zip(&k2.instrs) {
+            assert_eq!((a.op, a.dst, a.srcs, a.guard), (b.op, b.dst, b.srcs, b.guard));
+        }
+    }
+
+    #[test]
+    fn xop_errors() {
+        for (src, want) in [
+            ("xop r1, r2", "needs a custom unit name"),
+            ("xop.Bad-name r1, r2", "bad custom unit name"),
+            ("xop.9lives r1, r2", "bad custom unit name"),
+            ("xop.abcdefghijklmnopq r1, r2", "bad custom unit name"),
+            ("xop.mma.256 r1, r2", "0..=255"),
+            ("xop.mma.f r1, r2", "0..=255"),
+            ("xop.mma.1.2 r1, r2", "too many modifiers"),
+            ("xop.mma r1", "a destination and one to three sources"),
+            ("xop.mma r1, r2, r3, r4, r5", "a destination and one to three sources"),
+            ("xop.mma {r1, r3}, r2", "consecutive"),
+            ("xop.mma 5, r2", "consecutive registers"),
+        ] {
+            let e = assemble(src).unwrap_err().to_string();
+            assert!(e.contains(want) && e.contains("line 1"), "{src}: {e}");
         }
     }
 }

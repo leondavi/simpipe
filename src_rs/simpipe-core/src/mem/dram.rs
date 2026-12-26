@@ -1095,7 +1095,7 @@ impl Dram {
     /// Read `bytes` at `addr` requested at `now`; returns completion cycle.
     pub fn access(&mut self, addr: Addr, bytes: u32, write: bool, now: Cycle) -> Cycle {
         if write {
-            self.write(addr, bytes, now);
+            self.post(addr, bytes, now);
             return now + self.cfg.overhead as u64;
         }
         let half = self.cfg.overhead as u64 / 2;
@@ -1117,7 +1117,32 @@ impl Dram {
     /// the low watermark (half of it) remain. The writes of one episode are
     /// issued row-sorted, so FR-FCFS serves them as row hits where it can,
     /// and reads after the episode pay the write-to-read turnaround.
-    pub fn write(&mut self, addr: Addr, bytes: u32, now: Cycle) {
+    ///
+    /// Returns the cycle the write is accepted: at once while fewer than
+    /// `write_queue` writes of its channel are still pending (queued, or
+    /// booked with their data not yet on the bus), else when enough of
+    /// them, the oldest booked first, have crossed the bus. The write-back buffers above wait for it
+    /// (see `MemSystem::wb_accept`), so a stream of writes cannot run ahead
+    /// of the bus.
+    pub fn write(&mut self, addr: Addr, bytes: u32, now: Cycle) -> Cycle {
+        let (ch, at) = self.post(addr, bytes, now);
+        let cap = self.cfg.write_queue.max(1) as usize;
+        // The booked writes in column order, with the running maximum of
+        // their data ends: those before `first` are all on the bus.
+        let c = &self.chans[ch];
+        let first = c.wr.partition_point(|&(_, _, m)| m <= at);
+        let booked = c.wr.len() - first;
+        if booked + c.write_q.len() <= cap || booked == 0 {
+            return now;
+        }
+        // Room once the oldest `pending - cap` of them have crossed it.
+        let k = (booked + c.write_q.len() - cap).min(booked);
+        c.wr[first + k - 1].2.max(now)
+    }
+
+    /// Post a write without asking when it is accepted (a flush of every
+    /// dirty line at the end of a run): its channel and arrival.
+    pub fn post(&mut self, addr: Addr, bytes: u32, now: Cycle) -> (usize, Cycle) {
         self.stats.writes += 1;
         let ch = self.map(addr).0;
         bump_channel(&mut self.stats.channel_writes, ch, self.chans.len(), 1);
@@ -1126,6 +1151,7 @@ impl Dram {
         if self.reads_done(ch, at) || self.chans[ch].write_q.len() >= self.cfg.write_queue.max(1) as usize {
             self.write_mode(ch, at);
         }
+        (ch, at)
     }
 
     /// No read of channel `ch` waits at `at`: every booked read column is
@@ -1232,23 +1258,30 @@ impl Dram {
 
     /// Forget all bookings (after functional warm-up) but keep the open rows.
     pub fn reset_timing(&mut self) {
+        self.reset_timing_at(0);
+    }
+
+    /// [`Dram::reset_timing`] for a timeline that goes on at cycle `t` (a
+    /// sampled run's next detailed window): the open rows were opened at
+    /// `t`, so they are still open there.
+    pub fn reset_timing_at(&mut self, t: Cycle) {
         let bw = bus_cap(self.cfg.bytes_per_cycle);
         let banks = self.cfg.banks.max(1) as usize;
         for i in 0..self.banks.len() {
             let row = self.banks[i].epochs.back().map(|e| e.row);
-            let limit = self.refresh_limit(i / banks, 0);
+            let limit = self.refresh_limit(i / banks, t);
             let bank = &mut self.banks[i];
             bank.epochs.clear();
             bank.cols = Calendar::new(1);
             if let Some(row) = row {
                 bank.epochs.push_back(Epoch {
                     row,
-                    opened_at: 0,
-                    act: 0,
-                    last_col: 0,
+                    opened_at: t,
+                    act: t,
+                    last_col: t,
                     close: NONE,
                     limit,
-                    pre_ok: 0,
+                    pre_ok: t,
                     served: 0,
                 });
             }
@@ -1267,7 +1300,7 @@ impl Dram {
             // Posted writes stay queued, but their arrival times belong to
             // the old timeline (a warm-up clock runs far ahead).
             for w in c.write_q.iter_mut() {
-                w.2 = 0;
+                w.2 = t;
             }
         }
         for c in self.bus.iter_mut() {
@@ -1276,7 +1309,7 @@ impl Dram {
         for c in self.groups.iter_mut() {
             *c = Calendar::new(1);
         }
-        self.floor = 0;
+        self.floor = t;
     }
 }
 
@@ -1326,6 +1359,21 @@ mod tests {
         let t = d.access(r2, 64, false, 100);
         assert!(t < 2_000, "read after the reset done at {t}");
         assert_eq!(d.stats.writes, 1);
+    }
+
+    /// Sampled runs go on at their own cycle after a functional warm-up: a
+    /// row the warm-up left open is still open there (it is not taken as
+    /// opened at cycle 0 and closed by the page policy long ago).
+    #[test]
+    fn rows_kept_open_by_a_reset_are_open_where_the_timeline_goes_on() {
+        let cfg = DramConfig { t_refi: 0, ..DramConfig::default() };
+        let mut d = Dram::new(cfg);
+        d.access(0, 64, false, 0);
+        let same_row = (1..).map(|k: u64| k * 64).find(|&a| d.map(a) == d.map(0)).unwrap();
+        d.reset_timing_at(5_000_000);
+        let hits = d.stats.row_hits;
+        d.access(same_row, 64, false, 5_000_000);
+        assert_eq!(d.stats.row_hits, hits + 1, "a row hit on the row left open");
     }
 
     #[test]

@@ -672,7 +672,12 @@ impl MemSystem {
             Some((s, mc)) => self.send(Endpoint::Slice(s), Endpoint::Mc(mc), bytes + CTRL_BYTES, t),
             None => t,
         };
-        self.dram.write(addr, bytes, t);
+        if self.wb_flush {
+            self.dram.post(addr, bytes, t);
+        } else {
+            let accept = self.dram.write(addr, bytes, t);
+            self.wb_accept = self.wb_accept.max(accept);
+        }
     }
 
     /// A core's access through the uncore: the private caches as usual,
@@ -757,7 +762,13 @@ impl MemSystem {
     fn write_home(&mut self, u: &Uncore, home: Option<usize>, line_base: Addr, bytes: u32, t: Cycle) {
         match home {
             Some(s) => self.writeback(u.slices[s], line_base, t),
-            None => self.dram.write(line_base, bytes, t),
+            None if self.wb_flush => {
+                self.dram.post(line_base, bytes, t);
+            }
+            None => {
+                let accept = self.dram.write(line_base, bytes, t);
+                self.wb_accept = self.wb_accept.max(accept);
+            }
         }
     }
 

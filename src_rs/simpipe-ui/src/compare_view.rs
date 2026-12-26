@@ -98,7 +98,7 @@ impl App {
     }
 
     fn compare_pick_file(&mut self, side: usize) {
-        if let Some(p) = rfd::FileDialog::new()
+        if let Some(p) = crate::dialogs::FileDialog::new()
             .set_title(format!("Load run {} (statistics JSON)", NAME[side]))
             .add_filter("Statistics JSON", &["json"])
             .pick_file()
@@ -165,7 +165,7 @@ impl App {
     fn compare_export_csv(&mut self, rows: &[compare::Delta]) {
         let (Some(a), Some(b)) = (&self.compare.runs[0], &self.compare.runs[1]) else { return };
         let text = compare::csv(a, b, rows);
-        if let Some(p) = rfd::FileDialog::new()
+        if let Some(p) = crate::dialogs::FileDialog::new()
             .set_title("Export the comparison (CSV)")
             .add_filter("CSV", &["csv"])
             .set_file_name("comparison.csv")
@@ -225,45 +225,59 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(has_source && !busy, |ui| {
-                    if widgets::button_sized(ui, Some(Icon::Play), "Run A and B", Kind::Run, 32.0)
-                        .on_hover_text("Run the loaded program on both configurations, in parallel")
-                        .on_disabled_hover_text(if busy { "Running" } else { "Load a program first" })
-                        .clicked()
-                    {
-                        run = true;
+            // The controls wrap as groups on a narrow window; the status
+            // line moves below them when it does not fit beside them.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                widgets::wrap_group(ui, "compare_run", |ui| {
+                    ui.add_enabled_ui(has_source && !busy, |ui| {
+                        if widgets::button_sized(ui, Some(Icon::Play), "Run A and B", Kind::Run, 32.0)
+                            .on_hover_text("Run the loaded program on both configurations, in parallel")
+                            .on_disabled_hover_text(if busy { "Running" } else { "Load a program first" })
+                            .clicked()
+                        {
+                            run = true;
+                        }
+                    });
+                });
+                widgets::wrap_group(ui, "compare_limit", |ui| {
+                    ui.label(theme::dim("Instruction limit"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.compare.max_insts)
+                            .speed(10_000.0)
+                            .custom_formatter(|v, _| fmt_sep(v.max(0.0) as u64))
+                            .custom_parser(|t| t.replace([',', '_', ' '], "").parse::<f64>().ok())
+                            .suffix(" insts"),
+                    )
+                    .on_hover_text("0 runs the whole program");
+                });
+                widgets::wrap_group(ui, "compare_swap", |ui| {
+                    if widgets::button(ui, None, "Swap A and B", Kind::Ghost).clicked() {
+                        swap = true;
                     }
                 });
-                ui.label(theme::dim("Instruction limit"));
-                ui.add(
-                    egui::DragValue::new(&mut self.compare.max_insts)
-                        .speed(10_000.0)
-                        .custom_formatter(|v, _| fmt_sep(v.max(0.0) as u64))
-                        .custom_parser(|t| t.replace([',', '_', ' '], "").parse::<f64>().ok())
-                        .suffix(" insts"),
-                )
-                .on_hover_text("0 runs the whole program");
-                if widgets::button(ui, None, "Swap A and B", Kind::Ghost).clicked() {
-                    swap = true;
-                }
-                if busy {
-                    ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
+                let status = if busy {
                     let left: Vec<&str> = self
                         .compare
                         .runner
                         .as_ref()
                         .map(|r| (0..2).filter(|i| r.pending[*i]).map(|i| NAME[i]).collect())
                         .unwrap_or_default();
-                    ui.label(theme::hint(format!("running {}", left.join(" and "))));
+                    format!("running {}", left.join(" and "))
                 } else if !has_source {
-                    ui.label(theme::hint(format!(
-                        "Load a program to run it on both ({} to import one).",
-                        crate::session::sc("O")
-                    )));
+                    format!("Load a program to run it on both ({} to import one).", crate::session::sc("O"))
                 } else {
-                    ui.label(theme::hint(format!("Program: {}", self.program_name)));
+                    format!("Program: {}", self.program_name)
+                };
+                let spinner = if busy { 24.0 } else { 0.0 };
+                let need = widgets::text_width(ui, &status, egui::TextStyle::Body.resolve(ui.style())) + spinner;
+                if need > ui.available_size_before_wrap().x {
+                    ui.end_row();
                 }
+                if busy {
+                    ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
+                }
+                ui.add(egui::Label::new(theme::hint(status)).truncate());
             });
         });
         if run {
@@ -283,7 +297,7 @@ impl App {
                 self.compare.errors[i] = None;
             }
             Some((i, 4)) => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = crate::dialogs::FileDialog::new()
                     .set_title("Configuration file")
                     .add_filter("Config", &["json", "toml"])
                     .pick_file()
@@ -486,20 +500,36 @@ impl App {
         let mut pick = None;
         theme::card_frame().show(ui, |ui| {
             ui.set_width(w - 30.0);
-            ui.horizontal(|ui| {
-                ui.label(theme::h("Over time"));
-                egui::ComboBox::from_id_salt("cmp_series").selected_text(kind.label()).show_ui(ui, |ui| {
-                    for k in SeriesKind::ALL {
-                        ui.selectable_value(&mut self.compare.series, k, k.label());
-                    }
+            // The export menu keeps the top-right corner; the controls take
+            // the rest of the row and wrap as groups when it is narrow.
+            ui.horizontal_top(|ui| {
+                let menu_w = 28.0;
+                let controls_w = ui.available_width() - menu_w - ui.spacing().item_spacing.x;
+                let wrap = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
+                ui.allocate_ui_with_layout(egui::vec2(controls_w, 0.0), wrap, |ui| {
+                    ui.set_width(controls_w);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    widgets::wrap_group(ui, "cmp_series_pick", |ui| {
+                        ui.label(theme::h("Over time"));
+                        egui::ComboBox::from_id_salt("cmp_series").selected_text(kind.label()).show_ui(ui, |ui| {
+                            for k in SeriesKind::ALL {
+                                ui.selectable_value(&mut self.compare.series, k, k.label());
+                            }
+                        });
+                    });
+                    widgets::wrap_group(ui, "cmp_series_x", |ui| {
+                        let sel = usize::from(!self.compare.by_insts);
+                        if let Some(i) = widgets::segmented(ui, "cmp_x", &["Instructions", "Cycles"], sel, 26.0) {
+                            self.compare.by_insts = i == 0;
+                        }
+                    });
+                    widgets::wrap_group(ui, "cmp_series_smooth", |ui| {
+                        ui.checkbox(&mut self.compare.smooth, "Smooth").on_hover_text(
+                            "A moving average over about 5% of the run (the samples are short intervals)",
+                        );
+                    });
                 });
-                let sel = usize::from(!self.compare.by_insts);
-                if let Some(i) = widgets::segmented(ui, "cmp_x", &["Instructions", "Cycles"], sel, 26.0) {
-                    self.compare.by_insts = i == 0;
-                }
-                ui.checkbox(&mut self.compare.smooth, "Smooth")
-                    .on_hover_text("A moving average over about 5% of the run (the samples are short intervals)");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     pick = export::plot_menu(ui, id);
                 });
             });

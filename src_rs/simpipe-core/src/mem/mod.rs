@@ -9,6 +9,7 @@ pub mod dram_presets;
 mod dram_ref;
 pub mod guest;
 pub mod noc;
+mod occupancy;
 pub mod prefetch;
 pub mod replacement;
 pub mod xbar;

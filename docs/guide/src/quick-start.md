@@ -45,10 +45,24 @@ If you want to drive simpipe from Python or a notebook, install the package from
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7
 ```
 
-Step 7 below writes a first script with it.
+Step 7 below writes a first script with it. To build your own architectures, see [Custom architectures in Python](custom-architectures.html); for hardware components written in Python, add NumPy with the `components` extra: `pip install "simpipe[components]==0.1.7" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7`.
+
+### Python mode (optional)
+
+The command line and the desktop app run every built-in architecture as they are. Architectures with [hardware components written in Python](python-components.html) need a private Python environment, which simpipe sets up only when you ask for it: tick *Python components* in the app's Settings, run `simpipe python enable`, or add the flag to the one-line installer:
+
+```shell
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh -s -- --with-python
+```
+
+```powershell
+$env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
+```
+
+It needs Python 3.9 or newer on the machine and takes about 60 MB (`--torch` or `SIMPIPE_WITH_TORCH=1` adds PyTorch). If it can't be set up, simpipe is still installed. [Python mode](python-mode.html) has the details.
 
 ### Download an installer yourself
 
@@ -74,13 +88,13 @@ To update, run a newer setup program: it replaces the old version in place and k
 For scripts and lab machines, the setup program runs without any window:
 
 ```powershell
-.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
-.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
-.\simpipe-0.1.6-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
+.\simpipe-0.1.7-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
+.\simpipe-0.1.7-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
+.\simpipe-0.1.7-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
 & "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT                                  # uninstall
 ```
 
-`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.6-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
+`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.7-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
 
 For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
 
@@ -103,6 +117,7 @@ On Linux, building the desktop app also needs the keyboard library headers, for 
 simpipe ships prebuilt static Linux binaries for RISC-V and x86-64, and `simpipe` finds them by name, so you can start experimenting before you write a line of code:
 
 - CoreMark, Dhrystone and 17 Embench-IoT benchmarks (`coremark`, `embench-crc32`, ...);
+- six Benchmarks Game programs and five MachSuite kernels (`bg-nbody`, `mach-nw`, ...);
 - loop and memory kernels (`loop-matmul`, `mem-chase`, `mem-bfs`, ...);
 - multithreaded programs: small pthreads demos (`mt-*`) and a parallel benchmark suite (`par-*`) (OpenMP programs run too; build the example kernels with `examples/multicore/build_openmp.sh`, see [OpenMP](multicore.html#openmp));
 - the assembly teaching demos (`dep_chain.s`, `branchy.s`, ...) and the GPU kernels (`vector_add.simt`, ...).
@@ -122,9 +137,9 @@ The program's own output comes first (on stdout), then simpipe's report (on stde
 ```output title="output"
 2K performance run parameters for coremark.
 CoreMark Size    : 666
-Total ticks      : 469
-Total time (secs): 0.000469
-Iterations/Sec   : 21321.961620
+Total ticks      : 467
+Total time (secs): 0.000467
+Iterations/Sec   : 21413.276231
 ERROR! Must execute for at least 10 secs for a valid result!
 Iterations       : 10
 Compiler version : Clang 22.1.8
@@ -141,21 +156,21 @@ Errors detected
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1463078
-instructions  : 3564162
-IPC           : 2.4361
-host time     : 0.367s (9698.7 KIPS)
+cycles        : 1456665
+instructions  : 3564371
+IPC           : 2.4469
+host time     : 0.338s (10541.5 KIPS)
 --- core 0 [ooo]
-  IPC 2.4361  CPI 0.4105  uops 3564162  squashed 2773
-  branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
-  top-down: retiring 60.9%  bad-spec 7.3%  frontend 18.3%  backend-mem 8.2%  backend-core 5.3%
-  avg ROB occ 56.5  IQ occ 30.4  avg load latency 4.0  store->load forwards 33627
-l1i   accesses     387972  miss rate   0.06%  MPKI    0.07  mshr-merge 172  prefetch 342/308 useful
-l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+  IPC 2.4469  CPI 0.4087  uops 3564371  squashed 2769
+  branches 751728  mispredicts 5259  MPKI 1.48  accuracy 99.30%
+  top-down: retiring 61.2%  bad-spec 6.7%  frontend 18.2%  backend-mem 8.4%  backend-core 5.5%
+  avg ROB occ 57.2  IQ occ 30.7  avg load latency 4.0  store->load forwards 33594
+l1i   accesses     387428  miss rate   0.06%  MPKI    0.07  mshr-merge 171  prefetch 342/308 useful
+l1d   accesses     800422  miss rate   0.08%  MPKI    0.18  mshr-merge 528  prefetch 51/38 useful
 l2    accesses        176  miss rate  86.36%  MPKI    0.04  mshr-merge 17  prefetch 135/41 useful
 l3    accesses        135  miss rate 100.00%  MPKI    0.04  mshr-merge 0  prefetch 0/0 useful
-dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
-energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
+dram  reads 579  writes 0  row-hit 78.9%  avg latency 108.9
+energy 0.6313 mJ  avg power 1.300 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
 :::warning "ERROR! Must execute for at least 10 secs" is expected
@@ -166,8 +181,8 @@ The lines that matter most at first are these; the [understanding results](resul
 
 | Line | What it tells you |
 |---|---|
-| `cycles`, `instructions`, `IPC` | 3.56 million instructions in 1.46 million cycles: 2.44 instructions per cycle |
-| `branches ... MPKI 1.61` | 1.61 branch mispredictions per thousand instructions; TAGE predicts 99.24% of branches correctly |
+| `cycles`, `instructions`, `IPC` | 3.56 million instructions in 1.46 million cycles: 2.45 instructions per cycle |
+| `branches ... MPKI 1.48` | 1.48 branch mispredictions per thousand instructions; TAGE predicts 99.30% of branches correctly |
 | `top-down` | Where the issue slots went: 61% did useful work, 18% were lost waiting for the front end, 8% waiting for memory |
 | `l1d ... miss rate 0.08%` | CoreMark's data fits in the 32 KiB L1 data cache |
 | `Total ticks`, `Iterations/Sec` | CoreMark's own timing, in microseconds of simulated time: 1.46 million cycles at 3 GHz. Programs see the simulated clock, so each configuration reports its own score |
@@ -225,13 +240,13 @@ Everything after `--` goes to the program: here, the thread count and the array 
   core     IPC         insts   share  L1D miss  coh. misses
      0   1.252        266240   25.1%    52.85%            6
      1   1.234        262519   24.8%    54.45%            9
-     2   1.256        267388   25.3%    53.30%           20
-     3   1.234        262519   24.8%    54.00%            5
+     2   1.256        267388   25.3%    53.31%           20
+     3   1.234        262519   24.8%    54.01%            5
   4 busy cores: IPC min 1.234 mean 1.244 max 1.256  load imbalance (max/mean insts) 1.01
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
     1000          8588    0.8%   0.338  0,2              4      1       3   12.0%    0.0%    0.0%   88.0%    0.0%    0.0%    0.0%
     1001        262519   24.8%   1.746  1                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
-    1002        262519   24.8%   1.951  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1002        262519   24.8%   1.949  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1003        262519   24.8%   1.499  3                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1004        262521   24.8%   1.384  0                1      0       0   99.3%    0.7%    0.0%    0.0%    0.0%    0.0%    0.0%
 ```

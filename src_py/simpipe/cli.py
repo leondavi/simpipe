@@ -4,24 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .config import Config, gpu_presets, presets
+from .config import Config, _kind_first, _parse_setting, gpu_presets, presets
 from .gpu import Device, Kernel
 from .sim import Simulator, execute, run_trace
 from .stats import table
+from ._pipe import closed_pipe
 from ._text import read_text, write_text
 from .sweep import sweep
-
-
-def _parse_value(v: str):
-    try:
-        return json.loads(v)
-    except json.JSONDecodeError:
-        return v
 
 
 def _config(args) -> Config:
@@ -40,9 +35,9 @@ def _config(args) -> Config:
         cfg = Config.from_dict(data)
     else:
         cfg = Config.preset(args.preset)
-    for kv in args.set or []:
-        k, _, v = kv.partition("=")
-        cfg.set(k.strip(), _parse_value(v.strip()))
+    sets = [kv.partition("=") for kv in args.set or []]
+    for k, v in _kind_first((k.strip(), _parse_setting(v.strip())) for k, _, v in sets):
+        cfg.set(k, v)
     if getattr(args, "max_insts", None):
         cfg["sim.max_insts"] = args.max_insts
     return cfg
@@ -50,6 +45,13 @@ def _config(args) -> Config:
 
 def main(argv: Optional[List[str]] = None) -> int:
     """Entry point of the ``simpipe-py`` command; returns the exit status."""
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["delegate"]:
+        # Hidden: the `simpipe` CLI and the desktop app run architectures
+        # with Python components through it (see simpipe.hw._delegate).
+        from .hw._delegate import main as delegate_main
+
+        return delegate_main()
     # Program output may hold characters the console or pipe encoding lacks
     # (a legacy code page on Windows): replace them instead of failing.
     for stream in (sys.stdout, sys.stderr):
@@ -60,10 +62,43 @@ def main(argv: Optional[List[str]] = None) -> int:
             except (ValueError, OSError):  # pragma: no cover - a detached stream
                 pass
     try:
-        return _main(argv)
-    except (ValueError, KeyError, RuntimeError, OSError) as e:
+        code = _main(argv)
+        # Flush here, where a reader that has gone can still be handled.
+        sys.stdout.flush()
+        return code
+    except KeyboardInterrupt:
+        _quiet_stdout()
+        print("simpipe-py: interrupted", file=sys.stderr)
+        return 130
+    except OSError as e:
+        if closed_pipe(e, _stdout_fd()):
+            # `simpipe-py ... | head`: the reader has gone. Point stdout at
+            # the null device so the interpreter's final flush cannot fail
+            # again.
+            _quiet_stdout()
+            return 0
         print(f"simpipe-py: {e}", file=sys.stderr)
         return 2
+    except (ValueError, KeyError, RuntimeError) as e:
+        print(f"simpipe-py: {e}", file=sys.stderr)
+        return 2
+
+
+def _stdout_fd() -> Optional[int]:
+    try:
+        return sys.stdout.fileno()
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _quiet_stdout() -> None:
+    """Send whatever is left in stdout's buffer, and later writes, to the
+    null device (a broken pipe or an interrupt mid-write)."""
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):  # pragma: no cover - no real stdout
+        pass
 
 
 def _main(argv: Optional[List[str]] = None) -> int:
@@ -143,7 +178,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         params = {}
         for p in a.param:
             k, _, vs = p.partition("=")
-            params[k] = [_parse_value(v) for v in vs.split(",")]
+            params[k] = [_parse_setting(v) for v in vs.split(",")]
         rows = sweep(a.program, _config(a), params, jobs=a.jobs)
         print(table(rows, list(params) + ["ipc", "cycles", "branch_mpki", "l1d_miss_rate", "error"]))
         return 0
@@ -151,7 +186,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         dev = Device(a.preset)
         k = Kernel.from_file(a.kernel)
         bufs = [dev.array([float(i) for i in range(a.n)], "f32") for _ in range(a.buffers)]
-        scalars = [_parse_value(s) for s in a.scalar]
+        scalars = [_parse_setting(s) for s in a.scalar]
         gst = dev.launch(k, a.grid, a.block, [*bufs, *scalars])
         print(json.dumps({k: gst[k] for k in ("cycles", "ipc") if k in gst}, indent=2))
         for i, b in enumerate(bufs):

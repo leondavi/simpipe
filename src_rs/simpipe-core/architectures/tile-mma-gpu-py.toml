@@ -1,0 +1,20 @@
+# tile-mma-gpu with the tile unit written in Python and NumPy
+# (simpipe.hw.examples.TileMma). Needs Python components (see mac-soc-py).
+#   simpipe gpu KERNEL -c tile-mma-gpu-py ...
+preset = "edu-small"
+name = "tile-mma-gpu-py"
+
+[arch]
+name = "tile-mma-gpu-py"
+description = "edu-small with a tile matrix-multiply unit per CU written in Python"
+kind = "gpu"
+version = "1"
+tags = ["accelerator", "matrix", "python"]
+
+[[custom_units]]
+name = "mma"
+impl = "python:simpipe.hw.examples:TileMma"
+units = 1
+latency = 8
+interval = 1
+params = { m = 16, n = 16, k = 16, input = "i8" }

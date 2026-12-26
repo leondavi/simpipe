@@ -1,0 +1,21 @@
+# mac-soc with the MAC array written in Python and NumPy
+# (simpipe.hw.examples.MacArray). Needs Python components: from Python,
+# run it with python_components=True; from the command line or the app,
+# turn on Python mode (simpipe python enable / Settings).
+#   simpipe run PROGRAM -c mac-soc-py
+preset = "inorder-dual"
+name = "mac-soc-py"
+
+[arch]
+name = "mac-soc-py"
+description = "Dual-issue in-order core with a 4x4 int8 MAC array written in Python"
+kind = "cpu"
+version = "1"
+tags = ["accelerator", "teaching", "python"]
+
+[[custom.units]]
+name = "mac"
+slot = 0
+impl = "python:simpipe.hw.examples:MacArray"
+latency = 4
+params = { m = 4, n = 4, k = 16 }

@@ -136,6 +136,7 @@ For `vector_add` the translation looks like this (with comments added on the rig
 //   [2] __global pointer (buffer address)
 //   [3] int
 .kernel vector_add
+.params buffer, buffer, buffer, scalar
 BB0:
     ld.param r0, [0]
     ld.param r1, [1]
@@ -187,7 +188,19 @@ In Python, arguments are passed in the kernel's parameter order and can be mixed
 ```python
 k = gpu.Kernel.from_file("examples/gpu/opencl/saxpy.cl")
 st = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])
+st = dev.launch(k, grid=16, block=256, args=k.bind([x, y], [4096, 2.0]))   # the same, buffers and scalars apart
 ```
+
+`kernel.param_kinds` lists each parameter's kind (`"buffer"` or `"scalar"`), and `launch` rejects a buffer passed to a scalar parameter, a float passed to a buffer parameter, or a wrong number of arguments.
+
+The command line and the app take the buffers (`--buffer`) and the scalars (`--scalar`) apart, and bind them by kind: the buffers go to the `__global` pointer parameters and the scalars to the others, each in the order given, whatever order the kernel declares its parameters in. So `saxpy.cl` runs like `saxpy.simt`, buffers first:
+
+```shell
+simpipe gpu examples/gpu/opencl/saxpy.cl --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --scalar 1024 --scalar 2.0
+```
+
+The translator records the kinds in the generated SIMT as a `.params buffer, scalar, ...` directive, which hand-written SIMT kernels may use too (`examples/gpu/saxpy.simt` does); a kernel without it takes its buffers first and its scalars after them. A kernel gives either `.params N` (a count) or the kinds, once. When the kinds are known, the numbers of buffers and scalars must match the parameters, and a launch plan's `args` (`simpipe gpu --plan`) must give a buffer name for every buffer parameter and a number for every scalar one: `args = [1024, 2.0, "x", "y"]` for `saxpy.simt` fails with `kernel saxpy: parameter 0 is a buffer, got the scalar 1024`.
 
 ## Parameter mapping
 
@@ -416,6 +429,31 @@ python3 examples/gpu/opencl/suite/run_suite.py edu-tiny edu-small research-mediu
 ```
 
 The same checks run in the Rust tests (`cargo test --release -p simpipe-core --test gpu_suite`). The suite's README lists every kernel's launch shape and the expected results.
+
+## Third-party benchmarks
+
+[`examples/gpu/thirdparty`](https://github.com/leondavi/simpipe/tree/master/examples/gpu/thirdparty) holds eleven kernels from four open-source GPU benchmark suites, adapted to the OpenCL C subset above (single precision, local arrays instead of `__local` pointer arguments, buffers before scalars). Each one keeps its suite's copyright notice and license, lists its changes at the top of the source, and comes with its SIMT translation (so it runs without a compiler) and a launch plan, `examples/gpu/plans/tp-<name>.toml`, that holds the inputs and replays the launches of the upstream host program:
+
+| Benchmark | Suite | What it exercises | License |
+|---|---|---|---|
+| `hotspot` | Rodinia 3.1 | 2-D stencil with ghost zones in local memory, barriers in a loop | Rodinia (BSD-style) |
+| `bfs` | Rodinia 3.1 | graph traversal: divergence, irregular gathers, 20 short launches | Rodinia (BSD-style) |
+| `pathfinder` | Rodinia 3.1 | dynamic programming row by row in local memory | Rodinia (BSD-style) |
+| `lud` | Rodinia 3.1 | blocked dense LU decomposition, three kernels | Rodinia (BSD-style) |
+| `reduction` | SHOC | tree reduction in local memory | BSD-3-Clause |
+| `scan` | SHOC | Kogge-Stone prefix sum in local memory, three kernels | BSD-3-Clause |
+| `md` | SHOC | Lennard-Jones forces from a neighbour list: uncoalesced gathers, a divergent cutoff | BSD-3-Clause |
+| `spmv` | Parboil 2.5 | sparse matrix-vector product in JDS form | NCSA |
+| `tpacf` | Parboil 2.5 | correlation histogram with local-memory atomics and a binary search | NCSA |
+| `mri_q` | Parboil 2.5 | compute-bound sine and cosine (the SFU) | NCSA |
+| `convolution` | Khronos OpenCL SDK | 3 x 3 convolution of an image held in a buffer | Apache-2.0 |
+
+```shell
+simpipe gpu --plan examples/gpu/plans/tp-tpacf.toml -p research-medium --model mimd
+python3 examples/gpu/thirdparty/check.py -p edu-small research-medium -m simt its mimd
+```
+
+`check.py` runs the plans and compares every result with a NumPy reference (integers exactly, floats within a stated tolerance); `cargo test --release -p simpipe-core --test gpu_thirdparty` runs the same checks in Rust. The directory's README has the sources and versions, the changes made, the cycle counts under SIMT, ITS and MIMD, and the candidates that were left out and why.
 
 ## SIMT or OpenCL: when to use which
 

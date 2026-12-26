@@ -109,8 +109,12 @@ pub struct SmActivity {
     pub ldst_busy: Vec<u64>,
     /// Busy cycles of every matrix unit.
     pub matrix_busy: Vec<u64>,
+    /// Busy cycles of every custom unit, per configured unit (empty
+    /// without custom units).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_busy: Vec<Vec<u64>>,
     /// Cycles the shared-memory banks were occupied (one per
-    /// conflict-serialized wavefront).
+    /// conflict-serialized round of bank accesses).
     pub smem_busy: u64,
     /// Global memory sector requests sent to the L1 (loads) or the L2
     /// (stores and atomics).
@@ -147,6 +151,9 @@ pub struct UnitMix {
     /// Matrix-unit instructions (`tmac`).
     #[serde(default)]
     pub matrix: u64,
+    /// Custom-unit instructions (`xop`).
+    #[serde(default)]
+    pub custom: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -201,6 +208,11 @@ pub struct LaunchStats {
     pub shared_insts: u64,
     /// Extra serialized cycles caused by shared-memory bank conflicts.
     pub shared_bank_conflicts: u64,
+    /// Rounds of bank accesses the local-memory banks served (one bank
+    /// access per bank per round): per access, the cycles its conflict
+    /// degree serializes it into (a vector access of `n` words per lane
+    /// takes at least `n` of them).
+    pub local_bank_rounds: u64,
     pub atomic_insts: u64,
     pub barriers: u64,
     pub l1: CacheStats,
@@ -282,6 +294,31 @@ pub struct LaunchStats {
     /// Work-group barrier timing: instances, arrival skew, release latency,
     /// fence drain and the cycles SGs waited.
     pub barrier: BarrierStats,
+    /// Every configured custom unit (`xop`): SG instructions and busy
+    /// cycles summed over the CUs (empty without custom units).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_units: Vec<CustomUnitStats>,
+    /// Host-side figures of the Python custom units, by unit name: call
+    /// times, CRC32 of their outputs, check counts and warnings. Host
+    /// dependent (excluded from determinism comparisons) and cumulative
+    /// since the device was created.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub python_components: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// A custom unit's activity in a launch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomUnitStats {
+    pub name: String,
+    #[serde(rename = "impl")]
+    pub impl_: String,
+    /// Units per CU.
+    pub units: u32,
+    /// SG instructions executed.
+    pub insts: u64,
+    /// Busy unit-cycles over every CU.
+    pub busy_cycles: u64,
 }
 
 /// Work-group barrier timing of a launch (see `barrier.release_latency`).

@@ -62,7 +62,9 @@ fn run(cmd: &[String], src: &str, file_name: &str) -> Result<Vec<u8>, String> {
             c.arg("-D__SIMPIPE_INT_SAT");
         }
         c.arg("-include").arg(&prelude).arg("-c").arg(&input).arg("-o").arg(&output);
-        c.current_dir(&dir);
+        // The compiler reads nothing: never the caller's standard input (a
+        // terminal, a notebook kernel's, a protocol pipe).
+        c.current_dir(&dir).stdin(std::process::Stdio::null());
         let out = c.output().map_err(|e| format!("cannot run `{}`: {e}", cmd.join(" ")))?;
         if !out.status.success() {
             let msg = String::from_utf8_lossy(&out.stderr).replace(&*dir.to_string_lossy(), "");

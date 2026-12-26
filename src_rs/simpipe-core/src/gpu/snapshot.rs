@@ -267,7 +267,7 @@ pub struct WgSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PipeSnapshot {
-    /// `alu`, `sfu`, `ldst` or `matrix`.
+    /// `alu`, `sfu`, `ldst`, `matrix`, or the name of a custom unit (`xop`).
     pub name: String,
     pub units: u32,
     /// Units busy in the last simulated cycle.

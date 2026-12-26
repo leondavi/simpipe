@@ -232,3 +232,21 @@ fn options_that_would_be_ignored_are_errors() {
     // With a GPU attached the override applies.
     ok(&["run", &hello, "-q", "--gpu-preset", "edu-tiny", "--gpu-set", "num_sms=2"]);
 }
+
+#[test]
+fn a_plan_runs_under_the_execution_model_of_model() {
+    let plan = repo("examples/gpu/plans/tp-md.toml");
+    let cycles = |extra: &[&str]| -> u64 {
+        let mut args = vec!["gpu", "--plan", plan.as_str(), "-p", "edu-small", "--json", "-"];
+        args.extend_from_slice(extra);
+        let (out, _) = ok(&args);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("standard output is one JSON document");
+        v["cycles"].as_u64().expect("plan cycles")
+    };
+    let mimd = cycles(&["-m", "mimd"]);
+    assert_eq!(mimd, cycles(&["-s", "exec_model=mimd"]), "-m sets the model of every launch");
+    assert_ne!(mimd, cycles(&["-m", "simt"]));
+    let out = simpipe(&["gpu", "--plan", plan.as_str(), "-m", "all"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--model all"));
+}

@@ -50,6 +50,23 @@ fn reports_add_up_on_every_preset() {
     }
 }
 
+/// An in-order core without branch prediction has no predictor: no
+/// predictor energy, dynamic or static, and nothing else changes.
+#[test]
+fn no_predictor_energy_without_branch_prediction() {
+    let src = looped("  addi a1, a1, 1\n  beqz a1, 1f\n1:\n", 300);
+    let on = preset("inorder-scalar").unwrap();
+    assert!(on.inorder.branch_prediction);
+    let mut off = on.clone();
+    off.inorder.branch_prediction = false;
+    let (a, b) = (run(on, &src), run(off, &src));
+    assert!(a.energy.of("bpred") > 0.0);
+    assert!(b.energy.components.iter().all(|c| c.name != "bpred"), "no bpred component");
+    check_totals(&b.energy, b.insts);
+    let fetch = b.cores[0].activity.fetched as f64;
+    assert!(fetch > 0.0 && b.energy.of("fetch") > 0.0);
+}
+
 /// Twice the iterations of a loop: about twice the dynamic energy of the
 /// structures the loop exercises, and the same per-event costs.
 #[test]
@@ -144,4 +161,40 @@ fn gpu_launch_energy() {
     check_totals(&a.energy, a.warp_insts);
     assert!(a.energy.of("cu.alu") > a.energy.of("cu.sfu"));
     assert!(b.energy.dynamic_j > 3.0 * a.energy.dynamic_j);
+}
+
+/// Functional-unit energy of squashed work counts the micro-ops that
+/// issued and were then squashed. Committed no-ops issue nowhere, so
+/// `issued - committed` would hide one squashed micro-op per no-op: with
+/// as many no-ops as squashed micro-ops it would charge nothing at all.
+#[test]
+fn squashed_micro_ops_that_issued_are_counted_exactly() {
+    // An unpredictable branch (a linear congruential generator's bit)
+    // around a block of no-ops (`pause`: `nop` itself is an `addi`).
+    let nops: String = (0..6).map(|_| "  pause\n").collect();
+    let body = format!(
+        "  mul s2, s2, s3\n  addi s2, s2, 13\n  srli t0, s2, 33\n  andi t0, t0, 1\n  beqz t0, 1f\n  addi s4, s4, 3\n\
+         {nops}1:\n  addi s6, s6, 1\n{nops}"
+    );
+    let src = looped(&body, 3000).replace("_start:\n", "_start:\n  li s2, 12345\n  li s3, 6364136223846793005\n");
+    let mut cfg = preset("ooo-medium").unwrap();
+    cfg.ooo.wrong_path = true;
+    let st = run(cfg.clone(), &src);
+    let c = &st.cores[0];
+    let a = &c.activity;
+    let nop = c.op_mix.get("nop").copied().unwrap_or(0);
+    assert!(nop > 10_000, "{nop} no-ops");
+    assert!(c.wrong_path.executed > 1000, "{:?}", c.wrong_path);
+    // Every issue is a committed micro-op other than a no-op, or one that
+    // was squashed after it issued.
+    assert_eq!(a.issued, c.uops - nop + a.squashed_issued);
+    assert!(a.squashed_issued >= c.wrong_path.executed);
+    assert!(a.squashed_issued > a.issued.saturating_sub(c.uops));
+    // The report charges them: more functional-unit energy than the
+    // committed operations alone.
+    let e = simpipe_core::energy::cpu_report(&cfg, &st);
+    let mut none = st.clone();
+    none.cores[0].activity.squashed_issued = 0;
+    let e0 = simpipe_core::energy::cpu_report(&cfg, &none);
+    assert!(e.of("fu") > e0.of("fu"), "{}", e.report());
 }

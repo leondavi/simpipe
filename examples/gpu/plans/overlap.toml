@@ -37,7 +37,7 @@ stream = 1
 launch = "saxpy"
 grid = 16
 block = 256
-args = [4096, 2.0, "x", "y"]
+args = ["x", "y", 4096, 2.0]
 [[command]]
 stream = 1
 download = "y"

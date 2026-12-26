@@ -796,6 +796,8 @@ impl X86Frontend {
             // The device interface of heterogeneous mode: the same numbers
             // and arguments on both ISAs.
             crate::hetero::nr::FIRST..=crate::hetero::nr::LAST => n,
+            // Custom units (`crate::ext`): the same number on both ISAs.
+            crate::ext::SIMPIPE_CX => n,
             267 | 89 => nr::READLINKAT,
             17 => nr::PREAD64,
             56 => nr::CLONE,
@@ -904,6 +906,9 @@ impl X86Frontend {
         self.gpr[0] = ret as u64;
         if let Some(what) = self.env.take_strict_error() {
             return Err(SimError::Unsupported { pc: self.rip, what });
+        }
+        if let Some(e) = self.env.take_unit_error(self.rip) {
+            return Err(e);
         }
         Ok(())
     }
@@ -2389,6 +2394,11 @@ impl Frontend for X86Frontend {
     }
     fn set_strict_syscalls(&mut self, on: bool) {
         self.env.set_strict(on);
+    }
+
+    fn attach_custom(&mut self, port: crate::ext::CustomPort, hart: u32) {
+        // x86 programs reach their units through the `SIMPIPE_CX` system call.
+        self.env.custom = Some((port, hart));
     }
 
     fn attach_gpu(&mut self, dev: crate::hetero::DeviceHandle) {

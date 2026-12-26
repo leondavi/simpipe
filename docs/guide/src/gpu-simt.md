@@ -457,7 +457,7 @@ A branch is free when all lanes of an SG agree; it costs only when they do not. 
 | `parity_select` (predicated) | 48 | 100.0% | 361 |
 
 :::note SIMT, ITS and MIMD
-By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling of recent GPUs (per-thread PCs and convergence barriers), or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same; the timing and statistics differ, and code that relies on lanes of one SG making progress independently, such as spin locks between lanes, only completes under ITS and MIMD. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
+By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling of recent GPUs (per-thread PCs and convergence barriers), or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same; the timing and statistics differ, and code that relies on lanes of one SG making progress independently, such as spin locks between lanes, only completes under ITS and MIMD. Under ITS, lanes waiting to reconverge are released when the running lanes spin: they take `its.yield_backedges` back edges (default 2) of a loop whose exit depends on a value it reads from memory, without a change in what can end the loop (its branch predicates, the registers those are computed from, the values its loads and atomics return). A counter the exit does not test, such as a count of attempts, does not hide a spin. If what can end such a loop keeps changing (a poll whose exit also tests a timeout counter, a walk down a list), the waiting lanes are released after `its.drift_backedges` back edges (default 64) without any lane arriving. A loop whose exit does not depend on memory, such as a loop over a counter whose body loads data, has its trip count set when it starts: it never releases waiting lanes, so however far apart its lanes leave, they reconverge at its exit exactly as under SIMT. A loop whose exit depends on memory reconverges the same way unless its running lanes take `its.drift_backedges` back edges after the last lane left. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
 :::
 
 ## Sub-group shuffles and votes
@@ -523,7 +523,7 @@ A common optimization is a per-WG histogram in local memory (`atom.shared.add`),
 | Registers | `regs_per_sm`, `reg_alloc_granularity` | Registers per thread (highest register used + 1, or `.reg N`) |
 | Local memory | `shared_mem_per_sm` (local memory per CU) | `.shared` bytes per WG |
 
-The resource that runs out first is the **limiter**, reported in every summary as `SGs`, `WGs`, `registers` or `local memory`. On `edu-small`, `reduce_shared` (16 registers, 1 KiB local memory, 256 threads) fits 4 WGs per CU, limited by SG slots. Shrink the register file and registers become the limiter:
+The resource that runs out first is the **limiter**, reported in every summary as `SGs` (`thread contexts` under MIMD, where every thread has a context of its own), `WGs`, `registers` or `local memory`. On `edu-small`, `reduce_shared` (16 registers, 1 KiB local memory, 256 threads) fits 4 WGs per CU, limited by SG slots. Shrink the register file and registers become the limiter:
 
 ```shell
 simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
@@ -611,6 +611,32 @@ buffer 2 (f32[4096]): [64, 64, 64, 64, 64, 64, 64, 64, ...]
 
 Every element of `C` is 64, the dot product of 64 ones. The same multiplication takes 20,608 cycles with `matmul_tiled` in `f32`: the matrix unit is about 10 times faster, with 1,088 SG instructions instead of 94,464. A tile keeps a matrix unit busy for `ceil(M*N*K / matrix.macs_per_cycle)` cycles (`matrix.int8_macs_per_cycle` for 8-bit inputs), and `D` is ready `matrix.latency` cycles later; `matrix.units` sets how many units each CU has. Every lane of the SG must be active, and `tmac` is not available under `exec_model = "mimd"`. The [GPU reference](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md#the-matrix-unit) has the fragment layout for every shape and SG size.
 
+## Custom units: `xop` {#custom-units}
+
+Want to try a unit the GPU doesn't have, a different matrix shape, a fused SG-wide reduction, a small accelerator? A **custom unit** is an SG-wide execution unit you add to every CU in the configuration and call from a kernel with `xop`:
+
+```simt
+    xop.pymma {r16..r23}, {r24..r27}, {r28..r31}, {r16..r23}    // D, A, B, C
+    xop.dot.1 r40, r41, r42                                      // function 1 of unit "dot"
+```
+
+`xop.<name>[.<func>] D, A[, B[, C]]` names the unit, an optional function number (0 to 255, default 0), a destination and up to three sources, each a register vector or a single register. The unit reads the source registers of every lane of the SG and writes the destination registers, so operands use the same fragment layout as `tmac`: the operand's registers in lane-major order.
+
+The configuration's `custom_units` list declares the units, with `units` per CU (shared among the SG schedulers like the matrix units), `latency` and `interval`. A unit is busy `interval` cycles per instruction, and its destination is ready `max(latency, interval)` cycles after issue. Two units are built in: `builtin:tile_mma`, which has exactly the semantics of `tmac` and is handy as a reference, and `builtin:sg_dot`, a dot product across the lanes broadcast to every lane. Give `tile_mma` a `macs_per_cycle` and it also takes `tmac`'s cycles: busy `ceil(M*N*K / macs_per_cycle)` cycles, with `D` ready `latency` cycles after that, so a unit with the matrix unit's count, rate and latency times exactly like it. edu-small's matrix unit has `units = 2`, `macs_per_cycle = 128` and `latency = 8`, so this unit takes `tmac`'s cycles there (16 dependent operations per SG take 851 cycles with one SG and 1,243 with four, as with `tmac`):
+
+```toml title="tile-mma-gpu.toml"
+preset = "edu-small"
+
+[[custom_units]]
+name = "mma"
+impl = "builtin:tile_mma"
+params = { m = 16, n = 16, k = 16, input = "f16", macs_per_cycle = 128 }
+units = 2
+latency = 8
+```
+
+A unit may also be a class written in Python with NumPy: see [Python hardware components](python-components.html#gpu-components). Names are checked when a kernel launches ("kernel `k` line 12: xop.pymma: no custom unit named `pymma` (configured: mma)"), and a partial SG is an error, as for `tmac`. `xop` is not available under `exec_model = "mimd"`. Launch statistics list each unit with its instructions and busy cycles (`custom_units`), and the Architecture tab draws the units in every CU next to the matrix units.
+
 ## Profiling with the GPU dashboard
 
 Every launch reports where the issue slots went, and the dominant stall tells you what to try first:
@@ -624,7 +650,7 @@ Every launch reports where the issue slots went, and the dominant stall tells yo
 | **barrier** | Every SG a scheduler could issue from waits at a barrier, a WG collective or `grid.sync` | Balance work between SGs (see the arrival skew and the SG wait by SG index), fewer barriers, SG shuffles instead of local memory |
 | **idle**, **drained** | Schedulers have no SGs (idle includes the 200-cycle launch overhead) | A larger grid, smaller WGs for better load balance; fewer, larger launches |
 
-The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupancy, SIMD efficiency, coalescing, cache hit rates, a per-CU timeline (set `timeline_interval`), IPC per CU and a "Work-group barriers" card. To compare SG schedulers, rerun with `-s scheduler=lrr`, `gto` or `two_level`.
+The GUI's GPU Dashboard shows the same breakdown as a bar, together with occupancy, SIMD efficiency, coalescing, cache hit rates, a per-CU timeline (set `timeline_interval`; a launch keeps at most 65,536 samples, merging adjacent ones in pairs past that), IPC per CU and a "Work-group barriers" card. To compare SG schedulers, rerun with `-s scheduler=lrr`, `gto` or `two_level`.
 
 ### Which instruction? The per-instruction profile
 
@@ -707,7 +733,7 @@ issue slots: issued 35.8% scoreboard 9.1% memory 27.4% pipeline 14.2% mem_thrott
 
 The `L2 slices` line shows the accesses spread evenly (1,536 per slice) and 13,265 cycles in which packets waited for a busy crossbar port. The kernel takes 3,392 cycles, against 3,258 with the default ideal L2.
 
-* The L1s and the L2 (each slice) cap their outstanding misses at `l1.mshrs` and `l2.mshrs`: a miss allocates at the first cycle at which fewer entries are live and otherwise waits, however many requests of a burst are queued ahead of it (`mshr_stall_cycles`). `LaunchStats.l1` and `LaunchStats.l2` report `mshr_peak_live`, the most entries live at once (the largest over the CUs or slices), and `mshr_overruns`, the misses that exceeded the limit because they were resolved after misses booked ahead of their cycle ([MSHR merges](results.html#mshr-merges) explains the rule).
+* The L1s and the L2 (each slice) cap their outstanding misses at `l1.mshrs` and `l2.mshrs`: a miss allocates at the first cycle at which fewer entries are live and otherwise waits, however many requests of a burst are queued ahead of it (`mshr_stall_cycles`). `LaunchStats.l1` and `LaunchStats.l2` report `mshr_peak_live`, the most entries live at once (the largest over the CUs or slices), and `mshr_overruns`, always 0: misses resolved after bookings ahead of their cycle wait for a free MSHR for their whole latency ([MSHR merges](results.html#mshr-merges) explains the rule).
 * `l2_slices = N` makes N address-interleaved slices. Consecutive `xbar.interleave_bytes` (256) bytes belong to one slice, the next 256 to the next slice, and so on. `l2.size_kb`, `l2.ports` and `l2.mshrs` stay totals: each slice gets a share and has its own ports and miss registers.
 * `xbar` is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves `port_bytes` per cycle (0 = unlimited), and a packet takes `latency` cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network; an atomic sends the control word plus its lanes' operands and gets their old values back (`red`, which returns nothing, gets an 8-byte acknowledgement).
 
@@ -745,7 +771,7 @@ host link: 3 uploads (12288 B), 3 downloads (12288 B)
 total 11558 cycles: copies 10560 (91.4%), kernel 998
 ```
 
-The copies take 91% of the time. A copy of `b` bytes takes `host_link.latency + ceil(b / host_link.bytes_per_cycle)` cycles (defaults: 1400 cycles and 11.4 bytes per cycle, about 1 microsecond and 16 GB/s at 1.4 GHz), so each 4 KiB buffer costs 1,760 cycles. Copies in the same direction wait for each other; uploads and downloads overlap unless `host_link.full_duplex = false`.
+The copies take 91% of the time. A copy of `b` bytes takes `host_link.latency + ceil(b / bytes_per_cycle)` cycles, where the link moves `bytes_per_cycle = host_link.bandwidth_gbs / clock_ghz` bytes per GPU cycle (defaults: 1400 cycles, about 1 microsecond at 1.4 GHz, and 15.96 GB/s, 11.4 bytes per cycle at 1.4 GHz), so each 4 KiB buffer costs 1,760 cycles. The bandwidth is a rate in time: at a higher `clock_ghz` the transfer takes more cycles and the same time, while the latency stays a number of GPU cycles. Copies in the same direction wait for each other; uploads and downloads overlap unless `host_link.full_duplex = false`.
 
 The usual cure is overlap: copy the next piece of work while the GPU computes on the current one. To try it, write a **launch plan**: buffers, kernels and a list of commands on **streams**. Commands of one stream run in order, and different streams overlap. `record` marks a point of a stream and `wait` holds another stream until that point.
 
@@ -787,7 +813,7 @@ stream = 1
 launch = "saxpy"
 grid = 16
 block = 256
-args = [4096, 2.0, "x", "y"]
+args = ["x", "y", 4096, 2.0]
 [[command]]
 stream = 1
 download = "y"

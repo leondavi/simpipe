@@ -322,7 +322,9 @@ end;
 
 // --- An earlier install by the PowerShell script (scripts/install.ps1) in
 // %LOCALAPPDATA%\simpipe would leave a second simpipe on PATH and share the
-// Start menu entry: its own uninstaller removes it before this install.
+// Start menu entry: its own uninstaller removes it before this install,
+// keeping the Python environment of Python mode (-KeepPython), which this
+// install goes on using.
 
 procedure RemoveScriptInstall();
 var
@@ -334,7 +336,7 @@ begin
   if not (FileExists(Dir + '\simpipe.exe') and FileExists(Dir + '\uninstall.ps1')) then Exit;
   Log('removing the earlier script install in ' + Dir);
   if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Dir + '\uninstall.ps1"',
+      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Dir + '\uninstall.ps1" -KeepPython',
       ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     Log('the earlier script install could not be removed (code ' + IntToStr(Code) + ')');
 end;
@@ -354,8 +356,25 @@ begin
   end;
 end;
 
+// --- Python mode: the private Python environment that `simpipe python
+// enable` made goes with simpipe. Saved architectures are kept. Run before
+// the files are removed, while simpipe.exe is still there.
+
+procedure RemovePythonMode();
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{app}\simpipe.exe');
+  if not FileExists(Exe) then Exit;
+  if not Exec(Exe, 'python disable --remove --yes', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Log('the Python environment could not be removed (code ' + IntToStr(Code) + ')');
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  if CurUninstallStep = usPostUninstall then
+  if CurUninstallStep = usUninstall then
+    RemovePythonMode()
+  else if CurUninstallStep = usPostUninstall then
     UpdatePath(ExpandConstant('{app}'), False);
 end;

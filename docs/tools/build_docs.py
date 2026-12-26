@@ -60,6 +60,12 @@ NAV = [
         ("configuration", "Configuration reference"),
         ("python", "Python guide"),
     ]),
+    ("Custom architectures", [
+        ("custom-architectures", "Architectures in Python"),
+        ("python-components", "Python hardware components"),
+        ("python-mode", "Python mode"),
+        ("architecture-figures", "Architecture figures"),
+    ]),
     ("Analysis", [("results", "Understanding results"), ("energy", "Energy and power")]),
     ("GPU", [
         ("gpu-simt", "GPU programming with SIMT"),

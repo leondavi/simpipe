@@ -6,9 +6,13 @@
 //! the L2 is cut into `l2_slices` address-interleaved slices, each with its
 //! share of the capacity, ports and MSHRs, and every L1 miss, store and
 //! atomic crosses the crossbar to the slice that owns its address (see
-//! [`crate::mem::xbar`]). With `xbar.interleave_bytes` equal to
-//! `dram.interleave_bytes` and as many slices as DRAM channels (or a
-//! multiple), each slice sends its misses to one channel.
+//! [`crate::mem::xbar`]). Each slice sends its misses to the DRAM channel
+//! that `dram.mapping` gives their address. Under the default `wide`
+//! mapping the channel is offset by a hash of the address bits above the
+//! column, so every slice spreads its misses over all channels; only with
+//! `linear` or `bank_hash`, `xbar.interleave_bytes` equal to
+//! `dram.interleave_bytes` and as many slices as channels (or a multiple)
+//! does each slice feed exactly one channel.
 
 use super::config::GpuConfig;
 use crate::mem::{CacheConfig, CacheStats, Crossbar, MemSystem, XbarStats};
@@ -107,23 +111,21 @@ pub(crate) fn sum_stats<'a>(all: impl IntoIterator<Item = &'a CacheStats>) -> Ca
 pub(crate) fn l2_stats(ms: &MemSystem, l2s: &[usize]) -> (CacheStats, Vec<L2SliceStats>, XbarStats) {
     if l2s.len() == 1 {
         let x = ms.xbar.as_ref().map(|x| x.stats.clone()).unwrap_or_default();
-        return (ms.caches[l2s[0]].stats.clone(), Vec::new(), x);
+        return (ms.caches[l2s[0]].stats_now(), Vec::new(), x);
     }
-    let total = sum_stats(l2s.iter().map(|&n| &ms.caches[n].stats));
-    let slices = l2s
+    let now: Vec<CacheStats> = l2s.iter().map(|&n| ms.caches[n].stats_now()).collect();
+    let total = sum_stats(now.iter());
+    let slices = now
         .iter()
-        .map(|&n| {
-            let c = &ms.caches[n].stats;
-            L2SliceStats {
-                accesses: c.accesses,
-                hits: c.hits,
-                misses: c.misses,
-                port_stall_cycles: c.port_stall_cycles,
-                mshr_stall_cycles: c.mshr_stall_cycles,
-                mshr_busy_cycles: c.mshr_busy_cycles,
-                mshr_peak_live: c.mshr_peak_live,
-                mshr_overruns: c.mshr_overruns,
-            }
+        .map(|c| L2SliceStats {
+            accesses: c.accesses,
+            hits: c.hits,
+            misses: c.misses,
+            port_stall_cycles: c.port_stall_cycles,
+            mshr_stall_cycles: c.mshr_stall_cycles,
+            mshr_busy_cycles: c.mshr_busy_cycles,
+            mshr_peak_live: c.mshr_peak_live,
+            mshr_overruns: c.mshr_overruns,
         })
         .collect();
     let x = ms.xbar.as_ref().map(|x| x.stats.clone()).unwrap_or_default();

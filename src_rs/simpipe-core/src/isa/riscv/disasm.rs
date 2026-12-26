@@ -76,6 +76,11 @@ pub fn disasm(i: &Inst, pc: u64) -> String {
         Illegal => format!(".word 0x{:08x}", i.raw),
         op if op.is_vector() => super::vasm::disasm(i),
         PAUSE => m,
+        Cx => match i.imm as u8 {
+            super::decode::CX_FENCE => format!("cx.fence.{}", i.rm),
+            super::decode::CX_SETARG => format!("cx.setarg.{} {}, {}", i.rm, x(i.rs1), i.rs2),
+            f => format!("cx.{}.{f} {}, {}, {}", i.rm, x(i.rd), x(i.rs1), x(i.rs2)),
+        },
         CBO_INVAL | CBO_CLEAN | CBO_FLUSH | CBO_ZERO => format!("{m} ({})", x(i.rs1)),
         PREFETCH_I | PREFETCH_R | PREFETCH_W => format!("{m} {}({})", i.imm, x(i.rs1)),
         LUI | AUIPC => format!("{m} {}, 0x{:x}", x(i.rd), (i.imm as u64 >> 12) & 0xfffff),

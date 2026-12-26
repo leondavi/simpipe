@@ -364,6 +364,13 @@ pub enum Opcode {
     WgBcast,
     /// Grid-wide barrier of a cooperative launch (`grid.sync`).
     GridSync,
+    /// SG-wide operation on a configured custom unit: `xop.<name>[.<func>]
+    /// D, A[, B[, C]]`. `name` indexes the kernel's `xop_names`; `func`
+    /// selects the unit's operation (0..=255).
+    Xop {
+        name: u8,
+        func: u8,
+    },
 }
 
 /// Execution resource an instruction is issued to.
@@ -379,6 +386,8 @@ pub enum Unit {
     Ctrl,
     /// Matrix unit (tile multiply-accumulate).
     Matrix,
+    /// A configured custom unit (`xop`).
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -621,6 +630,7 @@ impl Instr {
             Bra | Bar | BarArrive | Membar | Exit | Nop => Unit::Ctrl,
             WgReduce(_) | WgScan(..) | WgBcast | GridSync => Unit::Ctrl,
             Tmac(_) => Unit::Matrix,
+            Xop { .. } => Unit::Custom,
             _ => Unit::Alu,
         }
     }
@@ -681,5 +691,18 @@ impl Instr {
             s.push_str(&ops.join(", "));
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pre-decoded instruction stays the same size (the custom-unit
+    /// opcode fits in the existing layout).
+    #[test]
+    fn instr_size_guard() {
+        assert_eq!(std::mem::size_of::<Opcode>(), 3);
+        assert_eq!(std::mem::size_of::<Instr>(), 88);
     }
 }

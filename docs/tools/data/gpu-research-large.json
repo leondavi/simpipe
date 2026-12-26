@@ -111,7 +111,8 @@
   "host_threads": 0,
   "exec_model": "simt",
   "its": {
-    "yield_backedges": 2
+    "yield_backedges": 2,
+    "drift_backedges": 64
   },
   "mimd": {
     "cores_per_sm": 0,
@@ -141,10 +142,11 @@
   },
   "host_link": {
     "latency": 1400,
-    "bytes_per_cycle": 11.4,
+    "bandwidth_gbs": 15.96,
     "full_duplex": true
   },
   "barrier": {
     "release_latency": 0
-  }
+  },
+  "custom_units": []
 }

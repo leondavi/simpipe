@@ -217,10 +217,10 @@ fn its_loops_with_divergent_trip_counts_reconverge_at_the_exit() {
 /// SG collectives after a loop with divergent trip counts (lane `l` runs
 /// `100 l` iterations, each reading memory): whatever the lanes did in the
 /// loop, `sgreduce` counts all 32 lanes and `shfl` reads lane 31's count,
-/// under every model. Under ITS with a small `yield_backedges` the lanes
-/// that left the loop early are released by yields (the gaps between exits
-/// exceed `YIELD_DRIFT * yield_backedges` iterations); they used to run the
-/// collectives on their own and see a partial SG (7 lanes instead of 32).
+/// under every model. The loop's exit depends on what it loads, so under
+/// ITS with a small `drift_backedges` the lanes that left the loop early are
+/// released by yields (the gaps between exits exceed it); they used to run
+/// the collectives on their own and see a partial SG (7 lanes instead of 32).
 #[test]
 fn its_collectives_wait_for_lanes_released_by_yields() {
     let k = assemble(
@@ -252,26 +252,31 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
     .unwrap();
     let want: Vec<u32> = (0..32).flat_map(|_| [32, 3100, u32::MAX, 0]).collect();
     let mut runs = vec![];
-    for (model, yb) in
-        [(ExecModel::Simt, 2), (ExecModel::Mimd, 2), (ExecModel::Its, 1), (ExecModel::Its, 2), (ExecModel::Its, 64)]
-    {
+    for (model, yb, drift) in [
+        (ExecModel::Simt, 2, 64),
+        (ExecModel::Mimd, 2, 64),
+        (ExecModel::Its, 1, 32),
+        (ExecModel::Its, 2, 64),
+        (ExecModel::Its, 64, 4096),
+    ] {
         let mut c = cfg("edu-small", model);
         c.its.yield_backedges = yb;
+        c.its.drift_backedges = drift;
         let mut g = Gpu::new(c).unwrap();
         let d = g.alloc(16 * 32);
         let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
-        assert_eq!(g.read_u32s(d, 4 * 32), want, "{model:?} yield_backedges {yb}");
+        assert_eq!(g.read_u32s(d, 4 * 32), want, "{model:?} yield_backedges {yb} drift_backedges {drift}");
         runs.push(st.its_yields);
     }
     assert!(runs[2] > 0 && runs[3] > 0, "the ITS runs yield: {runs:?}");
-    assert_eq!(runs[4], 0, "gaps of 100 iterations stay below 64 x 32: {runs:?}");
+    assert_eq!(runs[4], 0, "gaps of 100 iterations stay below drift_backedges 4096: {runs:?}");
 }
 
 /// Lane `l` runs `gap * l` iterations of a loop, then 40 straight-line
 /// instructions. Lanes leave the loop `gap` iterations apart, more than
 /// `yield_backedges` (2), yet nothing waits for the lanes waiting at the
-/// exit: a loop that computes in registers ends on its own, and one that
-/// reads memory changes its registers every iteration. ITS therefore issues
+/// exit: the loop's exit depends on a counter, not on what it loads, so it
+/// ends on its own whether or not it reads memory. ITS therefore issues
 /// exactly what SIMT issues and reconverges once, with no yield. (Counting
 /// every back edge without an arrival, the waiting lanes used to be
 /// released after two iterations and ran the 40 instructions one by one:
@@ -323,28 +328,130 @@ fn its_loops_with_sparse_divergent_exits_issue_as_simt() {
     }
 }
 
-/// A spin lock whose spinning lanes also count their attempts: their
-/// registers change every iteration, so it is not detected as a spin, yet
-/// the waiting lock holder is still released (after `YIELD_DRIFT` times
-/// `yield_backedges` iterations) and every lane enters the critical section.
+/// One lane runs `n` iterations of a loop that reads memory, the others
+/// one, then all run 300 instructions. The exit depends on a counter, not on
+/// the loads, so the loop never yields however long the last lane runs:
+/// ITS issues exactly what SIMT issues and reconverges once. (A bound of
+/// `drift_backedges` such iterations used to release the waiting lanes, and
+/// the 300 instructions ran twice: at n = 65, 1009 SG instructions against
+/// 705 and 27% more cycles.)
 #[test]
-fn its_spin_lock_counting_attempts_still_completes() {
-    let src = SPIN_LOCK.replace("LOCK:\n", "LOCK:\n    add r6, r6, 1\n");
-    assert_ne!(src, SPIN_LOCK);
+fn its_long_divergent_tails_reconverge_as_simt() {
+    let src = format!(
+        ".kernel tail
+        ld.param r0, [0]
+        ld.param r1, [1]
+        mov r2, %laneid
+        setp.eq.u32 p5, r2, 31
+        mov r3, 1
+        @p5 mov r3, r1
+        mov r4, 0
+        mov r5, 0
+    L:
+        setp.ge.u32 p0, r4, r3
+        @p0 bra D
+        ld.global.u32 r7, [r0]
+        add r5, r5, r7
+        add r4, r4, 1
+        bra L
+    D:
+        {}
+        mov r6, %tid.x
+        shl r6, r6, 2
+        add r6, r6, r0
+        st.global.u32 [r6], r5",
+        "add r5, r5, 1\n".repeat(300)
+    );
     let k = assemble(&src).unwrap();
+    for (n, drift) in [(64, 64), (65, 64), (1000, 64), (1000, 1)] {
+        let mut runs = vec![];
+        for model in [ExecModel::Simt, ExecModel::Its] {
+            let mut c = cfg("edu-small", model);
+            c.its.drift_backedges = drift;
+            let mut g = Gpu::new(c).unwrap();
+            let d = g.alloc(4 * 32);
+            let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32, n]).unwrap();
+            assert_eq!(g.read_u32s(d, 32), vec![300; 32], "{model:?} n {n}");
+            runs.push(st);
+        }
+        let (simt, its) = (&runs[0], &runs[1]);
+        assert_eq!((its.its_yields, its.reconvergences), (0, 1), "n {n} drift {drift}");
+        assert_eq!(its.warp_insts, simt.warp_insts, "n {n} drift {drift}");
+        assert_eq!(its.cycles, simt.cycles, "n {n} drift {drift}");
+    }
+}
+
+/// A spin lock whose exit also tests a timeout counter: the counter changes
+/// every iteration, so the spin test never fires, and the lock holder, which
+/// waits at the loop's exit, is released by the `drift_backedges` bound
+/// (forward progress). Every lane gets the lock; the bound sets how long
+/// each hand-over takes.
+#[test]
+fn its_spin_with_a_timeout_counter_completes_through_the_drift_bound() {
+    let k = assemble(
+        "
+        .kernel timeout_spin
+        ld.param r0, [0]            // lock
+        ld.param r1, [1]            // counter
+        mov r6, 0
+    LOCK:
+        atom.global.cas.b32 r2, [r0], 0, 1
+        setp.eq.u32 p0, r2, 0
+        @p0 bra GOT
+        add r6, r6, 1
+        setp.lt.u32 p1, r6, 1000000000
+        @p1 bra LOCK
+    GOT:
+        ld.global.u32 r3, [r1]      // critical section
+        add r3, r3, 1
+        st.global.u32 [r1], r3
+        membar
+        atom.global.exch.b32 r4, [r0], 0
+        ",
+    )
+    .unwrap();
     let mut cycles = vec![];
-    for (counting, k) in [(false, assemble(SPIN_LOCK).unwrap()), (true, k)] {
+    for drift in [64, 256] {
         let mut c = cfg("edu-small", ExecModel::Its);
+        c.its.drift_backedges = drift;
         c.max_cycles = 5_000_000;
         let mut g = Gpu::new(c).unwrap();
         let (lock, counter) = (g.alloc(4), g.alloc(4));
         let st = g.launch(&k, [1, 1, 1], [32, 1, 1], &[lock as u32, counter as u32]).unwrap();
-        assert_eq!(g.read_u32s(counter, 1)[0], 32, "counting {counting}");
-        assert!(st.its_yields >= 31, "counting {counting}: yields {}", st.its_yields);
+        assert_eq!(g.read_u32s(counter, 1)[0], 32, "drift {drift}");
+        assert_eq!(st.its_yields, 31, "drift {drift}: one yield per hand-over");
         cycles.push(st.cycles);
     }
-    // The detected spin passes the lock on sooner.
-    assert!(cycles[0] < cycles[1], "{cycles:?}");
+    assert!(cycles[1] > 3 * cycles[0], "four times the bound, about four times the cycles: {cycles:?}");
+}
+
+/// A spin lock whose spinning lanes also count their attempts: the count
+/// changes every iteration, but the lock's exit does not depend on it, so the
+/// no-progress test does not watch it and the loop is still a spin. The lock
+/// passes on as fast as without the count (it used to take 32 times as
+/// many spinner iterations per hand-over: 15x the cycles of one
+/// WG, and four WGs on edu-tiny exceeded 10M cycles where the plain spin
+/// lock takes under 1M).
+#[test]
+fn its_spin_lock_counting_attempts_is_still_a_spin() {
+    let src = SPIN_LOCK.replace("LOCK:\n", "LOCK:\n    add r6, r6, 1\n");
+    assert_ne!(src, SPIN_LOCK);
+    let counting = assemble(&src).unwrap();
+    for (preset, grid, block) in [("edu-small", 1, 32), ("edu-tiny", 2, 64)] {
+        let mut cycles = vec![];
+        for k in [assemble(SPIN_LOCK).unwrap(), counting.clone()] {
+            let mut c = cfg(preset, ExecModel::Its);
+            c.max_cycles = 2_000_000;
+            let mut g = Gpu::new(c).unwrap();
+            let (lock, counter) = (g.alloc(4), g.alloc(4));
+            let st = g.launch(&k, [grid, 1, 1], [block, 1, 1], &[lock as u32, counter as u32]).unwrap();
+            assert_eq!(g.read_u32s(counter, 1)[0], grid * block, "{preset}");
+            assert!(st.its_yields > 0, "{preset}: the holder is released by yields");
+            cycles.push(st.cycles);
+        }
+        // The count costs one instruction per iteration, nothing more.
+        assert!(cycles[1] * 10 <= cycles[0] * 11, "{preset}: {cycles:?}");
+    }
 }
 
 /// Every thread loads `in[tid * stride]` and stores it to `out[tid]`.
@@ -540,8 +647,13 @@ fn mimd_shape_defaults_and_validation() {
     // Thread capacity: a 512-thread block does not fit 8 cores x 32 contexts.
     let mut g = Gpu::new(tiny).unwrap();
     let k = assemble("exit").unwrap();
-    assert!(g.occupancy(&k, [256, 1, 1]).is_ok());
-    assert!(g.launch(&k, [1, 1, 1], [512, 1, 1], &[]).is_err());
+    // The limit is thread contexts, and the limiter and the error say so.
+    assert_eq!(g.occupancy(&k, [256, 1, 1]).unwrap().1, "thread contexts");
+    let e = g.launch(&k, [1, 1, 1], [512, 1, 1], &[]).unwrap_err().to_string();
+    assert!(e.contains("does not fit on a CU (limited by thread contexts)"), "{e}");
+    assert_eq!(g.launch(&k, [1, 1, 1], [256, 1, 1], &[]).unwrap().occupancy_limiter, "thread contexts");
+    let mut g = Gpu::new(cfg("edu-tiny", ExecModel::Simt)).unwrap();
+    assert_eq!(g.launch(&k, [1, 1, 1], [256, 1, 1], &[]).unwrap().occupancy_limiter, "SGs");
     let mut bad = cfg("edu-small", ExecModel::Its);
     bad.its.yield_backedges = 0;
     assert!(bad.validate().is_err());

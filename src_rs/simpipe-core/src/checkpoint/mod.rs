@@ -246,7 +246,8 @@ impl Checkpoint {
 
     /// Read a checkpoint file.
     pub fn read(path: &str) -> SimResult<Checkpoint> {
-        let data = std::fs::read(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
+        let data = crate::hostpath::read_input(path, crate::hostpath::MAX_PROGRAM_BYTES)
+            .map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         Self::from_bytes(&data)
             .map_err(|e| SimError::Load(format!("{path}: {}", e.to_string().trim_start_matches("load error: "))))
     }

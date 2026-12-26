@@ -28,7 +28,7 @@ print(sp.table(rows, ["ooo.rob_size", "ipc"]))
 dev = sp.gpu.Device("edu-small")
 ```
 
-Modules: `simpipe.config`, `simpipe.sim`, `simpipe.sweep`, `simpipe.gpu`, `simpipe.stats`, `simpipe.legacy`, `simpipe.simpoint` (checkpoints and SimPoint), `simpipe.multicore` (per-thread and per-core tables, core-count scaling).
+Modules: `simpipe.config`, `simpipe.sim`, `simpipe.sweep`, `simpipe.gpu`, `simpipe.stats`, `simpipe.legacy`, `simpipe.simpoint` (checkpoints and SimPoint), `simpipe.multicore` (per-thread and per-core tables, core-count scaling), `simpipe.arch` (build architectures in Python) and `simpipe.hw` (hardware components in Python), both imported on first use.
 
 The names below can be used directly as `simpipe.<name>`:
 
@@ -42,6 +42,7 @@ The names below can be used directly as `simpipe.<name>`:
 | [`Record`](#simpipe-stats-record) | `simpipe.stats` |
 | [`Simulator`](#simpipe-sim-simulator) | `simpipe.sim` |
 | [`Stats`](#simpipe-stats-stats) | `simpipe.stats` |
+| [`arch`](#simpipe-arch) | module `simpipe.arch` |
 | [`assemble`](#simpipe-sim-assemble) | `simpipe.sim` |
 | [`bbv`](#simpipe-simpoint-bbv) | `simpipe.simpoint` |
 | [`checkpoint`](#simpipe-simpoint-checkpoint) | `simpipe.simpoint` |
@@ -53,6 +54,7 @@ The names below can be used directly as `simpipe.<name>`:
 | [`gpu`](#simpipe-gpu) | module `simpipe.gpu` |
 | [`gpu_presets`](#simpipe-config-gpu_presets) | `simpipe.config` |
 | [`grid`](#simpipe-sweep-grid) | `simpipe.sweep` |
+| [`hw`](#simpipe-hw) | module `simpipe.hw` |
 | [`legacy`](#simpipe-legacy) | module `simpipe.legacy` |
 | [`multicore`](#simpipe-multicore) | module `simpipe.multicore` |
 | [`presets`](#simpipe-config-presets) | `simpipe.config` |
@@ -120,7 +122,7 @@ Wrap a complete configuration tree (default: `ooo-medium`).
 preset(name: str, **overrides: Any) -> Config
 ```
 
-Start from a named preset; keyword overrides use `__` for dots (`Config.preset("ooo-small", ooo__rob_size=96)`).
+Start from a named preset; keyword overrides use `__` for dots (`Config.preset("ooo-small", ooo__rob_size=96)`) and apply as `update` does.
 
 #### `Config.from_dict()` {#simpipe-config-config-from_dict}
 
@@ -154,7 +156,7 @@ The value at a dotted path (`"mem.l1d.size_kb"`); raises `KeyError` for an unkno
 set(path: str, value: Any) -> Config
 ```
 
-Set a value by dotted path; returns `self` for chaining. Setting a DRAM `preset` (`mem.dram.preset`, GPU `dram.preset`) loads that DRAM technology into the DRAM keys.
+Set a value by dotted path; returns `self` for chaining. Setting a DRAM `preset` (`mem.dram.preset`, GPU `dram.preset`) loads that DRAM technology into the DRAM keys. Changing a prefetcher's `kind` resets that prefetcher to the new kind's default parameters (setting the same kind keeps them).
 
 #### `Config.update()` {#simpipe-config-config-update}
 
@@ -162,7 +164,7 @@ Set a value by dotted path; returns `self` for chaining. Setting a DRAM `preset`
 update(values: Dict[str, Any]) -> Config
 ```
 
-Set several dotted paths from a dict; returns `self`.
+Set several dotted paths from a dict; returns `self`. As in `simpipe run -s`, a prefetcher's `kind` is set before the other keys, so `{"mem.l1d.prefetcher.degree": 8, "mem.l1d.prefetcher.kind": "next_line"}` gives a next-line prefetcher of degree 8 in either order.
 
 #### `Config.copy()` {#simpipe-config-config-copy}
 
@@ -228,6 +230,16 @@ name: str  # read-only
 
 The configuration's name (the preset it started from, unless changed).
 
+#### `Config.figure()` {#simpipe-config-config-figure}
+
+```python
+figure(theme: str = 'light', detail: str = 'auto', width: int = 1200) -> Figure
+```
+
+The architecture figure of this configuration: an SVG drawn from its connectivity and compute amounts, which displays inline in Jupyter (`.svg` holds the text, `.save(path)` writes it).
+
+`theme` is `"light"` or `"dark"`; `detail` is `"auto"`, `"chip"` (every core a compact tile) or `"core"` (one core in full detail); `width` is in pixels.
+
 ### `GpuConfig` {#simpipe-config-gpuconfig}
 
 ```python
@@ -254,7 +266,7 @@ Start from a named GPU preset; keyword overrides use `__` for dots (`GpuConfig.p
 from_dict(partial: Dict[str, Any]) -> GpuConfig
 ```
 
-Merge a partial tree (optionally containing `"preset"`, default `edu-small`) over a GPU preset.
+Merge a partial tree (optionally containing `"preset"`, default `edu-small`) over a GPU preset, by the engine's rules (as `simpipe gpu -c` reads a file): an `arch` metadata table is dropped, a `dram.preset` is loaded before the keys given with it, and unknown keys raise `KeyError`.
 
 #### `GpuConfig.to_toml()` {#simpipe-config-gpuconfig-to_toml}
 
@@ -271,6 +283,14 @@ validate() -> GpuConfig
 ```
 
 Validate with the engine (raises `ValueError`); returns `self`.
+
+#### `GpuConfig.figure()` {#simpipe-config-gpuconfig-figure}
+
+```python
+figure(theme: str = 'light', detail: str = 'auto', width: int = 1200) -> Figure
+```
+
+The architecture figure of this GPU configuration (see `Config.figure`; `detail="core"` draws one CU).
 
 ## Module `simpipe.sim` {#simpipe-sim}
 
@@ -353,11 +373,13 @@ A `Program` from a program, ELF bytes, a path, or assembly text (a string with l
 ```python
 class Simulator(
     program: ProgramLike,
-    config: Union[Config, str, Dict[str, Any], None] = None,
+    config: Union[Config, str, Dict[str, Any], 'Arch', None] = None,
     args: Sequence[str] = (),
     stdin: Union[bytes, str, None] = None,
     env: Union[Dict[str, str], Sequence[str], None] = None,
     files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
+    python_components: Optional[bool] = None,
+    components: Optional[Mapping[str, Any]] = None,
     **overrides: Any,
 )
 ```
@@ -370,7 +392,9 @@ A CPU simulation.
 >>> stats.ipc, stats.core.topdown                                  # doctest: +SKIP
 ```
 
-Build a simulation of `program` (a `Program`, a path, a bundled program name, ELF bytes or assembly text) on `config` (a `Config`, a preset name or a partial dict; default `ooo-medium`). `args` is the full guest argv (default: the program's file name), `stdin` its standard input, `env` extra `KEY=VALUE` environment entries and `files` read-only guest files (guest path -> bytes or a host path). Keyword overrides use `__` for dots (`ooo__rob_size=256`).
+Build a simulation of `program` (a `Program`, a path, a bundled program name, ELF bytes or assembly text) on `config` (a `Config`, a `simpipe.arch` architecture, a preset name or a partial dict; default `ooo-medium`). `args` is the full guest argv (default: the program's file name), `stdin` its standard input, `env` extra `KEY=VALUE` environment entries and `files` read-only guest files (guest path -> bytes or a host path). Keyword overrides use `__` for dots (`ooo__rob_size=256`).
+
+A configuration with Python custom units (`python:` in `custom.units`) needs `python_components=True` (or `simpipe.hw.enable`); `components` maps unit names to component classes defined in memory (a notebook), which replace the units' `impl`.
 
 #### `Simulator.run()` {#simpipe-sim-simulator-run}
 
@@ -381,6 +405,14 @@ run() -> Stats
 Run to completion (or a stop condition) and return statistics.
 
 Ctrl-C interrupts the run with `KeyboardInterrupt`; calling `run` again continues where it stopped, with the same results as an uninterrupted run.
+
+#### `Simulator.interrupt()` {#simpipe-sim-simulator-interrupt}
+
+```python
+interrupt() -> None
+```
+
+Make the `run` in progress (or the next one) stop with `KeyboardInterrupt`, as Ctrl-C does, from any thread: Ctrl-C reaches only runs on the main thread. `run` continues afterwards where it stopped.
 
 #### `Simulator.run_with()` {#simpipe-sim-simulator-run_with}
 
@@ -694,11 +726,13 @@ run(
     env: Union[Dict[str, str], Sequence[str], None] = None,
     files: Optional[Dict[str, Union[bytes, str, Path]]] = None,
     out_dir: Union[str, Path, None] = None,
+    python_components: Optional[bool] = None,
+    components: Optional[Mapping[str, Any]] = None,
     **overrides: Any,
 ) -> Stats
 ```
 
-Simulate `program` and return `Stats` (one-liner). With `out_dir`, the files the program created or changed are written there at their guest paths.
+Simulate `program` and return `Stats` (one-liner). With `out_dir`, the files the program created or changed are written there at their guest paths. `python_components` and `components` are those of `Simulator`.
 
 ### `execute()` {#simpipe-sim-execute}
 
@@ -770,7 +804,7 @@ Cartesian product of parameter values.
 ```python
 sweep(
     program: ProgramLike,
-    config: Union[Config, str, Dict[str, Any], None],
+    config: Union[Config, str, Dict[str, Any], 'Arch', None],
     params: Union[Mapping[str, Sequence[Any]], Iterable[Mapping[str, Any]]],
     metrics: Optional[Mapping[str, Metric]] = None,
     jobs: Optional[int] = None,
@@ -788,18 +822,33 @@ Run `program` for every parameter point and collect metrics.
 
 `params` is either `{"path": [values...]}` (cartesian product) or an explicit list of `{"path": value}` points. Each row contains the parameters, the requested metrics (default: cycles, insts, IPC, branch MPKI, L1D/L2 miss rates), `error` (if the run failed) and optionally the full `stats`. `args`, `stdin`, `env` and `files` are given to every run, as in `simpipe.run`. With `out_dir`, the files each run created or changed are written under `out_dir/<i>`, `i` being the point's index in the returned list.
 
+`config` may also be a `simpipe.arch` architecture; its points then use the architecture's field paths (`"core.rob_size"`) with the fields' units (`"1MiB"`), as `simpipe.arch.CpuArch.sweep`.
+
+### `arch_point()` {#simpipe-sweep-arch_point}
+
+```python
+arch_point(
+    arch: Any,
+    point: Mapping[str, Any],
+    sim: Optional[Mapping[str, Any]] = None,
+    overrides: Optional[Mapping[str, Any]] = None,
+) -> Config
+```
+
+The configuration of sweep `point` on architecture `arch`: keys that start with a field of the architecture change it through `evolve` (`"core.rob_size"`); other keys are config paths set on the resulting configuration (`"sim.profile"`), after the `overrides` common to every point (`{"sim__multithreaded": True}`).
+
 ### `compare()` {#simpipe-sweep-compare}
 
 ```python
 compare(
     program: ProgramLike,
-    configs: Mapping[str, Union[Config, str]],
+    configs: Mapping[str, Union[Config, str, 'Arch']],
     jobs: Optional[int] = None,
     **kw: Any,
 ) -> List[Dict[str, Any]]
 ```
 
-Run the same program on several named configurations.
+Run the same program on several named configurations (a `Config`, a preset name, a partial dict or a `simpipe.arch` architecture each).
 
 ## Module `simpipe.stats` {#simpipe-stats}
 
@@ -833,7 +882,7 @@ Flatten numeric leaves into `a.b.c` keys (lists by `name` or index).
 ### `Stats` {#simpipe-stats-stats}
 
 ```python
-class Stats(...)  # subclass of _EnergyMixin, Record
+class Stats(...)  # subclass of _ComponentsMixin, _EnergyMixin, Record
 ```
 
 Results of a CPU simulation.
@@ -1061,7 +1110,7 @@ Software threads (multithreaded runs) or hardware contexts in `state` (`running`
 ### `GpuStats` {#simpipe-stats-gpustats}
 
 ```python
-class GpuStats(...)  # subclass of _EnergyMixin, Record
+class GpuStats(...)  # subclass of _ComponentsMixin, _EnergyMixin, Record
 ```
 
 Results of a GPU kernel launch.
@@ -1267,7 +1316,7 @@ Amdahl's law fitted to the speedups (least squares on 1 / speedup, assuming the 
 sweep_cores(
     program: Any,
     cores: Sequence[int] = (1, 2, 4, 8),
-    config: Union[Config, str, Dict[str, Any], None] = 'ooo-medium',
+    config: Union[Config, str, Dict[str, Any], 'Arch', None] = 'ooo-medium',
     args: ArgsLike = None,
     region: str = 'auto',
     jobs: Optional[int] = None,
@@ -1279,7 +1328,7 @@ sweep_cores(
 
 Run a multithreaded program on each core count of `cores` and return its speedup and parallel efficiency over the first count (normally one core: speedup t1 / tn, efficiency speedup / n).
 
-Each run sets `cores` and `sim.multithreaded = true` on `config` (a preset name, a `simpipe.config.Config` or a partial dict), then applies `params` (`{"mem.noc.topology": "mesh"}`) and keyword `overrides` (`mem__noc__topology="mesh"`). `args` are the program's arguments after its name: by default the core count (the thread count of the bundled `par-*` and `mt-*` programs); in a list, `"{n}"` stands for the core count; a function gets the core count.
+Each run sets `cores` and `sim.multithreaded = true` on `config` (a preset name, a `simpipe.config.Config`, a partial dict or a `simpipe.arch.CpuArch`), then applies `params` (`{"mem.noc.topology": "mesh"}`) and keyword `overrides` (`mem__noc__topology="mesh"`). `args` are the program's arguments after its name: by default the core count (the thread count of the bundled `par-*` and `mt-*` programs); in a list, `"{n}"` stands for the core count; a function gets the core count.
 
 `region` chooses the cycles the speedup uses: `"roi"` the region of interest (the program's `simpipe_roi` markers), `"program"` the whole run, `"auto"` (default) the region when every run has one. The runs go in parallel on `jobs` host threads (default: one per core count, up to the host's CPUs); the results do not depend on it.
 
@@ -1468,6 +1517,27 @@ shared_bytes: int  # read-only
 
 Local memory per WG in bytes (the kernel's `.shared` size).
 
+#### `Kernel.param_kinds` {#simpipe-gpu-kernel-param_kinds}
+
+```python
+param_kinds: List[str]  # read-only
+```
+
+The kind of every parameter, `"buffer"` (a `__global` pointer) or `"scalar"`, when the kernel declares them: OpenCL and SPIR-V kernels always do, a SIMT kernel with `.params buffer, scalar, ...`. Empty otherwise. `Device.launch` checks `args` against it.
+
+#### `Kernel.bind()` {#simpipe-gpu-kernel-bind}
+
+```python
+bind(buffers: Sequence[Any], scalars: Sequence[Any] = ()) -> List[Any]
+```
+
+Launch arguments from buffers and scalars given apart, as `simpipe gpu --buffer ... --scalar ...` and the app take them: by kind into the declared parameters (see `param_kinds`), each in order, whatever order the kernel declares them in; without declared kinds, the buffers first and the scalars after them:
+
+```python
+k = gpu.Kernel.from_file("examples/gpu/opencl/saxpy.cl")  # (int n, float a, x, y)
+dev.launch(k, grid=16, block=256, args=k.bind([x, y], [4096, 2.0]))
+```
+
 #### `Kernel.simt_source` {#simpipe-gpu-kernel-simt_source}
 
 ```python
@@ -1529,12 +1599,19 @@ Read the first `n` values (default: all). Returns a NumPy array when NumPy is in
 ### `Device` {#simpipe-gpu-device}
 
 ```python
-class Device(config: Union[GpuConfig, str, None] = None, **overrides: Any)
+class Device(
+    config: Union[GpuConfig, str, None] = None,
+    python_components: Optional[bool] = None,
+    components: Optional[Mapping[str, Any]] = None,
+    **overrides: Any,
+)
 ```
 
 A simulated GPU (global memory + timing model).
 
-A device from a `GpuConfig` or a preset name (default `edu-small`); keyword overrides use `__` for dots (`Device("edu-small", l1__hit_latency=20)`).
+A device from a `GpuConfig`, a `simpipe.arch` GPU architecture or a preset name (default `edu-small`); keyword overrides use `__` for dots (`Device("edu-small", l1__hit_latency=20)`).
+
+A configuration with Python custom units (`python:` in `custom_units`, reached by `xop`) needs `python_components=True` (or `simpipe.hw.enable`); they run on one host thread. `components` maps unit names to component classes defined in memory.
 
 #### `Device.alloc()` {#simpipe-gpu-device-alloc}
 
@@ -1576,7 +1653,7 @@ occupancy(kernel: Kernel, block: Dim) -> Tuple[int, str, float]
 
 `(WGs per CU, limiting_resource, occupancy_fraction)` for WG size `block`.
 
-`limiting_resource` is `"SGs"`, `"WGs"`, `"registers"` or `"local memory"`.
+`limiting_resource` is `"SGs"` (`"thread contexts"` under `exec_model = "mimd"`), `"WGs"`, `"registers"` or `"local memory"`.
 
 #### `Device.launch()` {#simpipe-gpu-device-launch}
 
@@ -1630,7 +1707,7 @@ Whether a stepped launch (`begin`) holds the device.
 copy_cycles(nbytes: int) -> int
 ```
 
-Cycles a copy of `nbytes` takes on the idle host link (`host_link.latency + ceil(nbytes / host_link.bytes_per_cycle)`).
+Cycles a copy of `nbytes` takes on the idle host link (`host_link.latency + ceil(nbytes * clock_ghz / host_link.bandwidth_gbs)`).
 
 #### `Device.run_plan()` {#simpipe-gpu-device-run_plan}
 
@@ -1878,3 +1955,183 @@ regression(
 Run every point of the permutations `rgr` and return rows like the old regression CSV.
 
 `rgr` is `[(name, [values])]`, the first parameter varying slowest; a single value instead of a list fixes that parameter. Each row holds the point's values, then `IPC` (3 decimals), `TICKS`, `COMMITTED_INSTS` and `MISPREDICTS`. Keyword `params` apply to every point. The points run in parallel on `jobs` threads (default: all CPUs); the rows do not depend on it.
+
+## Module `simpipe.arch` {#simpipe-arch}
+
+Build CPU and GPU architectures in Python.
+
+`simpipe.arch` describes an architecture with frozen dataclasses whose fields are the engine's configuration keys (with vendor-neutral names on the GPU side). Architectures are validated as they are built, compared, copied with `CpuArch.evolve`, saved to and loaded from TOML/JSON files that `simpipe -c` reads, drawn as figures, run, swept and installed so the command line and the desktop app find them by name:
+
+```python
+import simpipe as sp
+from simpipe.arch import CpuArch, OooCore, Memory, Cache, Dram, Noc
+
+edge = CpuArch(
+    name="edge-quad", cores=4, freq_ghz="2GHz",
+    core=OooCore.preset("ooo-small").evolve(rob_size=96),
+    mem=Memory(l2=Cache(size_kb="512KiB", assoc=8, hit_latency=12),
+               l3=Cache(size_kb="4MiB", assoc=16, hit_latency=36),
+               dram=Dram.preset("lpddr5-6400", channels=2),
+               noc=Noc(topology="ring", hop_latency=2, l3_slices=4)),
+)
+st = edge.run("coremark", max_insts=2_000_000)
+rows = edge.sweep("mem-chase", {"mem.l2.size_kb": [256, 512, 1024]})
+edge.save("edge-quad.toml")      # simpipe run -c edge-quad.toml ...
+edge.install()                   # simpipe run -c edge-quad ...
+```
+
+Classes: `CpuArch` (cores `OooCore`/`InOrderCore`, `FuPool`/`FuOp`, `Smt`, `BranchPredictor`, `Vector`, `Energy`), the memory hierarchy (`Memory`, `Cache`, `Prefetcher`, `Dram`, `Coherence`, `Noc`), `GpuArch` (`Pipe`, `MatrixUnit`, `Xbar`, `HostLink`, `Barrier`, `Its`, `Mimd`), custom units (`CustomUnit`, `GpuCustomUnit`), `Figure`, `ArchError`; modules `simpipe.arch.library` and `simpipe.arch.units`.
+
+## Module `simpipe.hw` {#simpipe-hw}
+
+Embedded hardware components written in Python.
+
+A CPU component subclasses `Accelerator` and is reached by the RISC-V custom-0 instruction `cx.<slot>.<func>`; a GPU component subclasses `GpuUnit` and is reached by the SIMT instruction `xop.<name>`. Operations are methods decorated with `op`; their typed `Port` declarations let the engine gather operands into persistent NumPy scratch arrays, so a call allocates nothing:
+
+```python
+import numpy as np
+from simpipe import hw
+
+class MacArray(hw.Accelerator):
+    latency = 4
+
+    def __init__(self, m=4, n=4, k=16):
+        self.m, self.n, self.k = m, n, k
+
+    @hw.op(0, ports={
+        "a": hw.Port(("m", "k"), np.int8, at="rs1", stride="arg0"),
+        "b": hw.Port(("k", "n"), np.int8, at="rs2", stride="arg1"),
+        "c": hw.Port(("m", "n"), np.int32, at="arg2", stride="arg3", io="inout"),
+    })
+    def mma(self, ctx, a, b, c):
+        c += a.astype(np.int32) @ b.astype(np.int32)
+```
+
+Python components are disabled by default: pass `python_components=True` to a run, or call `enable` (or use `with hw.enabled():`). They are slower than simpipe's Rust models (each call costs about a microsecond plus the body), and they run your code: only enable architectures you trust.
+
+The engine checks every component: exceptions stop the run with a `ComponentError` (chained from the original exception), wrong return types, dtypes and shapes are errors, and references kept to port arrays, slow calls, memory growth, non-finite outputs and non-determinism give a `PythonComponentWarning` (each once per component and run). The figures go into `stats.python_components`.
+
+Importing this module does not import NumPy; binding a component does. Ready-made components are in `simpipe.hw.examples` (needs NumPy).
+
+### `check_determinism()` {#simpipe-hw-check_determinism}
+
+```python
+check_determinism(fn: Callable[[], Any], runs: int = 2) -> bool
+```
+
+Run `fn` (which builds and runs a simulation and returns its statistics: `simpipe.Stats`, `simpipe.GpuStats`, a list of them or a dict) `runs` times and compare the results, host fields excluded, and the CRC32 of every Python component's outputs.
+
+Returns `True` when every run matched; otherwise warns with `PythonComponentWarning`, naming the first differing fields, and returns `False`. Use it for stateful components, whose calls cannot be re-run one by one (see `Checks`).
+
+## Module `simpipe.hw.examples` {#simpipe-hw-examples}
+
+Example Python hardware components.
+
+CPU (`simpipe.hw.Accelerator`, reached by `cx.<slot>.<func>`):
+
+- `MacArray`: an M x N MAC array, `C += A @ B` on int8 (int32 accumulation) or float32 tiles in guest memory; the same ops, ports and latency formula as `builtin:mac_array`.
+- `DotUnit`: a dot product of two vectors in guest memory, the interface of `builtin:dot`.
+
+GPU (`simpipe.hw.GpuUnit`, reached by `xop.<unit>[.<func>]`):
+
+- `TileMma`: an SG-wide tile multiply-accumulate on fragments in the `tmac` layout, the interface of `builtin:tile_mma`.
+- `SgDot`: an SG-wide dot product per register, the interface of `builtin:sg_dot`.
+- `TorchTileMma`: `TileMma` computed with PyTorch (needs `torch`; imported only when the unit is bound).
+
+Importing this module needs NumPy.
+
+### `DotUnit` {#simpipe-hw-examples-dotunit}
+
+```python
+class DotUnit(dtype: str = 'i32', lanes: int = 8) -> None  # subclass of Accelerator
+```
+
+Dot product of two vectors: `rd = sum(a[i] * b[i])` with `a` at `rs1`, `b` at `rs2` and the length in `arg0` (`cx.setarg`). `dtype`: `"i32"` (64-bit wrapping sum), `"f32"` or `"f64"` (rd holds the float's bits; summed in element order in that precision, as `builtin:dot`). Latency `latency + ceil(len / lanes)`; the lanes are busy for the `ceil(len / lanes)` passes (see `_busy`).
+
+#### `DotUnit.dot()` {#simpipe-hw-examples-dotunit-dot}
+
+```python
+dot(ctx: Context) -> int
+```
+
+### `MacArray` {#simpipe-hw-examples-macarray}
+
+```python
+class MacArray(
+    m: int = 4,
+    n: int = 4,
+    k: int = 16,
+    dtype: str = 'i8',
+    macs_per_cycle: int = 64,
+) -> None  # subclass of Accelerator
+```
+
+M x N MAC array: `C += A (M x K) @ B (K x N)`.
+
+`dtype="i8"`: int8 inputs, int32 accumulation (wrapping); `dtype="f32"`: float32 throughout. Ops (as `builtin:mac_array`):
+
+- `cx.<slot>.0 rd, rs1, rs2` (`mma`): A at `rs1` with row stride `arg0`, B at `rs2` with stride `arg1`, C at `arg2` with stride `arg3` (strides in bytes; 0 = dense rows). Latency `latency + ceil(m*n*k / macs_per_cycle)`; the array is busy for the `ceil(m*n*k / macs_per_cycle)` passes (see `_busy`). f32 sums the products in k order, bit for bit as the built-in.
+- `cx.<slot>.1 rd, rs1, rs2` (`zero`): C at `rs1` with stride `rs2` set to zero.
+- `cx.<slot>.2 rd` (`peak`, not in the built-in): `rd` = MACs per cycle.
+
+#### `MacArray.mma()` {#simpipe-hw-examples-macarray-mma}
+
+```python
+mma(ctx: Context, a: Any, b: Any, c: Any) -> None
+```
+
+#### `MacArray.zero()` {#simpipe-hw-examples-macarray-zero}
+
+```python
+zero(ctx: Context, c: Any) -> None
+```
+
+#### `MacArray.peak()` {#simpipe-hw-examples-macarray-peak}
+
+```python
+peak(ctx: Context) -> int
+```
+
+### `SgDot` {#simpipe-hw-examples-sgdot}
+
+```python
+class SgDot(regs: int = 1) -> None  # subclass of GpuUnit
+```
+
+SG-wide dot product per register: `D[lane][r] = sum over the active lanes l of A[l][r] * B[l][r]` (float32), given to every active lane: `xop.<unit> D, A, B` with `regs` registers per operand.
+
+#### `SgDot.dot()` {#simpipe-hw-examples-sgdot-dot}
+
+```python
+dot(ctx: SgContext, d: Any, a: Any, b: Any) -> None
+```
+
+### `TileMma` {#simpipe-hw-examples-tilemma}
+
+```python
+class TileMma(m: int = 16, n: int = 16, k: int = 16, input: str = 'f16') -> None  # subclass of GpuUnit
+```
+
+SG-wide `D = A (M x K) @ B (K x N) + C` on fragments in the `tmac` layout: `xop.<unit> D, A, B, C`.
+
+`input="f16"`: float16 inputs, float32 accumulation (results may differ from `tmac` in the last bits: NumPy does not accumulate with one fused multiply-add per term); `"s8"` (or `"i8"`) / `"u8"`: 8-bit inputs, int32 accumulation, bit-exact with `tmac`. `m`, `n`, `k` give the tile (16 x 16 x 16 by default).
+
+#### `TileMma.mma()` {#simpipe-hw-examples-tilemma-mma}
+
+```python
+mma(ctx: SgContext, d: Any, a: Any, b: Any, c: Any) -> None
+```
+
+### `TorchTileMma` {#simpipe-hw-examples-torchtilemma}
+
+```python
+class TorchTileMma(m: int = 16, n: int = 16, k: int = 16, input: str = 'f16') -> None  # subclass of TileMma
+```
+
+`TileMma` computed with PyTorch (CPU tensors sharing the port buffers, no copies). Needs `torch`; for small tiles NumPy is faster (PyTorch's per-call dispatch is a few microseconds).
+
+#### `TorchTileMma.mma()` {#simpipe-hw-examples-torchtilemma-mma}
+
+```python
+mma(ctx: SgContext, d: Any, a: Any, b: Any, c: Any) -> None
+```

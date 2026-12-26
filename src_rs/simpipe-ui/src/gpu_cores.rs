@@ -322,7 +322,7 @@ fn instr_text(p: &egui::Painter, r: Rect, pc: Option<u32>, text: &str, size: f32
 }
 
 /// A hover card in the style of the architecture view's telemetry.
-fn card(ui: &mut egui::Ui, title: &str, rows: &[(String, String)], hint: Option<&str>) {
+pub(crate) fn card(ui: &mut egui::Ui, title: &str, rows: &[(String, String)], hint: Option<&str>) {
     ui.set_max_width(340.0);
     ui.label(
         egui::RichText::new(title.to_uppercase())
@@ -558,7 +558,10 @@ impl App {
             // Live: the legend follows the cycle on the same row.
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                widgets::stat_pill(ui, label, &format!("cycle {}", fmt_sep(s.cycle)), c);
+                // A fixed-width cycle (as wide as "cycle 8,888,888"), so the legend keeps still.
+                let font = egui::FontId::monospace(widgets::PILL_VALUE_FONT);
+                let w = widgets::text_width(ui, "cycle 8,888,888", font);
+                widgets::stat_pill_slot(ui, label, &format!("cycle {}", fmt_sep(s.cycle)), w, c);
                 ui.add_space(10.0);
                 legend(ui);
             });
@@ -1035,7 +1038,10 @@ impl App {
                     ui.label(theme::hint(format!("{} rows", sgs.len())));
                 });
             });
-            let w = ui.available_width();
+            // The rows scroll past 14 of them: their scroll bar takes its
+            // width from the rows, and the header lines up with them.
+            let bar = if sgs.len() > 14 { ui.spacing().scroll.allocated_width() } else { 0.0 };
+            let w = ui.available_width() - bar;
             let cols = Cols::new(w, s.sg_lanes, mimd);
             // Header.
             let (hr, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());

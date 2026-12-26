@@ -54,8 +54,8 @@ fn copy_time_is_latency_plus_bytes_over_bandwidth() {
     plan.upload(0, a, &vec![7u8; n as usize]);
     let d = plan.download(0, a, n);
     let r = g.run_plan(&plan).unwrap();
-    let one = link.latency as u64 + (n as f64 / link.bytes_per_cycle).ceil() as u64;
-    assert_eq!(copy_cycles(&link, n), one);
+    let one = link.latency as u64 + (n as f64 / link.bytes_per_cycle(g.cfg.clock_ghz)).ceil() as u64;
+    assert_eq!(copy_cycles(&link, g.cfg.clock_ghz, n), one);
     assert_eq!(g.copy_cycles(n), one);
     let (up, down) = (&r.commands[0], &r.commands[1]);
     assert_eq!((up.start, up.end), (0, one));
@@ -67,10 +67,39 @@ fn copy_time_is_latency_plus_bytes_over_bandwidth() {
     assert_eq!(r.link.download_busy_cycles, one - link.latency as u64);
 }
 
+/// The link's bandwidth is a rate in GB/s: at twice the GPU clock a copy
+/// moves half the bytes per cycle and takes twice the transfer cycles, the
+/// same time (it used to take the same cycles, so a faster GPU copied
+/// faster). The presets keep their timing at their clock: 11.4 bytes per
+/// cycle at 1.4 GHz. A configuration that still gives `bytes_per_cycle`
+/// keeps its timing at its clock.
+#[test]
+fn copy_time_follows_the_gpu_clock() {
+    let link = preset("edu-small").unwrap().host_link;
+    for b in (1..200_000u64).step_by(7).chain([114, 1140, 16384, 65536]) {
+        assert_eq!(copy_cycles(&link, 1.4, b), 1400 + (b as f64 / 11.4).ceil() as u64, "{b} bytes");
+    }
+    let (slow, fast) = (copy_cycles(&link, 1.4, 16384) - 1400, copy_cycles(&link, 2.8, 16384) - 1400);
+    assert_eq!((slow, fast), (1438, 2875));
+    let mut plan = Plan::new();
+    let mut g = Gpu::new(GpuConfig { clock_ghz: 2.8, ..preset("edu-small").unwrap() }).unwrap();
+    let a = g.alloc(16384);
+    plan.upload(0, a, &[1; 16384]);
+    assert_eq!(g.run_plan(&plan).unwrap().commands[0].end, 1400 + 2875);
+    // The older key, at the configuration's clock.
+    let old = |v: serde_json::Value| GpuConfig::from_partial_over(v, "edu-small").map(|c| c.host_link.bandwidth_gbs);
+    assert!((old(serde_json::json!({"host_link": {"bytes_per_cycle": 10.0}})).unwrap() - 14.0).abs() < 1e-9);
+    let at2 = old(serde_json::json!({"clock_ghz": 2.0, "host_link": {"bytes_per_cycle": 10.0}})).unwrap();
+    assert!((at2 - 20.0).abs() < 1e-9);
+    let both = old(serde_json::json!({"host_link": {"bytes_per_cycle": 10.0, "bandwidth_gbs": 5.0}}));
+    assert!(both.unwrap_err().to_string().contains("not both"));
+}
+
 #[test]
 fn copies_share_the_link_by_direction() {
     let mut c = preset("edu-small").unwrap();
-    c.host_link = HostLinkConfig { latency: 100, bytes_per_cycle: 10.0, full_duplex: true };
+    // 10 bytes per cycle.
+    c.host_link = HostLinkConfig { latency: 100, bandwidth_gbs: 10.0 * c.clock_ghz, full_duplex: true };
     let mut g = Gpu::new(c.clone()).unwrap();
     let a = g.alloc(1000);
     let b = g.alloc(1000);
@@ -397,4 +426,27 @@ fn a_younger_kernel_fills_the_cus_older_kernels_leave_free() {
         young.cycles,
         alone.cycles
     );
+}
+
+/// A maximum is not a counter: the second of two identical kernels in a
+/// plan reports the MSHR peaks it reached, not its peak minus the first
+/// kernel's.
+#[test]
+fn later_kernels_report_their_mshr_peaks() {
+    let k = Gpu::assemble(include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gpu/vector_add.simt")))
+        .unwrap();
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let n = 1u32 << 15;
+    let bufs: Vec<u64> = (0..4).map(|_| g.alloc(4 * n as u64)).collect();
+    let mut plan = Plan::new();
+    let l0 = plan.launch(0, &k, [n / 256, 1, 1], [256, 1, 1], &[bufs[0] as u32, bufs[1] as u32, bufs[2] as u32, n]);
+    let l1 = plan.launch(0, &k, [n / 256, 1, 1], [256, 1, 1], &[bufs[2] as u32, bufs[1] as u32, bufs[3] as u32, n]);
+    let r = g.run_plan(&plan).unwrap();
+    let (a, b) = (r.launch_stats(l0), r.launch_stats(l1));
+    assert!(b.l1.misses > 1000, "{}", b.l1.misses);
+    assert!(a.l1.mshr_peak_live > 0 && b.l1.mshr_peak_live > 0, "{} {}", a.l1.mshr_peak_live, b.l1.mshr_peak_live);
+    assert!(b.l2.mshr_peak_live > 0);
+    assert!(b.l1.mshr_peak_live <= g.cfg.l1.mshrs as u64);
+    // The same work: the same peaks.
+    assert_eq!((a.l1.mshr_peak_live, a.l1.mshr_overruns), (b.l1.mshr_peak_live, b.l1.mshr_overruns));
 }

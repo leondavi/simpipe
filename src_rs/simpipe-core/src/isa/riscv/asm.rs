@@ -781,6 +781,8 @@ pub fn assemble(src: &str) -> SimResult<Program> {
                     let n = bytes.len() as u64;
                     push(StmtKind::Bytes(bytes), n, off);
                 }
+                // `.insn r OPCODE, FUNCT3, FUNCT7, RD, RS1, RS2` (R-type only).
+                "insn" => push(StmtKind::Inst { mnem: ".insn".into(), ops, size: 4 }, 4, off),
                 other => return Err(err(line, format!("unknown directive `.{other}`"))),
             }
             continue;
@@ -892,6 +894,85 @@ pub fn assemble(src: &str) -> SimResult<Program> {
     Ok(Program { sections, symbols, entry, end })
 }
 
+/// Major opcode of the custom-0 space (`.insn r CUSTOM_0, ...`).
+pub const CUSTOM_0: u32 = 0x0b;
+
+/// An R-type word.
+fn enc_r(opcode: u32, f3: u32, f7: u32, rd: u8, rs1: u8, rs2: u8) -> u32 {
+    (f7 << 25) | ((rs2 as u32) << 20) | ((rs1 as u32) << 15) | (f3 << 12) | ((rd as u32) << 7) | opcode
+}
+
+/// `.insn r ...` and the custom-unit instructions `cx.<slot>.<func> rd, rs1,
+/// rs2`, `cx.setarg.<slot> rs1, n` and `cx.fence.<slot>`.
+fn encode_custom(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usize) -> SimResult<Vec<u32>> {
+    use super::decode::{CX_FENCE, CX_MAX_FUNC, CX_SETARG};
+    let ev = |s: &str| asm.eval(s, pc, stmt, line, true);
+    let field = |s: &str, what: &str, max: i64| -> SimResult<u32> {
+        let v = ev(s)?;
+        if !(0..=max).contains(&v) {
+            return Err(err(line, format!("{what} must be 0..={max} (got {v})")));
+        }
+        Ok(v as u32)
+    };
+    let need = |n: usize| -> SimResult<()> {
+        if ops.len() != n {
+            Err(err(line, format!("`{mnem}` expects {n} operands, got {}", ops.len())))
+        } else {
+            Ok(())
+        }
+    };
+    if mnem == ".insn" {
+        let (fmt, opcode) =
+            ops.first().map(|s| s.trim()).unwrap_or("").split_once(char::is_whitespace).unwrap_or(("", ""));
+        if !fmt.eq_ignore_ascii_case("r") {
+            return Err(err(line, "only `.insn r OPCODE, FUNCT3, FUNCT7, RD, RS1, RS2` is supported"));
+        }
+        need(6)?;
+        let opcode = match opcode.trim() {
+            o if o.eq_ignore_ascii_case("custom_0") => CUSTOM_0,
+            o => field(o, "the opcode", 0x7f)?,
+        };
+        if opcode & 3 != 3 {
+            return Err(err(line, format!("opcode 0x{opcode:x} is not a 32-bit opcode (low bits must be 11)")));
+        }
+        let f3 = field(&ops[1], "funct3", 7)?;
+        let f7 = field(&ops[2], "funct7", 0x7f)?;
+        let (rd, rs1, rs2) = (reg_x(&ops[3], line)?, reg_x(&ops[4], line)?, reg_x(&ops[5], line)?);
+        return Ok(vec![enc_r(opcode, f3, f7, rd, rs1, rs2)]);
+    }
+    let parts: Vec<&str> = mnem.split('.').collect();
+    let slot = |s: &str| -> SimResult<u32> {
+        match s.parse::<u32>() {
+            Ok(v) if v <= 3 => Ok(v),
+            _ => Err(err(line, format!("`{mnem}`: the slot must be 0..=3"))),
+        }
+    };
+    match parts.as_slice() {
+        ["cx", "fence", s] => {
+            need(0)?;
+            Ok(vec![enc_r(CUSTOM_0, slot(s)?, CX_FENCE as u32, 0, 0, 0)])
+        }
+        ["cx", "setarg", s] => {
+            need(2)?;
+            let n = field(&ops[1], "the argument register", 7)?;
+            Ok(vec![enc_r(CUSTOM_0, slot(s)?, CX_SETARG as u32, 0, reg_x(&ops[0], line)?, n as u8)])
+        }
+        ["cx", s, f] => {
+            need(3)?;
+            let func = match f.parse::<u32>() {
+                Ok(v) if v <= CX_MAX_FUNC as u32 => v,
+                _ => return Err(err(line, format!("`{mnem}`: the function must be 0..={CX_MAX_FUNC}"))),
+            };
+            let (rd, rs1, rs2) = (reg_x(&ops[0], line)?, reg_x(&ops[1], line)?, reg_x(&ops[2], line)?);
+            Ok(vec![enc_r(CUSTOM_0, slot(s)?, func, rd, rs1, rs2)])
+        }
+        _ => Err(err(
+            line,
+            format!("unknown instruction `{mnem}` (custom-unit forms: cx.SLOT.FUNC, cx.setarg.SLOT, cx.fence.SLOT)"),
+        )),
+    }
+}
+
 fn reg_x(s: &str, line: usize) -> SimResult<u8> {
     parse_xreg(s).ok_or_else(|| err(line, format!("expected integer register, got `{s}`")))
 }
@@ -961,6 +1042,9 @@ fn encode(asm: &Asm, mnem: &str, ops: &[String], pc: u64, stmt: usize, line: usi
         }
     };
     let enc = |name: &str| asm.enc.get(name).copied().unwrap();
+    if mnem == ".insn" || mnem.starts_with("cx.") {
+        return encode_custom(asm, mnem, ops, pc, stmt, line);
+    }
     // ------------------------------------------------ pseudo-instructions
     match mnem {
         "nop" => {

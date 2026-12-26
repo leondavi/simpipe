@@ -330,3 +330,14 @@ Run it with `cargo test --release -p simpipe-core lip`. Before relying on a new 
 ### Performance
 
 The policy is called through a trait object on every access of its cache, which costs a few nanoseconds against the tens of nanoseconds of an access in the core. Keep the per-access work proportional to the associativity (a scan of one set, as above) and allocate all state in `build`, never per access. The built-in `lru`, `plru` and `srrip` policies run at the speed the hard-wired versions of simpipe 0.1.3 did.
+
+## Prototype in Python first {#prototype-in-python}
+
+A Rust plug-in is the right home for a design you will run often, because it costs nothing at run time. While an idea is still changing, a [hardware component written in Python](python-components.html) is quicker: a class with NumPy, no rebuild, and the same configuration, statistics and figures as everything else. A useful path for an accelerator is:
+
+{.steps}
+1. Write it as a Python component (`hw.Accelerator` or `hw.GpuUnit`) and an architecture with a `CustomUnit` that uses it; check its results and timing with small programs.
+2. Explore it with sweeps in Python (`arch.sweep`), where its cost per call matters least.
+3. When the design settles, port it to Rust behind the engine's `ext::CustomUnitImpl` or `ext::GpuUnitImpl` trait, next to the built-in units in `src_rs/simpipe-core/src/ext/`, and test the two against each other: the same outputs, and the same cycles when the latency formula is the same. simpipe's own `builtin:mac_array` and the Python `MacArray` are tested exactly this way.
+
+Python components cover custom functional units and accelerators. Branch predictors, replacement policies and prefetchers are called on every branch or access, too often for Python, so they stay Rust plug-ins as described above.

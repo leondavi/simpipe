@@ -16,13 +16,16 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Tuple, TypeVar, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Tuple, TypeVar, Union
 
 from . import _core
 from ._text import read_text, write_text
 
 PathLike = Union[str, Path]
 _C = TypeVar("_C", bound="Config")
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .arch import Figure
 
 
 def presets() -> List[Tuple[str, str]]:
@@ -49,6 +52,40 @@ def _load_dram_preset(tree: Dict[str, Any], dram: Dict[str, Any], name: Any) -> 
     dram.update(loaded)
 
 
+def _sets_kind(path: str) -> bool:
+    """Whether dotted ``path`` sets a prefetcher's ``kind`` or a whole
+    prefetcher (these go first in a list of overrides)."""
+    parts = path.strip().split(".")
+    return parts[-1] == "prefetcher" or (len(parts) >= 2 and parts[-2:] == ["prefetcher", "kind"])
+
+
+def _parse_setting(text: str) -> Any:
+    """The value of a ``KEY=VALUE`` override, as the engine reads it: JSON
+    where it parses, else the text itself. A list or object that is not
+    valid JSON only because of single backslashes (a Windows path written
+    as is) is read with every backslash taken literally."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    if text.startswith(("[", "{")) and "\\" in text:
+        try:
+            return json.loads(text.replace("\\", "\\\\"))
+        except ValueError:
+            pass
+    return text
+
+
+def _kind_first(items: Iterable[Tuple[str, Any]]) -> List[Tuple[str, Any]]:
+    """Order ``(path, value)`` overrides as the engine applies a list of
+    them: those that set a prefetcher's ``kind`` (or a whole prefetcher)
+    first, the others after them in their order. A kind change resets that
+    prefetcher to the new kind's defaults, so a parameter of it in the same
+    list applies to the new kind wherever it appears."""
+    items = list(items)
+    return [kv for kv in items if _sets_kind(kv[0])] + [kv for kv in items if not _sets_kind(kv[0])]
+
+
 class Config:
     """A CPU simulation configuration (engine ``SimConfig``)."""
 
@@ -60,11 +97,10 @@ class Config:
     @classmethod
     def preset(cls, name: str, **overrides: Any) -> "Config":
         """Start from a named preset; keyword overrides use ``__`` for dots
-        (``Config.preset("ooo-small", ooo__rob_size=96)``)."""
+        (``Config.preset("ooo-small", ooo__rob_size=96)``) and apply as
+        :meth:`update` does."""
         cfg = cls(json.loads(_core.preset_config(name)))
-        for k, v in overrides.items():
-            cfg.set(k.replace("__", "."), v)
-        return cfg
+        return cfg.update({k.replace("__", "."): v for k, v in overrides.items()})
 
     @classmethod
     def from_dict(cls, partial: Dict[str, Any]) -> "Config":
@@ -126,13 +162,32 @@ class Config:
     def set(self, path: str, value: Any) -> "Config":
         """Set a value by dotted path; returns ``self`` for chaining.
         Setting a DRAM ``preset`` (``mem.dram.preset``, GPU ``dram.preset``)
-        loads that DRAM technology into the DRAM keys."""
-        node, last = self._walk(path)
+        loads that DRAM technology into the DRAM keys. Changing a
+        prefetcher's ``kind`` resets that prefetcher to the new kind's
+        default parameters (setting the same kind keeps them)."""
+        try:
+            node, last = self._walk(path)
+        except KeyError:
+            parts = path.split(".")
+            if len(parts) >= 2 and parts[-2] == "prefetcher":
+                pf, name = self._walk(path, create=True)
+                if isinstance(pf, dict) and "kind" in pf:
+                    params = ", ".join(k for k in pf if k != "kind") or "none"
+                    raise KeyError(
+                        f"`{path}`: the `{pf['kind']}` prefetcher has no parameter `{name}` (its parameters: {params})"
+                    ) from None
+            raise
         if isinstance(node, list):
             node[int(last)] = value
         else:
-            if last == "preset" and path.split(".")[-2:-1] == ["dram"]:
+            parts = path.split(".")
+            if last == "preset" and parts[-2:-1] == ["dram"]:
                 _load_dram_preset(self._tree, node, value)
+                return self
+            if last == "kind" and parts[-2:-1] == ["prefetcher"] and node.get("kind") != value:
+                defaults = _core.prefetcher_default(str(value))
+                node.clear()
+                node.update(json.loads(defaults) if defaults is not None else {"kind": value})
                 return self
             node[last] = value
         return self
@@ -143,8 +198,12 @@ class Config:
         self.set(path, value)
 
     def update(self, values: Dict[str, Any]) -> "Config":
-        """Set several dotted paths from a dict; returns ``self``."""
-        for k, v in values.items():
+        """Set several dotted paths from a dict; returns ``self``. As in
+        ``simpipe run -s``, a prefetcher's ``kind`` is set before the other
+        keys, so ``{"mem.l1d.prefetcher.degree": 8,
+        "mem.l1d.prefetcher.kind": "next_line"}`` gives a next-line
+        prefetcher of degree 8 in either order."""
+        for k, v in _kind_first(values.items()):
             self.set(k, v)
         return self
 
@@ -201,6 +260,18 @@ class Config:
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Config) and other._tree == self._tree
 
+    def figure(self, theme: str = "light", detail: str = "auto", width: int = 1200) -> "Figure":
+        """The architecture figure of this configuration: an SVG drawn from
+        its connectivity and compute amounts, which displays inline in
+        Jupyter (``.svg`` holds the text, ``.save(path)`` writes it).
+
+        ``theme`` is ``"light"`` or ``"dark"``; ``detail`` is ``"auto"``,
+        ``"chip"`` (every core a compact tile) or ``"core"`` (one core in
+        full detail); ``width`` is in pixels."""
+        from .arch import Figure
+
+        return Figure(_core.arch_figure(self.to_json(indent=None), "cpu", theme, detail, width))
+
 
 class GpuConfig(Config):
     """A GPU configuration (engine ``GpuConfig``)."""
@@ -221,27 +292,17 @@ class GpuConfig(Config):
     @classmethod
     def from_dict(cls, partial: Dict[str, Any]) -> "GpuConfig":  # type: ignore[override]
         """Merge a partial tree (optionally containing ``"preset"``, default
-        ``edu-small``) over a GPU preset."""
-        partial = dict(partial)
-        tree = json.loads(_core.gpu_preset_config(partial.pop("preset", "edu-small")))
-        # A DRAM preset is loaded first; the keys given with it override it.
-        dram = partial.get("dram")
-        if isinstance(dram, dict) and "preset" in dram:
-            if "clock_ghz" in partial:
-                tree["clock_ghz"] = partial["clock_ghz"]
-            _load_dram_preset(tree, tree["dram"], dram["preset"])
-
-        def merge(dst: Dict[str, Any], src: Dict[str, Any], at: str) -> None:
-            for k, v in src.items():
-                if k not in dst:
-                    raise KeyError(f"unknown GPU config key `{at}{k}`; valid: {sorted(dst)}")
-                if isinstance(v, dict) and isinstance(dst[k], dict):
-                    merge(dst[k], v, f"{at}{k}.")
-                else:
-                    dst[k] = v
-
-        merge(tree, partial, "")
-        return cls(tree).validate()
+        ``edu-small``) over a GPU preset, by the engine's rules (as ``simpipe
+        gpu -c`` reads a file): an ``arch`` metadata table is dropped, a
+        ``dram.preset`` is loaded before the keys given with it, and unknown
+        keys raise ``KeyError``."""
+        try:
+            tree = json.loads(_core.gpu_normalize_config(json.dumps(dict(partial))))
+        except ValueError as e:
+            if "unknown GPU config key" in str(e):
+                raise KeyError(str(e)) from None
+            raise
+        return cls(tree)
 
     def to_toml(self) -> str:
         """The GPU configuration as TOML (``simpipe gpu -c`` reads it)."""
@@ -251,3 +312,10 @@ class GpuConfig(Config):
         """Validate with the engine (raises ``ValueError``); returns ``self``."""
         _core.Gpu(self.to_json())  # constructing validates
         return self
+
+    def figure(self, theme: str = "light", detail: str = "auto", width: int = 1200) -> "Figure":
+        """The architecture figure of this GPU configuration (see
+        :meth:`Config.figure`; ``detail="core"`` draws one CU)."""
+        from .arch import Figure
+
+        return Figure(_core.arch_figure(self.to_json(indent=None), "gpu", theme, detail, width))

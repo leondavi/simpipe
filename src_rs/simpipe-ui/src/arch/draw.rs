@@ -23,6 +23,12 @@ pub struct Heat {
     pub wire: Vec<f32>,
     /// Flow animation phase of each wire (points along it).
     pub phase: Vec<f32>,
+    /// The figure each block prints: its reading, not the eased colour.
+    pub figure: Vec<f32>,
+    /// Wires drawn emphasized (the busiest links of the interconnect).
+    pub emph: Vec<bool>,
+    /// Blocks drawn hatched (compute units with no resident WG).
+    pub idle: Vec<bool>,
 }
 
 impl Heat {
@@ -31,6 +37,9 @@ impl Heat {
         self.extra.resize(s.blocks.len(), None);
         self.wire.resize(s.wires.len(), 0.0);
         self.phase.resize(s.wires.len(), 0.0);
+        self.figure.resize(s.blocks.len(), 0.0);
+        self.emph.resize(s.wires.len(), false);
+        self.idle.resize(s.blocks.len(), false);
     }
 }
 
@@ -384,6 +393,10 @@ pub fn wires(p: &Painter, s: &Scene, h: &Heat, focus: Option<usize>, hover_wire:
         let a = if dim { 0.45 } else { 1.0 };
         let width = if connected { 1.6 } else { 1.15 };
         let n = w.lines.max(1) as usize;
+        if h.emph.get(i).copied().unwrap_or(false) && !dim {
+            // One of the busiest links: a halo along it.
+            p.add(Shape::line(w.pts.clone(), Stroke::new(width + 4.5, alpha(heat::glow(t.max(0.5)), 0.28))));
+        }
         for li in 0..n {
             let d = (li as f32 - (n - 1) as f32 * 0.5) * 2.4;
             let pts = offset_poly(&w.pts, d);
@@ -397,8 +410,9 @@ pub fn wires(p: &Painter, s: &Scene, h: &Heat, focus: Option<usize>, hover_wire:
                 p.add(Shape::line(pts, Stroke::new(width, alpha(col, a))));
             }
         }
-        // Vias where the trace meets its blocks.
-        if !dim {
+        // Vias where the trace meets its blocks (a network link starts at
+        // its router, which covers its end).
+        if !dim && !matches!(w.probe, Probe::NocLink(_)) {
             let via = alpha(theme::mix(WIRE, heat::glow(t), 0.4 + 0.5 * t), 0.9);
             if let Some(&q) = w.pts.first() {
                 p.circle_filled(q, 1.9, via);
@@ -429,9 +443,19 @@ pub fn flow(p: &Painter, s: &Scene, h: &Heat) {
         if t < 0.02 || w.len < 12.0 {
             continue;
         }
-        let spacing = 64.0 - 44.0 * t;
         let phase = h.phase.get(i).copied().unwrap_or(0.0);
         let c = heat::glow(t);
+        if matches!(w.probe, Probe::NocLink(_)) {
+            // A network has hundreds of links: light beads, no comet tails.
+            let spacing = 96.0 - 56.0 * t;
+            let mut d = phase.rem_euclid(spacing);
+            while d < w.len {
+                p.circle_filled(point_at(&w.pts, d), 1.5, alpha(c, 0.55 + 0.4 * t));
+                d += spacing;
+            }
+            continue;
+        }
+        let spacing = 64.0 - 44.0 * t;
         let mut d = phase.rem_euclid(spacing);
         let tail = 10.0 + 10.0 * t;
         while d < w.len {
@@ -565,8 +589,11 @@ pub fn blocks(p: &Painter, s: &Scene, h: &Heat, o: &Opts) {
     // Pass 1: frames of tiles (their miniatures are drawn on top).
     for (i, b) in s.blocks.iter().enumerate() {
         if b.frame {
-            let u = h.block.get(i).copied().filter(|_| o.frame_figures);
+            let u = h.figure.get(i).or(h.block.get(i)).copied().filter(|_| o.frame_figures);
             container(p, b, u, hover == Some(i), pinned == Some(i), zoom);
+            if h.idle.get(i).copied().unwrap_or(false) {
+                hatch(p, b.rect.shrink(1.0));
+            }
         }
     }
     // Pass 2: bloom around hot blocks; saturated ones breathe slowly.
@@ -610,6 +637,9 @@ pub fn blocks(p: &Painter, s: &Scene, h: &Heat, o: &Opts) {
             inner_light(p, b.rect.shrink(1.0), heat::glow(u), ((u - 0.3) / 0.7).clamp(0.0, 1.0) * 0.32);
         }
         texture(p, b, fill);
+        if h.idle.get(i).copied().unwrap_or(false) {
+            hatch(p, b.rect.shrink(1.0));
+        }
         if !b.mini {
             // Machined bevel: light top edge, darker frame.
             let top = [b.rect.left_top() + vec2(2.0, 0.5), b.rect.right_top() + vec2(-2.0, 0.5)];
@@ -619,7 +649,10 @@ pub fn blocks(p: &Painter, s: &Scene, h: &Heat, o: &Opts) {
         if let Some((x, kind)) = h.extra.get(i).copied().flatten().filter(|_| !b.mini) {
             indicator(p, b, x, kind);
         }
-        labels(p, b, fill, u, zoom);
+        labels(p, b, fill, h.figure.get(i).copied().unwrap_or(u), zoom);
+        if let Some((c, badge)) = b.accent {
+            custom_accent(p, b, c, badge, zoom);
+        }
         if hover == Some(i) || pinned == Some(i) {
             let c = if pinned == Some(i) { theme::ACCENT_2 } else { theme::ACCENT };
             p.rect_stroke(
@@ -630,6 +663,51 @@ pub fn blocks(p: &Painter, s: &Scene, h: &Heat, o: &Opts) {
             );
         }
     }
+}
+
+/// Diagonal hatching over `r`: a unit with nothing resident (different from
+/// one with little to do).
+fn hatch(p: &Painter, r: Rect) {
+    if r.width() < 4.0 || r.height() < 4.0 {
+        return;
+    }
+    p.rect_filled(r, CornerRadius::same(2), Color32::from_black_alpha(70));
+    let st = Stroke::new(1.0, Color32::from_white_alpha(22));
+    let clip = p.with_clip_rect(r.intersect(p.clip_rect()));
+    let step = 6.0;
+    let mut d = step * 0.5;
+    while d < r.width() + r.height() {
+        clip.line_segment([pos2(r.left(), r.top() + d), pos2(r.left() + d, r.top())], st);
+        d += step;
+    }
+}
+
+/// A custom unit's accent: a coloured frame and, with room, its badge
+/// ("RS" built in, "PY" Python) in a small capsule at the bottom.
+fn custom_accent(p: &Painter, b: &Block, c: Color32, badge: &str, zoom: f32) {
+    let cr = CornerRadius::same(radius(b));
+    p.rect_stroke(b.rect, cr, Stroke::new(if b.mini { 1.0 } else { 1.6 }, c), StrokeKind::Inside);
+    let r = b.rect;
+    // A wide, short block (a row of a CU's custom units) has its badge at
+    // the right end; a column, at the bottom.
+    let row = r.width() >= r.height() * 1.6 && r.width() * zoom >= 60.0 && r.height() * zoom >= 16.0;
+    if b.mini || (!row && (r.width() * zoom < 16.0 || r.height() * zoom < 34.0)) {
+        return;
+    }
+    let size = (9.0 / zoom.max(0.5)).clamp(6.0, 11.0);
+    let font = egui::FontId::new(size, theme::semibold());
+    let g = p.layout_no_wrap(badge.to_string(), font, theme::ON_LIGHT);
+    let pad = vec2(3.0, 1.0) / zoom.max(0.5);
+    let w = (g.size().x + 2.0 * pad.x).min(r.width() - 2.0);
+    let h = g.size().y + 2.0 * pad.y;
+    let at = if row {
+        pos2(r.right() - 4.0 / zoom.max(0.5) - w / 2.0, r.center().y)
+    } else {
+        pos2(r.center().x, r.bottom() - 3.0 - h / 2.0)
+    };
+    let br = Rect::from_center_size(at, vec2(w, h));
+    p.rect_filled(br, CornerRadius::same(3), c);
+    p.galley(pos2(br.center().x - g.size().x / 2.0, br.center().y - g.size().y / 2.0), g, theme::ON_LIGHT);
 }
 
 /// Light from within a hot block: bright at the centre, fading to the edges.
@@ -660,15 +738,23 @@ fn inner_light(p: &Painter, r: Rect, c: Color32, a: f32) {
     p.add(Shape::mesh(m));
 }
 
+/// A caption: its title, or when that does not fit the shorter `sub`, then
+/// the start of it.
 fn caption(p: &Painter, b: &Block, zoom: f32) {
     if b.title.is_empty() || 9.5 * zoom < MIN_TEXT_PX {
         return;
     }
     let font = FontId::new(9.5, theme::semibold());
-    let g = p.layout_no_wrap(b.title.clone(), font, theme::TEXT_3);
-    if g.size().x <= b.rect.width() + 2.0 {
-        let pos = pos2(b.rect.left() + 1.0, b.rect.top());
-        p.galley(pos, g, theme::TEXT_3);
+    let short: String = b.sub.chars().take(2).collect();
+    for text in [&b.title, &b.sub, &short] {
+        if text.is_empty() {
+            continue;
+        }
+        let g = p.layout_no_wrap(text.clone(), font.clone(), theme::TEXT_3);
+        if g.size().x <= b.rect.width() + 2.0 {
+            p.galley(pos2(b.rect.left() + 1.0, b.rect.top()), g, theme::TEXT_3);
+            return;
+        }
     }
 }
 
@@ -711,18 +797,27 @@ fn container(p: &Painter, b: &Block, util: Option<f32>, hover: bool, pinned: boo
     }
 }
 
+/// Colour of a secondary indicator bar.
+pub fn extra_color(kind: super::metrics::Extra) -> Color32 {
+    use super::metrics::Extra;
+    match kind {
+        Extra::Mshr => Color32::from_rgb(0x8F, 0xC2, 0xFF),
+        Extra::Mispredict => Color32::from_rgb(0xFF, 0x6B, 0x6B),
+        Extra::Redirect => Color32::from_rgb(0xF2, 0xB8, 0x4B),
+        Extra::Contention => Color32::from_rgb(0xC3, 0x9B, 0xFF),
+    }
+}
+
 /// Secondary indicator: a thin bar along the bottom (MSHR occupancy in the
-/// accent blue, mispredicts in red).
+/// accent blue, mispredicts in red, decode redirects in amber, waiting for
+/// busy links in violet).
 fn indicator(p: &Painter, b: &Block, x: f32, kind: super::metrics::Extra) {
     if b.rect.width() < 14.0 || b.rect.height() < 12.0 {
         return;
     }
     let track = Rect::from_min_size(b.rect.left_bottom() + vec2(3.0, -5.5), vec2(b.rect.width() - 6.0, 3.0));
     p.rect_filled(track, CornerRadius::same(1), Color32::from_black_alpha(110));
-    let c = match kind {
-        super::metrics::Extra::Mshr => Color32::from_rgb(0x8F, 0xC2, 0xFF),
-        super::metrics::Extra::Mispredict => Color32::from_rgb(0xFF, 0x6B, 0x6B),
-    };
+    let c = extra_color(kind);
     let w = track.width() * x.clamp(0.0, 1.0);
     if w > 0.5 {
         p.rect_filled(Rect::from_min_size(track.min, vec2(w, track.height())), CornerRadius::same(1), c);
@@ -761,19 +856,32 @@ fn labels(p: &Painter, b: &Block, fill: Color32, u: f32, zoom: f32) {
     let tsz = g.size();
     p.galley(r.left_top() + vec2(6.0, 4.0), g, ink);
     let gs = p.layout_no_wrap(b.sub.clone(), FontId::monospace(9.5), soft);
+    let sub_h = gs.size().y;
     if gs.size().x + 10.0 <= r.width() && tsz.y + gs.size().y + 8.0 <= r.height() {
         p.galley(r.left_top() + vec2(6.0, 5.0 + tsz.y), gs, soft);
     }
-    // Utilization figure in the bottom-right corner of roomy blocks.
-    if r.height() >= 46.0 && r.width() >= 64.0 {
-        let gp = p.layout_no_wrap(format!("{:.0}%", u * 100.0), FontId::monospace(10.0), ink);
+    // Utilization figure in the bottom-right corner, when it fits below
+    // the title and sub-title.
+    let gp = p.layout_no_wrap(format!("{:.0}%", u * 100.0), FontId::monospace(10.0), ink);
+    if gp.size().x + 12.0 <= r.width() && tsz.y + sub_h + gp.size().y + 14.0 <= r.height() {
         p.galley(r.right_bottom() - gp.size() - vec2(6.0, 8.0), gp, ink);
     }
 }
 
-/// Heat legend: gradient bar with ticks and the metric definition.
-pub fn legend(p: &Painter, rect: Rect, title: &str, note: &str) {
-    let bar_w = (rect.width() * 0.32).clamp(160.0, 300.0);
+/// Heat legend: gradient bar with ticks, the title with the keys of the
+/// indicator bars after it, and the metric definition below.
+/// The heat scale, the title and the keys of the bars on the first line, the
+/// note below. `badges` explains the custom units' badges the view shows
+/// (colour, badge, meaning), after the keys.
+pub fn legend(
+    p: &Painter,
+    rect: Rect,
+    title: &str,
+    note: &str,
+    keys: &[(super::metrics::Extra, &str)],
+    badges: &[(Color32, &str, &str)],
+) {
+    let bar_w = (rect.width() * 0.26).clamp(130.0, 300.0);
     let bar = Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(bar_w, 9.0));
     let mut m = Mesh::default();
     let n = 48;
@@ -802,7 +910,49 @@ pub fn legend(p: &Painter, rect: Rect, title: &str, note: &str) {
         p.text(pos2(x, bar.bottom() + 4.0), align, *t, FontId::monospace(9.5), theme::TEXT_3);
     }
     let tx = bar.right() + 16.0;
-    p.text(pos2(tx, rect.top() + 1.0), Align2::LEFT_TOP, title, FontId::new(11.5, theme::semibold()), theme::TEXT_2);
+    // Keys of the bars: a short swatch and its meaning each, after the
+    // title; a narrow legend drops the title's parenthesis to make room.
+    let key_font = FontId::proportional(10.5);
+    let title_font = FontId::new(11.5, theme::semibold());
+    let badge_font = FontId::new(8.5, theme::semibold());
+    let badge_w = |b: &str| p.layout_no_wrap(b.to_string(), badge_font.clone(), theme::ON_LIGHT).size().x + 6.0;
+    let keys_w: f32 = keys
+        .iter()
+        .map(|(_, t)| p.layout_no_wrap(t.to_string(), key_font.clone(), theme::TEXT_3).size().x + 38.0)
+        .chain(badges.iter().map(|(_, b, t)| {
+            p.layout_no_wrap(t.to_string(), key_font.clone(), theme::TEXT_3).size().x + badge_w(b) + 22.0
+        }))
+        .sum();
+    let full_w = p.layout_no_wrap(title.to_string(), title_font.clone(), theme::TEXT_2).size().x;
+    let title = match title.split_once(" (") {
+        Some((short, _)) if tx + full_w + 18.0 + keys_w > rect.right() - 4.0 => short,
+        _ => title,
+    };
+    let tr = p.text(pos2(tx, rect.top() + 1.0), Align2::LEFT_TOP, title, title_font, theme::TEXT_2);
+    let mut x = tr.right() + 18.0;
+    for (kind, text) in keys {
+        let g = p.layout_no_wrap(text.to_string(), key_font.clone(), theme::TEXT_3);
+        if x + 22.0 + g.size().x > rect.right() - 4.0 {
+            break;
+        }
+        let sw = Rect::from_min_size(pos2(x, tr.center().y - 1.5), vec2(14.0, 3.0));
+        p.rect_filled(sw, CornerRadius::same(1), extra_color(*kind));
+        p.galley(pos2(sw.right() + 6.0, tr.center().y - g.size().y * 0.5), g.clone(), theme::TEXT_3);
+        x = sw.right() + 6.0 + g.size().x + 16.0;
+    }
+    for (c, badge, text) in badges {
+        let g = p.layout_no_wrap(text.to_string(), key_font.clone(), theme::TEXT_3);
+        let bw = badge_w(badge);
+        if x + bw + 6.0 + g.size().x > rect.right() - 4.0 {
+            break;
+        }
+        let bg = p.layout_no_wrap(badge.to_string(), badge_font.clone(), theme::ON_LIGHT);
+        let br = Rect::from_min_size(pos2(x, tr.center().y - (bg.size().y + 2.0) * 0.5), vec2(bw, bg.size().y + 2.0));
+        p.rect_filled(br, CornerRadius::same(3), *c);
+        p.galley(br.center() - bg.size() * 0.5, bg, theme::ON_LIGHT);
+        p.galley(pos2(br.right() + 6.0, tr.center().y - g.size().y * 0.5), g.clone(), theme::TEXT_3);
+        x = br.right() + 6.0 + g.size().x + 16.0;
+    }
     let mut job = egui::text::LayoutJob::simple_singleline(note.to_string(), FontId::proportional(10.5), theme::TEXT_3);
     job.wrap = egui::text::TextWrapping {
         max_width: (rect.right() - tx - 4.0).max(40.0),

@@ -97,11 +97,16 @@ pub struct Settings {
     pub ui_scale: f32,
     /// Load the last program again at start (paused).
     pub reopen_last: bool,
+    /// Python components (development mode); mirrors the Python-mode state
+    /// file, which the CLI shares.
+    pub python_components: bool,
+    /// The system Python to set the environment up from (empty: search).
+    pub python_path: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { ui_scale: 1.0, reopen_last: true }
+        Settings { ui_scale: 1.0, reopen_last: true, python_components: false, python_path: String::new() }
     }
 }
 
@@ -146,6 +151,8 @@ pub fn parse(text: &str) -> Saved {
     if let Some(Value::Object(st)) = m.get("settings") {
         field(st, "ui_scale", &mut s.settings.ui_scale);
         field(st, "reopen_last", &mut s.settings.reopen_last);
+        field(st, "python_components", &mut s.settings.python_components);
+        field(st, "python_path", &mut s.settings.python_path);
     }
     if let Some(Value::Array(r)) = m.get("recent") {
         s.recent.0 = r.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
@@ -221,6 +228,120 @@ fn restored_gpu(v: serde_json::Value) -> Option<serde_json::Value> {
     serde_json::to_value(&c).ok()
 }
 
+/// A machine read from a configuration or architecture file.
+pub(crate) enum MachineFile {
+    Cpu(Box<SimConfig>),
+    Gpu(Box<gpu::GpuConfig>),
+}
+
+/// The file name of `p`, for messages.
+pub(crate) fn file_label(p: &Path) -> String {
+    p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+}
+
+/// Read a CPU or GPU configuration file (`.toml` or `.json`, a full
+/// configuration, a partial one over a `preset`, or an architecture file
+/// with `[arch]` metadata) and validate it. Every problem is reported at
+/// once, with the file named; nothing is loaded from a file with an error.
+pub(crate) fn read_machine_file(p: &Path) -> Result<MachineFile, String> {
+    let shown = p.display().to_string();
+    if p.is_dir() {
+        return Err(format!("{shown} is a folder, not a configuration file"));
+    }
+    let toml = simpipe_core::hostpath::has_extension(p, "toml");
+    if !toml && !simpipe_core::hostpath::has_extension(p, "json") {
+        return Err(format!("{shown}: configuration files end in .toml or .json"));
+    }
+    let text = simpipe_core::hostpath::read_input_string(p, simpipe_core::hostpath::MAX_TEXT_BYTES)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    // The file is parsed here first, so a TOML file named .json (or the
+    // reverse) gets a hint instead of a bare parser error.
+    let tree = match simpipe_core::archlib::parse_text(&text, toml) {
+        Ok(t) => t,
+        Err(e) => {
+            let other = simpipe_core::archlib::parse_text(&text, !toml).is_ok();
+            let hint = match (other, toml) {
+                (true, true) => " (the file is JSON: name it .json)",
+                (true, false) => " (the file is TOML: name it .toml)",
+                _ => "",
+            };
+            return Err(format!("{shown}: {e}{hint}"));
+        }
+    };
+    let clean = |e: String| e.trim_start_matches("config error: ").to_string();
+    let r = simpipe_core::archlib::resolve(&p.to_string_lossy()).map_err(clean)?;
+    // A value of the wrong type is named by its key (serde only says what
+    // it expected).
+    let base = match r.kind {
+        simpipe_core::archlib::ArchKind::Cpu => serde_json::to_value(SimConfig::default()).unwrap_or_default(),
+        simpipe_core::archlib::ArchKind::Gpu => {
+            gpu::preset("edu-small").and_then(|c| serde_json::to_value(c).ok()).unwrap_or_default()
+        }
+    };
+    if let Some(m) = type_mismatch(&tree, &base, "") {
+        return Err(format!("{shown}: {m}"));
+    }
+    match r.kind {
+        simpipe_core::archlib::ArchKind::Cpu => {
+            let c = simpipe_core::archlib::cpu_config(&r, "ooo-medium")
+                .map_err(|e| format!("{shown}: {}", clean(e.to_string())))?;
+            c.validate().map_err(|e| format!("{shown}: {}", clean(e.to_string())))?;
+            Ok(MachineFile::Cpu(Box::new(c)))
+        }
+        simpipe_core::archlib::ArchKind::Gpu => {
+            let c = simpipe_core::archlib::gpu_config(&r, "edu-small").map_err(|e| clean(e.to_string()))?;
+            c.validate().map_err(|e| format!("{shown}: {}", clean(e.to_string())))?;
+            Ok(MachineFile::Gpu(Box::new(c)))
+        }
+    }
+}
+
+/// The first value of `v` whose JSON type differs from the same key's in
+/// `base` (numbers, booleans and strings; nulls and keys `base` lacks are
+/// left to the configuration's own checks).
+fn type_mismatch(v: &Value, base: &Value, at: &str) -> Option<String> {
+    let (Value::Object(o), Value::Object(b)) = (v, base) else { return None };
+    for (k, x) in o {
+        let Some(y) = b.get(k) else { continue };
+        let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
+        let what = |v: &Value| match v {
+            Value::Number(_) => Some("a number"),
+            Value::Bool(_) => Some("true or false"),
+            Value::String(_) => Some("a string"),
+            _ => None,
+        };
+        match (x, y) {
+            (Value::Object(_), Value::Object(_)) => {
+                if let Some(m) = type_mismatch(x, y, &path) {
+                    return Some(m);
+                }
+            }
+            (Value::Null, _) | (_, Value::Null) => {}
+            _ => {
+                if let (Some(got), Some(want)) = (what(x), what(y)) {
+                    if got != want {
+                        return Some(format!("`{path}`: expected {want}, got {x}"));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The path a configuration is saved to: `.toml` or `.json` as chosen,
+/// else `.json` added (the format the file is written in).
+pub(crate) fn config_save_path(p: &Path) -> PathBuf {
+    let h = |e| simpipe_core::hostpath::has_extension(p, e);
+    if h("toml") || h("json") {
+        p.to_path_buf()
+    } else {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".json");
+        PathBuf::from(s)
+    }
+}
+
 /// A shortcut hint such as "Cmd+R" (macOS) or "Ctrl+R".
 pub fn sc(key: &str) -> String {
     format!("{}+{key}", cmd())
@@ -249,6 +370,9 @@ impl App {
             self.preset = saved.preset.clone();
             self.cfg_editor.defaults = serde_json::to_value(&c).unwrap_or_default();
             self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap_or_default();
+        } else if !saved.preset.is_empty() && !self.set_machine(&saved.preset) {
+            // An architecture that is gone: the default machine instead.
+            self.toast(Level::Warn, format!("architecture {} is no longer available; using ooo-medium", saved.preset));
         }
         // A saved configuration that no longer parses (a newer or older
         // version) is dropped for the preset's.
@@ -366,14 +490,29 @@ impl App {
     /// Load a CPU configuration file into the left panel (applied with
     /// Apply & reset).
     pub(crate) fn load_config_path(&mut self, p: &Path) {
-        match SimConfig::from_file(&p.to_string_lossy()) {
-            Ok(c) => {
-                self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap_or_default();
+        match read_machine_file(p) {
+            Ok(MachineFile::Cpu(c)) => {
+                self.cfg_value = serde_json::to_value(ui_cpu_defaults(*c)).unwrap_or_default();
                 self.cfg_dirty = true;
+                self.cfg_error = None;
+                self.arch_file = Some(p.to_path_buf());
+                self.mode = Mode::Cpu;
                 self.note_recent(p, RecentKind::Config);
                 self.log(Level::Info, format!("loaded configuration {}; apply to use it", p.display()));
+                self.toast(Level::Info, format!("Loaded {}: Apply & reset to use it", file_label(p)));
             }
-            Err(e) => self.log(Level::Error, e.to_string()),
+            Ok(MachineFile::Gpu(c)) => {
+                self.gpu_cfg_value = serde_json::to_value(ui_gpu_defaults(*c)).unwrap_or_default();
+                self.mode = Mode::Gpu;
+                self.note_recent(p, RecentKind::Config);
+                self.log(Level::Info, format!("loaded GPU configuration {}", p.display()));
+                self.toast(Level::Info, format!("Loaded GPU configuration {}", file_label(p)));
+            }
+            // The file by its name: the message stays short enough to read.
+            Err(e) => {
+                let short = e.replace(&p.display().to_string(), &file_label(p));
+                self.log(Level::Error, format!("configuration not loaded: {short}"))
+            }
         }
     }
 
@@ -421,6 +560,8 @@ impl App {
     /// keyboard reference.
     pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.session.settings_open {
+            // Read the Python-mode state again next time Settings opens.
+            self.py.refreshed = false;
             return;
         }
         let mut open = true;
@@ -493,6 +634,8 @@ impl App {
                     }
                 });
                 ui.add_space(10.0);
+                self.python_settings_section(ui);
+                ui.add_space(10.0);
                 ui.label(theme::caption("Keyboard"));
                 egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
                     for (k, d) in shortcut_list() {
@@ -503,7 +646,9 @@ impl App {
                 });
             });
         if reset {
-            self.session.settings = Settings::default();
+            // Python mode is not a display preference: it stays as it is.
+            let (py, path) = (self.session.settings.python_components, self.session.settings.python_path.clone());
+            self.session.settings = Settings { python_components: py, python_path: path, ..Settings::default() };
         }
         // Escape closes the window when no text field has focus.
         if ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.egui_wants_keyboard_input() {
@@ -521,10 +666,12 @@ impl App {
         const NUMS: [Key; 9] =
             [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
         // The more specific combination first: extra Shift is ignored.
-        let (png, json, settings, prev, next, num) = ctx.input_mut(|i| {
+        let (png, json, save, load, settings, prev, next, num) = ctx.input_mut(|i| {
             (
                 i.consume_key(M::COMMAND | M::SHIFT, Key::E),
                 i.consume_key(M::COMMAND, Key::E),
+                i.consume_key(M::COMMAND, Key::S),
+                i.consume_key(M::COMMAND, Key::L),
                 i.consume_key(M::COMMAND, Key::Comma),
                 i.consume_key(M::CTRL | M::SHIFT, Key::Tab),
                 i.consume_key(M::CTRL, Key::Tab),
@@ -536,6 +683,12 @@ impl App {
         }
         if json {
             self.export_stats_json();
+        }
+        if save {
+            self.save_config();
+        }
+        if load {
+            self.load_config();
         }
         if settings {
             self.session.settings_open = !self.session.settings_open;
@@ -572,6 +725,8 @@ pub fn shortcut_list() -> Vec<(String, String)> {
         ("Shift+S".into(), "Step one instruction"),
         ("R".into(), "Reset (applies pending configuration changes)"),
         (format!("{c}+O"), "Import a program"),
+        (format!("{c}+S"), "Save the machine configuration (TOML or JSON)"),
+        (format!("{c}+L"), "Load a configuration or architecture file"),
         (format!("{c}+E"), "Export the run's statistics (JSON)"),
         (format!("{c}+Shift+E"), "Export the window as an image (PNG)"),
         (format!("{c}+Enter"), "Launch the kernel (GPU mode)"),
@@ -664,6 +819,8 @@ mod tests {
         let mut s = Saved { mode: "gpu".into(), preset: "ooo-small".into(), ..Default::default() };
         s.settings.ui_scale = 1.25;
         s.settings.reopen_last = false;
+        s.settings.python_components = true;
+        s.settings.python_path = "/opt/py/bin/python3".into();
         s.recent.push(Path::new("/nonexistent/a.json"), RecentKind::Results);
         s.last_program = Some("/nonexistent/prog".into());
         s.speed_idx = Some(3);

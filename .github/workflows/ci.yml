@@ -87,18 +87,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install GUI system libraries
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgtk-3-dev
+      # Every target (tests, examples, benches) with the committed lock file.
       - name: Rust 1.87 (engine, command line, Python bindings)
-        run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py
+        run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py --all-targets --locked
       - name: Rust 1.96 (desktop app)
-        run: cargo +1.96.0 check -p simpipe-ui
+        run: cargo +1.96.0 check -p simpipe-ui --all-targets --locked
       # The same minimum versions for Windows (checking does not link, so no
       # Windows machine is needed).
       - name: Windows target
         run: rustup target add x86_64-pc-windows-msvc --toolchain 1.87.0 && rustup target add x86_64-pc-windows-msvc --toolchain 1.96.0
       - name: Rust 1.87, Windows target
-        run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py --target x86_64-pc-windows-msvc
+        run: cargo +1.87.0 check -p simpipe-core -p simpipe-cli -p simpipe-py --all-targets --locked --target x86_64-pc-windows-msvc
       - name: Rust 1.96, Windows target (desktop app)
-        run: cargo +1.96.0 check -p simpipe-ui --target x86_64-pc-windows-msvc
+        run: cargo +1.96.0 check -p simpipe-ui --all-targets --locked --target x86_64-pc-windows-msvc
 
   # The desktop app on Windows: build the release executable (icon and
   # version resources linked in), run the screenshot mode on the runner,
@@ -202,6 +203,34 @@ jobs:
       - run: maturin build -o dist
       - run: python -m pip install dist/*.whl
       - run: python -m pytest -q
+      # The base wheel has no NumPy dependency: import simpipe, run programs,
+      # build architectures and define (not run) Python components without
+      # it, in a fresh environment that holds only the wheel and pytest.
+      - name: Without NumPy
+        run: |
+          python -m venv "$RUNNER_TEMP/no-numpy"
+          py="$RUNNER_TEMP/no-numpy/bin/python"
+          [ -x "$py" ] || py="$RUNNER_TEMP/no-numpy/Scripts/python.exe"
+          "$py" -m pip install --disable-pip-version-check pytest dist/*.whl
+          if "$py" -c "import numpy" 2>/dev/null; then echo "::error::NumPy is installed in the no-NumPy environment"; exit 1; fi
+          "$py" -m pytest -q tests/python/test_no_numpy.py
+      # Python mode end to end against the wheel just built, with no network
+      # in the tests: enable, status, disable and remove, the failure cleanup,
+      # the lock, the trust rule and the delegate client with a real child.
+      # NumPy's wheel is downloaded first (setup, network allowed), and the
+      # managed environment is made from this job's Python: the oldest
+      # supported one (3.9) and the newest.
+      - name: Python mode (simpipe python, delegation)
+        run: |
+          python -m pip download --only-binary=:all: numpy -d "$RUNNER_TEMP/wheels"
+          cp dist/*.whl "$RUNNER_TEMP/wheels/"
+          export SIMPIPE_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          export SIMPIPE_TEST_WHEEL="$(ls "$RUNNER_TEMP"/wheels/simpipe-*.whl)"
+          export SIMPIPE_TEST_FIND_LINKS="$RUNNER_TEMP/wheels"
+          export SIMPIPE_TEST_PYTHON="$SIMPIPE_PYTHON"
+          export SIMPIPE_HOME="$RUNNER_TEMP/simpipe-home"
+          cargo test --release -p simpipe-core --test pymode_enable --test pymode_delegate
+          cargo test --release -p simpipe-cli --test python_mode
       # The type stubs of the compiled module match it, and the package
       # type-checks (configuration in pyproject.toml).
       - name: Type stubs and type check
@@ -210,6 +239,27 @@ jobs:
           python -m pip install mypy
           python -m mypy.stubtest simpipe._core
           python -m mypy
+
+  # The notebooks in docs/notebooks run top to bottom against this commit
+  # (short runs: SIMPIPE_NOTEBOOK_CI=1), and their stored outputs come from
+  # this version. NumPy is installed; PyTorch is not, so the cells tagged
+  # requires-torch are skipped.
+  notebooks:
+    name: notebooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install maturin numpy
+      - run: maturin build -o dist
+      - run: python -m pip install dist/*.whl
+      - name: Run the notebooks
+        run: python docs/tools/run_notebooks.py --check docs/notebooks/*.ipynb
 
   docs:
     name: docs build and links
@@ -236,6 +286,17 @@ jobs:
       - run: python docs/tools/check_links.py
       - run: python docs/tools/check_contrast.py
 
+  # Every copy of the release version agrees (Cargo.toml, pyproject.toml,
+  # the command line's engine pin, Cargo.lock, CITATION.cff and the citation
+  # texts): a wheel and a command line of different versions break
+  # `simpipe python enable`.
+  versions:
+    name: version strings agree
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 scripts/check_versions.py
+
   shellcheck:
     runs-on: ubuntu-latest
     steps:
@@ -245,6 +306,12 @@ jobs:
           shopt -s nullglob globstar
           shellcheck --version
           shellcheck -S warning packaging/**/*.sh scripts/*.sh
+      # The uninstaller's root cases (.deb, folders that need sudo), offline
+      # with stub commands, under bash and dash.
+      - name: install.sh --uninstall
+        run: |
+          SH=bash sh scripts/test-install.sh
+          SH=dash sh scripts/test-install.sh
 
   deny:
     name: cargo-deny

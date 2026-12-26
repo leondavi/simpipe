@@ -84,7 +84,7 @@ if ($OnWindows) {
 $python = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
 $licenseTarget = if ($Target) { $Target } else { "x86_64-pc-windows-msvc" }
 Invoke-Native $python @("scripts/third_party_licenses.py", "-p", "simpipe-cli", "-p", "simpipe-ui",
-    "--target", $licenseTarget, "-o", (Join-Path $Stage "THIRD-PARTY-LICENSES.txt"))
+    "--target", $licenseTarget, "--examples", "examples\", "-o", (Join-Path $Stage "THIRD-PARTY-LICENSES.txt"))
 
 Copy-Item README.md, CHANGELOG.md $Stage
 Copy-Item LICENSE (Join-Path $Stage "LICENSE.txt")

@@ -505,7 +505,8 @@
     "tage_tables": 7,
     "tage_table_bits": 10,
     "tage_tag_bits": 10,
-    "tage_max_history": 200,
+    "tage_tag_spread": 3,
+    "tage_max_history": 256,
     "update_at": "commit",
     "perceptron_tables": 24,
     "perceptron_table_bits": 11,
@@ -667,5 +668,8 @@
   "vector": {
     "vlen": 128,
     "datapath_bits": 128
+  },
+  "custom": {
+    "units": []
   }
 }

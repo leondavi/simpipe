@@ -64,6 +64,8 @@ fn check_invariants(cfg: &SimConfig, st: &SimStats) {
             assert!(a.lq_occ <= c.cycles * cfg.ooo.lq_size as u64);
             assert!(a.sq_occ <= c.cycles * cfg.ooo.sq_size as u64);
             assert!(a.store_buffer_occ <= c.cycles * cfg.ooo.store_buffer as u64);
+            let fb = cfg.ooo.fetch_buffer as u64 * cfg.ooo.threads.max(1) as u64;
+            assert!(a.fetch_queue_occ <= c.cycles * fb, "fetch buffer over capacity");
         } else {
             assert_eq!(a.issued, c.uops, "in-order cores issue each micro-op once");
             assert_eq!(weighted(&a.issue_hist), a.issued);
@@ -237,5 +239,31 @@ fn gpu_activity_is_consistent_with_the_timeline() {
         assert_eq!(last.l2_accesses, st.l2.accesses + st.l2.prefetch_requests);
         assert_eq!(last.dram_bus_busy, st.dram.bus_busy_cycles);
         assert!(st.mem_timeline.windows(2).all(|w| w[0].cycle < w[1].cycle && w[0].l2_accesses <= w[1].l2_accesses));
+    }
+}
+
+/// The fetch buffer holds at most `ooo.fetch_buffer` micro-ops: when rename
+/// stalls, the front end's latches fill behind it and fetch stops, so the
+/// buffer's occupancy (activity, energy, heat map) never exceeds its
+/// capacity, with a deep front end and with none.
+#[test]
+fn fetch_buffer_occupancy_stays_within_capacity() {
+    let body: String = std::iter::once("  div a0, a0, a1\n".to_string())
+        .chain((0..40).map(|i| format!("  add x{r}, a0, x{r}\n", r = 12 + i % 4)))
+        .collect();
+    let src = looped(&body, 300).replace("_start:\n", "_start:\n  li a0, 1000000\n  li a1, 1\n");
+    for (name, latency) in [("ooo-large", None), ("ooo-medium", None), ("ooo-small", None), ("ooo-medium", Some(0))] {
+        let mut cfg = preset(name).unwrap();
+        if let Some(l) = latency {
+            cfg.ooo.frontend_latency = l;
+        }
+        let st = run(cfg.clone(), &src);
+        let c = &st.cores[0];
+        let mean = c.activity.fetch_queue_occ as f64 / c.cycles as f64;
+        let cap = cfg.ooo.fetch_buffer as f64;
+        assert!(mean <= cap, "{name} latency {latency:?}: mean occupancy {mean:.1} > capacity {cap}");
+        // Rename is blocked most of the time, so the buffer is mostly full.
+        assert!(mean > 0.6 * cap, "{name} latency {latency:?}: mean occupancy {mean:.1} of {cap}");
+        check_invariants(&cfg, &st);
     }
 }

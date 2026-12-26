@@ -50,22 +50,36 @@ impl ExecModel {
 #[serde(default)]
 pub struct ItsConfig {
     /// Forward-progress guarantee: when the running threads of a warp take
-    /// this many backward branches of a loop that reads memory, with their
-    /// registers unchanged from one iteration to the next (a spin), while
-    /// other threads of the warp wait at a convergence barrier and no thread
-    /// arrives at one in between, the waiting threads are released to run on
-    /// their own (a yield). This is what lets an intra-warp spin lock
-    /// complete: the lock holder waits for at most this many iterations of
-    /// the spinning lanes. A spin whose registers change (one that counts
-    /// its attempts) yields after 32 times as many back edges. Loops that
-    /// only compute in registers never yield, and a loop whose lanes leave
-    /// at different iterations keeps reconverging at its exit.
+    /// this many backward branches of a loop that may wait for other
+    /// threads (one of its branches or exits depends on a value it reads
+    /// from memory), with the loop's watched state unchanged from one
+    /// iteration to the next (a spin), while other threads of the warp wait
+    /// at a convergence barrier and no thread arrives at one in between, the
+    /// waiting threads are released to run on their own (a yield). The
+    /// watched state is what can end the loop: the predicates of its
+    /// branches and exits, the registers they are computed from within the
+    /// loop, and the results of its memory reads and atomics; a register the
+    /// exit does not depend on, such as a count of attempts, is not watched.
+    /// This is what lets an intra-warp spin lock complete: the lock holder
+    /// waits for at most this many iterations of the spinning lanes. A loop
+    /// whose exits do not depend on memory (its trip count is set by
+    /// registers when it starts, even if its body reads memory) never
+    /// yields: its lanes reconverge at its exit exactly as under SIMT.
     pub yield_backedges: u32,
+    /// The bound for loops that may wait for other threads but whose
+    /// watched state keeps changing (a poll with a timeout counter or a
+    /// growing back-off in its exit, a walk over a list): the waiting
+    /// threads are also released after this many of their back edges
+    /// without any thread arriving at a convergence barrier. Such a loop
+    /// whose lanes leave at different iterations reconverges at its exit as
+    /// under SIMT unless its running lanes take this many back edges after
+    /// the last lane left (it then runs the code after the loop diverged).
+    pub drift_backedges: u32,
 }
 
 impl Default for ItsConfig {
     fn default() -> Self {
-        ItsConfig { yield_backedges: 2 }
+        ItsConfig { yield_backedges: 2, drift_backedges: 64 }
     }
 }
 
@@ -280,7 +294,10 @@ pub struct GpuConfig {
     /// cold caches, so a launch's result does not depend on earlier ones).
     /// Queues, MSHRs and statistics always start empty.
     pub warm_caches: bool,
-    /// Sample the timeline every N cycles (0 disables it).
+    /// Sample the timeline every N cycles (0 disables it). A launch keeps at
+    /// most 65,536 samples (`gpu::sm::MAX_TIMELINE_SAMPLES`, as
+    /// `sim.max_samples` for the CPU): past that, adjacent samples of each CU
+    /// merge in pairs and the interval doubles.
     pub timeline_interval: u64,
     /// Abort after this many cycles (0 = unlimited).
     pub max_cycles: u64,
@@ -312,18 +329,64 @@ pub struct GpuConfig {
     pub host_link: HostLinkConfig,
     /// Timing of WG barriers (`barrier.release_latency`).
     pub barrier: BarrierConfig,
+    /// Custom units reached by `xop.<name>` (see `crate::ext`). Always
+    /// serialized, even when empty.
+    pub custom_units: Vec<GpuCustomUnit>,
+}
+
+/// One GPU custom unit (`custom_units[i]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GpuCustomUnit {
+    /// Unique name, used by `xop.<name>`.
+    pub name: String,
+    /// `builtin:<kind>` or `python:<module>:<qualname>`.
+    #[serde(rename = "impl")]
+    pub impl_: String,
+    /// Free-form parameters, validated by the implementation.
+    pub params: serde_json::Map<String, serde_json::Value>,
+    /// Python units: directory put on `sys.path`.
+    pub path: String,
+    /// Units per CU, partitioned among the schedulers.
+    pub units: u32,
+    /// Result latency in cycles.
+    pub latency: u32,
+    /// Cycles a unit is occupied per SG instruction.
+    pub interval: u32,
+    /// Energy per instruction in pJ (0 = default).
+    pub energy_pj: f64,
+}
+
+impl Default for GpuCustomUnit {
+    fn default() -> Self {
+        GpuCustomUnit {
+            name: String::new(),
+            impl_: String::new(),
+            params: serde_json::Map::new(),
+            path: String::new(),
+            units: 1,
+            latency: 8,
+            interval: 1,
+            energy_pj: 0.0,
+        }
+    }
 }
 
 /// The host-device link of timed copies (see `gpu::stream`): a copy of `b`
-/// bytes occupies its direction of the link for `ceil(b / bytes_per_cycle)`
-/// cycles and completes `latency` cycles after its last byte was sent.
+/// bytes occupies its direction of the link for `ceil(b /
+/// bytes_per_cycle)` GPU cycles, where `bytes_per_cycle = bandwidth_gbs /
+/// clock_ghz`, and completes `latency` cycles after its last byte was sent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostLinkConfig {
-    /// Fixed cost of every copy in cycles (setup and the flight time).
+    /// Fixed cost of every copy in GPU cycles (setup and the flight time).
     pub latency: u32,
-    /// Bytes per cycle in each direction.
-    pub bytes_per_cycle: f64,
+    /// Bandwidth in each direction in GB/s (10^9 bytes per second),
+    /// converted to bytes per GPU cycle at `clock_ghz`: a copy takes the
+    /// same time, and more cycles, at a higher GPU clock. A configuration
+    /// written as `bytes_per_cycle` (before the link had a bandwidth in
+    /// GB/s) is converted at its `clock_ghz` when it is loaded.
+    pub bandwidth_gbs: f64,
     /// Uploads and downloads use separate directions of the link and can
     /// overlap (true), or share one (false).
     pub full_duplex: bool,
@@ -331,8 +394,16 @@ pub struct HostLinkConfig {
 
 impl Default for HostLinkConfig {
     fn default() -> Self {
-        // About 16 GB/s and 1 us at 1.4 GHz.
-        HostLinkConfig { latency: 1400, bytes_per_cycle: 11.4, full_duplex: true }
+        // About 16 GB/s (11.4 bytes per cycle at 1.4 GHz) and 1 us at
+        // 1.4 GHz.
+        HostLinkConfig { latency: 1400, bandwidth_gbs: 15.96, full_duplex: true }
+    }
+}
+
+impl HostLinkConfig {
+    /// Bytes the link moves per GPU cycle at `clock_ghz`, in each direction.
+    pub fn bytes_per_cycle(&self, clock_ghz: f64) -> f64 {
+        self.bandwidth_gbs / clock_ghz
     }
 }
 
@@ -432,6 +503,8 @@ fn gddr(channels: u32, bytes_per_cycle: f64, banks: u32, overhead: u32) -> DramC
 /// Names of the built-in presets.
 /// Largest register file of a CU (32-bit registers).
 pub const MAX_REGS_PER_CU: u32 = 1 << 20;
+/// Most custom units of one GPU configuration.
+pub const MAX_CUSTOM_UNITS: usize = 64;
 /// Largest local memory of a CU (bytes).
 pub const MAX_LOCAL_MEM_PER_CU: u32 = 16 << 20;
 
@@ -487,6 +560,7 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
         memory_model: MemoryModel::Coherent,
         energy: crate::energy::EnergyConfig::default(),
         barrier: BarrierConfig::default(),
+        custom_units: Vec::new(),
     };
     Some(match name {
         "edu-tiny" => GpuConfig {
@@ -548,6 +622,119 @@ pub fn preset(name: &str) -> Option<GpuConfig> {
 }
 
 impl GpuConfig {
+    /// Merge a partial tree (optionally naming a `preset`) over GPU preset
+    /// `base`: strips `[arch]` and rejects unknown keys. A `dram.preset` in
+    /// the tree is loaded first (at the tree's `clock_ghz`, if it sets
+    /// one); the keys given with it override the technology's values. The
+    /// result is not validated (see [`GpuConfig::validate`]).
+    pub fn from_partial_over(v: serde_json::Value, base: &str) -> SimResult<GpuConfig> {
+        let (_, mut v) = crate::config::split_arch_meta(v);
+        let Some(obj) = v.as_object_mut() else {
+            return Err(SimError::Config("expected a table of GPU configuration keys".into()));
+        };
+        let base_name = obj.get("preset").and_then(|p| p.as_str()).unwrap_or(base).to_string();
+        let gcfg = preset(&base_name).ok_or_else(|| {
+            SimError::Config(format!("unknown GPU preset `{base_name}` (available: {})", PRESETS.join(", ")))
+        })?;
+        obj.remove("preset");
+        legacy_host_link(obj, gcfg.clock_ghz)?;
+        let mut tree = serde_json::to_value(&gcfg).expect("a GPU configuration serializes");
+        let mut bad = Vec::new();
+        unknown_keys(&v, &tree, "", &mut bad);
+        if !bad.is_empty() {
+            return Err(SimError::Config(format!("unknown GPU config key(s): {}", bad.join(", "))));
+        }
+        if let Some(name) = v.pointer("/dram/preset").cloned() {
+            if let Some(c) = v.get("clock_ghz").cloned() {
+                tree["clock_ghz"] = c;
+            }
+            tree["dram"]["preset"] = name;
+            crate::mem::dram_presets::after_set(&mut tree, "dram.preset")?;
+        }
+        merge_tree(&mut tree, &v);
+        serde_json::from_value(tree).map_err(|e| SimError::Config(format!("GPU configuration: {e}")))
+    }
+
+    /// Load a GPU configuration file (.json or .toml) over GPU preset
+    /// `base` (see [`GpuConfig::from_partial_over`]); relative custom-unit
+    /// `path`s become absolute, relative to the file's directory.
+    pub fn from_file_over(path: &str, base: &str) -> SimResult<GpuConfig> {
+        let text = crate::hostpath::read_input_string(path, crate::hostpath::MAX_TEXT_BYTES)
+            .map_err(|e| SimError::Config(format!("{path}: {e}")))?;
+        let v: serde_json::Value = if crate::hostpath::has_extension(path, "toml") {
+            let t: toml::Value = toml::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
+            serde_json::to_value(t).map_err(|e| SimError::Config(format!("{path}: {e}")))?
+        } else {
+            serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
+        };
+        let mut cfg = Self::from_partial_over(v, base).map_err(|e| match e {
+            SimError::Config(m) => SimError::Config(format!("{path}: {m}")),
+            e => e,
+        })?;
+        let dir = std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""));
+        for u in &mut cfg.custom_units {
+            if !u.path.is_empty() && std::path::Path::new(&u.path).is_relative() {
+                let p = dir.join(&u.path);
+                let abs = if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) };
+                u.path = abs.to_string_lossy().into_owned();
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Check the custom units: names, kinds and counts (each implementation
+    /// checks its own params when the device is built).
+    fn validate_custom_units(&self) -> SimResult<()> {
+        let e = |m: String| Err(SimError::Config(format!("gpu: {m}")));
+        if self.custom_units.len() > MAX_CUSTOM_UNITS {
+            return e(format!("at most {MAX_CUSTOM_UNITS} custom_units"));
+        }
+        for (i, u) in self.custom_units.iter().enumerate() {
+            let at = format!("custom_units[{i}] (`{}`)", u.name);
+            if !super::asm::valid_unit_name(&u.name) {
+                return e(format!(
+                    "{at}: the name must be lowercase letters, digits and `_`, starting with a letter, at most 16"
+                ));
+            }
+            if self.custom_units[..i].iter().any(|o| o.name == u.name) {
+                return e(format!("{at}: two custom units are named `{}`", u.name));
+            }
+            if let Some(kind) = u.impl_.strip_prefix("builtin:") {
+                if !crate::ext::builtin_gpu::KINDS.contains(&kind) {
+                    return e(format!(
+                        "{at}: unknown built-in `{kind}` (available: {})",
+                        crate::ext::builtin_gpu::KINDS.join(", ")
+                    ));
+                }
+            } else if let Some(rest) = u.impl_.strip_prefix("python:") {
+                let mut parts = rest.split(':');
+                let (m, q) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                let ident = |s: &str| {
+                    !s.is_empty()
+                        && s.split('.').all(|p| {
+                            p.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                                && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+                        })
+                };
+                if parts.next().is_some() || !ident(m) || !ident(q) {
+                    return e(format!("{at}: impl `{}` must be python:<module>:<class>", u.impl_));
+                }
+            } else {
+                return e(format!("{at}: impl `{}` must be `builtin:<kind>` or `python:<module>:<class>`", u.impl_));
+            }
+            if u.units == 0 || u.units > 4096 {
+                return e(format!("{at}: units must be in 1..=4096"));
+            }
+            if u.latency == 0 || u.latency > 1 << 20 || u.interval > 1 << 20 {
+                return e(format!("{at}: latency must be in 1..=1048576 and interval at most 1048576"));
+            }
+            if !(u.energy_pj.is_finite() && u.energy_pj >= 0.0) {
+                return e(format!("{at}: energy_pj must be >= 0"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> SimResult<()> {
         let e = |m: &str| Err(SimError::Config(format!("gpu: {m}")));
         if self.warp_size == 0 || self.warp_size > 64 {
@@ -616,6 +803,9 @@ impl GpuConfig {
         if self.exec_model == ExecModel::Its && self.its.yield_backedges == 0 {
             return e("its.yield_backedges must be > 0");
         }
+        if self.exec_model == ExecModel::Its && self.its.drift_backedges == 0 {
+            return e("its.drift_backedges must be > 0");
+        }
         if self.l2_slices == 0 || self.l2_slices > 1024 {
             return e("l2_slices must be in 1..=1024");
         }
@@ -638,8 +828,8 @@ impl GpuConfig {
         if self.xbar.port_bytes > u16::MAX as u32 {
             return e("xbar.port_bytes must be at most 65535");
         }
-        if !(self.host_link.bytes_per_cycle > 0.0 && self.host_link.bytes_per_cycle.is_finite()) {
-            return e("host_link.bytes_per_cycle must be a positive number");
+        if !(self.host_link.bandwidth_gbs > 0.0 && self.host_link.bandwidth_gbs.is_finite()) {
+            return e("host_link.bandwidth_gbs must be a positive number");
         }
         if self.exec_model == ExecModel::Mimd {
             let (cores, tpc) = self.mimd_shape();
@@ -647,6 +837,7 @@ impl GpuConfig {
                 return e("mimd: at most 4096 cores and 65536 thread contexts per CU");
             }
         }
+        self.validate_custom_units()?;
         if self.barrier.release_latency > 1_000_000 {
             return e(&format!(
                 "barrier.release_latency must be at most 1000000 cycles (got {})",
@@ -704,6 +895,81 @@ impl GpuConfig {
             ldst: scalar(self.ldst),
             ..self.clone()
         })
+    }
+}
+
+/// `host_link.bytes_per_cycle` (configurations written before the link's
+/// bandwidth was given in GB/s) becomes `host_link.bandwidth_gbs` at the
+/// tree's `clock_ghz` (`base_ghz`, the base preset's, if it sets none), so
+/// the link keeps its timing.
+fn legacy_host_link(obj: &mut serde_json::Map<String, serde_json::Value>, base_ghz: f64) -> SimResult<()> {
+    let ghz = obj.get("clock_ghz").and_then(|c| c.as_f64()).unwrap_or(base_ghz);
+    let Some(link) = obj.get_mut("host_link").and_then(|l| l.as_object_mut()) else {
+        return Ok(());
+    };
+    let Some(bpc) = link.remove("bytes_per_cycle") else {
+        return Ok(());
+    };
+    if link.contains_key("bandwidth_gbs") {
+        return Err(SimError::Config(
+            "host_link: give bandwidth_gbs (GB/s) or the older bytes_per_cycle, not both".into(),
+        ));
+    }
+    let bpc = bpc.as_f64().ok_or_else(|| SimError::Config("host_link.bytes_per_cycle must be a number".into()))?;
+    link.insert("bandwidth_gbs".into(), serde_json::json!(bpc * ghz));
+    Ok(())
+}
+
+/// Collect the keys of `v` that `reference` (a complete configuration
+/// tree) does not have, as dotted paths. An empty object in the reference
+/// is a free-form map, an object with a `kind` is checked when read, and array entries are checked by their own types
+/// (`custom_units` entries deny unknown fields).
+fn unknown_keys(v: &serde_json::Value, reference: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    if let (Some(o), Some(r)) = (v.as_object(), reference.as_object()) {
+        // Internally tagged enums (`kind`, a prefetcher) have per-variant
+        // fields, checked when the tree is read.
+        if r.is_empty() || o.contains_key("kind") || r.contains_key("kind") {
+            return;
+        }
+        for (k, val) in o {
+            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+            match r.get(k) {
+                Some(rv) => unknown_keys(val, rv, &path, out),
+                None => {
+                    let near = r
+                        .keys()
+                        .min_by_key(|c| crate::config::edit_distance(c, k))
+                        .filter(|c| crate::config::edit_distance(c, k) <= 3);
+                    out.push(match near {
+                        Some(c) => format!("{path} (did you mean `{c}`?)"),
+                        None => path,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Merge the JSON tree `src` into `dst`, object by object (arrays and
+/// values are replaced; so is a prefetcher of another kind, see
+/// [`crate::mem::prefetch::replaces_on_merge`]).
+fn merge_tree(dst: &mut serde_json::Value, src: &serde_json::Value) {
+    match (dst, src) {
+        (serde_json::Value::Object(d), serde_json::Value::Object(s)) => {
+            for (k, v) in s {
+                match d.get_mut(k) {
+                    Some(dv)
+                        if dv.is_object() && v.is_object() && !crate::mem::prefetch::replaces_on_merge(k, dv, v) =>
+                    {
+                        merge_tree(dv, v)
+                    }
+                    _ => {
+                        d.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (d, s) => *d = s.clone(),
     }
 }
 

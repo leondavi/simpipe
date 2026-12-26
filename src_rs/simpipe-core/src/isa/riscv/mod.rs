@@ -136,7 +136,31 @@ fn make_entry(pc: u64, inst: Inst) -> DEntry {
         srcs = [17, 10, 11];
         dsts[0] = 10;
     }
-    let serialize = matches!(class, OpClass::System | OpClass::Fence);
+    let mut serialize = matches!(class, OpClass::System | OpClass::Fence);
+    let mut class = class;
+    if inst.op == Op::Cx {
+        // `cx.setarg` is an integer move into the unit's argument register;
+        // `cx.fence` reads and writes no register and serializes; a call
+        // reads rs1 and rs2 and writes rd. Whether a call serializes is the
+        // unit's setting (see `RiscvFrontend::decode_miss`).
+        match inst.imm as u8 {
+            decode::CX_SETARG => {
+                class = OpClass::IntAlu;
+                srcs = [reg_of(RegFile::X, inst.rs1), REG_NONE, REG_NONE];
+                dsts = [REG_NONE; 2];
+            }
+            decode::CX_FENCE => {
+                class = OpClass::custom(inst.rm);
+                srcs = [REG_NONE; 3];
+                dsts = [REG_NONE; 2];
+                serialize = true;
+            }
+            _ => {
+                class = OpClass::custom(inst.rm);
+                srcs[2] = REG_NONE;
+            }
+        }
+    }
     DEntry { tag: pc, inst, class, srcs, dsts, serialize }
 }
 
@@ -306,6 +330,29 @@ fn fminmax32(a: f32, b: f32, is_max: bool) -> (u64, u32) {
 
 // ----------------------------------------------------------------- frontend
 
+/// A custom unit's view of a hart's memory: the stores of an instruction
+/// (self-modifying code and reservations stay coherent) and its faults.
+struct FrontendMem<'a>(&'a mut RiscvFrontend);
+
+impl crate::ext::UnitMemory for FrontendMem<'_> {
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), u64> {
+        self.0.mem.read_bytes(addr, out);
+        if self.0.mem.has_fault() {
+            Err(addr)
+        } else {
+            Ok(())
+        }
+    }
+    fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), u64> {
+        self.0.store_bytes(addr, data);
+        if self.0.mem.has_fault() {
+            Err(addr)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RiscvFrontend {
     pub x: [u64; 32],
@@ -342,6 +389,12 @@ pub struct RiscvFrontend {
     vtiming: VTiming,
     /// Cache-block size of the Zicbom/Zicboz/Zicbop instructions (bytes).
     cbo_bytes: u64,
+    /// The custom units of the core (`cx`), if any, and this hart's index
+    /// within the core.
+    custom: Option<crate::ext::CustomPort>,
+    cx_hart: u32,
+    /// Slots whose unit serializes (bit per slot).
+    cx_serial: u8,
 }
 
 impl RiscvFrontend {
@@ -375,6 +428,9 @@ impl RiscvFrontend {
             vacc: Vec::with_capacity(64),
             vtiming: VTiming { vlenb: vector::DEFAULT_VLEN / 8, datapath_bits: 128, line_bytes: 64 },
             cbo_bytes: 64,
+            custom: None,
+            cx_hart: 0,
+            cx_serial: 0,
         };
         fe.x[2] = sp;
         if let Some(gp) = img.lookup("__global_pointer$") {
@@ -448,7 +504,10 @@ impl RiscvFrontend {
                 return EMPTY_DENTRY;
             }
         }
-        let e = make_entry(pc, inst);
+        let mut e = make_entry(pc, inst);
+        if inst.op == Op::Cx && inst.imm as u8 <= decode::CX_MAX_FUNC {
+            e.serialize = self.cx_serial & (1 << (inst.rm & 3)) != 0;
+        }
         if self.dcache.is_empty() {
             self.dcache = vec![EMPTY_DENTRY; DCACHE_SIZE].into_boxed_slice();
         }
@@ -526,6 +585,61 @@ impl RiscvFrontend {
         }
         if Some(addr) == self.tohost && v != 0 && v & 1 == 1 {
             self.exit = Some((v >> 1) as i64);
+        }
+    }
+
+    /// Write `data` at `addr` as the stores of an instruction would: code it
+    /// overwrites is decoded again and an overlapping reservation is lost.
+    fn store_bytes(&mut self, addr: u64, data: &[u8]) {
+        self.mem.write_bytes(addr, data);
+        let end = addr.wrapping_add(data.len() as u64);
+        if addr < self.code_hi && end > self.code_lo {
+            for (k, c) in data.chunks(128).enumerate() {
+                self.invalidate_code(addr.wrapping_add(128 * k as u64), c.len() as u8);
+            }
+        }
+        if let Some(r) = self.reservation {
+            if r >> 3 >= addr >> 3 && r >> 3 <= end.wrapping_sub(1) >> 3 {
+                self.reservation = None;
+            }
+        }
+    }
+
+    /// Execute `cx` (custom-0): a call of the slot's unit, `cx.setarg` or
+    /// `cx.fence`. Returns the value for rd. On a wrong path nothing
+    /// executes: no call, and `cx.setarg` changes nothing.
+    #[cold]
+    #[inline(never)]
+    fn cx_exec(&mut self, i: &Inst, pc: u64, rs1: u64, rs2: u64) -> SimResult<u64> {
+        if self.spec_saved.is_some() {
+            return Ok(0);
+        }
+        let Some(port) = self.custom.take() else {
+            return Err(SimError::Unsupported {
+                pc,
+                what: format!(
+                    "custom instruction {} (no custom units are configured: custom.units; functional runs, \
+                     `simpipe exec` and `execute()`, have none: use `simpipe run -c ARCH`)",
+                    disasm::disasm(i, pc)
+                ),
+            });
+        };
+        let (hart, slot, seq) = (self.cx_hart, i.rm, Some(self.instret));
+        let r = {
+            let mut u = port.lock();
+            match i.imm as u8 {
+                decode::CX_SETARG => {
+                    u.setarg(hart, slot, i.rs2, rs1);
+                    Ok(0)
+                }
+                decode::CX_FENCE => u.fence(hart, slot, pc, seq, &mut FrontendMem(self)).map(|_| 0),
+                f => u.call(hart, slot, f, rs1, rs2, pc, seq, &mut FrontendMem(self)),
+            }
+        };
+        self.custom = Some(port);
+        match r {
+            Err(_) if self.mem.has_fault() => Err(self.mem.fault_error(pc)),
+            r => r,
         }
     }
 
@@ -733,6 +847,10 @@ impl RiscvFrontend {
             // serialization point (see `make_entry`).
             FENCE | PAUSE => {}
             FENCE_I => self.dcache.fill(EMPTY_DENTRY),
+            Cx => {
+                let v = self.cx_exec(i, pc, rs1, rs2)?;
+                wr!(v)
+            }
             ECALL if self.x[17] == hwprobe::RISCV_HWPROBE => {
                 let a = [self.x[10], self.x[11], self.x[12], self.x[13], self.x[14]];
                 self.x[10] = self.hwprobe(a) as u64;
@@ -752,6 +870,9 @@ impl RiscvFrontend {
                 }
                 if let Some(what) = self.env.take_strict_error() {
                     return Err(SimError::Unsupported { pc, what });
+                }
+                if let Some(e) = self.env.take_unit_error(pc) {
+                    return Err(e);
                 }
             }
             // Linux delivers SIGTRAP, whose default action ends the process:
@@ -1490,12 +1611,28 @@ impl Frontend for RiscvFrontend {
                         device state is not saved"
                 .into());
         }
+        if self.custom.is_some() {
+            return Err("custom units' state is not saved in checkpoints".into());
+        }
         self.save_state(e);
         Ok(())
     }
 
     fn written_files(&self) -> Vec<(String, Vec<u8>)> {
         self.env.written_files()
+    }
+
+    fn attach_custom(&mut self, port: crate::ext::CustomPort, hart: u32) {
+        self.cx_serial = port.lock().serialize_mask();
+        self.env.custom = Some((port.clone(), hart));
+        self.custom = Some(port);
+        self.cx_hart = hart;
+        // Calls decoded before now take the units' serialization.
+        self.dcache.fill(EMPTY_DENTRY);
+    }
+
+    fn custom_timing(&self, seq: u64, slot: u8, lines: &mut Vec<u64>) -> Option<crate::ext::CxTiming> {
+        self.custom.as_ref()?.lock().timing_of(self.cx_hart, slot, seq, lines)
     }
 
     fn spec_enter(&mut self, pc: Addr) -> bool {

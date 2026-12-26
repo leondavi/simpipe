@@ -8,8 +8,8 @@
 
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use simpipe_core::bpred::DirKind;
-use simpipe_core::config::{CoreModel, FuPool, SimConfig, SmtFetchPolicy};
-use simpipe_core::mem::noc::{McPlacement, Noc, Topology};
+use simpipe_core::config::{CoreModel, CustomUnit, FuPool, SimConfig, SmtFetchPolicy};
+use simpipe_core::mem::noc::{McPlacement, Topology};
 
 use super::metrics::has_vector_unit;
 use super::model::{kib, r, split, Block, Kind, Label, Nav, Probe, Scene};
@@ -36,6 +36,43 @@ pub fn frame(size: Vec2, marking: String) -> (Scene, Rect) {
 
 pub fn dir_name(k: DirKind) -> &'static str {
     k.label()
+}
+
+/// The direction predictor's size line: its tables, or what it is when it
+/// has none (an oracle, a static rule).
+fn dir_size(bp: &simpipe_core::bpred::BpredConfig) -> String {
+    match bp.kind {
+        DirKind::Tage | DirKind::TageScL => format!("{} tables", bp.tage_tables),
+        DirKind::Perceptron => format!("{} tables", bp.perceptron_tables),
+        DirKind::Perfect => "oracle".into(),
+        DirKind::StaticNotTaken | DirKind::StaticBtfn => "static".into(),
+        DirKind::Bimodal | DirKind::Gshare | DirKind::Tournament => format!("2^{} entries", bp.table_bits),
+        _ => String::new(),
+    }
+}
+
+/// An L1 cache block (`lvl` 0 instruction, 1 data), or with perfect memory
+/// the core's port to it.
+fn l1_block(cfg: &SimConfig, k: u16, lvl: u8, rect: Rect) -> Block {
+    let c = if lvl == 0 { &cfg.mem.l1i } else { &cfg.mem.l1d };
+    if cfg.mem.perfect {
+        let (t, n) = if lvl == 0 { ("I-port", "Instruction port") } else { ("D-port", "Data port") };
+        return Block::new(rect, t, Kind::Io, if lvl == 0 { Probe::FlowFetch(k) } else { Probe::PerfectMem(k) })
+            .sub(format!("perfect · {}p", c.ports))
+            .name(format!("{n} to the perfect memory (every access hits with L1 latency)"))
+            .grid(c.ports.clamp(1, 8) as u16, 1);
+    }
+    if lvl == 0 {
+        Block::new(rect, "L1I", Kind::Cache, Probe::Cache(k, 0))
+            .sub(cache_sub(c))
+            .name("L1 instruction cache")
+            .grid(2, 2)
+    } else {
+        Block::new(rect, "L1D", Kind::Cache, Probe::Cache(k, 1))
+            .sub(format!("{} · {}p", cache_sub(c), c.ports))
+            .name("L1 data cache")
+            .grid(4, 2)
+    }
 }
 
 /// Short column label of a functional-unit pool.
@@ -78,21 +115,21 @@ fn l3_sub(cfg: &SimConfig, c: &simpipe_core::mem::CacheConfig) -> String {
 }
 
 /// Block builder that knows whether it draws a miniature.
-struct Lay<'a> {
-    s: &'a mut Scene,
-    mini: bool,
-    gap: f32,
+pub(super) struct Lay<'a> {
+    pub(super) s: &'a mut Scene,
+    pub(super) mini: bool,
+    pub(super) gap: f32,
 }
 
 impl Lay<'_> {
-    fn add(&mut self, mut b: Block) -> usize {
+    pub(super) fn add(&mut self, mut b: Block) -> usize {
         if self.mini {
             b.mini = true;
             b.label = Label::None;
         }
         self.s.add(b)
     }
-    fn wire(&mut self, a: usize, b: usize, pts: Vec<Pos2>, lines: u8, p: Probe, name: &str) {
+    pub(super) fn wire(&mut self, a: usize, b: usize, pts: Vec<Pos2>, lines: u8, p: Probe, name: &str) {
         if !self.mini {
             self.s.wire(a, b, pts, lines, p, name);
         }
@@ -119,7 +156,7 @@ fn lines(width: u32) -> u8 {
 }
 
 /// Lay `n` equal cells across `rect` (vertical columns when `cols`).
-fn cells(rect: Rect, n: usize, gap: f32, cols: bool) -> Vec<Rect> {
+pub(super) fn cells(rect: Rect, n: usize, gap: f32, cols: bool) -> Vec<Rect> {
     let n = n.max(1);
     let total = if cols { rect.width() } else { rect.height() };
     let g = gap.min(total / n as f32 * 0.25);
@@ -165,6 +202,13 @@ fn title_band(mini: bool, rect: Rect) -> f32 {
 fn memory_side(l: &mut Lay, cfg: &SimConfig, k: u16, floor: Rect) -> (Rect, Option<usize>, Option<usize>, usize) {
     let g = l.gap;
     let m = &cfg.mem;
+    if m.perfect {
+        // One perfect memory: no caches beyond the core's ports, no misses.
+        let w = floor.width() * 0.2;
+        let core = r(floor.left(), floor.top(), floor.width() - w - g, floor.height());
+        let pm = l.add(perfect_block(cfg, r(core.right() + g, floor.top(), w, floor.height()), u16::MAX));
+        return (core, None, None, pm);
+    }
     let shared = if cfg.cores > 1 { " (shared)" } else { "" };
     let has_l3 = m.l3.is_some();
     let strip_h = if has_l3 { floor.height() * 0.16 } else { 0.0 };
@@ -254,6 +298,16 @@ fn memory_side(l: &mut Lay, cfg: &SimConfig, k: u16, floor: Rect) -> (Rect, Opti
     (core, l2, l3, mc)
 }
 
+/// The perfect memory of a configuration with `mem.perfect` (`k`: the core
+/// whose accesses it reads, `u16::MAX` for all of them).
+fn perfect_block(cfg: &SimConfig, rect: Rect, k: u16) -> Block {
+    let lat = cfg.mem.l1d.hit_latency;
+    Block::new(rect, "Perfect memory", Kind::Cache, Probe::PerfectMem(k))
+        .sub(format!("every access hits · {lat} cyc"))
+        .name("Perfect memory: every access hits with the L1 latency (no caches, no misses)")
+        .grid(4, 4)
+}
+
 /// Out-of-order core floorplan inside `core`. Returns (L1I, L1D) indices.
 fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) {
     let o = &cfg.ooo;
@@ -286,11 +340,7 @@ fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) 
     let tb = title_band(mini, fe[0]);
     let bpin = r(fe[0].left() + 3.0, fe[0].top() + tb, fe[0].width() - 6.0, fe[0].height() - tb - 3.0);
     let bpc = columns(bpin, &[0.44, 0.33, 0.23], 3.0);
-    let dir_sub = match bp.kind {
-        DirKind::Tage | DirKind::TageScL => format!("{} tables", bp.tage_tables),
-        DirKind::Perceptron => format!("{} tables", bp.perceptron_tables),
-        _ => format!("2^{}", bp.table_bits),
-    };
+    let dir_sub = dir_size(bp);
     l.add(
         Block::new(bpc[0], dir_name(bp.kind), Kind::Cache, Probe::DirPred(k))
             .sub(dir_sub)
@@ -304,12 +354,7 @@ fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) 
     l.add(Block::new(bpc[2], "RAS", Kind::Queue, Probe::Ras(k)).sub(bp.ras_entries.to_string()).name("Return stack"));
     // ---- L1I (lower 80% of the column, leaving a routing channel above)
     let l1i_r = r(fe[1].left(), fe[1].top() + fe[1].height() * 0.2, fe[1].width(), fe[1].height() * 0.8);
-    let l1i = l.add(
-        Block::new(l1i_r, "L1I", Kind::Cache, Probe::Cache(k, 0))
-            .sub(cache_sub(&cfg.mem.l1i))
-            .name("L1 instruction cache")
-            .grid(2, 2),
-    );
+    let l1i = l.add(l1_block(cfg, k, 0, l1i_r));
     // ---- fetch with its fetch buffer; simultaneous threads get a row of
     // thread chips (PC and fetch buffer each) between the two
     let nt = o.threads.clamp(1, 8) as usize;
@@ -398,7 +443,7 @@ fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) 
             .name("Issue queue (scheduler)")
             .stripes((o.iq_size / 8).clamp(4, 24) as u16),
     );
-    let (ports_box, port_cols) = ports(l, &o.fus, k, bc[3], o.issue_width);
+    let (ports_box, port_cols) = ports(l, &o.fus, &cfg.custom.units, k, bc[3], o.issue_width);
     // ---- row C: commit, register files, load/store queues, store buffer, L1D
     let cc = columns(rc, &[0.125, 0.28, 0.595], g);
     let commit = l.add(
@@ -447,12 +492,7 @@ fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) 
             .name("Store buffer (committed stores)")
             .stripes((o.store_buffer / 2).clamp(3, 16) as u16),
     );
-    let l1d = l.add(
-        Block::new(ls[3], "L1D", Kind::Cache, Probe::Cache(k, 1))
-            .sub(format!("{} · {}p", cache_sub(&cfg.mem.l1d), cfg.mem.l1d.ports))
-            .name("L1 data cache")
-            .grid(4, 2),
-    );
+    let l1d = l.add(l1_block(cfg, k, 1, ls[3]));
     // ---- regions (the caption strip is above each content rect)
     let rg = |rect: Rect| Rect::from_min_max(rect.min - vec2(3.0, cap + 1.0), rect.max + vec2(3.0, 3.0));
     l.region(rg(ra_c), "Front end");
@@ -653,14 +693,23 @@ fn ooo_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize) 
 
 /// Issue-port columns, grouped by pool, inside `area`. Returns the bounding
 /// box and the column block indices.
-fn ports(l: &mut Lay, fus: &[FuPool], k: u16, area: Rect, issue_width: u32) -> (Rect, Vec<usize>) {
+fn ports(
+    l: &mut Lay,
+    fus: &[FuPool],
+    custom: &[CustomUnit],
+    k: u16,
+    area: Rect,
+    issue_width: u32,
+) -> (Rect, Vec<usize>) {
     let mini = l.mini;
-    let total: u32 = fus.iter().map(|p| p.count.max(1)).sum();
+    let total: u32 =
+        fus.iter().map(|p| p.count.max(1)).sum::<u32>() + custom.iter().map(|u| u.count.max(1)).sum::<u32>();
+    let groups = fus.len() + custom.len();
     let group_gap = if mini { 1.0 } else { 6.0 };
     let label_h = if mini { 0.0 } else { 16.0 };
     let bus_h = if mini { 0.0 } else { 9.0 };
     let col_area = r(area.left(), area.top() + label_h + bus_h, area.width(), area.height() - label_h - bus_h);
-    let avail = col_area.width() - group_gap * (fus.len().saturating_sub(1)) as f32;
+    let avail = col_area.width() - group_gap * (groups.saturating_sub(1)) as f32;
     let unit_w = avail / total.max(1) as f32;
     let col_gap = (unit_w * 0.18).clamp(0.5, 3.0);
     let mut x = col_area.left();
@@ -672,10 +721,11 @@ fn ports(l: &mut Lay, fus: &[FuPool], k: u16, area: Rect, issue_width: u32) -> (
         let grect = r(x, col_area.top(), gw, col_area.height());
         if !mini {
             // Group caption above the issue bus.
+            // The caption shortens to fit: "MUL×2", "MUL", "MU".
             let short = pool_short(&p.name);
-            let cap = if gw >= 26.0 { format!("{short}×{n}") } else { short.clone() };
+            let cap = if n > 1 { format!("{short}×{n}") } else { short.clone() };
             let cap_r = r(x, area.top(), gw, label_h - 2.0);
-            let mut b = Block::new(cap_r, cap, Kind::Caption, Probe::None).label(Label::Title);
+            let mut b = Block::new(cap_r, cap, Kind::Caption, Probe::None).label(Label::Title).sub(short);
             b.name = format!("{} pool", p.name);
             b.mini = true;
             l.s.add(b);
@@ -688,6 +738,44 @@ fn ports(l: &mut Lay, fus: &[FuPool], k: u16, area: Rect, issue_width: u32) -> (
                 .label(lbl)
                 .stripes(if c.height() > 40.0 { 4 } else { 0 })
                 .vertical();
+            out.push(l.add(b));
+        }
+        x += gw + group_gap;
+    }
+    // Custom units: their synthesized pools follow the configured ones
+    // (pool index `fus.len() + i`), accented by implementation.
+    for (i, cu) in custom.iter().enumerate() {
+        let pi = fus.len() + i;
+        let n = cu.count.max(1);
+        let gw = unit_w * n as f32;
+        let grect = r(x, col_area.top(), gw, col_area.height());
+        let python = cu.impl_.starts_with("python:");
+        let (accent, badge) = if python { (crate::theme::CUSTOM_PY, "PY") } else { (crate::theme::CUSTOM_RS, "RS") };
+        if !mini {
+            let cap_r = r(x, area.top(), gw, label_h - 2.0);
+            let mut b = Block::new(cap_r, cu.name.clone(), Kind::Caption, Probe::None)
+                .label(Label::Title)
+                .sub(pool_short(&cu.name));
+            b.name = format!("custom unit {} (slot {})", cu.name, cu.slot);
+            b.mini = true;
+            l.s.add(b);
+        }
+        for (u, c) in cells(grect, n as usize, col_gap, true).into_iter().enumerate() {
+            let lbl = if mini || c.width() < 11.0 { Label::None } else { Label::Title };
+            let timing = if cu.pipelined { "pipelined" } else { "not pipelined" };
+            let b = Block::new(c, format!("{}{u}", cu.name), Kind::Port, Probe::Port(k, pi as u16, u as u16))
+                .name(format!(
+                    "custom unit {} {} of {}: slot {}, latency {}, {timing}, {}",
+                    cu.name,
+                    u + 1,
+                    n,
+                    cu.slot,
+                    cu.latency,
+                    cu.impl_
+                ))
+                .label(lbl)
+                .vertical()
+                .accent(accent, badge);
             out.push(l.add(b));
         }
         x += gw + group_gap;
@@ -710,19 +798,29 @@ fn inorder_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usi
     let cap = if mini { 0.0 } else { 12.0 };
     let top_cap = |r: Rect| Rect::from_min_max(pos2(r.left(), r.top() + cap), r.max);
     let (ra, rb, rc) = (top_cap(ra), top_cap(rb), top_cap(rc));
-    let nt = io.threads.clamp(1, 64) as usize;
+    let threads = io.threads.max(1) as usize;
+    // At most 64 thread chips; more show as the last 63 and a "+N" chip.
+    let nt = threads.min(64);
     let predict = io.branch_prediction;
     let fe = columns(ra, &[0.27, if predict { 0.2 } else { 0.0001 }, 0.2, 0.33], g);
     // ---- hardware threads: PC and fetch queue each
     let thr = l.add(
         Block::new(fe[0], if nt > 1 { "Hardware threads" } else { "Thread" }, Kind::Logic, Probe::None)
-            .sub(format!("{nt} × PC + queue {}", io.fetch_queue))
+            .sub(format!("{threads} × PC + queue {}", io.fetch_queue))
             .label(Label::Title),
     );
     let tb = title_band(mini, fe[0]);
     let tin = r(fe[0].left() + 3.0, fe[0].top() + tb, fe[0].width() - 6.0, fe[0].height() - tb - 3.0);
     let tcells = if nt <= 2 { cells(tin, nt, 3.0, false) } else { grid_cells(tin, nt, 3.0) };
     for (t, c) in tcells.into_iter().enumerate() {
+        if threads > nt && t + 1 == nt {
+            let more = threads - t;
+            let mut b = Block::new(c, format!("+{more}"), Kind::Caption, Probe::None)
+                .name(format!("{more} more hardware threads (threads {t} to {})", threads - 1));
+            b.mini = mini;
+            l.s.add(b);
+            break;
+        }
         let lbl = if c.height() >= 13.0 && c.width() >= 28.0 { Label::Title } else { Label::None };
         l.add(
             Block::new(c, format!("T{t}"), Kind::Queue, Probe::Thread(k, t as u16))
@@ -744,12 +842,7 @@ fn inorder_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usi
     } else {
         None
     };
-    let l1i = l.add(
-        Block::new(fe[2], "L1I", Kind::Cache, Probe::Cache(k, 0))
-            .sub(cache_sub(&cfg.mem.l1i))
-            .name("L1 instruction cache")
-            .grid(2, 2),
-    );
+    let l1i = l.add(l1_block(cfg, k, 0, fe[2]));
     let fetch = l.add(
         Block::new(fe[3], "Fetch", Kind::Logic, Probe::None)
             .sub(format!("{} wide", io.fetch_width))
@@ -798,7 +891,7 @@ fn inorder_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usi
                 .label(if c.width() >= 16.0 { Label::Title } else { Label::None }),
         );
     }
-    let (ports_box, port_cols) = ports(l, &io.fus, k, bc[2], io.issue_width);
+    let (ports_box, port_cols) = ports(l, &io.fus, &cfg.custom.units, k, bc[2], io.issue_width);
     // ---- row C: write-back, store buffer, L1D
     let cc = columns(rc, &[0.28, 0.17, 0.55], g);
     let wb = l.add(
@@ -811,12 +904,7 @@ fn inorder_core(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usi
             .sub(io.store_buffer.to_string())
             .stripes(io.store_buffer.clamp(2, 16) as u16),
     );
-    let l1d = l.add(
-        Block::new(cc[2], "L1D", Kind::Cache, Probe::Cache(k, 1))
-            .sub(format!("{} · {}p", cache_sub(&cfg.mem.l1d), cfg.mem.l1d.ports))
-            .name("L1 data cache")
-            .grid(4, 2),
-    );
+    let l1d = l.add(l1_block(cfg, k, 1, cc[2]));
     let rg = |rect: Rect| Rect::from_min_max(rect.min - vec2(3.0, cap + 1.0), rect.max + vec2(3.0, 3.0));
     l.region(rg(ra), "Front end");
     l.region(rg(bc[0].union(bc[1])), "Issue and execute");
@@ -984,7 +1072,7 @@ fn core_plan(l: &mut Lay, cfg: &SimConfig, k: u16, core: Rect) -> (usize, usize)
     }
 }
 
-fn marking(cfg: &SimConfig) -> String {
+pub(super) fn marking(cfg: &SimConfig) -> String {
     format!("SIMPIPE · {}", cfg.name.to_uppercase())
 }
 
@@ -998,7 +1086,7 @@ pub fn build(cfg: &SimConfig, view: CpuView, size: Vec2) -> Scene {
     }
 }
 
-fn gap_for(floor: Rect) -> f32 {
+pub(super) fn gap_for(floor: Rect) -> f32 {
     (floor.width().min(floor.height()) * 0.014).clamp(4.0, 8.0)
 }
 
@@ -1009,6 +1097,9 @@ fn single(cfg: &SimConfig, k: u16, size: Vec2) -> Scene {
     let mut l = Lay { s: &mut s, mini: false, gap };
     let (core, l2, l3, mc) = memory_side(&mut l, cfg, k, floor);
     let (l1i, l1d) = core_plan(&mut l, cfg, k, core);
+    if cfg.mem.perfect {
+        return s;
+    }
     // Private caches -> L2 (or the next level).
     let next = l2.or(l3).unwrap_or(mc);
     let nr = l.s.blocks[next].rect;
@@ -1025,7 +1116,8 @@ fn single(cfg: &SimConfig, k: u16, size: Vec2) -> Scene {
             "L1D misses and write-backs",
         );
     } else {
-        let x = l1dr.center().x;
+        // Straight down, over the next level (not the controller beside it).
+        let x = l1dr.center().x.clamp(nr.left() + 12.0, nr.right() - 12.0).max(l1dr.left() + 6.0);
         l.wire(
             l1d,
             next,
@@ -1048,105 +1140,47 @@ fn single(cfg: &SimConfig, k: u16, size: Vec2) -> Scene {
             Probe::FlowMiss(k, 0),
             "L1I misses",
         );
+    } else {
+        // The next level is below the core (an L3 and no L2): along the top,
+        // down the core's right edge and along the gap above the L3.
+        let xr = core.right() - gap * 0.5;
+        let yc = (core.bottom() + nr.top()) * 0.5;
+        let xl = nr.right() - 24.0;
+        l.wire(
+            l1i,
+            next,
+            vec![pos2(x, l1ir.top()), pos2(x, top), pos2(xr, top), pos2(xr, yc), pos2(xl, yc), pos2(xl, nr.top())],
+            1,
+            Probe::FlowMiss(k, 0),
+            "L1I misses",
+        );
     }
     s
 }
 
-/// The die edge a memory controller of the chip view is drawn on.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Edge {
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
-/// Memory controllers on a ring or mesh (`mem.noc.mc_placement`): for each,
-/// its router, the core whose tile shows it (the core on that router, else
-/// the nearest one) and the die edge next to that tile it is drawn on.
-/// `None` when the controllers sit behind the L3 (or on a crossbar).
-fn routed_mcs_plan(cfg: &SimConfig) -> Option<Vec<(u32, usize, Edge)>> {
-    let m = &cfg.mem;
-    if m.l3.is_none() || m.noc.mc_placement == McPlacement::None {
-        return None;
-    }
-    if !matches!(m.noc.topology, Topology::Ring | Topology::Mesh) {
-        return None;
-    }
-    let n = cfg.cores.max(1) as usize;
-    let noc = Noc::with_mcs(&m.noc, n, l3_slices(cfg) as usize, m.dram.channels.max(1) as usize);
-    let st = &noc.stats;
-    let cols = st.columns.max(1);
-    let mesh = m.noc.topology == Topology::Mesh;
-    let dist = |a: u32, b: u32| {
-        if mesh {
-            (a % cols).abs_diff(b % cols) + (a / cols).abs_diff(b / cols)
-        } else {
-            let t = st.tiles.max(1);
-            a.abs_diff(b).min(t - a.abs_diff(b).min(t))
-        }
-    };
-    // Where each core's tile is in the chip view (see `chip`): the top half
-    // holds the first ceil(n / 2) cores, each half in rows of up to 8.
-    let top_n = n.div_ceil(2);
-    let place = |c: usize| -> Edge {
-        let (idx, cnt, top) = if c < top_n { (c, top_n, true) } else { (c - top_n, n - top_n, false) };
-        let per_row = cnt.clamp(1, 8);
-        let (row, col) = (idx / per_row, idx % per_row);
-        let rows = cnt.div_ceil(per_row);
-        let in_row = (cnt - row * per_row).min(per_row);
-        if top && row == 0 {
-            Edge::Top
-        } else if !top && row + 1 == rows {
-            Edge::Bottom
-        } else if col == 0 {
-            Edge::Left
-        } else if col + 1 == in_row {
-            Edge::Right
-        } else if top {
-            Edge::Top
-        } else {
-            Edge::Bottom
-        }
-    };
-    Some(
-        st.mc_tiles
-            .iter()
-            .map(|&t| {
-                let c = (0..st.core_tiles.len()).min_by_key(|&c| (dist(st.core_tiles[c], t), c)).unwrap_or(0);
-                (t, c, place(c))
-            })
-            .collect(),
-    )
-}
-
 /// Multi-core overview: core tiles (each with its L2) above and below the
-/// shared L3, memory controllers on the left and right die edges, or, when
-/// they sit on a ring or mesh, on the die's top and bottom edges next to the
-/// core tile of their router.
+/// shared L3 (and the coherence directory), memory controllers on the left
+/// and right die edges. A ring or mesh is drawn as the engine places it
+/// (see `layout_noc`).
 fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
-    let (mut s, mut floor) = frame(size, marking(cfg));
+    let m = &cfg.mem;
+    if m.l3.is_some() && !m.perfect {
+        match m.noc.topology {
+            Topology::Mesh => return super::layout_noc::mesh(cfg, size),
+            Topology::Ring => return super::layout_noc::ring(cfg, size),
+            _ => {}
+        }
+    }
+    let (mut s, floor) = frame(size, marking(cfg));
     let gap = gap_for(floor);
     let n = cfg.cores.max(1) as usize;
-    let m = &cfg.mem;
-    let ch = m.dram.channels.max(1);
+    let ch = if m.perfect { 0 } else { m.dram.channels.max(1) };
     let mc_w = (floor.width() * 0.075).clamp(34.0, 64.0);
-    let routed = routed_mcs_plan(cfg);
-    // Controllers on the network: strips along the die edges they sit on.
-    let strip_h = (floor.height() * 0.075).clamp(18.0, 34.0);
-    let die = floor;
-    if let Some(plan) = &routed {
-        // Opposite edges get the same margin, so the cores stay centred.
-        let on = |e: Edge| plan.iter().any(|p| p.2 == e);
-        let vert = if on(Edge::Top) || on(Edge::Bottom) { strip_h + gap } else { 0.0 };
-        let side = if on(Edge::Left) || on(Edge::Right) { mc_w + gap } else { 0.0 };
-        floor = r(floor.left() + side, floor.top() + vert, floor.width() - 2.0 * side, floor.height() - 2.0 * vert);
-    }
     let mut l = Lay { s: &mut s, mini: false, gap };
     // Memory controllers: half the channels on each side.
-    let left_ch = if routed.is_some() { 0 } else { ch.div_ceil(2) };
+    let left_ch = ch.div_ceil(2);
     let mut mcs = Vec::new();
-    for (side, nch) in [(0, left_ch), (1, if routed.is_some() { 0 } else { ch - left_ch })] {
+    for (side, nch) in [(0, left_ch), (1, ch - left_ch)] {
         if nch == 0 {
             continue;
         }
@@ -1167,24 +1201,45 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
             );
         }
     }
-    let right_mc = routed.is_none() && ch > left_ch;
-    let side = if routed.is_some() { 0.0 } else { mc_w + gap * 2.0 };
+    let right_mc = ch > left_ch;
+    let side = if ch > 0 { mc_w + gap * 2.0 } else { 0.0 };
     let center =
         r(floor.left() + side, floor.top(), floor.width() - side * if right_mc { 2.0 } else { 1.0 }, floor.height());
-    let bar_h = if m.l3.is_some() { center.height() * 0.15 } else { center.height() * 0.07 };
+    let bar_h = if m.l3.is_some() || m.perfect { center.height() * 0.15 } else { center.height() * 0.07 };
     let bar = r(center.left(), center.center().y - bar_h * 0.5, center.width(), bar_h);
     // The shared L3, slice by slice when the simulator slices it, between
     // two bands of the on-chip interconnect when one is modelled.
-    let noc = m.l3.is_some() && m.noc.topology != Topology::None;
+    let noc = m.l3.is_some() && !m.perfect && m.noc.topology != Topology::None;
     let band_h = if noc { (bar_h * 0.2).clamp(6.0, 14.0) } else { 0.0 };
-    let l3_r = r(
+    let mut l3_r = r(
         bar.left(),
         bar.top() + band_h + if noc { 2.0 } else { 0.0 },
         bar.width(),
         bar_h - 2.0 * (band_h + if noc { 2.0 } else { 0.0 }),
     );
+    // The coherence directory, at the L3's left end (it sits beside the
+    // slices: a line's entry is at its home slice), or of the interconnect
+    // without an L3.
+    let mut bar_body = bar;
+    if !m.perfect && simpipe_core::mem::coherence::coherent(cfg) {
+        let on = if m.l3.is_some() { l3_r } else { bar };
+        let dw = (on.width() * 0.09).clamp(44.0, 110.0);
+        let dr = r(on.left(), on.top(), dw, on.height());
+        let cap = m.coherence.directory_entries;
+        let sub = if cap > 0 { format!("{cap} entries") } else { m.coherence.protocol.name().to_uppercase() };
+        l.add(
+            Block::new(dr, "Directory", Kind::Logic, Probe::Directory)
+                .sub(sub)
+                .name(format!("Coherence directory ({})", m.coherence.protocol.name()))
+                .label(if dw >= 64.0 { Label::Full } else { Label::Title }),
+        );
+        let g = (gap * 0.5).min(3.0);
+        l3_r = r(dr.right() + g, l3_r.top(), l3_r.right() - dr.right() - g, l3_r.height());
+        bar_body = r(dr.right() + g, bar.top(), bar.right() - dr.right() - g, bar.height());
+    }
     let mut l3_blocks = Vec::new();
     let bar_i = match &m.l3 {
+        _ if m.perfect => l.add(perfect_block(cfg, bar, u16::MAX)),
         Some(l3) => {
             let nsl = l3_slices(cfg);
             if (2..=MAX_DRAWN_L3_SLICES).contains(&nsl) {
@@ -1218,7 +1273,7 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
             }
         }
         None => l.add(
-            Block::new(bar, "Interconnect", Kind::Logic, Probe::None)
+            Block::new(bar_body, "Interconnect", Kind::Logic, Probe::None)
                 .name("Path from the L2s to the memory controllers (no L3, no interconnect model)")
                 .label(Label::Title),
         ),
@@ -1262,8 +1317,6 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
         ),
     ];
     let mut k = 0usize;
-    // Each core's tile block, rectangle and half (true: top).
-    let mut tiles: Vec<(usize, Rect, bool)> = Vec::with_capacity(n);
     for (area, cnt, top) in halves {
         if cnt == 0 {
             continue;
@@ -1276,7 +1329,10 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
             for tile in cells(row, in_row, gap * 2.0, true) {
                 let kk = k as u16;
                 let tile_i = tile_core(&mut l, cfg, kk, tile, top);
-                tiles.push((tile_i, tile, top));
+                k += 1;
+                if m.perfect {
+                    continue;
+                }
                 // L2 -> L3 / interconnect.
                 let l2y = if top { tile.bottom() } else { tile.top() };
                 let by = if top { bar.top() } else { bar.bottom() };
@@ -1290,13 +1346,8 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
                     Probe::FlowMiss(kk, 2),
                     "L2 misses and write-backs",
                 );
-                k += 1;
             }
         }
-    }
-    if let Some(plan) = &routed {
-        routed_mcs(&mut l, plan, &tiles, die, (mc_w, strip_h));
-        return s;
     }
     // L3 (or the L2s) -> memory controllers (both sides): each channel's traffic.
     // With the controllers on a crossbar, their traffic crosses it.
@@ -1326,56 +1377,6 @@ fn chip(cfg: &SimConfig, size: Vec2) -> Scene {
     s
 }
 
-/// The memory controllers of a ring or mesh, each on the die edge next to
-/// the core tile that shows its router (see `routed_mcs_plan`), wired to
-/// that tile: their traffic enters the network there. `(w, h)`: the width
-/// of the side strips and the height of the top and bottom ones.
-fn routed_mcs(l: &mut Lay, plan: &[(u32, usize, Edge)], tiles: &[(usize, Rect, bool)], die: Rect, (w, h): (f32, f32)) {
-    for (idx, &(t, c, edge)) in plan.iter().enumerate() {
-        let Some(&(tile_i, tile, _)) = tiles.get(c) else { continue };
-        // Controllers shown by the same tile on the same edge share its span.
-        let same: Vec<usize> = (0..plan.len()).filter(|&j| plan[j].1 == c && plan[j].2 == edge).collect();
-        let k = same.len() as f32;
-        let pos = same.iter().position(|&j| j == idx).unwrap_or(0) as f32;
-        let rect = match edge {
-            Edge::Top | Edge::Bottom => {
-                let span = (tile.width()).min(96.0 * k);
-                let x0 = tile.center().x - span * 0.5 + span / k * pos;
-                let y = if edge == Edge::Top { die.top() } else { die.bottom() - h };
-                r(x0 + 1.5, y, span / k - 3.0, h)
-            }
-            Edge::Left | Edge::Right => {
-                let span = (tile.height()).min(64.0 * k);
-                let y0 = tile.center().y - span * 0.5 + span / k * pos;
-                let x = if edge == Edge::Left { die.left() } else { die.right() - w };
-                r(x, y0 + 1.5, w, span / k - 3.0)
-            }
-        };
-        let label = if rect.width() >= 34.0 && rect.height() >= 16.0 { Label::Title } else { Label::None };
-        let vertical = matches!(edge, Edge::Left | Edge::Right);
-        let mut b = Block::new(rect, format!("MC{idx}"), Kind::Io, Probe::DramChannel(idx as u16))
-            .sub(format!("router {t}"))
-            .name(format!("Memory controller and PHY, channel {idx}, on the router of tile {t}"))
-            .label(label);
-        b = if vertical { b.grid(1, 4).vertical() } else { b.grid(4, 1) };
-        let mc = l.add(b);
-        let pts = match edge {
-            Edge::Top => vec![pos2(rect.center().x, rect.bottom()), pos2(rect.center().x, tile.top())],
-            Edge::Bottom => vec![pos2(rect.center().x, rect.top()), pos2(rect.center().x, tile.bottom())],
-            Edge::Left => vec![pos2(rect.right(), rect.center().y), pos2(tile.left(), rect.center().y)],
-            Edge::Right => vec![pos2(rect.left(), rect.center().y), pos2(tile.right(), rect.center().y)],
-        };
-        l.wire(
-            mc,
-            tile_i,
-            pts,
-            2,
-            Probe::DramChannel(idx as u16),
-            &format!("Memory traffic, channel {idx}: enters the network at tile {t}"),
-        );
-    }
-}
-
 /// Smallest core area (width, height) that gets a miniature floorplan;
 /// smaller tiles (many cores) are drawn as one block.
 const MINI_MIN: (f32, f32) = (72.0, 44.0);
@@ -1384,10 +1385,11 @@ const MINI_MIN: (f32, f32) = (72.0, 44.0);
 /// or, when the tile is too small for a legible miniature, one block that
 /// shows the core's issue utilization (with its L2 as a strip). The tile
 /// block (clickable, opens the core) follows its miniature; returns it.
-fn tile_core(l: &mut Lay, cfg: &SimConfig, k: u16, tile: Rect, top: bool) -> usize {
+pub(super) fn tile_core(l: &mut Lay, cfg: &SimConfig, k: u16, tile: Rect, top: bool) -> usize {
     let gap = l.gap;
     let title_h = 16.0;
-    let l2_h = if cfg.mem.l2.is_some() { (tile.height() * 0.2).clamp(10.0, 40.0) } else { 0.0 };
+    let has_l2 = cfg.mem.l2.is_some() && !cfg.mem.perfect;
+    let l2_h = if has_l2 { (tile.height() * 0.2).clamp(10.0, 40.0) } else { 0.0 };
     let body = r(tile.left() + 3.0, tile.top() + title_h, tile.width() - 6.0, tile.height() - title_h - 3.0);
     let (core_r, l2_r) = if top {
         (
@@ -1411,7 +1413,7 @@ fn tile_core(l: &mut Lay, cfg: &SimConfig, k: u16, tile: Rect, top: bool) -> usi
         r(tile.left() + 3.0, y, tile.width() - 6.0, h)
     };
     let l2_mini = |l: &mut Lay| {
-        if let Some(l2c) = &cfg.mem.l2 {
+        if let Some(l2c) = cfg.mem.l2.as_ref().filter(|_| has_l2) {
             let mut b = Block::new(l2_r, "L2", Kind::Cache, Probe::Cache(k, 2))
                 .sub(cache_sub(l2c))
                 .name(format!("L2 cache of core {k}"));
@@ -1425,9 +1427,11 @@ fn tile_core(l: &mut Lay, cfg: &SimConfig, k: u16, tile: Rect, top: bool) -> usi
         core_plan(&mut ml, cfg, k, core_r);
         l2_mini(l);
     }
-    let mut b = Block::new(tile, format!("Core {k}"), Kind::Tile, Probe::Core(k))
+    // A narrow tile shows the core's number only.
+    let title = if tile.width() >= 60.0 { format!("Core {k}") } else { k.to_string() };
+    let mut b = Block::new(tile, title, Kind::Tile, Probe::Core(k))
         .name(format!("Core {k}"))
-        .label(if tile.width() >= 40.0 && tile.height() >= 14.0 { Label::Title } else { Label::None })
+        .label(if tile.width() >= 18.0 && tile.height() >= 14.0 { Label::Title } else { Label::None })
         .nav(Nav::Core(k));
     if mini {
         b = b.frame();
@@ -1501,6 +1505,25 @@ pub(crate) mod tests {
                     cfg.ooo.threads = 4;
                 }
                 cfg.cores = cores;
+                // Custom units (a built-in MAC array and a Python unit of
+                // two instances) get columns of their own.
+                if matches!(p, "ooo-medium" | "inorder-dual") {
+                    cfg.custom.units = vec![
+                        CustomUnit {
+                            name: "mac".into(),
+                            impl_: "builtin:mac_array".into(),
+                            latency: 4,
+                            ..Default::default()
+                        },
+                        CustomUnit {
+                            name: "mme".into(),
+                            slot: 1,
+                            impl_: "python:mme:MatrixEngine".into(),
+                            count: 2,
+                            ..Default::default()
+                        },
+                    ];
+                }
                 for size in sizes {
                     let views = if cores > 1 {
                         vec![CpuView::Chip, CpuView::Core(cores as u16 - 1)]
@@ -1523,8 +1546,19 @@ pub(crate) mod tests {
                                     );
                                 }
                             }
+                            for (i, cu) in cfg.custom.units.iter().enumerate() {
+                                for u in 0..cu.count.max(1) {
+                                    let b = s
+                                        .blocks
+                                        .iter()
+                                        .find(|b| b.probe == Probe::Port(k, (fus.len() + i) as u16, u as u16))
+                                        .unwrap_or_else(|| panic!("{what}: no column for custom unit {} {u}", cu.name));
+                                    let badge = if cu.impl_.starts_with("python:") { "PY" } else { "RS" };
+                                    assert_eq!(b.accent.map(|a| a.1), Some(badge), "{what}: {}", cu.name);
+                                }
+                            }
                             let l3 = s.blocks.iter().any(|b| b.probe == Probe::Cache(k, 3));
-                            assert_eq!(l3, cfg.mem.l3.is_some(), "{what}: L3 presence");
+                            assert_eq!(l3, cfg.mem.l3.is_some() && !cfg.mem.perfect, "{what}: L3 presence");
                             let threads = s.blocks.iter().filter(|b| matches!(b.probe, Probe::Thread(..))).count();
                             let want = match cfg.model {
                                 CoreModel::InOrder => cfg.inorder.threads as usize,
@@ -1573,20 +1607,106 @@ pub(crate) mod tests {
                             assert_eq!(t.frame, mini, "{what}: {} frame {} with miniature {mini}", t.name, t.frame);
                         }
                         let noc = s.blocks.iter().filter(|b| b.probe == Probe::Noc).count();
-                        let modelled = topo != Topology::None && cfg.mem.l3.is_some();
-                        assert_eq!(noc, if modelled { 2 } else { 0 }, "{what}: interconnect");
+                        let links = s.wires.iter().filter(|w| matches!(w.probe, Probe::NocLink(_))).count();
+                        let modelled = topo != Topology::None && cfg.mem.l3.is_some() && !cfg.mem.perfect;
+                        // A crossbar: two bands; a ring: its aggregate in the
+                        // middle; a mesh: its links.
+                        match topo {
+                            _ if !modelled => assert_eq!(noc + links, 0, "{what}: interconnect"),
+                            Topology::Mesh => assert!(noc == 0 && links > 0, "{what}: mesh"),
+                            Topology::Ring => assert!(noc <= 1 && links == 2 * cores as usize, "{what}: ring"),
+                            _ => assert_eq!(noc, 2, "{what}: interconnect"),
+                        }
                         let slices = s.blocks.iter().filter(|b| matches!(b.probe, Probe::L3Slice(_))).count();
                         let want = l3_slices(&cfg);
-                        let drawn = if (2..=MAX_DRAWN_L3_SLICES).contains(&want) { want as usize } else { 0 };
+                        let drawn = match topo {
+                            Topology::Mesh | Topology::Ring if modelled => want as usize,
+                            _ if (2..=MAX_DRAWN_L3_SLICES).contains(&want) => want as usize,
+                            _ => 0,
+                        };
                         assert_eq!(slices, drawn, "{what}: L3 slices");
+                        // One controller per channel (none with perfect memory).
                         for c in 0..cfg.mem.dram.channels as u16 {
                             assert_eq!(
                                 s.blocks.iter().filter(|b| b.probe == Probe::DramChannel(c)).count(),
-                                1,
+                                usize::from(!cfg.mem.perfect),
                                 "{what}"
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perfect_memory_is_one_block() {
+        for (p, cores) in [("ideal", 1u32), ("ooo-medium", 4), ("simpipe-mt", 1)] {
+            let mut cfg = preset(p).unwrap();
+            cfg.mem.perfect = true;
+            cfg.cores = cores;
+            let view = if cores > 1 { CpuView::Chip } else { CpuView::Core(0) };
+            let s = build(&cfg, view, vec2(1200.0, 640.0));
+            check_scene(&s, p);
+            assert!(
+                s.blocks.iter().all(|b| !matches!(
+                    b.probe,
+                    Probe::Cache(..) | Probe::L3Slice(_) | Probe::Dram | Probe::DramChannel(_)
+                )),
+                "{p}: no caches"
+            );
+            assert!(
+                s.blocks.iter().any(|b| matches!(b.probe, Probe::PerfectMem(_)) && b.title == "Perfect memory"),
+                "{p}"
+            );
+            assert!(s.wires.iter().all(|w| !matches!(w.probe, Probe::FlowMiss(..))), "{p}: no miss wires");
+        }
+    }
+
+    #[test]
+    fn many_in_order_threads_show_their_count() {
+        let mut cfg = preset("simpipe-mt").unwrap();
+        cfg.inorder.threads = 100;
+        let s = build(&cfg, CpuView::Core(0), vec2(1200.0, 640.0));
+        let chips = s.blocks.iter().filter(|b| matches!(b.probe, Probe::Thread(..))).count();
+        assert_eq!(chips, 63);
+        assert!(s.blocks.iter().any(|b| b.title == "+37"));
+        assert!(s.blocks.iter().any(|b| b.sub.starts_with("100 × PC")));
+    }
+
+    #[test]
+    fn instruction_misses_reach_an_l3_without_an_l2() {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.mem.l2 = None;
+        let s = build(&cfg, CpuView::Core(0), vec2(1200.0, 640.0));
+        check_scene(&s, "no L2");
+        let l3 = s.blocks.iter().position(|b| b.probe == Probe::Cache(0, 3)).unwrap();
+        assert!(s.wires.iter().any(|w| w.probe == Probe::FlowMiss(0, 0) && w.to == l3));
+        assert!(s.wires.iter().any(|w| w.probe == Probe::FlowMiss(0, 1) && w.to == l3));
+    }
+
+    #[test]
+    fn coherent_chips_show_the_directory() {
+        for topo in [Topology::None, Topology::Crossbar, Topology::Ring, Topology::Mesh] {
+            for l3 in [true, false] {
+                let mut cfg = preset("ooo-medium").unwrap();
+                cfg.cores = 4;
+                cfg.mem.noc.topology = topo;
+                if !l3 {
+                    cfg.mem.l3 = None;
+                }
+                for mt in [false, true] {
+                    cfg.sim.multithreaded = mt;
+                    let s = build(&cfg, CpuView::Chip, vec2(1200.0, 640.0));
+                    check_scene(&s, "directory");
+                    let dir = s.blocks.iter().filter(|b| b.probe == Probe::Directory).count();
+                    let want = match (mt, topo) {
+                        (false, _) => 0,
+                        // Beside each slice of a ring or mesh.
+                        (true, Topology::Ring | Topology::Mesh) if l3 => l3_slices(&cfg) as usize,
+                        (true, _) => 1,
+                    };
+                    assert_eq!(dir, want, "{topo:?} L3 {l3} multithreaded {mt}");
                 }
             }
         }

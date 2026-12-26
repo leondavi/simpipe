@@ -50,7 +50,8 @@ jobs:
           python-version: "3.13"
       - name: Install the Python package
         run: |
-          python -m pip install maturin
+          # NumPy: the reference documents simpipe.hw.examples, which needs it.
+          python -m pip install maturin numpy
           maturin build -o dist
           python -m pip install dist/*.whl
       - name: Python API reference is current

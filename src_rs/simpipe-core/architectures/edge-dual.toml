@@ -1,0 +1,30 @@
+# Two dual-issue in-order cores sharing one 512 KiB last-level cache, with
+# LPDDR5 memory: an embedded application processor.
+#   simpipe run mt-psum -c edge-dual --multithreaded -- 2 65536
+preset = "inorder-dual"
+name = "edge-dual"
+cores = 2
+freq_ghz = 1.8
+
+[arch]
+name = "edge-dual"
+description = "Two dual-issue in-order cores, a shared 512 KiB last-level cache and LPDDR5"
+kind = "cpu"
+version = "1"
+tags = ["embedded", "in-order", "multicore"]
+
+[mem]
+l2 = false
+
+[mem.l3]
+name = "l3"
+size_kb = 512
+assoc = 8
+hit_latency = 16
+mshrs = 32
+ports = 1
+replacement = "plru"
+prefetcher = { kind = "next_line", degree = 1 }
+
+[mem.dram]
+preset = "lpddr5-6400"

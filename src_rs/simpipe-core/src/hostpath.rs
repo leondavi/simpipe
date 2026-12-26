@@ -13,11 +13,107 @@
 //!   ([`windows_reserved`], [`windows_file_name`]), which matters when guest
 //!   files with POSIX names are written to the host (`--out-dir`).
 //!
+//! * Input files may be anything a path can name: a directory, a device
+//!   (`/dev/zero` never ends), a FIFO, or a file far larger than memory.
+//!   [`read_input`] and [`read_input_string`] read regular files and FIFOs
+//!   up to a size limit and refuse the rest with a clear error.
+//!
 //! The functions that inspect text take the rules of the system as an
 //! argument where possible, so the Windows rules are tested on every host.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+
+/// Size limit of program, trace and checkpoint files, and of the files a
+/// program reads (`--stdin`, `--file`, `--mount`): 4 GiB.
+pub const MAX_PROGRAM_BYTES: u64 = 4 << 30;
+/// Size limit of configurations, architectures, launch plans, kernels and
+/// other text inputs: 256 MiB.
+pub const MAX_TEXT_BYTES: u64 = 256 << 20;
+
+/// `n` bytes in the largest binary unit that keeps it a whole number.
+fn bytes_text(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 && n % (1 << 30) == 0 => format!("{} GiB", n >> 30),
+        n if n >= 1 << 20 && n % (1 << 20) == 0 => format!("{} MiB", n >> 20),
+        n => format!("{n} bytes"),
+    }
+}
+
+/// Read the file at `path` whole, refusing what is not an input file: a
+/// directory, a device (`/dev/zero`, a terminal) or a socket. A FIFO (a pipe
+/// such as `<(command)`) is read to its end. More than `max` bytes is an
+/// error, checked before reading for a regular file and while reading a
+/// FIFO. The errors carry no path: callers prefix it.
+pub fn read_input(path: impl AsRef<Path>, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let path = path.as_ref();
+    let meta = std::fs::metadata(path)?;
+    let ft = meta.file_type();
+    if ft.is_dir() {
+        return Err(Error::new(ErrorKind::InvalidInput, "is a directory, not a file"));
+    }
+    #[cfg(unix)]
+    let fifo = std::os::unix::fs::FileTypeExt::is_fifo(&ft);
+    #[cfg(not(unix))]
+    let fifo = false;
+    if !ft.is_file() && !fifo {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "is not a regular file (a device or socket, which may never end): give the path of a file",
+        ));
+    }
+    let too_big = |what: String| {
+        Error::new(ErrorKind::InvalidData, format!("{what}, more than the limit of {} for this input", bytes_text(max)))
+    };
+    if ft.is_file() && meta.len() > max {
+        return Err(too_big(format!("is {}", bytes_text(meta.len()))));
+    }
+    let f = std::fs::File::open(path)?;
+    let mut data = Vec::with_capacity(if ft.is_file() { meta.len() as usize } else { 0 });
+    f.take(max.saturating_add(1)).read_to_end(&mut data)?;
+    if data.len() as u64 > max {
+        return Err(too_big("holds more data".into()));
+    }
+    Ok(data)
+}
+
+/// The files below directory `root`, recursively, as (path relative to
+/// `root` with `/` separators, path). Symbolic links to directories are
+/// followed; one that leads back to a directory being walked (a loop) is an
+/// error instead of an endless walk.
+pub fn tree_files(root: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let canon = std::fs::canonicalize(root).map_err(|e| err(root, e))?;
+    // Each directory to walk, with the canonical paths of it and its parents.
+    let mut stack: Vec<(PathBuf, Vec<PathBuf>)> = vec![(root.to_path_buf(), vec![canon])];
+    let mut out = Vec::new();
+    while let Some((dir, chain)) = stack.pop() {
+        let rd = std::fs::read_dir(&dir).map_err(|e| err(&dir, e))?;
+        for entry in rd {
+            let path = entry.map_err(|e| err(&dir, e))?.path();
+            if path.is_dir() {
+                let c = std::fs::canonicalize(&path).map_err(|e| err(&path, e))?;
+                if chain.contains(&c) {
+                    return Err(format!("{} leads back to {} (a symbolic link loop)", path.display(), c.display()));
+                }
+                let mut sub = chain.clone();
+                sub.push(c);
+                stack.push((path, sub));
+            } else {
+                let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+                out.push((rel, path));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`read_input`] for UTF-8 text.
+pub fn read_input_string(path: impl AsRef<Path>, max: u64) -> std::io::Result<String> {
+    String::from_utf8(read_input(path, max)?)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+}
 
 /// Whether the file name of `path` ends in the extension `ext` (given
 /// without the dot), ignoring ASCII case: `Machine.TOML` is a TOML file, as
@@ -163,6 +259,82 @@ pub fn windows_file_name_for(name: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_files_are_read_up_to_the_limit_and_devices_refused() {
+        let dir = std::env::temp_dir().join(format!("simpipe-read-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("prog.s");
+        std::fs::write(&f, b"0123456789").unwrap();
+        assert_eq!(read_input(&f, 10).unwrap(), b"0123456789");
+        assert_eq!(read_input_string(&f, 100).unwrap(), "0123456789");
+        let e = read_input(&f, 9).unwrap_err().to_string();
+        assert!(e.contains("is 10 bytes, more than the limit of 9 bytes"), "{e}");
+        let e = read_input(&dir, 100).unwrap_err().to_string();
+        assert!(e.contains("is a directory"), "{e}");
+        std::fs::write(&f, [0xff, 0xfe]).unwrap();
+        assert!(read_input_string(&f, 100).unwrap_err().to_string().contains("UTF-8"));
+        assert_eq!(bytes_text(MAX_PROGRAM_BYTES), "4 GiB");
+        assert_eq!(bytes_text(MAX_TEXT_BYTES), "256 MiB");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devices_are_refused_without_reading_them() {
+        // /dev/zero never ends: refused up front.
+        let e = read_input("/dev/zero", MAX_PROGRAM_BYTES).unwrap_err().to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+        assert!(read_input("/dev/null", 10).unwrap_err().to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_walks_stop_at_symbolic_link_loops() {
+        let dir = std::env::temp_dir().join(format!("simpipe-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        std::fs::write(dir.join("a/b/f.txt"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/g.txt"), "y").unwrap();
+        // A link to a directory outside the walked chain is followed.
+        std::os::unix::fs::symlink(dir.join("other"), dir.join("a/link")).unwrap();
+        let mut got: Vec<String> = tree_files(&dir.join("a")).unwrap().into_iter().map(|(r, _)| r).collect();
+        got.sort();
+        assert_eq!(got, ["b/f.txt", "link/g.txt"]);
+        // A link back to a parent is a loop.
+        std::os::unix::fs::symlink("..", dir.join("a/b/up")).unwrap();
+        let e = tree_files(&dir.join("a")).unwrap_err();
+        assert!(e.contains("a symbolic link loop"), "{e}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_are_read_to_their_end_within_the_limit() {
+        let dir = std::env::temp_dir().join(format!("simpipe-read-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        if !std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+            return; // no mkfifo on this host
+        }
+        for (len, max, ok) in [(8usize, 10u64, true), (20, 10, false)] {
+            let w = fifo.clone();
+            let writer = std::thread::spawn(move || {
+                use std::io::Write;
+                let _ =
+                    std::fs::OpenOptions::new().write(true).open(&w).and_then(|mut f| f.write_all(&vec![b'x'; len]));
+            });
+            let r = read_input(&fifo, max);
+            writer.join().unwrap();
+            if ok {
+                assert_eq!(r.unwrap().len(), len);
+            } else {
+                assert!(r.unwrap_err().to_string().contains("holds more data, more than the limit of 10 bytes"));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn verbatim_paths_lose_their_prefix_when_it_changes_nothing() {

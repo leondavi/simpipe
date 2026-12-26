@@ -449,7 +449,7 @@ impl Stepper<'_> {
                     sc.sgs.sort_by_key(|g| (sm.warps[g.slot as usize].age, g.slot));
                 }
             }
-            let pipes = (0..4)
+            let mut pipes: Vec<PipeSnapshot> = (0..4)
                 .map(|kind| PipeSnapshot {
                     name: PIPES[kind].to_string(),
                     units: sm.units[kind].len() as u32,
@@ -457,6 +457,15 @@ impl Stepper<'_> {
                     busy_cycles: sm.pipe_total[kind],
                 })
                 .collect();
+            // Custom units (`xop`), by their configured names.
+            pipes.extend(cfg.custom_units.iter().zip(&sm.cx.pipes).zip(&sm.units.custom).map(|((u, p), busy)| {
+                PipeSnapshot {
+                    name: u.name.clone(),
+                    units: busy.len() as u32,
+                    busy_now: busy.iter().filter(|&&b| t > 0 && b >= t).count() as u32,
+                    busy_cycles: p.total,
+                }
+            }));
             let c = &eng.ms.caches[sm.l1].stats;
             let l1 = CuL1 {
                 accesses: c.accesses,

@@ -38,20 +38,24 @@ fn write_stream(err: bool, args: std::fmt::Arguments) {
 }
 
 macro_rules! out {
-    ($($t:tt)*) => { write_stream(false, format_args!($($t)*)) };
+    ($($t:tt)*) => { $crate::write_stream(false, format_args!($($t)*)) };
 }
 macro_rules! outln {
     () => { out!("\n") };
-    ($($t:tt)*) => { write_stream(false, format_args!("{}\n", format_args!($($t)*))) };
+    ($($t:tt)*) => { $crate::write_stream(false, format_args!("{}\n", format_args!($($t)*))) };
 }
 macro_rules! err {
-    ($($t:tt)*) => { write_stream(true, format_args!($($t)*)) };
+    ($($t:tt)*) => { $crate::write_stream(true, format_args!($($t)*)) };
 }
 macro_rules! errln {
-    ($($t:tt)*) => { write_stream(true, format_args!("{}\n", format_args!($($t)*))) };
+    ($($t:tt)*) => { $crate::write_stream(true, format_args!("{}\n", format_args!($($t)*))) };
 }
 
+mod arch;
+mod delegate;
+mod interrupt;
 mod legacy;
+mod python;
 
 #[derive(Parser)]
 #[command(name = "simpipe", version = simpipe_core::meta::LONG_VERSION, about = "simpipe — fast, flexible CPU/GPU micro-architecture simulator", long_about = None)]
@@ -67,7 +71,8 @@ struct CfgArgs {
     #[arg(short, long)]
     preset: Option<String>,
     /// JSON/TOML configuration file overriding parts of a preset: the one it
-    /// names with `preset = ...`, else --preset, else the default.
+    /// names with `preset = ...`, else --preset, else the default. Also the
+    /// name of an architecture (`simpipe arch list`).
     #[arg(short, long)]
     config: Option<String>,
     /// Override a configuration value by dotted path, e.g. `ooo.rob_size=256`.
@@ -132,7 +137,7 @@ impl IoArgs {
             }
         }
         let stdin = match &self.stdin {
-            Some(p) => std::fs::read(p).map_err(|e| SimError::Load(format!("{p}: {e}")))?,
+            Some(p) => read_guest_input(std::path::Path::new(p))?,
             None => Vec::new(),
         };
         let split = |kv: &str, flag: &str| -> Result<(String, String), SimError> {
@@ -140,30 +145,33 @@ impl IoArgs {
                 .map(|(g, h)| (g.to_string(), h.to_string()))
                 .ok_or_else(|| SimError::Config(format!("--{flag} expects GUEST=HOST, got `{kv}`")))
         };
-        let read = |p: &std::path::Path| std::fs::read(p).map_err(|e| SimError::Load(format!("{}: {e}", p.display())));
         let mut files = Vec::new();
         for kv in &self.files {
             let (guest, host) = split(kv, "file")?;
-            files.push((guest, read(std::path::Path::new(&host))?));
+            files.push((guest, read_guest_input(std::path::Path::new(&host))?));
         }
         for kv in &self.mounts {
             let (guest, host) = split(kv, "mount")?;
-            let mut stack = vec![std::path::PathBuf::from(&host)];
-            while let Some(dir) = stack.pop() {
-                let rd = std::fs::read_dir(&dir).map_err(|e| SimError::Load(format!("{}: {e}", dir.display())))?;
-                for entry in rd {
-                    let path = entry.map_err(|e| SimError::Load(e.to_string()))?.path();
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else {
-                        let rel = path.strip_prefix(&host).unwrap().to_string_lossy().replace('\\', "/");
-                        files.push((format!("{}/{rel}", guest.trim_end_matches('/')), read(&path)?));
-                    }
-                }
+            for (rel, path) in mount_files(&host)? {
+                files.push((format!("{}/{rel}", guest.trim_end_matches('/')), read_guest_input(&path)?));
             }
         }
-        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin, files })
+        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin, files, units: Default::default() })
     }
+}
+
+/// A host file the guest reads (`--stdin`, `--file`, `--mount`): a regular
+/// file or a pipe, up to the program size limit.
+fn read_guest_input(p: &std::path::Path) -> Result<Vec<u8>, SimError> {
+    simpipe_core::hostpath::read_input(p, simpipe_core::hostpath::MAX_PROGRAM_BYTES)
+        .map_err(|e| SimError::Load(format!("{}: {e}", p.display())))
+}
+
+/// The files below the `--mount` directory `host` (see
+/// [`simpipe_core::hostpath::tree_files`]: a symbolic link loop is an error).
+pub(crate) fn mount_files(host: &str) -> Result<Vec<(String, std::path::PathBuf)>, SimError> {
+    simpipe_core::hostpath::tree_files(std::path::Path::new(host))
+        .map_err(|e| SimError::Load(format!("--mount {host}: {e}")))
 }
 
 /// Write the guest files a run created or changed under `dir` (`--out-dir`);
@@ -187,19 +195,29 @@ impl CfgArgs {
     /// The configuration, starting from preset `default` unless --preset or
     /// the --config file names another.
     fn build_over(&self, default: &str) -> Result<SimConfig, SimError> {
+        self.build_with(default, &[])
+    }
+
+    /// Like [`CfgArgs::build_over`], with `extra` overrides applied after
+    /// the --set ones (a sweep point's parameters). The two lists are
+    /// applied together, prefetcher kinds first (`SimConfig::set_all`).
+    fn build_with(&self, default: &str, extra: &[(String, String)]) -> Result<SimConfig, SimError> {
         let base = self.preset.as_deref().unwrap_or(default);
         if config::preset(base).is_none() {
             return Err(SimError::Config(format!("unknown preset `{base}` (see `simpipe presets`)")));
         }
         let mut c = match &self.config {
-            Some(path) => SimConfig::from_file_over(path, base)?,
+            Some(path) => arch::cpu_config(path, base)?,
             None => config::preset(base).unwrap(),
         };
+        let mut sets = Vec::with_capacity(self.set.len() + extra.len());
         for kv in &self.set {
             let (k, v) =
                 kv.split_once('=').ok_or_else(|| SimError::Config(format!("--set expects KEY=VALUE, got `{kv}`")))?;
-            c.set(k.trim(), v.trim())?;
+            sets.push((k.to_string(), v.to_string()));
         }
+        sets.extend(extra.iter().cloned());
+        c.set_all(&sets)?;
         if self.multithreaded {
             c.sim.multithreaded = true;
         }
@@ -286,6 +304,10 @@ enum Cmd {
         sample: Option<String>,
         #[command(flatten)]
         io: IoArgs,
+        /// Run the Python components of this architecture without asking
+        /// (Python mode must be on; see `simpipe python`).
+        #[arg(long)]
+        allow_python: bool,
         /// Program arguments.
         #[arg(last = true)]
         args: Vec<String>,
@@ -444,7 +466,8 @@ enum Cmd {
         #[arg(short, long)]
         preset: Option<String>,
         /// JSON/TOML GPU configuration file overriding parts of a preset: the
-        /// one it names with `preset = ...`, else --preset.
+        /// one it names with `preset = ...`, else --preset. Also the name of
+        /// a GPU architecture (`simpipe arch list --kind gpu`).
         #[arg(short, long, value_name = "FILE")]
         config: Option<String>,
         /// Override a GPU configuration value by dotted path, e.g. `num_sms=8`.
@@ -477,8 +500,9 @@ enum Cmd {
         /// Results do not depend on it.
         #[arg(short = 't', long)]
         threads: Option<u32>,
-        /// Execution model: simt, its or mimd (default: the preset's, simt).
-        /// `all` runs the kernel under each model and prints a comparison.
+        /// Execution model: simt, its or mimd (default: the preset's, simt;
+        /// with --plan, of every launch of the plan). `all` runs the kernel
+        /// under each model and prints a comparison.
         #[arg(short, long, value_name = "MODEL")]
         model: Option<String>,
         /// Time the host-device copies too: upload every buffer over the host
@@ -487,7 +511,7 @@ enum Cmd {
         copy_timing: bool,
         /// Run a launch plan (TOML: buffers, kernels, and upload / launch /
         /// download / record / wait commands on streams) instead of one kernel.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "buffers", "scalars", "model", "profile", "energy"])]
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "buffers", "scalars", "profile", "energy"])]
         plan: Option<String>,
         /// Print the kernel profile: operations by precision, bytes per
         /// memory level, the roofline, and the N instructions that took the
@@ -502,6 +526,10 @@ enum Cmd {
         /// grid larger than the device holds at once is rejected.
         #[arg(long, conflicts_with_all = ["plan", "copy_timing"])]
         cooperative: bool,
+        /// Run the Python components of this architecture without asking
+        /// (Python mode must be on; see `simpipe python`).
+        #[arg(long)]
+        allow_python: bool,
     },
     /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
     Opencl {
@@ -528,7 +556,8 @@ enum Cmd {
         #[arg(short = 'p', long = "preset", value_name = "PRESET", conflicts_with = "preset")]
         preset_opt: Option<String>,
         /// JSON/TOML configuration file to resolve (merged over its `preset`,
-        /// else the positional preset, else ooo-medium; with --gpu, edu-small).
+        /// else the positional preset, else ooo-medium; with --gpu, edu-small),
+        /// or the name of an architecture (`simpipe arch list`).
         #[arg(short, long)]
         config: Option<String>,
         /// Override a value by dotted path, e.g. `ooo.rob_size=256`.
@@ -545,6 +574,12 @@ enum Cmd {
         #[arg(long)]
         energy_table: bool,
     },
+    /// Architectures: list the built-in library and your own, show one,
+    /// install a file (so `-c NAME` finds it), draw a figure.
+    Arch {
+        #[command(subcommand)]
+        cmd: arch::ArchCmd,
+    },
     /// Print a shell completion script to standard output.
     ///
     /// For example `simpipe completions bash > ~/.local/share/bash-completion/completions/simpipe`,
@@ -557,6 +592,12 @@ enum Cmd {
         /// Shell to complete for.
         #[arg(value_enum)]
         shell: clap_complete::Shell,
+    },
+    /// Turn Python mode on or off: a private Python environment for
+    /// architectures with custom hardware components written in Python.
+    Python {
+        #[command(subcommand)]
+        cmd: python::PythonCmd,
     },
     /// Print the manual page (roff) to standard output.
     ///
@@ -812,70 +853,18 @@ fn completions(shell: clap_complete::Shell) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Keys of `v` (recursively) that `reference` does not have.
-fn unknown_keys(v: &serde_json::Value, reference: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
-    if let (Some(o), Some(r)) = (v.as_object(), reference.as_object()) {
-        // An empty object in the reference is a free-form map (for example
-        // `energy.overrides`); the configuration's own validation checks it.
-        if r.is_empty() {
-            return;
-        }
-        for (k, val) in o {
-            let path = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-            match r.get(k) {
-                Some(rv) => unknown_keys(val, rv, &path, out),
-                None => out.push(path),
-            }
-        }
-    }
-}
-
-/// Merge the JSON tree `src` into `dst`, object by object.
-fn merge_tree(dst: &mut serde_json::Value, src: &serde_json::Value) {
-    match (dst, src) {
-        (serde_json::Value::Object(d), serde_json::Value::Object(s)) => {
-            for (k, v) in s {
-                match d.get_mut(k) {
-                    Some(dv) if dv.is_object() && v.is_object() => merge_tree(dv, v),
-                    _ => {
-                        d.insert(k.clone(), v.clone());
-                    }
-                }
-            }
-        }
-        (d, s) => *d = s.clone(),
-    }
-}
-
-/// A GPU configuration: preset `preset`, or the one the `config` file names,
-/// with the file's values and then the `KEY=VALUE` overrides applied.
+/// A GPU configuration: preset `preset`, or the one the `config` file names
+/// (`GpuConfig::from_file_over`: `[arch]` metadata stripped, unknown keys
+/// rejected, custom-unit paths made absolute), with the file's values and
+/// then the `KEY=VALUE` overrides applied.
 fn gpu_config_from(preset: &str, config: Option<&str>, set: &[String]) -> Result<gpu::GpuConfig, SimError> {
+    if let Some(g) = arch::gpu_named(config, preset)? {
+        return apply_gpu_sets(g, set);
+    }
     let Some(path) = config else {
         return gpu_config(preset, set);
     };
-    let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
-    let file: serde_json::Value = if simpipe_core::hostpath::has_extension(path, "toml") {
-        toml::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
-    } else {
-        serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
-    };
-    if !file.is_object() {
-        return Err(SimError::Config(format!("{path}: expected a table of GPU configuration keys")));
-    }
-    let base = file.get("preset").and_then(|p| p.as_str()).unwrap_or(preset).to_string();
-    let gcfg = gpu::preset(&base).ok_or_else(|| SimError::Config(format!("{path}: unknown GPU preset `{base}`")))?;
-    let mut tree = serde_json::to_value(&gcfg).unwrap();
-    let mut file = file;
-    file.as_object_mut().unwrap().remove("preset");
-    let mut bad = Vec::new();
-    unknown_keys(&file, &tree, "", &mut bad);
-    if !bad.is_empty() {
-        return Err(SimError::Config(format!("{path}: unknown GPU config key(s): {}", bad.join(", "))));
-    }
-    merge_tree(&mut tree, &file);
-    let gcfg: gpu::GpuConfig =
-        serde_json::from_value(tree).map_err(|e| SimError::Config(format!("{path}: GPU configuration: {e}")))?;
-    apply_gpu_sets(gcfg, set)
+    apply_gpu_sets(gpu::GpuConfig::from_file_over(path, preset)?, set)
 }
 
 /// A GPU preset with `KEY=VALUE` overrides by dotted path.
@@ -886,24 +875,10 @@ fn gpu_config(preset: &str, set: &[String]) -> Result<gpu::GpuConfig, SimError> 
 
 /// `KEY=VALUE` overrides by dotted path over a GPU configuration.
 fn apply_gpu_sets(gcfg: gpu::GpuConfig, set: &[String]) -> Result<gpu::GpuConfig, SimError> {
-    if set.is_empty() {
-        return Ok(gcfg);
+    if let Some(kv) = set.iter().find(|kv| !kv.contains('=')) {
+        return Err(SimError::Config(format!("--set expects KEY=VALUE, got `{kv}`")));
     }
-    let mut v = serde_json::to_value(&gcfg).unwrap();
-    for kv in set {
-        let (k, val) =
-            kv.split_once('=').ok_or_else(|| SimError::Config(format!("--set expects KEY=VALUE, got `{kv}`")))?;
-        let (k, val) = (k.trim(), val.trim());
-        let parsed: serde_json::Value = serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
-        let mut node = &mut v;
-        for part in k.split('.') {
-            node = node.get_mut(part).ok_or_else(|| SimError::Config(format!("unknown GPU config key `{k}`")))?;
-        }
-        *node = parsed;
-        // `dram.preset=NAME` loads that DRAM technology.
-        simpipe_core::mem::dram_presets::after_set(&mut v, k)?;
-    }
-    serde_json::from_value(v).map_err(|e| SimError::Config(format!("GPU configuration: {e}")))
+    simpipe_core::hetero::apply_gpu_sets(gcfg, set)
 }
 
 /// Launch `k` (cooperatively with `cooperative`, see `--cooperative`).
@@ -932,20 +907,47 @@ fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
     Ok([v[0], *v.get(1).unwrap_or(&1), *v.get(2).unwrap_or(&1)])
 }
 
-/// Allocate and initialize `--buffer TYPE:COUNT:INIT` buffers; returns
-/// (type, address, count) of each.
-fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usize)>, SimError> {
-    let mut bufs = vec![];
-    let mut rng = 0x1234_5678u32;
+/// The type and initial values of each `--buffer TYPE:COUNT:INIT`. Every
+/// size is checked against the device's global memory before any buffer is
+/// built, so an impossible count fails at once instead of filling host
+/// memory.
+fn gpu_buffer_values(specs: &[String]) -> Result<Vec<(String, Vec<u32>)>, SimError> {
+    let mut counts = Vec::with_capacity(specs.len());
+    let mut used = 0u64;
     for b in specs {
         let parts: Vec<&str> = b.split(':').collect();
         if parts.len() != 3 {
             return Err(SimError::Config(format!("--buffer expects TYPE:COUNT:INIT, got `{b}`")));
         }
-        let n: usize =
+        let n: u64 =
             parts[1].parse().map_err(|_| SimError::Config(format!("bad buffer count `{}` in `{b}`", parts[1])))?;
-        let bytes = (n as u64).checked_mul(4).ok_or_else(|| SimError::Config(format!("buffer `{b}` is too large")))?;
-        let addr = dev.try_alloc(bytes)?;
+        let fits = n
+            .checked_mul(4)
+            .and_then(Gpu::alloc_footprint)
+            .and_then(|f| used.checked_add(f))
+            .filter(|&u| u <= gpu::GLOBAL_BYTES);
+        let Some(u) = fits else {
+            let bytes = n.checked_mul(4).map(|b| format!("{b} bytes")).unwrap_or_else(|| "too many bytes".into());
+            let others = if used > 0 { " with the buffers before it" } else { "" };
+            return Err(SimError::Config(format!(
+                "--buffer `{b}`: {n} elements ({bytes}) do not fit{others} in the device's {} MiB of global memory",
+                gpu::GLOBAL_BYTES >> 20
+            )));
+        };
+        used = u;
+        let bad_init = match (parts[0], parts[2]) {
+            (_, "iota" | "ones" | "rand" | "zero") => false,
+            ("f32", x) => x.parse::<f32>().is_err(),
+            (_, x) => x.parse::<i64>().is_err(),
+        };
+        if bad_init {
+            return Err(SimError::Config(format!("bad init `{}`", parts[2])));
+        }
+        counts.push((parts, n as usize));
+    }
+    let mut bufs = vec![];
+    let mut rng = 0x1234_5678u32;
+    for (parts, n) in counts {
         let mut vals = vec![0u32; n];
         for (i, v) in vals.iter_mut().enumerate() {
             rng ^= rng << 13;
@@ -963,8 +965,19 @@ fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usiz
                 (_, x) => x.parse::<i64>().map_err(|_| SimError::Config(format!("bad init `{x}`")))? as u32,
             };
         }
+        bufs.push((parts[0].to_string(), vals));
+    }
+    Ok(bufs)
+}
+
+/// Allocate and initialize `--buffer TYPE:COUNT:INIT` buffers; returns
+/// (type, address, count) of each.
+fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usize)>, SimError> {
+    let mut bufs = vec![];
+    for (ty, vals) in gpu_buffer_values(specs)? {
+        let addr = dev.try_alloc(4 * vals.len() as u64)?;
         dev.write_u32s(addr, &vals);
-        bufs.push((parts[0].to_string(), addr, n));
+        bufs.push((ty, addr, vals.len()));
     }
     Ok(bufs)
 }
@@ -1154,8 +1167,10 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             cores_report,
             sample,
             io,
+            allow_python,
             args,
         } => {
+            let restoring = restore.is_some();
             let program = restore.or(program).expect("clap requires a program or --restore");
             let to_stdout = one_stdout(&[("--json", &json), ("--kanata", &kanata)])?;
             if to_stdout && echo {
@@ -1165,6 +1180,29 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 ));
             }
             let mut c = cfg.build()?;
+            // Architectures with Python components run in the Python environment.
+            let py_units = delegate::cpu_python_units(&c)?;
+            if !py_units.is_empty() {
+                for (on, flag) in [
+                    (kanata.is_some(), "--kanata"),
+                    (cores_report, "--cores-report"),
+                    (profile.is_some(), "--profile"),
+                    (sample.is_some(), "--sample"),
+                    (restoring, "--restore"),
+                ] {
+                    if on {
+                        return Err(delegate::live_only(flag));
+                    }
+                }
+                delegate::gate(&py_units, arch::arch_file(cfg.config.as_deref()).as_deref(), allow_python)?;
+                c.sim.echo_stdout = false;
+                let mut argv = vec![file_name(&program)];
+                argv.extend(args);
+                return delegate::run_cpu(
+                    c,
+                    delegate::CpuRun { units: py_units, program: &program, argv, io: &io, json, echo, quiet, energy },
+                );
+            }
             PcProfile::sort_by(&mut [], &profile_sort).map_err(SimError::Config)?;
             if kanata.is_some() {
                 c.sim.pipeview_capacity = pipeview;
@@ -1482,10 +1520,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             errln!("simulating {} runs on {} threads", runs.len(), jobs.min(runs.len()));
             let results = simpipe_core::par::map_indexed(runs.len(), jobs, |r| {
                 let (pi, i) = runs[r];
-                let mut c = base.clone();
-                for (k, v) in &points[i] {
-                    c.set(k, v)?;
-                }
+                // The point's parameters and --set apply together, so a
+                // prefetcher kind among them comes first.
+                let mut c = if points[i].is_empty() { base.clone() } else { cfg.build_with("ooo-medium", &points[i])? };
                 // Parallel runs never echo program output: standard output
                 // carries the CSV or JSON results.
                 c.sim.echo_stdout = false;
@@ -1587,7 +1624,10 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             meta.name = file_name(&program);
             let plan = match (&simpoints, &weights, interval) {
                 (Some(sp), Some(w), Some(n)) => {
-                    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| SimError::Load(format!("{p}: {e}")));
+                    let read = |p: &str| {
+                        simpipe_core::hostpath::read_input_string(p, simpipe_core::hostpath::MAX_TEXT_BYTES)
+                            .map_err(|e| SimError::Load(format!("{p}: {e}")))
+                    };
                     let points = simpipe_core::simpoint::parse_simpoints(&read(sp)?, &read(w)?)?;
                     Some(simpipe_core::simpoint::SimpointPlan::new(&points, n, warmup)?)
                 }
@@ -1639,7 +1679,8 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Asm { file } => {
-            let src = std::fs::read_to_string(&file).map_err(|e| SimError::Load(format!("{file}: {e}")))?;
+            let src = simpipe_core::hostpath::read_input_string(&file, simpipe_core::hostpath::MAX_PROGRAM_BYTES)
+                .map_err(|e| SimError::Load(format!("{file}: {e}")))?;
             let p = simpipe_core::isa::riscv::asm::assemble(&src)?;
             for (addr, bytes, exec) in &p.sections {
                 outln!("section @ {addr:#x} ({} bytes{})", bytes.len(), if *exec { ", code" } else { "" });
@@ -1703,8 +1744,13 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             profile,
             energy,
             cooperative,
+            allow_python,
         } => {
             let to_err = is_stdout(&json);
+            let parse_model = |m: &str| -> Result<gpu::ExecModel, SimError> {
+                serde_json::from_value(serde_json::Value::String(m.into()))
+                    .map_err(|_| SimError::Config(format!("unknown execution model `{m}` (simt, its, mimd or all)")))
+            };
             if let Some(path) = plan {
                 let pf = gpu::plan::PlanFile::load(&path)?;
                 let name = preset.or(pf.preset.clone()).unwrap_or_else(|| "edu-small".into());
@@ -1712,6 +1758,17 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 let mut gcfg = gpu_config_from(&name, config.as_deref(), &all_set)?;
                 if let Some(n) = threads {
                     gcfg.host_threads = n;
+                }
+                match model.as_deref() {
+                    Some("all") => return Err(SimError::Config(
+                        "--model all compares one kernel; run a plan under one execution model (-m simt, its or mimd)"
+                            .into(),
+                    )),
+                    Some(m) => gcfg.exec_model = parse_model(m)?,
+                    None => {}
+                }
+                if !delegate::gpu_python_units(&gcfg).is_empty() {
+                    return Err(delegate::live_only("--plan"));
                 }
                 let mut dev = Gpu::new(gcfg)?;
                 let (r, bufs) = pf.run(&mut dev)?;
@@ -1740,10 +1797,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if listing {
                 say(to_err, &format!("{}\n", k.disasm()));
             }
-            let parse_model = |m: &str| -> Result<gpu::ExecModel, SimError> {
-                serde_json::from_value(serde_json::Value::String(m.into()))
-                    .map_err(|_| SimError::Config(format!("unknown execution model `{m}` (simt, its, mimd or all)")))
-            };
+            if model.as_deref() == Some("all") && !delegate::gpu_python_units(&gcfg).is_empty() {
+                return Err(delegate::live_only("--model all"));
+            }
             if model.as_deref() == Some("all") {
                 if profile.is_some() || energy || copy_timing {
                     return Err(SimError::Config(
@@ -1757,8 +1813,8 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     c.exec_model = m;
                     let mut dev = Gpu::new(c)?;
                     let bufs = gpu_buffers(&mut dev, &buffers)?;
-                    let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
-                    params.extend(parse_scalars(&scalars)?);
+                    let addrs: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
+                    let params = k.bind_args(&addrs, &parse_scalars(&scalars)?)?;
                     let st = gpu_launch(&mut dev, &k, &grid, &block, &params, cooperative)?;
                     let mem: Vec<Vec<u32>> = bufs.iter().map(|b| dev.read_u32s(b.1, b.2)).collect();
                     rows.push((st, mem));
@@ -1770,13 +1826,42 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 return Ok(ExitCode::SUCCESS);
             }
+            let py_units = delegate::gpu_python_units(&gcfg);
+            if !py_units.is_empty() {
+                for (on, flag) in [(model.as_deref() == Some("all"), "--model all"), (copy_timing, "--copy-timing")] {
+                    if on {
+                        return Err(delegate::live_only(flag));
+                    }
+                }
+            }
             if let Some(m) = &model {
                 gcfg.exec_model = parse_model(m)?;
             }
+            if !py_units.is_empty() {
+                delegate::gate(&py_units, arch::arch_file(config.as_deref()).as_deref(), allow_python)?;
+                return delegate::run_gpu(
+                    gcfg,
+                    delegate::GpuRun {
+                        units: py_units,
+                        kernel: &kernel,
+                        kernel_name,
+                        grid: parse_dims(&grid)?,
+                        block: parse_dims(&block)?,
+                        buffers: gpu_buffer_values(&buffers)?,
+                        scalars: parse_scalars(&scalars)?,
+                        args: k.bind(buffers.len(), scalars.len())?,
+                        show,
+                        json,
+                        profile,
+                        energy,
+                        cooperative,
+                    },
+                );
+            }
             let mut dev = Gpu::new(gcfg)?;
             let bufs = gpu_buffers(&mut dev, &buffers)?;
-            let mut params: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
-            params.extend(parse_scalars(&scalars)?);
+            let addrs: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
+            let params = k.bind_args(&addrs, &parse_scalars(&scalars)?)?;
             if copy_timing {
                 // Upload, launch and download on one stream; the device copy of
                 // each buffer starts zeroed and receives the host data.
@@ -1921,10 +2006,12 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Arch { cmd } => arch::run(cmd),
         Cmd::Completions { shell } => {
             out!("{}", completions(shell));
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Python { cmd } => python::run(cmd),
         Cmd::Manpage => {
             out!("{}", manpage()?);
             Ok(ExitCode::SUCCESS)
@@ -1963,18 +2050,6 @@ fn energy_table_text(t: &[simpipe_core::energy::Param]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn free_form_maps_accept_any_key() {
-        let reference = serde_json::json!({"energy": {"vdd": 0.8, "overrides": {}}});
-        let file = serde_json::json!({"energy": {"overrides": {"cu.alu_pj": 2.0}, "vdd": 0.9}});
-        let mut bad = Vec::new();
-        unknown_keys(&file, &reference, "", &mut bad);
-        assert!(bad.is_empty(), "{bad:?}");
-        let typo = serde_json::json!({"energy": {"vddd": 0.9}});
-        unknown_keys(&typo, &reference, "", &mut bad);
-        assert_eq!(bad, ["energy.vddd"]);
-    }
 
     #[test]
     fn model_table_picks_stall_categories_by_name() {

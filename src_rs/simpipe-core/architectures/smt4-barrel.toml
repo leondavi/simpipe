@@ -1,0 +1,20 @@
+# The original simpipe barrel processor with a real memory hierarchy: four
+# threads interleaved by the ICOUNT policy, full forwarding.
+#   simpipe run coremark -c smt4-barrel
+preset = "simpipe-mt"
+name = "smt4-barrel"
+
+[arch]
+name = "smt4-barrel"
+description = "Four-thread fine-grained multithreaded in-order barrel (ICOUNT) with caches"
+kind = "cpu"
+version = "1"
+tags = ["teaching", "multithreading"]
+
+[inorder]
+threads = 4
+thread_policy = "icount"
+forwarding = true
+
+[mem]
+perfect = false

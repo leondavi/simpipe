@@ -28,12 +28,14 @@ from __future__ import annotations
 import html
 import math
 import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
 from .config import Config
 from .stats import Record, table
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .arch._base import Arch
 
 #: Arguments of a scaling run: a list (``"{n}"`` in an item becomes the
 #: core count) or a function of the core count returning the list.
@@ -325,7 +327,7 @@ def _args_for(program: str, args: ArgsLike, n: int) -> List[str]:
 def sweep_cores(
     program: Any,
     cores: Sequence[int] = (1, 2, 4, 8),
-    config: Union[Config, str, Dict[str, Any], None] = "ooo-medium",
+    config: Union[Config, str, Dict[str, Any], "Arch", None] = "ooo-medium",
     args: ArgsLike = None,
     region: str = "auto",
     jobs: Optional[int] = None,
@@ -338,7 +340,8 @@ def sweep_cores(
     (normally one core: speedup t1 / tn, efficiency speedup / n).
 
     Each run sets ``cores`` and ``sim.multithreaded = true`` on ``config``
-    (a preset name, a :class:`~simpipe.config.Config` or a partial dict),
+    (a preset name, a :class:`~simpipe.config.Config`, a partial dict or a
+    :class:`simpipe.arch.CpuArch`),
     then applies ``params`` (``{"mem.noc.topology": "mesh"}``) and keyword
     ``overrides`` (``mem__noc__topology="mesh"``). ``args`` are the
     program's arguments after its name: by default the core count (the
@@ -354,6 +357,7 @@ def sweep_cores(
     >>> res = sweep_cores("par-matmul", [1, 2, 4], args=["{n}", "32"])  # doctest: +SKIP
     >>> [round(r.speedup, 2) for r in res]                               # doctest: +SKIP
     """
+    from ._pool import Runs, pool_map
     from .sim import Simulator, _cfg
 
     if region not in ("auto", "roi", "program"):
@@ -361,18 +365,20 @@ def sweep_cores(
     counts = [int(n) for n in cores]
     if not counts or min(counts) < 1:
         raise ValueError("cores must list positive core counts")
-    base = _cfg(config, overrides)
-    for k, v in (params or {}).items():
-        base.set(k, v)
+    if hasattr(config, "_full_tree"):  # a simpipe.arch architecture
+        config = config.to_config()  # type: ignore[union-attr]
+    base = _cfg(config, {**overrides, **{k.replace(".", "__"): v for k, v in (params or {}).items()}})
     kind = getattr(program, "kind", None)
     name = str(kind.get("path", "program")) if isinstance(kind, dict) else str(program) if isinstance(program, (str, Path)) else "program"
+
+    runs = Runs()
 
     def one(n: int) -> Dict[str, Any]:
         cfg = base.copy()
         cfg.set("cores", n)
         cfg.set("sim.multithreaded", True)
         sim = Simulator(program, cfg, _args_for(name, args, n))
-        st = sim.run()
+        st = runs.run(sim)
         coh = st.get("coherence") or {}
         noc = st.get("noc") or {}
         roi = st.get("roi")
@@ -398,8 +404,7 @@ def sweep_cores(
     if workers <= 1:
         rows = [one(n) for n in counts]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            rows = list(ex.map(one, counts))
+        rows = pool_map(one, counts, workers, runs)
     use_roi = region == "roi" or (region == "auto" and all(r["roi_cycles"] for r in rows))
     if region == "roi" and not all(r["roi_cycles"] for r in rows):
         raise ValueError("region='roi': a run has no region of interest (the program needs simpipe_roi markers)")

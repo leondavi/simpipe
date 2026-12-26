@@ -13,6 +13,7 @@
 //! * [`sim`] ties everything together behind a small facade used by the CLI,
 //!   the Python bindings and the GUI.
 
+pub mod archlib;
 pub mod bbv;
 pub mod bpred;
 pub mod checkpoint;
@@ -21,6 +22,8 @@ pub mod cores;
 pub mod cpu;
 pub mod energy;
 pub mod examples;
+pub mod ext;
+pub mod figure;
 pub mod gpu;
 pub mod guest_time;
 pub mod guestfs;
@@ -34,6 +37,7 @@ pub mod meta;
 pub mod multicore;
 pub mod par;
 pub mod pipeview;
+pub mod pymode;
 pub mod sim;
 pub mod simpoint;
 pub mod stats;

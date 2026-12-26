@@ -251,9 +251,7 @@ fn bpred_kbits(cfg: &SimConfig) -> f64 {
     let b = &cfg.bpred;
     let pht = (1u64 << b.table_bits.min(30)) as f64 * 2.0;
     let dir = match b.kind {
-        DirKind::Tage => {
-            pht + b.tage_tables as f64 * (1u64 << b.tage_table_bits.min(30)) as f64 * (b.tage_tag_bits as f64 + 5.0)
-        }
+        DirKind::Tage => crate::bpred::tage::storage_bits(b) as f64,
         DirKind::Tournament => 3.0 * pht,
         DirKind::Bimodal | DirKind::Gshare => pht,
         _ => 0.0,
@@ -309,6 +307,8 @@ fn op_pj(c: OpClass, vec_bits: u32) -> f64 {
         VecDiv => 40.0 * beat,
         VecPerm => 5.0 * beat,
         Prefetch => 1.5,
+        // A custom unit's call (`custom.units[i].energy_pj`, 0 = this).
+        Custom0 | Custom1 | Custom2 | Custom3 => 50.0,
     }
 }
 
@@ -363,12 +363,16 @@ pub fn cpu_params(cfg: &SimConfig) -> Vec<Param> {
         "branch predictor and BTB lookup (one per fetch cycle)",
     );
     for c in OpClass::ALL {
-        t.add(
-            format!("op.{}_pj", c.name()),
-            op_pj(c, cfg.vector.datapath_bits),
-            "pJ",
-            format!("functional unit, one {} operation", c.name()),
-        );
+        // A custom class costs its unit's `energy_pj` (0: the default).
+        let unit = cfg.custom.units.iter().find(|u| c.is_custom() && OpClass::custom(u.slot) == c);
+        let (pj, about) = match unit {
+            Some(u) => (
+                if u.energy_pj > 0.0 { u.energy_pj } else { op_pj(c, cfg.vector.datapath_bits) },
+                format!("custom unit {}, one call (custom.units energy_pj)", u.name),
+            ),
+            None => (op_pj(c, cfg.vector.datapath_bits), format!("functional unit, one {} operation", c.name())),
+        };
+        t.add(format!("op.{}_pj", c.name()), pj, "pJ", about);
     }
     // Clock tree and pipeline latches, per cycle; core leakage. Both grow
     // with the core's size.
@@ -412,7 +416,7 @@ pub fn gpu_params(cfg: &GpuConfig) -> Vec<Param> {
     );
     let lm = cfg.shared_mem_per_sm.max(1) as f64 / 49152.0;
     let banks = cfg.shared_banks.max(1) as f64 / 32.0;
-    t.add("cu.local_pj", 25.0 * grow(lm) * grow(banks), "pJ", "local-memory access, per bank-conflict-free wavefront");
+    t.add("cu.local_pj", 25.0 * grow(lm) * grow(banks), "pJ", "local-memory access, per round of bank accesses");
     t.add("cu.clock_pj", 30.0 * grow(sg), "pJ", "clock tree and latches, per CU cycle");
     t.add("cu.static_mw", 25.0 + 10.0 * rf + 5.0 * lm, "mW", "CU leakage (shared among its pipelines), per CU");
     cache_params(&mut t, "l1", &cfg.l1);
@@ -430,7 +434,8 @@ pub fn gpu_params(cfg: &GpuConfig) -> Vec<Param> {
 
 /// Parse a table file: a flat TOML or JSON table of name = number.
 pub fn load_table(path: &str) -> Result<BTreeMap<String, f64>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("energy table {path}: {e}"))?;
+    let text = crate::hostpath::read_input_string(path, crate::hostpath::MAX_TEXT_BYTES)
+        .map_err(|e| format!("energy table {path}: {e}"))?;
     let v: serde_json::Value = if crate::hostpath::has_extension(path, "json") {
         serde_json::from_str(&text).map_err(|e| format!("energy table {path}: {e}"))?
     } else {
@@ -620,9 +625,18 @@ pub fn cpu_report(cfg: &SimConfig, st: &SimStats) -> EnergyReport {
     let seconds = st.cycles as f64 / (cfg.freq_ghz.max(1e-6) * 1e9);
     let mut s = Sum { p: &p, dyn_k, stat_k, seconds, parts: Vec::new() };
     let ooo = cfg.model == CoreModel::Ooo;
-    let fus = if ooo { &cfg.ooo.fus } else { &cfg.inorder.fus };
+    let base = if ooo { &cfg.ooo.fus } else { &cfg.inorder.fus };
+    // The pools the core simulates: custom units add one each.
+    let with_custom: Vec<crate::config::FuPool>;
+    let fus: &[crate::config::FuPool] = if cfg.custom.units.is_empty() {
+        base
+    } else {
+        with_custom = base.iter().cloned().chain(crate::ext::custom_pools(cfg)).collect();
+        &with_custom
+    };
     let pool_of = |c: OpClass| fus.iter().find(|p| p.ops.iter().any(|o| o.class == c)).map(|p| p.name.as_str());
     let multi = st.cores.len() > 1;
+    let has_bpred = ooo || cfg.inorder.branch_prediction;
     for c in &st.cores {
         let sfx = if multi { format!(".{}", c.core) } else { String::new() };
         let n = |base: &str| format!("{base}{sfx}");
@@ -641,7 +655,10 @@ pub fn cpu_report(cfg: &SimConfig, st: &SimStats) -> EnergyReport {
         s.events(&n("regfile"), 2.0 * a.issued as f64, "regfile_read_pj");
         s.events(&n("regfile"), a.issued as f64, "regfile_write_pj");
         s.events(&n("commit"), c.uops as f64, "commit_pj");
-        s.events(&n("bpred"), fetch_cycles as f64, "bpred_pj");
+        // An in-order core without branch prediction has no predictor.
+        if has_bpred {
+            s.events(&n("bpred"), fetch_cycles as f64, "bpred_pj");
+        }
         // Functional units: committed operations by class, plus the
         // micro-ops that executed but did not commit (wrong-path ones, and
         // correct-path ones squashed after they issued) at the cost of a
@@ -655,7 +672,9 @@ pub fn cpu_report(cfg: &SimConfig, st: &SimStats) -> EnergyReport {
                 s.events(&n(&format!("fu.{pool}")), k as f64, &format!("op.{}_pj", cls.name()));
             }
         }
-        let squashed = a.issued.saturating_sub(c.uops);
+        // (Committed no-ops issue nowhere, so `issued - uops` would hide one
+        // squashed micro-op per committed no-op.)
+        let squashed = if ooo { a.squashed_issued } else { a.issued.saturating_sub(c.uops) };
         if squashed > 0 {
             let pool = pool_of(OpClass::IntAlu).unwrap_or("other");
             s.events(&n(&format!("fu.{pool}")), squashed as f64, "op.int_alu_pj");
@@ -666,6 +685,9 @@ pub fn cpu_report(cfg: &SimConfig, st: &SimStats) -> EnergyReport {
         let core_mw = s.v("core.static_mw");
         let parts = if ooo { OOO_PARTS } else { INORDER_PARTS };
         for (name, w) in parts {
+            if *name == "bpred" && !has_bpred {
+                continue;
+            }
             if *name == "fu" {
                 let units: u32 = fus.iter().map(|p| p.count).sum();
                 for pool in fus {
@@ -716,7 +738,9 @@ pub fn gpu_report(cfg: &GpuConfig, st: &LaunchStats) -> EnergyReport {
     s.events("cu.matrix", st.flops.matrix_fp16 as f64 / 2.0, "cu.matrix_fp16_pj");
     s.events("cu.matrix", st.flops.matrix_int8 as f64 / 2.0, "cu.matrix_int8_pj");
     s.events("cu.regfile", st.thread_insts as f64, "cu.regfile_pj");
-    s.events("cu.local", (st.shared_insts + st.shared_bank_conflicts) as f64, "cu.local_pj");
+    // One event per round of bank accesses: a vector access of n words per
+    // lane takes n even without conflicts.
+    s.events("cu.local", st.local_bank_rounds as f64, "cu.local_pj");
     let cus = cfg.num_sms as f64;
     s.events("cu.clock", st.cycles as f64 * cus, "cu.clock_pj");
     let cu_mw = s.v("cu.static_mw") * cus;
@@ -801,21 +825,27 @@ mod tests {
 
     /// Functional-unit energy is charged for executed micro-ops only:
     /// squashed micro-ops that never issued cost none, those that issued
-    /// (wrong-path or squashed correct-path) cost a simple integer op each.
+    /// (wrong-path or squashed correct-path, `squashed_issued`) cost a
+    /// simple integer op each, whatever `issued - uops` says (committed
+    /// no-ops never issue).
     #[test]
     fn only_executed_micro_ops_cost_functional_unit_energy() {
         let cfg = no_refresh();
-        let fu = |issued: u64, squashed: u64| {
+        let fu = |issued: u64, squashed_issued: u64, squashed: u64| {
             let mut st = stats(&cfg, 1, 1000);
             st.cores[0].activity.issued = issued;
+            st.cores[0].activity.squashed_issued = squashed_issued;
             st.cores[0].squashed_uops = squashed;
             cpu_report(&cfg, &st).components.iter().find(|c| c.name == "fu.alu").unwrap().dynamic_j
         };
         // 370 committed micro-ops: 0 or 10 squashed ones that never issued
         // cost the same; 10 issued but not committed cost 10 integer ops.
-        assert_eq!(fu(370, 0), fu(370, 10));
+        assert_eq!(fu(370, 0, 0), fu(370, 0, 10));
         let one = cpu_table(&cfg).iter().find(|p| p.name == "op.int_alu_pj").unwrap().value * 1e-12;
-        assert!((fu(380, 10) - fu(370, 10) - 10.0 * one).abs() < 1e-20);
+        assert!((fu(380, 10, 10) - fu(370, 0, 10) - 10.0 * one).abs() < 1e-20);
+        // With 10 committed no-ops, `issued` equals the committed micro-ops
+        // although 10 squashed ones issued: they are charged all the same.
+        assert!((fu(370, 10, 10) - fu(370, 0, 10) - 10.0 * one).abs() < 1e-20);
     }
 
     #[test]

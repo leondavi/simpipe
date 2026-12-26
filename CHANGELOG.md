@@ -1,5 +1,411 @@
 # Changelog
 
+## v0.1.7 (2026-12-26)
+
+This release lets you design your own CPUs and GPUs in Python and put
+hardware of your own inside them. Architectures are typed Python objects
+that save to ordinary configuration files, run from Python, the command
+line and the desktop app, and draw their own figures. Custom units, written
+in Rust or in Python with NumPy (and optionally PyTorch), are reached by new
+CPU and GPU instructions. Python stays optional: the command line and the
+app run Python components only after you turn Python mode on. The release
+also bundles 22 new benchmarks, six notebooks and four guide chapters, and
+makes several timing models stricter (see "Results that change").
+
+### New
+- **Custom architectures in Python (`simpipe.arch`).** Typed, frozen classes
+  for CPUs (`CpuArch`, `OooCore`, `InOrderCore`, `FuPool`,
+  `BranchPredictor`, `Cache`, `Prefetcher`, `Memory`, `Dram`, `Coherence`,
+  `Noc`, `Vector`, `Energy`) and GPUs (`GpuArch`, `Pipe`, `MatrixUnit`,
+  `Xbar`, `HostLink`, `Barrier`, `Its`, `Mimd`), whose fields are the
+  engine's configuration keys under vendor-neutral names (`cus`, `sg_size`,
+  `local_mem_per_cu`, ...). Units in strings (`"512KiB"`, `"2GHz"`),
+  validation that names the field, `evolve()`, `diff()`, `validate()`, TOML
+  and JSON round trips that `simpipe -c` reads, `run()`, `sweep()` over
+  field paths, `simulator()`, `device()`, `figure()`, `install()` and a
+  summary card in notebooks. `simpipe.sweep`, `compare` and `sweep_cores`
+  take architectures too.
+- **An architecture library and `simpipe arch`.** Eleven ready-made
+  architectures (`teaching-5stage`, `edge-dual`, `smt4-barrel`,
+  `mobile-octa`, `server-16c-mesh`, `mac-soc`, `mac-soc-py`,
+  `edu-matrix-gpu`, `wide-cu-gpu`, `tile-mma-gpu`, `tile-mma-gpu-py`) and a
+  folder of your own (`<simpipe home>/architectures`, plus
+  `$SIMPIPE_ARCH_PATH`) shared by the command line, Python and the desktop
+  app's machine picker. `simpipe arch list | show | install | path |
+  figure`, and `-c NAME` takes an architecture name in `run`, `exec`,
+  `sweep`, `config` and `gpu`. Architecture files are configuration files
+  with an `[arch]` table (name, description, kind, author, version, tags).
+- **Custom hardware units.** CPU `custom.units`: up to four units per core,
+  reached by the RISC-V custom-0 instruction `cx` (`cx.SLOT.FUNC`,
+  `cx.setarg`, `cx.fence`, `.insn r CUSTOM_0`) or, on x86-64, the
+  `SIMPIPE_CX` system call (with a C header). GPU `custom_units`, reached by
+  the SIMT instruction `xop.<name>[.<func>]` on register fragments. Units
+  have static or per-call timing and a functional-unit pool of their own;
+  their memory traffic goes through the L1D by default (`mem = "cached"`).
+  Rust built-ins `builtin:mac_array`, `builtin:dot`, `builtin:tile_mma` and
+  `builtin:sg_dot`; statistics in `stats.custom_units`, a "custom units"
+  report table and `op.customN_pj` energy parameters. Examples in
+  `examples/accel`.
+- **Hardware components written in Python (`simpipe.hw`).** `Accelerator`
+  (CPU `cx`) and `GpuUnit` (GPU `xop`) base classes, typed `Port`s gathered
+  into persistent NumPy buffers, queued (batched) operations, and stability
+  checks (exceptions, return types and shapes, escaped references, slow
+  calls, memory growth, non-finite outputs, determinism re-runs) that warn
+  with `PythonComponentWarning` and `PythonComponentPerformanceWarning`.
+  Examples `MacArray`, `DotUnit`, `TileMma` and `SgDot`; optional PyTorch
+  with deterministic settings. In Python they are off by default
+  (`python_components=True`, `hw.enable()` or `with hw.enabled()`). New
+  extras `simpipe[components]` (NumPy) and `simpipe[torch]`; the base
+  package gains no dependency.
+- **Python mode, on demand only.** `simpipe python enable | status |
+  disable` installs a private, versioned Python environment from the
+  release's wheels, only when asked and after consent; the desktop app does
+  the same from Settings > Python components, with a warning about the
+  slower simulation. `simpipe run`, `simpipe gpu` and the app then run
+  architectures with Python components there. Python code from an
+  architecture file runs only when it is trusted: `--allow-python`, an
+  installed architecture, or the app's confirmation. The install scripts set
+  it up only with `install.sh --with-python [--torch]` or `install.ps1
+  -WithPython [-Torch]`; default installs, the Windows setup program and the
+  packages are unchanged, and a failed Python setup never fails the base
+  install. Without Python mode, an architecture that needs it is refused
+  with a message that says how to turn it on.
+- **Architecture figures.** An SVG drawn from a configuration's
+  connectivity and compute amounts (deterministic, light and dark, chip or
+  core detail), from `arch.figure()`, `Config.figure()`, `simpipe arch
+  figure` and the app's Export figure. Custom and Python units are drawn
+  and badged.
+- **22 new benchmarks.** Eleven CPU programs for both ISAs: six from the
+  Computer Language Benchmarks Game (`bg-nbody`, `bg-spectralnorm`,
+  `bg-fannkuch`, `bg-binarytrees`, `bg-fasta`, and the multithreaded
+  `bg-mandelbrot`) and five MachSuite kernels (`mach-nw`, `mach-kmp`,
+  `mach-viterbi`, `mach-radix`, `mach-knn`). Each takes `small` or
+  `medium`, checks its own result and marks its kernel as the region of
+  interest. Eleven GPU kernels: Rodinia (hotspot, bfs, pathfinder, lud),
+  SHOC (reduction, scan, md), Parboil (spmv, tpacf, mri_q) and the Khronos
+  OpenCL SDK (convolution), with SIMT translations, launch plans
+  (`examples/gpu/plans/tp-*.toml`) and result checks. Every suite keeps its
+  license and origin (`examples/third_party`, `examples/gpu/thirdparty`).
+- **`simpipe gpu --plan -m simt|its|mimd`** runs every launch of a plan
+  under the given execution model.
+- **Desktop app.**
+  - An import wizard for every program kind (ELF, assembly, x86-64
+    objects, gem5 traces, checkpoints, OpenCL C, SPIR-V, launch plans),
+    with standard input, environment, files and a dry run.
+  - Your programs: imported programs saved with a description and their
+    settings, opened again in one click.
+  - Hover cards for every program (what it stresses, size, inputs,
+    origin), and a PROGRAM menu and Home tab that list the current mode's
+    programs.
+  - A GPU transport laid out like the CPU's (Launch, Step with a cycles
+    menu, a speed picker, Reset), and an IPC per CU card scaled to each
+    CU's peak, with mean, min, max and imbalance.
+  - Settings, with Python components; a machine picker with the library
+    and your architectures; Import architecture file; Export figure.
+  - A reorganised configuration panel (cards, units, only the parameters
+    in use, L2/L3 switches, a pinned search), validated configuration load
+    and save (TOML or JSON, also for the GPU), statistics bars that keep
+    still, and an Architecture tab that draws rings and meshes as placed,
+    with every link's traffic.
+- **Notebooks and guide.** Six notebooks in `docs/notebooks` (custom CPU
+  architectures, multicore memory hierarchies, a custom GPU, a NumPy MAC
+  accelerator, a GPU matrix unit in Python, PyTorch components), stored
+  with outputs and run in CI. New guide chapters: Custom architectures in
+  Python, Python hardware components, Python mode, Architecture figures.
+- **Website:** a 90-second intro film, a 0.1.7 section with architecture
+  figures, and a gallery of the current app.
+
+### Results that change
+Results differ from v0.1.6 where these models changed:
+- **Exact MSHR cap.** A miss simulated after misses booked ahead of its
+  cycle could overlap those bookings (up to 1.56 x `mshrs` live on x86
+  streaming with `ooo-large`). It now waits for a stretch with a free MSHR
+  as long as its latency, so `mshr_peak_live <= mshrs` everywhere and
+  `mshr_overruns` is always 0. Only runs whose MSHRs were oversubscribed
+  change, such as x86 streaming on `ooo-large` (about 2% more cycles) and
+  large GPU grids. GPU LD/ST units wait for the L1's own MSHRs, so
+  `l1.mshrs` holds whatever the number of units.
+- **DRAM write backpressure.** Write-backs wait for room in the channel's
+  write queue (`write_queue`), and the miss or store that caused a
+  write-back completes no earlier than its acceptance. Store streams with
+  write-validate or no-write-allocate caches ran at 4 cycles per line on an
+  8 B/cycle bus; they now take more than 7.5.
+- **TAGE.** Tags widen with the history length (`bpred.tage_tag_spread`,
+  new), the index hashes the path history, histories fold by polynomial
+  division, and `bpred.tage_max_history` defaults to 256 (was 200). Branch
+  MPKI over the bundled programs on `ooo-medium` drops from 2.67 to 2.52.
+- **Fetch buffer.** It never holds more than `ooo.fetch_buffer` micro-ops,
+  so front-end-bound runs and `activity.fetch_queue_occ` change.
+- **ITS.** A spin that also counts its attempts is detected as a spin, and
+  loops whose exit does not depend on memory reconverge exactly as under
+  SIMT (new `its.drift_backedges`, default 64, bounds the others).
+- **Host link in GB/s.** `host_link.bandwidth_gbs` (default 15.96)
+  replaces `host_link.bytes_per_cycle`, so a copy takes the same time at
+  any GPU clock. Presets keep their timing at 1.4 GHz; files that give
+  `bytes_per_cycle` are converted at their clock.
+- **saxpy takes its buffers first.** `opencl/saxpy.cl` and `saxpy.simt`
+  bind `--buffer` and `--scalar` by kind, like every other example; a plan
+  that passes saxpy's arguments in the v0.1.6 order (`n, a, x, y`) fails
+  with "parameter 0 is a buffer, got the scalar ..." instead of faulting.
+- **Prefetcher kind first.** In a list of overrides, the ones that set a
+  prefetcher's `kind` apply first, so a sweep that set a parameter before
+  the kind now gets that parameter on the new kind.
+- Smaller changes: `builtin:mac_array` and `builtin:dot` are busy for their
+  passes, a non-pipelined custom unit is occupied while it waits for
+  inputs, and `builtin:tile_mma` with `macs_per_cycle` is timed like
+  `tmac`; the GPU roofline fp32 peak is bounded by what the schedulers
+  issue; local-memory energy charges every bank round (new
+  `local_bank_rounds`); squashed micro-ops that issued cost functional-unit
+  energy (new `activity.squashed_issued`); SMT dispatch-stall counters
+  count each cause once per cycle; sampled runs keep their DRAM rows open
+  at the right cycle; in-order cores without prediction count returns and
+  indirect jumps in their categories; plan kernels report their own MSHR
+  peaks.
+
+### CPU model
+- **TAGE learns every loop trip count and period up to 128.** The default
+  predictor (`ooo-medium`, also the TAGE inside `tage_sc_l`) folded every
+  table's history to the same widths, so histories of a loop at different
+  iterations often shared index and tag in every table: inner loops of 44
+  or 49 iterations, and branches repeating every 25, 30, 40, 45 or 95
+  iterations, mispredicted once per period for ever. Now:
+  - tags widen with the history length (`bpred.tage_tag_bits` is the mean
+    width, new `bpred.tage_tag_spread` sets the range: 7 to 13 bits by
+    default, the same 15.1 KiB as before);
+  - the index hashes the path history;
+  - histories are compressed by polynomial division instead of XOR folding;
+  - no allocation when a newly allocated provider was right and the
+    alternate prediction missed; when two tables have a free entry the
+    longer one is taken a third of the time, and a free entry is no longer
+    skipped;
+  - `bpred.tage_max_history` defaults to 256 (was 200).
+  Branch MPKI over the bundled programs on `ooo-medium` drops from 2.67 to
+  2.52 on average.
+- The fetch buffer never holds more than `ooo.fetch_buffer` micro-ops:
+  fetch stops when the buffer and the front-end latches are full, and
+  `activity.fetch_queue_occ` (and its energy and heat map) counts at most
+  the buffer's capacity. With `ooo.frontend_latency = 0` fetch no longer
+  overfills the buffer within a cycle.
+- With simultaneous threads, the core's dispatch-stall counters count each
+  cause once per cycle, as documented, instead of once per stalled thread
+  (`int_regs_full` could exceed the run's cycles); per-thread counters are
+  unchanged. Overlapping I-cache stalls of several threads count once.
+- Per-unit busy statistics (`fu_unit_busy`, `fu_unit_ahead`) of a custom
+  unit with dynamic timing go to the unit the operation took; another unit
+  of the pool busy until the same cycle could be charged instead. Timing is
+  unchanged.
+- Custom units: a non-pipelined unit stays occupied while an operation
+  waits for its inputs; `builtin:mac_array` and `builtin:dot` are busy for
+  their passes (`ceil(m*n*k/macs_per_cycle)`, `ceil(len/lanes)`), so
+  pipelined units no longer exceed their declared rate (the Python
+  `MacArray` and `DotUnit` examples match).
+- Functional-unit energy of squashed work counts the micro-ops that issued
+  and were then squashed (new `activity.squashed_issued`); committed no-ops
+  used to hide as many of them.
+- In-order cores without branch prediction count returns and indirect
+  jumps in their mispredict categories.
+- Docs: macro-fusion saves a rename slot and a commit slot only (the branch
+  keeps its own ROB entry, issue-queue entry and issue slot); a custom
+  unit's `cached` memory traffic bypasses the load and store queues, so its
+  timing is optimistic around overlapping loads and stores.
+
+### GPU model
+- **ITS spin detection:** the no-progress test of a spinning loop now
+  compares only what can end the loop: the predicates of its branches and
+  exits, the registers they are computed from within the loop, and the
+  results of its memory reads and atomics. A spin lock that also counts its
+  attempts is therefore still a spin and hands the lock over within
+  `its.yield_backedges` iterations (four WGs on edu-tiny took over 10M
+  cycles, now 0.98M, as without the count).
+- **ITS loops whose exit does not depend on memory never yield.** A loop
+  over a counter whose body loads data has its trip count set when it
+  starts, so it cannot wait for other lanes: its lanes now reconverge at its
+  exit exactly as under SIMT however far apart they leave. Before, once one
+  lane ran 64 iterations past the last lane that left, the waiting lanes
+  were released and the code after the loop ran twice (one lane looping 65
+  times: 1,009 SG instructions and 27% more cycles than SIMT's 705). Loops
+  whose exit depends on memory keep the bound for a changing watched state
+  (a poll with a timeout counter, a walk down a list), now set by the new
+  `its.drift_backedges` (default 64; it was 32 x `its.yield_backedges`).
+  No bundled kernel or plan changes cycles.
+- **`builtin:tile_mma` timing:** with `macs_per_cycle`, D is ready `latency`
+  cycles after the unit's busy time, as for `tmac` (it was ready
+  `max(latency, busy)` cycles after issue, so a dependent chain ran twice as
+  fast as with `tmac`). The guide's example unit now has edu-small's matrix
+  unit count and rate (`units = 2`, `macs_per_cycle = 128`) and takes
+  exactly `tmac`'s cycles.
+- **OpenCL parameters bind by kind:** `simpipe gpu` (with or without
+  Python units) and the app bind `--buffer` and `--scalar` values to the
+  kernel's `__global` pointer and scalar parameters, whatever order the
+  kernel declares them in, so `opencl/saxpy.cl` (`int n, float a, x, y`) runs with
+  its buffers first like every other example. Translated kernels carry a
+  `.params buffer, scalar, ...` directive, which SIMT kernels may use too.
+  In Python, `Kernel.param_kinds` lists the kinds, `Kernel.bind(buffers,
+  scalars)` builds the argument list, and `launch` rejects a buffer passed to
+  a scalar parameter (or the reverse) and a wrong argument count. Launch
+  plans (`simpipe gpu --plan`) check their `args` the same way. `saxpy.simt`
+  and the translated third-party kernels declare their kinds, so a plan that
+  passes saxpy's arguments in the v0.1.6 order (`n, a, x, y`) fails with
+  "parameter 0 is a buffer, got the scalar ..." instead of an out-of-bounds
+  fault. A kernel may give `.params` a count or the kinds, not both.
+- **Host link in GB/s:** `host_link.bandwidth_gbs` (default 15.96 GB/s)
+  replaces `host_link.bytes_per_cycle` and is converted at `clock_ghz`, so a
+  transfer takes the same time at any GPU clock (the presets keep their
+  timing at 1.4 GHz). Files that give `bytes_per_cycle` are converted at
+  their clock.
+- **Roofline fp32 peak** is bounded by what the schedulers issue
+  (`schedulers_per_sm x issue_width x warp_size` lanes per CU and cycle);
+  with one scheduler and four ALUs edu-small's peak was 512 op/cycle where
+  256 is reachable. The architecture figure's lane operations follow.
+- **Local-memory energy** charges every round of bank accesses: a
+  `ld.shared.v4` costs four bank accesses, not one. New statistic
+  `local_bank_rounds`.
+- **GPU LD/ST units wait for the L1's own MSHRs.** The per-CU miss queue
+  dropped entries by each instruction's own send cycle, so with several
+  LD/ST units the cap depended on the unit count. A load that misses now
+  holds its LD/ST unit for the L1's MSHR wait, so `l1.mshrs` holds whatever
+  the number of units.
+- Plan and heterogeneous runs report each kernel's own MSHR peaks (the
+  second of two identical kernels reported 0) and the DRAM's booked-ahead
+  level at the kernel's end.
+- Under MIMD the occupancy limiter and the "does not fit" error say
+  `thread contexts` instead of `SGs`.
+
+### Memory system
+- **The MSHR cap is exact.** A miss is not always simulated in time order:
+  one requested early but simulated after misses booked ahead of its cycle
+  could find its MSHR free and overlap those bookings. Once its latency is
+  known, the entry now moves to the earliest cycle from which a stretch with
+  a free MSHR is as long as that latency, and its data arrives as much
+  later; entries are freed only up to the memory floor, so the statistics
+  see every live entry. `mshr_peak_live` is at most `mshrs` and
+  `mshr_overruns` is always 0. The check costs nothing unless every MSHR is
+  held.
+- **DRAM write backpressure.** `Dram::write` booked every posted write
+  with no limit, so the miss that evicted a dirty line never waited for it.
+  A write is now accepted at once while fewer than `write_queue` writes of
+  its channel are pending, else when the earliest of them has crossed the
+  bus; the cycle travels back through the write-back chain, and the fill,
+  MSHR or store that caused the write-back completes no earlier.
+- **A prefetcher's kind in a list of overrides applies first.** A kind
+  change resets that prefetcher to the new kind's defaults, so `-s
+  mem.l1d.prefetcher.degree=8 --param mem.l1d.prefetcher.kind=next_line,stride`
+  ran the next-line points at degree 1 without a word. In a list of
+  overrides (`run -s`; a sweep point's `-s` and `--param` values, applied
+  together; `simpipe arch figure -s`; the app's overrides; Python's
+  `Config.update`, keyword overrides and sweep points) the overrides that
+  set a prefetcher's `kind` or a whole prefetcher now apply first, then the
+  others in order; a parameter the new kind lacks is an error naming the
+  kind's parameters. Python's `Config.set` of another kind resets the
+  prefetcher to that kind's defaults, as the engine does.
+- **A configuration file may change a prefetcher's kind.** `[mem.l1d.prefetcher]
+  kind = "stream"` over a preset with a stride prefetcher failed with
+  "unknown field `table`"; a prefetcher table of another kind now replaces
+  the preset's, its missing parameters taking the new kind's defaults (CPU
+  and GPU files, and GPU `-s` and plan `set` lists).
+- Sampled (SMARTS) runs: the DRAM rows a functional warm-up leaves open
+  are open, with their refresh limits, at the cycle the next detailed window
+  starts (they were taken as opened at cycle 0 and closed long ago).
+- The L2-slice documentation no longer claims that each slice feeds one
+  DRAM channel under the default `wide` mapping.
+
+### Desktop app
+- **Every start of a simulation asks before running Python code.** Picking
+  a program from the menu or the Home tab, opening a saved program and the
+  import wizard's Run started a machine with Python components without the
+  "Run Python code?" sheet. Every start (the transport buttons and their
+  shortcuts, the menus, saved programs, the wizard) now goes through one
+  path that checks Python mode and trust first, and the sheet's Run carries
+  out the start it held back. S and Shift+S do nothing on such a machine,
+  like the disabled Step button.
+- **Desktop app: closing the window stops background work.** A run in the Python environment (its child process killed after the grace period), a Python-mode install (pip stopped, the half-made environment removed), sweeps and the import wizard's dry run stop before the app exits, in at most a few seconds; "Show in folder" no longer leaves a zombie process.
+- **Desktop app: a simulator panic is an error, not a frozen view.** A panic in a CPU run, a GPU launch, a run in the Python environment, a sweep point, the dry run or the Python-mode setup is reported in the log (and the sweep point's row); the app stays usable.
+- The app says when a launch is still starting ("the first WGs issue at
+  cycle 210") in the Step tooltip and the GPU dashboard, and the Step menu
+  can skip to the first issue.
+- A saved GPU kernel opened from "Your programs" launches with its saved
+  grid, WG, buffers and scalars, not the ones the app had before.
+- "Import again..." on a saved program whose stored copy changed takes the
+  file again, with a new size and hash, so the "Program file changed" sheet
+  does not come back.
+- A multithreaded program's machine overrides (cores, multithreading) apply
+  to that program only: the next program picked gets the machine back,
+  unless it was edited meanwhile.
+- A saved program's card lists its arguments as they are after an edit.
+- The paused banner reads as one sentence (no wide gaps between the
+  numbers); only a running banner keeps fixed-width slots.
+- Program descriptions in the PROGRAM menu open beside the menu (on the
+  left near the screen edge) instead of over the rows below.
+- The Kernel tab fits the narrowest window: two equal panes, captions
+  shortened to fit and lined up. The editor numbers a wrapped line once and
+  marks the right line on an error.
+- The CU tiles of the GPU Device view show the custom units (framed and
+  badged RS or PY), and the Architecture legend explains the RS and PY
+  badges.
+- The GPU profile's count columns fit values in the millions and billions.
+- One vector-add entry in the GPU kernels list (with its ready launch), and
+  no card repeats its ISA as a tag.
+- The import wizard's environment hint says the entries are set alongside
+  PATH, HOME and LANG.
+- **No view runs past its right edge** at 1100x700, 1280x800 or 1600x900,
+  at interface scales 0.9, 1.0 and 1.25. The Pipeline toolbar, filter row
+  and legend wrap in groups (a label stays with its control, Export Kanata
+  keeps to the right), so the Zoom slider and the legend are no longer cut
+  off. The Home tab's file-format hint wraps instead of widening the
+  example cards past the edge; the Memory tab's cache table scrolls
+  sideways on a narrow window; the Compare controls and the "Over time"
+  chart's header wrap; the Code tab's hot spots end in an ellipsis.
+  Screenshot mode reports any widget cut at the right edge of its panel
+  (`overflow: ...`), and a test checks every CPU and GPU tab and Settings
+  at those sizes and scales.
+- The GPU Dashboard's two columns end at about the same height: each card
+  goes, in reading order, into the column that ends higher (by the heights
+  of the last frame, kept through a live launch so cards never jump).
+- The paused GPU Cores view no longer runs 6 points past the right edge:
+  the SG table leaves room for its own scroll bar.
+- Desktop app: saving or opening a program whose file is larger than 64 MiB (a large trace) no longer reads the whole file on the UI thread to hash it: the SHA-256 is computed in chunks on a background thread, with its progress in the status bar.
+
+### Python
+- **One scan finds every Python unit of an architecture.** The units a heterogeneous GPU's overrides declare (`gpu.set = ['custom_units=[...]']`, however its JSON is written) now count everywhere `custom.units` does: the trust check of `simpipe run` (a packaged CPU unit no longer lets an untrusted GPU unit run without `--allow-python`), the desktop app's gate, the consent list and component copies of `simpipe arch install` (the installed overrides point at the copies; relative paths in a file's `gpu.set` are relative to the file), and Python's opt-in check (`simpipe._core.python_units`). A delegated run sends the units its gate checked, and the `python -m simpipe delegate` child refuses to import any other.
+- **Reinstalling an installed architecture keeps its components.** `Arch.install(overwrite=True)` on a loaded user architecture, or `simpipe arch install <installed file> --force`, deleted the component folders it was about to copy from. Components are now copied into a staging folder and swapped in at the end; a failed install leaves the installed version as it was.
+- **`simpipe.arch` names follow the `arch install` rules** (a letter or digit, then letters, digits, `.`, `_` or `-`; at most 64), checked when an architecture is built or loaded and by `install`, which no longer writes a file named after the architecture before checking it (`CpuArch(name="../x")` is refused).
+- A CPU architecture's attached GPU (`gpu.set`, read by `CpuArch.from_config` and `GpuArch.from_hetero`) applies its overrides as the engine does: prefetcher kinds first, a kind change resetting that prefetcher to the new kind's defaults, and a parameter the kind lacks named in the error.
+- `hw.examples.DotUnit` with `f32`/`f64` sums in element order in its dtype and gives the same bits as `builtin:dot` (it used `np.dot`, whose order can differ in the last bits).
+- `simpipe.compare` runs a `simpipe.arch` architecture as is, so component classes defined in memory (a notebook, a function) are used, as in `sweep` and `Arch.run`.
+- A simulation error of a delegated run (an illegal instruction, a memory fault) is reported as in a local run, no longer as a "load error"; the exit status is unchanged.
+- **Delegated runs never abort or hang at exit.** The `python -m simpipe delegate` child writes user output without an `io` lock and leaves with `os._exit`, so a component thread that prints or reads stdin at exit no longer makes CPython abort ("could not acquire lock ... at interpreter shutdown"); closing stdin right after `done` keeps status 0, and a cancelled run that does not stop within 10 s ends itself.
+- **The client stops a delegated child that does not exit.** A child that sent `done` but stays alive (a user `atexit` handler or thread that never returns) is killed after 10 s; its results stand.
+- **Ctrl-C during `simpipe python enable` leaves nothing behind.** The first Ctrl-C (or SIGTERM, SIGHUP; Ctrl-C, Ctrl-Break or closing the console on Windows) stops pip or `venv` together with the processes they started, removes the half-made environment and the lock, and exits with status 130 (143, 129); a second one ends the process at once. Before, the installer children went on running and the environment folder stayed.
+- **Installer children never outlive their step.** Python-mode installs run each child in a process group of its own (a process tree on Windows) and stop the whole group on cancel or timeout; a child that exits while its own children keep the output pipes open no longer holds the install up until the step's timeout (up to an hour).
+- **Ctrl-C stops parallel sweeps.** `sweep`, `compare` and `sweep_cores` with several jobs stop the runs in progress, drop the queued ones and raise `KeyboardInterrupt` within moments (in a terminal and in a Jupyter kernel); before, they ran every point to the end first. New `Simulator.interrupt()` stops a `run()` from any thread.
+- **Ctrl-C stops `simpipe.execute`** (functional runs check for it every 50 million instructions; the results do not change).
+- **`simpipe-py` ends quietly** on a closed pipe (`simpipe-py presets | head -1`: status 0, no "Exception ignored ... BrokenPipeError") and on Ctrl-C (status 130, no traceback).
+
+### Robustness, packaging and CI
+- **A corrupt ELF is a load error, not an abort.** The loader checks every segment (and x86 object section) against the guest memory limit, the address space and the file before mapping it; a fuzzed file whose segment claimed 270 TB made the process abort on the allocation. Zero-filled segments (`.bss`) no longer allocate a buffer or pages of their size: they read as zero until written, as the rest of guest memory does.
+- **Input files are checked before they are read.** Programs, traces, checkpoints, kernels, launch plans, configurations, architectures, energy tables, saved programs, statistics files and the files a program reads (`--stdin`, `--file`, `--mount`, and `files=` in Python) must be regular files or pipes: `simpipe run /dev/zero` read without end and now stops at once with "not a regular file". Reads stop at 4 GiB for programs and their inputs, 256 MiB for text inputs, with an error naming the limit.
+- **`simpipe gpu --buffer` checks the size first.** Counts that do not fit the device's 3.5 GiB of global memory (alone or with the buffers before them) are refused before any host memory is filled; before, `f32:1000000000000:zero` filled host memory until the process was killed. Device allocations are zeroed in place instead of through a buffer as large as the allocation, which halves the peak memory of large buffers.
+- **`--mount` refuses symbolic link loops** (a link to a parent folder) instead of walking without end; the desktop app's import does the same.
+- **`simpipe python status | head -1` no longer panics** ("failed printing to stdout"): every `simpipe` command now drops output to a closed pipe quietly.
+- **Installer scripts stop on Ctrl-C.** `install.sh` went on with the next step after an interrupt (its trap only cleaned up); it now exits with status 130. `install.ps1` replaces an install with `simpipe.exe` removed last and copied first, so an interrupted update can be run again.
+- The OpenCL compiler (`clang`, `zig`) no longer inherits standard input.
+- **`install.sh --uninstall` works for .deb installs and folders that need root.** It stopped with "as_root: not found" (status 127) because the helper was defined after the uninstaller ran. Under `sudo`, Python mode is now set up and removed with `SIMPIPE_HOME` kept. `scripts/test-install.sh` checks these cases offline with stub commands (CI runs it).
+- **`SIMPIPE_EXAMPLES` names the folder that holds the examples** (a checkout, for `cargo install` builds). `SIMPIPE_HOME` is the user data folder (Python environments and state, saved architectures and programs) and should not point at a checkout; a folder with the examples in `SIMPIPE_HOME` is still found, as before. The repository's `.gitignore` lists the data folder's entries.
+- Architecture names that Windows reserves for devices (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, any case) are refused. `CpuArch.load` and `GpuArch.load` raise `ArchError` (not `RecursionError`) for deeply nested files.
+- `install.ps1` takes `SIMPIPE_WITH_PYTHON` and `SIMPIPE_WITH_TORCH` as 1, yes or true, as `install.sh` does.
+- **CI checks that every copy of the version agrees** (`scripts/check_versions.py`): the workspace and Python package versions, the command line's pin of `simpipe-core`, the simpipe crates in `Cargo.lock`, `CITATION.cff`, and the citation texts in the desktop app, README and guide. A wheel and a command line of different versions would make every `simpipe python enable` fail.
+- CI: a release waits for the install-script tests; the Python-mode end-to-end tests also run on Python 3.9, the oldest supported version; the minimum-Rust-version job checks every target with `--locked`.
+
+### Docs
+- The output samples of the guide, the website and the GPU benchmarks'
+  README were regenerated with this release; the Python API reference, the
+  configuration reference and the notebooks too.
+- The README and the website credit the GPU benchmark suites (Rodinia,
+  SHOC, Parboil, the Khronos OpenCL SDK), and the Windows
+  THIRD-PARTY-LICENSES.txt points to the benchmarks' license folders, as the
+  Debian copyright file does.
+- Docs: `@hw.op` is `@hw.op(func, ports=None, *, queue=0)` (the guide showed `queue=None`, which raises `ValueError`).
+
 ## v0.1.6 (2026-12-25)
 
 ### Windows

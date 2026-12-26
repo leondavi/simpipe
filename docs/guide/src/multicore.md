@@ -26,16 +26,16 @@ instructions  : 1058666
   core     IPC         insts   share  L1D miss  coh. misses
      0   1.252        266240   25.1%    52.85%            6
      1   1.234        262519   24.8%    54.45%            9
-     2   1.256        267388   25.3%    53.30%           20
-     3   1.234        262519   24.8%    54.00%            5
+     2   1.256        267388   25.3%    53.31%           20
+     3   1.234        262519   24.8%    54.01%            5
   4 busy cores: IPC min 1.234 mean 1.244 max 1.256  load imbalance (max/mean insts) 1.01
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
     1000          8588    0.8%   0.338  0,2              4      1       3   12.0%    0.0%    0.0%   88.0%    0.0%    0.0%    0.0%
     1001        262519   24.8%   1.746  1                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
-    1002        262519   24.8%   1.951  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1002        262519   24.8%   1.949  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1003        262519   24.8%   1.499  3                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1004        262521   24.8%   1.384  0                1      0       0   99.3%    0.7%    0.0%    0.0%    0.0%    0.0%    0.0%
-coherence (mesi): c2c 191  invalidations 96  upgrades 69  downgrades 182  coherence misses 40 (true sharing 14, false sharing 26)
+coherence (mesi): c2c 192  invalidations 97  upgrades 69  downgrades 182  coherence misses 40 (true sharing 14, false sharing 26)
   false sharing: line 0x7fffeffff780 7 misses
 ...
 ```
@@ -59,21 +59,21 @@ ooo-medium: cycles=212856 insts=1058666 ipc=4.9736 kips=7253
   core     IPC         insts   share  L1D miss  coh. misses
      0   1.252        266240   25.1%    52.85%            6
      1   1.234        262519   24.8%    54.45%            9
-     2   1.256        267388   25.3%    53.30%           20
-     3   1.234        262519   24.8%    54.00%            5
+     2   1.256        267388   25.3%    53.31%           20
+     3   1.234        262519   24.8%    54.01%            5
   4 busy cores: IPC min 1.234 mean 1.244 max 1.256  load imbalance (max/mean insts) 1.01
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
     1000          8588    0.8%   0.338  0,2              4      1       3   12.0%    0.0%    0.0%   88.0%    0.0%    0.0%    0.0%
     1001        262519   24.8%   1.746  1                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
-    1002        262519   24.8%   1.951  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1002        262519   24.8%   1.949  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1003        262519   24.8%   1.499  3                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
     1004        262521   24.8%   1.384  0                1      0       0   99.3%    0.7%    0.0%    0.0%    0.0%    0.0%    0.0%
 Cores at cycle 212856 (riscv ooo, 4 cores, multithreaded)
   core         insts     ipc   br mpki   l1d mr     energy  stall            hardware threads
-     0        266240   1.252      0.66   52.85%   0.045 mJ  Done             exited
+     0        266240   1.252      0.63   52.85%   0.045 mJ  Done             exited
      1        262519   1.234      0.17   54.45%   0.044 mJ  Done             exited
-     2        267388   1.256      0.82   53.30%   0.045 mJ  Done             exited
-     3        262519   1.234      0.19   54.00%   0.044 mJ  Done             exited
+     2        267388   1.256      0.83   53.31%   0.045 mJ  Done             exited
+     3        262519   1.234      0.19   54.01%   0.044 mJ  Done             exited
 Threads: 5 (0 running, 0 ready, 0 blocked, 5 exited); 7 context switches, 1 migrations, 3 futex waits
   tid   1000  exited    last core 2           8588 insts  pc 0x1004376
   tid   1001  exited    last core 1         262519 insts  pc 0x0
@@ -200,19 +200,19 @@ simpipe run mt-prodcons -s cores=2 --multithreaded -s sim.os.syscall_cycles=200 
 ```
 
 ```output
-cycles        : 335594
+cycles        : 316801
 ...
 --- multicore: 2 cores x 1 hardware thread, 5 software threads (4 created) on 2 contexts
-  scheduling: switches 137  preemptions 0  migrations 73  futex waits 133  wakeups 133  os cycles 464900
+  scheduling: switches 125  preemptions 0  migrations 60  futex waits 121  wakeups 121  os cycles 427500
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
-    1000          8598    5.0%   0.289  0,1              2      1       1    8.9%    1.1%    0.0%   90.0%    0.0%    0.0%    2.3%
-    1001         39812   23.3%   0.259  1,0             35     14      34   49.9%   41.7%    0.0%    8.4%    0.0%    0.0%   37.2%
-    1002         40178   23.5%   0.260  0,1             35     14      34   49.6%   42.7%    0.0%    7.7%    0.0%    0.0%   37.4%
-    1003         38712   22.7%   0.262  1,0             32     20      31   48.0%   30.1%    0.0%   21.9%    0.0%    0.0%   35.1%
-    1004         43509   25.5%   0.267  0,1             34     24      33   53.2%   27.1%    0.0%   19.7%    0.0%    0.0%   38.5%
+    1000          8598    5.2%   0.315  0                2      0       1    8.6%    0.8%    0.0%   90.6%    0.0%    0.0%    2.5%
+    1001         40061   24.1%   0.272  1,0             31     16      30   50.3%   35.3%    0.0%   14.4%    0.0%    0.0%   36.6%
+    1002         37454   22.6%   0.257  0,1             32     18      31   50.2%   36.3%    0.0%   13.6%    0.0%    0.0%   36.4%
+    1003         39380   23.7%   0.273  1,0             31     13      30   49.3%   36.9%    0.0%   13.8%    0.0%    0.0%   35.8%
+    1004         40514   24.4%   0.272  0,1             30     13      29   51.0%   34.7%    0.0%   14.3%    0.0%    0.0%   35.1%
 ```
 
-The producers and consumers hand items over constantly, so every thread spends more than a third of its life in the kernel, and the run takes 335,594 cycles against 280,577 with the kernel free.
+The producers and consumers hand items over constantly, so every thread spends more than a third of its life in the kernel, and the run takes 316,801 cycles against 264,943 with the kernel free.
 
 ## Per-thread statistics
 
@@ -251,10 +251,10 @@ simpipe run mt-psum --multithreaded -s ooo.threads=2 -- 2 65536
 threads 2 elements 65536 sum 32610880 ok
 ...
 --- core 0 [ooo]
-  IPC 2.3378  CPI 0.4278  uops 1056184  squashed 164
+  IPC 2.3468  CPI 0.4261  uops 1056184  squashed 192
   ...
-  thread 0: IPC 1.1765  insts 531519  fetch 50.4%  ROB 51.5%  IQ 48.7%  retiring 56.3%  bad-spec 1.2%  frontend 16.6%  backend 25.9%
-  thread 1: IPC 1.1618  insts 524665  fetch 49.6%  ROB 48.5%  IQ 51.3%  retiring 60.8%  bad-spec 0.0%  frontend 11.8%  backend 27.4%
+  thread 0: IPC 1.1810  insts 531519  fetch 50.2%  ROB 51.5%  IQ 49.0%  retiring 56.5%  bad-spec 1.2%  frontend 16.6%  backend 25.7%
+  thread 1: IPC 1.1662  insts 524665  fetch 49.8%  ROB 48.5%  IQ 51.0%  retiring 61.0%  bad-spec 0.1%  frontend 11.8%  backend 27.1%
 ```
 
 **What each thread owns.** Its architectural registers, rename map, return-address stack, fetch buffer (`ooo.fetch_buffer` entries), its ring of reorder-buffer entries, its load and store queues and its store buffer. Every thread's architectural registers are reserved out of the physical register files, so the integer and FP files must hold `ooo.threads` x 32 registers plus at least two to rename (the configuration check says how many are needed). The integer and FP files do not grow with the thread count by themselves: a preset sized for one thread may be too small for several, as `ooo-small` (64 FP registers) is for two, and the check then suggests a size that keeps the single-thread rename pool, such as `-s ooo.fp_phys_regs=96`. RISC-V reserves 32 vector registers per thread too: the vector file sizes itself for the thread count (`ooo.vec_phys_regs = 0`, the default, means 32 x `ooo.threads` + 32, which is the 64 of a single-threaded core). A misprediction or a memory-order violation squashes only its own thread, loads are disambiguated against and forward from their own thread's stores only, a fence or system call waits only for its own thread's window to drain, and with `ooo.wrong_path` each thread follows its own wrong path with its own store overlay.
@@ -269,11 +269,11 @@ threads 2 elements 65536 sum 32610880 ok
 
 | Machine | Threads | Cycles | Speedup |
 |---|---|---|---|
-| 1 core | 1 | 547,860 | 1.00 |
-| 1 core, 2 SMT threads | 2 | 451,788 | 1.21 |
-| 1 core, 4 SMT threads | 4 | 384,877 | 1.42 |
-| 2 cores | 2 | 286,230 | 1.91 |
-| 2 cores, 2 SMT threads each | 4 | 294,035 | 1.86 |
+| 1 core | 1 | 548,101 | 1.00 |
+| 1 core, 2 SMT threads | 2 | 450,053 | 1.22 |
+| 1 core, 4 SMT threads | 4 | 384,168 | 1.43 |
+| 2 cores | 2 | 286,199 | 1.92 |
+| 2 cores, 2 SMT threads each | 4 | 294,383 | 1.86 |
 
 The second thread of a core uses the issue slots and the miss parallelism the first leaves idle; a second core adds its own caches and window, so it does more. Two dependency chains on an `ooo-large` core run at twice the throughput of one, and a compute-bound thread next to a memory-bound one keeps its full speed while the pair finishes about 1.5 times sooner than the two one after the other (`tests/smt.rs` checks these). One thread, `ooo.threads = 1`, is exactly the single-threaded core.
 
@@ -310,15 +310,15 @@ Each core counts **coherence misses**: misses on lines it lost to another core's
 With many cores the text report stays short. After the totals and the false-sharing lines it names the four cores with the most coherence misses and the four that received the most invalidations, with the mean over all cores, and gives one line for the directory:
 
 ```output
-coherence (mesi): c2c 2212  invalidations 2737  upgrades 454  downgrades 858  coherence misses 1900 (true sharing 58, false sharing 1842)
-  false sharing: line 0x100c280 916 misses
-  false sharing: line 0x100c240 853 misses
-  false sharing: line 0x100ca80 40 misses
+coherence (mesi): c2c 2184  invalidations 2724  upgrades 457  downgrades 857  coherence misses 1897 (true sharing 66, false sharing 1831)
+  false sharing: line 0x100c280 921 misses
+  false sharing: line 0x100c240 833 misses
+  false sharing: line 0x100ca80 49 misses
   directory: unbounded, 445 entries in use (peak 445)
-  most coherence misses: core 4 212, core 14 166, core 11 142, core 12 136 (mean of 16 cores 118.8)
-  most invalidations received: core 4 385, core 3 240, core 0 200, core 6 191 (mean of 16 cores 171.1)
-noc (mesh): messages 14383  avg hops 2.29  avg latency 5.6  contention cycles 5613
-  links: 48, mean utilization 1.67%, busiest (2,2)W 4.3%, (0,2)N 3.7%, (1,2)W 3.1%, (1,1)S 2.7%
+  most coherence misses: core 4 200, core 11 172, core 10 148, core 9 139 (mean of 16 cores 118.6)
+  most invalidations received: core 4 371, core 0 212, core 2 186, core 8 184 (mean of 16 cores 170.2)
+noc (mesh): messages 14362  avg hops 2.24  avg latency 5.5  contention cycles 6053
+  links: 48, mean utilization 1.65%, busiest (2,2)W 4.6%, (0,2)N 3.7%, (1,2)W 3.4%, (1,1)S 2.7%
 ```
 
 This is `simpipe run mt-falseshare -s cores=16 --multithreaded -s mem.noc.topology=mesh -- packed 16 300`; the network lines are described [below](#interconnect-and-l3-slices).
@@ -396,10 +396,10 @@ With one channel the controller is the bottleneck, and the network in front of i
 
 | Cores | Cycles | Speedup |
 |---|---|---|
-| 1 | 548,062 | 1.00 |
-| 2 | 286,230 | 1.91 |
+| 1 | 548,101 | 1.00 |
+| 2 | 286,199 | 1.92 |
 | 4 | 212,856 | 2.57 |
-| 8 | 119,812 | 4.57 |
+| 8 | 121,270 | 4.52 |
 
 ```shell
 for n in 1 2 4 8; do simpipe run mt-psum -s cores=$n --multithreaded -q -- $n 65536; done
@@ -414,12 +414,12 @@ simpipe run mt-falseshare -s cores=4 --multithreaded -- padded 4 5000
 
 | Layout | Cycles | Invalidations | False-sharing misses |
 |---|---|---|---|
-| `packed` (one line) | 159,208 | 9,954 | 9,890 |
+| `packed` (one line) | 169,311 | 10,589 | 10,529 |
 | `padded` (a line each) | 48,282 | 79 | 13 |
 
-Padding makes the same work 3.3 times faster, and with eight threads on eight cores the gap grows to 6.3 times. A core that gets the line writes every increment waiting in its store buffer before the line moves on, so the line moves about every two increments.
+Padding makes the same work 3.5 times faster, and with eight threads on eight cores the gap grows to 6.9 times. A core that gets the line writes every increment waiting in its store buffer before the line moves on, so the line moves about every two increments.
 
-**Ping-pong.** Each round trip of `mt-pingpong` moves the token's line twice: each hand-off is one coherence miss served by the other core (a cache-to-cache transfer) and one upgrade that invalidates the other copy. Between 1,000 and 2,000 round trips on two `ooo-medium` cores, the counters grow by exactly two of each per round trip, and a round trip costs 266 cycles, against a floor of 2 x (71 + 57) = 256 cycles from the configuration's latencies (L1D 3, L2 14, L3 40). A crossbar adds one traversal per message: about 30 cycles per round trip with the default 2-cycle hops.
+**Ping-pong.** Each round trip of `mt-pingpong` moves the token's line twice: each hand-off is one coherence miss served by the other core (a cache-to-cache transfer) and one upgrade that invalidates the other copy. Between 1,000 and 2,000 round trips on two `ooo-medium` cores, the transfers, invalidations and coherence misses grow by two per round trip, and a round trip costs 274 cycles, against a floor of 2 x (71 + 57) = 256 cycles from the configuration's latencies (L1D 3, L2 14, L3 40). A crossbar adds one traversal per message: about 30 cycles per round trip with the default 2-cycle hops.
 
 ## Measuring parallel programs
 
@@ -427,37 +427,37 @@ Padding makes the same work 3.3 times faster, and with eight threads on eight co
 
 | Cores | Whole run | Speedup | Region of interest | Speedup | Efficiency |
 |---|---|---|---|---|---|
-| 1 | 957,984 | 1.00 | 814,146 | 1.00 | 100% |
-| 2 | 556,460 | 1.72 | 410,362 | 1.98 | 99% |
-| 4 | 359,652 | 2.66 | 210,406 | 3.87 | 97% |
-| 8 | 261,683 | 3.66 | 112,076 | 7.26 | 91% |
-| 16 | 219,794 | 4.36 | 67,783 | 12.01 | 75% |
+| 1 | 953,797 | 1.00 | 810,051 | 1.00 | 100% |
+| 2 | 556,538 | 1.71 | 409,426 | 1.98 | 99% |
+| 4 | 359,801 | 2.65 | 210,323 | 3.85 | 96% |
+| 8 | 264,250 | 3.61 | 113,753 | 7.12 | 89% |
+| 16 | 220,154 | 4.33 | 68,112 | 11.89 | 74% |
 
-**Amdahl's law.** If a fraction *f* of the one-core time is serial, *S*(*n*) = 1 / (*f* + (1 - *f*) / *n*), and no core count goes beyond 1 / *f*. Fitted to the whole runs above, *f* = 0.171: the serial set-up and checking take 15% of the one-core run, and the fit predicts every speedup within 0.06 (root-mean-square). Fitted to the region of interest, *f* = 0.016, with a larger error (0.41): the region loses efficiency faster than a fixed serial part explains, because creating the threads and the shared reads of B grow with the core count.
+**Amdahl's law.** If a fraction *f* of the one-core time is serial, *S*(*n*) = 1 / (*f* + (1 - *f*) / *n*), and no core count goes beyond 1 / *f*. Fitted to the whole runs above, *f* = 0.174: the serial set-up and checking take 15% of the one-core run, and the fit predicts every speedup within 0.05 (root-mean-square). Fitted to the region of interest, *f* = 0.018, with a larger error (0.33): the region loses efficiency faster than a fixed serial part explains, because creating the threads and the shared reads of B grow with the core count.
 
-The **Karp-Flatt metric** *e* = (1 / *S* - 1 / *n*) / (1 - 1 / *n*) gives the serial fraction each measurement implies. A constant *e* points to a fixed serial part; a growing *e* to overhead that grows with *n* (here 0.008, 0.011, 0.015 and 0.022).
+The **Karp-Flatt metric** *e* = (1 / *S* - 1 / *n*) / (1 - 1 / *n*) gives the serial fraction each measurement implies. A constant *e* points to a fixed serial part; a growing *e* to overhead that grows with *n* (here 0.011, 0.013, 0.018 and 0.023).
 
 **The suite.** `python3 examples/multicore/run_suite.py` sweeps every program over 1 to 16 cores (`ooo-medium`, mesh, region-of-interest cycles; about half a minute on a 10-core laptop). `--size test` runs small inputs in a few seconds, `--programs` and `--cores` pick a subset, `--isa x86` runs the x86-64 builds, `--noc` changes the topology, `--region program` uses whole runs, and `--markdown` or `--json` change the output format:
 
 | Program | 2 | 4 | 8 | 16 | Amdahl *f* |
 |---|---|---|---|---|---|
-| `par-matmul` | 1.98 | 3.87 | 7.26 | 12.01 | 0.016 |
+| `par-matmul` | 1.98 | 3.85 | 7.12 | 11.89 | 0.018 |
 | `par-histogram` atomic | 0.31 | 0.48 | 0.78 | 1.31 | - |
-| `par-histogram` private | 1.91 | 3.42 | 5.09 | 5.04 | 0.095 |
-| `par-stencil` | 1.91 | 3.44 | 5.20 | 5.31 | 0.089 |
-| `par-locks` mutex | 0.25 | 0.21 | 0.18 | 0.17 | - |
-| `par-locks` spin | 0.21 | 0.26 | 0.26 | 0.17 | - |
-| `par-locks` atomic | 0.18 | 0.31 | 0.30 | 0.26 | - |
-| `par-rwlock` | 0.64 | 0.67 | 0.53 | 0.36 | - |
-| `par-workqueue` | 1.75 | 2.06 | 2.09 | 1.59 | 0.428 |
-| `par-stream` | 1.55 | 2.30 | 3.66 | 6.72 | 0.172 |
-| `par-firsttouch` serial | 1.94 | 3.51 | 5.09 | 4.38 | 0.102 |
-| `par-firsttouch` parallel | 1.95 | 3.60 | 6.46 | 10.07 | 0.036 |
+| `par-histogram` private | 1.91 | 3.42 | 5.08 | 5.08 | 0.094 |
+| `par-stencil` | 1.90 | 3.43 | 5.19 | 4.75 | 0.099 |
+| `par-locks` mutex | 0.26 | 0.20 | 0.18 | 0.17 | - |
+| `par-locks` spin | 0.21 | 0.21 | 0.23 | 0.16 | - |
+| `par-locks` atomic | 0.18 | 0.31 | 0.29 | 0.25 | - |
+| `par-rwlock` | 0.65 | 0.66 | 0.54 | 0.35 | - |
+| `par-workqueue` | 1.75 | 2.45 | 2.48 | 2.33 | 0.302 |
+| `par-stream` | 1.51 | 2.25 | 3.44 | 6.53 | 0.186 |
+| `par-firsttouch` serial | 1.94 | 3.51 | 5.03 | 4.85 | 0.095 |
+| `par-firsttouch` parallel | 1.95 | 3.72 | 6.34 | 10.13 | 0.034 |
 
 A dash marks programs that run slower on more cores than on one: no serial fraction explains that, contention does.
 
-- Every shared update in `par-histogram` atomic and `par-locks` moves a cache line from the core that wrote it last, so two cores already take 3 to 6 times longer than one core, which keeps the line in its L1. Merging private histograms once removes almost all of that traffic (125 coherence misses on 16 cores instead of 37,319).
-- `par-stencil` gains almost nothing from 8 to 16 cores, where each thread owns four rows and the barrier and the edge rows cost as much as the work.
+- Every shared update in `par-histogram` atomic and `par-locks` moves a cache line from the core that wrote it last, so two cores already take 3 to 6 times longer than one core, which keeps the line in its L1. Merging private histograms once removes almost all of that traffic (134 coherence misses on 16 cores instead of 37,271).
+- `par-stencil` runs slower on 16 cores than on 8: each thread owns four rows, and the barrier and the edge rows cost more than the work.
 - `par-workqueue` is limited by its single producer.
 - `par-stream` gains slowly while the data comes from memory; on 16 cores the private L2s (8 MiB together) hold its 6 MiB and the speedup jumps.
 - `par-firsttouch` serial differs from parallel only from 8 cores on: the out-of-order cores overlap the transfers from the one core that initialized the data, until many cores pull from that core at once.

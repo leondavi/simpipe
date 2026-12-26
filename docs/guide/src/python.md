@@ -10,12 +10,12 @@ Every release carries prebuilt wheels for Python 3.9 or newer on Linux (x86-64, 
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
 
-`sp.run("coremark", ...)` finds the bundled benchmarks and assembly programs by name when simpipe is installed with the [one-line installer](quick-start.html) (or `SIMPIPE_HOME` points to a folder with the examples); any other program is given by its path.
+`sp.run("coremark", ...)` finds the bundled benchmarks and assembly programs by name when simpipe is installed with the [one-line installer](quick-start.html) (or `SIMPIPE_EXAMPLES` points to a folder with the examples, such as a checkout); any other program is given by its path.
 
 On other systems, or for the newest changes, build the package from a checkout with [maturin](https://www.maturin.rs): `pip install maturin && maturin develop` in the repository, inside an active virtual environment. Re-run it after pulling new changes. Plain `maturin develop` already builds the engine optimized (the `release-py` profile set in `pyproject.toml`), so `--release` is not needed.
 
@@ -30,8 +30,8 @@ print(st.ipc, st.cycles, st.insts)
 ```
 
 ```output
-Stats(ooo-medium: 5433531 insts, 2110429 cycles, IPC 2.575, branch MPKI 0.04, L1D miss 0.0%, 1.31 W, 0.169 nJ/inst)
-2.574609712053805 2110429 5433531
+Stats(ooo-medium: 5433531 insts, 2110422 cycles, IPC 2.575, branch MPKI 0.04, L1D miss 0.0%, 1.31 W, 0.169 nJ/inst)
+2.5746182517051093 2110422 5433531
 ```
 
 `sp.run(program, config, args=(), stdin=None, env=None, files=None, out_dir=None, **overrides)` builds a simulator, runs it to completion and returns a `Stats` object. `program` can be a path, RISC-V assembly source text, ELF bytes or a `Program`. `config` can be a preset name, a `Config`, a dictionary or `None` (meaning `ooo-medium`). `args`, `stdin`, `env` and `files` are passed to the program as for `Simulator` (below); with `out_dir`, the files the program created or changed are written there afterwards, like the CLI's `--out-dir`. Keyword overrides use double underscores for dots:
@@ -39,6 +39,10 @@ Stats(ooo-medium: 5433531 insts, 2110429 cycles, IPC 2.575, branch MPKI 0.04, L1
 ```python
 st = sp.run("prog", "ooo-medium", ooo__rob_size=256, bpred__kind="gshare", mem__l3=None)
 ```
+
+## Architectures and hardware components
+
+This page uses `Config` and preset names. For designing machines, `simpipe.arch` offers typed classes over the same tree (`CpuArch`, `OooCore`, `Cache`, `GpuArch`, ...), with validation, `evolve()`, figures and saving by name: see [Custom architectures in Python](custom-architectures.html). Hardware components written in Python with NumPy live in `simpipe.hw`: see [Python hardware components](python-components.html). Every function on this page accepts an architecture wherever it accepts a `Config`.
 
 ## Config
 
@@ -158,17 +162,17 @@ snap = sim.thread_snapshot()
 print([(t.tid, t.state, t.blocked, t.ctx) for t in snap.threads])
 
 c = sim.cores()
-print(c.core(0).ipc, c.core(0).stall.detail)
-print(c.core(0).window[0].disasm, c.core(0).window[0].why)
+print(c.core(1).ipc, c.core(1).stall.detail)
+print(c.core(1).window[0].disasm, c.core(1).window[0].why)
 ```
 
 ```output
-[(1000, 'blocked', 'futex', None), (1001, 'running', None, 1), (1002, 'running', None, 2), (1003, 'running', None, 3), (1004, 'running', None, 0)]
-0.2506 Store queue full: stores wait to drain to the L1D
-sc.w.aqrl a3, a1, (s3) missed in the cache, data comes from DRAM
+[(1000, 'blocked', 'futex', None), (1001, 'running', None, 1), (1002, 'running', None, 2), (1003, 'running', None, 3), (1004, 'blocked', 'futex', None)]
+0.1394 recovering from a mispredicted branch
+sc.w.aqrl a4, a2, (a0) missed in the cache, data comes from DRAM
 ```
 
-The main thread (1000) is blocked on a futex while the four threads it created (two producers, two consumers) run, one per core. Core 0 has committed only a quarter of an instruction per cycle so far, and the snapshot shows why at this moment: its store queue is full, and the oldest instruction, a store-conditional, waits for its line to come from DRAM.
+The main thread (1000) is blocked on a futex, and so is one of the four threads it created (two producers, two consumers); the other three run on cores 1 to 3. Core 1 has committed only about one instruction every seven cycles so far, and the snapshot shows why at this moment: it is recovering from a mispredicted branch, and the oldest instruction, a store-conditional, waits for its line to come from DRAM.
 
 Both are cheap enough to call from a `run_with` callback, for example to count the blocked threads over time:
 
@@ -181,7 +185,7 @@ print(blocked[:12])
 ```
 
 ```output
-[0, 0, 1, 3, 1, 1, 1, 1, 1, 3, 2, 2]
+[0, 0, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1]
 ```
 
 | `thread_snapshot()` field | Contents |
@@ -268,7 +272,7 @@ print(len(st.samples), st.samples[1])
 ```
 
 ```output
-40 {'cycle': 4000, 'insts': 3088, 'ipc': 0.8115, 'l1d_miss_rate': 0.0, 'branch_mpki': 51.13986444855206, 'rob_occupancy': 0.0}
+41 {'cycle': 4000, 'insts': 3163, 'ipc': 0.8345, 'l1d_miss_rate': 0.0, 'branch_mpki': 47.93289394847214, 'rob_occupancy': 7.0}
 ```
 
 With pandas installed, `st.to_pandas_samples()` returns the same data as a DataFrame, ready for `df.plot(x="cycle", y="ipc")`.
@@ -290,7 +294,7 @@ bpred.kind  ipc     branch_mpki
 ----------  ------  -----------
 bimodal     0.7929  60.32
 gshare      1.072   30.65
-tage        1.108   27.61
+tage        1.102   28.04
 perfect     1.843   0
 ```
 
@@ -325,7 +329,7 @@ print(sp.table(res, ["config", "ipc", "branch_mpki"]))
 config  ipc    branch_mpki
 ------  -----  -----------
 small   1.046  30.65
-big     1.068  28.81
+big     1.086  27.95
 ```
 
 ### Into pandas and matplotlib
@@ -364,8 +368,8 @@ print({k: round(v, 3) for k, v in st.thread_time_shares(1000).items()})
 ```
 
 ```output
-73601
-[(1000, 661853, 235547, 64158), (1001, 162995, 66225, 0), (1002, 163694, 66251, 0), (1003, 163655, 66355, 739), (1004, 163506, 64744, 1097)]
+73539
+[(1000, 661823, 235421, 64279), (1001, 162995, 66268, 0), (1002, 163748, 66071, 0), (1003, 163669, 66404, 747), (1004, 163506, 64746, 1052)]
 {'running': 0.786, 'ready': 0.0, 'preempted': 0.0, 'futex': 0.214, 'join': 0.0, 'sleep': 0.0}
 ```
 
@@ -399,13 +403,13 @@ print(res.amdahl())
 par-matmul: scaling (region of interest cycles)
 cores  cycles  roi_cycles  time    speedup  efficiency  karp_flatt  insts   ipc    coherence_misses  c2c_transfers  invalidations  noc_messages  noc_flits  exit_code
 -----  ------  ----------  ------  -------  ----------  ----------  ------  -----  ----------------  -------------  -------------  ------------  ---------  ---------
-1      161021  109916      109916  1        1           -           343942  2.136  0                 0              0              0             0          0
-2      111161  59921       59921   1.834    0.9172      0.09031     345221  3.106  16                229            35             0             0          0
-4      86239   34217       34217   3.212    0.8031      0.08174     347126  4.025  28                360            96             0             0          0
-serial_fraction: 0.08437
-max_speedup: 11.85
-predicted: 1,1.844,3.192
-rms_error: 0.01306
+1      160956  109871      109871  1        1           -           343942  2.137  0                 0              0              0             0          0
+2      111082  59926       59926   1.833    0.9167      0.09084     345229  3.108  16                229            35             0             0          0
+4      86314   34210       34210   3.212    0.8029      0.08182     347138  4.022  27                360            95             0             0          0
+serial_fraction: 0.0846
+max_speedup: 11.82
+predicted: 1,1.844,3.19
+rms_error: 0.01374
 ```
 
 `sweep_cores(program, cores=(1, 2, 4, 8), config="ooo-medium", args=None, region="auto", jobs=None, keep_stats=False, params=None, **overrides)` sets `cores` and `sim.multithreaded` for each run. `args` lists the program's arguments after its name, with `"{n}"` for the core count; the default is the core count alone, the thread count of the bundled `par-*` and `mt-*` programs. `region` picks the cycles the speedup uses: `"roi"` the region of interest, `"program"` the whole run, and `"auto"` (the default) the region when every run has one. Pass interconnect or cache settings as `params={"mem.noc.topology": "mesh"}` or as keyword overrides. See [Measuring parallel programs](multicore.html#measuring-parallel-programs) for a full study on 1 to 16 cores.
@@ -420,7 +424,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 ```
 
 ```output
-1.2870537393242858 0.7769683343020382 0.12115183313000451 0.1559289198559642 177
+1.2902641974057727 0.7750350680198809 0.1210889256304385 0.15623670544328502 177
 ```
 
 | Field | Meaning |
@@ -434,7 +438,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 | `unit_samples` | `(instructions, cycles)` of every unit |
 | `detailed` | Full statistics of the measured units |
 
-The confidence interval describes the *statistical* uncertainty: here CPI 0.777 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2896, 0.2% away from the estimate of 1.2871. More units (a smaller `interval`) narrow the interval.
+The confidence interval describes the *statistical* uncertainty: here CPI 0.775 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2905, 0.02% away from the estimate of 1.2903. More units (a smaller `interval`) narrow the interval.
 
 ## Checkpoints and SimPoint
 
@@ -511,12 +515,12 @@ Arguments are passed in the order the kernel reads them with `ld.param`: buffers
 | Control flow | `simd_efficiency`, `branches`, `divergent_branches`, `lane_activity` (issued instructions by number of active lanes) |
 | Issue slots | `stalls` (`issued`, `scoreboard`, `memory`, `pipeline`, `mem_throttle`, `barrier`, `idle`, `drained`), `scheduler_stalls` (the same per scheduler or MIMD core), `unit_mix` (`alu`, `sfu`, `ldst`, `ctrl`, `matrix`) |
 | Global memory | `global_load_insts`, `global_store_insts`, `global_load_transactions`, `global_store_transactions`, `global_atomic_transactions`, `global_requested_bytes`, `global_transferred_bytes`, `coalescing_efficiency` |
-| Local memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `atomic_insts`, `barriers`, `barrier` (barrier timing: `executed`, `sync_arrivals`, `arrive_arrivals`, `wait_mean`, `wait_max`, `wait_total` (arrival skew), `release_latency_cycles`, `fenced`, `fence_drain_cycles`, `sg_wait_cycles`, `wait_by_sg`, `slots_by_sg`, `by_id`) |
+| Local memory, atomics, barriers | `shared_insts`, `shared_bank_conflicts`, `local_bank_rounds`, `atomic_insts`, `barriers`, `barrier` (barrier timing: `executed`, `sync_arrivals`, `arrive_arrivals`, `wait_mean`, `wait_max`, `wait_total` (arrival skew), `release_latency_cycles`, `fenced`, `fence_drain_cycles`, `sg_wait_cycles`, `wait_by_sg`, `slots_by_sg`, `by_id`) |
 | Caches and DRAM | `l1`, `l2` (the same fields as CPU caches), `l1_hit_rate`, `l2_hit_rate`, `dram`, `l2_flush_lines` and `l2_flush_cycles` (the L2 write-back at the end of the launch, included in `dram`) |
 | Profile | `pc_profile` (per instruction: `pc`, `line`, `text`, `execs`, `thread_execs`, `stalls` by reason, `sectors`, `transactions`, `bank_conflicts`, `barrier_wait`), `flops` (`fp32`, `fp16`, `bf16`, `int8`, `matrix_fp16`, `matrix_int8`, `sfu`), `mem_bytes` (`local`, `l1`, `l2`, `dram`), `roofline` (achieved and peak rates, `arithmetic_intensity`, `ridge_point`, `bound`, `ceilings`) |
 | Memory model | `memory_model`, `stale_loads` |
 | Execution model | `exec_model`, `thread_ipc`, `issue_utilization`, `issue_units_per_sm`, `threads_per_issue_unit`, `logical_warp_size`, `reconvergences` and `its_yields` (ITS), `collectives` and `coalesce_merges` (MIMD) |
-| Time series | `timeline` (needs `timeline_interval`; every sample has `barrier_warps`, the SGs waiting at a barrier on average) |
+| Time series | `timeline` (needs `timeline_interval`; every sample has `barrier_warps`, the SGs waiting at a barrier on average; a launch keeps at most 65,536 samples: past that, adjacent samples of each CU merge in pairs and the interval doubles, so a long launch's timeline stays regular, as a run with the coarser interval records it) |
 
 The [GPU guide](gpu-simt.html) explains them, and the [results page](results.html#work-group-barriers) the barrier fields. `stats.hot_instructions(n)` returns the `n` instructions that took the most issue slots, `stats.profile_table(n)` prints them, `stats.barrier_table()` lists the barrier instructions with their issue slots and SG wait, `stats.bound()` gives the roofline verdict, and `stats.plot_roofline()` draws the roofline with matplotlib.
 

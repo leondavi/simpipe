@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::{self, text::LayoutJob, Color32, FontId, RichText, Stroke, TextFormat};
+use eframe::egui::{self, pos2, text::LayoutJob, vec2, Color32, FontId, RichText, Stroke, TextFormat};
 use egui_plot::Line;
 
 use crate::app::App;
@@ -106,33 +106,37 @@ pub fn highlight(text: &str) -> LayoutJob {
     job
 }
 
+/// The Kernel tab's one-line description of an assembled kernel.
+/// A pane's caption on a row `h` high: the text is shortened (in full on
+/// hover) to leave room for what `right` adds from the right edge.
+fn pane_caption(ui: &mut egui::Ui, w: f32, h: f32, text: &str, right: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(vec2(w, h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.set_min_size(vec2(w, h));
+        right(ui);
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(theme::caption(text)).truncate());
+        });
+    });
+}
+
+fn kernel_summary(name: &str, instrs: usize, regs: u32, local_bytes: u32, params: u32) -> String {
+    format!(
+        "{name}  ·  {instrs} instructions  ·  {regs} registers  ·  {local_bytes} B local memory  ·  {params} params"
+    )
+}
+
 impl App {
     pub(crate) fn kernel_tab(&mut self, ui: &mut egui::Ui) {
+        // The buttons are placed first, from the right, so the summary gets
+        // the width that is left and is shortened (full text on hover)
+        // instead of running under them on a narrow window.
         ui.horizontal(|ui| {
-            widgets::icon(ui, Icon::Gpu, 16.0, theme::TEXT_2);
-            ui.label(theme::h(&self.kernel_name));
-            ui.add_space(8.0);
-            match &self.kernel {
-                Ok(k) => {
-                    widgets::icon(ui, Icon::Check, 14.0, theme::SUCCESS);
-                    ui.label(theme::dim(format!(
-                        "{}  ·  {} instructions  ·  {} registers  ·  {} B local memory  ·  {} params",
-                        k.name,
-                        k.instrs.len(),
-                        k.regs_used,
-                        k.shared_bytes,
-                        k.params_used
-                    )));
-                }
-                Err(_) => {
-                    widgets::icon(ui, Icon::Warn, 14.0, theme::ERROR);
-                    ui.label(RichText::new("Assembly failed").color(theme::ERROR));
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button(ui, Some(Icon::Save), "Save", Kind::Secondary).clicked() {
-                    if let Some(p) =
-                        rfd::FileDialog::new().add_filter("SIMT", &["simt"]).set_file_name("kernel.simt").save_file()
+                    if let Some(p) = crate::dialogs::FileDialog::new()
+                        .add_filter("SIMT", &["simt"])
+                        .set_file_name("kernel.simt")
+                        .save_file()
                     {
                         if let Err(e) = std::fs::write(&p, &self.kernel_src) {
                             self.log(crate::app::Level::Error, e.to_string());
@@ -142,15 +146,44 @@ impl App {
                 if widgets::button(ui, Some(Icon::Check), "Assemble", Kind::Secondary).clicked() {
                     self.assemble();
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    widgets::icon(ui, Icon::Gpu, 16.0, theme::TEXT_2);
+                    ui.label(theme::h(&self.kernel_name));
+                    ui.add_space(8.0);
+                    match &self.kernel {
+                        Ok(k) => {
+                            widgets::icon(ui, Icon::Check, 14.0, theme::SUCCESS);
+                            ui.add(
+                                egui::Label::new(theme::dim(kernel_summary(
+                                    &k.name,
+                                    k.instrs.len(),
+                                    k.regs_used,
+                                    k.shared_bytes,
+                                    k.params_used,
+                                )))
+                                .truncate(),
+                            );
+                        }
+                        Err(_) => {
+                            widgets::icon(ui, Icon::Warn, 14.0, theme::ERROR);
+                            ui.label(RichText::new("Assembly failed").color(theme::ERROR));
+                        }
+                    }
+                });
             });
         });
         ui.add_space(8.0);
         let err_line = self.kernel.as_ref().err().and_then(|e| parse_err_line(e));
-        let w = ui.available_width();
+        // Two equal panes that always fit the width, their captions on
+        // rows of one height so the frames line up.
+        let gap = 16.0;
+        let pane_w = ((ui.available_width() - gap) / 2.0).floor();
+        let cap_h = ui.spacing().interact_size.y;
         ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             ui.vertical(|ui| {
-                ui.set_width(w * 0.5 - 8.0);
-                ui.label(theme::caption("Source"));
+                ui.set_width(pane_w);
+                pane_caption(ui, pane_w, cap_h, "Source", |_| {});
                 theme::card_frame().fill(theme::BG).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("kernel_src")
@@ -158,32 +191,44 @@ impl App {
                         .max_height(ui.available_height() - 70.0)
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
-                                let lines = self.kernel_src.lines().count().max(1);
-                                let mut job = egui::text::LayoutJob::default();
-                                for i in 1..=lines {
-                                    let c = if Some(i) == err_line { theme::ERROR } else { theme::TEXT_3 };
-                                    job.append(
-                                        &format!("{i:>3}\n"),
-                                        0.0,
-                                        TextFormat::simple(FontId::monospace(13.0), c),
-                                    );
-                                }
-                                ui.label(job);
+                                // The gutter is painted after the editor, from
+                                // its layout: a line that wraps has one number,
+                                // on its first row.
+                                let font = FontId::monospace(13.0);
+                                let digits = self.kernel_src.lines().count().max(1).to_string().len().max(3);
+                                let gutter_w = widgets::text_width(ui, &"9".repeat(digits), font.clone());
+                                let (gutter, _) = ui.allocate_exact_size(vec2(gutter_w, 1.0), egui::Sense::hover());
                                 let mut layouter =
                                     |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| -> Arc<egui::Galley> {
                                         let mut job = highlight(buf.as_str());
                                         job.wrap.max_width = wrap;
                                         ui.fonts_mut(|f| f.layout_job(job))
                                     };
-                                let resp = ui.add(
-                                    egui::TextEdit::multiline(&mut self.kernel_src)
-                                        .code_editor()
-                                        .frame(egui::Frame::NONE)
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(30)
-                                        .layouter(&mut layouter),
-                                );
-                                if resp.changed() {
+                                let out = egui::TextEdit::multiline(&mut self.kernel_src)
+                                    .code_editor()
+                                    .frame(egui::Frame::NONE)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(30)
+                                    .layouter(&mut layouter)
+                                    .show(ui);
+                                let p = ui.painter();
+                                let (mut line, mut first_row) = (1usize, true);
+                                for row in &out.galley.rows {
+                                    if first_row {
+                                        let c = if Some(line) == err_line { theme::ERROR } else { theme::TEXT_3 };
+                                        let y = out.galley_pos.y + row.min_y();
+                                        p.text(
+                                            pos2(gutter.right(), y),
+                                            egui::Align2::RIGHT_TOP,
+                                            line.to_string(),
+                                            font.clone(),
+                                            c,
+                                        );
+                                        line += 1;
+                                    }
+                                    first_row = row.ends_with_newline;
+                                }
+                                if out.response.changed() {
                                     self.kernel = gpu_quick_check(&self.kernel_src);
                                 }
                             });
@@ -204,32 +249,35 @@ impl App {
                 }
             });
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::caption("Assembled listing with automatic reconvergence points"));
-                    if let Some(pc) = self.gpu_cores.listing_pc {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, Icon::Close, "Clear the highlight").clicked() {
-                                self.gpu_cores.listing_pc = None;
-                            }
-                            ui.label(
-                                RichText::new(format!("PC {pc} from the Cores tab")).size(11.5).color(theme::ACCENT),
-                            );
-                        });
+                ui.set_width(pane_w);
+                let pc = self.gpu_cores.listing_pc;
+                let mut clear = false;
+                pane_caption(ui, pane_w, cap_h, "Assembled listing with automatic reconvergence points", |ui| {
+                    if let Some(pc) = pc {
+                        if widgets::icon_button(ui, Icon::Close, "Clear the highlight").clicked() {
+                            clear = true;
+                        }
+                        ui.label(RichText::new(format!("PC {pc} from the Cores tab")).size(11.5).color(theme::ACCENT));
                     }
                 });
+                if clear {
+                    self.gpu_cores.listing_pc = None;
+                }
                 theme::card_frame().inner_margin(egui::Margin::same(10)).show(ui, |ui| {
                     let at = self.cores_pc_counts();
                     let (focus, scroll) = (self.gpu_cores.listing_pc, &mut self.gpu_cores.listing_scroll);
-                    egui::ScrollArea::vertical().id_salt("kernel_listing").auto_shrink([false, false]).show(ui, |ui| {
-                        match &self.kernel {
-                            Ok(k) => {
-                                crate::gpu_cores::kernel_listing(ui, k, focus, scroll, &at);
+                    let out =
+                        egui::ScrollArea::both().id_salt("kernel_listing").auto_shrink([false, false]).show(ui, |ui| {
+                            match &self.kernel {
+                                Ok(k) => {
+                                    crate::gpu_cores::kernel_listing(ui, k, focus, scroll, &at);
+                                }
+                                Err(_) => {
+                                    ui.label(theme::hint("Fix the error to see the listing."));
+                                }
                             }
-                            Err(_) => {
-                                ui.label(theme::hint("Fix the error to see the listing."));
-                            }
-                        }
-                    });
+                        });
+                    widgets::note_hscroll(ui.ctx(), out.inner_rect);
                 });
             });
         });
@@ -389,7 +437,7 @@ impl App {
                         ui,
                         &mut v["its"]["yield_backedges"],
                         "Yield after back-edges",
-                        "Waiting threads are released when the running threads of their SG spin: this many backward branches of a loop that reads memory, with unchanged registers and no thread arriving at the barrier in between (forward progress for spin locks).",
+                        "Waiting threads are released when the running threads of their SG spin: this many backward branches of a loop whose exit depends on memory, with unchanged registers and no thread arriving at the barrier in between (forward progress for spin locks).",
                         1 << 20,
                     );
                 });
@@ -454,6 +502,7 @@ impl App {
         // Shared, so the copy is cheap.
         let s = r.stats.clone();
         let mimd = s.exec_model == "mimd";
+        let launching = self.gpu_first_issue_pending();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label(theme::dim(format!(
                 "Kernel {}  ·  {} model  ·  grid {:?}  ·  WG {:?}  ·  {} {} per WG  ·  {} registers per thread",
@@ -465,6 +514,16 @@ impl App {
                 if mimd { "threads" } else { "SGs" },
                 s.regs_per_thread
             )));
+            if let Some(first) = launching {
+                // The launch overhead: every issue slot is idle until then.
+                ui.label(
+                    theme::hint(format!(
+                        "Launching  ·  the first WGs issue at cycle {} (kernel and WG launch latency)",
+                        widgets::fmt_sep(first)
+                    ))
+                    .color(theme::ACCENT),
+                );
+            }
             ui.add_space(6.0);
             kpi_grid(
                 ui,
@@ -501,229 +560,34 @@ impl App {
             );
             let w = ui.available_width();
             let colw = (w - 14.0) / 2.0;
+            // Two columns of cards, placed so they end at about the same
+            // height (see `DashLayout`).
+            let mut cards =
+                vec![DashCard::Issue, DashCard::Timeline, DashCard::Occupancy, DashCard::Exec, DashCard::Mix];
+            cards.push(DashCard::Roofline);
+            if s.barrier.executed > 0 {
+                cards.push(DashCard::Barrier);
+            }
+            cards.extend([DashCard::Ipc, DashCard::Memory]);
+            let left = DashLayout::place(ui, &cards, colw);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 14.0;
-                ui.vertical(|ui| {
-                    ui.set_width(colw);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section_help(
-                            ui,
-                            "Issue-slot breakdown",
-                            "What each scheduler issue slot did: issued an instruction, or why it could not.",
-                        );
-                        let f = s.stalls.fractions();
-                        let parts: Vec<(&str, f64, Color32)> =
-                            f.iter().enumerate().map(|(i, (n, v))| (*n, *v, theme::SERIES[i % 8])).collect();
-                        stacked_bar(ui, &parts, None);
-                    });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section(ui, "Occupancy and efficiency");
-                        gauge(ui, "Achieved occupancy", s.achieved_occupancy, theme::ACCENT);
-                        gauge(
-                            ui,
-                            "Theoretical occupancy",
-                            s.theoretical_occupancy,
-                            theme::mix(theme::CARD, theme::ACCENT, 0.55),
-                        );
-                        if mimd {
-                            gauge(ui, "Core utilization", s.issue_utilization, theme::SERIES[2]);
-                        } else {
-                            gauge(ui, "SIMD efficiency", s.simd_efficiency, theme::SERIES[2]);
-                        }
-                        gauge(ui, "Coalescing", s.coalescing_efficiency, theme::SERIES[1]);
-                        gauge(ui, "L1 hit rate", s.l1_hit_rate, theme::SERIES[4]);
-                        gauge(ui, "L2 hit rate", s.l2_hit_rate, theme::SERIES[6]);
-                        ui.label(theme::hint(format!(
-                            "Limited by {}  ·  {}",
-                            limiter_label(&s.occupancy_limiter, mimd),
-                            wgs_per_cu(s.blocks_per_sm)
-                        )));
-                        if s.l1_hit_rate == 0.0 {
-                            ui.label(theme::hint("L1 hit rate 0%: this kernel has no data reuse in L1."));
+                for side in [true, false] {
+                    ui.vertical(|ui| {
+                        ui.set_width(colw);
+                        let mut first = true;
+                        for (c, _) in cards.iter().zip(&left).filter(|(_, l)| **l == side) {
+                            if !first {
+                                ui.add_space(DASH_GAP);
+                            }
+                            first = false;
+                            dash_card(ui, c.name(), colw - 30.0, |ui| dash_card_body(ui, *c, &s, r, mimd));
                         }
                     });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section(ui, "Instruction mix (SG instructions)");
-                        let u = &s.unit_mix;
-                        let mut items = vec![
-                            ("ALU".to_string(), u.alu as f64, theme::ACCENT),
-                            ("SFU".to_string(), u.sfu as f64, theme::ACCENT),
-                            ("Load / store".to_string(), u.ldst as f64, theme::ACCENT),
-                            ("Control".to_string(), u.ctrl as f64, theme::ACCENT),
-                            ("Matrix".to_string(), u.matrix as f64, theme::ACCENT),
-                        ];
-                        items.retain(|i| i.1 > 0.0 || i.0 != "Matrix");
-                        items.sort_by(|a, b| b.1.total_cmp(&a.1));
-                        bar_list(ui, &items, None, &|v| fmt_count(v as u64));
-                    });
-                    if s.barrier.executed > 0 {
-                        ui.add_space(12.0);
-                        theme::card_frame().show(ui, |ui| {
-                            ui.set_width(colw - 30.0);
-                            barrier_panel(ui, &s);
-                        });
-                    }
-                });
-                ui.vertical(|ui| {
-                    ui.set_width(colw);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section(ui, "Timeline (all CUs)");
-                        if s.timeline.is_empty() {
-                            ui.label(theme::hint("Set timeline_interval > 0 in the GPU configuration."));
-                        } else {
-                            let mut warps: BTreeMap<u64, f64> = BTreeMap::new();
-                            let mut issued: BTreeMap<u64, f64> = BTreeMap::new();
-                            let mut mem: BTreeMap<u64, f64> = BTreeMap::new();
-                            let mut at_bar: BTreeMap<u64, f64> = BTreeMap::new();
-                            for t in &s.timeline {
-                                *warps.entry(t.cycle).or_default() += t.active_warps;
-                                *issued.entry(t.cycle).or_default() += t.issued as f64;
-                                *mem.entry(t.cycle).or_default() += t.stalls.memory as f64;
-                                *at_bar.entry(t.cycle).or_default() += t.barrier_warps;
-                            }
-                            if at_bar.values().all(|&v| v == 0.0) {
-                                at_bar.clear();
-                            }
-                            // Long launches: about PLOT_POINTS points per plot.
-                            let to_pts = |m: &BTreeMap<u64, f64>| {
-                                let pts: Vec<[f64; 2]> = m.iter().map(|(&c, &v)| [c as f64, v]).collect();
-                                widgets::decimate(&pts, widgets::PLOT_POINTS)
-                            };
-                            // Under MIMD every lane is a thread of its own: the SG slots are thread groups.
-                            let (resident, waiting) = if mimd {
-                                ("Resident thread groups", "Thread groups waiting at barriers")
-                            } else {
-                                ("Active SGs", "SGs waiting at barriers")
-                            };
-                            let plots: Vec<(&str, &BTreeMap<u64, f64>, Color32)> = [
-                                (resident, &warps, theme::SERIES[0]),
-                                ("Issued per interval", &issued, theme::SERIES[2]),
-                                ("Memory stalls per interval", &mem, theme::SERIES[1]),
-                                (waiting, &at_bar, theme::SERIES[5]),
-                            ]
-                            .into_iter()
-                            .filter(|p| !p.1.is_empty())
-                            .collect();
-                            let last = plots.len().saturating_sub(1);
-                            for (k, (name, m, c)) in plots.into_iter().enumerate() {
-                                let pts = to_pts(m);
-                                ui.label(theme::caption(name));
-                                let mut plot = crate::views::time_plot(
-                                    &format!("gpu_{name}"),
-                                    if k == last { 96.0 } else { 80.0 },
-                                )
-                                .include_y(widgets::plot_top(&pts))
-                                .y_axis_formatter(|m, _| widgets::fmt_axis_fine(m.value));
-                                // The bottom plot carries the shared time axis's title.
-                                if k == last {
-                                    plot = plot.x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3));
-                                }
-                                plot.show(ui, |p| {
-                                    p.line(Line::new(name, pts).color(c).width(1.5));
-                                });
-                            }
-                        }
-                    });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        exec_model_panel(ui, &s);
-                    });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        crate::gpu_profile::roofline_card(ui, &s);
-                    });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section(ui, "IPC per CU");
-                        let items: Vec<(String, f64, Color32)> = s
-                            .ipc_per_sm
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| (format!("CU {i}"), *v, theme::ACCENT_2))
-                            .collect();
-                        egui::ScrollArea::vertical().id_salt("sm_ipc").max_height(240.0).show(ui, |ui| {
-                            bar_list(ui, &items, None, &|v| format!("{v:.2}"));
-                        });
-                    });
-                    ui.add_space(12.0);
-                    theme::card_frame().show(ui, |ui| {
-                        ui.set_width(colw - 30.0);
-                        section(ui, "Memory");
-                        egui::Grid::new("gmem").num_columns(4).spacing([16.0, 5.0]).show(ui, |ui| {
-                            let rows: [(&str, u64, &str, u64); 6] = [
-                                (
-                                    "Global load insts",
-                                    s.global_load_insts,
-                                    "Load transactions",
-                                    s.global_load_transactions,
-                                ),
-                                (
-                                    "Global store insts",
-                                    s.global_store_insts,
-                                    "Store transactions",
-                                    s.global_store_transactions,
-                                ),
-                                (
-                                    "Requested bytes",
-                                    s.global_requested_bytes,
-                                    "Transferred bytes",
-                                    s.global_transferred_bytes,
-                                ),
-                                ("Local-memory insts", s.shared_insts, "Bank conflicts", s.shared_bank_conflicts),
-                                ("Atomics", s.atomic_insts, "Barriers", s.barriers),
-                                ("DRAM reads", s.dram.reads, "DRAM writes", s.dram.writes),
-                            ];
-                            for (a, av, b, bv) in rows {
-                                ui.label(theme::dim(a));
-                                ui.label(RichText::new(fmt_count(av)).monospace());
-                                ui.label(theme::dim(b));
-                                ui.label(RichText::new(fmt_count(bv)).monospace());
-                                ui.end_row();
-                            }
-                        });
-                        ui.add_space(8.0);
-                        egui::Grid::new("gcache").num_columns(5).spacing([16.0, 5.0]).show(ui, |ui| {
-                            for h in ["Cache", "Accesses", "Hits", "Misses", "MSHR merges"] {
-                                ui.label(theme::caption(h));
-                            }
-                            ui.end_row();
-                            for (n, c) in [("L1 (all CUs)", &s.l1), ("L2", &s.l2)] {
-                                ui.label(RichText::new(n).family(theme::semibold()).color(theme::TEXT));
-                                ui.label(RichText::new(fmt_count(c.accesses)).monospace());
-                                ui.label(RichText::new(fmt_count(c.hits)).monospace());
-                                ui.label(RichText::new(fmt_count(c.misses)).monospace());
-                                ui.label(RichText::new(fmt_count(c.mshr_merges)).monospace());
-                                ui.end_row();
-                            }
-                        });
-                        let d = &s.dram;
-                        let rows = (d.row_hits + d.row_misses + d.row_conflicts).max(1);
-                        ui.label(theme::hint(format!(
-                            "DRAM row-hit rate {:.1}%  ·  average read latency {:.0} cycles",
-                            d.row_hits as f64 * 100.0 / rows as f64,
-                            d.total_latency as f64 / d.reads.max(1) as f64
-                        )));
-                        if s.memory_model == "relaxed" {
-                            ui.label(theme::hint(format!(
-                                "Relaxed memory model: {} loads returned stale L1 data.",
-                                fmt_count(s.stale_loads)
-                            )));
-                        }
-                    });
-                });
+                }
             });
             ui.add_space(12.0);
-            theme::card_frame().show(ui, |ui| {
-                ui.set_width(w - 30.0);
+            dash_card(ui, "profile", w - 30.0, |ui| {
                 crate::gpu_profile::pc_profile_card(ui, &s);
             });
         });
@@ -802,13 +666,281 @@ impl App {
     }
 }
 
+/// A GPU Dashboard card whose contents are `inner` points wide (the frame
+/// adds its margins). In screenshot mode the card `SIMPIPE_UI_GPU_DASH_SCROLL`
+/// names is scrolled into view, and a card wider than its column is
+/// reported on standard error (once per card), for layout checks.
+fn dash_card<R>(ui: &mut egui::Ui, name: &str, inner: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let card = theme::card_frame().show(ui, |ui| {
+        ui.set_width(inner);
+        add(ui)
+    });
+    let h = card.response.rect.height();
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(("gpu_dash_card_h", name)), h));
+    if let Some(shot) = shot_layout() {
+        let r = card.response.rect;
+        if shot.scroll_to.as_deref() == Some(name) {
+            ui.scroll_to_rect(r, Some(egui::Align::Center));
+        }
+        let allowed = inner + CARD_MARGINS;
+        if r.width() > allowed + 0.5 && shot.reported.lock().is_ok_and(|mut s| s.insert(name.to_string())) {
+            eprintln!("overflow: GPU Dashboard card {name} is {:.0} points wide, {allowed:.0} allowed", r.width());
+        }
+    }
+    card.inner
+}
+
+/// The cards of the GPU Dashboard's two columns, in reading order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DashCard {
+    Issue,
+    Timeline,
+    Occupancy,
+    Exec,
+    Mix,
+    Roofline,
+    Barrier,
+    Ipc,
+    Memory,
+}
+
+impl DashCard {
+    /// The card's name (`SIMPIPE_UI_GPU_DASH_SCROLL`, layout reports).
+    fn name(self) -> &'static str {
+        match self {
+            DashCard::Issue => "issue",
+            DashCard::Timeline => "timeline",
+            DashCard::Occupancy => "occupancy",
+            DashCard::Exec => "exec",
+            DashCard::Mix => "mix",
+            DashCard::Roofline => "roofline",
+            DashCard::Barrier => "barrier",
+            DashCard::Ipc => "ipc",
+            DashCard::Memory => "memory",
+        }
+    }
+}
+
+/// Space between two cards of a column.
+const DASH_GAP: f32 = 12.0;
+
+/// Where the dashboard's cards go: each, in reading order, into the column
+/// that ends higher, by the heights the cards had in the last frame, so
+/// both columns end at about the same height. The placement is kept until
+/// the cards, the column width or a card's height change markedly, so a
+/// live launch never makes cards jump between columns.
+#[derive(Clone, Default)]
+struct DashLayout {
+    cards: Vec<DashCard>,
+    colw: f32,
+    heights: Vec<f32>,
+    left: Vec<bool>,
+}
+
+impl DashLayout {
+    /// A card's height changes by more than this before the cards move.
+    const SLACK: f32 = 48.0;
+
+    /// The column of each of `cards` (true: the left one).
+    fn place(ui: &egui::Ui, cards: &[DashCard], colw: f32) -> Vec<bool> {
+        let id = egui::Id::unique("gpu_dash_layout");
+        let heights: Vec<f32> = cards.iter().map(|c| card_height(ui, c.name())).collect();
+        let mut lay: DashLayout = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        let known = heights.iter().all(|h| *h > 0.0);
+        let stale = lay.cards != cards
+            || (lay.colw - colw).abs() > 1.0
+            || lay.heights.iter().zip(&heights).any(|(a, b)| (a - b).abs() > Self::SLACK)
+            || (known && lay.heights.iter().any(|h| *h <= 0.0));
+        if stale {
+            lay =
+                DashLayout { cards: cards.to_vec(), colw, heights: heights.clone(), left: balance(&heights, DASH_GAP) };
+            ui.data_mut(|d| d.insert_temp(id, lay.clone()));
+        }
+        lay.left
+    }
+}
+
+/// Greedy two-column placement: each item, in order, goes into the column
+/// that ends higher (the left one on a tie). Unknown heights (0) count as
+/// an average card. Returns true for the left column.
+fn balance(heights: &[f32], gap: f32) -> Vec<bool> {
+    let known: Vec<f32> = heights.iter().copied().filter(|h| *h > 0.0).collect();
+    let typical = if known.is_empty() { 300.0 } else { known.iter().sum::<f32>() / known.len() as f32 };
+    let (mut l, mut r) = (0.0f32, 0.0f32);
+    heights
+        .iter()
+        .map(|&h| {
+            let h = if h > 0.0 { h } else { typical };
+            let left = l <= r;
+            if left {
+                l += h + gap;
+            } else {
+                r += h + gap;
+            }
+            left
+        })
+        .collect()
+}
+
+/// The height a dashboard card had in the last frame (0 before it was drawn).
+fn card_height(ui: &egui::Ui, name: &str) -> f32 {
+    ui.data(|d| d.get_temp(egui::Id::unique(("gpu_dash_card_h", name)))).unwrap_or(0.0)
+}
+
+/// One card of the GPU Dashboard's columns.
+fn dash_card_body(
+    ui: &mut egui::Ui,
+    card: DashCard,
+    s: &simpipe_core::gpu::LaunchStats,
+    r: &crate::worker::GpuResult,
+    mimd: bool,
+) {
+    match card {
+        DashCard::Issue => {
+            section_help(
+                ui,
+                "Issue-slot breakdown",
+                "What each scheduler issue slot did: issued an instruction, or why it could not.",
+            );
+            let f = s.stalls.fractions();
+            let parts: Vec<(&str, f64, Color32)> =
+                f.iter().enumerate().map(|(i, (n, v))| (*n, *v, theme::SERIES[i % 8])).collect();
+            stacked_bar(ui, &parts, None);
+        }
+        DashCard::Occupancy => {
+            section(ui, "Occupancy and efficiency");
+            gauge(ui, "Achieved occupancy", s.achieved_occupancy, theme::ACCENT);
+            gauge(ui, "Theoretical occupancy", s.theoretical_occupancy, theme::mix(theme::CARD, theme::ACCENT, 0.55));
+            if mimd {
+                gauge(ui, "Core utilization", s.issue_utilization, theme::SERIES[2]);
+            } else {
+                gauge(ui, "SIMD efficiency", s.simd_efficiency, theme::SERIES[2]);
+            }
+            gauge(ui, "Coalescing", s.coalescing_efficiency, theme::SERIES[1]);
+            gauge(ui, "L1 hit rate", s.l1_hit_rate, theme::SERIES[4]);
+            gauge(ui, "L2 hit rate", s.l2_hit_rate, theme::SERIES[6]);
+            ui.label(theme::hint(format!(
+                "Limited by {}  ·  {}",
+                limiter_label(&s.occupancy_limiter, mimd),
+                wgs_per_cu(s.blocks_per_sm)
+            )));
+            if s.l1_hit_rate == 0.0 {
+                ui.label(theme::hint("L1 hit rate 0%: this kernel has no data reuse in L1."));
+            }
+        }
+        DashCard::Mix => {
+            section(ui, "Instruction mix (SG instructions)");
+            let u = &s.unit_mix;
+            let mut items = vec![
+                ("ALU".to_string(), u.alu as f64, theme::ACCENT),
+                ("SFU".to_string(), u.sfu as f64, theme::ACCENT),
+                ("Load / store".to_string(), u.ldst as f64, theme::ACCENT),
+                ("Control".to_string(), u.ctrl as f64, theme::ACCENT),
+                ("Matrix".to_string(), u.matrix as f64, theme::ACCENT),
+            ];
+            items.retain(|i| i.1 > 0.0 || i.0 != "Matrix");
+            items.sort_by(|a, b| b.1.total_cmp(&a.1));
+            bar_list(ui, &items, None, &|v| fmt_count(v as u64));
+        }
+        DashCard::Barrier => {
+            barrier_panel(ui, s);
+        }
+        DashCard::Timeline => {
+            section(ui, "Timeline (all CUs)");
+            if s.timeline.is_empty() {
+                ui.label(theme::hint("Set timeline_interval > 0 in the GPU configuration."));
+            } else {
+                let mut warps: BTreeMap<u64, f64> = BTreeMap::new();
+                let mut issued: BTreeMap<u64, f64> = BTreeMap::new();
+                let mut mem: BTreeMap<u64, f64> = BTreeMap::new();
+                let mut at_bar: BTreeMap<u64, f64> = BTreeMap::new();
+                for t in &s.timeline {
+                    *warps.entry(t.cycle).or_default() += t.active_warps;
+                    *issued.entry(t.cycle).or_default() += t.issued as f64;
+                    *mem.entry(t.cycle).or_default() += t.stalls.memory as f64;
+                    *at_bar.entry(t.cycle).or_default() += t.barrier_warps;
+                }
+                if at_bar.values().all(|&v| v == 0.0) {
+                    at_bar.clear();
+                }
+                // Long launches: about PLOT_POINTS points per plot.
+                let to_pts = |m: &BTreeMap<u64, f64>| {
+                    let pts: Vec<[f64; 2]> = m.iter().map(|(&c, &v)| [c as f64, v]).collect();
+                    widgets::decimate(&pts, widgets::PLOT_POINTS)
+                };
+                // Under MIMD every lane is a thread of its own: the SG slots are thread groups.
+                let (resident, waiting) = if mimd {
+                    ("Resident thread groups", "Thread groups waiting at barriers")
+                } else {
+                    ("Active SGs", "SGs waiting at barriers")
+                };
+                let plots: Vec<(&str, &BTreeMap<u64, f64>, Color32)> = [
+                    (resident, &warps, theme::SERIES[0]),
+                    ("Issued per interval", &issued, theme::SERIES[2]),
+                    ("Memory stalls per interval", &mem, theme::SERIES[1]),
+                    (waiting, &at_bar, theme::SERIES[5]),
+                ]
+                .into_iter()
+                .filter(|p| !p.1.is_empty())
+                .collect();
+                let last = plots.len().saturating_sub(1);
+                for (k, (name, m, c)) in plots.into_iter().enumerate() {
+                    let pts = to_pts(m);
+                    ui.label(theme::caption(name));
+                    let mut plot = crate::views::time_plot(&format!("gpu_{name}"), if k == last { 96.0 } else { 80.0 })
+                        .include_y(widgets::plot_top(&pts))
+                        .y_axis_formatter(|m, _| widgets::fmt_axis_fine(m.value));
+                    // The bottom plot carries the shared time axis's title.
+                    if k == last {
+                        plot = plot.x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3));
+                    }
+                    plot.show(ui, |p| {
+                        p.line(Line::new(name, pts).color(c).width(1.5));
+                    });
+                }
+            }
+        }
+        DashCard::Exec => {
+            exec_model_panel(ui, s);
+        }
+        DashCard::Roofline => {
+            crate::gpu_profile::roofline_card(ui, s);
+        }
+        DashCard::Ipc => {
+            let cores = r.cores.as_deref();
+            crate::gpu_ipc::card(ui, &crate::gpu_ipc::Input { stats: s, cores });
+        }
+        DashCard::Memory => crate::gpu_profile::memory_card(ui, s),
+    }
+}
+
+/// The horizontal margins and border of `theme::card_frame`.
+const CARD_MARGINS: f32 = 30.0;
+
+/// Screenshot-mode layout checks (read once; `None` outside screenshot mode).
+struct ShotLayout {
+    scroll_to: Option<String>,
+    reported: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+fn shot_layout() -> Option<&'static ShotLayout> {
+    static S: std::sync::OnceLock<Option<ShotLayout>> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        std::env::var_os("SIMPIPE_UI_SHOTS").map(|_| ShotLayout {
+            scroll_to: std::env::var("SIMPIPE_UI_GPU_DASH_SCROLL").ok(),
+            reported: Default::default(),
+        })
+    })
+    .as_ref()
+}
+
 /// Extract "line N" from an assembler error message.
 /// Display name of an occupancy limiter reported by the simulator.
-/// The occupancy limiter in the UI's words; under MIMD the SG slots hold
-/// one thread each.
+/// The occupancy limiter in the UI's words; under MIMD the slots are thread
+/// contexts (the simulator says so itself; older results said "SGs").
 pub(crate) fn limiter_label(lim: &str, mimd: bool) -> &str {
     match lim {
-        "warps" | "SGs" if mimd => "thread slots",
+        "warps" | "SGs" if mimd => "thread contexts",
         "warps" => "SGs",
         "blocks" => "WGs",
         "shared_memory" => "local memory",
@@ -1004,12 +1136,30 @@ fn gpu_quick_check(src: &str) -> Result<simpipe_core::gpu::Kernel, String> {
 mod tests {
     use super::*;
 
+    /// The dashboard's columns end at about the same height: each card
+    /// goes, in order, into the column that ends higher.
+    #[test]
+    fn dashboard_cards_balance_the_columns() {
+        // issue, timeline, occupancy, exec, mix, roofline, ipc, memory
+        let h = [110.0, 520.0, 330.0, 240.0, 210.0, 380.0, 330.0, 300.0];
+        let left = balance(&h, DASH_GAP);
+        let col = |side: bool| h.iter().zip(&left).filter(|(_, l)| **l == side).map(|(h, _)| h + DASH_GAP).sum::<f32>();
+        let (l, r) = (col(true), col(false));
+        assert!((l - r).abs() <= 330.0, "left {l}, right {r}: {left:?}");
+        // The fixed order, left before right on a tie.
+        assert!(left[0]);
+        assert!(!left[1]);
+        // Unknown heights alternate the columns.
+        assert_eq!(balance(&[0.0; 4], DASH_GAP), vec![true, false, true, false]);
+    }
+
     #[test]
     fn occupancy_wording() {
         assert_eq!(wgs_per_cu(1), "1 WG per CU");
         assert_eq!(wgs_per_cu(4), "4 WGs per CU");
         assert_eq!(limiter_label("SGs", false), "SGs");
-        assert_eq!(limiter_label("SGs", true), "thread slots", "MIMD has no SGs to run out of");
+        assert_eq!(limiter_label("SGs", true), "thread contexts", "MIMD has no SGs to run out of");
+        assert_eq!(limiter_label("thread contexts", true), "thread contexts");
         assert_eq!(limiter_label("local memory", true), "local memory");
     }
 

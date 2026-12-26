@@ -1,0 +1,15 @@
+# research-medium with wider compute units: 64-lane ALUs behind the four
+# schedulers of each CU.
+#   simpipe gpu examples/gpu/saxpy.simt -c wide-cu-gpu ...
+preset = "research-medium"
+name = "wide-cu-gpu"
+
+[arch]
+name = "wide-cu-gpu"
+description = "research-medium with 64-lane ALUs behind four schedulers per CU"
+kind = "gpu"
+version = "1"
+tags = ["research"]
+
+[alu]
+lanes = 64

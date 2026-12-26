@@ -8,6 +8,8 @@ lede: simpipe tells you how fast a program would run on a given machine, and why
 <a class="card" href="quick-start.html"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg><span><strong>Quick start</strong><span>Install simpipe with one line and run a first benchmark in about five minutes.</span></span></a>
 <a class="card" href="gui.html"><svg class="icon" aria-hidden="true"><use href="#i-window"/></svg><span><strong>GUI tour</strong><span>Watch instructions move through the pipeline and read the dashboards.</span></span></a>
 <a class="card" href="python.html"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg><span><strong>Python guide</strong><span>Configurations, sweeps, statistics and GPU launches from a script or notebook.</span></span></a>
+<a class="card" href="custom-architectures.html"><svg class="icon" aria-hidden="true"><use href="#i-cpu"/></svg><span><strong>Custom architectures</strong><span>Design your own CPU or GPU in Python, draw it, run it and share it by name.</span></span></a>
+<a class="card" href="python-components.html"><svg class="icon" aria-hidden="true"><use href="#i-tip"/></svg><span><strong>Hardware in Python</strong><span>Prototype an accelerator with NumPy and run it inside a simulated core or GPU.</span></span></a>
 <a class="card" href="gpu-simt.html"><svg class="icon" aria-hidden="true"><use href="#i-gpu"/></svg><span><strong>GPU programming</strong><span>Write SIMT kernels from a first vector add to tuned local-memory code.</span></span></a>
 <a class="card" href="teaching.html"><svg class="icon" aria-hidden="true"><use href="#i-school"/></svg><span><strong>Teaching labs</strong><span>Twelve ready-to-use labs with commands, observations and questions.</span></span></a>
 <a class="card" href="configuration.html"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg><span><strong>Configuration reference</strong><span>Every parameter, its default and what it does.</span></span></a>
@@ -116,10 +118,11 @@ All three use the same engine and the same configuration tree, so a configuratio
 
 1. **Getting started**: this page and the [quick start](quick-start.html).
 2. **Using simpipe**: the [GUI](gui.html), [running programs](running-programs.html), [multithreaded programs](multicore.html), the [CLI](cli.html), [configuration](configuration.html) and [Python](python.html).
-3. **Analysis**: [understanding results](results.html) (IPC, top-down, MPKI, occupancy and more) and [energy and power](energy.html).
-4. **GPU**: [SIMT programming](gpu-simt.html), [OpenCL kernels](opencl.html) and [CPU + GPU simulation](heterogeneous.html).
-5. **Teaching**: [labs and tips for instructors](teaching.html).
-6. **Reference**: [accuracy](accuracy.html), the [FAQ](faq.html) and [how to cite simpipe](cite.html).
+3. **Custom architectures**: [architectures in Python](custom-architectures.html), [hardware components written in Python](python-components.html), [Python mode](python-mode.html) for the CLI and the app, and [architecture figures](architecture-figures.html).
+4. **Analysis**: [understanding results](results.html) (IPC, top-down, MPKI, occupancy and more) and [energy and power](energy.html).
+5. **GPU**: [SIMT programming](gpu-simt.html), [OpenCL kernels](opencl.html) and [CPU + GPU simulation](heterogeneous.html).
+6. **Teaching**: [labs and tips for instructors](teaching.html).
+7. **Reference**: [accuracy](accuracy.html), the [FAQ](faq.html) and [how to cite simpipe](cite.html).
 
 :::tip Search
 Press <kbd>/</kbd> anywhere in the docs to search. Parameter names such as `mshrs` or `thread_policy` work well as search terms.

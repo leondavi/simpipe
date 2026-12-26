@@ -140,7 +140,8 @@ impl SimpointPlan {
     /// Read the plan of a checkpoint directory.
     pub fn read_dir(dir: &Path) -> SimResult<Self> {
         let path = dir.join(PLAN_FILE);
-        let text = std::fs::read_to_string(&path).map_err(|e| SimError::Load(format!("{}: {e}", path.display())))?;
+        let text = crate::hostpath::read_input_string(&path, crate::hostpath::MAX_TEXT_BYTES)
+            .map_err(|e| SimError::Load(format!("{}: {e}", path.display())))?;
         let plan: SimpointPlan =
             serde_json::from_str(&text).map_err(|e| SimError::Load(format!("{}: {e}", path.display())))?;
         if plan.interval == 0 || plan.points.is_empty() {
@@ -256,6 +257,7 @@ pub fn run_point(ckpt: &Checkpoint, point: &PlanPoint, interval: u64, cfg: &SimC
 /// Simulate every point of the plan in `dir` under `cfg` on `jobs` host
 /// threads (results do not depend on it) and combine them.
 pub fn run_plan(dir: &Path, cfg: &SimConfig, jobs: usize) -> SimResult<SimpointResult> {
+    crate::ext::refuse_checkpoints(cfg, "SimPoint runs")?;
     let plan = SimpointPlan::read_dir(dir)?;
     let results = crate::par::map_indexed(plan.points.len(), jobs.max(1), |i| {
         let p = &plan.points[i];

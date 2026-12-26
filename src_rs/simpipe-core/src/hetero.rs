@@ -96,29 +96,85 @@ impl HeteroConfig {
     }
 }
 
+/// Rewrite the custom-unit `path`s of one GPU override `KEY=VALUE` that
+/// sets the custom units (`custom_units=[...]`, the only key that can:
+/// dotted paths do not index lists): `f` maps a path to its replacement
+/// (`None` keeps it). Returns the new override when a path changed. Used
+/// to make the paths of a file's `gpu.set` units absolute and to point the
+/// units of an installed architecture at their copies.
+pub fn map_setting_unit_paths(kv: &str, f: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let (k, val) = kv.split_once('=')?;
+    let (k, val) = (k.trim(), val.trim());
+    if k != "custom_units" {
+        return None;
+    }
+    let mut v = crate::config::parse_setting(val);
+    let mut changed = false;
+    for u in v.as_array_mut()? {
+        let Some(p) = u.get("path").and_then(serde_json::Value::as_str).filter(|p| !p.is_empty()) else { continue };
+        if let Some(n) = f(p) {
+            u["path"] = serde_json::Value::String(n);
+            changed = true;
+        }
+    }
+    changed.then(|| format!("{k}={}", serde_json::to_string(&v).expect("JSON serializes")))
+}
+
 /// A GPU preset with `KEY=VALUE` overrides by dotted path, validated.
 pub fn gpu_config_with(preset: &str, set: &[String]) -> SimResult<GpuConfig> {
     let gcfg = crate::gpu::preset(preset).ok_or_else(|| {
         SimError::Config(format!("unknown GPU preset `{preset}` (available: {})", crate::gpu::PRESETS.join(", ")))
     })?;
+    let c = apply_gpu_sets(gcfg, set)?;
+    c.validate()?;
+    Ok(c)
+}
+
+/// `KEY=VALUE` overrides by dotted path over a GPU configuration (not
+/// validated). `dram.preset=NAME` loads that DRAM technology; a
+/// prefetcher's `kind` is set before the other keys and resets that
+/// prefetcher to the new kind's defaults, as in
+/// [`crate::config::SimConfig::set_all`].
+pub fn apply_gpu_sets(gcfg: GpuConfig, set: &[String]) -> SimResult<GpuConfig> {
     if set.is_empty() {
         return Ok(gcfg);
     }
-    let mut v = serde_json::to_value(&gcfg).expect("GPU configuration serializes");
+    let mut pairs = Vec::with_capacity(set.len());
     for kv in set {
         let (k, val) =
             kv.split_once('=').ok_or_else(|| SimError::Config(format!("GPU setting expects KEY=VALUE, got `{kv}`")))?;
-        let (k, val) = (k.trim(), val.trim());
-        let parsed: serde_json::Value = serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
+        pairs.push((k.trim(), val.trim()));
+    }
+    crate::mem::prefetch::kind_first(&mut pairs, |kv| kv.0);
+    let mut v = serde_json::to_value(&gcfg).expect("GPU configuration serializes");
+    for (k, val) in pairs {
+        let parsed = crate::config::parse_setting(val);
+        let kind_of = crate::mem::prefetch::kind_target(k);
+        let old_kind = kind_of
+            .as_ref()
+            .and_then(|p| v.pointer(&format!("{p}/kind")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
         let mut node = &mut v;
-        for part in k.split('.') {
-            node = node.get_mut(part).ok_or_else(|| SimError::Config(format!("unknown GPU config key `{k}`")))?;
+        let parts: Vec<&str> = k.split('.').collect();
+        for (i, part) in parts.iter().enumerate() {
+            node = match node {
+                serde_json::Value::Object(m) if !m.contains_key(*part) => {
+                    if i > 0 && parts[i - 1] == "prefetcher" && m.contains_key("kind") {
+                        return Err(SimError::Config(crate::mem::prefetch::unknown_param(k, part, m)));
+                    }
+                    return Err(SimError::Config(format!("unknown GPU config key `{k}`")));
+                }
+                n => n.get_mut(*part).ok_or_else(|| SimError::Config(format!("unknown GPU config key `{k}`")))?,
+            };
         }
         *node = parsed;
+        crate::mem::dram_presets::after_set(&mut v, k)?;
+        if let Some(p) = &kind_of {
+            crate::mem::prefetch::after_kind_set(&mut v, p, old_kind.as_deref());
+        }
     }
-    let c: GpuConfig = serde_json::from_value(v).map_err(|e| SimError::Config(format!("GPU configuration: {e}")))?;
-    c.validate()?;
-    Ok(c)
+    serde_json::from_value(v).map_err(|e| SimError::Config(format!("GPU configuration: {e}")))
 }
 
 /// GPU results of a heterogeneous run (in the CPU's statistics).
@@ -362,13 +418,17 @@ impl std::fmt::Debug for DeviceHandle {
 }
 
 impl DeviceHandle {
-    /// A device of configuration `cfg`.
-    pub fn new(cfg: &GpuConfig) -> SimResult<Self> {
+    /// A device of configuration `cfg` whose custom units use `units` for
+    /// their `python:` implementations.
+    /// A `python:` unit without a provider fails at the first launch of a
+    /// kernel that uses it.
+    pub fn with_units(cfg: &GpuConfig, units: crate::ext::Units) -> SimResult<Self> {
         cfg.validate()?;
         let eff = Arc::new(cfg.effective().into_owned());
         let ms = crate::gpu::noc::build(&eff).ms;
         let mut rt =
             Runtime::new(eff, cfg.warp_size, cfg.host_link, GuestMemory::new(), Vec::new(), ms, scratch(STREAMS));
+        rt.set_units(crate::gpu::sm::DeviceUnits::build(cfg, &units)?);
         rt.share_dram_at(GPU_MEM_BASE);
         rt.contain_failures();
         Ok(DeviceHandle(Arc::new(Mutex::new(HeteroDevice {
@@ -382,6 +442,11 @@ impl DeviceHandle {
             failed: Vec::new(),
             stream_error: [false; STREAMS],
         }))))
+    }
+
+    /// A device of configuration `cfg`.
+    pub fn new(cfg: &GpuConfig) -> SimResult<Self> {
+        Self::with_units(cfg, crate::ext::Units::default())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HeteroDevice> {
@@ -674,6 +739,60 @@ const _: () = assert!(STREAMS <= MAX_STREAMS);
 
 #[cfg(test)]
 mod tests {
+    use super::map_setting_unit_paths;
+
+    #[test]
+    fn setting_unit_paths_are_rewritten() {
+        let mut f = |p: &str| (p == "rel").then(|| "/abs/rel".to_string());
+        assert_eq!(
+            map_setting_unit_paths(
+                r#" custom_units = [{"name":"a","path":"rel"},{"name":"b","path":"/x"},{"name":"c"}]"#,
+                &mut f
+            )
+            .as_deref(),
+            Some(r#"custom_units=[{"name":"a","path":"/abs/rel"},{"name":"b","path":"/x"},{"name":"c"}]"#)
+        );
+        // Nothing to change, or not the units.
+        assert_eq!(map_setting_unit_paths(r#"custom_units=[{"name":"b","path":"/x"}]"#, &mut f), None);
+        assert_eq!(map_setting_unit_paths("custom_units=not json", &mut f), None);
+        assert_eq!(map_setting_unit_paths("custom_units.0.path=rel", &mut f), None);
+        assert_eq!(map_setting_unit_paths("num_sms=4", &mut f), None);
+        assert_eq!(map_setting_unit_paths("no equals sign", &mut f), None);
+        // A Windows path written with single backslashes, as in a TOML
+        // literal string.
+        let mut g = |p: &str| (p == r"units\mac").then(|| r"C:\arch\units\mac".to_string());
+        assert_eq!(
+            map_setting_unit_paths(r#"custom_units=[{"name":"a","path":"units\mac"}]"#, &mut g).as_deref(),
+            Some(r#"custom_units=[{"name":"a","path":"C:\\arch\\units\\mac"}]"#)
+        );
+    }
+
+    #[test]
+    fn gpu_settings_take_windows_paths_as_written() {
+        let units = |set: &str| {
+            let c = super::apply_gpu_sets(crate::gpu::preset("edu-small").unwrap(), &[set.to_string()]).unwrap();
+            c.custom_units.iter().map(|u| (u.name.clone(), u.impl_.clone(), u.path.clone())).collect::<Vec<_>>()
+        };
+        let want = vec![("x".to_string(), "python:m:X".to_string(), r"C:\Users\me\AppData\Local\Temp\t0".to_string())];
+        // As written, JSON-escaped, and with an escaped `impl` too.
+        assert_eq!(
+            units(r#"custom_units=[{"name":"x","impl":"python:m:X","path":"C:\Users\me\AppData\Local\Temp\t0"}]"#),
+            want
+        );
+        assert_eq!(
+            units(
+                r#"custom_units=[{"name":"x","impl":"python:m:X","path":"C:\\Users\\me\\AppData\\Local\\Temp\\t0"}]"#
+            ),
+            want
+        );
+        assert_eq!(
+            units(
+                r#"custom_units=[{"name":"x","impl":"pyth\u006fn:m:X","path":"C:\\Users\\me\\AppData\\Local\\Temp\\t0"}]"#
+            ),
+            want
+        );
+    }
+
     use super::*;
 
     fn dev() -> (DeviceHandle, GuestMemory) {

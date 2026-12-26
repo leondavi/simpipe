@@ -24,6 +24,12 @@
 //!
 //! Screenshot and video modes never read or write the saved session (see
 //! `session.rs`), so every capture starts from the same defaults.
+//! * `SIMPIPE_UI_CFG_OPEN=<path>[,<path>]` (`SIMPIPE_UI_GPU_CFG_OPEN` for the
+//!   GPU): opens these sections of the configuration panel (`bpred`,
+//!   `mem.l3`...) and scrolls the first into view; `SIMPIPE_UI_CFG_FILTER`
+//!   pre-fills its search; `SIMPIPE_UI_CFG_ALL=1` shows every parameter.
+//! * `SIMPIPE_UI_GPU_CUSTOM=<n>`: gives the GPU `n` sample custom units
+//!   (built-in and Python), for layout checks of the Architecture tab.
 //! * `SIMPIPE_UI_ARCH_VIEW=chip|core:N|device|cu:N[,whole][,noflow][,power]`:
 //!   the Architecture tab's initial view (`power`: the Power colour mode).
 //! * `SIMPIPE_UI_SCALE=<factor>`: the interface scale of the captures
@@ -33,7 +39,16 @@
 //!   shots run this kernel and launch instead of the built-in vector add.
 //! * `SIMPIPE_UI_GPU_PAUSE_AT=<cycles>`: the live Cores shot (`cores-live`)
 //!   starts the GPU launch paused and steps it this far (default 3000)
-//!   before the capture; `SIMPIPE_UI_CORES_CU=<n>` selects the CU it shows.
+//!   before the capture; `SIMPIPE_UI_CORES_CU=<n>` selects the CU it shows,
+//!   and `SIMPIPE_UI_LIVE_TAB=dashboard` captures the GPU dashboard instead.
+//!   The live GPU Dashboard shot (`dashboard-live`) pauses there too.
+//! * `SIMPIPE_UI_GPU_DASH_SCROLL=<card>`: the GPU Dashboard scrolls this card
+//!   into view (`issue`, `occupancy`, `mix`, `barrier`, `timeline`, `exec`,
+//!   `roofline`, `ipc`, `memory`, `profile`). In screenshot mode every GPU
+//!   Dashboard card wider than its column is reported on standard error
+//!   (`overflow: ...`), for layout checks, and so is every widget a shot
+//!   shows cut at the right edge of its panel or container
+//!   (`widgets::horizontal_overflows`).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -84,7 +99,47 @@ enum Shot {
     CoresMt(u32),
     /// The GPU Cores tab in the middle of a paused launch.
     CoresLive,
+    /// The GPU Dashboard in the middle of a paused launch.
+    DashLive,
+    /// Settings > Python components in each state (see [`PY_SHOTS`]).
+    Python(usize),
+    /// The file workflows (see [`FILE_SHOTS`]).
+    Files(usize),
 }
+
+/// The file-workflow states captured by [`Shot::Files`] (`SIMPIPE_UI_SHOTS_ONLY=files`).
+pub const FILE_SHOTS: [&str; 12] = [
+    "home-cpu",
+    "home-gpu",
+    "menu-cpu",
+    "menu-gpu",
+    "wizard-gpu",
+    "wizard-configure",
+    "wizard-review",
+    "mine-menu",
+    "edit-description",
+    "missing",
+    "load-error",
+    "export",
+];
+
+/// The Python components states captured by [`Shot::Python`].
+pub const PY_SHOTS: [&str; 14] = [
+    "off",
+    "consent",
+    "installing",
+    "installed",
+    "on",
+    "error",
+    "nopython",
+    "picker",
+    "picker-long",
+    "trust",
+    "import",
+    "run",
+    "pipeline",
+    "arch",
+];
 
 pub struct Shots {
     /// Frames the first CPU shot may still wait for the run to make progress.
@@ -136,6 +191,9 @@ impl Shots {
         plan.retain(|s| *s != Shot::Tab(Mode::Gpu, Tab::GpuCores));
         plan.push(Shot::Tab(Mode::Gpu, Tab::GpuCores));
         plan.push(Shot::CoresLive);
+        plan.extend((0..PY_SHOTS.len()).map(Shot::Python));
+        plan.push(Shot::DashLive);
+        plan.extend((0..FILE_SHOTS.len()).map(Shot::Files));
         // File numbers follow the full plan, with the shots added later (the
         // Architecture tab, Compare, Settings) numbered after everything
         // else, so that adding them kept the names of the other screenshots.
@@ -147,6 +205,9 @@ impl Shots {
                     | Shot::Settings
                     | Shot::CoresMt(_)
                     | Shot::CoresLive
+                    | Shot::Python(_)
+                    | Shot::DashLive
+                    | Shot::Files(_)
             )
         };
         let regular = plan.iter().filter(|s| !late(s)).count();
@@ -163,6 +224,9 @@ impl Shots {
                 Shot::CoresMt(_) => regular + 6,
                 Shot::Tab(Mode::Gpu, Tab::GpuCores) => regular + 7,
                 Shot::CoresLive => regular + 8,
+                Shot::Python(k) => regular + 9 + k,
+                Shot::DashLive => regular + 9 + PY_SHOTS.len(),
+                Shot::Files(k) => regular + 10 + PY_SHOTS.len() + k,
                 _ => {
                     k += 1;
                     k - 1
@@ -183,6 +247,9 @@ impl Shots {
                 Shot::Settings => keep.iter().any(|k| k == "settings"),
                 Shot::CoresMt(_) => keep.iter().any(|k| k == "cores"),
                 Shot::CoresLive => keep.iter().any(|k| k == "cores-live"),
+                Shot::DashLive => keep.iter().any(|k| k == "dashboard-live"),
+                Shot::Python(_) => keep.iter().any(|k| k == "python"),
+                Shot::Files(_) => keep.iter().any(|k| k == "files"),
             });
         }
         let (plan, numbers) = numbered.into_iter().unzip();
@@ -217,7 +284,25 @@ fn shot_name(i: usize, shot: Shot) -> String {
         Shot::Settings => format!("{i:02}-settings.png"),
         Shot::CoresMt(n) => format!("{i:02}-cpu-cores-{n}core.png"),
         Shot::CoresLive => format!("{i:02}-gpu-cores-live.png"),
+        Shot::DashLive => format!("{i:02}-gpu-dashboard-live.png"),
+        Shot::Python(k) => format!("{i:02}-settings-python-{}.png", PY_SHOTS[k]),
+        Shot::Files(k) => format!("{i:02}-files-{}.png", FILE_SHOTS[k]),
     }
+}
+
+/// Custom GPU unit `i` of the layout checks (`SIMPIPE_UI_GPU_CUSTOM`):
+/// built-in and Python units with varied counts and latencies.
+fn sample_gpu_unit(i: usize) -> serde_json::Value {
+    const NAMES: [&str; 12] =
+        ["tmma", "conv", "mac", "sort", "fft", "crc", "aes", "topk", "gemv", "hist", "scan", "dot"];
+    let name = match NAMES.get(i) {
+        Some(n) => n.to_string(),
+        None => format!("unit{i}"),
+    };
+    let imp =
+        if i % 3 == 1 { format!("python:kernels.{name}:{}", name.to_uppercase()) } else { "builtin:tile_mma".into() };
+    let units = [2, 1, 4, 1, 2, 1][i % 6];
+    serde_json::json!({ "name": name, "impl": imp, "units": units, "latency": 4 + 2 * i as u64, "interval": 1 })
 }
 
 /// A bundled example program by name.
@@ -244,6 +329,104 @@ fn wizard_file() -> PathBuf {
 }
 
 impl App {
+    /// Put the app into state `k` of [`FILE_SHOTS`].
+    fn files_shot_state(&mut self, k: usize, dir: &std::path::Path) {
+        self.wizard.close();
+        self.program_menu_shot = None;
+        self.py.close_popups = true;
+        self.prog_ui = Default::default();
+        match FILE_SHOTS[k] {
+            "home-cpu" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Home;
+            }
+            "home-gpu" => {
+                self.mode = Mode::Gpu;
+                self.tab = Tab::Home;
+            }
+            "menu-cpu" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                self.program_menu_shot = Some("bin/coremark".into());
+            }
+            "menu-gpu" => {
+                self.mode = Mode::Gpu;
+                self.tab = Tab::Kernel;
+                self.program_menu_shot = Some("gpu/matmul_tiled.simt".into());
+            }
+            "wizard-gpu" => {
+                self.mode = Mode::Gpu;
+                self.tab = Tab::Home;
+                self.open_import();
+            }
+            "wizard-configure" | "wizard-review" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Home;
+                self.open_import();
+                self.wizard.set_file(&wizard_file());
+                self.wizard.name = "CoreMark, lab build".into();
+                self.wizard.description =
+                    "EEMBC CoreMark as built for lab 3: -O2, static, 2000 iterations. Compare in-order and out-of-order cores.".into();
+                self.wizard.args = "0x0 0x0 0x66 2000".into();
+                self.wizard.env = "LAB=3".into();
+                self.wizard.watchable = false;
+                self.wizard.go(if FILE_SHOTS[k] == "wizard-review" { 3 } else { 2 }, true);
+            }
+            "mine-menu" | "edit-description" | "missing" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                if crate::programs::list_saved(&self.programs_dir).is_empty() {
+                    self.wizard.set_file(&wizard_file());
+                    self.wizard.name = "CoreMark, lab build".into();
+                    self.wizard.description =
+                        "EEMBC CoreMark as built for lab 3: -O2, static, 2000 iterations. Compare in-order and out-of-order cores.".into();
+                    self.wizard.args = "0x0 0x0 0x66 2000".into();
+                    self.save_from_wizard();
+                }
+                let meta = crate::programs::list_saved(&self.programs_dir).first().map(|m| m.0.clone());
+                let Some(meta) = meta else { return };
+                match FILE_SHOTS[k] {
+                    "mine-menu" => {
+                        self.program_menu_shot =
+                            Some(format!("mine/{}", meta.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    "edit-description" => {
+                        let d = crate::programs::load_saved(&meta).map(|p| p.description).unwrap_or_default();
+                        self.prog_ui.edit = Some((meta, d));
+                    }
+                    _ => {
+                        if let Ok(mut p) = crate::programs::load_saved(&meta) {
+                            p.program.path = std::path::PathBuf::from("/Users/you/Downloads/coremark-lab3");
+                            self.prog_ui.issue = Some(crate::programs::Issue {
+                                meta,
+                                prog: p,
+                                state: crate::programs::FileState::Missing,
+                                autorun: true,
+                            });
+                        }
+                    }
+                }
+            }
+            "load-error" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                let p = dir.join("my machine.toml");
+                let _ = std::fs::write(&p, "[ooo]\nrob_sise = 192\n");
+                self.load_config_path(&p);
+            }
+            "export" => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                if let Some((text, _)) = self.stats_json() {
+                    self.write_stats_json(&dir.join("export-stats.json"), &text);
+                }
+                // The window itself, through the export code path.
+                self.start_window_png(&dir.join("export-window.png"));
+            }
+            _ => {}
+        }
+    }
+
     fn find_entry(&self, title: &str, isa: &str) -> Option<crate::catalog::Entry> {
         self.catalog.iter().find(|e| e.title == title && e.isa == isa).cloned()
     }
@@ -284,6 +467,27 @@ impl App {
                     *cur = val;
                 }
             }
+        }
+        // SIMPIPE_UI_CFG_OPEN="bpred,mem.l3" opens configuration sections (the first
+        // scrolled into view); SIMPIPE_UI_GPU_CFG_OPEN the GPU's;
+        // SIMPIPE_UI_CFG_FILTER pre-fills both searches; SIMPIPE_UI_CFG_ALL=1
+        // shows every parameter.
+        let list = |k: &str| -> Vec<String> {
+            std::env::var(k).map(|v| v.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default()
+        };
+        self.cfg_editor.open = list("SIMPIPE_UI_CFG_OPEN");
+        self.gpu_editor.open = list("SIMPIPE_UI_GPU_CFG_OPEN");
+        if let Ok(f) = std::env::var("SIMPIPE_UI_CFG_FILTER") {
+            self.cfg_editor.filter = f.clone();
+            self.gpu_editor.filter = f;
+        }
+        if std::env::var_os("SIMPIPE_UI_CFG_ALL").is_some() {
+            self.cfg_editor.show_all = true;
+            self.gpu_editor.show_all = true;
+        }
+        // SIMPIPE_UI_GPU_CUSTOM=<n>: n custom units on the GPU (layout checks).
+        if let Some(n) = std::env::var("SIMPIPE_UI_GPU_CUSTOM").ok().and_then(|v| v.parse::<usize>().ok()) {
+            self.gpu_cfg_value["custom_units"] = serde_json::Value::Array((0..n).map(sample_gpu_unit).collect());
         }
         // SIMPIPE_UI_PIPE_FILTER="ld sp" (optionally prefixed "dim:") pre-fills the pipeline filter.
         if let Ok(f) = std::env::var("SIMPIPE_UI_PIPE_FILTER") {
@@ -350,6 +554,10 @@ impl App {
         let mut done = false;
         match s.phase {
             Phase::Start => {
+                // Saved programs of the captures live with them, never in the user's folder.
+                self.programs_dir = s.dir.join("programs");
+                let _ = std::fs::remove_dir_all(&self.programs_dir);
+                self.refresh_programs();
                 self.mode = Mode::Cpu;
                 self.tab = Tab::Home;
                 s.phase = Phase::Settle(30);
@@ -384,12 +592,24 @@ impl App {
                 let dry_busy = self.wizard.dry.as_ref().map(|d| d.snapshot().running).unwrap_or(false);
                 let wizard_moving = self.wizard.open && !self.wizard.settled(ctx.input(|i| i.time));
                 let settled = s.entered.elapsed() >= std::time::Duration::from_millis(350);
-                let live = s.plan.get(s.idx) == Some(&Shot::CoresLive);
-                if live {
+                let live = matches!(s.plan.get(s.idx), Some(Shot::CoresLive | Shot::DashLive));
+                if s.plan.get(s.idx) == Some(&Shot::CoresLive) {
                     self.pick_cores_sg();
                 }
                 let gpu_settled = if live { self.gpu_paused_past(pause_at()) } else { !self.gpu_busy };
                 if n == 0 && settled && gpu_settled && !dry_busy && !wizard_moving && !self.compare.busy() {
+                    // Layout check: anything the shot shows cut at a right edge.
+                    let name = shot_name(s.numbers[s.idx], s.plan[s.idx]);
+                    for o in crate::widgets::horizontal_overflows(ctx) {
+                        eprintln!(
+                            "overflow: {name}: widget x {:.0}..{:.0}, y {:.0}..{:.0} is clipped at x {:.0}",
+                            o.rect.left(),
+                            o.rect.right(),
+                            o.rect.top(),
+                            o.rect.bottom(),
+                            o.visible.right()
+                        );
+                    }
                     let slot = s.slot.clone();
                     let c2 = ctx.clone();
                     ctx.request_screenshot(move |img| {
@@ -445,6 +665,8 @@ impl App {
         s.entered = std::time::Instant::now();
         // Shots after the Settings window close it.
         self.session.settings_open = false;
+        self.py.sheet = None;
+        self.py.untrusted = None;
         let (mode, tab) = match s.plan[s.idx] {
             Shot::Tab(Mode::Cpu, Tab::Cores) if s.cores_loaded == 0 => {
                 // The showcase paused part-way, so the window is full.
@@ -477,6 +699,16 @@ impl App {
             }
             Shot::Step if !s.step_ready => {
                 // Load through the wizard and fill the pipeline...
+                self.mode = Mode::Cpu;
+                if self.running {
+                    self.toggle_run();
+                }
+                if self.wizard.source.is_none() {
+                    // The wizard shots were left out: fill it here.
+                    self.wizard.open_fresh();
+                    self.wizard.set_file(&wizard_file());
+                    self.wizard.go(2, true);
+                }
                 self.wizard.watchable = true;
                 self.wizard_action(crate::wizard::WizardAction::LoadOnly);
                 self.step_insts = false;
@@ -520,6 +752,26 @@ impl App {
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
+            Shot::Python(k) => {
+                if self.running {
+                    self.toggle_run();
+                }
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                self.session.settings_open = k < 7;
+                self.py_shot_state(k);
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
+            Shot::Files(k) => {
+                if self.running {
+                    self.toggle_run();
+                }
+                self.session.settings_open = false;
+                self.toasts.clear();
+                self.files_shot_state(k, &s.dir);
+                return Phase::Settle(36);
+            }
             Shot::CoresMt(n) if s.cores_loaded != n => {
                 // A pthreads program on `n` cores: four cores show the
                 // overview and the threads table, sixteen the compact grid
@@ -540,7 +792,12 @@ impl App {
                     Ok(prog) => {
                         let mut argv = vec![name.to_string()];
                         argv.extend(args.iter().map(|a| a.to_string()));
-                        self.load_source_pub(crate::worker::Source::Program { prog, name: name.into(), args: argv });
+                        self.load_source_pub(crate::worker::Source::Program {
+                            prog,
+                            name: name.into(),
+                            args: argv,
+                            io: Default::default(),
+                        });
                     }
                     Err(e) => eprintln!("{name}: {e}"),
                 }
@@ -556,7 +813,7 @@ impl App {
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
-            Shot::CoresLive => {
+            Shot::CoresLive | Shot::DashLive => {
                 // The showcase kernel again, paused part way.
                 if self.mode != Mode::Gpu {
                     self.enter_gpu_showcase(false);
@@ -567,7 +824,9 @@ impl App {
                 }
                 self.gpu_result = None;
                 self.mode = Mode::Gpu;
-                self.tab = Tab::GpuCores;
+                let dash = s.plan[s.idx] == Shot::DashLive
+                    || std::env::var("SIMPIPE_UI_LIVE_TAB").as_deref() == Ok("dashboard");
+                self.tab = if dash { Tab::GpuDashboard } else { Tab::GpuCores };
                 self.gpu_cores.selected_sg = None;
                 if let Some(cu) = std::env::var("SIMPIPE_UI_CORES_CU").ok().and_then(|v| v.parse().ok()) {
                     self.gpu_cores.selected_cu = cu;
@@ -1136,6 +1395,7 @@ impl App {
             prog: simpipe_core::sim::Program::RiscvAsm(PHASES_ASM.into()),
             name: "phases.s".into(),
             args: vec![],
+            io: Default::default(),
         };
         self.load_source_pub(src);
         self.tab = Tab::Architecture;

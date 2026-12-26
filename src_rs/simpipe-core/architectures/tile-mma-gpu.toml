@@ -1,0 +1,20 @@
+# The edu-small GPU with a tile matrix-multiply unit per CU reached by
+# `xop.mma`, implemented in Rust (the semantics of `tmac`).
+#   simpipe gpu KERNEL -c tile-mma-gpu ...
+preset = "edu-small"
+name = "tile-mma-gpu"
+
+[arch]
+name = "tile-mma-gpu"
+description = "edu-small with a built-in tile matrix-multiply unit per CU (xop.mma)"
+kind = "gpu"
+version = "1"
+tags = ["accelerator", "matrix"]
+
+[[custom_units]]
+name = "mma"
+impl = "builtin:tile_mma"
+units = 1
+latency = 8
+interval = 1
+params = { m = 16, n = 16, k = 16, input = "i8" }

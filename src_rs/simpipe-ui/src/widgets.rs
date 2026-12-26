@@ -259,7 +259,7 @@ pub fn button_sized(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, kind: Ki
     let (mut fill, mut fg, stroke) = match kind {
         Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
-        Kind::Reset => (theme::RESET_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Reset => (theme::RESET_FILL, theme::ON_LIGHT, Stroke::NONE),
         Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
         Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
     };
@@ -328,7 +328,7 @@ pub fn split_button(
     let (base, mut fg, stroke) = match kind {
         Kind::Primary => (theme::ACCENT_FILL, theme::ON_FILL, Stroke::NONE),
         Kind::Run => (theme::SUCCESS_FILL, theme::ON_FILL, Stroke::NONE),
-        Kind::Reset => (theme::RESET_FILL, theme::ON_FILL, Stroke::NONE),
+        Kind::Reset => (theme::RESET_FILL, theme::ON_LIGHT, Stroke::NONE),
         Kind::Secondary => (theme::RAISED, theme::TEXT, Stroke::new(1.0, theme::BORDER)),
         Kind::Ghost => (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE),
     };
@@ -359,7 +359,11 @@ pub fn split_button(
         p.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
     }
     // Divider.
-    let div = if matches!(kind, Kind::Run | Kind::Primary) { Color32::from_black_alpha(70) } else { theme::BORDER };
+    let div = if matches!(kind, Kind::Run | Kind::Primary | Kind::Reset) {
+        Color32::from_black_alpha(70)
+    } else {
+        theme::BORDER
+    };
     p.line_segment(
         [pos2(main_r.right(), rect.top() + 6.0), pos2(main_r.right(), rect.bottom() - 6.0)],
         Stroke::new(1.0, div),
@@ -375,7 +379,7 @@ pub fn split_button(
     }
     let mut cx = chev_r.left() + 8.0;
     if !caption.is_empty() {
-        let cc = if matches!(kind, Kind::Run | Kind::Primary) && enabled {
+        let cc = if matches!(kind, Kind::Run | Kind::Primary | Kind::Reset) && enabled {
             theme::mix(fg, base, 0.18)
         } else {
             theme::TEXT_2
@@ -429,6 +433,40 @@ pub fn check_row(ui: &mut egui::Ui, label: &str, checked: bool, shortcut: &str) 
         );
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// An on/off switch: a track with a sliding knob. Click it, or focus it
+/// and press Space or Enter, to toggle `on`; the response reports the change.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(30.0, 17.0), Sense::click());
+    let enabled = ui.is_enabled();
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let state = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state, ""));
+    let t = ui.ctx().animate_bool_responsive(resp.id, state);
+    let hovered = resp.hovered() && enabled;
+    let off = if hovered { theme::HOVER } else { theme::RAISED };
+    let fill = if enabled { theme::mix(off, theme::ACCENT_FILL, t) } else { theme::CARD };
+    let edge = theme::mix(if hovered { theme::BORDER_STRONG } else { theme::BORDER }, theme::ACCENT_FILL, t);
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(9), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let k = rect.height() / 2.0 - 3.0;
+    let x = egui::lerp((rect.left() + 3.0 + k)..=(rect.right() - 3.0 - k), t);
+    let knob = if !enabled {
+        theme::TEXT_3
+    } else if state {
+        theme::ON_FILL
+    } else {
+        theme::TEXT_2
+    };
+    p.circle_filled(pos2(x, rect.center().y), k, knob);
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    }
+    resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
 }
 
 /// Square icon-only ghost button.
@@ -496,11 +534,20 @@ pub fn segmented_ex(
 
 /// A small rounded pill with a caption and a monospace value.
 pub fn stat_pill(ui: &mut egui::Ui, caption: &str, value: &str, value_color: Color32) -> Response {
+    stat_pill_slot(ui, caption, value, 0.0, value_color)
+}
+
+/// Font of a stat pill's value.
+pub const PILL_VALUE_FONT: f32 = 12.5;
+
+/// A stat pill whose value sits right-aligned in a slot at least
+/// `value_w` wide, so the pill keeps its width while a live value changes.
+pub fn stat_pill_slot(ui: &mut egui::Ui, caption: &str, value: &str, value_w: f32, value_color: Color32) -> Response {
     let fc = FontId::new(10.0, theme::semibold());
-    let fv = FontId::monospace(12.5);
+    let fv = FontId::monospace(PILL_VALUE_FONT);
     let gc = ui.painter().layout_no_wrap(caption.to_uppercase(), fc.clone(), theme::TEXT_3);
     let gv = ui.painter().layout_no_wrap(value.to_string(), fv.clone(), value_color);
-    let w = gc.size().x + gv.size().x + 26.0;
+    let w = gc.size().x + gv.size().x.max(value_w) + 26.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
     let p = ui.painter();
     p.rect(rect, CornerRadius::same(14), theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
@@ -742,6 +789,243 @@ pub fn gauge(ui: &mut egui::Ui, caption: &str, frac: f64, color: Color32) {
     );
 }
 
+// ------------------------------------------------------------- live values
+/// Width of `text` in `font`, laid out on one line.
+pub fn text_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
+    ui.painter().layout_no_wrap(text.to_string(), font, theme::TEXT).size().x
+}
+
+/// Lays `add` out right-aligned in a slot exactly `w` wide (a live value
+/// that must not move what follows it).
+pub fn fixed_slot(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let h = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(vec2(w, h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.set_min_size(vec2(w, h));
+        add(ui);
+    });
+}
+
+/// Fixed-width slots for live numbers, kept between frames. Each slot is at
+/// least as wide as a template of its widest realistic value and only grows
+/// (a high-water mark), so the items after it keep their place while the
+/// numbers change: an unusually long value widens its slot once, not every
+/// frame. The slots start over when the run's progress goes backwards (a
+/// reset or a new run).
+#[derive(Clone, Default)]
+pub struct Slots {
+    progress: u64,
+    widths: Vec<f32>,
+}
+
+impl Slots {
+    /// The slots stored under `id`, started over if `progress` (a cycle
+    /// count) went backwards.
+    pub fn load(ui: &egui::Ui, id: egui::Id, progress: u64) -> Slots {
+        let mut s: Slots = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+        if progress < s.progress {
+            s.widths.clear();
+        }
+        s.progress = progress;
+        s
+    }
+
+    pub fn store(self, ui: &egui::Ui, id: egui::Id) {
+        ui.data_mut(|d| d.insert_temp(id, self));
+    }
+
+    /// The width slot `i` needs for a value `value` wide, without growing it.
+    pub fn need(&self, i: usize, template: f32, value: f32) -> f32 {
+        self.widths.get(i).copied().unwrap_or(0.0).max(template).max(value)
+    }
+
+    /// The width of slot `i` showing a value `value` wide (it grows to fit).
+    pub fn fit(&mut self, i: usize, template: f32, value: f32) -> f32 {
+        let w = self.need(i, template, value);
+        if self.widths.len() <= i {
+            self.widths.resize(i + 1, 0.0);
+        }
+        self.widths[i] = w;
+        w
+    }
+}
+
+// ---------------------------------------------------------- metric lists
+/// Gap between the columns of [`metric_pairs`].
+pub const METRIC_COL_GAP: f32 = 24.0;
+/// Row height of [`metric_pairs`] and [`stat_table`].
+pub const METRIC_ROW_H: f32 = 26.0;
+/// Gap between a label and its value.
+const METRIC_LABEL_GAP: f32 = 12.0;
+/// Narrowest and widest gap between the columns of [`stat_table`].
+pub const STAT_MIN_GAP: f32 = 14.0;
+pub const STAT_MAX_GAP: f32 = 32.0;
+
+/// Columns of label/value pairs that fit `w` points (1 to `max_cols`):
+/// every column holds the widest label, a gap and the value slot.
+pub fn pairs_cols(w: f32, label_w: f32, value_w: f32, max_cols: usize) -> usize {
+    (1..=max_cols.max(1))
+        .rev()
+        .find(|&c| (w - METRIC_COL_GAP * (c as f32 - 1.0)) / c as f32 >= label_w + METRIC_LABEL_GAP + value_w)
+        .unwrap_or(1)
+}
+
+/// Label/value pairs in as many columns as fit, row by row (pairs listed
+/// side by side stay on one row while two columns fit). Every value sits
+/// right-aligned in a slot at least as wide as `template`, so live values
+/// do not move; in a single column too narrow for a label, the label is
+/// shortened with an ellipsis and shown whole on hover.
+pub fn metric_pairs(ui: &mut egui::Ui, items: &[(&str, String)], template: &str, max_cols: usize) -> Response {
+    let lf = egui::TextStyle::Body.resolve(ui.style());
+    let vf = egui::TextStyle::Monospace.resolve(ui.style());
+    let w = ui.available_width();
+    let label_w = items.iter().map(|i| text_width(ui, i.0, lf.clone())).fold(0.0, f32::max);
+    let value_w =
+        items.iter().map(|i| text_width(ui, &i.1, vf.clone())).fold(text_width(ui, template, vf.clone()), f32::max);
+    let cols = pairs_cols(w, label_w, value_w, max_cols);
+    let col_w = (w - METRIC_COL_GAP * (cols as f32 - 1.0)) / cols as f32;
+    let rows = items.len().div_ceil(cols);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, rows as f32 * METRIC_ROW_H), Sense::hover());
+    let p = ui.painter();
+    let mut tip = None;
+    for (k, (label, value)) in items.iter().enumerate() {
+        let (r, c) = (k / cols, k % cols);
+        let cell = Rect::from_min_size(
+            pos2(rect.left() + c as f32 * (col_w + METRIC_COL_GAP), rect.top() + r as f32 * METRIC_ROW_H),
+            vec2(col_w, METRIC_ROW_H),
+        );
+        let vw = text_width(ui, value, vf.clone());
+        let room = col_w - vw.max(value_w) - METRIC_LABEL_GAP;
+        let shown = crate::cores_widgets::fit_text(p, label, &lf, room);
+        p.text(cell.left_center(), Align2::LEFT_CENTER, &shown, lf.clone(), theme::TEXT_2);
+        p.text(cell.right_center(), Align2::RIGHT_CENTER, value, vf.clone(), theme::TEXT);
+        if shown != *label && resp.hover_pos().is_some_and(|q| cell.contains(q)) {
+            tip = Some(format!("{label}: {value}"));
+        }
+    }
+    match tip {
+        Some(t) => resp.on_hover_text(t),
+        None => resp,
+    }
+}
+
+/// A column of [`stat_table`]: its title, and a shorter one for narrow
+/// cards.
+pub struct StatCol<'a> {
+    pub title: &'a str,
+    pub short: &'a str,
+}
+
+/// A row of [`stat_table`]: its name (and a shorter one) and one value per
+/// column.
+pub struct StatRow<'a> {
+    pub name: &'a str,
+    pub short: &'a str,
+    pub values: Vec<String>,
+}
+
+/// The widths [`stat_table`] lays out: the name column, every value column
+/// and the gap between columns. `None` when even the short titles and names
+/// do not fit `w` (the table then stacks every row as label/value pairs).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatLayout {
+    pub short: bool,
+    pub name_w: f32,
+    pub col_w: Vec<f32>,
+    pub gap: f32,
+}
+
+/// Picks the full or the short titles for a table `w` points wide, given
+/// the measured widths of the names and of every column (title and values)
+/// in both variants: `[full, short]`.
+pub fn stat_layout(w: f32, name_w: [f32; 2], col_w: &[[f32; 2]]) -> Option<StatLayout> {
+    for (v, short) in [(0, false), (1, true)] {
+        let cols: Vec<f32> = col_w.iter().map(|c| c[v]).collect();
+        let used = name_w[v] + cols.iter().sum::<f32>();
+        let n = cols.len() as f32;
+        if used + STAT_MIN_GAP * n <= w {
+            // The spare width widens the gaps, up to STAT_MAX_GAP.
+            let gap = (STAT_MIN_GAP + (w - used - STAT_MIN_GAP * n) / n.max(1.0)).min(STAT_MAX_GAP);
+            return Some(StatLayout { short, name_w: name_w[v], col_w: cols, gap });
+        }
+    }
+    None
+}
+
+/// The caption style of table headers (`theme::caption`) as a galley.
+fn caption_galley(p: &egui::Painter, text: &str) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        &text.to_uppercase(),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(10.5),
+            extra_letter_spacing: 0.7,
+            color: theme::TEXT_3,
+            ..Default::default()
+        },
+    );
+    p.layout_job(job)
+}
+
+/// A small table of numbers: names on the left, value columns right-aligned
+/// under their titles, each column at least as wide as `template`. Titles
+/// and names shorten on narrow cards; where even those do not fit, every
+/// row becomes a heading over its label/value pairs. Never wider than the
+/// available width.
+pub fn stat_table(ui: &mut egui::Ui, cols: &[StatCol], rows: &[StatRow], template: &str) {
+    let w = ui.available_width();
+    let nf = FontId::new(egui::TextStyle::Body.resolve(ui.style()).size, theme::semibold());
+    let vf = egui::TextStyle::Monospace.resolve(ui.style());
+    let p = ui.painter().clone();
+    let tw = text_width(ui, template, vf.clone());
+    let name_w = [
+        rows.iter().map(|r| text_width(ui, r.name, nf.clone())).fold(0.0, f32::max),
+        rows.iter().map(|r| text_width(ui, r.short, nf.clone())).fold(0.0, f32::max),
+    ];
+    let col_w: Vec<[f32; 2]> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let values = rows.iter().filter_map(|r| r.values.get(i)).map(|v| text_width(ui, v, vf.clone()));
+            let vw = values.fold(tw, f32::max);
+            [caption_galley(&p, c.title).size().x.max(vw), caption_galley(&p, c.short).size().x.max(vw)]
+        })
+        .collect();
+    let Some(l) = stat_layout(w, name_w, &col_w) else {
+        for r in rows {
+            ui.label(egui::RichText::new(r.name).family(theme::semibold()).color(theme::TEXT));
+            let items: Vec<(&str, String)> = cols.iter().zip(&r.values).map(|(c, v)| (c.title, v.clone())).collect();
+            metric_pairs(ui, &items, template, 2);
+            ui.add_space(4.0);
+        }
+        return;
+    };
+    let head_h = 20.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, head_h + rows.len() as f32 * METRIC_ROW_H), Sense::hover());
+    // Right edge of every value column.
+    let mut x = rect.left() + l.name_w;
+    let rights: Vec<f32> = l
+        .col_w
+        .iter()
+        .map(|cw| {
+            x += l.gap + cw;
+            x
+        })
+        .collect();
+    for (c, &right) in cols.iter().zip(&rights) {
+        let g = caption_galley(&p, if l.short { c.short } else { c.title });
+        p.galley(pos2(right - g.size().x, rect.top() + (head_h - g.size().y) / 2.0), g, theme::TEXT_3);
+    }
+    for (k, r) in rows.iter().enumerate() {
+        let y = rect.top() + head_h + (k as f32 + 0.5) * METRIC_ROW_H;
+        let name = if l.short { r.short } else { r.name };
+        p.text(pos2(rect.left(), y), Align2::LEFT_CENTER, name, nf.clone(), theme::TEXT);
+        for (v, &right) in r.values.iter().zip(&rights) {
+            p.text(pos2(right, y), Align2::RIGHT_CENTER, v, vf.clone(), theme::TEXT);
+        }
+    }
+}
+
 // ------------------------------------------------------------------- format
 pub fn fmt_count(v: u64) -> String {
     let f = v as f64;
@@ -855,9 +1139,128 @@ pub fn fmt_axis(v: f64) -> String {
     }
 }
 
+// ------------------------------------------------------- wrapping and layout
+
+/// Lay out `add` as one unit of a wrapping row (`horizontal_wrapped`): it
+/// starts a new row when the width it took last frame does not fit in what
+/// is left of this one, so a label never ends a row without its control.
+/// `id` names the group in the whole app.
+pub fn wrap_group<R>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let id = egui::Id::unique(("wrap_group", id));
+    let w: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let at_start = ui.cursor().left() <= ui.max_rect().left() + 0.5;
+    if !at_start && w > ui.available_size_before_wrap().x + 0.5 {
+        ui.end_row();
+    }
+    let r = ui.horizontal(add);
+    let w = r.response.rect.width();
+    ui.data_mut(|d| d.insert_temp(id, w));
+    r.inner
+}
+
+/// The width a [`wrap_group`] with this id took last frame (0 before its first).
+pub fn wrap_group_width(ui: &egui::Ui, id: impl std::hash::Hash + std::fmt::Debug) -> f32 {
+    ui.data(|d| d.get_temp(egui::Id::unique(("wrap_group", id)))).unwrap_or(0.0)
+}
+
+/// Remember the viewport of a horizontally scrolling area for
+/// [`horizontal_overflows`]: what it clips at its sides is meant to scroll.
+pub fn note_hscroll(ctx: &egui::Context, viewport: Rect) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let v: &mut (u64, Vec<Rect>) = d.get_temp_mut_or_default(egui::Id::unique("hscroll_viewports"));
+        if v.0 != pass {
+            *v = (pass, Vec::new());
+        }
+        v.1.push(viewport);
+    });
+}
+
+/// A widget of the last finished frame that its panel or container clips on
+/// the right: it does not fit the width it was given.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overflow {
+    /// The widget's full rectangle.
+    pub rect: Rect,
+    /// Where its container clips it.
+    pub visible: Rect,
+    /// Its text, when egui recorded it (debug builds with
+    /// `debug.show_interactive_widgets`).
+    pub label: Option<String>,
+}
+
+/// Widgets of the last finished frame (in the panels and windows, not in
+/// popups and tooltips) that run past the right edge of the area that
+/// clips them, outside horizontally scrolling areas (see [`note_hscroll`]).
+/// Screenshot mode reports them and the layout tests require none.
+pub fn horizontal_overflows(ctx: &egui::Context) -> Vec<Overflow> {
+    let pass = ctx.cumulative_pass_nr();
+    let scrollers: Vec<Rect> = ctx
+        .data(|d| d.get_temp::<(u64, Vec<Rect>)>(egui::Id::unique("hscroll_viewports")))
+        .filter(|v| v.0 + 1 >= pass)
+        .map(|v| v.1)
+        .unwrap_or_default();
+    ctx.viewport(|vp| {
+        let mut out = Vec::new();
+        for (layer, rects) in vp.prev_pass.widgets.layers() {
+            if !matches!(layer.order, egui::Order::Background | egui::Order::Middle) {
+                continue;
+            }
+            for w in rects {
+                let (r, v) = (w.rect, w.interact_rect);
+                let clipped = v.is_positive() && r.right() > v.right() + 1.0 && r.left() < v.right();
+                // Inside a horizontal scroller: its content is clipped a few
+                // points outside it (`clip_rect_margin`, a striped grid's
+                // rows), and its scroll bar may take some of its height, so
+                // only the sides count, with a margin.
+                let scrolls = |s: &Rect| {
+                    // A scroller at the bottom edge of the view can be clipped
+                    // to an empty, even inverted, rectangle.
+                    let (top, bottom) = (s.top().min(s.bottom()), s.top().max(s.bottom()));
+                    s.left() <= v.left() + 12.0
+                        && v.right() <= s.right() + 12.0
+                        && v.top() <= bottom + 4.0
+                        && v.bottom() >= top - 4.0
+                };
+                if clipped && !scrollers.iter().any(scrolls) && !out.iter().any(|o: &Overflow| o.rect == r) {
+                    let label = vp.prev_pass.widgets.info(w.id).and_then(|i| i.label.clone());
+                    out.push(Overflow { rect: r, visible: v, label });
+                }
+            }
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_columns_fold_to_fit() {
+        // Two columns of "Transferred bytes  999.9K" need about 2 x 170 + gap.
+        assert_eq!(pairs_cols(500.0, 120.0, 45.0, 2), 2);
+        assert_eq!(pairs_cols(300.0, 120.0, 45.0, 2), 1);
+        assert_eq!(pairs_cols(100.0, 120.0, 45.0, 2), 1, "one column at least");
+        assert_eq!(pairs_cols(2000.0, 120.0, 45.0, 1), 1);
+    }
+
+    #[test]
+    fn stat_tables_shorten_then_stack() {
+        let cols = [[80.0, 50.0], [45.0, 45.0], [60.0, 45.0], [90.0, 50.0]];
+        let full = stat_layout(600.0, [90.0, 20.0], &cols).unwrap();
+        assert!(!full.short && full.gap >= STAT_MIN_GAP && full.gap <= STAT_MAX_GAP);
+        let used = full.name_w + full.col_w.iter().sum::<f32>() + full.gap * 4.0;
+        assert!(used <= 600.0 + 0.01);
+        let short = stat_layout(320.0, [90.0, 20.0], &cols).unwrap();
+        assert!(short.short);
+        assert!(short.name_w + short.col_w.iter().sum::<f32>() + short.gap * 4.0 <= 320.0 + 0.01);
+        assert_eq!(stat_layout(250.0, [90.0, 20.0], &cols), None, "too narrow: rows stack");
+    }
     #[test]
     fn formatting() {
         assert_eq!(fmt_sep(8142109), "8,142,109");

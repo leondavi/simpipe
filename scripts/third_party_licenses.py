@@ -4,6 +4,11 @@ built from, for shipping next to the binaries.
 
     python3 scripts/third_party_licenses.py -o dist/THIRD-PARTY-LICENSES.txt
     python3 scripts/third_party_licenses.py -p simpipe-py --target x86_64-pc-windows-msvc -o notices.txt
+    python3 scripts/third_party_licenses.py --examples examples/ -o THIRD-PARTY-LICENSES.txt
+
+--examples PREFIX appends a section on the bundled benchmarks, which keep
+their own licenses, pointing to their license folders under PREFIX (the
+examples folder as the package installs it).
 
 It reads the dependency graph with `cargo metadata` (only the crates that are
 compiled into the given packages for the given target: normal dependencies,
@@ -119,6 +124,11 @@ def main():
     ap.add_argument("-p", "--package", action="append", help="workspace package (repeatable; default: simpipe-cli and simpipe-ui)")
     ap.add_argument("--target", help="target triple to list dependencies for (default: all platforms)")
     ap.add_argument("-o", "--output", help="output file (default: standard output)")
+    ap.add_argument(
+        "--examples",
+        metavar="PREFIX",
+        help="append a section on the bundled benchmarks' licenses, under this examples folder (e.g. 'examples\\')",
+    )
     args = ap.parse_args()
     roots = args.package or ["simpipe-cli", "simpipe-ui"]
 
@@ -195,6 +205,24 @@ def main():
                 w("=" * 78)
                 w("")
                 w(f.read().strip("\n"))
+    if args.examples is not None:
+        cpu = args.examples + "third_party"
+        gpu = args.examples + ("gpu\\thirdparty" if "\\" in args.examples else "gpu/thirdparty")
+        w("")
+        w("Bundled benchmarks")
+        w("------------------")
+        w("")
+        w("The example programs include third-party benchmarks that keep their own")
+        w("licenses. The license text of each suite is in its folder:")
+        w("")
+        w("  " + cpu + "  (README.md lists the sources and licenses)")
+        w("    CoreMark (Apache-2.0 with EEMBC terms), Dhrystone 2.1 (BSD-3-Clause),")
+        w("    Embench-IoT (GPL-3.0-or-later), the Computer Language Benchmarks Game")
+        w("    (BSD-3-Clause), MachSuite (BSD-3-Clause)")
+        w("  " + gpu + "  (README.md lists the sources and licenses)")
+        w("    Rodinia (BSD-style Rodinia license), SHOC (BSD-3-Clause), Parboil")
+        w("    (University of Illinois/NCSA Open Source License), the Khronos OpenCL")
+        w("    SDK (Apache-2.0)")
     data = "\n".join(out) + "\n"
     if args.output:
         d = os.path.dirname(os.path.abspath(args.output))

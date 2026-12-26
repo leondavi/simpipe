@@ -48,6 +48,15 @@ fn num(v: u64) -> String {
     crate::widgets::fmt_sep(v)
 }
 
+/// `n / of` in percent (0 with nothing to divide by).
+fn pct_of(n: u64, of: u64) -> f64 {
+    if of == 0 {
+        0.0
+    } else {
+        n as f64 * 100.0 / of as f64
+    }
+}
+
 fn rate(n: u64, cycles: u64) -> String {
     format!("{:.3} / cycle", if cycles > 0 { n as f64 / cycles as f64 } else { 0.0 })
 }
@@ -123,6 +132,14 @@ pub struct NocCtr {
     pub contention: u64,
     /// Flits carried by each link (one flit per link per cycle at most).
     pub link_flits: Vec<u64>,
+    /// Links that exist (a mesh's edge routers have no outward links).
+    pub real_links: usize,
+    /// Shape of the network, for naming links: routers, mesh columns,
+    /// cores and slices (crossbar ports).
+    pub tiles: u32,
+    pub columns: u32,
+    pub cores: usize,
+    pub slices: usize,
 }
 
 impl NocCtr {
@@ -133,6 +150,11 @@ impl NocCtr {
             hops: n.hops,
             contention: n.contention_cycles,
             link_flits: n.link_flits.clone(),
+            real_links: n.real_links(),
+            tiles: n.tiles,
+            columns: n.columns,
+            cores: n.core_tiles.len(),
+            slices: n.slice_tiles.len(),
         }
     }
 
@@ -143,6 +165,122 @@ impl NocCtr {
             hops: sub(self.hops, p.hops),
             contention: sub(self.contention, p.contention),
             link_flits: subv(&self.link_flits, &p.link_flits),
+            ..self.clone_shape()
+        }
+    }
+
+    fn clone_shape(&self) -> NocCtr {
+        NocCtr {
+            topology: String::new(),
+            messages: 0,
+            hops: 0,
+            contention: 0,
+            link_flits: Vec::new(),
+            real_links: self.real_links,
+            tiles: self.tiles,
+            columns: self.columns,
+            cores: self.cores,
+            slices: self.slices,
+        }
+    }
+
+    /// The engine's statistics skeleton of this network (for its link names).
+    fn shape(&self) -> NocStats {
+        NocStats {
+            topology: self.topology.clone(),
+            tiles: self.tiles,
+            columns: self.columns,
+            core_tiles: vec![0; self.cores],
+            slice_tiles: vec![0; self.slices],
+            link_flits: self.link_flits.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Short name of link `l` (see `NocStats::link_name`).
+    pub fn link_name(&self, l: usize) -> String {
+        self.shape().link_name(l)
+    }
+
+    /// The links leaving router `t` that exist (crossbar: none).
+    pub fn router_links(&self, t: usize) -> Vec<usize> {
+        let tiles = self.tiles as usize;
+        match self.topology.as_str() {
+            "ring" if tiles > 1 => vec![t, tiles + t],
+            "mesh" => {
+                let c = self.columns.max(1) as usize;
+                let rows = tiles.div_ceil(c);
+                let (x, y) = (t % c, t / c);
+                [(x + 1 < c, 0), (x > 0, 1), (y > 0, 2), (y + 1 < rows, 3)]
+                    .into_iter()
+                    .filter(|e| e.0)
+                    .map(|e| 4 * t + e.1)
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The `n` busiest links, busiest first (idle ones left out).
+    pub fn busiest(&self, n: usize) -> Vec<(usize, u64)> {
+        self.shape().busiest_links(n)
+    }
+}
+
+/// Coherence counters (multithreaded runs on several cores).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CohCtr {
+    pub protocol: String,
+    pub requests: u64,
+    pub c2c: u64,
+    pub invalidations: u64,
+    pub upgrades: u64,
+    pub coherence_misses: u64,
+    pub true_sharing: u64,
+    pub false_sharing: u64,
+    pub evictions: u64,
+    /// Entries in use (latest) and the capacity of a bounded directory (0:
+    /// unbounded).
+    pub entries: u64,
+    pub capacity: u64,
+    pub core_invalidations: Vec<u64>,
+    pub core_misses: Vec<u64>,
+}
+
+impl CohCtr {
+    fn of(c: &simpipe_core::mem::coherence::CoherenceStats) -> Self {
+        CohCtr {
+            protocol: c.protocol.clone(),
+            requests: c.dir_requests,
+            c2c: c.c2c_transfers,
+            invalidations: c.invalidations,
+            upgrades: c.upgrades,
+            coherence_misses: c.coherence_misses,
+            true_sharing: c.true_sharing_misses,
+            false_sharing: c.false_sharing_misses,
+            evictions: c.dir_evictions,
+            entries: c.dir_entries,
+            capacity: c.dir_capacity,
+            core_invalidations: c.core_invalidations.clone(),
+            core_misses: c.core_coherence_misses.clone(),
+        }
+    }
+
+    fn since(&self, p: &CohCtr) -> CohCtr {
+        CohCtr {
+            protocol: self.protocol.clone(),
+            requests: sub(self.requests, p.requests),
+            c2c: sub(self.c2c, p.c2c),
+            invalidations: sub(self.invalidations, p.invalidations),
+            upgrades: sub(self.upgrades, p.upgrades),
+            coherence_misses: sub(self.coherence_misses, p.coherence_misses),
+            true_sharing: sub(self.true_sharing, p.true_sharing),
+            false_sharing: sub(self.false_sharing, p.false_sharing),
+            evictions: sub(self.evictions, p.evictions),
+            entries: self.entries,
+            capacity: self.capacity,
+            core_invalidations: subv(&self.core_invalidations, &p.core_invalidations),
+            core_misses: subv(&self.core_misses, &p.core_misses),
         }
     }
 }
@@ -206,9 +344,14 @@ pub struct CpuCtr {
     pub caches: Vec<(String, CacheCtr)>,
     pub dram: DramCtr,
     pub noc: Option<NocCtr>,
+    pub coherence: Option<CohCtr>,
     /// Architectural (integer, FP, vector) registers of the program's ISA,
     /// reserved out of the physical register files.
     pub arch_regs: (u32, u32, u32),
+    /// Custom units: (name, calls) over every core (cumulative).
+    pub custom_calls: Vec<(String, u64)>,
+    /// Python components: (name, mean host time per call in us).
+    pub python_us: Vec<(String, f64)>,
 }
 
 impl CpuCtr {
@@ -225,7 +368,7 @@ impl CpuCtr {
                     uops: c.uops,
                     loads: c.loads,
                     stores: c.stores,
-                    act: c.activity.clone(),
+                    act: elapsed_activity(&c.activity),
                     bp: c.bpred.clone(),
                     thread_insts: c.threads.iter().map(|t| t.insts).collect(),
                     thread_uops: c.threads.iter().map(|t| t.uops).collect(),
@@ -234,7 +377,19 @@ impl CpuCtr {
             caches: st.caches.iter().map(|c| (c.name.clone(), CacheCtr::of(&c.stats))).collect(),
             dram: DramCtr::of(&st.dram),
             noc: st.noc.as_ref().map(NocCtr::of),
+            coherence: st.coherence.as_ref().map(CohCtr::of),
             arch_regs: Isa::from_name(&st.isa).unwrap_or(Isa::Riscv).arch_regs(),
+            custom_calls: st.custom_units.iter().map(|c| (c.name.clone(), c.calls)).collect(),
+            python_us: st
+                .python_components
+                .iter()
+                .filter_map(|(n, v)| {
+                    ["mean_us", "mean_call_us", "us_per_call"]
+                        .iter()
+                        .find_map(|k| v.get(*k)?.as_f64())
+                        .map(|us| (n.clone(), us))
+                })
+                .collect(),
         }
     }
 
@@ -278,6 +433,7 @@ impl CpuCtr {
                     renamed: sub(a.renamed, b.renamed),
                     rename_hist: subv(&a.rename_hist, &b.rename_hist),
                     issued: sub(a.issued, b.issued),
+                    squashed_issued: sub(a.squashed_issued, b.squashed_issued),
                     issue_hist: subv(&a.issue_hist, &b.issue_hist),
                     commit_hist: subv(&a.commit_hist, &b.commit_hist),
                     fetch_queue_occ: sub(a.fetch_queue_occ, b.fetch_queue_occ),
@@ -295,6 +451,8 @@ impl CpuCtr {
                         .enumerate()
                         .map(|(i, u)| subv(u, b.fu_unit_busy.get(i).map(|v| v.as_slice()).unwrap_or(&[])))
                         .collect(),
+                    fu_unit_ahead: Vec::new(),
+                    store_buffer_ahead: 0,
                 },
             }
         };
@@ -308,9 +466,31 @@ impl CpuCtr {
                 (Some(a), Some(b)) => Some(a.since(b)),
                 (a, _) => a.clone(),
             },
+            coherence: match (&self.coherence, &prev.coherence) {
+                (Some(a), Some(b)) => Some(a.since(b)),
+                (a, _) => a.clone(),
+            },
             arch_regs: self.arch_regs,
+            custom_calls: self.custom_calls.clone(),
+            python_us: self.python_us.clone(),
         }
     }
+}
+
+/// A core's activity with the busy cycles booked after its last cycle left
+/// out (an operation books its whole occupancy when it issues, which would
+/// overstate a live window).
+fn elapsed_activity(a: &CoreActivity) -> CoreActivity {
+    let mut a = a.clone();
+    for (p, ahead) in a.fu_unit_busy.iter_mut().zip(&a.fu_unit_ahead) {
+        for (b, x) in p.iter_mut().zip(ahead) {
+            *b = b.saturating_sub(*x);
+        }
+    }
+    a.store_buffer_occ = a.store_buffer_occ.saturating_sub(a.store_buffer_ahead);
+    a.fu_unit_ahead = Vec::new();
+    a.store_buffer_ahead = 0;
+    a
 }
 
 pub const LEVELS: [&str; 4] = ["l1i", "l1d", "l2", "l3"];
@@ -335,6 +515,12 @@ pub enum Extra {
     Mshr,
     /// Mispredict rate (full bar = 20%).
     Mispredict,
+    /// Fetch redirects at decode (BTB misses of taken branches; full bar =
+    /// 20% of the branches).
+    Redirect,
+    /// Waiting for busy links: the mean share of the ports with a message
+    /// waiting.
+    Contention,
 }
 
 impl Reading {
@@ -391,6 +577,16 @@ impl CpuEval<'_> {
         self.w.cores.get(k as usize)
     }
 
+    /// Calls of each custom unit (name, calls).
+    fn stats_custom(&self) -> &[(String, u64)] {
+        &self.w.custom_calls
+    }
+
+    /// Mean host time per call of Python component `name` (us).
+    fn python_mean_us(&self, name: &str) -> Option<f64> {
+        self.w.python_us.iter().find(|(n, _)| n == name).map(|x| x.1)
+    }
+
     fn fus(&self) -> &[simpipe_core::config::FuPool] {
         if self.ooo() {
             &self.cfg.ooo.fus
@@ -410,6 +606,16 @@ impl CpuEval<'_> {
     fn issue_width(&self) -> u32 {
         if self.ooo() {
             self.cfg.ooo.issue_width
+        } else {
+            self.cfg.inorder.issue_width
+        }
+    }
+
+    /// Micro-ops the core retires per cycle: the commit width, or the issue
+    /// width of an in-order core (the scale of the Cores tab's IPC gauge).
+    fn retire_width(&self) -> u32 {
+        if self.ooo() {
+            self.cfg.ooo.commit_width
         } else {
             self.cfg.inorder.issue_width
         }
@@ -456,13 +662,17 @@ impl CpuEval<'_> {
         (self.l3_parts().len() as u32).max(1)
     }
 
-    /// Ports and MSHRs of one L3 slice (the simulator divides the MSHRs
-    /// among the slices; each slice has `mem.l3.ports`).
-    fn l3_slice_shape(&self) -> (u32, u32) {
+    /// Ports and MSHRs of L3 slice `i` (the simulator divides the MSHRs
+    /// among the slices, the first ones getting the remainder; each slice
+    /// has `mem.l3.ports`).
+    pub(crate) fn l3_slice_shape(&self, i: u32) -> (u32, u32) {
         let n = self.l3_slices();
         let c = self.cache_cfg(3);
         let ports = c.map(|c| c.ports).unwrap_or(1).max(1);
-        let mshrs = c.map(|c| if n > 1 { (c.mshrs / n).max(1) } else { c.mshrs }).unwrap_or(1).max(1);
+        let mshrs = c
+            .map(|c| if n > 1 { simpipe_core::mem::coherence::slice_mshrs(c.mshrs, n, i) } else { c.mshrs })
+            .unwrap_or(1)
+            .max(1);
         (ports, mshrs)
     }
 
@@ -489,12 +699,12 @@ impl CpuEval<'_> {
     }
 
     /// Ports and MSHRs of a cache level (all the L3's slices together).
-    fn cache_shape(&self, lvl: u8) -> Option<(u32, u32)> {
+    pub(crate) fn cache_shape(&self, lvl: u8) -> Option<(u32, u32)> {
         let c = self.cache_cfg(lvl)?;
         if lvl >= 3 {
-            let (p, m) = self.l3_slice_shape();
             let n = self.l3_slices();
-            return Some((p * n, m * n));
+            let m = (0..n).map(|i| self.l3_slice_shape(i).1).sum();
+            return Some((self.l3_slice_shape(0).0 * n, m));
         }
         Some((c.ports.max(1), c.mshrs.max(1)))
     }
@@ -504,7 +714,13 @@ impl CpuEval<'_> {
         self.core(k).map(|c| c.cycles).unwrap_or(self.w.cycles)
     }
 
-    /// Bytes per cycle of all DRAM channels.
+    /// Directory lookups per cycle: one per port of every L3 slice (the
+    /// directory sits beside the slices).
+    fn dir_ports(&self) -> u32 {
+        let ports = self.cache_cfg(3).map(|c| c.ports).unwrap_or(1).max(1);
+        ports * self.l3_slices()
+    }
+
     /// Peak DRAM bandwidth in bytes per core cycle (the DRAM timings count
     /// cycles of the DRAM clock).
     fn dram_bw(&self) -> f64 {
@@ -538,11 +754,15 @@ impl CpuEval<'_> {
                 mp_bar(c.bp.cond_mispredicts, c.bp.cond_branches),
                 Extra::Mispredict,
             ),
-            Probe::Btb(_) | Probe::FlowBranchUpdate(_) => Reading::with(
+            // A BTB miss costs nothing on a not-taken branch; on a taken one
+            // decode redirects fetch (a mispredicted one counts at the
+            // direction predictor).
+            Probe::Btb(_) => Reading::with(
                 ratio(c.bp.branches as f64, cy * self.bp_slots()),
-                mp_bar(c.bp.btb_misses, c.bp.branches),
-                Extra::Mispredict,
+                mp_bar(c.bp.decode_redirects, c.bp.branches),
+                Extra::Redirect,
             ),
+            Probe::FlowBranchUpdate(_) => Reading::of(ratio(c.bp.branches as f64, cy * self.bp_slots())),
             Probe::Ras(_) => Reading::with(
                 ratio(c.bp.returns as f64, cy * self.bp_slots()),
                 mp_bar(c.bp.return_mispredicts, c.bp.returns),
@@ -578,15 +798,18 @@ impl CpuEval<'_> {
                 Reading::of(ratio(b as f64, cy))
             }
             Probe::Commit(_) | Probe::FlowCommit(_) => {
-                let w = if self.ooo() { o.commit_width } else { io.issue_width };
-                Reading::of(ratio(c.uops as f64, cy * w as f64))
+                Reading::of(ratio(c.uops as f64, cy * self.retire_width() as f64))
             }
-            Probe::ExecStage(_, _) | Probe::Core(_) | Probe::FlowIssue(_) => {
+            // The Cores tab's gauge: IPC over the retire width.
+            Probe::Core(_) => Reading::of(ratio(c.insts as f64, cy * self.retire_width() as f64)),
+            Probe::ExecStage(_, _) | Probe::FlowIssue(_) => {
                 Reading::of(ratio(a.issued as f64, cy * self.issue_width() as f64))
             }
+            // A thread's share of the retire slots: the threads add up to
+            // the commit (write-back) block.
             Probe::Thread(_, t) => {
                 let n = c.thread_uops.get(t as usize).copied().unwrap_or(0);
-                Reading::of(ratio(n as f64, cy * self.issue_width() as f64))
+                Reading::of(ratio(n as f64, cy * self.retire_width() as f64))
             }
             Probe::FlowFetch(_) => Reading::of(ratio(a.fetched as f64, cy * self.fetch_width() as f64)),
             Probe::FlowRename(_) => Reading::of(ratio(a.renamed as f64, cy * o.rename_width as f64)),
@@ -608,7 +831,7 @@ impl CpuEval<'_> {
                 }
             }
             Probe::L3Slice(i) => {
-                let (ports, mshrs) = self.l3_slice_shape();
+                let (ports, mshrs) = self.l3_slice_shape(i as u32);
                 let cyc = self.w.cycles as f64;
                 match self.l3_slice(i) {
                     Some(s) => Reading::with(
@@ -632,11 +855,44 @@ impl CpuEval<'_> {
                     }
                 }
             }
+            // Flits over the links that exist (a mesh's edge routers have
+            // no outward links); the bar: messages waiting for a busy link.
             Probe::Noc => match &self.w.noc {
                 Some(n) => {
                     let flits: u64 = n.link_flits.iter().sum();
-                    Reading::of(ratio(flits as f64, self.w.cycles as f64 * n.link_flits.len() as f64))
+                    let links = n.real_links.max(1) as f64;
+                    Reading::with(
+                        ratio(flits as f64, self.w.cycles as f64 * links),
+                        ratio(n.contention as f64, self.w.cycles as f64 * links),
+                        Extra::Contention,
+                    )
                 }
+                None => Reading::default(),
+            },
+            Probe::NocLink(l) => match self.w.noc.as_ref().and_then(|n| n.link_flits.get(l as usize)) {
+                Some(&f) => Reading::of(ratio(f as f64, self.w.cycles as f64)),
+                None => Reading::default(),
+            },
+            Probe::Router(t) => match &self.w.noc {
+                Some(n) => {
+                    let links = n.router_links(t as usize);
+                    let f: u64 = links.iter().map(|&l| n.link_flits.get(l).copied().unwrap_or(0)).sum();
+                    Reading::of(ratio(f as f64, self.w.cycles as f64 * links.len().max(1) as f64))
+                }
+                None => Reading::default(),
+            },
+            Probe::PerfectMem(k) => {
+                let ports = self.cfg.mem.l1d.ports.max(1) as f64;
+                if k == u16::MAX {
+                    let n: u64 = self.w.cores.iter().map(|c| c.loads + c.stores).sum();
+                    let cores = self.w.cores.len().max(1) as f64;
+                    Reading::of(ratio(n as f64, self.w.cycles as f64 * cores * ports))
+                } else {
+                    Reading::of(ratio((c.loads + c.stores) as f64, cy * ports))
+                }
+            }
+            Probe::Directory => match &self.w.coherence {
+                Some(h) => Reading::of(ratio(h.requests as f64, self.w.cycles as f64 * self.dir_ports() as f64)),
                 None => Reading::default(),
             },
             Probe::Dram => Reading::of(ratio(
@@ -667,15 +923,38 @@ impl CpuEval<'_> {
         match p {
             Probe::DirPred(_) => {
                 row("Conditional branches", num(c.bp.cond_branches));
-                row("Mispredicted", num(c.bp.cond_mispredicts));
+                row(
+                    "Mispredicted",
+                    format!(
+                        "{} ({:.2}%)",
+                        num(c.bp.cond_mispredicts),
+                        pct_of(c.bp.cond_mispredicts, c.bp.cond_branches)
+                    ),
+                );
+                if !self.ooo() {
+                    row(
+                        "BTB",
+                        format!("{} misses, {} decode redirects", num(c.bp.btb_misses), num(c.bp.decode_redirects)),
+                    );
+                }
                 row("Rate", rate(c.bp.cond_branches, cy));
                 row("Definition", "predictions / (cycles x fetch blocks per cycle)".into());
             }
             Probe::Btb(_) | Probe::FlowBranchUpdate(_) => {
                 row("Branches", num(c.bp.branches));
-                row("BTB misses", num(c.bp.btb_misses));
-                row("Mispredicts (all)", num(c.bp.mispredicts));
+                row(
+                    "Decode redirects",
+                    format!("{} ({:.2}%)", num(c.bp.decode_redirects), pct_of(c.bp.decode_redirects, c.bp.branches)),
+                );
+                row("BTB misses", format!("{} (not-taken ones cost nothing)", num(c.bp.btb_misses)));
+                row(
+                    "Mispredicts (all)",
+                    format!("{} ({:.2}%)", num(c.bp.mispredicts), pct_of(c.bp.mispredicts, c.bp.branches)),
+                );
                 row("Definition", "lookups / (cycles x fetch blocks per cycle)".into());
+                if matches!(p, Probe::Btb(_)) {
+                    row("Bar", "decode redirects / branches (full at 20%)".into());
+                }
             }
             Probe::Ras(_) => {
                 row("Returns", num(c.bp.returns));
@@ -735,6 +1014,23 @@ impl CpuEval<'_> {
                     row("Pool", format!("{} (unit {} of {})", f.name, u + 1, f.count));
                     let ops: Vec<&str> = f.ops.iter().map(|o| o.class.name()).collect();
                     row("Operations", ops.join(", "));
+                } else if let Some(cu) =
+                    (pool as usize).checked_sub(self.fus().len()).and_then(|i| self.cfg.custom.units.get(i))
+                {
+                    let kind = if cu.impl_.starts_with("python:") { "Python" } else { "built in" };
+                    row(
+                        "Custom unit",
+                        format!("{} (unit {} of {}), slot {}", cu.name, u + 1, cu.count.max(1), cu.slot),
+                    );
+                    row("Implementation", format!("{} ({kind})", cu.impl_));
+                    row("Latency", format!("{} cycles{}", cu.latency, if cu.pipelined { ", pipelined" } else { "" }));
+                    let calls: u64 = self.stats_custom().iter().filter(|s| s.0 == cu.name).map(|s| s.1).sum();
+                    if calls > 0 {
+                        row("Calls", num(calls));
+                    }
+                    if let Some(us) = self.python_mean_us(&cu.name) {
+                        row("Mean call time", format!("{us:.2} us (host)"));
+                    }
                 }
                 row("Busy cycles", format!("{} of {}", num(b), num(cy)));
                 row("Definition", "busy cycles / cycles".into());
@@ -758,17 +1054,33 @@ impl CpuEval<'_> {
                         .into(),
                 );
             }
-            Probe::Core(_) | Probe::FlowIssue(_) => {
+            Probe::Core(_) => {
+                row("IPC", format!("{:.3}", c.insts as f64 / cy.max(1) as f64));
+                row("Instructions", num(c.insts));
+                row("Micro-ops issued", num(a.issued));
+                let w = if self.ooo() { "commit width" } else { "issue width" };
+                row("Definition", format!("IPC / {w} ({}), as the Cores tab's gauge", self.retire_width()));
+                if let Some(h) = &self.w.coherence {
+                    let g = |v: &[u64]| v.get(k as usize).copied().unwrap_or(0);
+                    row("Invalidations received", num(g(&h.core_invalidations)));
+                    row("Coherence misses", num(g(&h.core_misses)));
+                }
+            }
+            Probe::FlowIssue(_) => {
                 row("Micro-ops issued", num(a.issued));
                 row("Rate", rate(a.issued, cy));
-                row("IPC", format!("{:.3}", c.insts as f64 / cy.max(1) as f64));
                 row("Definition", "issued / (cycles x issue width)".into());
             }
             Probe::Thread(_, t) => {
-                row("Micro-ops issued", num(c.thread_uops.get(t as usize).copied().unwrap_or(0)));
-                row("Instructions", num(c.thread_insts.get(t as usize).copied().unwrap_or(0)));
                 let what = if self.ooo() { "committed" } else { "issued" };
-                row("Definition", format!("the thread's {what} micro-ops / (cycles x issue width)"));
+                let n = c.thread_uops.get(t as usize).copied().unwrap_or(0);
+                row(&format!("Micro-ops {what}"), num(n));
+                row("Instructions", num(c.thread_insts.get(t as usize).copied().unwrap_or(0)));
+                let w = if self.ooo() { "commit width" } else { "issue width" };
+                row(
+                    "Definition",
+                    format!("the thread's {what} micro-ops / (cycles x {w}): the threads add up to Commit"),
+                );
             }
             Probe::FlowLoads(_) => {
                 row("Loads", num(c.loads));
@@ -789,7 +1101,9 @@ impl CpuEval<'_> {
                     row("Requests to the next level", num(s.down));
                     let n = self.l3_slices();
                     if lvl >= 3 && n > 1 {
-                        row("Slices", format!("{n}, {} ports and {} MSHRs each", ports / n, mshrs / n));
+                        let (lo, hi) = (self.l3_slice_shape(n - 1).1, self.l3_slice_shape(0).1);
+                        let each = if lo == hi { lo.to_string() } else { format!("{lo} to {hi}") };
+                        row("Slices", format!("{n}, {} ports and {each} MSHRs each", ports / n));
                     } else {
                         row("Ports / MSHRs", format!("{ports} / {mshrs}"));
                     }
@@ -808,7 +1122,7 @@ impl CpuEval<'_> {
             }
             Probe::L3Slice(i) => {
                 if let Some(s) = self.l3_slice(i) {
-                    let (ports, mshrs) = self.l3_slice_shape();
+                    let (ports, mshrs) = self.l3_slice_shape(i as u32);
                     row("Accesses", num(s.accesses));
                     row(
                         "Misses",
@@ -822,16 +1136,79 @@ impl CpuEval<'_> {
             Probe::Noc => {
                 if let Some(n) = &self.w.noc {
                     let cfg = &self.cfg.mem.noc;
-                    row(
-                        "Topology",
-                        format!("{}, {} links of {} B/cycle", n.topology, n.link_flits.len(), cfg.link_bytes),
-                    );
+                    row("Topology", format!("{}, {} links of {} B/cycle", n.topology, n.real_links, cfg.link_bytes));
                     row("Messages", num(n.messages));
                     row("Mean hops", format!("{:.2}", n.hops as f64 / n.messages.max(1) as f64));
                     row("Contention cycles", num(n.contention));
-                    let busiest = n.link_flits.iter().copied().max().unwrap_or(0);
-                    row("Busiest link", pct(ratio(busiest as f64, self.w.cycles as f64)));
+                    match n.busiest(1).first() {
+                        Some(&(l, f)) => row(
+                            "Busiest link",
+                            format!("{} at {}", n.link_name(l), pct(ratio(f as f64, self.w.cycles as f64))),
+                        ),
+                        None => row("Busiest link", "idle".into()),
+                    }
                     row("Definition", "flits / (cycles x links): a link carries one flit per cycle".into());
+                    row("Bar", "contention cycles / (cycles x links)".into());
+                }
+            }
+            Probe::NocLink(l) => {
+                if let Some(n) = &self.w.noc {
+                    let f = n.link_flits.get(l as usize).copied().unwrap_or(0);
+                    row("Link", n.link_name(l as usize));
+                    row("Flits", num(f));
+                    row("Bandwidth", format!("{} B/cycle", self.cfg.mem.noc.link_bytes));
+                    let rank = n.busiest(n.link_flits.len()).iter().position(|x| x.0 == l as usize);
+                    if let Some(i) = rank {
+                        row("Rank", format!("{} of {} links", i + 1, n.real_links));
+                    }
+                    row("Definition", "flits / cycles: one flit per cycle at most".into());
+                }
+            }
+            Probe::Router(t) => {
+                if let Some(n) = &self.w.noc {
+                    for l in n.router_links(t as usize) {
+                        let f = n.link_flits.get(l).copied().unwrap_or(0);
+                        row(
+                            &format!("Link {}", n.link_name(l)),
+                            format!("{} flits ({})", num(f), pct(ratio(f as f64, self.w.cycles as f64))),
+                        );
+                    }
+                    row("Definition", "flits on the router's outgoing links / (cycles x links)".into());
+                }
+            }
+            Probe::PerfectMem(k) => {
+                let (loads, stores) = if k == u16::MAX {
+                    (self.w.cores.iter().map(|c| c.loads).sum(), self.w.cores.iter().map(|c| c.stores).sum())
+                } else {
+                    (c.loads, c.stores)
+                };
+                row("Loads / stores", format!("{} / {}", num(loads), num(stores)));
+                row("Latency", format!("{} cycles, every access", self.cfg.mem.l1d.hit_latency));
+                row("Definition", "loads and stores / (cycles x L1D ports)".into());
+            }
+            Probe::Directory => {
+                if let Some(h) = &self.w.coherence {
+                    row("Protocol", h.protocol.to_uppercase());
+                    row("Requests", num(h.requests));
+                    row("Cache-to-cache transfers", num(h.c2c));
+                    row("Invalidations", num(h.invalidations));
+                    row("Upgrades", num(h.upgrades));
+                    row(
+                        "Coherence misses",
+                        format!(
+                            "{} ({} true, {} false sharing)",
+                            num(h.coherence_misses),
+                            num(h.true_sharing),
+                            num(h.false_sharing)
+                        ),
+                    );
+                    if h.capacity > 0 {
+                        row(
+                            "Entries",
+                            format!("{} of {}, {} evictions", num(h.entries), num(h.capacity), num(h.evictions)),
+                        );
+                    }
+                    row("Definition", format!("requests / (cycles x {} slice ports)", self.dir_ports()));
                 }
             }
             Probe::Dram | Probe::DramChannel(_) => {
@@ -900,6 +1277,7 @@ pub fn core_of(p: Probe) -> u16 {
         | Probe::FlowStores(k)
         | Probe::FlowBranchUpdate(k)
         | Probe::FlowMiss(k, _) => k,
+        Probe::PerfectMem(k) if k != u16::MAX => k,
         _ => 0,
     }
 }
@@ -915,6 +1293,9 @@ pub struct CuCtr {
     /// Busy cycles of every unit of each pipeline kind (ALU, SFU, LD/ST,
     /// matrix).
     pub pipes: [Vec<u64>; 4],
+    /// Busy cycles of every instance of each custom unit (`custom_units`
+    /// order).
+    pub custom: Vec<Vec<u64>>,
     pub smem: u64,
     /// Global memory sector requests, and those sent on to the L2.
     pub requests: u64,
@@ -961,6 +1342,7 @@ impl GpuCtr {
                     slots: sched.iter().map(|s| s.total()).collect(),
                     barrier: sched.iter().map(|s| s.barrier).collect(),
                     pipes: [a.alu_busy, a.sfu_busy, a.ldst_busy, a.matrix_busy],
+                    custom: a.custom_busy,
                     smem: a.smem_busy,
                     requests: a.mem_requests,
                     l2_requests: a.l2_requests,
@@ -1012,6 +1394,15 @@ impl GpuCtr {
                     slots: subv(&c.slots, &p.slots),
                     barrier: subv(&c.barrier, &p.barrier),
                     pipes: std::array::from_fn(|k| subv(&c.pipes[k], &p.pipes[k])),
+                    custom: c
+                        .custom
+                        .iter()
+                        .enumerate()
+                        .map(|(j, v)| match p.custom.get(j) {
+                            Some(q) => subv(v, q),
+                            None => v.clone(),
+                        })
+                        .collect(),
                     smem: sub(c.smem, p.smem),
                     requests: sub(c.requests, p.requests),
                     l2_requests: sub(c.l2_requests, p.l2_requests),
@@ -1043,13 +1434,29 @@ impl GpuCtr {
     }
 
     /// Fill `active` with the mean resident SGs per CU over timeline windows
-    /// ending in `(from, to]`.
+    /// ending in `(from, to]`; a CU with no sample there keeps its latest
+    /// earlier one (a window shorter than the sampling interval). The
+    /// timeline is in cycle order, so only the window's samples are read.
     pub fn set_occupancy(&mut self, st: &LaunchStats, from: u64, to: u64) {
+        let tl = &st.timeline;
+        let lo = tl.partition_point(|t| t.cycle <= from);
+        let hi = tl.partition_point(|t| t.cycle <= to);
         let mut sum = vec![(0.0f64, 0u32); self.cus.len()];
-        for t in st.timeline.iter().filter(|t| t.cycle > from && t.cycle <= to) {
+        for t in &tl[lo..hi.max(lo)] {
             if let Some(s) = sum.get_mut(t.sm as usize) {
                 s.0 += t.active_warps;
                 s.1 += 1;
+            }
+        }
+        let mut missing = sum.iter().filter(|s| s.1 == 0).count();
+        // Latest earlier sample of each CU without one in the window.
+        for t in tl[..lo].iter().rev() {
+            if missing == 0 {
+                break;
+            }
+            if let Some(s) = sum.get_mut(t.sm as usize).filter(|s| s.1 == 0) {
+                *s = (t.active_warps, 1);
+                missing -= 1;
             }
         }
         for (c, (s, n)) in self.cus.iter_mut().zip(sum) {
@@ -1131,6 +1538,18 @@ impl GpuEval<'_> {
         }
     }
 
+    /// Utilization of the crossbar's CU ports and of its L2-slice ports:
+    /// every byte crosses a CU port and a slice port, in one direction or
+    /// the other, so with fewer slices than CUs the slice side is busier.
+    fn xbar_utils(&self) -> (f32, f32) {
+        let cy = self.w.cycles as f64;
+        let pb = self.xbar_port_bytes();
+        let req = ratio(self.w.xbar_bytes as f64, cy * 2.0 * self.cfg.num_sms.max(1) as f64 * pb);
+        let slices = self.w.xbar_slice_bytes.len().max(1) as f64;
+        let sb: u64 = self.w.xbar_slice_bytes.iter().sum();
+        (req, ratio(sb as f64, cy * 2.0 * slices * pb))
+    }
+
     pub fn read(&self, p: Probe, regs_per_thread: u32) -> Reading {
         let none = CuCtr::default();
         let cy = self.w.cycles as f64;
@@ -1154,6 +1573,17 @@ impl GpuEval<'_> {
                 Reading::of(ratio(v.iter().sum::<u64>() as f64, cy * v.len().max(1) as f64))
             }
             Probe::LocalMem(i) => Reading::of(ratio(cu_of(i).smem as f64, cy)),
+            Probe::GpuCustom(i, j, _) => {
+                let v = cu_of(i).custom.get(j as usize).map(Vec::as_slice).unwrap_or(&[]);
+                Reading::of(ratio(v.iter().sum::<u64>() as f64, cy * v.len().max(1) as f64))
+            }
+            Probe::GpuCustomMore(i, from) => {
+                // The units folded into "+N more": their busy unit-cycles
+                // over every folded instance.
+                let rest = cu_of(i).custom.iter().skip(from as usize);
+                let (busy, n) = rest.fold((0u64, 0usize), |(b, n), v| (b + v.iter().sum::<u64>(), n + v.len()));
+                Reading::of(ratio(busy as f64, cy * n.max(1) as f64))
+            }
             Probe::L1(i) => {
                 let c = cu_of(i);
                 Reading::with(
@@ -1196,9 +1626,9 @@ impl GpuEval<'_> {
                 Reading::of(ratio(a as f64, cy * self.slice_ports(i)))
             }
             Probe::Xbar => {
-                // Each byte crosses a requester port in one direction or the other.
-                let ports = 2.0 * self.cfg.num_sms.max(1) as f64;
-                Reading::of(ratio(self.w.xbar_bytes as f64, cy * ports * self.xbar_port_bytes()))
+                let (req, slice) = self.xbar_utils();
+                let ports = self.cfg.num_sms.max(1) as f64;
+                Reading::with(req.max(slice), ratio(self.w.xbar_wait as f64, cy * ports), Extra::Contention)
             }
             _ => Reading::default(),
         }
@@ -1236,6 +1666,26 @@ impl GpuEval<'_> {
                 row("Units", c.pipes[k.min(3) as usize].len().to_string());
                 row("Definition", "busy unit-cycles / (cycles x units)".into());
             }
+            Probe::GpuCustom(i, j, _) => {
+                if let Some(cu) = self.cfg.custom_units.get(j as usize) {
+                    let kind = if cu.impl_.starts_with("python:") { "Python" } else { "built in" };
+                    row("Custom unit", format!("{} (xop.{})", cu.name, cu.name));
+                    row("Implementation", format!("{} ({kind})", cu.impl_));
+                    row("Units / CU", cu.units.max(1).to_string());
+                    row("Timing", format!("latency {} cycles, interval {}", cu.latency, cu.interval));
+                    let busy = self.cu(i).and_then(|c| c.custom.get(j as usize));
+                    row("Busy unit-cycles", num(busy.map_or(0, |v| v.iter().sum())));
+                    row("Definition", "busy unit-cycles / (cycles x units)".into());
+                }
+            }
+            Probe::GpuCustomMore(_, from) => {
+                for cu in self.cfg.custom_units.iter().skip(from as usize) {
+                    row(
+                        &super::layout_gpu::custom_title(&cu.name, cu.units),
+                        super::layout_gpu::custom_sub(&cu.impl_, cu.units, cu.latency),
+                    );
+                }
+            }
             Probe::LocalMem(i) => {
                 let c = self.cu(i).unwrap_or(&none);
                 row("Bank-busy cycles", num(c.smem));
@@ -1253,6 +1703,9 @@ impl GpuEval<'_> {
                 let c = self.cu(i).unwrap_or(&none);
                 let what = if self.mimd() { "threads" } else { "SGs" };
                 row(&format!("Mean resident {what}"), format!("{:.1}", c.active));
+                if !self.mimd() {
+                    row("SG width", format!("{} threads", self.cfg.warp_size));
+                }
                 if matches!(p, Probe::RegFile(_)) {
                     row("Registers / thread", regs_per_thread.to_string());
                     row("Definition", "registers held by resident threads / register file".into());
@@ -1312,14 +1765,20 @@ impl GpuEval<'_> {
                 row("Definition", "accesses / (cycles x the slice's ports)".into());
             }
             Probe::Xbar => {
+                let (req, slice) = self.xbar_utils();
                 row("Bytes moved", num(self.w.xbar_bytes));
-                row("Contention cycles", num(self.w.xbar_wait));
+                row("CU ports / slice ports", format!("{} / {}", pct(req), pct(slice)));
+                row(
+                    "Contention cycles",
+                    format!("{} ({:.2} / cycle)", num(self.w.xbar_wait), self.w.xbar_wait as f64 / cy.max(1) as f64),
+                );
                 let x = self.cfg.xbar;
                 let bw = if x.port_bytes == 0 { "unlimited".to_string() } else { format!("{} B/cycle", x.port_bytes) };
                 row("Port bandwidth", bw);
                 row("Latency", format!("{} cycles", x.latency));
                 let unit = if x.port_bytes == 0 { "a sector" } else { "port_bytes" };
-                row("Definition", format!("bytes / (cycles x CU ports x 2 directions x {unit})"));
+                row("Definition", format!("bytes / (cycles x ports x 2 directions x {unit}), the busier side"));
+                row("Bar", "contention cycles / (cycles x CUs)".into());
             }
             _ => {}
         }
@@ -1349,6 +1808,33 @@ pub(crate) mod tests {
         let st = gpu.launch(&k, [n / 16, n / 16, 1], [32, 1, 1], &[a as u32, b as u32, c as u32, n]).unwrap();
         assert!(gpu.read_u32s(c, 4).iter().all(|&w| f32::from_bits(w) == n as f32), "C = A x B");
         st
+    }
+
+    #[test]
+    fn a_gpu_custom_unit_heats_with_its_busy_cycles() {
+        use simpipe_core::gpu::{config::GpuCustomUnit, Gpu};
+        let mut cfg = simpipe_core::gpu::preset("edu-small").unwrap();
+        cfg.custom_units = vec![GpuCustomUnit {
+            name: "dot".into(),
+            impl_: "builtin:sg_dot".into(),
+            units: 1,
+            latency: 4,
+            interval: 2,
+            ..Default::default()
+        }];
+        let k = Gpu::assemble(
+            ".kernel k\nld.param r0, [0]\nmov r1, %tid.x\nxop.dot r2, r1, r1\nxop.dot r2, r2, r1\n\
+             shl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2",
+        )
+        .unwrap();
+        let mut gpu = Gpu::new(cfg.clone()).unwrap();
+        let out = gpu.try_alloc(4 * 32).unwrap();
+        let st = gpu.launch(&k, [1, 1, 1], [32, 1, 1], &[out as u32]).unwrap();
+        let w = GpuCtr::from_stats(&st);
+        let e = GpuEval { cfg: &cfg, w: &w };
+        let u = e.read(Probe::GpuCustom(0, 0, 0), 32).util;
+        assert!(u > 0.0 && u <= 1.0, "custom unit heat {u}");
+        assert!(e.detail(Probe::GpuCustom(0, 0, 0), 32).iter().any(|(k, v)| k == "Busy unit-cycles" && v != "0"));
     }
 
     #[test]
@@ -1446,6 +1932,121 @@ pub(crate) mod tests {
             (e.read(Probe::GpuDram, 0).util as f64 - sum as f64 / (w.cycles as f64 * cfg.dram.channels as f64)).abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn mesh_traffic_counts_only_real_links() {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.cores = 16;
+        cfg.mem.noc.topology = simpipe_core::mem::noc::Topology::Mesh;
+        let noc = simpipe_core::mem::noc::Noc::new(&cfg.mem.noc, 16, 16).stats;
+        let mut n = NocCtr::of(&noc);
+        assert_eq!((n.link_flits.len(), n.real_links), (64, 48));
+        // Every real link busy half the time.
+        for l in 0..64 {
+            if n.router_links(l / 4).contains(&l) {
+                n.link_flits[l] = 500;
+            }
+        }
+        let w = CpuCtr { cycles: 1000, noc: Some(n), ..Default::default() };
+        let e = CpuEval { cfg: &cfg, w: &w };
+        assert!((e.read(Probe::Noc).util - 0.5).abs() < 1e-6);
+        assert!((e.read(Probe::NocLink(0)).util - 0.5).abs() < 1e-6);
+        assert!((e.read(Probe::Router(5)).util - 0.5).abs() < 1e-6);
+        // The tooltip names the busiest link.
+        let rows = e.detail(Probe::Noc);
+        assert!(rows.iter().any(|(k, v)| k == "Busiest link" && v.starts_with("(0,0)E")), "{rows:?}");
+    }
+
+    #[test]
+    fn l3_slices_get_the_engines_mshrs() {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.mem.l3.as_mut().unwrap().mshrs = 64;
+        let caches =
+            (0..6).map(|i| (format!("l3.{i}"), CacheCtr { mshr_busy: 1000 * 10, ..Default::default() })).collect();
+        let w = CpuCtr { cycles: 1000, caches, ..Default::default() };
+        let e = CpuEval { cfg: &cfg, w: &w };
+        let m: Vec<u32> = (0..6).map(|i| e.l3_slice_shape(i).1).collect();
+        assert_eq!(m, [11, 11, 11, 11, 10, 10]);
+        assert_eq!(e.cache_shape(3).unwrap().1, 64);
+        // Ten MSHRs busy: all of a 10-MSHR slice, 10/11 of the first ones.
+        let x = |i| e.read(Probe::L3Slice(i)).extra.unwrap().0;
+        assert!((x(5) - 1.0).abs() < 1e-6 && (x(0) - 10.0 / 11.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_btb_bar_counts_redirects_not_free_misses() {
+        let cfg = preset("ooo-medium").unwrap();
+        let mut w = snapshot(1000, 0, 0);
+        let bp = &mut w.cores[0].bp;
+        (bp.branches, bp.btb_misses, bp.decode_redirects, bp.mispredicts) = (1000, 700, 10, 8);
+        let e = CpuEval { cfg: &cfg, w: &w };
+        let (x, kind) = e.read(Probe::Btb(0)).extra.unwrap();
+        assert_eq!(kind, Extra::Redirect);
+        assert!((x - 0.05).abs() < 1e-6, "1% redirects fill a twentieth of the bar: {x}");
+    }
+
+    #[test]
+    fn threads_add_up_to_commit_and_cores_read_ipc_over_width() {
+        let mut cfg = preset("ooo-medium").unwrap();
+        cfg.ooo.threads = 2;
+        let w0 = cfg.ooo.commit_width as u64;
+        let mut s = snapshot(1000, 0, 0);
+        s.cores[0].uops = 1000 * w0 / 2;
+        s.cores[0].insts = 1000 * w0 / 4;
+        s.cores[0].thread_uops = vec![1000 * w0 / 4, 1000 * w0 / 4];
+        let e = CpuEval { cfg: &cfg, w: &s };
+        let sum = e.read(Probe::Thread(0, 0)).util + e.read(Probe::Thread(0, 1)).util;
+        assert!((sum - e.read(Probe::Commit(0)).util).abs() < 1e-6);
+        assert!((e.read(Probe::Core(0)).util - 0.25).abs() < 1e-6, "IPC / commit width");
+    }
+
+    #[test]
+    fn busy_cycles_booked_ahead_are_left_out() {
+        let mut core = simpipe_core::stats::CoreStats { cycles: 100, ..Default::default() };
+        core.activity.fu_unit_busy = vec![vec![60, 10]];
+        core.activity.fu_unit_ahead = vec![vec![20, 0]];
+        (core.activity.store_buffer_occ, core.activity.store_buffer_ahead) = (300, 120);
+        let st = SimStats { cycles: 100, cores: vec![core], ..Default::default() };
+        let w = CpuCtr::from_stats(&st);
+        assert_eq!(w.cores[0].act.fu_unit_busy, vec![vec![40, 10]]);
+        assert_eq!(w.cores[0].act.store_buffer_occ, 180);
+    }
+
+    #[test]
+    fn occupancy_reads_the_window_or_the_latest_sample() {
+        use simpipe_core::gpu::TimelineSample;
+        let s = |cycle, sm, active_warps| TimelineSample { cycle, sm, active_warps, ..Default::default() };
+        let st = LaunchStats { timeline: vec![s(200, 0, 4.0), s(200, 1, 2.0), s(400, 0, 6.0)], ..Default::default() };
+        let mut w = GpuCtr { cus: vec![CuCtr::default(), CuCtr::default()], ..Default::default() };
+        w.set_occupancy(&st, 200, 450);
+        // CU 0 has a sample in the window; CU 1 keeps its latest one.
+        assert_eq!((w.cus[0].active, w.cus[1].active), (6.0, 2.0));
+        w.set_occupancy(&st, 0, 450);
+        assert_eq!(w.cus[0].active, 5.0);
+    }
+
+    #[test]
+    fn crossbar_reads_its_busier_side_and_contention() {
+        let mut cfg = simpipe_core::gpu::preset("research-medium").unwrap();
+        cfg.l2_slices = 8;
+        cfg.xbar.port_bytes = 32;
+        let n = cfg.num_sms as u64;
+        let w = GpuCtr {
+            cycles: 1000,
+            cus: vec![CuCtr::default(); n as usize],
+            // The CU ports a tenth busy; with 8 slices their ports far more.
+            xbar_bytes: 1000 * 2 * n * 32 / 10,
+            xbar_slice_bytes: vec![1000 * 2 * n * 32 / 10 / 8; 8],
+            xbar_wait: 1000 * n / 4,
+            ..Default::default()
+        };
+        let e = GpuEval { cfg: &cfg, w: &w };
+        let r = e.read(Probe::Xbar, 0);
+        let slice = (n as f32 / 10.0 / 8.0).min(1.0);
+        assert!((r.util - slice).abs() < 1e-5, "{} vs {slice}", r.util);
+        assert_eq!(r.extra.map(|x| x.1), Some(Extra::Contention));
+        assert!((r.extra.unwrap().0 - 0.25).abs() < 1e-6);
     }
 
     #[test]

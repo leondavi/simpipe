@@ -210,8 +210,9 @@ fn icount_favours_the_thread_that_moves() {
     // stalls the other thread at dispatch; ICOUNT does not.
     assert!(rr[1].stalls.iq_full > 10_000, "{:?}", rr[1].stalls);
     assert_eq!(ic[1].stalls.iq_full, 0, "{:?}", ic[1].stalls);
-    // The divider bounds the slow thread either way.
-    assert_eq!(ic[0].cycles, rr[0].cycles);
+    // The divider bounds the slow thread either way (to within the few
+    // cycles its last iterations wait for fetch).
+    assert!(ic[0].cycles.abs_diff(rr[0].cycles) * 1000 <= rr[0].cycles, "{} vs {}", ic[0].cycles, rr[0].cycles);
 }
 
 /// The same configuration gives the same results twice, and skipping idle
@@ -466,4 +467,48 @@ fn reports_and_snapshots_show_every_smt_thread() {
     assert!(r.contains("2 cores x 2 hardware threads"), "{r}");
     assert_eq!(r.lines().filter(|l| l.trim_start().starts_with("T0 ")).count(), 2, "{r}");
     assert_eq!(r.lines().filter(|l| l.trim_start().starts_with("T1 ")).count(), 2, "{r}");
+}
+
+/// The core's dispatch-stall counters are cycles: a cause that holds
+/// several threads in the same cycle counts once there, while each
+/// thread's own counters count it for that thread. Four threads blocked on
+/// the shared integer registers behind divisions used to count each
+/// blocked cycle up to four times at the core.
+#[test]
+fn core_stall_counters_count_cycles_not_threads() {
+    let body: String = std::iter::once("  div a0, a0, a1\n".to_string())
+        .chain((0..12).map(|i| format!("  add x{r}, a0, x{r}\n", r = 12 + i % 4)))
+        .collect();
+    let p = Program::RiscvAsm(format!(
+        ".text\n_start:\n  li a0, 1000000\n  li a1, 1\n  li t6, 300\nloop:\n{body}  addi t6, t6, -1\n  bnez t6, loop\n  \
+         li a0, 0\n  li a7, 93\n  ecall\n"
+    ));
+    let mut cfg = smt("ooo-medium", 4);
+    cfg.ooo.smt.rob = SmtSharing::Shared;
+    cfg.ooo.smt.fetch_policy = SmtFetchPolicy::Rr;
+    let st = run_multi(cfg, &[p.clone(), p.clone(), p.clone(), p]);
+    let c = &st.cores[0];
+    let s = &c.stalls;
+    let per_thread = |f: fn(&simpipe_core::stats::DispatchStalls) -> u64| -> u64 {
+        c.smt_threads.iter().map(|t| f(&t.stalls)).sum()
+    };
+    for (name, core, threads) in [
+        ("int_regs_full", s.int_regs_full, per_thread(|d| d.int_regs_full)),
+        ("rob_full", s.rob_full, per_thread(|d| d.rob_full)),
+        ("iq_full", s.iq_full, per_thread(|d| d.iq_full)),
+        ("serialize", s.serialize, per_thread(|d| d.serialize)),
+        ("fetch_empty", s.fetch_empty, per_thread(|d| d.fetch_empty)),
+        ("mispredict_recovery", s.mispredict_recovery, per_thread(|d| d.mispredict_recovery)),
+        ("icache_stall", s.icache_stall, per_thread(|d| d.icache_stall)),
+        ("store_buffer_full", s.store_buffer_full, per_thread(|d| d.store_buffer_full)),
+    ] {
+        assert!(core <= c.cycles, "{name}: {core} stall cycles in a {}-cycle run", c.cycles);
+        assert!(core <= threads, "{name}: core {core} > threads' sum {threads}");
+        // A cause seen by some thread is seen by the core.
+        assert_eq!(core == 0, threads == 0, "{name}: core {core}, threads {threads}");
+    }
+    // The registers are the bottleneck: most cycles stall on them, and
+    // the threads together count more than the core.
+    assert!(s.int_regs_full * 2 > c.cycles, "{} of {}", s.int_regs_full, c.cycles);
+    assert!(per_thread(|d| d.int_regs_full) > s.int_regs_full);
 }

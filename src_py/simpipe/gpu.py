@@ -20,10 +20,11 @@ from __future__ import annotations
 import json
 import numbers
 import struct
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _core
 from .config import GpuConfig
+from .sim import _hw_call, _hw_provider
 from .stats import GpuStats, Record
 
 Dim = Union[int, Tuple[int, ...], List[int]]
@@ -99,6 +100,36 @@ class Kernel:
         return self._k.shared_bytes
 
     @property
+    def param_kinds(self) -> List[str]:
+        """The kind of every parameter, ``"buffer"`` (a ``__global`` pointer)
+        or ``"scalar"``, when the kernel declares them: OpenCL and SPIR-V
+        kernels always do, a SIMT kernel with ``.params buffer, scalar, ...``.
+        Empty otherwise. :meth:`Device.launch` checks ``args`` against it."""
+        return list(self._k.param_kinds)
+
+    def bind(self, buffers: Sequence[Any], scalars: Sequence[Any] = ()) -> List[Any]:
+        """Launch arguments from buffers and scalars given apart, as
+        ``simpipe gpu --buffer ... --scalar ...`` and the app take them: by
+        kind into the declared parameters (see :attr:`param_kinds`), each
+        in order, whatever order the kernel declares them in; without
+        declared kinds, the buffers first and the scalars after them::
+
+            k = gpu.Kernel.from_file("examples/gpu/opencl/saxpy.cl")  # (int n, float a, x, y)
+            dev.launch(k, grid=16, block=256, args=k.bind([x, y], [4096, 2.0]))
+        """
+        kinds = self.param_kinds
+        if not kinds:
+            return [*buffers, *scalars]
+        nb = kinds.count("buffer")
+        if (len(buffers), len(scalars)) != (nb, len(kinds) - nb):
+            raise ValueError(
+                f"kernel `{self.name}` takes {nb} buffer(s) and {len(kinds) - nb} scalar(s) "
+                f"(parameters: {', '.join(kinds)}), but {len(buffers)} and {len(scalars)} were given"
+            )
+        b, s = iter(buffers), iter(scalars)
+        return [next(b) if k == "buffer" else next(s) for k in kinds]
+
+    @property
     def simt_source(self) -> str:
         """The SIMT assembly that runs on the simulated GPU."""
         return self._k.simt_source
@@ -171,20 +202,52 @@ class Buffer:
 class Device:
     """A simulated GPU (global memory + timing model)."""
 
-    def __init__(self, config: Union[GpuConfig, str, None] = None, **overrides: Any):
-        """A device from a :class:`GpuConfig` or a preset name (default
-        ``edu-small``); keyword overrides use ``__`` for dots
-        (``Device("edu-small", l1__hit_latency=20)``)."""
+    def __init__(
+        self,
+        config: Union[GpuConfig, str, None] = None,
+        python_components: Optional[bool] = None,
+        components: Optional[Mapping[str, Any]] = None,
+        **overrides: Any,
+    ):
+        """A device from a :class:`GpuConfig`, a ``simpipe.arch`` GPU
+        architecture or a preset name (default ``edu-small``); keyword
+        overrides use ``__`` for dots (``Device("edu-small",
+        l1__hit_latency=20)``).
+
+        A configuration with Python custom units (``python:`` in
+        ``custom_units``, reached by ``xop``) needs
+        ``python_components=True`` (or :func:`simpipe.hw.enable`); they run
+        on one host thread. ``components`` maps unit names to component
+        classes defined in memory."""
+        if config is not None and not isinstance(config, (GpuConfig, str)) and hasattr(config, "to_config"):
+            from .sim import _arch_components
+
+            components = _arch_components(config, components)
+            config = config.to_config()  # a simpipe.arch architecture
         if config is None:
             cfg = GpuConfig.preset("edu-small")
         elif isinstance(config, str):
             cfg = GpuConfig.preset(config)
         else:
             cfg = config.copy()
-        for k, v in overrides.items():
-            cfg.set(k.replace("__", "."), v)
+        cfg.update({k.replace("__", "."): v for k, v in overrides.items()})
         self.config = cfg
-        self._gpu = _core.Gpu(cfg.to_json(indent=None))
+        tree = cfg.to_dict()
+        self._hw = _hw_provider(tree, python_components, components, gpu=True)
+        if self._hw is None:
+            self._gpu = _core.Gpu(cfg.to_json(indent=None))
+        else:
+            if int(tree.get("host_threads", 0)) > 1:
+                import warnings
+
+                from .hw import PythonComponentPerformanceWarning
+
+                warnings.warn(
+                    f"host_threads = {tree['host_threads']} ignored: Python components run on one host thread",
+                    PythonComponentPerformanceWarning,
+                    stacklevel=2,
+                )
+            self._gpu = _hw_call(self._hw, _core.Gpu, cfg.to_json(indent=None), hw=self._hw)
         self.last_stats: Optional[GpuStats] = None
 
     def alloc(self, count: int, dtype: str = "f32") -> Buffer:
@@ -214,8 +277,8 @@ class Device:
     def occupancy(self, kernel: Kernel, block: Dim) -> Tuple[int, str, float]:
         """``(WGs per CU, limiting_resource, occupancy_fraction)`` for WG size ``block``.
 
-        ``limiting_resource`` is ``"SGs"``, ``"WGs"``, ``"registers"`` or
-        ``"local memory"``.
+        ``limiting_resource`` is ``"SGs"`` (``"thread contexts"`` under
+        ``exec_model = "mimd"``), ``"WGs"``, ``"registers"`` or ``"local memory"``.
         """
         return tuple(self._gpu.occupancy(kernel._k, _dim3(block)))  # type: ignore[return-value]
 
@@ -235,7 +298,9 @@ class Device:
         the device holds at once raises ``ValueError``.
         """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
-        js = self._gpu.launch(k._k, _dim3(grid), _dim3(block), _params(args), bool(cooperative))
+        js = _hw_call(
+            self._hw, self._gpu.launch, k._k, _dim3(grid), _dim3(block), _params(args, k), bool(cooperative)
+        )
         self.last_stats = GpuStats.from_json(js)
         return self.last_stats
 
@@ -253,7 +318,8 @@ class Device:
         the device belongs to it: other device calls raise ``RuntimeError``.
         """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
-        return LaunchRun(self, self._gpu.begin_launch(k._k, _dim3(grid), _dim3(block), _params(args)))
+        run = _hw_call(self._hw, self._gpu.begin_launch, k._k, _dim3(grid), _dim3(block), _params(args, k))
+        return LaunchRun(self, run)
 
     @property
     def busy(self) -> bool:
@@ -262,13 +328,13 @@ class Device:
 
     def copy_cycles(self, nbytes: int) -> int:
         """Cycles a copy of ``nbytes`` takes on the idle host link
-        (``host_link.latency + ceil(nbytes / host_link.bytes_per_cycle)``)."""
+        (``host_link.latency + ceil(nbytes * clock_ghz / host_link.bandwidth_gbs)``)."""
         return int(self._gpu.copy_cycles(int(nbytes)))
 
     def run_plan(self, plan: "Plan") -> "PlanResult":
         """Run a :class:`Plan` of copies, launches and events on streams."""
         cmds, blobs, kernels = plan._encode()
-        text, data = self._gpu.run_plan(json.dumps(cmds), blobs, [k._k for k in kernels])
+        text, data = _hw_call(self._hw, self._gpu.run_plan, json.dumps(cmds), blobs, [k._k for k in kernels])
         res = PlanResult(json.loads(text), list(data), plan._downloads)
         if res.kernels:
             self.last_stats = res.kernels[-1]
@@ -276,7 +342,7 @@ class Device:
 
     def run_plan_file(self, path: str) -> "PlanResult":
         """Run a TOML launch plan file (see ``simpipe gpu --plan``)."""
-        text, data, bufs = self._gpu.run_plan_file(str(path))
+        text, data, bufs = _hw_call(self._hw, self._gpu.run_plan_file, str(path))
         by_addr = {b["addr"]: b for b in json.loads(bufs)}
         res = json.loads(text)
         downloads: List[Tuple[str, int]] = []
@@ -309,7 +375,7 @@ class LaunchRun:
     def step(self, cycles: int = 1000) -> bool:
         """Advance at most ``cycles`` cycles; ``True`` while unfinished.
         A kernel error (fault, deadlock, ``max_cycles``) raises here."""
-        return self._run.step(int(cycles))
+        return _hw_call(self.device._hw, self._run.step, int(cycles))
 
     @property
     def cycle(self) -> int:
@@ -425,7 +491,7 @@ class LaunchRun:
         """Run to the end and return the final statistics, exactly those of
         :meth:`Device.launch` (also stored as ``device.last_stats``). The
         device is free again afterwards."""
-        st = GpuStats.from_json(self._run.finish())
+        st = GpuStats.from_json(_hw_call(self.device._hw, self._run.finish))
         self.device.last_stats = st
         return st
 
@@ -443,9 +509,20 @@ class LaunchRun:
         return f"LaunchRun(cycle={self.cycle if not self.done else 'done'}, done={self.done})"
 
 
-def _params(args: Sequence[Any]) -> List[int]:
+def _params(args: Sequence[Any], kernel: Optional[Kernel] = None) -> List[int]:
     """Kernel parameters as 32-bit words: buffers by address, integers and
-    floats by value."""
+    floats by value. When ``kernel`` declares its parameters' kinds, a
+    buffer must go to a buffer parameter, a float to a scalar one, and every
+    parameter must be given."""
+    kinds = kernel.param_kinds if kernel is not None else []
+    if kernel is not None and kinds:
+        if len(args) != len(kinds):
+            raise ValueError(f"kernel `{kernel.name}` takes {len(kinds)} argument(s) ({', '.join(kinds)}), got {len(args)}")
+        for i, (a, kind) in enumerate(zip(args, kinds)):
+            if isinstance(a, Buffer) and kind == "scalar":
+                raise TypeError(f"kernel argument {i} is a buffer, but parameter {i} is a scalar")
+            if kind == "buffer" and not isinstance(a, (Buffer, numbers.Integral)):
+                raise TypeError(f"kernel argument {i} ({a!r}) is not a buffer, but parameter {i} is a buffer")
     params: List[int] = []
     for i, a in enumerate(args):
         if isinstance(a, Buffer):
@@ -520,7 +597,7 @@ class Plan:
                 "kernel": len(self._kernels) - 1,
                 "grid": list(_dim3(grid)),
                 "block": list(_dim3(block)),
-                "params": _params(args),
+                "params": _params(args, k),
             }
         )
 

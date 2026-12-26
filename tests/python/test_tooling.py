@@ -333,4 +333,48 @@ def test_the_api_reference_covers_every_public_module():
     listed = next(
         ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "MODULES"
     )
-    assert public == set(listed), f"docs/tools/python_api.py MODULES: missing {public - set(listed)}, extra {set(listed) - public}"
+    # Listed submodules (``simpipe.hw.examples``) must belong to a public package.
+    extra = {m for m in set(listed) - public if m.rsplit(".", 1)[0] not in public}
+    assert public <= set(listed) and not extra, (
+        f"docs/tools/python_api.py MODULES: missing {public - set(listed)}, extra {extra}"
+    )
+
+
+# ------------------------------------------------------------ version check
+VERSION_FILES = [
+    "Cargo.toml",
+    "pyproject.toml",
+    "Cargo.lock",
+    "CITATION.cff",
+    "README.md",
+    "src_rs/simpipe-cli/Cargo.toml",
+    "src_rs/simpipe-ui/src/app.rs",
+    "docs/guide/src/cite.md",
+]
+
+
+def _check_versions(root):
+    import subprocess
+    import sys
+
+    script = ROOT / "scripts" / "check_versions.py"
+    return subprocess.run(
+        [sys.executable, str(script), "--root", str(root)], capture_output=True, text=True, check=False
+    )
+
+
+def test_every_version_string_agrees():
+    r = _check_versions(ROOT)
+    assert r.returncode == 0, r.stderr
+    assert sp.__version__ in r.stdout
+
+
+def test_the_version_check_reports_a_copy_that_disagrees(tmp_path):
+    for rel in VERSION_FILES:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_bytes((ROOT / rel).read_bytes())
+    py = tmp_path / "pyproject.toml"
+    py.write_text(py.read_text().replace(f'version = "{sp.__version__}"', 'version = "9.9.9"', 1))
+    r = _check_versions(tmp_path)
+    assert r.returncode == 1
+    assert "pyproject.toml [project] version: 9.9.9" in r.stderr

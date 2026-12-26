@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::calendar::Calendar;
 pub use super::dram::{Dram, DramConfig, DramMapping, DramScheduler, DramStats, PagePolicy};
 use super::guest::FastMap;
+use super::occupancy;
 use crate::types::{Addr, Cycle};
 
 pub use super::prefetch::Prefetcher;
@@ -161,12 +162,16 @@ pub struct CacheStats {
     /// levels; dirty ones arrive as write-backs and are counted in `writes`).
     #[serde(default)]
     pub victim_fills: u64,
-    /// Most MSHR entries live at once.
+    /// Most MSHR entries live at once, over every entry and every cycle
+    /// (requests are simulated out of time order: an entry counts at each
+    /// cycle from its allocation to its data's arrival, whenever it was
+    /// booked).
     #[serde(default)]
     pub mshr_peak_live: u64,
-    /// Misses whose MSHR made more than `mshrs` entries live at some cycle:
-    /// requested early but simulated after misses booked ahead of them,
-    /// they overlap those bookings (see the MSHR rule in the memory docs).
+    /// Misses whose MSHR made more than `mshrs` entries live at some cycle,
+    /// over every entry. Always 0: a miss that would overlap misses booked
+    /// ahead of it waits for a stretch with a free MSHR as long as its
+    /// latency (a consistency check of that rule).
     #[serde(default)]
     pub mshr_overruns: u64,
 }
@@ -220,6 +225,10 @@ struct MshrEntry {
     depth: u8,
 }
 
+/// Allocations inside a new entry's cycles that [`Cache::fits_in_place`]
+/// counts one by one (with more, the walk decides).
+const MAX_STARTS: usize = 16;
+
 /// The in-flight misses to one line, in allocation order: the first inline
 /// (a line almost never has more than one), any later ones in `rest`.
 #[derive(Clone)]
@@ -255,10 +264,26 @@ pub struct Cache {
     /// in flight, which keep their MSHR but are no longer in `mshr`).
     mshr_n: usize,
     /// Every held entry as `(ready, alloc, line)`, soonest data first: frees
-    /// the entries when their data arrives, and is what `mshr_slot` scans.
+    /// the entries once no request can reach their cycles (their data
+    /// arrived by the floor), and is what `mshr_slot` scans.
     mshr_by_ready: BinaryHeap<Reverse<(Cycle, Cycle, u64)>>,
-    /// Scratch buffer of `note_mshr_overlap`.
-    mshr_events: Vec<(Cycle, i32)>,
+    /// Scratch buffer of the walk of `mshr_refit`.
+    mshr_scratch: Vec<(Cycle, i32)>,
+    /// The completions of the held entries after `soon_mark`, the latest
+    /// cycle `slot_from_soon` was asked for (with no entry allocated after
+    /// it, these are the live entries' completions).
+    soon: BinaryHeap<Reverse<Cycle>>,
+    soon_mark: Cycle,
+    /// Misses served by `soon` since the occupancy tree was last used.
+    soon_streak: u32,
+    /// The slot from which fewer than `n` held entries complete (cleared
+    /// when an entry is held).
+    few_from: Option<Cycle>,
+    /// Scratch of `slot_by_pass`.
+    mshr_rs: Vec<Cycle>,
+    /// The latest allocation of the entries held (0 when none is; it may
+    /// stay above that of the entries still held, a safe bound).
+    mshr_latest_alloc: Cycle,
     /// The cycle the last wait for an MSHR ended at and the completion
     /// times of the entries live then (kept up to date as entries are
     /// added), from which the next wait that reaches it continues.
@@ -271,10 +296,25 @@ pub struct Cache {
     /// every cycle (learnt by the requests that waited through them), which
     /// later requests skip in one step.
     mshr_full: BTreeMap<Cycle, Cycle>,
-    /// The cycle the last `mshr_slot` request asked for, and the entries
-    /// live at the slot it got when it had to wait.
-    mshr_asked: Cycle,
-    mshr_live_at_slot: usize,
+    /// The allocation cycles of the entries not yet swept (their releases
+    /// are those of the held entries); the entries live at the sweep point,
+    /// and the most live and the allocations above `mshrs` up to it: see
+    /// [`Cache::mshr_expire`].
+    mshr_allocs: BinaryHeap<Reverse<Cycle>>,
+    sweep_live: u32,
+    sweep_peak: u32,
+    sweep_overruns: u64,
+    /// Live entries per cycle (see `mem::occupancy`), kept while the index
+    /// is, from the first miss that has to be moved on: finds where a miss
+    /// fits in O(log) however fragmented the cycles before it are.
+    mshr_occ: Option<Box<occupancy::Occupancy>>,
+    /// Many entries are held (from `MSHR_INDEX_ON`, and 64 more than the
+    /// MSHRs, until fewer than `MSHR_INDEX_OFF` or half the MSHRs): waits
+    /// and fits use the occupancy tree, and the index only when the tree
+    /// cannot serve. Fewer are scanned.
+    mshr_many: bool,
+    /// The last floor the held entries were freed up to.
+    mshr_floor: Cycle,
     /// Port reservations per cycle.
     ports: Calendar,
     /// Prefetcher (None: no prefetching), its accuracy feedback and a
@@ -347,6 +387,21 @@ impl MshrIndex {
         *self.by_ready.entry((r, a, line)).or_insert(0) += 1;
     }
 
+    /// Whether fewer entries are allocated by `alloc_by` than complete after
+    /// `ready_after` (walking both in step: twice the shorter).
+    fn alloc_side_shorter(&self, alloc_by: Cycle, ready_after: Cycle) -> bool {
+        let mut by_alloc = self.by_alloc.range(..=(alloc_by, Cycle::MAX, u64::MAX));
+        let mut by_ready = self.by_ready.range((ready_after + 1, 0, 0)..);
+        loop {
+            if by_alloc.next().is_none() {
+                return true;
+            }
+            if by_ready.next().is_none() {
+                return false;
+            }
+        }
+    }
+
     fn remove(&mut self, a: Cycle, r: Cycle, line: u64) {
         for (map, key) in [(&mut self.by_alloc, (a, r, line)), (&mut self.by_ready, (r, a, line))] {
             match map.get_mut(&key) {
@@ -357,6 +412,62 @@ impl MshrIndex {
             }
         }
     }
+}
+
+/// The first cycle `at >= a` from which `len` cycles hold fewer than `n`
+/// entries at every cycle. `live0` entries are live at `a`; `rels` and
+/// `allocs` are the releases and the allocations after `a`, `(cycle,
+/// count)` in cycle order (at a cycle, releases come before allocations).
+/// Returns `at` and the most entries held at once over `[at, at + len)`.
+fn first_fit(
+    rels: impl Iterator<Item = (Cycle, u32)>,
+    allocs: impl Iterator<Item = (Cycle, u32)>,
+    a: Cycle,
+    len: Cycle,
+    n: usize,
+    live0: usize,
+) -> Fit {
+    let (mut rels, mut allocs) = (rels.peekable(), allocs.peekable());
+    let mut live = live0 as i64;
+    let mut f = Fit { at: a, peak: live0 };
+    let mut full = live0 >= n;
+    loop {
+        let t = match (rels.peek(), allocs.peek()) {
+            (Some(&(x, _)), Some(&(y, _))) => x.min(y),
+            (Some(&(x, _)), None) => x,
+            (None, Some(&(y, _))) => y,
+            (None, None) => break,
+        };
+        if !full && t >= f.at + len {
+            break;
+        }
+        while let Some(&(_, k)) = rels.peek().filter(|e| e.0 == t) {
+            live -= k as i64;
+            rels.next();
+        }
+        while let Some(&(_, k)) = allocs.peek().filter(|e| e.0 == t) {
+            live += k as i64;
+            allocs.next();
+        }
+        let held = live.max(0) as usize;
+        if held >= n {
+            full = true;
+        } else if full {
+            // A fully held stretch ends: the next candidate.
+            full = false;
+            (f.at, f.peak) = (t, held);
+        } else {
+            f.peak = f.peak.max(held);
+        }
+    }
+    f
+}
+
+/// A result of [`first_fit`].
+#[derive(Clone, Copy, Debug)]
+struct Fit {
+    at: Cycle,
+    peak: usize,
 }
 
 impl Cache {
@@ -378,12 +489,24 @@ impl Cache {
             mshr: FastMap::default(),
             mshr_n: 0,
             mshr_by_ready: BinaryHeap::new(),
-            mshr_events: Vec::new(),
+            mshr_scratch: Vec::new(),
+            soon: BinaryHeap::new(),
+            soon_mark: 0,
+            soon_streak: 0,
+            few_from: None,
+
+            mshr_rs: Vec::new(),
+            mshr_latest_alloc: 0,
             mshr_frontier: None,
             mshr_ix: None,
             mshr_full: BTreeMap::new(),
-            mshr_asked: 0,
-            mshr_live_at_slot: 0,
+            mshr_allocs: BinaryHeap::new(),
+            sweep_live: 0,
+            sweep_peak: 0,
+            sweep_overruns: 0,
+            mshr_occ: None,
+            mshr_many: false,
+            mshr_floor: 0,
             ports: Calendar::new(cfg.ports),
             prefetcher,
             throttle: Throttle::new(cfg.prefetch_throttle),
@@ -569,19 +692,88 @@ impl Cache {
     /// earliest cycle >= `now` at which fewer than `mshrs` entries are live.
     /// Entries are never removed before their data arrives and occupy their
     /// MSHR only from their allocation on. Requests are not simulated in
-    /// time order and are resolved at their allocation cycle: a miss
-    /// requested early but simulated after misses booked ahead of it may
-    /// take an MSHR that is free then and still be in flight when they
-    /// allocate (counted in `mshr_overruns`).
+    /// time order: a miss requested early but simulated after misses booked
+    /// ahead of it may find its slot free and still be in flight when they
+    /// allocate, which [`Cache::mshr_fit`] corrects once the miss's latency
+    /// is known. For the same reason entries are freed only up to `floor`,
+    /// the cycle no request arrives before ([`MemSystem::advance`]), not up
+    /// to `now`: an entry whose data arrives between the two is still live
+    /// for a request simulated later at an earlier cycle. The held entries
+    /// are then every entry live at a cycle a request can still reach.
     #[inline]
-    fn mshr_slot(&mut self, now: Cycle) -> Cycle {
-        self.mshr_expire(now);
-        self.mshr_asked = now;
+    fn mshr_slot(&mut self, now: Cycle, floor: Cycle) -> Cycle {
+        debug_assert!(now >= floor, "{}: MSHR request at {now} below the floor {floor}", self.cfg.name);
+        self.mshr_floor = self.mshr_floor.max(now.min(floor));
+        self.mshr_expire(now.min(floor));
         let n = self.cfg.mshrs.max(1) as usize;
         if self.mshr_n < n {
             return now;
         }
+        if let Some(t) = self.slot_from_soon(now, n) {
+            return t;
+        }
+        if self.mshr_latest_alloc <= now && !self.mshr_many {
+            return self.slot_by_pass(now, n);
+        }
+        if !self.mshr_many {
+            // Few held: count those live at `now`.
+            if self.mshr_by_ready.iter().filter(|&&Reverse((r, a, _))| a <= now && r > now).count() < n {
+                return now;
+            }
+        }
         self.mshr_wait(now, n)
+    }
+
+    /// The slot from `soon`, the completions of the held entries after the
+    /// latest cycle asked here (`soon_mark`), when `now` is at or after it:
+    /// fewer than `n` completing after `now` leaves fewer than `n` live at
+    /// every cycle from `now` on (the fit that follows has nothing to check:
+    /// `few_from`); with no entry allocated after `now`, they are the live
+    /// entries, and exactly `n` of them free an MSHR at the earliest of
+    /// their completions. O(log) per miss. `None`: not these cases.
+    #[inline]
+    fn slot_from_soon(&mut self, now: Cycle, n: usize) -> Option<Cycle> {
+        if now < self.soon_mark {
+            return None;
+        }
+        self.soon_mark = now;
+        while self.soon.peek().is_some_and(|r| r.0 <= now) {
+            self.soon.pop();
+        }
+        let after = self.soon.len();
+        let t = if after < n {
+            self.few_from = Some(now);
+            now
+        } else if after == n && self.mshr_latest_alloc <= now {
+            self.soon.peek().expect("live entries").0
+        } else {
+            return None;
+        };
+        // With many held, the occupancy tree is not needed while this
+        // serves: stop keeping it up to date (it is rebuilt when needed).
+        if self.mshr_many {
+            self.soon_streak += 1;
+            if self.soon_streak >= 256 {
+                self.mshr_occ = None;
+            }
+        }
+        Some(t)
+    }
+
+    /// The slot when no held entry allocates after `now`, by one pass and
+    /// a selection: the completion that leaves `n - 1` live.
+    #[inline(never)]
+    fn slot_by_pass(&mut self, now: Cycle, n: usize) -> Cycle {
+        let live = self.mshr_by_ready.iter().filter(|e| e.0 .0 > now).count();
+        if live < n {
+            return now;
+        }
+        let mut rs = std::mem::take(&mut self.mshr_rs);
+        rs.clear();
+        rs.extend(self.mshr_by_ready.iter().map(|e| e.0 .0).filter(|&r| r > now));
+        let t = *rs.select_nth_unstable(live - n).1;
+        self.mshr_rs = rs;
+        t
     }
 
     /// [`Cache::mshr_slot`] when at least `n` (the MSHRs) entries are held.
@@ -590,24 +782,30 @@ impl Cache {
     /// until fewer than `n` are live. Only the `n - 1` latest completions
     /// can still be live after a step, so a step costs O(n) plus the entries
     /// it sees allocated; a stretch known to be fully held is crossed in one
-    /// step.
+    /// step. With many entries held, the occupancy tree answers in O(log w)
+    /// (requests far out of time order make the steps costly).
     #[inline(never)]
     fn mshr_wait(&mut self, now: Cycle, n: usize) -> Cycle {
-        if self.mshr_ix.is_none() && self.mshr_n >= MSHR_INDEX_ON {
-            let mut ix = MshrIndex::default();
-            for &Reverse((r, a, line)) in self.mshr_by_ready.iter() {
-                ix.add(a, r, line);
+        if self.tree_serves(now, n) {
+            let o = self.mshr_occ.as_deref_mut().expect("tree");
+            // No cycle from `now` on is full: neither the slot nor the fit
+            // that follows has anything to wait for.
+            if o.max(now, o.end()) < n as i32 {
+                self.few_from = Some(now);
+                return now;
             }
-            self.mshr_ix = Some(Box::new(ix));
+            return o.first_fit(now, 1, n as i32);
         }
         let ix = self.mshr_ix.as_deref();
         let heap = &self.mshr_by_ready;
         let full = &self.mshr_full;
         let skip = |t: Cycle| full.range(..=t).next_back().filter(|&(_, &e)| t < e).map(|(_, &e)| e);
         // The completion times of the entries live at `t`: from the index,
-        // whichever part visits fewer (at `now` every held entry completes
-        // later, so those allocated by then; past a fully held stretch,
-        // those completing after it), or from a pass over the few entries.
+        // whichever part visits fewer (past a fully held stretch, those
+        // completing after it; elsewhere those allocated by `t`, some of
+        // which completed after the floor, or those completing after `t`,
+        // some of which allocate later), or from a pass over the few
+        // entries.
         let start_at = |t: Cycle, jumped: bool, live: &mut BinaryHeap<Reverse<Cycle>>| {
             live.clear();
             match ix {
@@ -618,9 +816,16 @@ impl Cache {
                         }
                     }
                 }
-                Some(ix) => {
+                Some(ix) if ix.alloc_side_shorter(t, t) => {
                     for (&(_, r, _), &k) in ix.by_alloc.range(..=(t, Cycle::MAX, u64::MAX)) {
                         if r > t {
+                            live.extend(std::iter::repeat_n(Reverse(r), k as usize));
+                        }
+                    }
+                }
+                Some(ix) => {
+                    for (&(r, a, _), &k) in ix.by_ready.range((t + 1, 0, 0)..) {
+                        if a <= t {
                             live.extend(std::iter::repeat_n(Reverse(r), k as usize));
                         }
                     }
@@ -662,6 +867,19 @@ impl Cache {
                 start_at(t, true, &mut live);
             }
             None if frontier == Some(now) => {}
+            // Time moved on since the last wait: its live entries, less
+            // those completed by `now`, and those allocated since.
+            None if ix.is_some() && frontier.is_some_and(|f| f < now) => {
+                let (ix, f) = (ix.expect("index"), frontier.expect("frontier"));
+                while live.peek().is_some_and(|r| r.0 <= now) {
+                    live.pop();
+                }
+                for (&(_, r, _), &k) in ix.by_alloc.range((f + 1, 0, 0)..=(now, Cycle::MAX, u64::MAX)) {
+                    if r > now {
+                        live.extend(std::iter::repeat_n(Reverse(r), k as usize));
+                    }
+                }
+            }
             None => start_at(t, false, &mut live),
         }
         let mut later = later_from(ix, heap, t, &mut ahead);
@@ -688,7 +906,6 @@ impl Cache {
                 }
             });
         }
-        self.mshr_live_at_slot = live.len();
         self.mshr_frontier = Some((t, live));
         if t > now {
             // Every MSHR is held over [now, t): remember it.
@@ -705,7 +922,171 @@ impl Cache {
         t
     }
 
-    /// Free the entries whose data arrived by `now`.
+    /// Whether a held entry is allocated within `(a, r)`.
+    fn starts_inside(&self, a: Cycle, r: Cycle) -> bool {
+        match self.mshr_ix.as_deref() {
+            Some(ix) => ix.by_alloc.range((a + 1, 0, 0)..(r, 0, 0)).next().is_some(),
+            None => self.mshr_by_ready.iter().any(|&Reverse((_, ai, _))| ai > a && ai < r),
+        }
+    }
+
+    /// Where a miss holds its MSHR. [`Cache::mshr_slot`] gave the slot `a`,
+    /// and the next level, asked from there, returns the data at `r`. When
+    /// the entry held over `[a, r)` keeps every cycle at or below `mshrs`
+    /// live entries, that is the answer (always, unless entries booked
+    /// earlier allocate within `[a, r)`). Otherwise the entry moves to the
+    /// earliest `a' > a` at which an entry of the same length fits, and its
+    /// data arrives as much later. Returns the entry's allocation and
+    /// data-ready cycles, `(a, r)` or the moved `(a', r + a' - a)`.
+    #[inline]
+    fn mshr_fit(&mut self, a: Cycle, r: Cycle) -> (Cycle, Cycle) {
+        let n = self.cfg.mshrs.max(1) as usize;
+        // Fewer than `n` held: never more than `n` with this one.
+        if self.mshr_n < n {
+            return (a, r);
+        }
+        // Nothing allocates after `a` (a slot: fewer than `n` live there),
+        // so the live entries only decrease while it is held; or fewer than
+        // `n` complete after it.
+        if self.mshr_latest_alloc <= a || self.few_from == Some(a) {
+            return (a, r);
+        }
+        if !self.mshr_many && self.fits_in_place(a, r, n) {
+            return (a, r);
+        }
+        self.mshr_refit(a, r, n)
+    }
+
+    /// With few entries held: whether an entry held over `[a, r)` keeps
+    /// every cycle below `n` live where it is, by passes over the held
+    /// entries. The most live over `[a, r)` is at `a` or where an entry
+    /// allocates inside it; with few such allocations each is counted
+    /// directly (false with more: the walk decides).
+    #[inline(never)]
+    fn fits_in_place(&self, a: Cycle, r: Cycle, n: usize) -> bool {
+        let (live0, k) = self.mshr_by_ready.iter().fold((0usize, 0usize), |(l, k), &Reverse((ri, ai, _))| {
+            (l + (ai <= a && ri > a) as usize, k + (ai > a && ai < r) as usize)
+        });
+        if live0 + k < n {
+            return true;
+        }
+        if k > MAX_STARTS || live0 >= n {
+            return false;
+        }
+        self.mshr_by_ready.iter().filter(|&&Reverse((_, ai, _))| ai > a && ai < r).all(|&Reverse((_, t, _))| {
+            self.mshr_by_ready.iter().filter(|&&Reverse((ri, ai, _))| ai <= t && ri > t).count() < n
+        })
+    }
+
+    /// With many entries held: whether the occupancy tree can serve a
+    /// request at `a` (built if need be). If it cannot (its window would be
+    /// too wide), the index is built instead for the walks.
+    fn tree_serves(&mut self, a: Cycle, n: usize) -> bool {
+        if self.mshr_n >= MSHR_INDEX_ON.max(n + 64) {
+            self.mshr_many = true;
+        }
+        if !self.mshr_many {
+            return false;
+        }
+        if self.mshr_occ.is_none() {
+            self.build_occupancy(a);
+        }
+        if self.mshr_occ.as_deref().is_some_and(|o| a >= o.base && o.peak() <= n as i32) {
+            self.soon_streak = 0;
+            return true;
+        }
+        if self.mshr_ix.is_none() {
+            let mut ix = MshrIndex::default();
+            for &Reverse((r, a, line)) in self.mshr_by_ready.iter() {
+                ix.add(a, r, line);
+            }
+            self.mshr_ix = Some(Box::new(ix));
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn mshr_refit(&mut self, a: Cycle, r: Cycle, n: usize) -> (Cycle, Cycle) {
+        let len = r - a;
+        // With many entries held: the occupancy tree answers in O(log w)
+        // (at `a` itself unless an entry booked ahead allocates within).
+        if self.tree_serves(a, n) {
+            let o = self.mshr_occ.as_deref_mut().expect("tree");
+            let at = o.first_fit(a, len, n as i32);
+            debug_assert!(o.max(at, at + len) < n as i32);
+            return (at, at + len);
+        }
+        if !self.starts_inside(a, r) {
+            return (a, r);
+        }
+        // Otherwise walk the profile: the entries live at `a` (the slot's
+        // wait left them at hand), then the releases and allocations after
+        // it, in time order.
+        let live0 = match (&self.mshr_frontier, self.mshr_ix.as_deref()) {
+            (Some((t, live)), _) if *t == a => live.len(),
+            (_, Some(ix)) => {
+                ix.by_ready.range((a + 1, 0, 0)..).filter(|((_, ai, _), _)| *ai <= a).map(|(_, &k)| k as usize).sum()
+            }
+            (_, None) => self.mshr_by_ready.iter().filter(|&&Reverse((ri, ai, _))| ai <= a && ri > a).count(),
+        };
+        let fit = match self.mshr_ix.as_deref() {
+            Some(ix) => first_fit(
+                ix.by_ready.range((a + 1, 0, 0)..).map(|(&(t, _, _), &k)| (t, k)),
+                ix.by_alloc.range((a + 1, 0, 0)..).map(|(&(t, _, _), &k)| (t, k)),
+                a,
+                len,
+                n,
+                live0,
+            ),
+            None => {
+                let mut ev = std::mem::take(&mut self.mshr_scratch);
+                ev.clear();
+                // Releases as (cycle, 0), allocations after `a` as (cycle, 1).
+                for &Reverse((ri, ai, _)) in self.mshr_by_ready.iter() {
+                    if ri > a {
+                        ev.push((ri, 0));
+                        if ai > a {
+                            ev.push((ai, 1));
+                        }
+                    }
+                }
+                ev.sort_unstable();
+                let res = first_fit(
+                    ev.iter().filter(|e| e.1 == 0).map(|e| (e.0, 1)),
+                    ev.iter().filter(|e| e.1 == 1).map(|e| (e.0, 1)),
+                    a,
+                    len,
+                    n,
+                    live0,
+                );
+                self.mshr_scratch = ev;
+                res
+            }
+        };
+        debug_assert!(fit.peak < n);
+        (fit.at, fit.at + len)
+    }
+
+    /// Build the occupancy tree for a request at `a`: a window from a little
+    /// before `a` (requests are not in time order) to well past the last
+    /// held entry's completion, so it lasts while time moves on.
+    #[inline(never)]
+    fn build_occupancy(&mut self, a: Cycle) {
+        let hi = self.mshr_by_ready.iter().map(|&Reverse((r, _, _))| r).max().unwrap_or(a).max(a);
+        let ahead = (hi - a).max(1024);
+        // No request comes before the floor.
+        let base = a.saturating_sub(ahead / 2).min(self.mshr_floor);
+        let entries = self.mshr_by_ready.iter().map(|&Reverse((r, al, _))| (al, r));
+        self.mshr_occ = occupancy::Occupancy::build(base, hi - base + 2 * ahead, entries).map(Box::new);
+    }
+
+    /// Free the entries whose data arrived by `now` (the floor: no request
+    /// reaches those cycles any more), and count the live entries at every
+    /// cycle before it into the statistics: no entry booked from now on is
+    /// live there (requests, hence allocations, come at or after the
+    /// floor), so those counts are final, and taken over every entry
+    /// however late it was booked. A release sorts before an allocation at
+    /// the same cycle.
     #[inline]
     fn mshr_expire(&mut self, now: Cycle) {
         while let Some(&Reverse((r, _, line))) = self.mshr_by_ready.peek() {
@@ -713,8 +1094,12 @@ impl Cache {
                 break;
             }
             let Some(Reverse((_, a, _))) = self.mshr_by_ready.pop() else { break };
+            self.sweep_allocs_before(r);
+            if a < r {
+                self.sweep_step(0);
+            }
             self.mshr_n -= 1;
-            if self.mshr_ix.is_some() || !self.mshr_full.is_empty() {
+            if self.mshr_many || !self.mshr_full.is_empty() {
                 self.untrack_mshr(a, r, line, now);
             }
             if self.mshr_frontier.as_ref().is_some_and(|&(t, _)| r > t) {
@@ -732,15 +1117,31 @@ impl Cache {
                 }
             }
         }
+        self.sweep_allocs_before(now);
+        if self.mshr_n == 0 {
+            self.mshr_latest_alloc = 0;
+        }
     }
 
-    /// Drop an entry freed at `now` from the index (and the index once fewer
-    /// than half the MSHRs are held), and forget what the fully held
-    /// stretches say about cycles before `now`.
+    #[inline]
+    fn sweep_allocs_before(&mut self, t: Cycle) {
+        while self.mshr_allocs.peek().is_some_and(|a| a.0 < t) {
+            self.mshr_allocs.pop();
+            self.sweep_step(1);
+        }
+    }
+
+    /// Drop an entry freed at `now` (the floor) from the index (and the
+    /// index once fewer than half the MSHRs are held), and forget what the
+    /// fully held stretches say about cycles before `now`. The occupancy
+    /// tree keeps it: it counts cycles before the floor, which no request
+    /// asks about any more, and its counts there stay within the MSHRs.
     #[inline(never)]
     fn untrack_mshr(&mut self, a: Cycle, r: Cycle, line: u64, now: Cycle) {
-        if self.mshr_n < MSHR_INDEX_OFF {
+        if self.mshr_n < MSHR_INDEX_OFF.max(self.cfg.mshrs as usize / 2) {
             self.mshr_ix = None;
+            self.mshr_occ = None;
+            self.mshr_many = false;
         } else if let Some(ix) = self.mshr_ix.as_mut() {
             ix.remove(a, r, line);
         }
@@ -756,18 +1157,24 @@ impl Cache {
         }
     }
 
+    /// Hold entry `e`.
     fn mshr_push(&mut self, e: MshrEntry) {
+        #[cfg(test)]
+        mshr_trace::record(&self.cfg.name, self.cfg.mshrs, e.alloc, e.ready);
         self.stats.mshr_busy_cycles += e.ready.saturating_sub(e.alloc);
         debug_assert!(e.ready >= e.alloc);
-        let n = self.cfg.mshrs.max(1) as usize;
-        if self.mshr_n >= n
-            || self.mshr_n as u64 + 1 > self.stats.mshr_peak_live
-            || self.mshr_ix.is_some()
-            || self.mshr_frontier.is_some()
-        {
-            self.track_push(e.alloc, e.ready, e.line, n);
+        if e.ready > e.alloc {
+            self.mshr_allocs.push(Reverse(e.alloc));
+        }
+        if self.mshr_many || self.mshr_frontier.is_some() {
+            self.track_push(e.alloc, e.ready, e.line);
         }
         self.mshr_by_ready.push(Reverse((e.ready, e.alloc, e.line)));
+        if e.ready > self.soon_mark {
+            self.soon.push(Reverse(e.ready));
+        }
+        self.few_from = None;
+        self.mshr_latest_alloc = self.mshr_latest_alloc.max(e.alloc);
         match self.mshr.get_mut(&e.line) {
             Some(l) => l.rest.push(e),
             None => {
@@ -777,15 +1184,20 @@ impl Cache {
         self.mshr_n += 1;
     }
 
-    /// The statistics, the index and the frontier of the waits, for an
-    /// entry live over `[a, r)` about to be held.
+    /// The index, the tree and the frontier of the waits, for an entry live
+    /// over `[a, r)` about to be held.
     #[inline(never)]
-    fn track_push(&mut self, a: Cycle, r: Cycle, line: u64, n: usize) {
-        if self.mshr_n >= n || self.mshr_n as u64 + 1 > self.stats.mshr_peak_live {
-            self.note_mshr_overlap(a, r, n);
-        }
+    fn track_push(&mut self, a: Cycle, r: Cycle, line: u64) {
         if let Some(ix) = self.mshr_ix.as_mut() {
             ix.add(a, r, line);
+        }
+        if let Some(o) = self.mshr_occ.as_deref_mut() {
+            if r > o.end() {
+                // Past the window: the next miss that needs it rebuilds it.
+                self.mshr_occ = None;
+            } else {
+                o.add(a, r, 1);
+            }
         }
         if let Some((t, live)) = self.mshr_frontier.as_mut() {
             if a <= *t && r > *t {
@@ -794,81 +1206,45 @@ impl Cache {
         }
     }
 
-    /// Before an entry live over `[a, r)` is added: raise the peak of live
-    /// entries to what it makes, and count an overrun if it makes more than
-    /// `n` (the MSHRs) live at some cycle.
-    #[inline(never)]
-    fn note_mshr_overlap(&mut self, a: Cycle, r: Cycle, n: usize) {
-        // Without a booking that allocates while the new entry is live, the
-        // live entries only decrease over [a, r): the most are at `a`,
-        // fewer than `n` (the slot's rule).
-        let starts_inside = match self.mshr_ix.as_deref() {
-            Some(ix) => ix.by_alloc.range((a + 1, 0, 0)..(r, 0, 0)).next().is_some(),
-            None => self.mshr_by_ready.iter().any(|&Reverse((_, ai, _))| ai > a && ai < r),
-        };
-        if !starts_inside {
-            let at_slot = if a > self.mshr_asked {
-                self.mshr_live_at_slot
-            } else {
-                // Every held entry completes after `a` (the request's cycle):
-                // those allocated by then are live.
-                let ahead: usize = match self.mshr_ix.as_deref() {
-                    Some(ix) => ix.by_alloc.range((a + 1, 0, 0)..).map(|(_, &k)| k as usize).sum(),
-                    None => self.mshr_by_ready.iter().filter(|&&Reverse((_, ai, _))| ai > a).count(),
-                };
-                self.mshr_n - ahead
-            };
-            debug_assert!(at_slot < n);
-            self.stats.mshr_peak_live = self.stats.mshr_peak_live.max(at_slot as u64 + 1);
-            return;
+    #[inline]
+    fn sweep_step(&mut self, alloc: u8) {
+        let n = self.cfg.mshrs.max(1);
+        sweep_count(&mut self.sweep_live, &mut self.sweep_peak, &mut self.sweep_overruns, alloc, n);
+    }
+
+    /// The statistics with `mshr_peak_live` and `mshr_overruns` counting
+    /// the entries booked so far, the cycles ahead of the floor included
+    /// (they are counted again, and the same, when the floor passes them).
+    pub fn stats_now(&self) -> CacheStats {
+        let (mut live, mut peak, mut over) = (self.sweep_live, self.sweep_peak, self.sweep_overruns);
+        let n = self.cfg.mshrs.max(1);
+        let mut ev: Vec<(Cycle, u8)> = self.mshr_allocs.iter().map(|a| (a.0, 1)).collect();
+        ev.extend(self.mshr_by_ready.iter().filter(|e| e.0 .1 < e.0 .0).map(|e| (e.0 .0, 0)));
+        ev.sort_unstable();
+        for &(_, alloc) in &ev {
+            sweep_count(&mut live, &mut peak, &mut over, alloc, n);
         }
-        let mut ev = std::mem::take(&mut self.mshr_events);
-        ev.clear();
-        let mut add = |ai: Cycle, ri: Cycle| {
-            if ai < r && ri > a {
-                ev.push((ai.max(a), 1));
-                ev.push((ri.min(r), -1));
-            }
-        };
-        match self.mshr_ix.as_deref() {
-            // A miss that waited: the entries completing after its slot (the
-            // ones before were freed at earlier cycles); one that did not:
-            // those allocated before its data arrives (every held entry
-            // completes after `now`).
-            Some(ix) if a > self.mshr_asked => {
-                for (&(ri, ai, _), &k) in ix.by_ready.range((a + 1, 0, 0)..) {
-                    for _ in 0..k {
-                        add(ai, ri);
-                    }
-                }
-            }
-            Some(ix) => {
-                for (&(ai, ri, _), &k) in ix.by_alloc.range(..(r, 0, 0)) {
-                    for _ in 0..k {
-                        add(ai, ri);
-                    }
-                }
-            }
-            None => {
-                for &Reverse((ri, ai, _)) in self.mshr_by_ready.iter() {
-                    add(ai, ri);
-                }
-            }
-        }
-        ev.sort_unstable(); // a release at a cycle sorts before an allocation there
-        let (mut live, mut peak) = (0i64, 0i64);
-        for &(_, d) in &ev {
-            live += d as i64;
-            peak = peak.max(live);
-        }
-        self.mshr_events = ev;
-        self.stats.mshr_peak_live = self.stats.mshr_peak_live.max(peak as u64 + 1);
-        if peak as usize >= n {
-            self.stats.mshr_overruns += 1;
-        }
+        CacheStats { mshr_peak_live: peak as u64, mshr_overruns: over, ..self.stats.clone() }
+    }
+
+    /// [`Cache::stats_now`] into the statistics.
+    pub fn settle_mshr_stats(&mut self) {
+        self.stats = self.stats_now();
     }
 
     fn mshr_clear(&mut self) {
+        // Every entry booked so far is counted (none is held any more).
+        self.settle_mshr_stats();
+        self.set_stats(self.stats.clone());
+        self.sweep_live = 0;
+        self.mshr_allocs.clear();
+        self.mshr_latest_alloc = 0;
+        self.soon.clear();
+        self.soon_mark = 0;
+        self.few_from = None;
+        self.mshr_occ = None;
+        self.mshr_many = false;
+        self.mshr_floor = 0;
         self.mshr.clear();
         self.mshr_n = 0;
         self.mshr_by_ready.clear();
@@ -922,7 +1298,22 @@ impl Cache {
     }
 
     pub fn reset_stats(&mut self) {
-        self.stats = CacheStats::default();
+        self.set_stats(CacheStats::default());
+    }
+
+    /// Replace the statistics (`mshr_peak_live` and `mshr_overruns` go on
+    /// from the given values).
+    pub(crate) fn set_stats(&mut self, s: CacheStats) {
+        self.sweep_peak = s.mshr_peak_live.min(u32::MAX as u64) as u32;
+        self.sweep_overruns = s.mshr_overruns;
+        self.stats = s;
+    }
+
+    /// Start `mshr_peak_live` afresh from the cycles not yet counted (the
+    /// entries live there count).
+    pub(crate) fn restart_mshr_peak(&mut self) {
+        self.sweep_peak = self.sweep_live;
+        self.stats.mshr_peak_live = self.sweep_peak as u64;
     }
 
     pub fn flush(&mut self) {
@@ -1011,6 +1402,13 @@ pub struct MemSystem {
     /// The bytes the store being simulated writes, `(first byte, mask)`
     /// (see [`MemSystem::store_from`]); `None`: a whole line.
     pub(super) store_bytes: Option<(Addr, u128)>,
+    /// The latest cycle a write to DRAM posted since it was last taken is
+    /// accepted (`Dram::write`): how long the write-back that caused it,
+    /// and the miss that evicted its line, wait for room in the buffers.
+    pub(super) wb_accept: Cycle,
+    /// Writing every dirty line back at once (`write_back_dirty`): nothing
+    /// waits for those writes, so their acceptance is not asked.
+    pub(super) wb_flush: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1036,6 +1434,8 @@ impl MemSystem {
             prefetch_misses: 0,
             noc: None,
             store_bytes: None,
+            wb_accept: 0,
+            wb_flush: false,
         }
     }
 
@@ -1223,7 +1623,7 @@ impl MemSystem {
         if is_prefetch {
             // A prefetch waits for an MSHR in the prefetch queue, and is
             // dropped only when that queue is full.
-            if c.mshr_slot(start) > start && c.queued_prefetches(start) >= PREFETCH_QUEUE {
+            if c.mshr_slot(start, floor) > start && c.queued_prefetches(start) >= PREFETCH_QUEUE {
                 c.stats.dropped_prefetches += 1;
                 return start;
             }
@@ -1249,7 +1649,9 @@ impl MemSystem {
         }
         if write && !is_prefetch && c.cfg.write_miss != WriteMiss::Fetch {
             // No fetch: either allocate dirty (write-validate) or forward.
+            // The store completes once the write-back it causes is accepted.
             let done = start + hit_lat;
+            let outer = std::mem::take(&mut self.wb_accept);
             if c.cfg.write_miss == WriteMiss::Validate {
                 let lm = match cover {
                     Some((a, m)) => c.store_mask(line, a, m),
@@ -1263,21 +1665,49 @@ impl MemSystem {
             } else {
                 self.writeback_to(node, next, line_base, line_bytes, done);
             }
+            let accept = std::mem::replace(&mut self.wb_accept, outer);
+            self.wb_accept = self.wb_accept.max(accept);
             self.maybe_prefetch(node, addr, pc, now, false);
-            return done;
+            return done.max(accept);
         }
-        let slot = c.mshr_slot(start);
-        if demand {
-            c.stats.mshr_stall_cycles += slot - start;
-        }
-        let req_time = slot + hit_lat;
+        let slot = c.mshr_slot(start, floor);
         let before = if demand { self.demand_misses } else { self.prefetch_misses };
-        let ready = self.fetch_line(node, next, line_base, line_bytes, pc, req_time, is_prefetch || upper_prefetch);
+        let ready =
+            self.fetch_line(node, next, line_base, line_bytes, pc, slot + hit_lat, is_prefetch || upper_prefetch);
         let after = if demand { self.demand_misses } else { self.prefetch_misses };
         let depth = after.wrapping_sub(before).min(u8::MAX as u64) as u8;
         // A dirty line handed up by an exclusive level below.
         let dirty_below = std::mem::take(&mut self.moved_dirty);
         let c = &mut self.caches[node];
+        // The entry is held over [slot, ready): move it later if that would
+        // hold more than `mshrs` entries at some cycle.
+        let (mut slot, mut ready) = c.mshr_fit(slot, ready);
+        let req_time = slot + hit_lat;
+        if !moves_up {
+            if refill {
+                // The fill completes the line, which keeps its dirty bit.
+                c.partial.remove(&line);
+                if dirty_below {
+                    if let Some(i) = c.find(line) {
+                        c.lines[i].dirty = true;
+                    }
+                }
+            } else if let Some(v) = c.install(&fill, write || dirty_below) {
+                // The fill (and its MSHR) waits for the write-back of the
+                // line it replaces to be accepted.
+                let outer = std::mem::take(&mut self.wb_accept);
+                self.evicted(node, v, req_time);
+                let accept = std::mem::replace(&mut self.wb_accept, outer);
+                self.wb_accept = self.wb_accept.max(accept);
+                if accept > ready {
+                    (slot, ready) = self.caches[node].mshr_fit(slot, accept);
+                }
+            }
+        }
+        let c = &mut self.caches[node];
+        if demand {
+            c.stats.mshr_stall_cycles += slot - start;
+        }
         c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: is_prefetch, depth });
         if let Some(pf) = c.prefetcher.as_mut() {
             pf.on_fill(line, ready, is_prefetch);
@@ -1293,17 +1723,6 @@ impl MemSystem {
             let here = refill && self.caches[node].invalidate(line).unwrap_or(false);
             self.moved_dirty = dirty_below || here;
             return ready;
-        }
-        if refill {
-            // The fill completes the line, which keeps its dirty bit.
-            c.partial.remove(&line);
-            if dirty_below {
-                if let Some(i) = c.find(line) {
-                    c.lines[i].dirty = true;
-                }
-            }
-        } else if let Some(v) = c.install(&fill, write || dirty_below) {
-            self.evicted(node, v, req_time);
         }
         if demand {
             self.maybe_prefetch(node, addr, pc, now, true);
@@ -1455,9 +1874,11 @@ impl MemSystem {
         c.stats.writebacks += addrs.len() as u64;
         // Address order: the DRAM sees the lines of a row together.
         addrs.sort_unstable();
+        self.wb_flush = true;
         for &a in &addrs {
             self.writeback_to(node, next, a, lb, now);
         }
+        self.wb_flush = false;
         addrs.len() as u64
     }
 
@@ -1483,6 +1904,14 @@ impl MemSystem {
         self.caches[node].drop_all_lines();
     }
 
+    /// Bring every cache's `mshr_peak_live` and `mshr_overruns` up to date
+    /// (see [`Cache::settle_mshr_stats`]); call before reading them.
+    pub fn settle_mshr_stats(&mut self) {
+        for c in &mut self.caches {
+            c.settle_mshr_stats();
+        }
+    }
+
     pub fn reset_stats(&mut self) {
         for c in &mut self.caches {
             c.reset_stats();
@@ -1502,22 +1931,91 @@ impl MemSystem {
     /// Clear all timing state (MSHRs, ports, DRAM banks) but keep contents.
     /// Used after functional warm-up, which runs on its own clock.
     pub fn reset_timing(&mut self) {
+        self.reset_timing_at(0);
+    }
+
+    /// [`MemSystem::reset_timing`] for a timeline that goes on at cycle `t`
+    /// (no request comes earlier); the DRAM rows kept open are open there.
+    pub fn reset_timing_at(&mut self, t: Cycle) {
         for c in &mut self.caches {
             c.mshr_clear();
             c.ports = Calendar::new(c.cfg.ports);
         }
-        self.dram.reset_timing();
+        self.dram.reset_timing_at(t);
         if let Some(x) = &mut self.xbar {
             x.reset_timing();
         }
-        self.floor = 0;
-        self.dram.floor = 0;
+        self.floor = t;
+        self.dram.floor = t;
         if let Some(u) = self.uncore.as_mut() {
             u.reset_timing();
         }
         if let Some(n) = self.noc.as_mut() {
             n.reset_timing();
         }
+    }
+}
+
+/// One step of the sweep of MSHR allocations (`alloc` 1) and releases.
+#[inline]
+fn sweep_count(live: &mut u32, peak: &mut u32, over: &mut u64, alloc: u8, n: u32) {
+    if alloc == 1 {
+        *live += 1;
+        *peak = (*peak).max(*live);
+        *over += (*live > n) as u64;
+    } else {
+        *live = live.saturating_sub(1);
+    }
+}
+
+/// Every MSHR entry the caches of this thread book while a trace is on,
+/// for tests that sweep the true live count over a whole run.
+#[cfg(test)]
+pub(crate) mod mshr_trace {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use crate::types::Cycle;
+
+    type Trace = BTreeMap<String, (u32, Vec<(Cycle, Cycle)>)>;
+
+    thread_local! {
+        static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
+    }
+
+    /// Start recording (forgetting any earlier trace).
+    pub fn start() {
+        TRACE.with(|t| *t.borrow_mut() = Some(BTreeMap::new()));
+    }
+
+    pub(super) fn record(name: &str, mshrs: u32, a: Cycle, r: Cycle) {
+        TRACE.with(|t| {
+            if let Some(m) = t.borrow_mut().as_mut() {
+                m.entry(name.to_string()).or_insert_with(|| (mshrs, Vec::new())).1.push((a, r));
+            }
+        });
+    }
+
+    /// Stop recording. Per cache name: its MSHRs, the entries booked, the
+    /// most live at one cycle and the cycles with more than the MSHRs live.
+    pub fn stop() -> Vec<(String, u32, usize, usize, Cycle)> {
+        let m = TRACE.with(|t| t.borrow_mut().take()).unwrap_or_default();
+        m.into_iter()
+            .map(|(name, (mshrs, entries))| {
+                let mut ev: Vec<(Cycle, i64)> = entries.iter().flat_map(|&(a, r)| [(a, 1), (r, -1)]).collect();
+                ev.sort_unstable(); // a release at a cycle sorts before an allocation there
+                let (mut live, mut peak, mut over, mut last) = (0i64, 0i64, 0, 0);
+                for &(t, d) in &ev {
+                    if live > mshrs as i64 {
+                        over += t - last;
+                    }
+                    live += d;
+                    peak = peak.max(live);
+                    last = t;
+                }
+                (name, mshrs, entries.len(), peak as usize, over)
+            })
+            .collect()
     }
 }
 
@@ -1593,11 +2091,11 @@ mod tests {
         assert_eq!(m.demand_misses - before, 1);
     }
 
-    /// The held entries' most live at once over `[a, r)` (all of time by
-    /// default), by a sweep.
-    fn live_peak(c: &Cache, a: Cycle, r: Cycle) -> usize {
+    /// The most of `entries` (`(alloc, ready)`) live at once over `[a, r)`,
+    /// by a sweep.
+    fn live_peak(entries: &[(Cycle, Cycle)], a: Cycle, r: Cycle) -> usize {
         let mut ev: Vec<(Cycle, i32)> = Vec::new();
-        for &Reverse((ri, ai, _)) in c.mshr_by_ready.iter() {
+        for &(ai, ri) in entries {
             if ai < r && ri > a {
                 ev.extend([(ai.max(a), 1), (ri.min(r), -1)]);
             }
@@ -1613,18 +2111,13 @@ mod tests {
             .unwrap_or(0) as usize
     }
 
-    /// The MSHR rule by definition: from `now`, step to the completion that
-    /// leaves `n - 1` of the live entries, until fewer than `n` are live.
-    fn slot_by_scan(c: &Cache, now: Cycle) -> Cycle {
-        let n = c.cfg.mshrs.max(1) as usize;
+    /// The MSHR rule by definition over every entry ever booked: from
+    /// `now`, step to the completion that leaves `n - 1` of the live
+    /// entries, until fewer than `n` are live.
+    fn slot_by_scan(entries: &[(Cycle, Cycle)], n: usize, now: Cycle) -> Cycle {
         let mut t = now;
         loop {
-            let mut live: Vec<Cycle> = c
-                .mshr_by_ready
-                .iter()
-                .filter(|&&Reverse((r, a, _))| a <= t && r > t)
-                .map(|&Reverse((r, _, _))| r)
-                .collect();
+            let mut live: Vec<Cycle> = entries.iter().filter(|&&(a, r)| a <= t && r > t).map(|&(_, r)| r).collect();
             if live.len() < n {
                 return t;
             }
@@ -1633,65 +2126,331 @@ mod tests {
         }
     }
 
+    /// The exact cap by definition over every entry ever booked: the
+    /// earliest `a' >= a` from which an entry of `len` cycles keeps every
+    /// cycle below `n` live entries (it is `a`, or a cycle an entry
+    /// completes).
+    fn fit_by_scan(entries: &[(Cycle, Cycle)], n: usize, a: Cycle, len: Cycle) -> Cycle {
+        let mut cands: Vec<Cycle> = entries.iter().map(|&(_, r)| r).filter(|&r| r > a).collect();
+        cands.push(a);
+        cands.sort_unstable();
+        cands.into_iter().find(|&t| live_peak(entries, t, t + len) < n).expect("a fit after the last completion")
+    }
+
     /// Random misses: bursts and quiet stretches, a share requested ahead
     /// of the others (`ahead`) or behind them, as the timing models make
-    /// them. Checks each slot against the definition, the statistics
-    /// against a sweep, and returns them.
-    fn mshr_run(mshrs: u32, n_req: u64, ahead: bool) -> (Cache, u64, bool) {
+    /// them, with the floor (no request before it) trailing the requests.
+    /// Checks each slot and each fit against the definitions over every
+    /// entry booked (not only those the cache still holds), the statistics
+    /// against a sweep, and returns them (and how many misses were moved to
+    /// fit).
+    fn mshr_run(mshrs: u32, n_req: u64, ahead: bool, lat: u64) -> (Cache, u64, bool, u64) {
         let mut c = Cache::new(CacheConfig { mshrs, ..Default::default() }, None);
+        let n = mshrs as usize;
         let mut seed = 12345u64 + mshrs as u64;
         let mut rnd = |n: u64| {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) % n
         };
-        let (mut now, mut waits, mut overruns, mut peak, mut indexed) = (1000, 0, 0, 0, false);
+        let (mut now, mut waits, mut peak, mut indexed, mut moved, mut treed) = (1000, 0, 0, false, 0, 0u64);
+        let mut all: Vec<(Cycle, Cycle)> = Vec::new();
         for i in 0..n_req {
             now += if (i / 500) % 2 == 0 { rnd(2) } else { rnd(80) };
+            // Requests behind `now` come at most 29 cycles behind it.
+            let floor = now - 29;
             let at = match rnd(8) {
                 0 | 1 if ahead => now + rnd(400),
-                2 if ahead => now.saturating_sub(rnd(30)),
+                2 if ahead => now - rnd(30),
                 _ => now,
             };
-            c.mshr_expire(at);
-            let want = slot_by_scan(&c, at);
-            let slot = c.mshr_slot(at);
+            // The sweeps only need the entries still live at the floor.
+            all.retain(|&(_, r)| r > floor);
+            let want = slot_by_scan(&all, n, at);
+            let slot = c.mshr_slot(at, floor);
             assert_eq!(slot, want, "{mshrs} MSHRs, request {i} at {at}");
             waits += (slot > at) as u64;
-            let ready = slot + 20 + rnd(400);
-            let before = live_peak(&c, slot, ready);
-            overruns += (before >= mshrs as usize) as u64;
+            let len = 20 + rnd(lat);
+            let want = fit_by_scan(&all, n, slot, len);
+            let (alloc, ready) = c.mshr_fit(slot, slot + len);
+            assert_eq!((alloc, ready), (want, want + len), "{mshrs} MSHRs, request {i} at {at}: fit");
+            moved += (alloc > slot) as u64;
+            let before = live_peak(&all, alloc, ready);
+            assert!(before < n, "{mshrs} MSHRs, request {i}: {before} live");
             peak = peak.max(before + 1);
-            c.mshr_push(MshrEntry { line: rnd(64), alloc: slot, ready, prefetch: false, depth: 1 });
-            indexed |= c.mshr_ix.is_some();
-            assert_eq!(c.stats.mshr_overruns, overruns, "{mshrs} MSHRs, request {i}");
+            c.mshr_push(MshrEntry { line: rnd(64), alloc, ready, prefetch: false, depth: 1 });
+            c.settle_mshr_stats();
+            all.push((alloc, ready));
+            indexed |= c.mshr_many;
+            // With many held, the moved misses were placed by the tree.
+            if alloc > slot && c.mshr_many {
+                treed += c.mshr_occ.as_deref().is_some_and(|o| slot >= o.base) as u64;
+            }
+            assert_eq!(c.stats.mshr_overruns, 0, "{mshrs} MSHRs, request {i}");
             assert_eq!(c.stats.mshr_peak_live, peak as u64, "{mshrs} MSHRs, request {i}");
         }
-        (c, waits, indexed)
+        assert!(mshrs < 256 || !ahead || treed > 100, "{mshrs} MSHRs: {treed} misses placed by the tree");
+        (c, waits, indexed, moved)
     }
 
     #[test]
     fn time_ordered_misses_never_hold_more_than_the_mshrs() {
         for mshrs in [1, 2, 8, 64, 300] {
-            let (mut c, waits, indexed) = mshr_run(mshrs, 3000, false);
+            let (mut c, waits, indexed, moved) = mshr_run(mshrs, 3000, false, 400);
             assert!(indexed || mshrs < 256, "{mshrs} MSHRs: indexed while many are held");
             assert!(waits > 100, "{mshrs} MSHRs: the bursts filled them ({waits} waits)");
+            assert_eq!(moved, 0, "{mshrs} MSHRs: in time order nothing is booked ahead");
             assert_eq!(c.stats.mshr_overruns, 0);
             assert_eq!(c.stats.mshr_peak_live, mshrs as u64);
             c.mshr_expire(u64::MAX);
-            assert!(c.mshr_ix.is_none() && c.mshr_full.is_empty() && c.mshr_n == 0, "{mshrs} MSHRs: tracking stops");
+            assert!(
+                c.mshr_ix.is_none() && !c.mshr_many && c.mshr_full.is_empty() && c.mshr_n == 0,
+                "{mshrs} MSHRs: tracking stops"
+            );
         }
     }
 
     #[test]
-    fn misses_out_of_time_order_follow_the_rule_and_count_overruns() {
-        for mshrs in [1, 2, 8, 64] {
-            let (c, waits, _) = mshr_run(mshrs, 3000, true);
+    fn misses_out_of_time_order_never_hold_more_than_the_mshrs() {
+        for (mshrs, lat) in [(1, 400), (2, 400), (8, 400), (64, 400), (260, 3000)] {
+            let (c, waits, indexed, moved) = mshr_run(mshrs, 3000, true, lat);
+            assert!(waits > 0 && moved > 0, "{mshrs} MSHRs: {waits} waits, {moved} moved");
+            assert!(indexed || mshrs < 256, "{mshrs} MSHRs: indexed while many are held");
+            assert_eq!(c.stats.mshr_overruns, 0);
+            assert!(c.stats.mshr_peak_live <= mshrs as u64);
+        }
+    }
+
+    /// Whole runs that book misses out of time order, the cases that once
+    /// overran the cap: a wide out-of-order core streaming through memory
+    /// (an older load issued after younger ones booked ahead, with and
+    /// without a deep prefetcher) and a GPU whose CUs each take hundreds of
+    /// misses at once. Every entry booked, swept over time, never has more
+    /// than the MSHRs live at a cycle, and the statistics say what the
+    /// sweep says.
+    #[test]
+    fn whole_runs_never_hold_more_than_the_mshrs() {
+        use crate::sim::{Program, Simulation};
+        let check =
+            |what: &str, trace: &[(String, u32, usize, usize, Cycle)], stats: &dyn Fn(&str) -> Option<CacheStats>| {
+                let mut booked = 0;
+                for (name, mshrs, entries, peak, over) in trace {
+                    assert!(
+                        peak <= &(*mshrs as usize),
+                        "{what}: {name} had {peak} of {mshrs} MSHRs live ({over} cycles over)"
+                    );
+                    if let Some(s) = stats(name) {
+                        assert_eq!((s.mshr_peak_live, s.mshr_overruns), (*peak as u64, 0), "{what}: {name}");
+                    }
+                    booked += entries;
+                }
+                assert!(booked > 1000, "{what}: {booked} entries booked");
+            };
+        let stream = format!("{}/../../examples/bin/x86/mem-stream", env!("CARGO_MANIFEST_DIR"));
+        for degree in [None, Some(8)] {
+            let mut cfg = crate::config::preset("ooo-large").unwrap();
+            if let Some(d) = degree {
+                cfg.set("mem.l1d.prefetcher.degree", &d.to_string()).unwrap();
+            }
+            cfg.sim.max_insts = 150_000;
+            let mut sim = Simulation::new(cfg, &Program::from_file(&stream).unwrap(), &[]).unwrap();
+            mshr_trace::start();
+            sim.run().unwrap();
+            let trace = mshr_trace::stop();
+            let caches = &sim.mem.caches;
+            check(&format!("mem-stream, prefetch degree {degree:?}"), &trace, &|n| {
+                caches.iter().find(|c| c.cfg.name == n).map(|c| c.stats.clone())
+            });
+            let l1d = trace.iter().find(|t| t.0 == "l1d").expect("the L1D booked misses");
+            assert_eq!(l1d.3, l1d.1 as usize, "the stream fills the L1D's MSHRs");
+        }
+        let k = crate::gpu::Gpu::assemble(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/gpu/vector_add.simt"
+        )))
+        .unwrap();
+        for preset in ["research-medium", "edu-small"] {
+            let mut cfg = crate::gpu::config::preset(preset).unwrap();
+            cfg.host_threads = 1;
+            let mshrs = cfg.l1.mshrs as usize;
+            let mut g = crate::gpu::Gpu::new(cfg).unwrap();
+            let n = 1u32 << 17;
+            let (a, b, c) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+            mshr_trace::start();
+            let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[a as u32, b as u32, c as u32, n]).unwrap();
+            let trace = mshr_trace::stop();
+            check(&format!("vector_add on {preset}"), &trace, &|_| None);
+            let l1_peak = trace.iter().filter(|t| t.0.starts_with("l1d.sm")).map(|t| t.3).max().expect("L1 misses");
+            assert_eq!(l1_peak, mshrs, "{preset}: the CUs fill their L1 MSHRs");
+            assert_eq!((s.l1.mshr_peak_live, s.l1.mshr_overruns), (l1_peak as u64, 0), "{preset}");
+        }
+        // A strided gather (a line per lane) on one or four LD/ST units per
+        // CU: the units wait for the L1's own MSHRs, so the cap holds
+        // however many send misses.
+        let gather = crate::gpu::Gpu::assemble(
+            ".kernel gather
+            ld.param r0, [0]
+            ld.param r1, [1]
+            ld.param r2, [2]
+            mov r3, %tid.x
+            mov r4, %ctaid.x
+            mov r5, %ntid.x
+            mad.lo.u32 r6, r4, r5, r3
+            mul.lo.u32 r7, r6, r2
+            shl r7, r7, 2
+            add r7, r7, r0
+            ld.global.u32 r8, [r7]
+            shl r9, r6, 2
+            add r9, r9, r1
+            st.global.u32 [r9], r8
+            exit",
+        )
+        .unwrap();
+        for units in [1, 4] {
+            let mut cfg = crate::gpu::config::preset("research-medium").unwrap();
+            (cfg.host_threads, cfg.ldst.units) = (1, units);
+            let mshrs = cfg.l1.mshrs as usize;
+            let mut g = crate::gpu::Gpu::new(cfg).unwrap();
+            let n = 1u32 << 15;
+            let (a, b) = (g.alloc(4 * 8 * n as u64), g.alloc(4 * n as u64));
+            mshr_trace::start();
+            let s = g.launch(&gather, [n / 256, 1, 1], [256, 1, 1], &[a as u32, b as u32, 8]).unwrap();
+            let trace = mshr_trace::stop();
+            check(&format!("gather on {units} LD/ST units"), &trace, &|_| None);
+            let l1_peak = trace.iter().filter(|t| t.0.starts_with("l1d.sm")).map(|t| t.3).max().expect("L1 misses");
+            assert_eq!(l1_peak, mshrs, "{units} units fill the L1 MSHRs");
+            assert_eq!((s.l1.mshr_peak_live, s.l1.mshr_overruns), (l1_peak as u64, 0), "{units} units");
+        }
+    }
+
+    /// The cap over CPU runs that book misses out of time order in more
+    /// ways: tiny MSHR counts under deep prefetchers, and multi-core runs
+    /// with coherence and a sliced L3 on a mesh or a ring. The statistics
+    /// agree with the trace.
+    #[test]
+    fn cpu_runs_with_few_mshrs_and_coherence_never_overrun() {
+        use crate::sim::{Program, Simulation};
+        let root = format!("{}/../../examples/bin/riscv", env!("CARGO_MANIFEST_DIR"));
+        type Case<'a> = (&'a str, u32, bool, Vec<(&'a str, &'a str)>, &'a str, Vec<&'a str>);
+        let cases: Vec<Case> = vec![
+            (
+                "ooo-large",
+                1,
+                false,
+                vec![
+                    ("mem.l1d.mshrs", "3"),
+                    ("mem.l2.mshrs", "5"),
+                    ("mem.l3.mshrs", "7"),
+                    ("mem.l1d.prefetcher", r#"{"kind":"stream","degree":8,"distance":32,"streams":16}"#),
+                ],
+                "mem-stream",
+                vec![],
+            ),
+            (
+                "ooo-medium",
+                1,
+                false,
+                vec![
+                    ("mem.l1d.mshrs", "2"),
+                    ("mem.l2.mshrs", "3"),
+                    ("mem.l2.prefetcher", r#"{"kind":"next_line","degree":8}"#),
+                ],
+                "mem-spmv",
+                vec![],
+            ),
+            ("inorder-dual", 1, false, vec![("mem.l1d.mshrs", "1"), ("mem.l2.mshrs", "2")], "mem-stream", vec![]),
+            (
+                "ooo-medium",
+                4,
+                true,
+                vec![
+                    ("mem.noc.topology", "mesh"),
+                    ("mem.l3.mshrs", "6"),
+                    ("mem.l2.mshrs", "4"),
+                    ("mem.l1d.mshrs", "3"),
+                ],
+                "par-stream",
+                vec![],
+            ),
+            (
+                "ooo-medium",
+                4,
+                true,
+                vec![
+                    ("mem.noc.topology", "ring"),
+                    ("mem.noc.mc_placement", "corners"),
+                    ("mem.dram.channels", "2"),
+                    ("mem.l3.mshrs", "5"),
+                ],
+                "mt-psum",
+                vec!["4", "20000"],
+            ),
+        ];
+        for (preset, cores, mt, sets, prog, args) in cases {
+            let mut cfg = crate::config::preset(preset).unwrap();
+            cfg.cores = cores;
+            cfg.sim.multithreaded = mt;
+            for (k, v) in &sets {
+                cfg.set(k, v).unwrap_or_else(|e| panic!("{k}={v}: {e}"));
+            }
+            cfg.sim.max_insts = 200_000;
+            let mut argv = vec!["prog".to_string()];
+            argv.extend(args.iter().map(|s| s.to_string()));
+            let mut sim = Simulation::new(cfg, &Program::from_file(&format!("{root}/{prog}")).unwrap(), &argv).unwrap();
+            mshr_trace::start();
+            sim.run().unwrap();
+            let trace = mshr_trace::stop();
+            for (name, mshrs, _, peak, over) in &trace {
+                assert!(
+                    *peak <= *mshrs as usize,
+                    "{preset} {prog}: {name} had {peak} of {mshrs} live ({over} cycles over)"
+                );
+                if let Some(c) = sim.mem.caches.iter().find(|c| &c.cfg.name == name) {
+                    assert_eq!(
+                        (c.stats.mshr_peak_live, c.stats.mshr_overruns),
+                        (*peak as u64, 0),
+                        "{preset} {prog}: {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Write-backs to DRAM wait for room in its write queue: a stream of
+    /// stores to new lines with write-validate or no-write-allocate caches
+    /// (no reads to throttle it) runs at the bus's rate, one 64-byte
+    /// write per line at 8 bytes a cycle, and never books the bus far
+    /// ahead of the run.
+    #[test]
+    fn write_streams_wait_for_the_dram_write_queue() {
+        use crate::sim::{Program, Simulation};
+        let lines = 40_000;
+        let src = format!(
+            "_start:\n  li t0, 0x40000000\n  li t6, {lines}\nloop:\n  sd t3, 0(t0)\n  addi t0, t0, 64\n  addi t6, t6, -1\n\
+             bnez t6, loop\n  li a0, 0\n  li a7, 93\n  ecall\n"
+        );
+        for wm in ["validate", "no_allocate"] {
+            let mut cfg = crate::config::preset("inorder-scalar").unwrap();
+            for (k, v) in [
+                ("mem.l1d.prefetcher.kind", "none"),
+                ("mem.l2.prefetcher.kind", "none"),
+                ("mem.dram.t_refi", "0"),
+                ("mem.l1d.write_miss", wm),
+                ("mem.l2.write_miss", wm),
+            ] {
+                cfg.set(k, v).unwrap();
+            }
+            assert_eq!(cfg.mem.dram.bytes_per_cycle, 8.0, "the test assumes an 8 B/cycle bus");
+            let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run().unwrap();
+            let d = &st.dram;
+            assert!(d.writes > lines / 2, "{wm}: {} writes", d.writes);
+            let per_write = st.cycles as f64 / d.writes as f64;
+            assert!(per_write > 7.5, "{wm}: {per_write:.2} cycles per 64-byte write");
             assert!(
-                waits > 0 && c.stats.mshr_overruns > 0,
-                "{mshrs} MSHRs: {waits} waits, {} overruns",
-                c.stats.mshr_overruns
+                d.bus_busy_cycles <= st.cycles + 1024,
+                "{wm}: bus busy {} in {} cycles",
+                d.bus_busy_cycles,
+                st.cycles
             );
-            assert!(c.stats.mshr_peak_live > mshrs as u64);
         }
     }
 
@@ -1711,8 +2470,10 @@ mod tests {
         // Two MSHRs, misses of 100 cycles: five at cycle 0 take their MSHRs
         // two by two.
         let push = |c: &mut Cache, line: u64, at: Cycle, lat: Cycle| {
-            let s = c.mshr_slot(at);
-            c.mshr_push(MshrEntry { line, alloc: s, ready: s + lat, prefetch: false, depth: 1 });
+            let s = c.mshr_slot(at, 0);
+            let (s, r) = c.mshr_fit(s, s + lat);
+            c.mshr_push(MshrEntry { line, alloc: s, ready: r, prefetch: false, depth: 1 });
+            c.settle_mshr_stats();
             s
         };
         let mut c = Cache::new(CacheConfig { mshrs: 2, ..Default::default() }, None);
@@ -1725,13 +2486,15 @@ mod tests {
         let slots: Vec<Cycle> = (0..40).map(|l| push(&mut c, l, 0, 10)).collect();
         assert_eq!(slots, (0..40).map(|k| 10 * k).collect::<Vec<_>>());
         assert_eq!((c.stats.mshr_peak_live, c.stats.mshr_overruns), (1, 0));
-        // A miss requested before a booking ahead takes the MSHR free at its
-        // cycle; still in flight when the booking allocates, it overruns.
+        // A miss requested before a booking ahead finds the MSHR free at its
+        // cycle, but would still be in flight when the booking allocates: it
+        // waits for the booking to complete. A shorter one fits before it.
         let mut c = Cache::new(CacheConfig { mshrs: 1, ..Default::default() }, None);
         assert_eq!(push(&mut c, 1, 500, 100), 500);
-        assert_eq!(push(&mut c, 2, 450, 70), 450);
-        assert_eq!((c.stats.mshr_peak_live, c.stats.mshr_overruns), (2, 1));
-        assert_eq!(push(&mut c, 3, 460, 10), 600, "both held at 460: wait until both are free");
+        assert_eq!(push(&mut c, 2, 450, 70), 600, "[450, 520) overlaps [500, 600)");
+        assert_eq!(push(&mut c, 3, 460, 10), 460, "[460, 470) fits before 500");
+        assert_eq!(push(&mut c, 4, 470, 40), 670, "no gap of 40 before 670");
+        assert_eq!((c.stats.mshr_peak_live, c.stats.mshr_overruns), (1, 0));
     }
 
     #[test]
@@ -1844,6 +2607,60 @@ mod tests {
         let early = m.access(l1, 0x9000, AccessKind::Read, 0, 0);
         assert!(early < 1000, "early miss waited for a later one: {early} (late {late})");
         assert_eq!(m.caches[l1].stats.mshr_stall_cycles, 0);
+    }
+
+    /// The out-of-order case of streaming loads on a wide core: a miss
+    /// simulated after misses booked ahead of its cycle (an older load that
+    /// waited for its address, issued after younger ones) finds a free MSHR
+    /// at its cycle, but its data would arrive after the bookings allocate.
+    /// It waits for a stretch with a free MSHR as long as its latency, so
+    /// the MSHRs are never oversubscribed, at any level.
+    #[test]
+    fn misses_resolved_out_of_order_never_oversubscribe_the_mshrs() {
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(CacheConfig { name: "l2".into(), size_kb: 256, mshrs: 8, ..Default::default() }, None);
+        let l1 = m.add_cache(CacheConfig { name: "l1".into(), mshrs: 4, ports: 4, ..Default::default() }, Some(l2));
+        // Four younger misses booked first, 300 cycles ahead.
+        for i in 0..4u64 {
+            m.access(l1, 0x10_0000 + i * 64, AccessKind::Read, 0, 300);
+        }
+        // An older miss, simulated now: its DRAM latency runs past 300.
+        let lat = m.access(l1, 0x20_0000, AccessKind::Read, 0, 250);
+        let first = {
+            let mut m = MemSystem::new(DramConfig::default());
+            let l2 = m.add_cache(CacheConfig { name: "l2".into(), size_kb: 256, mshrs: 8, ..Default::default() }, None);
+            let l1 = m.add_cache(CacheConfig { name: "l1".into(), mshrs: 4, ports: 4, ..Default::default() }, Some(l2));
+            m.access(l1, 0x20_0000, AccessKind::Read, 0, 250) - 250
+        };
+        assert!(first > 50, "a miss to DRAM takes longer than the 50 cycles to the bookings ({first})");
+        assert!(lat > 300 + first, "waited for the bookings ahead: data at {lat}, alone {}", 250 + first);
+        m.settle_mshr_stats();
+        let s = &m.caches[l1].stats;
+        assert_eq!((s.mshr_peak_live, s.mshr_overruns), (4, 0));
+        assert!(s.mshr_stall_cycles > 0);
+
+        // A random stream with a quarter of the misses booked ahead.
+        let mut m = MemSystem::new(DramConfig::default());
+        let l2 = m.add_cache(CacheConfig { name: "l2".into(), size_kb: 256, mshrs: 8, ..Default::default() }, None);
+        let l1 = m.add_cache(CacheConfig { name: "l1".into(), mshrs: 4, ports: 4, ..Default::default() }, Some(l2));
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut now = 0;
+        for i in 0..4000u64 {
+            now += rnd(6);
+            let at = if rnd(4) == 0 { now + rnd(200) } else { now };
+            m.access(l1, (i * 64) ^ (rnd(4) << 20), AccessKind::Read, 0, at);
+        }
+        m.settle_mshr_stats();
+        for (c, n) in [(l1, 4), (l2, 8)] {
+            let s = &m.caches[c].stats;
+            assert_eq!(s.mshr_overruns, 0, "{}", m.caches[c].cfg.name);
+            assert!(s.mshr_peak_live <= n, "{}: {} live", m.caches[c].cfg.name, s.mshr_peak_live);
+            assert!(s.mshr_stall_cycles > 0);
+        }
     }
 
     #[test]

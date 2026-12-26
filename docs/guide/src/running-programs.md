@@ -33,6 +33,8 @@ You do not need a compiler to get started: simpipe ships a set of well-known ben
 | `par-*` | A parallel benchmark suite for measuring scaling: `par-matmul`, `par-histogram`, `par-stencil`, `par-locks`, `par-rwlock`, `par-workqueue`, `par-stream`, `par-firsttouch`. See [the parallel benchmark suite](multicore.html#the-parallel-benchmark-suite) |
 | `mem-*` | Memory benchmarks: `mem-stream` (bandwidth: copy, scale, add, triad), `mem-chase` (latency: a pointer chase with any footprint), `mem-spmv` (sparse matrix-vector multiply), `mem-bfs` (breadth-first search on a random graph) |
 | `loop-*` | Dense loop kernels over static arrays: `loop-matmul`, `loop-stencil2d` (2D Jacobi), `loop-lu` (LU without pivoting), `loop-trisolv` (triangular solve) |
+| `bg-*` | Six programs from the Computer Language Benchmarks Game (BSD-3-Clause): `bg-nbody` (planetary orbits), `bg-spectralnorm` (power iteration), `bg-fannkuch` (permutation flips), `bg-binarytrees` (allocation and recursion), `bg-fasta` (sequence generation), `bg-mandelbrot` (a bitmap shared by pthreads workers) |
+| `mach-*` | Five MachSuite kernels (BSD-3-Clause): `mach-nw` (Needleman-Wunsch alignment), `mach-kmp` (string search), `mach-viterbi` (hidden Markov model decoding), `mach-radix` (radix sort), `mach-knn` (molecular-dynamics forces from a neighbour list) |
 
 The binaries live in `examples/bin/riscv/` and `examples/bin/x86/`, and `simpipe` finds them by name: `dhrystone` is the RISC-V build and `x86/dhrystone` the x86-64 one. (Installed, the examples are in `/usr/share/simpipe/examples` on Linux and `/Applications/simpipe.app/Contents/Resources/examples` on macOS.)
 
@@ -42,11 +44,11 @@ simpipe run x86/embench-crc32 -p inorder-dual -q
 ```
 
 ```output
-ooo-medium: cycles=93396 insts=217607 ipc=2.3299 kips=8799
+ooo-medium: cycles=93235 insts=217607 ipc=2.3340 kips=8799
 inorder-dual: cycles=4038691 insts=2806705 ipc=0.6950 kips=6725
 ```
 
-For Dhrystone and Embench, **exit code 0 means the program computed the right answer**. CoreMark prints CRCs instead; the [quick start](quick-start.html#3-run-your-first-benchmark) shows the expected values. Sources, licenses and the build script are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
+For Dhrystone, Embench and the `bg-*` and `mach-*` programs, **exit code 0 means the program computed the right answer**. CoreMark prints CRCs instead; the [quick start](quick-start.html#3-run-your-first-benchmark) shows the expected values. Sources, licenses and the build script are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
 
 :::tip Run a whole suite
 A shell loop runs every Embench program and prints one summary line each:
@@ -66,6 +68,14 @@ The `mem-*` and `loop-*` programs were written for simpipe, to give the memory h
 ```shell
 simpipe run mem-stream -- medium
 simpipe run mem-chase -q -s sim.roi_only=true -- 4096 2
+```
+
+The Benchmarks Game (`bg-*`) and MachSuite (`mach-*`) programs follow the same conventions: `small` or `medium`, one checksum line that is the same on both ISAs and in a native build, exit code 0 when the self-check passed, and the kernel marked as the region of interest on both ISAs. `bg-mandelbrot` is multithreaded: it starts one pthreads worker per core in a `--multithreaded` run (its second argument sets the count) and runs in the main thread on one core. Sources, licenses and the changes made are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
+
+```shell
+simpipe run bg-nbody -p inorder-scalar -q
+simpipe run x86/mach-nw -q -s sim.roi_only=true -- medium
+simpipe run bg-mandelbrot --multithreaded -s cores=4 -- medium
 ```
 
 What each one measures, its inputs and its self-check are described in [`examples/benchmarks`](https://github.com/leondavi/simpipe/blob/master/examples/benchmarks/README.md).
@@ -174,6 +184,24 @@ The vector unit is a *beat* model: it times each instruction by how many slices 
 
 Vector loads and stores become one load or store micro-op per cache line and pair of registers they touch, and go through the load/store queues and caches like scalar accesses. A unit-stride access of a register group reads each line once per two registers it holds; a segment access interleaves its fields (one register group each) within a line, so it takes one micro-op per line per pair of fields: `vlseg8e8.v` over 128 bytes at VLEN 128 is 8 micro-ops where `vle8.v` with LMUL 8 is 4. Elements of a strided or indexed access that fall into the same line and register pair share a micro-op. Masked-off elements cause no access. Under the undisturbed policies (`tu`, and `mu` for masked instructions) a result register also waits for its old value.
 
+## Custom instructions {#custom-instructions}
+
+An architecture can add up to four **custom units** per core (`custom.units` in the [configuration](configuration.html#custom-units)), and programs reach them with the RISC-V custom-0 instructions:
+
+```asm
+    cx.setarg.0 t0, 0          # argument register 0 of slot 0 = t0
+    cx.0.0 a0, a1, a2          # call function 0 of the unit in slot 0: a0 = f(a1, a2)
+    cx.fence.0                 # wait for the slot's queued operations
+```
+
+The assembler also accepts the portable form `.insn r CUSTOM_0, <slot>, <func>, rd, rs1, rs2`, and `examples/accel/simpipe_cx.h` wraps them for C (`SIMPIPE_CX`, `SIMPIPE_CX_SETARG`, `SIMPIPE_CX_FENCE`). A unit is one of simpipe's built-in implementations (`builtin:mac_array`, `builtin:dot`) or a [component written in Python](python-components.html); the library architecture `mac-soc` has a MAC array in slot 0, and `examples/accel/` has programs that use it:
+
+```shell
+simpipe run examples/accel/matmul_cx.s -c mac-soc
+```
+
+x86-64 programs call the same units with the `SIMPIPE_CX` system call (`0x5170`), which is timed as a system call. A `cx` instruction for a slot without a unit is an illegal instruction.
+
 ## Compiling C with zig
 
 To run your own C code, compile it to a **static** RV64GC or x86-64 Linux executable. Any toolchain that does that works. The easiest on every host, including macOS on Apple silicon, is [zig](https://ziglang.org): it bundles clang, a linker and the musl C library for every target, and installs with pip.
@@ -256,7 +284,7 @@ simpipe run roi-prog -s sim.roi_only=true
 
 Only the region is timed: the statistics cover the instructions from `simpipe_roi(1)` to `simpipe_roi(0)`, and only the first region counts. Before and after it the program still executes, functionally and untimed, to its end, so its output (including what it prints after the region) and its exit code are those of a full run. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region.
 
-The bundled Embench binaries mark their benchmark loop, the `mem-*` and `loop-*` programs their kernel, and the `par-*` suite its parallel phase; CoreMark and Dhrystone have no markers. In a multithreaded run (`--multithreaded`) `sim.roi_only` is not available, but the markers still work as a measurement: the whole program is timed and the report adds a `region of interest` line with the cycles between them (see [Measuring parallel programs](multicore.html#measuring-parallel-programs)).
+The bundled Embench binaries mark their benchmark loop, the `mem-*`, `loop-*`, `bg-*` and `mach-*` programs their kernel, and the `par-*` suite its parallel phase; CoreMark and Dhrystone have no markers. In a multithreaded run (`--multithreaded`) `sim.roi_only` is not available, but the markers still work as a measurement: the whole program is timed and the report adds a `region of interest` line with the cycles between them (see [Measuring parallel programs](multicore.html#measuring-parallel-programs)).
 
 With `--warmup N`, the warm-up starts at the region's first instruction: the first N instructions of the region warm the caches and predictors and are not timed. `--fast-forward N` is applied before the search for the region starts.
 
@@ -390,7 +418,7 @@ simpipe run examples/bin/riscv/embench-crc32 -q; echo "exit code: $?"
 ```
 
 ```output
-ooo-medium: cycles=2110429 insts=5433531 ipc=2.5746 kips=10638
+ooo-medium: cycles=2110422 insts=5433531 ipc=2.5746 kips=10638
 exit code: 0
 ```
 

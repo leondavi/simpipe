@@ -70,7 +70,9 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(b.try_into().unwrap()))
     }
     fn bytes(&self, o: usize, n: usize) -> SimResult<&'a [u8]> {
-        self.0.get(o..o + n).ok_or_else(|| SimError::Load("ELF segment out of file bounds".into()))
+        o.checked_add(n)
+            .and_then(|end| self.0.get(o..end))
+            .ok_or_else(|| SimError::Load("ELF segment out of file bounds".into()))
     }
     fn cstr(&self, o: usize) -> String {
         let end = self.0[o.min(self.0.len())..].iter().position(|&b| b == 0).unwrap_or(0);
@@ -100,6 +102,29 @@ const PT_LOAD: u32 = 1;
 const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
+
+/// Check that a segment or section of `size` bytes at `addr` fits the guest
+/// memory limit of `mem` and the address space, before anything is mapped:
+/// a corrupt header must give an error, not a huge allocation. `total` sums
+/// the sizes checked so far.
+fn check_extent(what: &str, addr: u64, size: u64, total: &mut u64, mem: &GuestMemory) -> SimResult<()> {
+    let limit = mem.max_bytes();
+    *total = total.saturating_add(size);
+    if size > limit || *total > limit {
+        return Err(SimError::Load(format!(
+            "{what} needs {size} bytes of memory ({} in all), more than the guest memory limit of {} MiB: the \
+             file is corrupt or too large to load",
+            *total,
+            limit >> 20
+        )));
+    }
+    if addr.checked_add(size).is_none() {
+        return Err(SimError::Load(format!(
+            "{what} at 0x{addr:x} ({size} bytes) runs past the end of the address space: the file is corrupt"
+        )));
+    }
+    Ok(())
+}
 
 pub fn is_elf(data: &[u8]) -> bool {
     data.len() > 4 && &data[0..4] == b"\x7fELF"
@@ -164,7 +189,9 @@ struct RawSym {
 fn read_symbols(r: &Reader, secs: &[Section]) -> SimResult<Vec<RawSym>> {
     let mut out = Vec::new();
     for s in secs.iter().filter(|s| s.sh_type == SHT_SYMTAB) {
-        let strtab = &secs[s.link as usize];
+        let strtab = secs
+            .get(s.link as usize)
+            .ok_or_else(|| SimError::Load("ELF symbol table links to a missing string table".into()))?;
         let n = s.size / s.entsize.max(24);
         for i in 0..n as usize {
             let o = s.offset as usize + i * 24;
@@ -206,19 +233,20 @@ pub fn load_elf(data: &[u8], mem: &mut GuestMemory) -> SimResult<LoadedImage> {
 
 fn load_exec(r: &Reader, isa: Isa, pie: bool, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
     let bias: u64 = if pie { 0x1_0000 } else { 0 };
-    let entry = r.u64(0x18)? + bias;
+    let entry = r.u64(0x18)?.wrapping_add(bias);
     let phoff = r.u64(0x20)? as usize;
     let phentsize = r.u16(0x36)?;
     let phnum = r.u16(0x38)?;
     let mut brk = 0u64;
     let mut phdr_addr = 0u64;
     let mut text_ranges = Vec::new();
+    let mut total = 0u64;
     for i in 0..phnum as usize {
-        let o = phoff + i * phentsize as usize;
+        let o = phoff.checked_add(i * phentsize as usize).ok_or_else(|| SimError::Load("truncated ELF".into()))?;
         let p_type = r.u32(o)?;
         let flags = r.u32(o + 4)?;
         let offset = r.u64(o + 8)?;
-        let vaddr = r.u64(o + 16)? + bias;
+        let vaddr = r.u64(o + 16)?.wrapping_add(bias);
         let filesz = r.u64(o + 32)?;
         let memsz = r.u64(o + 40)?;
         if p_type == PT_PHDR {
@@ -232,9 +260,11 @@ fn load_exec(r: &Reader, isa: Isa, pie: bool, mem: &mut GuestMemory) -> SimResul
         if p_type != PT_LOAD {
             continue;
         }
-        let bytes = r.bytes(offset as usize, filesz as usize)?;
+        let bytes =
+            r.bytes(usize::try_from(offset).unwrap_or(usize::MAX), usize::try_from(filesz).unwrap_or(usize::MAX))?;
+        check_extent(&format!("ELF segment {i}"), vaddr, memsz.max(filesz), &mut total, mem)?;
         mem.load_segment(vaddr, bytes, memsz);
-        if phdr_addr == 0 && offset <= phoff as u64 && (phoff as u64) < offset + filesz {
+        if phdr_addr == 0 && offset <= phoff as u64 && (phoff as u64) < offset.saturating_add(filesz) {
             phdr_addr = vaddr + (phoff as u64 - offset);
         }
         if flags & PF_X != 0 {
@@ -256,7 +286,7 @@ fn load_exec(r: &Reader, isa: Isa, pie: bool, mem: &mut GuestMemory) -> SimResul
         phdr_addr,
         phnum,
         phentsize,
-        brk: (brk + 0xfff) & !0xfff,
+        brk: brk.saturating_add(0xfff) & !0xfff,
         symbols,
         text_ranges,
         tohost,
@@ -271,6 +301,7 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
     let mut sec_addr = vec![0u64; secs.len()];
     let mut cursor = BASE;
     let mut text_ranges = Vec::new();
+    let mut total = 0u64;
     // Lay out executable sections first, then data.
     for pass in 0..2 {
         for (i, s) in secs.iter().enumerate() {
@@ -282,19 +313,29 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
                 continue;
             }
             let align = s.align.max(1);
-            cursor = cursor.div_ceil(align) * align;
+            cursor = cursor
+                .div_ceil(align)
+                .checked_mul(align)
+                .ok_or_else(|| SimError::Load(format!("section `{}` has an impossible alignment {align}", s.name)))?;
+            check_extent(&format!("section `{}`", s.name), cursor, s.size, &mut total, mem)?;
             sec_addr[i] = cursor;
             if s.sh_type == SHT_NOBITS {
                 mem.load_segment(cursor, &[], s.size);
             } else {
-                mem.load_segment(cursor, r.bytes(s.offset as usize, s.size as usize)?, s.size);
+                let bytes = r.bytes(
+                    usize::try_from(s.offset).unwrap_or(usize::MAX),
+                    usize::try_from(s.size).unwrap_or(usize::MAX),
+                )?;
+                mem.load_segment(cursor, bytes, s.size);
             }
             if exec {
                 text_ranges.push((cursor, cursor + s.size));
             }
             cursor += s.size;
         }
-        cursor = cursor.div_ceil(0x1000) * 0x1000;
+        cursor = cursor
+            .checked_next_multiple_of(0x1000)
+            .ok_or_else(|| SimError::Load("ELF sections run past the end of the address space".into()))?;
     }
     let sym_addr = |sym: &RawSym| -> SimResult<u64> {
         match sym.shndx {
@@ -327,7 +368,9 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
             let info = r.u64(o + 8)?;
             let addend = r.u64(o + 16)? as i64;
             let sym_idx = (info >> 32) as usize;
-            let sym = &syms[sym_idx];
+            let sym = syms
+                .get(sym_idx)
+                .ok_or_else(|| SimError::Load(format!("ELF relocation refers to missing symbol {sym_idx}")))?;
             let rtype = (info & 0xffff_ffff) as u32;
             let p = sec_addr[target] + off;
             let sv = sym_addr(sym)? as i64;
@@ -380,4 +423,64 @@ fn load_rel_x86(r: &Reader, mem: &mut GuestMemory) -> SimResult<LoadedImage> {
         symbols,
         text_ranges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A RISC-V ELF64 executable with one PT_LOAD segment: `filesz` bytes of
+    /// the file at 0x80 mapped at `vaddr`, `memsz` bytes in memory.
+    fn exec(vaddr: u64, filesz: u64, memsz: u64) -> Vec<u8> {
+        let mut d = vec![0u8; 0x80 + 16];
+        d[0..4].copy_from_slice(b"\x7fELF");
+        d[4] = 2; // 64-bit
+        d[5] = 1; // little-endian
+        d[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        d[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        d[0x18..0x20].copy_from_slice(&vaddr.to_le_bytes());
+        d[0x20..0x28].copy_from_slice(&0x40u64.to_le_bytes()); // phoff
+        d[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        d[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes());
+        let p = 0x40;
+        d[p..p + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        d[p + 4..p + 8].copy_from_slice(&(PF_X | 4).to_le_bytes());
+        d[p + 8..p + 16].copy_from_slice(&0x80u64.to_le_bytes());
+        d[p + 16..p + 24].copy_from_slice(&vaddr.to_le_bytes());
+        d[p + 32..p + 40].copy_from_slice(&filesz.to_le_bytes());
+        d[p + 40..p + 48].copy_from_slice(&memsz.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn a_segment_larger_than_the_memory_limit_is_refused_before_allocating() {
+        // The size of the corrupt segment the fuzzer found (270 TB).
+        let mut mem = GuestMemory::new();
+        let e = load_elf(&exec(0x1000_0000, 16, 0xf600_0000_0838), &mut mem).unwrap_err().to_string();
+        assert!(e.contains("more than the guest memory limit of 8192 MiB"), "{e}");
+        assert_eq!(mem.num_pages(), 0);
+        // A lower limit is honoured too.
+        let mut mem = GuestMemory::new();
+        mem.set_max_pages(256); // 1 MiB
+        let e = load_elf(&exec(0x1000_0000, 16, 2 << 20), &mut mem).unwrap_err().to_string();
+        assert!(e.contains("guest memory limit of 1 MiB"), "{e}");
+    }
+
+    #[test]
+    fn segments_past_the_address_space_or_the_file_are_refused() {
+        let e = load_elf(&exec(u64::MAX - 0xfff, 16, 0x2000), &mut GuestMemory::new()).unwrap_err().to_string();
+        assert!(e.contains("past the end of the address space"), "{e}");
+        let e = load_elf(&exec(0x1000_0000, u64::MAX, u64::MAX), &mut GuestMemory::new()).unwrap_err().to_string();
+        assert!(e.contains("out of file bounds"), "{e}");
+        let e = load_elf(&exec(0x1000_0000, 17, 17), &mut GuestMemory::new()).unwrap_err().to_string();
+        assert!(e.contains("out of file bounds"), "{e}");
+    }
+
+    #[test]
+    fn a_large_zero_filled_segment_loads_without_allocating_it() {
+        let mut mem = GuestMemory::new();
+        let img = load_elf(&exec(0x1000_0000, 16, 4 << 30), &mut mem).unwrap();
+        assert_eq!(mem.num_pages(), 1);
+        assert_eq!(img.brk, 0x1000_0000 + (4 << 30));
+    }
 }
