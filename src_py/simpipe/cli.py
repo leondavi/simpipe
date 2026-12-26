@@ -14,6 +14,7 @@ from .config import Config, _kind_first, _parse_setting, gpu_presets, presets
 from .gpu import Device, Kernel
 from .sim import Simulator, execute, run_trace
 from .stats import table
+from ._pipe import closed_pipe
 from ._text import read_text, write_text
 from .sweep import sweep
 
@@ -65,18 +66,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Flush here, where a reader that has gone can still be handled.
         sys.stdout.flush()
         return code
-    except BrokenPipeError:
-        # `simpipe-py ... | head`: the reader has gone. Point stdout at the
-        # null device so the interpreter's final flush cannot fail again.
-        _quiet_stdout()
-        return 0
     except KeyboardInterrupt:
         _quiet_stdout()
         print("simpipe-py: interrupted", file=sys.stderr)
         return 130
-    except (ValueError, KeyError, RuntimeError, OSError) as e:
+    except OSError as e:
+        if closed_pipe(e, _stdout_fd()):
+            # `simpipe-py ... | head`: the reader has gone. Point stdout at
+            # the null device so the interpreter's final flush cannot fail
+            # again.
+            _quiet_stdout()
+            return 0
         print(f"simpipe-py: {e}", file=sys.stderr)
         return 2
+    except (ValueError, KeyError, RuntimeError) as e:
+        print(f"simpipe-py: {e}", file=sys.stderr)
+        return 2
+
+
+def _stdout_fd() -> Optional[int]:
+    try:
+        return sys.stdout.fileno()
+    except (OSError, ValueError, AttributeError):
+        return None
 
 
 def _quiet_stdout() -> None:

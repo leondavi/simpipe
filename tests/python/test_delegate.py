@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import io
 import json
 import os
@@ -388,6 +389,40 @@ def test_a_closed_protocol_stream_mid_run_exits_cleanly() -> None:
     assert_clean_exit(rc, text)
     assert rc == 130 and "Traceback" not in text
     p.stdin.close()
+
+
+def test_the_windows_closed_pipe_error_on_the_protocol_stream_is_a_broken_pipe(monkeypatch) -> None:
+    # Windows reports a write to a pipe whose reader has gone as EINVAL;
+    # the delegate then ends as for a broken pipe (status 130).
+    from simpipe import _pipe
+    from simpipe.hw import _delegate
+
+    class Gone(io.RawIOBase):
+        def __init__(self, fd: int) -> None:
+            super().__init__()
+            self._fd = fd
+
+        def writable(self) -> bool:
+            return True
+
+        def fileno(self) -> int:
+            return self._fd
+
+        def write(self, b: Any) -> int:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+    r, w = os.pipe()
+    try:
+        monkeypatch.setattr(_pipe, "_WINDOWS", True)
+        with pytest.raises(BrokenPipeError):
+            _delegate._Proto(Gone(w)).emit("progress", cycles=1)
+        monkeypatch.setattr(_pipe, "_WINDOWS", False)
+        with pytest.raises(OSError) as e:
+            _delegate._Proto(Gone(w)).emit("progress", cycles=1)
+        assert not isinstance(e.value, BrokenPipeError)
+    finally:
+        os.close(r)
+        os.close(w)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")

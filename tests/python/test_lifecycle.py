@@ -6,6 +6,7 @@ so a regression fails instead of blocking the suite.
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import subprocess
@@ -23,7 +24,6 @@ import simpipe
 LONG = ".text\n_start:\n  li t0, 0\n  li t1, 2000000000\n1:\n  addi t0, t0, 1\n  blt t0, t1, 1b\n  li a7, 93\n  ecall\n"
 
 POSIX = pytest.mark.skipif(os.name != "posix", reason="sends SIGINT to a child process")
-
 
 def child(script: str, timeout: float = 60) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -121,9 +121,45 @@ def test_cli_to_a_closed_pipe_is_quiet() -> None:
     )
     assert p.stdout is not None
     p.stdout.close()
+    p.stdout = None  # closed: communicate() must not read it (Windows reads with a thread)
     _, err = p.communicate(timeout=60)
     assert p.returncode == 0, err.decode()
     assert b"Error" not in err and b"Exception" not in err, err.decode()
+
+
+def test_the_windows_closed_pipe_error_is_a_broken_pipe(monkeypatch) -> None:
+    # Windows reports a write to a pipe whose reader has gone as EINVAL.
+    from simpipe import _pipe, cli
+
+    einval = OSError(errno.EINVAL, "Invalid argument")
+    r, w = os.pipe()
+    try:
+        with open(os.devnull, "wb") as null:
+            assert _pipe.closed_pipe(BrokenPipeError(errno.EPIPE, "Broken pipe"))
+            assert not _pipe.closed_pipe(ValueError("closed file"), w)
+            monkeypatch.setattr(_pipe, "_WINDOWS", False)
+            assert not _pipe.closed_pipe(einval, w)
+            monkeypatch.setattr(_pipe, "_WINDOWS", True)
+            assert _pipe.closed_pipe(einval, w)
+            # Not a pipe, no descriptor, or the error of a named file.
+            assert not _pipe.closed_pipe(einval, null.fileno())
+            assert not _pipe.closed_pipe(einval)
+            assert not _pipe.closed_pipe(OSError(errno.EINVAL, "not a regular file", "prog.s"), w)
+
+        # The command line: quiet, status 0, when stdout is that pipe.
+        def fail(argv: object) -> int:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        quieted: List[int] = []
+        monkeypatch.setattr(cli, "_main", fail)
+        monkeypatch.setattr(cli, "_quiet_stdout", lambda: quieted.append(1))
+        monkeypatch.setattr(cli, "_stdout_fd", lambda: w)
+        assert cli.main(["presets"]) == 0 and quieted == [1]
+        monkeypatch.setattr(cli, "_stdout_fd", lambda: None)
+        assert cli.main(["presets"]) == 2 and quieted == [1]
+    finally:
+        os.close(r)
+        os.close(w)
 
 
 @POSIX

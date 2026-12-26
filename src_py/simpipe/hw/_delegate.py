@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import errno
 import io
 import json
 import os
@@ -52,6 +53,8 @@ import time
 import traceback
 from array import array
 from typing import Any, BinaryIO, Dict, List, NoReturn, Optional, Union
+
+from .._pipe import closed_pipe
 
 PROTOCOL = 1
 
@@ -76,15 +79,28 @@ class _Proto:
         line = json.dumps(fields, separators=(",", ":"), allow_nan=True, default=str) + "\n"
         data = memoryview(line.encode("utf-8"))
         with self._lock:
-            # An unbuffered stream may write part of a large event (a
-            # signal during the write): write the rest.
-            while data:
-                n = self._stream.write(data)
-                if n is None:  # a non-blocking stream that is full
-                    time.sleep(0.001)
-                    continue
-                data = data[n:]
-            self._stream.flush()
+            try:
+                # An unbuffered stream may write part of a large event (a
+                # signal during the write): write the rest.
+                while data:
+                    n = self._stream.write(data)
+                    if n is None:  # a non-blocking stream that is full
+                        time.sleep(0.001)
+                        continue
+                    data = data[n:]
+                self._stream.flush()
+            except OSError as e:
+                # The client closed the protocol stream (Windows reports it
+                # as EINVAL): a broken pipe on every system.
+                if not isinstance(e, BrokenPipeError) and closed_pipe(e, self._fd()):
+                    raise BrokenPipeError(errno.EPIPE, "the client closed the protocol stream") from e
+                raise
+
+    def _fd(self) -> Optional[int]:
+        try:
+            return self._stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            return None
 
 
 def _write_all(fd: int, data: bytes) -> None:
