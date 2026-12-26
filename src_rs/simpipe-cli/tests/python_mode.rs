@@ -29,6 +29,7 @@ fn text(o: &Output) -> String {
 }
 
 /// An architecture file with one Python unit.
+#[cfg(unix)]
 fn arch_file(dir: &Path) -> PathBuf {
     let p = dir.join("py-arch.toml");
     std::fs::write(

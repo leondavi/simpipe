@@ -256,7 +256,6 @@ fn reinstalling_an_installed_architecture_keeps_its_components() {
         assert!(text.contains("path = \"components/soc1/comp\""), "{text}");
         ok(&simpipe(&home, &["config", "-c", "soc1"]));
     }
-    let before = std::fs::read_to_string(&installed).unwrap();
     // Nothing is left behind next to the components.
     let names: Vec<String> = std::fs::read_dir(home.join("architectures").join("components"))
         .unwrap()
@@ -266,6 +265,7 @@ fn reinstalling_an_installed_architecture_keeps_its_components() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let before = std::fs::read_to_string(&installed).unwrap();
         // A component file that cannot be read fails the copy: the
         // installed version stays as it was.
         let locked = copied.join("pkg").join("locked.py");
