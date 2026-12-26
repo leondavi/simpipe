@@ -25,6 +25,14 @@ LONG = ".text\n_start:\n  li t0, 0\n  li t1, 2000000000\n1:\n  addi t0, t0, 1\n 
 
 POSIX = pytest.mark.skipif(os.name != "posix", reason="sends SIGINT to a child process")
 
+# Ctrl-C from inside a child interpreter. On Windows `os.kill` with SIGINT
+# terminates the process (exit status 2) instead of signalling it, and
+# CTRL_C_EVENT would reach every process of the console: `raise_signal`
+# runs the SIGINT handler as a console Ctrl-C does. On POSIX the signal is
+# sent to the process, so it interrupts the main thread's waits.
+CTRL_C = "signal.raise_signal(signal.SIGINT)" if os.name == "nt" else "os.kill(os.getpid(), signal.SIGINT)"
+
+
 def child(script: str, timeout: float = 60) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-c", textwrap.dedent(script)],
@@ -74,7 +82,7 @@ def test_ctrl_c_stops_a_parallel_sweep_promptly(call: str) -> None:
         import os, signal, sys, threading, time
         import simpipe
         prog = simpipe.Program.asm({LONG!r})
-        threading.Timer(1.0, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        threading.Timer(1.0, lambda: {CTRL_C}).start()
         t0 = time.monotonic()
         try:
             {calls[call]}

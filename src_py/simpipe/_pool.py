@@ -9,8 +9,10 @@ again once the threads are idle.
 
 from __future__ import annotations
 
+import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Set, TypeVar
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -50,13 +52,38 @@ class Runs:
             sim.interrupt()
 
 
+#: Seconds between the calling thread's checks for Ctrl-C while it waits
+#: for a run, on Windows; elsewhere the wait itself is interrupted.
+_POLL = 0.1 if os.name == "nt" else None
+
+
+def _results(futures: List["Future[R]"]) -> List[R]:
+    """The futures' results, in order; the pending ones are cancelled if
+    one fails or the wait is interrupted. On Windows, older Python versions
+    do not interrupt a wait on a lock for Ctrl-C, so the wait is cut into
+    short ones: between them the interpreter raises ``KeyboardInterrupt``."""
+    out: List[R] = []
+    try:
+        for f in futures:
+            while True:
+                try:
+                    out.append(f.result(_POLL))
+                    break
+                except FutureTimeout:
+                    continue
+    finally:
+        for f in futures:
+            f.cancel()
+    return out
+
+
 def pool_map(fn: Callable[[T], R], items: Iterable[T], jobs: int, runs: Runs) -> List[R]:
     """``list(map(fn, items))`` on ``jobs`` threads, in order. An interrupt
     in the calling thread stops every run of ``runs`` and drops the queued
     items before it propagates."""
     ex = ThreadPoolExecutor(max_workers=jobs)
     try:
-        return list(ex.map(fn, items))
+        return _results([ex.submit(fn, x) for x in items])
     except BaseException as e:
         if not isinstance(e, Exception):  # KeyboardInterrupt, SystemExit
             runs.stop()
