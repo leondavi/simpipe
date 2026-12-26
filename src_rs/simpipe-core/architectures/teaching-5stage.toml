@@ -1,0 +1,29 @@
+# The classroom pipeline: a scalar in-order core with small L1 caches, a
+# private L2 and no L3. Hazards, forwarding and branch costs show up
+# clearly in the pipeline view.
+#   simpipe run examples/riscv/dep_chain.s -c teaching-5stage
+preset = "inorder-scalar"
+name = "teaching-5stage"
+
+[arch]
+name = "teaching-5stage"
+description = "Scalar in-order pipeline with small L1 caches and no L3 (the classroom pipeline)"
+kind = "cpu"
+version = "1"
+tags = ["teaching", "in-order"]
+
+[inorder]
+execute_stages = 3
+branch_resolve_stage = 2
+
+[mem.l1i]
+size_kb = 8
+assoc = 2
+
+[mem.l1d]
+size_kb = 8
+assoc = 2
+
+[mem.l2]
+size_kb = 128
+assoc = 8

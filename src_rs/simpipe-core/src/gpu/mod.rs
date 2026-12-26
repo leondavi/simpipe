@@ -49,6 +49,8 @@ mod barrier_tests;
 #[cfg(test)]
 mod compute_tests;
 #[cfg(test)]
+mod custom_tests;
+#[cfg(test)]
 mod exec_model_tests;
 #[cfg(test)]
 mod fuzz_tests;
@@ -67,7 +69,7 @@ mod tests;
 #[cfg(test)]
 mod timing_tests;
 
-pub use asm::{assemble, assemble_all, Kernel};
+pub use asm::{assemble, assemble_all, ArgRef, Kernel, ParamKind};
 pub use config::{
     preset, AtomicUnit, BarrierConfig, ExecModel, GpuConfig, HostLinkConfig, ItsConfig, MatrixConfig, MemoryModel,
     MimdConfig, MimdThreadPolicy, PipeConfig, SchedPolicy, PRESETS,
@@ -79,8 +81,8 @@ pub use snapshot::{
     SgPath, SgSnapshot, SgStall, SgState, SgWait, StateCounts, SyncKind, WgSnapshot,
 };
 pub use stats::{
-    BarrierIdStats, BarrierStats, BarrierWait, LaunchStats, MemSample, SmActivity, StallBreakdown, TimelineSample,
-    UnitMix,
+    BarrierIdStats, BarrierStats, BarrierWait, CustomUnitStats, LaunchStats, MemSample, SmActivity, StallBreakdown,
+    TimelineSample, UnitMix,
 };
 
 use crate::mem::{GuestMemory, MemSystem};
@@ -91,6 +93,8 @@ use std::borrow::Cow;
 pub const GLOBAL_BASE: u64 = 0x1000_0000;
 /// Top of the device global address space.
 pub const GLOBAL_LIMIT: u64 = 0xF000_0000;
+/// Bytes of device global memory (3.5 GiB).
+pub const GLOBAL_BYTES: u64 = GLOBAL_LIMIT - GLOBAL_BASE;
 const ALLOC_ALIGN: u64 = 256;
 /// Unmapped bytes left after every allocation, so that an access just past
 /// the end of a buffer is reported as out of bounds instead of landing in
@@ -113,7 +117,10 @@ impl Kernel {
     /// `.spv` (SPIR-V). Returns the kernel and its SIMT source text.
     pub fn from_file(path: &str, name: Option<&str>) -> SimResult<(Kernel, String)> {
         let lower = path.to_ascii_lowercase();
-        let rd = |p: &str| std::fs::read(p).map_err(|e| SimError::Load(format!("{p}: {e}")));
+        let rd = |p: &str| {
+            crate::hostpath::read_input(p, crate::hostpath::MAX_TEXT_BYTES)
+                .map_err(|e| SimError::Load(format!("{p}: {e}")))
+        };
         let text = if lower.ends_with(".spv") {
             spirv::to_simt(&rd(path)?, name)?
         } else {
@@ -154,11 +161,24 @@ pub struct Gpu {
     warm: Option<(GpuConfig, MemSystem)>,
     /// The configuration a MIMD launch simulates (see `begin_launch`).
     derived: Option<GpuConfig>,
+    /// The provider of the `python:` custom units, and the instances of
+    /// every custom unit (one per CU, kept across launches).
+    units: crate::ext::Units,
+    custom: Option<std::sync::Arc<sm::DeviceUnits>>,
 }
 
 impl Gpu {
     pub fn new(cfg: GpuConfig) -> SimResult<Self> {
+        Self::with_units(cfg, crate::ext::Units::default())
+    }
+
+    /// A device whose custom units (`custom_units`) use `units` for their
+    /// `python:` implementations. Built-in units are instantiated here (one
+    /// per CU); a `python:` unit without a provider fails at the first launch
+    /// of a kernel that uses it.
+    pub fn with_units(cfg: GpuConfig, units: crate::ext::Units) -> SimResult<Self> {
         cfg.validate()?;
+        let custom = sm::DeviceUnits::build(&cfg, &units)?;
         Ok(Gpu {
             cfg,
             mem: GuestMemory::new(),
@@ -167,7 +187,22 @@ impl Gpu {
             last_stats: None,
             warm: None,
             derived: None,
+            units,
+            custom,
         })
+    }
+
+    /// The custom-unit instances for the current configuration (rebuilt
+    /// when `cfg` changed since they were built).
+    pub(crate) fn custom_units(&mut self) -> SimResult<Option<std::sync::Arc<sm::DeviceUnits>>> {
+        let stale = match &self.custom {
+            Some(d) => !d.matches(&self.cfg),
+            None => !self.cfg.custom_units.is_empty(),
+        };
+        if stale {
+            self.custom = sm::DeviceUnits::build(&self.cfg, &self.units)?;
+        }
+        Ok(self.custom.clone())
     }
 
     /// Create a device from a preset name.
@@ -204,10 +239,19 @@ impl Gpu {
         };
         self.alloc_top = top;
         self.allocations.push((addr, bytes));
-        // Explicitly zero (memory may be reused after `free_all`).
-        let zeros = vec![0u8; size as usize];
-        self.mem.write_bytes(addr, &zeros);
+        // Explicitly zero (memory may be reused after `free_all`): the pages
+        // already allocated there are cleared in place; the others read as
+        // zero until written, so nothing as large as the buffer is allocated.
+        self.mem.zero_range(addr, size);
         Ok(addr)
+    }
+
+    /// Address space that [`Gpu::try_alloc`] of `bytes` takes on a fresh
+    /// device: the size rounded up to the alignment, plus the guard (`None`
+    /// when that overflows). Allocations fit while the sum of their
+    /// footprints stays within [`GLOBAL_BYTES`].
+    pub fn alloc_footprint(bytes: u64) -> Option<u64> {
+        bytes.max(1).checked_next_multiple_of(ALLOC_ALIGN)?.checked_add(ALLOC_GUARD)
     }
 
     /// Release every allocation.
@@ -229,9 +273,15 @@ impl Gpu {
         self.mem.read_bytes(addr, out);
     }
 
+    /// Write `v` at `addr` (little-endian), through a small buffer however
+    /// long `v` is.
     pub fn write_u32s(&mut self, addr: u64, v: &[u32]) {
-        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.write(addr, &bytes);
+        let mut bytes = Vec::with_capacity(4 * v.len().min(16 << 10));
+        for (i, chunk) in v.chunks(16 << 10).enumerate() {
+            bytes.clear();
+            bytes.extend(chunk.iter().flat_map(|x| x.to_le_bytes()));
+            self.write(addr + 4 * (i as u64) * (16 << 10), &bytes);
+        }
     }
 
     pub fn write_i32s(&mut self, addr: u64, v: &[i32]) {
@@ -360,6 +410,7 @@ impl Gpu {
                 "Gpu::launch_cooperative, `simpipe gpu --cooperative`, Device.launch(..., cooperative=True)",
             )?;
         }
+        let units = self.custom_units()?;
         let Gpu { cfg, mem, allocations, last_stats, warm, derived, .. } = self;
         let cfg: &'a GpuConfig = cfg;
         // MIMD simulates a derived configuration (see `GpuConfig::effective`);
@@ -369,6 +420,7 @@ impl Gpu {
             Cow::Owned(c) => derived.insert(c),
         };
         let mut eng = sm::Engine::new(eff, k, params, grid, block, mem, allocations)?;
+        eng.set_units(units.as_ref())?;
         eng.set_logical_warp(cfg.warp_size);
         if cooperative {
             eng.set_cooperative()?;

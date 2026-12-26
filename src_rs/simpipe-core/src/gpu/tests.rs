@@ -53,7 +53,7 @@ fn saxpy() {
     g.write_f32s(dx, &x);
     g.write_f32s(dy, &y);
     let a = 2.5f32;
-    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[n, a.to_bits(), dx as u32, dy as u32]).unwrap();
+    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[dx as u32, dy as u32, n, a.to_bits()]).unwrap();
     let out = g.read_f32s(dy, n as usize);
     for i in 0..n as usize {
         assert_eq!(out[i], a.mul_add(x[i], y[i]));
@@ -425,7 +425,7 @@ fn schedulers_and_timeline() {
         let (dx, dy) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
         g.write_f32s(dx, &vec![1.0; n as usize]);
         g.write_f32s(dy, &vec![2.0; n as usize]);
-        let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[n, 3f32.to_bits(), dx as u32, dy as u32]).unwrap();
+        let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[dx as u32, dy as u32, n, 3f32.to_bits()]).unwrap();
         assert!(g.read_f32s(dy, n as usize).iter().all(|&v| v == 5.0));
         assert!(!s.timeline.is_empty());
         let issued: u64 = s.timeline.iter().map(|t| t.issued).sum();
@@ -833,7 +833,7 @@ fn perf_report() {
     g.write_f32s(dx, &vec![1.0; n as usize]);
     g.write_f32s(dy, &vec![2.0; n as usize]);
     let t0 = std::time::Instant::now();
-    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[n, 3f32.to_bits(), dx as u32, dy as u32]).unwrap();
+    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[dx as u32, dy as u32, n, 3f32.to_bits()]).unwrap();
     let dt = t0.elapsed().as_secs_f64();
     println!("{}", s.summary());
     println!("{:?}\n{:?}\n{:?}", s.l1, s.l2, s.dram);
@@ -1768,6 +1768,25 @@ fn exhausting_device_memory_is_an_error() {
 }
 
 #[test]
+fn allocations_are_zeroed_without_a_buffer_of_their_size() {
+    let mut g = gpu("edu-tiny");
+    // The whole device in one allocation: nothing is allocated on the host
+    // until the buffer is written.
+    let whole = GLOBAL_BYTES - 256;
+    assert_eq!(Gpu::alloc_footprint(whole), Some(GLOBAL_BYTES));
+    let a = g.try_alloc(whole).unwrap();
+    assert_eq!(g.mem.num_pages(), 0);
+    assert!(g.try_alloc(1).is_err());
+    // Memory reused after free_all reads zero again.
+    g.write_u32s(a + 8188, &[7, 8, 9]);
+    g.free_all();
+    let b = g.try_alloc(16 << 10).unwrap();
+    assert_eq!(b, a);
+    assert_eq!(g.read_u32s(b + 8188, 3), vec![0; 3]);
+    assert_eq!(Gpu::alloc_footprint(u64::MAX), None);
+}
+
+#[test]
 fn occupancy_rejects_invalid_blocks() {
     let g = gpu("edu-small");
     let k = Gpu::assemble("mov r1, %tid.x\n").unwrap();
@@ -1824,4 +1843,53 @@ fn streaming_kernels_keep_dram_bookkeeping_bounded() {
             "{p}: DRAM bookkeeping grew with the grid: {small} entries at {small_n} elements, {large} at {large_n}"
         );
     }
+}
+
+/// A launch longer than the timeline's bound keeps at most
+/// `MAX_TIMELINE_SAMPLES` samples: adjacent ones merge in pairs, and the
+/// series equals the one a run with the coarser interval records. Nothing
+/// else changes.
+#[test]
+fn long_launches_keep_a_bounded_timeline() {
+    use super::sm::MAX_TIMELINE_SAMPLES;
+    let src = "
+        ld.param r0, [0]
+        mov r2, 0
+    LOOP:
+        setp.ge.u32 p0, r2, r0
+        @p0 bra END
+        add r2, r2, 1
+        bra LOOP
+    END:
+        exit
+    ";
+    let k = Gpu::assemble(src).unwrap();
+    let run = |interval: u64| {
+        let mut cfg = preset("edu-tiny").unwrap();
+        cfg.timeline_interval = interval;
+        let mut g = Gpu::new(cfg).unwrap();
+        g.launch(&k, [1, 1, 1], [32, 1, 1], &[60_000]).unwrap()
+    };
+    let fine = run(1);
+    assert!(fine.cycles > 2 * MAX_TIMELINE_SAMPLES as u64, "the launch outlasts the bound: {}", fine.cycles);
+    assert!(fine.timeline.len() <= MAX_TIMELINE_SAMPLES, "{} samples", fine.timeline.len());
+    assert!(fine.mem_timeline.len() <= MAX_TIMELINE_SAMPLES + 1);
+    // Regular: every sample but the last covers the same interval.
+    let every = fine.timeline[1].cycle - fine.timeline[0].cycle;
+    assert!(every.is_power_of_two() && every >= 2, "{every}");
+    assert!(fine.timeline.windows(2).rev().skip(1).all(|w| w[1].cycle - w[0].cycle == every));
+    // The run with that interval records the same series.
+    let coarse = run(every);
+    assert_eq!(fine.timeline.len(), coarse.timeline.len());
+    for (a, b) in fine.timeline.iter().zip(&coarse.timeline) {
+        assert_eq!((a.cycle, a.sm, a.issued, a.stalls, a.pipe_busy), (b.cycle, b.sm, b.issued, b.stalls, b.pipe_busy));
+        assert_eq!((a.smem_busy, a.mem_requests), (b.smem_busy, b.mem_requests));
+        assert!((a.active_warps - b.active_warps).abs() < 1e-9 && (a.barrier_warps - b.barrier_warps).abs() < 1e-9);
+    }
+    assert_eq!(fine.mem_timeline, coarse.mem_timeline);
+    // The rest of the statistics do not depend on the timeline.
+    let none = run(0);
+    assert_eq!((fine.cycles, fine.warp_insts, fine.stalls), (none.cycles, none.warp_insts, none.stalls));
+    let issued: u64 = fine.timeline.iter().map(|t| t.issued).sum();
+    assert_eq!(issued, fine.warp_insts);
 }

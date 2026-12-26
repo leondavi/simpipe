@@ -459,7 +459,8 @@ pub fn parse_run(text: &str, label: &str, origin: &str) -> Result<Run, String> {
 }
 
 pub fn load_run(path: &Path, label: &str) -> Result<Run, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = simpipe_core::hostpath::read_input_string(path, simpipe_core::hostpath::MAX_TEXT_BYTES)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     parse_run(&text, label, &path.display().to_string()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -522,7 +523,9 @@ pub fn build_config(base: &Base, overrides: &str, current: &SimConfig, max_insts
         Base::Preset(p) => config::preset(p).ok_or_else(|| format!("unknown preset `{p}`"))?,
         Base::File(f) => SimConfig::from_file(f).map_err(|e| e.to_string())?,
     };
-    for (k, v) in parse_overrides(overrides)? {
+    let mut pairs = parse_overrides(overrides)?;
+    simpipe_core::mem::prefetch::kind_first(&mut pairs, |kv| kv.0.as_str());
+    for (k, v) in pairs {
         cfg.set(&k, &v).map_err(|e| format!("{k}={v}: {e}"))?;
     }
     cfg.sim.pipeview_capacity = 0;
@@ -819,6 +822,7 @@ mod tests {
             prog: simpipe_core::sim::Program::RiscvAsm(LOOP.into()),
             name: "loop.s".into(),
             args: vec![],
+            io: Default::default(),
         };
         let cur = config::preset("ooo-medium").unwrap();
         let ca = build_config(&Base::Current, "", &cur, 0).unwrap();

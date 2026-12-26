@@ -1202,6 +1202,9 @@ struct Tr<'m> {
     pending_phis: Vec<PendingPhi>,
     line: Option<u32>,
     params_desc: Vec<String>,
+    /// The kind of every kernel parameter, for `.params`: a `__global`
+    /// pointer is a buffer, anything else a scalar.
+    param_kinds: Vec<&'static str>,
     /// Classes of the 64-bit integer values (see `K`).
     k64: HashMap<u32, K>,
     /// High halves (per component) of the 64-bit values of class `K::W`.
@@ -1695,6 +1698,7 @@ impl<'m> Tr<'m> {
                 _ => return Err(err(format!("kernel argument {k}: unsupported type (vectors/structs by value)"))),
             };
             self.params_desc.push(desc);
+            self.param_kinds.push(if matches!(ty, Type::Pointer(..)) { "buffer" } else { "scalar" });
             if !used {
                 continue;
             }
@@ -5885,6 +5889,12 @@ impl<'m> Tr<'m> {
             let _ = writeln!(out, "//   {p}");
         }
         let _ = writeln!(out, ".kernel {name}");
+        // The parameters' kinds, so that buffers and scalars given apart
+        // (`simpipe gpu --buffer ... --scalar ...`, the app) bind to them in
+        // any order (see `Kernel::bind`).
+        if !self.param_kinds.is_empty() {
+            let _ = writeln!(out, ".params {}", self.param_kinds.join(", "));
+        }
         if self.shared_size > 0 {
             let _ = writeln!(out, ".shared {}", self.shared_size);
         }
@@ -5940,6 +5950,7 @@ fn translate(m: &Module, f: &Func, kname: &str) -> SimResult<String> {
             pending_phis: vec![],
             line: None,
             params_desc: vec![],
+            param_kinds: vec![],
             k64: HashMap::new(),
             hi64: HashMap::new(),
             rng: HashMap::new(),

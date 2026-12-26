@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "simpipe"
-version = "0.1.6"
+version = "0.1.7"
 description = "Fast, flexible and accurate CPU/GPU micro-architecture simulator with a Rust engine"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -28,6 +28,11 @@ classifiers = [
 
 [project.optional-dependencies]
 analysis = ["pandas", "matplotlib", "numpy"]
+# Python hardware components (simpipe.hw). While the wheels are not on PyPI,
+# install them from the release assets:
+#   pip install "simpipe[components]==X.Y.Z" -f https://github.com/leondavi/simpipe/releases/expanded_assets/vX.Y.Z
+components = ["numpy>=1.22"]
+torch = ["numpy>=1.22", "torch>=2.1"]
 test = ["pytest"]
 
 [project.scripts]

@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import itertools
 import os
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from .config import Config
+from ._pool import Runs, pool_map
+from ._text import read_bytes
+from .config import Config, _kind_first
 from .sim import ProgramLike, Simulator
 from .stats import Stats
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .arch._base import Arch
 
 Metric = Union[str, Callable[[Stats], Any]]
 
@@ -51,7 +55,7 @@ def _metric(stats: Stats, m: Metric) -> Any:
 
 def sweep(
     program: ProgramLike,
-    config: Union[Config, str, Dict[str, Any], None],
+    config: Union[Config, str, Dict[str, Any], "Arch", None],
     params: Union[Mapping[str, Sequence[Any]], Iterable[Mapping[str, Any]]],
     metrics: Optional[Mapping[str, Metric]] = None,
     jobs: Optional[int] = None,
@@ -73,22 +77,93 @@ def sweep(
     every run, as in :func:`simpipe.run`. With ``out_dir``, the files each
     run created or changed are written under ``out_dir/<i>``, ``i`` being the
     point's index in the returned list.
+
+    ``config`` may also be a :mod:`simpipe.arch` architecture; its points
+    then use the architecture's field paths (``"core.rob_size"``) with the
+    fields' units (``"1MiB"``), as :meth:`simpipe.arch.CpuArch.sweep`.
     """
     points = grid(params) if isinstance(params, Mapping) else [dict(p) for p in params]
+    return _run_points(program, points, _config_maker(config), metrics, jobs, keep_stats, args, on_result,
+                       stdin, env, files, out_dir)
+
+
+def _config_maker(
+    config: Any, sim: Optional[Mapping[str, Any]] = None, overrides: Optional[Mapping[str, Any]] = None
+) -> Callable[[Dict[str, Any]], Config]:
+    """A function from a sweep point to the point's configuration
+    (``overrides``: config paths set on every point of an architecture)."""
+    if hasattr(config, "_full_tree") and hasattr(config, "evolve"):
+        arch = config
+
+        def from_arch(point: Dict[str, Any]) -> Config:
+            return arch_point(arch, point, sim, overrides)
+
+        return from_arch
     base = config if isinstance(config, Config) else Config.preset(config) if isinstance(config, str) else Config.from_dict(config or {})
+
+    def from_config(point: Dict[str, Any]) -> Config:
+        return base.copy().update(point)
+
+    return from_config
+
+
+def arch_point(
+    arch: Any,
+    point: Mapping[str, Any],
+    sim: Optional[Mapping[str, Any]] = None,
+    overrides: Optional[Mapping[str, Any]] = None,
+) -> Config:
+    """The configuration of sweep ``point`` on architecture ``arch``: keys
+    that start with a field of the architecture change it through
+    ``evolve`` (``"core.rob_size"``); other keys are config paths set on the
+    resulting configuration (``"sim.profile"``), after the ``overrides``
+    common to every point (``{"sim__multithreaded": True}``)."""
+    fields = set(getattr(arch, "__dataclass_fields__", {}))
+    changes = {k.replace(".", "__"): v for k, v in point.items() if k.split(".")[0] in fields}
+    a = arch.evolve(**changes) if changes else arch
+    cfg: Config = a.to_config()
+    for k, v in (sim or {}).items():
+        if v is not None:
+            cfg.set(f"sim.{k}", v)
+    # The common overrides and the point's config paths apply together, a
+    # prefetcher's kind first (as `simpipe sweep -s ... --param ...`).
+    sets = [(k.replace("__", "."), v) for k, v in (overrides or {}).items()]
+    sets += [(k, v) for k, v in point.items() if k.split(".")[0] not in fields]
+    for k, v in _kind_first(sets):
+        cfg.set(k, v)
+    return cfg
+
+
+def _run_points(
+    program: ProgramLike,
+    points: List[Dict[str, Any]],
+    make_config: Callable[[Dict[str, Any]], Config],
+    metrics: Optional[Mapping[str, Metric]],
+    jobs: Optional[int],
+    keep_stats: bool,
+    args: Sequence[str],
+    on_result: Optional[Callable[[Dict[str, Any]], None]],
+    stdin: Union[bytes, str, None],
+    env: Union[Dict[str, str], Sequence[str], None],
+    files: Optional[Dict[str, Union[bytes, str, Path]]],
+    out_dir: Union[str, Path, None],
+    sim_kw: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
     metrics = dict(metrics or DEFAULT_METRICS)
     jobs = jobs or min(len(points), os.cpu_count() or 4) or 1
     # Host files are read once, not once per point.
     if files is not None:
-        files = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else Path(v).read_bytes() for g, v in files.items()}
+        files = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else read_bytes(v) for g, v in files.items()}
+    extra = dict(sim_kw or {})
+    runs = Runs()
 
     def one(indexed: Tuple[int, Dict[str, Any]]) -> Dict[str, Any]:
         i, point = indexed
         row: Dict[str, Any] = dict(point)
         try:
-            cfg = base.copy().update(point)
-            sim = Simulator(program, cfg, args, stdin=stdin, env=env, files=files)
-            st = sim.run()
+            cfg = make_config(point)
+            sim = Simulator(program, cfg, args, stdin=stdin, env=env, files=files, **extra)
+            st = runs.run(sim)
             if out_dir is not None:
                 sim.write_files(Path(out_dir) / str(i))
             for name, m in metrics.items():
@@ -104,17 +179,20 @@ def sweep(
 
     if jobs <= 1:
         return [one(p) for p in enumerate(points)]
-    with ThreadPoolExecutor(max_workers=jobs) as ex:
-        return list(ex.map(one, enumerate(points)))
+    return pool_map(one, enumerate(points), jobs, runs)
 
 
-def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str]], jobs: Optional[int] = None, **kw: Any) -> List[Dict[str, Any]]:
-    """Run the same program on several named configurations."""
+def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str, "Arch"]], jobs: Optional[int] = None, **kw: Any) -> List[Dict[str, Any]]:
+    """Run the same program on several named configurations (a
+    :class:`Config`, a preset name, a partial dict or a :mod:`simpipe.arch`
+    architecture each)."""
     names = list(configs)
+    runs = Runs()
 
     def one(name: str) -> Dict[str, Any]:
-        st = Simulator(program, configs[name], **kw).run()
+        c = configs[name]
+        # An architecture as is: its in-memory component classes come along.
+        st = runs.run(Simulator(program, c, **kw))
         return {"config": name, **{k: _metric(st, m) for k, m in DEFAULT_METRICS.items()}, "stats": st}
 
-    with ThreadPoolExecutor(max_workers=jobs or max(len(names), 1)) as ex:
-        return list(ex.map(one, names))
+    return pool_map(one, names, jobs or max(len(names), 1), runs)

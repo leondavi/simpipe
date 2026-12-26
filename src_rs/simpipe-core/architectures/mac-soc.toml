@@ -1,0 +1,20 @@
+# A dual-issue in-order core with a 4x4 int8 multiply-accumulate array
+# reached by the custom-0 instructions of slot 0 (cx.0.*), implemented in
+# Rust: no Python needed.
+#   simpipe run PROGRAM -c mac-soc
+preset = "inorder-dual"
+name = "mac-soc"
+
+[arch]
+name = "mac-soc"
+description = "Dual-issue in-order core with a 4x4 int8 MAC array (built-in unit, slot 0)"
+kind = "cpu"
+version = "1"
+tags = ["accelerator", "teaching"]
+
+[[custom.units]]
+name = "mac"
+slot = 0
+impl = "builtin:mac_array"
+latency = 4
+params = { m = 4, n = 4, k = 16, dtype = "i8" }

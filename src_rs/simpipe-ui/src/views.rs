@@ -604,12 +604,23 @@ impl App {
                             let p = ui.painter();
                             p.rect_filled(rect, CornerRadius::same(6), if resp.hovered() { theme::HOVER } else { theme::CARD });
                             let loc = self.symbols.range(..=*pc).next_back().map(|(a, s)| format!("{s}+{:#x}", pc - a)).unwrap_or_default();
-                            p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - 64.0, rect.bottom())).intersect(p.clip_rect()))
-                                .text(rect.left_top() + vec2(8.0, 5.0), Align2::LEFT_TOP, dis, FontId::monospace(12.5), theme::TEXT);
+                            // The texts stop short of the share and its bar on the
+                            // right, ending in an ellipsis when they are longer.
+                            let line = |text: String, font: FontId, color, room: f32| {
+                                let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: (rect.width() - 8.0 - room).max(20.0),
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('\u{2026}'),
+                                };
+                                p.layout_job(job)
+                            };
+                            let g = line(dis.to_string(), FontId::monospace(12.5), theme::TEXT, 64.0);
+                            p.galley(rect.left_top() + vec2(8.0, 5.0), g, theme::TEXT);
                             let more = detail.get(pc).map(String::as_str).unwrap_or("");
-                            // The texts stop short of the share and its bar on the right.
-                            let left_of = |w: f32| p.with_clip_rect(Rect::from_min_max(rect.min, pos2(rect.right() - w, rect.bottom())).intersect(p.clip_rect()));
-                            left_of(118.0).text(rect.left_bottom() + vec2(8.0, -5.0), Align2::LEFT_BOTTOM, format!("{pc:#x}  {loc}{more}"), FontId::proportional(11.0), theme::TEXT_3);
+                            let g = line(format!("{pc:#x}  {loc}{more}"), FontId::proportional(11.0), theme::TEXT_3, 118.0);
+                            p.galley(pos2(rect.left() + 8.0, rect.bottom() - 5.0 - g.size().y), g, theme::TEXT_3);
                             p.text(rect.right_top() + vec2(-8.0, 5.0), Align2::RIGHT_TOP, format!("{:.1}%", frac * 100.0), FontId::monospace(12.0), theme::WARN);
                             let bar = Rect::from_min_size(pos2(rect.right() - 108.0, rect.bottom() - 11.0), vec2(100.0, 4.0));
                             p.rect_filled(bar, CornerRadius::same(2), theme::BG);
@@ -767,52 +778,59 @@ impl App {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 section(ui, "Caches");
-                egui::Grid::new("caches").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
-                    for h in [
-                        "Cache",
-                        "Accesses",
-                        "Hits",
-                        "Misses",
-                        "Miss rate",
-                        "MPKI",
-                        "MSHR merges",
-                        "MSHR stall",
-                        "Port stall",
-                        "Writebacks",
-                        "Prefetches",
-                        "Useful",
-                    ] {
-                        ui.label(theme::caption(h));
-                    }
-                    ui.end_row();
-                    for c in &st.caches {
-                        let s = &c.stats;
-                        ui.label(RichText::new(c.name.to_uppercase()).family(theme::semibold()).color(theme::TEXT));
-                        for v in [s.accesses, s.hits, s.misses] {
-                            ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
-                        }
-                        let mc = if c.miss_rate > 0.2 {
-                            theme::ERROR
-                        } else if c.miss_rate > 0.05 {
-                            theme::WARN
-                        } else {
-                            theme::SUCCESS
-                        };
-                        ui.label(RichText::new(format!("{:.2}%", c.miss_rate * 100.0)).monospace().color(mc));
-                        ui.label(RichText::new(format!("{:.2}", c.mpki)).monospace().color(theme::TEXT_2));
-                        for v in [
-                            s.mshr_merges,
-                            s.mshr_stall_cycles,
-                            s.port_stall_cycles,
-                            s.writebacks,
-                            s.prefetches,
-                            s.useful_prefetches,
-                        ] {
-                            ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
-                        }
-                        ui.end_row();
-                    }
-                });
+                // Twelve columns: on a narrow window the table scrolls sideways.
+                let out =
+                    egui::ScrollArea::horizontal().id_salt("caches_table").auto_shrink([false, true]).show(ui, |ui| {
+                        egui::Grid::new("caches").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
+                            for h in [
+                                "Cache",
+                                "Accesses",
+                                "Hits",
+                                "Misses",
+                                "Miss rate",
+                                "MPKI",
+                                "MSHR merges",
+                                "MSHR stall",
+                                "Port stall",
+                                "Writebacks",
+                                "Prefetches",
+                                "Useful",
+                            ] {
+                                ui.label(theme::caption(h));
+                            }
+                            ui.end_row();
+                            for c in &st.caches {
+                                let s = &c.stats;
+                                ui.label(
+                                    RichText::new(c.name.to_uppercase()).family(theme::semibold()).color(theme::TEXT),
+                                );
+                                for v in [s.accesses, s.hits, s.misses] {
+                                    ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
+                                }
+                                let mc = if c.miss_rate > 0.2 {
+                                    theme::ERROR
+                                } else if c.miss_rate > 0.05 {
+                                    theme::WARN
+                                } else {
+                                    theme::SUCCESS
+                                };
+                                ui.label(RichText::new(format!("{:.2}%", c.miss_rate * 100.0)).monospace().color(mc));
+                                ui.label(RichText::new(format!("{:.2}", c.mpki)).monospace().color(theme::TEXT_2));
+                                for v in [
+                                    s.mshr_merges,
+                                    s.mshr_stall_cycles,
+                                    s.port_stall_cycles,
+                                    s.writebacks,
+                                    s.prefetches,
+                                    s.useful_prefetches,
+                                ] {
+                                    ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                widgets::note_hscroll(ui.ctx(), out.inner_rect);
             });
             ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
@@ -886,7 +904,7 @@ impl App {
                     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
                     // Rows touch, and the scroll height counts them that way.
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    egui::ScrollArea::both()
+                    let out = egui::ScrollArea::both()
                         .id_salt("stdout")
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
@@ -895,6 +913,7 @@ impl App {
                                 ui.add(egui::Label::new(RichText::new(*l).monospace().color(theme::TEXT)).extend());
                             }
                         });
+                    widgets::note_hscroll(ui.ctx(), out.inner_rect);
                 });
             });
             ui.vertical(|ui| {
@@ -1083,7 +1102,7 @@ impl App {
                     if !self.sweep.results.is_empty()
                         && widgets::button(ui, Some(Icon::Export), "Export CSV", Kind::Secondary).clicked()
                     {
-                        if let Some(p) = rfd::FileDialog::new().set_file_name("sweep.csv").save_file() {
+                        if let Some(p) = crate::dialogs::FileDialog::new().set_file_name("sweep.csv").save_file() {
                             if let Err(e) = std::fs::write(&p, self.sweep.csv()) {
                                 self.log(Level::Error, e.to_string());
                             }
@@ -1490,7 +1509,8 @@ fn hierarchy(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats, cfg_of: &dyn
     };
     if lay.width > avail + 1.0 {
         ui.label(theme::hint("Scroll sideways to see every core."));
-        egui::ScrollArea::horizontal().id_salt("mem_hierarchy").auto_shrink([false, true]).show(ui, draw);
+        let out = egui::ScrollArea::horizontal().id_salt("mem_hierarchy").auto_shrink([false, true]).show(ui, draw);
+        widgets::note_hscroll(ui.ctx(), out.inner_rect);
     } else {
         draw(ui);
     }

@@ -252,32 +252,42 @@ The Architecture tab draws the simulated machine as a die seen from above: every
 |---|---|
 | Fetch | cycles in which fetch delivered micro-ops / cycles |
 | Decoder, rename and issue lanes | cycles in which at least that many micro-ops passed / cycles (lane 1 is busiest) |
-| ROB, scheduler, load and store queues, store buffer, fetch buffer | mean occupancy / capacity |
+| ROB, scheduler, load and store queues, store buffer, fetch buffer | mean occupancy / capacity (the fetch buffer counts the micro-ops past the front-end latches, as its capacity check does) |
 | Physical register files (integer, FP, and vector when the core has a vector unit) | mean renamed registers in use / registers left for renaming (the physical registers less the ISA's architectural ones: RISC-V 31 integer, 32 FP and 32 vector; x86-64 17 integer with RFLAGS and 16 XMM) |
 | Issue ports (one column per functional unit) | busy cycles / cycles |
 | Commit | committed micro-ops / (cycles x commit width) |
 | Direction predictor, BTB, return stack | predictions / (cycles x fetch blocks per cycle) |
-| In-order hardware threads | the thread's issued micro-ops / (cycles x issue width): the threads' figures add up to the issue slots used |
-| SMT thread chips (T0, T1, ... between Fetch and the fetch buffer of an out-of-order core with `ooo.threads` > 1) | the thread's share of the issue slots; the fetch unit names its policy, and the fetch buffer and register files are measured against their SMT capacities |
+| In-order hardware threads | the thread's issued micro-ops / (cycles x issue width): the threads' figures add up to the write-back block; more than 64 threads show as 63 chips and a "+N" mark |
+| SMT thread chips (T0, T1, ... between Fetch and the fetch buffer of an out-of-order core with `ooo.threads` > 1) | the thread's committed micro-ops / (cycles x commit width): the threads add up to Commit; the fetch unit names its policy, and the fetch buffer and register files are measured against their SMT capacities |
+| Core tiles (chip view) | IPC / commit width (issue width for an in-order core), as the gauge of the Cores tab |
 | In-order execute stages | issued micro-ops / (cycles x issue width): every micro-op passes each stage in turn, so the stages read alike |
 | Caches | accesses / (cycles x ports); a sliced L3 counts all its slices (ports x slices) |
-| L3 slices (chip view) | the slice's accesses / (cycles x its ports) |
-| Interconnect (ring, mesh or crossbar, chip view) | flits / (cycles x links): a link carries one flit per cycle |
+| L3 slices (chip view) | the slice's accesses / (cycles x its ports); its MSHR bar uses the slice's own share of `mem.l3.mshrs` (the first slices take the remainder) |
+| Interconnect (crossbar bands, the ring's middle block) | flits / (cycles x links that exist): a link carries one flit per cycle; a mesh's edge routers have no outward links |
+| Interconnect links and routers (ring and mesh, chip view) | a link: its flits / cycles; a router: the flits of its outgoing links / (cycles x links) |
+| Coherence directory (multithreaded runs on several cores) | directory requests / (cycles x L3 slice ports); its card gives the invalidations, cache-to-cache transfers and true and false sharing |
+| Perfect memory (`mem.perfect`) | loads and stores / (cycles x L1D ports) |
 | Memory controller | DRAM data-bus busy cycles / (cycles x channels); a controller of the chip view is one channel: its busy cycles / cycles |
 
-A thin bar along the bottom of a cache shows its MSHR occupancy (blue); on the branch predictor it shows the mispredict rate (red, full at 20%). Hover any block for its exact numbers, or click it to pin a card: its large figure is the exact value the colour stands for (the utilization, or in Power mode the power relative to the hottest block), with a sparkline of its recent history. Wires carry moving light pulses whose speed and density follow the traffic on that link: fetched micro-ops, the issue bus, loads and stores, and the requests one cache level sends to the next (misses that fetch a line, prefetches and write-backs) over the next level's ports, or, into DRAM, the lines they move over the DRAM's bandwidth.
+A thin bar along the bottom of a block adds a second figure, keyed in the legend: on a cache its MSHR occupancy (blue); on the direction predictor its mispredict rate (red, full at 20%); on the BTB its decode redirects, the BTB misses of taken branches that cost a fetch redirect (amber, full at 20% of the branches; a miss on a not-taken branch costs nothing, and a mispredicted branch counts at the direction predictor); on the interconnect and the GPU crossbar the waiting for busy links (violet). The figure printed on a block is its reading over the window; the colour eases towards it. Hover any block for its exact numbers, or click it to pin a card: its large figure is the exact value the colour stands for (the utilization, or in Power mode the power relative to the hottest block), with a sparkline of its recent history. Wires carry moving light pulses whose speed and density follow the traffic on that link: fetched micro-ops, the issue bus, loads and stores, and the requests one cache level sends to the next (misses that fetch a line, prefetches and write-backs) over the next level's ports, or, into DRAM, the lines they move over the DRAM's bandwidth.
 
-**Busy time booked ahead.** The memory system books a DRAM transfer when it schedules it, which can be ahead of the simulated time (writes drained after a GPU kernel ends, for example). The DRAM blocks count only the busy cycles that have elapsed at each snapshot. Functional units, the in-order store buffer and the GPU's local memory book their whole occupancy when an operation issues; what that moves between windows is at most one operation's latency per unit, which a window of millions of cycles does not show, and a reading never exceeds 100%.
+**Busy time booked ahead.** The memory system books a DRAM transfer when it schedules it, which can be ahead of the simulated time (writes drained after a GPU kernel ends, for example). Functional units and the in-order store buffer book their whole occupancy when an operation issues. The statistics report the part booked after the snapshot's cycle (`channel_busy_ahead`, `fu_unit_ahead`, `store_buffer_ahead`), and the view counts only the busy cycles that have elapsed. The GPU's local memory books its occupancy the same way; what that moves between windows is at most one access's latency per bank, and a reading never exceeds 100%.
 
-**Live or whole run.** *Live* shows what the simulation did during the last 0.3 seconds of wall-clock time (between the newest statistics snapshot and one taken 0.3 s earlier), so you see program phases come and go: a memory-bound phase lights up the caches and the memory controller while the core cools, a compute phase heats the issue ports. Just after a start, when there is less history than that, it covers the run since the first snapshot. How many simulated cycles 0.3 s holds depends on the host's speed, so Live screenshots differ from machine to machine; *Whole run* (`,whole` in screenshot mode) is reproducible. *Whole run* shows averages since the start. When the run is paused or finished, the picture holds still.
+**Live or whole run.** *Live* shows what the simulation did during the last 0.3 seconds of wall-clock time (between the newest statistics snapshot and one taken 0.3 s earlier), so you see program phases come and go: a memory-bound phase lights up the caches and the memory controller while the core cools, a compute phase heats the issue ports. The history is kept whatever tab is open, so the live window is ready when you open the tab; a load, a reset, an applied configuration or a new GPU launch starts it again. Just after a start, when there is less history than that, it covers the run since its start. How many simulated cycles 0.3 s holds depends on the host's speed, so Live screenshots differ from machine to machine; *Whole run* (`,whole` in screenshot mode) is reproducible. *Whole run* shows averages since the start. When the run is paused or finished, the picture holds still.
 
 **Power.** The **Utilization / Power** switch recolours the blocks by power instead: each block's share of the energy spent in the window (live or whole run), from the [first-order energy model](energy.html), with the same palette. The block with the most power is drawn hottest and the others in proportion; the hover card gives a block's average power in milliwatts and its share of the total, and the corner shows the chip's average power. Every energy component is counted exactly once: a structure drawn as several blocks (decoder lanes, issue ports, the two crossbar halves) shares its energy among them, the energy of a sliced L2 or L3 is the slices' own (the GPU's L2 is split by the slices' accesses), and the DRAM's is split among the channels by their busy cycles. Components without a block of their own, the clock above all, are shared among the blocks of their core (or CU, or the memory side) in proportion to the blocks' own energy, so the blocks of a view add up to the energy of what it shows. A core tile drawn around a miniature carries no power of its own (its blocks do; its hover card gives the core's total), and the in-order execute stages and the interconnect, which the energy model does not price, stay cool.
 
-**Several cores.** With more than one core, the **Chip** view shows every core as a tile with a miniature of its floorplan, around the shared L3 and the memory controllers (one per DRAM channel); click a tile (or pick **Core**) to open that core. When the L3 is sliced (`mem.noc`), the chip view draws each slice, between two bands of the ring, mesh or crossbar that links them to the cores. When the memory controllers sit on a ring or mesh (`mem.noc.mc_placement`), each is drawn at the die edge next to the core tile of its router, wired to that tile where its traffic enters the network; on a crossbar they stay at the sides, wired to the network bands. With many cores the tiles become too small for a miniature and are drawn as one block each, coloured by the core's issue-slot use, with the core's L2 as a strip. Double-click the background to return to the chip.
+**Which configuration is drawn.** The view draws the configuration the statistics come from: the one sent with the last load or **Apply & reset**, or the launched one in GPU mode. Editing a parameter does not change the picture until it is applied (or launched); meanwhile a note next to the window figure says the editor holds changes. Before any run, the view follows the editor.
 
-**GPU.** In GPU mode the **Device** view shows the compute units (CUs) in clusters on both sides of the L2, with the memory controllers (one per DRAM channel) along the top and bottom edges. A CU tile's colour is its issue-slot use; the strip along its bottom shows its ALU, SFU and LD/ST pipelines, and its matrix units when the configuration has any. Click a tile (or pick **CU**) to open one compute unit: its Sub-Group (SG) schedulers, register file, ALU, SFU and LD/ST pipelines (one column per unit, with its SIMD lanes), matrix units, local memory banks, L1 data cache and barrier unit. Under MIMD the schedulers become an array of scalar cores and every SIMD lane a scalar unit. The wire from the LD/ST pipelines to the L1 carries every global memory sector request; the wire from the L1 to the crossbar port, and the cluster links, carry only what goes on to the L2 (L1 misses, stores and atomics). Both are measured against what the LD/ST units can send (one 128-byte segment per unit per cycle), or, with a bandwidth-limited crossbar (`xbar.port_bytes`), as bytes through the CUs' ports over the port bandwidth.
+**Several cores.** With more than one core, the **Chip** view shows every core as a tile with a miniature of its floorplan, around the shared L3 and the memory controllers (one per DRAM channel); click a tile (or pick **Core**) to open that core. With no interconnect model or a crossbar (`mem.noc`), the L3 slices form a bar between the two rows of cores, between two bands of the crossbar, with the memory controllers at the sides. A **ring** or **mesh** is drawn as the simulator places it: a mesh's routers on its grid (`mem.noc.mesh_columns` x rows, empty routers included), a ring's stops in order around a loop, each tile holding its core and the L3 slice on its router. Every link is a wire of its own, one per direction, coloured by its traffic (flits per cycle); its hover card names it as the reports do (`(1,2)E`, `4>5`), and the three busiest links have a halo. The memory controllers on the network (`mem.noc.mc_placement`) sit next to their routers; without a placement they sit behind the slices, as a row with no network wires. In a multithreaded run the coherence directory is drawn beside the L3 (a part beside each slice of a ring or mesh). With perfect memory (`mem.perfect`) one block stands for the whole memory, with no caches or miss wires. With many cores the tiles become too small for a miniature and are drawn as one block each, coloured by the core's IPC over its width, with the core's L2 as a strip. Double-click the background to return to the chip.
+
+**GPU.** In GPU mode the **Device** view shows the compute units (CUs) in clusters on both sides of the L2 (a single CU sits beside it, the pair centred), with the memory controllers (one per DRAM channel) along the top and bottom edges. A sliced L2 or a bandwidth-limited crossbar draws the crossbar between the CUs and the L2: its figure is the busier of its CU ports and its L2-slice ports, and its bar the contention, contention cycles / (cycles x CUs). A CU tile's colour is its issue-slot use, and a hatched tile has no resident WG in the window; the strip along its bottom shows its ALU, SFU and LD/ST pipelines, and its matrix units when the configuration has any. Click a tile (or pick **CU**) to open one compute unit: its Sub-Group (SG) schedulers (each with its share of the SG slots; more than 32 show as 31 and a "+N" mark), its SG slots with the SG width, register file, ALU, SFU and LD/ST pipelines (one column per unit, with its SIMD lanes), matrix units, local memory banks, L1 data cache and barrier unit. Under MIMD the schedulers become an array of scalar cores and every SIMD lane a scalar unit. The wire from the LD/ST pipelines to the L1 carries every global memory sector request; the wire from the L1 to the crossbar port, and the cluster links, carry only what goes on to the L2 (L1 misses, stores and atomics). Both are measured against what the LD/ST units can send (one 128-byte segment per unit per cycle), or, with a bandwidth-limited crossbar (`xbar.port_bytes`), as bytes through the CUs' ports over the port bandwidth.
 
 <figure class="shot"><a href="../assets/screenshots/18-gpu-architecture.png"><img src="../assets/screenshots/18-gpu-architecture.png" width="1600" height="900" loading="lazy" alt="Architecture tab in GPU mode: compute-unit tiles around a central L2, memory controllers along the edges"></a><figcaption>A GPU device: compute units around the L2, memory controllers along the edges.</figcaption></figure>
+
+**Custom units.** Custom units from the configuration (`custom.units`, GPU `custom_units`) appear next to the issue ports, or next to the matrix units of a CU, with their name, slot and latency. An amber accent and an "RS" badge mark a built-in Rust unit, a rose accent and "PY" a Python component. Their colour is the busy ratio of the unit, and the hover card shows calls and busy cycles, plus the mean call time of a Python component.
+
+**Export figure.** The button in the tab's toolbar saves an [architecture figure](architecture-figures.html) of the current machine as SVG: the same drawing as `simpipe arch figure`, in the light theme, ready for papers and slides.
 
 ## Code and hot spots
 
@@ -331,7 +341,7 @@ On the right, **Over time** overlays the two runs' IPC, L1D miss rate, branch MP
 |---|---|---|
 | The run's statistics | **More &gt; Export statistics (JSON)**, or <kbd>Ctrl/Cmd</kbd>+<kbd>E</kbd> | The JSON of `simpipe run --json` (in GPU mode, of `simpipe gpu --json`). The Compare tab loads it back. Exporting before the run ends saves the statistics so far |
 | A plot | The export button at the top right of a plot (Dashboard, Sweep, Compare): **Save as PNG image** or **Save as SVG figure** | PNG: the plot as on screen. SVG: a vector figure redrawn from the same data in a light, print-friendly style, ready for papers and slides |
-| The window | **More &gt; Export window as PNG**, or <kbd>Ctrl/Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | PNG of the whole window, at the screen's resolution |
+| The window | **More &gt; Export window as PNG**, or <kbd>Ctrl/Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | PNG of the whole window, at the screen's resolution (twice the window's size in points on a 2x display) |
 | The comparison table | The export button of **Key statistics** in the Compare tab | CSV: one row per metric with A, B, the difference and the relative change |
 | A sweep | **Export CSV** in the Sweep tab | CSV: one row per value |
 
@@ -347,9 +357,27 @@ Open **More &gt; Settings and all shortcuts** (<kbd>Ctrl/Cmd</kbd>+<kbd>,</kbd>)
 
 The session is stored in the app-data folder of the operating system (`~/Library/Application Support/simpipe` on macOS, `~/.local/share/simpipe` on Linux, `%APPDATA%\simpipe\data` on Windows). Deleting that folder starts the app afresh.
 
+### Python components {#python-components}
+
+The **Python components (development mode)** section of Settings turns on [Python mode](python-mode.html), which runs architectures whose hardware components are written in Python. It is off by default. Ticking it opens a sheet that explains the cost (simulation runs slower, and a component runs Python code, so use architectures you trust) and shows what will be installed: the Python interpreter found and its version, the folder, the source and the size, with a box to add PyTorch. **Install** sets up the private environment while the sheet lists its steps; if it fails, nothing is left behind and the sheet says why. When no suitable Python is found, the sheet lists what to install and offers **Choose interpreter...**. Unticking turns components off at once and offers to remove the environment.
+
+## Choosing a machine: presets, library and your architectures {#machine-picker}
+
+The machine picker in the toolbar has three sections:
+
+- **Presets**, the complete machines simpipe defines;
+- **Library**, the ready-made [architectures](custom-architectures.html#library) that ship with simpipe;
+- **Your architectures**, the ones in your architectures folder: saved from Python with `arch.install()`, with `simpipe arch install`, or from this menu.
+
+Each entry shows its description, with chips for custom units and Python components. Entries with Python components are dimmed while Python mode is off; clicking one opens the Settings section. The menu's footer can **Import architecture file...** (it lists any Python code the file would run and asks first), **Save current machine as architecture...** (the configuration panel's machine, saved as changes over its preset with a name and description), and **Open architectures folder**. The session remembers an architecture by name, and falls back to the default preset if it has gone.
+
+Opening an architecture file from elsewhere that contains Python components shows a sheet listing the modules and folders it would import; choose **Run this architecture's Python code** to allow it. The app remembers the choice for that file and asks again if the file changes.
+
+A machine with Python components runs in the Python environment: its toolbar shows a *Python environment* badge, Run becomes Stop, and Pause, Step and the speed picker are disabled. The Dashboard and the Architecture tab update live from the run's statistics. The Pipeline, Cores, Registers and Memory tabs, and Sweep and Compare, explain that they need the live engine, and point to the Python API instead.
+
 ## The configuration panel
 
-The left panel shows every parameter of the current machine, grouped like the configuration tree (core, out-of-order core, in-order core, branch predictor, caches, DRAM, simulation control). Hover a parameter for an explanation of what it does. Type in **Search parameters** to filter, for example `mshr` or `rob`.
+The left panel shows every parameter of the current machine, grouped like the configuration tree (core, out-of-order core, in-order core, branch predictor, caches, DRAM, simulation control, and a read-only *Custom units* group when the machine has any). Hover a parameter for an explanation of what it does. Type in **Search parameters** to filter, for example `mshr` or `rob`.
 
 Edited values are *pending* until you press **Apply & reset** (or <kbd>R</kbd>): the simulation restarts with the new configuration. **Revert** discards pending edits. The two icons at the bottom save the configuration to a file and load one; the files are the same TOML/JSON format the CLI and Python API read.
 
@@ -374,15 +402,71 @@ The [GPU programming guide](gpu-simt.html) explains how to read these numbers an
 
 ## Importing programs
 
-Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd>, or drag a file onto the window. The import wizard recognizes the file type and guides you through the remaining choices before the program loads. You can import:
+Use **File &gt; Import program** (in the **More** menu), press <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd>, or drag a file onto the window. The import wizard recognizes the file type and guides you through the remaining choices before the program loads. In CPU mode it offers programs; in GPU mode, GPU kernels. You can import:
 
 - static Linux ELF executables for RISC-V (RV64GCV) or x86-64;
 - RISC-V assembly (`.s`), assembled by the built-in assembler;
 - self-contained x86-64 object files (`.o`);
-- SIMT kernels (`.simt`), which switch the app to GPU mode;
+- checkpoints written by `simpipe checkpoint`, which continue from their saved state;
+- GPU kernels: SIMT assembly (`.simt`), OpenCL C (`.cl`, compiled to SPIR-V and translated, which needs a clang with the SPIR-V target), SPIR-V (`.spv`) and launch plans (`.toml`, opened as their first kernel and launch; run a whole plan with `simpipe gpu --plan`). They switch the app to GPU mode;
 - gem5 CSV traces of the original simpipe (v1), such as the samples in `examples/legacy/traces` (listed in the **Program** picker under *Legacy gem5 traces*); use **Open gem5 trace directory** for a directory of `histtab_tid_*.csv` files. To run them with the v1 parameter names, use [`simpipe legacy`](running-programs.html#legacy-simpipe-v1).
 
-**Open a file directly** in the same menu skips the wizard. The [running programs](running-programs.html) page explains how to build binaries that simpipe can run.
+The **Inspect** step shows what the file is: the ISA, the entry point, the loaded sections and the symbols of an ELF file; the kernel, its registers and local memory of a GPU kernel; where a checkpoint was taken. **Configure** sets the name, a description, the program's arguments, its standard input, environment entries (`KEY=VALUE`, one per line) and the files it can open (`/guest/path=/host/path`, one per line; a folder maps with everything in it), the machine and the run options. **Review** sums it all up before **Run now** or **Load only**. **Back** keeps what you typed; **Esc** or **Cancel** closes the wizard without loading anything.
+
+**Open a file directly** in the same menu skips the wizard; it also loads configuration files (`.toml`, `.json`) as **Load configuration** does. The [running programs](running-programs.html) page explains how to build binaries that simpipe can run.
+
+### Describe and save your program {#your-programs}
+
+An imported program can be kept, with everything needed to run it again, under **Your programs** at the top of the **Program** menu.
+
+{.steps}
+1. **Describe it.** In the wizard's **Configure** step, give it a name and, optionally, a description ("What does this program do?"). Review shows both.
+2. **Save it.** Leave **Save to Your programs** ticked in **Review** (it is on by default) and press **Run now** or **Load only**.
+3. **Run it again.** Pick it under **Your programs** in the **Program** menu, or on the Home tab. It loads with all its saved settings, as the wizard did. Hover it to read its description. Like the rest of the menu, it is listed in the mode it runs in: GPU kernels in GPU mode, the others in CPU mode.
+4. **Edit or remove it.** Right-click it: **Edit description**, **Edit in the import wizard** (every setting, saved back to the same entry) or **Remove from Your programs** (after a confirmation). Removing never deletes the file you imported.
+
+Each program is one JSON file, `<name>.simpipe.json`, in the `programs` folder of the simpipe home, next to the [user architectures](custom-architectures.html) folder:
+
+| System | Your programs folder |
+|---|---|
+| macOS | `~/Library/Application Support/simpipe/programs` |
+| Linux | `~/.local/share/simpipe/programs` (or `$XDG_DATA_HOME/simpipe/programs`) |
+| Windows | `%APPDATA%\simpipe\programs` |
+
+`SIMPIPE_HOME` moves it with the rest of the simpipe home. Program files up to 64 MiB are copied next to it, into `programs/files/<name>/`, so the entry keeps working when the original moves, changes or is deleted; larger files (long traces) and trace folders are referenced where they are. Either way the file's size and SHA-256 are stored: if the file is missing or changed, the app says so and offers to **Locate** it, **Import again** (your description and settings are kept), run it anyway, or remove the entry.
+
+```json
+{
+  "format": "simpipe-program/1",
+  "name": "Echo inputs",
+  "description": "Prints its environment, then its input and a file.",
+  "kind": "riscv-asm",
+  "isa": "RISC-V",
+  "program": {
+    "path": "/Users/me/Library/Application Support/simpipe/programs/files/echo-inputs/echo.s",
+    "original": "/Users/me/labs/echo.s",
+    "copied": true,
+    "size": 1460,
+    "sha256": "5d1f..."
+  },
+  "args": ["one", "two words"],
+  "stdin": "/Users/me/labs/stdin.txt",
+  "files": [{ "guest": "/data", "host": "/Users/me/labs/data" }],
+  "env": ["GREETING=hello"],
+  "machine": "ooo-medium",
+  "run": { "watchable": false, "max_insts": 0, "warmup_insts": 0, "roi_only": false,
+           "sampling": false, "sampling_unit": 10000, "sampling_interval": 1000000,
+           "pipeline_capture": 4096 },
+  "gpu": null,
+  "created": "2026-12-26T09:30:00Z",
+  "simpipe_version": "0.1.7",
+  "about": "Prints its environment, then its input and a file.",
+  "stresses": [], "size": "", "inputs": "arguments: one two words",
+  "origin": "Imported by you"
+}
+```
+
+`kind` is one of `elf`, `x86-object`, `riscv-asm`, `checkpoint`, `gem5-trace`, `simt`, `opencl`, `spirv` or `plan`. A GPU kernel stores its launch in `gpu` (`grid`, `block`, `buffers` as `"f32:4096:iota"`, `scalars`) and its GPU preset in `machine`. `about`, `stresses`, `size`, `inputs` and `origin` are the fields of the menu's hover description, as in the bundled programs. The files are plain JSON: you can copy them to another computer (with the program file, or the `files` folder) or edit them by hand; a file that does not read is skipped and named in the log.
 
 ## Keyboard shortcuts
 
@@ -395,7 +479,9 @@ Everything in the app can be driven from the keyboard. The ones worth learning f
 | <kbd>Shift</kbd>+<kbd>S</kbd> | Step one instruction |
 | <kbd>R</kbd> | Reset, applying pending configuration changes; in GPU mode, restart the launch with fresh buffers |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>R</kbd> | Run or pause (launch, pause or resume in GPU mode), also while a button has the keyboard focus |
-| <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd> | Import a program |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>O</kbd> | Import a program (a GPU kernel in GPU mode) |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>S</kbd> | Save the machine configuration (TOML or JSON) |
+| <kbd>Ctrl/Cmd</kbd>+<kbd>L</kbd> | Load a configuration or architecture file |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>E</kbd> | Export the run's statistics (JSON) |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> | Export the window as a PNG image |
 | <kbd>Ctrl/Cmd</kbd>+<kbd>F</kbd> | Filter the pipeline diagram (Pipeline tab) |

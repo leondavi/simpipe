@@ -24,6 +24,7 @@ use crate::types::{SimError, SimResult};
 
 // Execution-model front ends (ITS, MIMD) and their statistics.
 mod barrier;
+mod custom;
 mod ext;
 mod its;
 mod memory;
@@ -32,6 +33,8 @@ mod models;
 mod prof;
 mod snapshot;
 mod sync;
+
+pub(crate) use custom::DeviceUnits;
 
 #[derive(Clone, Copy, Debug)]
 struct Entry {
@@ -166,8 +169,9 @@ struct Sm {
     nblocks: u32,
     nwarps: u32,
     l1: usize,
-    /// Busy-until cycle of each pipeline: [alu, sfu, ldst, matrix].
-    units: [Vec<u64>; 4],
+    /// Busy-until cycle of each pipeline: [alu, sfu, ldst, matrix], then
+    /// the custom units' pipes (see `Pipes`).
+    units: Pipes,
     /// Per LD/ST unit: its busy time was extended because a request had to
     /// wait for an L1 MSHR or a cache port (reported as `mem_throttle`).
     ldst_held: Vec<bool>,
@@ -177,7 +181,8 @@ struct Sm {
     miss_q: BinaryHeap<Reverse<u64>>,
     /// The shared-memory banks are free from this cycle on. They are one
     /// per-SM resource: each access occupies them for one cycle per
-    /// conflict-serialized wavefront, whichever LD/ST unit issued it.
+    /// conflict-serialized round of bank accesses, whichever LD/ST unit
+    /// issued it.
     smem_free: u64,
     sched: Vec<Sched>,
     active_cycles: u64,
@@ -221,6 +226,8 @@ struct Sm {
     /// last saw (a WG dispatched, a barrier released, a pipeline stall
     /// turned into a throttle): invalidates every `SchedMemo`.
     sched_epoch: u64,
+    /// Custom-unit (`xop`) pipes and instances (empty without custom units).
+    cx: custom::SmCustom,
 }
 
 impl Sm {
@@ -241,6 +248,7 @@ impl Sm {
                 Unit::Ldst => &mut mix.ldst,
                 Unit::Ctrl => &mut mix.ctrl,
                 Unit::Matrix => &mut mix.matrix,
+                Unit::Custom => &mut mix.custom,
             } += c.execs;
             st.flops.count(ins.op, ins.ty, ins.src_ty, c.execs, c.threads);
         }
@@ -308,6 +316,7 @@ impl Sm {
             bar: self.bar.clone(),
             gs: Default::default(),
             sched_epoch: 0,
+            cx: self.cx.counters(),
         }
     }
 
@@ -347,6 +356,7 @@ struct Counters {
     global_transferred_bytes: u64,
     shared_insts: u64,
     shared_bank_conflicts: u64,
+    local_bank_rounds: u64,
     atomic_insts: u64,
     barriers: u64,
     wg_collectives: u64,
@@ -372,6 +382,7 @@ impl Counters {
         st.global_transferred_bytes += self.global_transferred_bytes;
         st.shared_insts += self.shared_insts;
         st.shared_bank_conflicts += self.shared_bank_conflicts;
+        st.local_bank_rounds += self.local_bank_rounds;
         st.atomic_insts += self.atomic_insts;
         st.barriers += self.barriers;
         st.wg_collectives += self.wg_collectives;
@@ -435,6 +446,9 @@ struct Ctx<'c> {
     no_skip: bool,
     /// A cooperative launch (`grid.sync` is allowed).
     coop: bool,
+    /// ITS: the registers each spinning back edge's no-progress test
+    /// watches, by PC (empty under SIMT and MIMD; see `its::spin_loops`).
+    watch: &'c [Option<its::Watch>],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -457,7 +471,39 @@ fn unit_kind(u: Unit) -> Option<usize> {
         Unit::Sfu => Some(1),
         Unit::Ldst => Some(2),
         Unit::Matrix => Some(3),
-        Unit::Ctrl => None,
+        // Custom pipes are resolved per kernel at launch (`custom::CUSTOM_BASE`).
+        Unit::Ctrl | Unit::Custom => None,
+    }
+}
+
+/// The busy-until cycles of an SM's pipelines, indexed by `Deps::unit`: the
+/// four fixed kinds (alu, sfu, ldst, matrix), then the custom units
+/// (`custom::CUSTOM_BASE + i`). One reference reaches both, so the
+/// scheduler's hot path is the same with and without custom units.
+#[derive(Clone, Default)]
+struct Pipes {
+    fixed: [Vec<u64>; 4],
+    custom: Vec<Vec<u64>>,
+}
+
+impl std::ops::Index<usize> for Pipes {
+    type Output = Vec<u64>;
+    #[inline(always)]
+    fn index(&self, k: usize) -> &Vec<u64> {
+        match self.fixed.get(k) {
+            Some(v) => v,
+            None => &self.custom[k - custom::CUSTOM_BASE as usize],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Pipes {
+    #[inline(always)]
+    fn index_mut(&mut self, k: usize) -> &mut Vec<u64> {
+        match self.fixed.get_mut(k) {
+            Some(v) => v,
+            None => &mut self.custom[k - custom::CUSTOM_BASE as usize],
+        }
     }
 }
 
@@ -475,8 +521,9 @@ struct Deps {
     unit: u8,
     /// 0 = none, 1 = membar (outstanding memory), 2 = exit (all registers too).
     drain: u8,
-    /// ITS: a backward branch whose loop reads memory, so its lanes may be
-    /// spinning on a value other lanes write (see `its::spin_loops`).
+    /// ITS: a backward branch whose loop's exits depend on a value it reads
+    /// from memory, so its lanes may be spinning on a value other lanes
+    /// write (see `its::spin_loops`).
     spin: bool,
 }
 
@@ -588,6 +635,141 @@ pub(crate) struct Engine<'a> {
     /// A cooperative launch (see `set_cooperative`) and its grid barrier.
     coop: bool,
     gsync: sync::GridSync,
+    /// The `custom_units` index of each of the kernel's `xop` names.
+    xop_units: Vec<u8>,
+    /// The device's custom-unit instances (see `set_units`).
+    units: Option<Arc<DeviceUnits>>,
+    /// ITS: the registers watched by the no-progress test of each spinning
+    /// back edge, by PC (empty under SIMT and MIMD).
+    watch: Arc<[Option<its::Watch>]>,
+    /// A Python custom unit is configured: one host thread.
+    serial: bool,
+    /// The timeline's bound (see [`Timeline`]).
+    tl: Timeline,
+}
+
+/// Most timeline samples a launch keeps (as `sim.max_samples` for the CPU
+/// time series): when the timeline reaches it, adjacent samples of each SM
+/// merge in pairs and every later sample covers twice as many intervals, so
+/// a long launch keeps a regular timeline in bounded memory.
+pub const MAX_TIMELINE_SAMPLES: usize = crate::config::DEFAULT_MAX_SAMPLES as usize;
+
+/// A timeline sample still being merged: its window's cycles (the weight of
+/// its averages) and the intervals it covers.
+#[derive(Clone, Debug)]
+struct Pending {
+    s: TimelineSample,
+    cycles: u64,
+    windows: u64,
+}
+
+impl Pending {
+    /// `b` (the later window) merged into `self`.
+    fn absorb(&mut self, b: Pending) {
+        let (wa, wb) = (self.cycles as f64, b.cycles as f64);
+        let avg = |x: f64, y: f64| if wa + wb > 0.0 { (x * wa + y * wb) / (wa + wb) } else { 0.0 };
+        let (a, s) = (&mut self.s, b.s);
+        a.cycle = s.cycle;
+        a.active_warps = avg(a.active_warps, s.active_warps);
+        a.barrier_warps = avg(a.barrier_warps, s.barrier_warps);
+        a.issued += s.issued;
+        a.stalls.add_scaled(&s.stalls, 1);
+        for (x, y) in a.pipe_busy.iter_mut().zip(s.pipe_busy) {
+            *x += y;
+        }
+        a.smem_busy += s.smem_busy;
+        a.mem_requests += s.mem_requests;
+        self.cycles += b.cycles;
+        self.windows += b.windows;
+    }
+}
+
+/// The bound on a launch's timeline: samples cover `merge` timeline
+/// intervals each (a power of two); each SM's newest ones wait in
+/// `pending` until they cover that many.
+#[derive(Clone, Debug)]
+struct Timeline {
+    cap: usize,
+    merge: u64,
+    /// Cycles of each stored sample (parallel to `LaunchStats::timeline`).
+    cycles: Vec<u64>,
+    pending: Vec<Option<Pending>>,
+}
+
+impl Timeline {
+    fn new(cap: usize) -> Self {
+        Timeline { cap: cap & !1, merge: 1, cycles: Vec::new(), pending: Vec::new() }
+    }
+
+    /// Take in the sample of one interval of an SM (`cycles`: the cycles it
+    /// accounted).
+    fn push(&mut self, st: &mut LaunchStats, s: TimelineSample, cycles: u64, grid: (u64, u64)) {
+        let i = s.sm as usize;
+        if self.pending.len() <= i {
+            self.pending.resize(i + 1, None);
+        }
+        let p = Pending { s, cycles, windows: 1 };
+        let p = match self.pending[i].take() {
+            Some(mut a) => {
+                a.absorb(p);
+                a
+            }
+            None => p,
+        };
+        if p.windows >= self.merge {
+            st.timeline.push(p.s);
+            self.cycles.push(p.cycles);
+            if self.cap >= 2 && st.timeline.len() >= self.cap {
+                self.coarsen(st, grid);
+            }
+        } else {
+            self.pending[i] = Some(p);
+        }
+    }
+
+    /// Merge each SM's stored samples in pairs (an odd one out waits for
+    /// the next) and double the intervals a sample covers. The memory
+    /// samples keep the boundaries of the coarser grid.
+    fn coarsen(&mut self, st: &mut LaunchStats, (t0, interval): (u64, u64)) {
+        let old: Vec<(TimelineSample, u64)> = st.timeline.drain(..).zip(self.cycles.drain(..)).collect();
+        let n = self.pending.len().max(old.iter().map(|(s, _)| s.sm as usize + 1).max().unwrap_or(0));
+        self.pending.resize(n, None);
+        let mut held: Vec<Option<Pending>> = vec![None; n];
+        let mut out: Vec<Pending> = Vec::with_capacity(old.len() / 2 + n);
+        for (s, cycles) in old {
+            let i = s.sm as usize;
+            let p = Pending { s, cycles, windows: self.merge };
+            match held[i].take() {
+                Some(mut a) => {
+                    a.absorb(p);
+                    out.push(a);
+                }
+                None => held[i] = Some(p),
+            }
+        }
+        for (i, h) in held.into_iter().enumerate() {
+            if let Some(mut a) = h {
+                if let Some(b) = self.pending[i].take() {
+                    a.absorb(b);
+                }
+                self.pending[i] = Some(a);
+            }
+        }
+        out.sort_by_key(|p| (p.s.cycle, p.s.sm));
+        for p in out {
+            st.timeline.push(p.s);
+            self.cycles.push(p.cycles);
+        }
+        self.merge *= 2;
+        let span = interval.max(1) * self.merge;
+        st.mem_timeline.retain(|m| (m.cycle - t0).is_multiple_of(span));
+    }
+
+    /// Whether a memory sample at timeline boundary `j` (counted from the
+    /// launch's start) is kept.
+    fn keeps_mem(&self, j: u64) -> bool {
+        j.is_multiple_of(self.merge)
+    }
 }
 
 /// Occupancy calculation: (blocks per SM, limiter, regs per thread allocated).
@@ -645,8 +827,11 @@ pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> 
             k.regs_used, cfg.max_regs_per_thread
         )));
     }
+    // Under MIMD (an effective configuration, see `GpuConfig::effective`)
+    // every "SG" is one thread on a core's thread context.
+    let slots = if cfg.exec_model == ExecModel::Mimd { "thread contexts" } else { "SGs" };
     let mut limits: Vec<(u32, &'static str)> = vec![
-        (cfg.max_warps_per_sm / wpb.max(1), "SGs"),
+        (cfg.max_warps_per_sm / wpb.max(1), slots),
         (cfg.max_blocks_per_sm, "WGs"),
         ((cfg.regs_per_sm as u64 / (regs * wpb as u64 * ws as u64).max(1)) as u32, "registers"),
     ];
@@ -1108,12 +1293,15 @@ impl<'a> Engine<'a> {
                     nblocks: 0,
                     nwarps: 0,
                     l1,
-                    units: [
-                        vec![0; cfg.alu.units as usize],
-                        vec![0; cfg.sfu.units as usize],
-                        vec![0; cfg.ldst.units as usize],
-                        vec![0; cfg.matrix.units as usize],
-                    ],
+                    units: Pipes {
+                        fixed: [
+                            vec![0; cfg.alu.units as usize],
+                            vec![0; cfg.sfu.units as usize],
+                            vec![0; cfg.ldst.units as usize],
+                            vec![0; cfg.matrix.units as usize],
+                        ],
+                        custom: cfg.custom_units.iter().map(|u| vec![0; u.units as usize]).collect(),
+                    },
                     ldst_held: vec![false; cfg.ldst.units as usize],
                     miss_q: BinaryHeap::new(),
                     smem_free: 0,
@@ -1144,6 +1332,7 @@ impl<'a> Engine<'a> {
                     bar: barrier::BarrierAcc::new(cfg, wpb),
                     gs: Default::default(),
                     sched_epoch: 0,
+                    cx: custom::SmCustom::new(cfg),
                 }
             })
             .collect();
@@ -1164,9 +1353,18 @@ impl<'a> Engine<'a> {
             ..Default::default()
         };
         let mut deps: Vec<Deps> = k.instrs.iter().map(|i| Deps::of(i, cfg)).collect();
+        // `xop`: the custom pipe of the unit it names.
+        let xop_units = custom::resolve(cfg, k)?;
+        for (d, ins) in deps.iter_mut().zip(&k.instrs) {
+            if let Opcode::Xop { name, .. } = ins.op {
+                d.unit = custom::CUSTOM_BASE + xop_units[name as usize];
+            }
+        }
+        let mut watch: Vec<Option<its::Watch>> = Vec::new();
         if cfg.exec_model == ExecModel::Its {
-            for (d, s) in deps.iter_mut().zip(its::spin_loops(&k.instrs)) {
-                d.spin = s;
+            watch = its::spin_loops(&k.instrs);
+            for (d, s) in deps.iter_mut().zip(&watch) {
+                d.spin = s.is_some();
             }
         }
         let (nregs, lws, mem_next, mm) =
@@ -1207,6 +1405,11 @@ impl<'a> Engine<'a> {
             mm,
             coop: false,
             gsync: Default::default(),
+            xop_units,
+            units: None,
+            watch: watch.into(),
+            serial: false,
+            tl: Timeline::new(MAX_TIMELINE_SAMPLES),
         })
     }
 
@@ -1378,15 +1581,7 @@ impl<'a> Engine<'a> {
         sm.sched_epoch += 1;
     }
 
-    fn check(
-        cfg: &GpuConfig,
-        deps: &[Deps],
-        w: &Warp,
-        units: &[Vec<u64>; 4],
-        held: &[bool],
-        s: usize,
-        t: u64,
-    ) -> Check {
+    fn check(cfg: &GpuConfig, deps: &[Deps], w: &Warp, units: &Pipes, held: &[bool], s: usize, t: u64) -> Check {
         if w.at_barrier {
             return Check::Stall(Reason::Barrier, w.bt.until);
         }
@@ -1405,7 +1600,7 @@ impl<'a> Engine<'a> {
         cfg: &GpuConfig,
         deps: &[Deps],
         w: &mut Warp,
-        units: &[Vec<u64>; 4],
+        units: &Pipes,
         held: &[bool],
         s: usize,
         t: u64,
@@ -1479,7 +1674,7 @@ impl<'a> Engine<'a> {
         d: &Deps,
         ready: u64,
         mem_until: u64,
-        units: &[Vec<u64>; 4],
+        units: &Pipes,
         held: &[bool],
         s: usize,
         t: u64,
@@ -1547,7 +1742,6 @@ impl<'a> Engine<'a> {
         let line_bytes = COALESCE_BYTES;
         let sector = (cfg.sector_bytes as u64).clamp(4, COALESCE_BYTES);
         let serialize = cfg.atomic_serialize_cycles as u64;
-        let mshrs = cfg.l1.mshrs.max(1) as usize;
         let mut held = false;
         // relaxed: sectors of the current load that hit / missed in the L1.
         let mut hits: Vec<u64> = Vec::new();
@@ -1565,8 +1759,9 @@ impl<'a> Engine<'a> {
             // Timing: the LD/ST unit sends one 128-byte segment per cycle.
             // A request waits in the unit (holding it, so later memory
             // instructions cannot issue) until the first cache level has a
-            // free port and, for a load that misses the L1, a free MSHR: the
-            // number of misses in flight per SM never exceeds `l1.mshrs`.
+            // free port and, for a load that misses the L1, a free MSHR (the
+            // L1's own: the misses in flight per SM never exceed `l1.mshrs`,
+            // however many LD/ST units send them).
             // Under MIMD, a request may merge into a recent one (coalescing
             // window) and then sends nothing.
             let key = mimd::window_key(cfg, is_atom, &sm.op_lines[op.lines.clone()], line_bytes, sector);
@@ -1585,21 +1780,22 @@ impl<'a> Engine<'a> {
                     sm.mem_req += 1;
                     let load = !is_atom && !is_store && !at_l2;
                     if load {
+                        // (Kept for the snapshot's count of misses in flight.)
                         while sm.miss_q.peek().is_some_and(|&Reverse(r)| r <= send) {
                             sm.miss_q.pop();
-                        }
-                        if sm.miss_q.len() >= mshrs && !self.ms.caches[l1].contains(a + base) {
-                            if let Some(Reverse(r)) = sm.miss_q.pop() {
-                                send = send.max(r);
-                            }
                         }
                     }
                     // The first cache the request uses: the L1, or the L2
                     // slice that owns the sector.
                     let first = if to_l2 { self.ms.route(l1, l2, a + base) } else { l1 };
                     let before = &self.ms.caches[first].stats;
-                    let (port0, miss0, merge0, hit0) =
-                        (before.port_stall_cycles, before.misses, before.mshr_merges, before.hits);
+                    let (port0, miss0, merge0, hit0, wait0) = (
+                        before.port_stall_cycles,
+                        before.misses,
+                        before.mshr_merges,
+                        before.hits,
+                        before.mshr_stall_cycles,
+                    );
                     let c = if is_atom {
                         // Read-modify-write at the L2. Atomics to one sector
                         // from all warps/SMs are processed one after another;
@@ -1649,8 +1845,12 @@ impl<'a> Engine<'a> {
                         self.ms.access(l1, a + base, AccessKind::Read, op.pc as u64, send)
                     };
                     let after = &self.ms.caches[first].stats;
-                    // The request leaves the unit once it has its port.
+                    // The request leaves the unit once it has its port and, a
+                    // load that missed, its L1 MSHR.
                     send += after.port_stall_cycles - port0;
+                    if load {
+                        send += after.mshr_stall_cycles - wait0;
+                    }
                     let l1_miss = load && after.misses > miss0 && after.mshr_merges == merge0;
                     if l1_miss {
                         sm.miss_q.push(Reverse(c));
@@ -1776,8 +1976,9 @@ impl<'a> Engine<'a> {
                 first = false;
             }
             if until == sm.tl.next_boundary {
+                let cycles = sm.tl.cycles;
                 let sample = sm.close_window(until);
-                self.stats.timeline.push(sample);
+                self.tl.push(&mut self.stats, sample, cycles, (self.t0, interval));
                 sm.tl.next_boundary = until + interval;
             }
             t0 = until;
@@ -1806,6 +2007,10 @@ impl<'a> Engine<'a> {
 
     /// Host threads to use for `nsm` SMs.
     fn host_threads(&self, nsm: usize) -> usize {
+        if self.serial {
+            // Python units are called on the thread that entered from Python.
+            return 1;
+        }
         let n = match self.cfg.host_threads {
             // Threads synchronize every simulated cycle, which only pays off
             // with several SMs per thread; beyond ~4 threads the sequential
@@ -1938,8 +2143,10 @@ impl<'a> Engine<'a> {
                 // L2 and DRAM counters at the timeline boundaries up to `t` (the
                 // requests of cycle `t` belong to the next window).
                 while self.cfg.timeline_interval > 0 && t >= self.mem_next {
-                    let m = self.mem_sample(self.mem_next);
-                    self.stats.mem_timeline.push(m);
+                    if self.tl.keeps_mem((self.mem_next - self.t0) / self.cfg.timeline_interval) {
+                        let m = self.mem_sample(self.mem_next);
+                        self.stats.mem_timeline.push(m);
+                    }
                     self.mem_next += self.cfg.timeline_interval;
                 }
                 let more_blocks = self.next_block < self.total_blocks;
@@ -1996,6 +2203,7 @@ impl<'a> Engine<'a> {
                                 more_blocks,
                                 no_skip: self.no_skip,
                                 coop: self.coop,
+                                watch: &self.watch,
                             };
                             sm.cycle(&c, t)
                         }
@@ -2116,13 +2324,29 @@ impl<'a> Engine<'a> {
         if flush && self.cfg.timeline_interval > 0 {
             for sm in sms.iter_mut() {
                 if sm.tl.cycles > 0 {
-                    let sample = sm.close_window(t);
-                    st.timeline.push(sample);
+                    let cycles = sm.tl.cycles;
+                    let s = sm.close_window(t);
+                    let p = Pending { s, cycles, windows: 1 };
+                    let i = p.s.sm as usize;
+                    // The partial window joins the SM's samples still merging.
+                    let p = match self.tl.pending.get(i).cloned().flatten() {
+                        Some(mut a) => {
+                            a.absorb(p);
+                            a
+                        }
+                        None => p,
+                    };
+                    st.timeline.push(p.s);
+                } else if let Some(Some(a)) = self.tl.pending.get(sm.id as usize) {
+                    st.timeline.push(a.s.clone());
                 }
             }
             if st.mem_timeline.last().is_none_or(|m| m.cycle < t) {
                 st.mem_timeline.push(self.mem_sample(t));
             }
+        } else {
+            // A snapshot shows the samples still merging as they stand.
+            st.timeline.extend(self.tl.pending.iter().flatten().map(|p| p.s.clone()));
         }
         // Samples are pushed as windows close, SM by SM; a skipped stretch
         // closes several windows of one SM at once. Order them canonically.
@@ -2149,7 +2373,7 @@ impl<'a> Engine<'a> {
         };
         let mut l1 = crate::mem::CacheStats::default();
         for sm in sms.iter() {
-            let c = &self.ms.caches[sm.l1].stats;
+            let c = &self.ms.caches[sm.l1].stats_now();
             l1.accesses += c.accesses;
             l1.reads += c.reads;
             l1.writes += c.writes;
@@ -2174,6 +2398,7 @@ impl<'a> Engine<'a> {
                     sfu_busy: sm.pipe_busy[1].clone(),
                     ldst_busy: sm.pipe_busy[2].clone(),
                     matrix_busy: sm.pipe_busy[3].clone(),
+                    custom_busy: sm.cx.pipes.iter().map(|p| p.pipe_busy.clone()).collect(),
                     smem_busy: sm.cnt.smem_busy,
                     mem_requests: sm.mem_req,
                     l1_accesses: c.accesses,
@@ -2192,6 +2417,7 @@ impl<'a> Engine<'a> {
         barrier::finish(sms, &mut st);
         self.profile(&mut st, sms, t);
         st.energy = crate::energy::gpu_report(&self.cfg, &st);
+        self.custom_stats(sms, &mut st);
         st
     }
 
@@ -2353,15 +2579,15 @@ impl<'a> Stepper<'a> {
         // sequentially in SM order.
         let (params, allocs) = (eng.params.clone(), eng.allocs.clone());
         let (params, allocs) = (&params[..], &allocs[..]);
-        let (cfg_arc, k_arc) = (Arc::clone(&eng.cfg), Arc::clone(&eng.k));
-        let (cfg, k, grid, block, ws, lws, no_skip, coop) =
-            (&*cfg_arc, &*k_arc, eng.grid, eng.block, eng.ws, eng.lws, eng.no_skip, eng.coop);
+        let (cfg_arc, k_arc, watch_arc) = (Arc::clone(&eng.cfg), Arc::clone(&eng.k), Arc::clone(&eng.watch));
+        let (cfg, k, grid, block, ws, lws, no_skip, coop, watch) =
+            (&*cfg_arc, &*k_arc, eng.grid, eng.block, eng.ws, eng.lws, eng.no_skip, eng.coop, &*watch_arc);
         let (cells, deps) = (&*cells, &*deps);
         // A round per cycle; its tag carries the cycle and `more_blocks`.
         let task = |smi: usize, tag: u64| {
             let t = tag >> 1;
             let more_blocks = tag & 1 == 1;
-            let c = Ctx { cfg, k, deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip, coop };
+            let c = Ctx { cfg, k, deps, params, allocs, grid, block, ws, lws, more_blocks, no_skip, coop, watch };
             let mut sm = cells[smi].lock().unwrap();
             if sm.nwarps > 0 && (t >= sm.wake || no_skip) {
                 let r = sm.cycle(&c, t);
@@ -2390,7 +2616,9 @@ impl<'a> Stepper<'a> {
             // cycle `t` starts, from the counters as they are now.
             let mut b = eng.mem_next;
             while cfg.timeline_interval > 0 && p.t >= b {
-                st.mem_timeline.push(eng.mem_sample(b));
+                if eng.tl.keeps_mem((b - eng.t0) / cfg.timeline_interval) {
+                    st.mem_timeline.push(eng.mem_sample(b));
+                }
                 b += cfg.timeline_interval;
             }
         }
@@ -2696,7 +2924,11 @@ impl Sm {
         let cfg = c.cfg;
         let sm = &mut *self;
         sm.warp_insts += 1;
-        if let (Some(u), Some(kind)) = (unit, ex.kind) {
+        if let (Some(u), Some(kind)) = (unit, ex.kind.filter(|&k| k >= custom::CUSTOM_BASE as usize)) {
+            let occ = ex.busy.max(1);
+            sm.units[kind][u] = t + occ;
+            sm.cx.occupy(kind, u, occ);
+        } else if let (Some(u), Some(kind)) = (unit, ex.kind) {
             let lanes = match kind {
                 0 => cfg.alu.lanes,
                 1 => cfg.sfu.lanes,
@@ -2807,6 +3039,7 @@ impl Sm {
             Unit::Ldst => cfg.ldst.latency as u64,
             Unit::Ctrl => 1,
             Unit::Matrix => cfg.matrix.latency as u64,
+            Unit::Custom => 1,
         };
         // A unit narrower than the SG takes ceil(SG size / lanes) passes
         // over it; its results are complete after the last one, so the
@@ -3303,14 +3536,15 @@ impl Sm {
                             per_bank[(wd % banks) as usize] += 1;
                         }
                         let degree = per_bank.iter().copied().max().unwrap_or(1).max(1) as u64;
-                        // A vector access needs `bytes / bank_bytes`
-                        // wavefronts even without conflicts; only the rest
-                        // count as conflicts.
+                        // A vector access needs `bytes / bank_bytes` bank
+                        // rounds even without conflicts; only the rest count
+                        // as conflicts.
                         let min_waves = if vn > 1 { (nact * bytes).div_ceil(banks * bank_bytes).max(1) } else { 1 };
                         let conflicts = degree - degree.min(min_waves);
                         st.shared_bank_conflicts += conflicts;
+                        st.local_bank_rounds += degree;
                         pcp.bank_conflicts += conflicts;
-                        // The banks serve one wavefront per cycle for the whole
+                        // The banks serve one round per cycle for the whole
                         // SM; same-address atomic lanes serialize in them too.
                         let occupy = degree + (maxsame - 1) * cfg.atomic_serialize_cycles as u64;
                         let start = t.max(*smem_free);
@@ -3469,6 +3703,31 @@ impl Sm {
                 }
             }
             O::Nop => {}
+            O::Xop { .. } => {
+                let kind = c.deps[pc].unit;
+                let (b, l) = custom::exec(
+                    cfg,
+                    k,
+                    ins,
+                    pc,
+                    (kind - custom::CUSTOM_BASE) as usize,
+                    &mut sm.cx,
+                    w,
+                    gmask,
+                    ws,
+                    sm_id,
+                    ctaid,
+                    sp.wib,
+                )?;
+                busy = b;
+                res.kind = Some(kind as usize);
+                if let Operand::Vec { base, n } = ins.dst {
+                    for r in base as usize..base as usize + n as usize {
+                        w.reg_ready[r] = t + l;
+                        w.reg_mem[r] = false;
+                    }
+                }
+            }
         }
         advance(&mut w.stack);
         res.done = w.stack.is_empty();

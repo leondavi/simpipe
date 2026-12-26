@@ -14,6 +14,18 @@
 # with the setup program before, the script updates it with the setup
 # program without being asked.
 #
+# With Python mode (custom hardware components written in Python; optional,
+# see https://leondavi.github.io/simpipe/guide/python-mode.html):
+#
+#   & ([scriptblock]::Create((irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1))) -WithPython
+#   $env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
+#
+# Options (when the script is run as a file or a script block):
+#   -WithPython   after installing, set up Python mode: a private Python
+#                 environment with NumPy and the simpipe package, made by
+#                 `simpipe python enable` (needs Python 3.9+ and network)
+#   -Torch        with -WithPython: also install PyTorch (CPU build)
+#
 # Settings (environment variables):
 #   SIMPIPE_VERSION=0.1.4       install this version instead of the latest
 #   SIMPIPE_INSTALL_DIR=DIR     install into DIR instead of the default folder
@@ -21,10 +33,18 @@
 #   SIMPIPE_USE_SETUP=1         install with the setup program
 #   SIMPIPE_DOWNLOAD_BASE=URL   download from URL/v<version>/ instead of the
 #                               GitHub releases (a mirror, or a local test server)
+#   SIMPIPE_WITH_PYTHON=1       the same as -WithPython (also yes or true)
+#   SIMPIPE_WITH_TORCH=1        the same as -Torch (also yes or true)
 #
 # Uninstall: powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"
 # (installed with the setup program: Settings > Apps > simpipe > Uninstall)
+# The uninstaller also removes the Python environment of Python mode.
 # Source: https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1
+
+param(
+    [switch]$WithPython,
+    [switch]$Torch
+)
 
 & {
     $ErrorActionPreference = "Stop"
@@ -44,6 +64,49 @@
     $OnWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or (Get-Variable IsWindows -ValueOnly -ErrorAction SilentlyContinue)
 
     function Step([string]$Message) { Write-Host "==> $Message" -ForegroundColor Blue }
+
+    # Python mode: asked for with -WithPython / -Torch or the environment
+    # (for `irm | iex`, which cannot pass parameters).
+    # Get-Variable, because under `iex` the parameters may not be bound.
+    # The variables take 1, yes or true (any case), as in install.sh.
+    function Test-Yes([string]$Value) { @("1", "yes", "true") -contains "$Value".Trim().ToLowerInvariant() }
+    $withTorch = [bool](Get-Variable Torch -ValueOnly -ErrorAction SilentlyContinue) -or (Test-Yes $env:SIMPIPE_WITH_TORCH)
+    $withPython = [bool](Get-Variable WithPython -ValueOnly -ErrorAction SilentlyContinue) -or (Test-Yes $env:SIMPIPE_WITH_PYTHON) -or $withTorch
+
+    # Set up Python mode with the installed simpipe.exe. Asking for it is the
+    # consent, hence --yes. A failure (no suitable Python, no network) leaves
+    # the base install as it is.
+    function Enable-PythonMode([string]$Exe) {
+        if (-not $withPython) { return }
+        Write-Host ""
+        Step "Setting up Python mode (simpipe python enable)"
+        $pyArgs = @("python", "enable", "--yes")
+        if ($withTorch) { $pyArgs += "--torch" }
+        $why = $null
+        try {
+            if (-not ($Exe -and (Test-Path $Exe))) {
+                $cmd = Get-Command simpipe -ErrorAction SilentlyContinue
+                if (-not $cmd) { throw "the simpipe command was not found" }
+                $Exe = $cmd.Source
+            }
+            & $Exe @pyArgs
+            if ($LASTEXITCODE -ne 0) { $why = "``simpipe python enable`` exited with status $LASTEXITCODE" }
+        } catch {
+            $why = $_.Exception.Message
+        }
+        Write-Host ""
+        if ($why) {
+            # The install itself succeeded: do not leave the failed command's
+            # exit code behind for the caller.
+            $global:LASTEXITCODE = 0
+            Write-Host "  Python mode was not set up ($why)." -ForegroundColor Yellow
+            Write-Host "  simpipe itself is installed and works. To try again later:"
+            Write-Host "    simpipe python enable"
+        } else {
+            Write-Host "  Python mode is on: architectures with hardware components written in"
+            Write-Host "  Python run from the command line and the desktop app."
+        }
+    }
 
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         # PowerShell 5.1 may default to TLS 1.0, which GitHub refuses.
@@ -145,6 +208,7 @@
         Write-Host "  Uninstall:       Settings > Apps > Installed apps > simpipe"
         Write-Host ""
         Write-Host "Open a new terminal, then try:  simpipe run coremark"
+        Enable-PythonMode $(if ($setupDir) { Join-Path $setupDir "simpipe.exe" } else { "" })
         return
     }
 
@@ -173,11 +237,14 @@
                     throw "$Dir exists and does not hold simpipe; set SIMPIPE_INSTALL_DIR to another folder"
                 }
             }
-            Get-ChildItem -Force $Dir | Remove-Item -Recurse -Force
+            # simpipe.exe goes last, so an interrupted removal leaves a
+            # folder that the next run still recognizes as an install.
+            Get-ChildItem -Force $Dir | Sort-Object { $_.Name -eq "simpipe.exe" } | Remove-Item -Recurse -Force
         } else {
             New-Item -ItemType Directory -Force -Path $Dir | Out-Null
         }
-        Get-ChildItem -Force $src | Move-Item -Destination $Dir
+        # simpipe.exe first, for the same reason.
+        Get-ChildItem -Force $src | Sort-Object { $_.Name -ne "simpipe.exe" } | Move-Item -Destination $Dir
     } finally {
         Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
     }
@@ -210,9 +277,33 @@
 
     # --- An uninstaller next to the programs.
     $uninstall = @'
-# Uninstall simpipe: removes this folder, its Start menu entry and its PATH entry.
+# Uninstall simpipe: removes this folder, its Start menu entry, its PATH entry
+# and the Python environment of Python mode (kept with -KeepPython, which the
+# setup program passes when it replaces this install). Saved architectures
+# are kept.
+param([switch]$KeepPython)
 $ErrorActionPreference = "Stop"
 $dir = $PSScriptRoot
+$exe = Join-Path $dir "simpipe.exe"
+if ($env:SIMPIPE_HOME) {
+    $pyRoot = Join-Path $env:SIMPIPE_HOME "python"
+    $home_ = $env:SIMPIPE_HOME
+} else {
+    $pyRoot = Join-Path $env:LOCALAPPDATA "simpipe-python"
+    $home_ = Join-Path $env:APPDATA "simpipe"
+}
+if (-not $KeepPython) {
+    if (Test-Path $exe) {
+        try { & $exe python disable --remove --yes *> $null } catch { }
+    }
+    if (Test-Path $pyRoot) {
+        Write-Host "Removing the Python environment in $pyRoot"
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $pyRoot
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $home_ "python-state.json")
+}
+$archDir = Join-Path $home_ "architectures"
+if (Test-Path $archDir) { Write-Host "Your saved architectures are kept in $archDir" }
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if ($userPath) {
     $kept = ($userPath -split ";" | Where-Object { $_ -and $_ -ne $dir }) -join ";"
@@ -242,4 +333,5 @@ Write-Host "simpipe is uninstalled."
     Write-Host ""
     Write-Host "Try:  simpipe run coremark      (a bundled benchmark on a 4-wide out-of-order core)"
     Write-Host "      simpipe-ui                 (the desktop app)"
+    Enable-PythonMode (Join-Path $Dir "simpipe.exe")
 }

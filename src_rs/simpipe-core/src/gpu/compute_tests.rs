@@ -311,10 +311,10 @@ fn vector_loads_and_stores_copy_and_coalesce() {
 }
 
 /// Vector local-memory accesses: a v4 access by 32 lanes needs four
-/// wavefronts of 32 banks, which are not counted as bank conflicts; a
+/// rounds of 32 bank accesses, which are not counted as bank conflicts; a
 /// strided v2 access that maps two lanes to each bank pair conflicts.
 #[test]
-fn vector_local_memory_wavefronts() {
+fn vector_local_memory_bank_rounds() {
     let k = Gpu::assemble(
         ".kernel lv\n.shared 2048\nmov r0, %tid.x\nshl r1, r0, 4\nmov r2, %tid.x\nadd r3, r2, 1\nadd r4, r2, 2\nadd r5, r2, 3\n\
          st.shared.v4.u32 [r1], {r2..r5}\nld.shared.v4.u32 {r6..r9}, [r1]\nadd r10, r6, r9\nld.param r11, [0]\n\
@@ -326,9 +326,22 @@ fn vector_local_memory_wavefronts() {
     let s = g.launch(&k, [1, 1, 1], [32, 1, 1], &[o as u32]).unwrap();
     assert_eq!(g.read_u32s(o, 32), (0..32).map(|t| 2 * t + 3).collect::<Vec<u32>>());
     assert_eq!(s.shared_bank_conflicts, 0);
-    // Two accesses of four wavefronts each.
+    // Two accesses of four bank rounds each.
     assert_eq!(s.sm_activity[0].smem_busy, 8);
+    assert_eq!(s.local_bank_rounds, 8);
     assert_eq!(s.mem_bytes.local, 2 * 32 * 16);
+    // The energy model charges each bank round: four times what the same
+    // accesses with one word per lane cost (it used to charge a vector
+    // access as one).
+    let scalar = Gpu::assemble(
+        ".kernel ls\n.shared 2048\nmov r0, %tid.x\nshl r1, r0, 2\nst.shared.u32 [r1], r0\nld.shared.u32 r6, [r1]\n\
+         ld.param r11, [0]\nadd r12, r1, r11\nst.global.u32 [r12], r6\n",
+    )
+    .unwrap();
+    let s1 = g.launch(&scalar, [1, 1, 1], [32, 1, 1], &[o as u32]).unwrap();
+    assert_eq!(s1.local_bank_rounds, 2);
+    let local = |s: &LaunchStats| s.energy.components.iter().find(|c| c.name == "cu.local").unwrap().dynamic_j;
+    assert!((local(&s) / local(&s1) - 4.0).abs() < 1e-9, "{} vs {}", local(&s), local(&s1));
     // Misaligned vector accesses fault.
     let k = Gpu::assemble(".kernel bad\n.shared 64\nmov r1, 8\nld.shared.v4.u32 {r2..r5}, [r1]\n").unwrap();
     let e = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]).unwrap_err().to_string();
@@ -819,7 +832,7 @@ fn roofline_classifies_memory_and_compute_bound_kernels() {
     let mut g = small();
     let k = Gpu::assemble(example!("saxpy.simt")).unwrap();
     let (x, y) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64));
-    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[n, 2.0f32.to_bits(), x as u32, y as u32]).unwrap();
+    let s = g.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[x as u32, y as u32, n, 2.0f32.to_bits()]).unwrap();
     assert_eq!(s.flops.fp32, 2 * n as u64, "one fma per element");
     assert_eq!(s.mem_bytes.dram, s.dram.bytes);
     // Two reads and one write of 4 bytes per element reach the DRAM.

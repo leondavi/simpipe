@@ -931,7 +931,12 @@ fn gpu_streaming_copy_scales_with_size() {
         let s = g.launch(&k, [(n / 256) as u32, 1, 1], [256, 1, 1], &[a as u32, b as u32]).unwrap();
         let bound = (8 * n) as f64 / peak;
         assert!(s.cycles as f64 >= bound, "N={n}: faster than the DRAM bound");
-        assert!((s.cycles as f64) < 1.75 * bound + 2000.0, "N={n}: {} cycles vs bound {bound}", s.cycles);
+        // Within 2x (1.75x before write-backs had backpressure): the L2's
+        // dirty lines now go to DRAM through a bounded write queue, a fill
+        // waiting for the write-back it causes, so reads and writes share
+        // the bus with their turnarounds, as on real memory controllers,
+        // instead of the writes booking it without limit.
+        assert!((s.cycles as f64) < 2.0 * bound + 2000.0, "N={n}: {} cycles vs bound {bound}", s.cycles);
         assert!(s.cycles as f64 >= 0.85 * prev as f64, "N={n}: {} cycles after {prev}", s.cycles);
         prev = s.cycles;
     }
@@ -1721,4 +1726,34 @@ fn inorder_waits_on_write_after_write_hazards() {
     let raw = per_iter("  ld a0, 0(a1)\n  add a2, a2, a0\n  li a0, 5\n  add a1, a1, a3");
     assert!(waw > 30.0, "{waw}");
     assert!((waw - raw).abs() < 0.1 * raw, "waw {waw} raw {raw}");
+}
+
+#[test]
+fn without_prediction_every_taken_branch_is_a_categorized_mispredict() {
+    // An in-order core with prediction off flushes on every taken branch:
+    // conditional branches (taken or not), calls and returns, indirect and
+    // direct jumps. Each counts in its category; the branches in none of
+    // them are the direct jumps and calls, all taken.
+    let body =
+        "  andi t0, t6, 1\n  beqz t0, 1f\n  addi a1, a1, 1\n1:\n  call f\n  la t1, 2f\n  jr t1\n  addi a1, a1, 7\n\
+                2:\n  j 3f\n  addi a1, a1, 9\n3:\n";
+    let src = format!("{}f:\n  addi a2, a2, 1\n  ret\n", looped(body, 400, ""));
+    for (base, predict) in [("simpipe-mt", false), ("inorder-scalar", false), ("inorder-scalar", true)] {
+        let mut cfg = preset(base).unwrap();
+        cfg.inorder.branch_prediction = predict;
+        let b = run(cfg, &src).cores[0].bpred.clone();
+        let what = format!("{base}, prediction {predict}: {b:?}");
+        assert!(b.returns >= 400 && b.indirect >= 800 && b.cond_branches >= 800, "{what}");
+        let categorized = b.cond_mispredicts + b.return_mispredicts + b.indirect_mispredicts;
+        if predict {
+            assert_eq!(categorized, b.mispredicts, "{what}");
+        } else {
+            // The `j` (the call is `auipc` + `jalr`: an indirect call).
+            let direct = b.branches - b.cond_branches - b.returns - b.indirect;
+            assert!(direct >= 400, "{what}");
+            assert_eq!(b.return_mispredicts, b.returns, "{what}");
+            assert_eq!(b.indirect_mispredicts, b.indirect, "{what}");
+            assert_eq!(categorized + direct, b.mispredicts, "{what}");
+        }
+    }
 }

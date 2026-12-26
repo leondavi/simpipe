@@ -86,14 +86,13 @@
       <span class="brand__name">simpipe</span>
     </a>
     <nav class="nav__links" id="nav-links" aria-label="Primary">
+      <a href="#film">Film</a>
       <a href="#demo">Demo</a>
-      <a href="#heatmap">Heat map</a>
-      <a href="#new">New</a>
+      <a href="#custom">New in 0.1.7</a>
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
       <a href="guide/index.html">Docs</a>
-      <a href="#accuracy">Accuracy</a>
       <a href="#teaching">Teaching</a>
       <a href="#cite">Cite</a>
     </nav>
@@ -118,7 +117,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.6 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.7 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe shows you how fast a program would run on a given machine, and why. Its Rust engine
@@ -196,20 +195,20 @@
 <span class="t-out">mem-bfs small vertices=4096 edges=16384 sources=2 reached=4096 checksum=929be34dc23e979b</span>
 <span class="t-dim">==================== simpipe report ====================</span>
 <span class="t-k">config        :</span> ooo-medium (riscv)
-<span class="t-k">cycles        :</span> <span class="t-n">2780465</span>
+<span class="t-k">cycles        :</span> <span class="t-n">2809574</span>
 <span class="t-k">instructions  :</span> <span class="t-n">3518199</span>
-<span class="t-k">IPC           :</span> <span class="t-hi">1.2653</span>
+<span class="t-k">IPC           :</span> <span class="t-hi">1.2522</span>
 <span class="t-dim">--- core 0 [ooo]</span>
-  <span class="t-k">branches</span> 718255  <span class="t-k">mispredicts</span> 50533  <span class="t-k">MPKI</span> 14.36  <span class="t-k">accuracy</span> 92.96%
-  <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.6%</span>  <span class="td-bad">bad-spec 49.7%</span>  <span class="td-fe">frontend 5.0%</span>  <span class="td-mem">backend-mem 9.6%</span>  <span class="td-core">backend-core 4.1%</span>
-  <span class="t-k">avg ROB occ</span> 55.9  <span class="t-k">IQ occ</span> 27.2  <span class="t-k">avg load latency</span> 5.7  <span class="t-k">store-&gt;load forwards</span> 4067
-<span class="t-k">l1d</span>   accesses     919482  miss rate  17.47%  MPKI   45.65  mshr-merge 91803  prefetch 23707/6832 useful
-<span class="t-k">l2</span>    accesses     111979  miss rate   1.77%  MPKI    0.56  mshr-merge 266  prefetch 965/852 useful
-<span class="t-k">dram</span>  reads 6926  writes 0  row-hit 67.4%  avg latency 112.3</code></pre>
+  <span class="t-k">branches</span> 718255  <span class="t-k">mispredicts</span> 50962  <span class="t-k">MPKI</span> 14.49  <span class="t-k">accuracy</span> 92.90%
+  <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.3%</span>  <span class="td-bad">bad-spec 49.6%</span>  <span class="td-fe">frontend 4.7%</span>  <span class="td-mem">backend-mem 10.2%</span>  <span class="td-core">backend-core 4.2%</span>
+  <span class="t-k">avg ROB occ</span> 56.7  <span class="t-k">IQ occ</span> 27.9  <span class="t-k">avg load latency</span> 5.6  <span class="t-k">store-&gt;load forwards</span> 4061
+<span class="t-k">l1d</span>   accesses     919474  miss rate  17.29%  MPKI   45.19  mshr-merge 90240  prefetch 24091/6872 useful
+<span class="t-k">l2</span>    accesses     111892  miss rate   1.80%  MPKI    0.57  mshr-merge 264  prefetch 971/848 useful
+<span class="t-k">dram</span>  reads 6972  writes 0  row-hit 66.8%  avg latency 113.6</code></pre>
       <div class="term__foot">
         <span class="term__foot-label">Top-down slots</span>
-        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 31.6 percent, bad speculation 49.7 percent, frontend bound 5.0 percent, backend memory 9.6 percent, backend core 4.1 percent">
-          <span class="td-ret" style="--w:31.6"></span><span class="td-bad" style="--w:49.7"></span><span class="td-fe" style="--w:5.0"></span><span class="td-mem" style="--w:9.6"></span><span class="td-core" style="--w:4.1"></span>
+        <div class="tdbar" role="img" aria-label="Top-down breakdown: retiring 31.3 percent, bad speculation 49.6 percent, frontend bound 4.7 percent, backend memory 10.2 percent, backend core 4.2 percent">
+          <span class="td-ret" style="--w:31.3"></span><span class="td-bad" style="--w:49.6"></span><span class="td-fe" style="--w:4.7"></span><span class="td-mem" style="--w:10.2"></span><span class="td-core" style="--w:4.2"></span>
         </div>
         <ul class="tdlegend" aria-hidden="true">
           <li class="td-ret">retiring</li><li class="td-bad">bad speculation</li><li class="td-fe">frontend</li><li class="td-mem">backend memory</li><li class="td-core">backend core</li>
@@ -239,7 +238,7 @@
 </section>
 
 <!-- ============================== ARCHITECTURE HEAT MAP ============================== -->
-<section class="section" id="heatmap" aria-labelledby="heatmap-title">
+<section class="section section--alt" id="heatmap" aria-labelledby="heatmap-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Architecture view</p>
@@ -265,8 +264,135 @@
   </div>
 </section>
 
+<!-- ============================== NEW IN 0.1.7 ============================== -->
+<section class="section section--glow" id="custom" aria-labelledby="custom-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">New in 0.1.7</p>
+      <h2 id="custom-title">Design your own architecture</h2>
+      <p class="section__lede">Describe a CPU or a GPU as a few typed Python objects, run programs and sweeps on it, draw it, and share it by name with the command line and the desktop app. When an idea needs hardware simpipe doesn't model, write that unit in Python with NumPy.</p>
+    </header>
+
+    <div class="v7">
+      <div class="v7__builder">
+        <div class="v7__text">
+          <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+          <h3>Architectures as code</h3>
+          <p><code>simpipe.arch</code> gives every core, functional-unit pool, cache, DRAM channel, interconnect and GPU compute unit a typed class. Field names are the engine's configuration keys, so the configuration reference still applies, word for word.</p>
+          <ul class="checks">
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Values are checked as you set them, and errors name the field</span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Frozen dataclasses with <code>evolve()</code>, <code>diff()</code> and a short <code>repr</code></span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span><code>run()</code> and parallel <code>sweep()</code> on any design</span></li>
+            <li><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>Exact round trips through TOML, JSON and <code>simpipe config</code></span></li>
+          </ul>
+        </div>
+        <div class="code v7__code">
+          <div class="code__bar"><span class="code__lang">edge_quad.py</span><button class="copy-btn" type="button" aria-label="Copy the architecture example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code><span class="k">from</span> simpipe.arch <span class="k">import</span> CpuArch, OooCore, Memory, Cache, Dram, Noc
+
+edge = CpuArch(
+    name=<span class="s">"edge-quad"</span>, cores=4, freq_ghz=<span class="s">"2GHz"</span>,
+    core=OooCore.preset(<span class="s">"ooo-small"</span>).evolve(rob_size=96),
+    mem=Memory(
+        l2=Cache(name=<span class="s">"l2"</span>, size_kb=<span class="s">"512KiB"</span>, assoc=8, hit_latency=12),
+        l3=Cache(name=<span class="s">"l3"</span>, size_kb=<span class="s">"2MiB"</span>, assoc=16, hit_latency=30),
+        dram=Dram.preset(<span class="s">"lpddr5-6400"</span>, channels=2),
+        noc=Noc(topology=<span class="s">"ring"</span>, hop_latency=2),
+    ),
+)
+edge.figure()                        <span class="c"># an SVG, inline in Jupyter</span>
+st = edge.run(<span class="s">"coremark"</span>, max_insts=2_000_000)
+<span class="f">print</span>(st.ipc, st.topdown())
+edge.install()                       <span class="c"># simpipe run prog -c edge-quad</span></code></pre>
+        </div>
+      </div>
+
+      <figure class="figview" data-tabs>
+        <div class="figview__head">
+          <div class="figview__intro">
+            <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
+            <div>
+              <h3>Every machine draws itself</h3>
+              <p>Figures are computed from the configuration: blocks sized by their compute and capacity, connected the way the machine is. The same bytes for the same design, in light and dark, from <code>arch.figure()</code>, <code>simpipe arch figure</code> or the app's <em>Export figure</em>.</p>
+            </div>
+          </div>
+          <div class="seg" role="tablist" aria-label="Example architecture figures">
+            <button class="seg__btn" role="tab" type="button" id="fig-tab-octa" aria-controls="fig-panel-octa" aria-selected="true">8-core ring</button>
+            <button class="seg__btn" role="tab" type="button" id="fig-tab-mac" aria-controls="fig-panel-mac" aria-selected="false" tabindex="-1">Python MAC unit</button>
+            <button class="seg__btn" role="tab" type="button" id="fig-tab-gpu" aria-controls="fig-panel-gpu" aria-selected="false" tabindex="-1">GPU tile unit</button>
+          </div>
+        </div>
+        <div class="figview__stage">
+          <div class="figview__panel" role="tabpanel" id="fig-panel-octa" aria-labelledby="fig-tab-octa">
+            <div class="figview__img">
+              <a class="only-dark" href="assets/img/arch-mobile-octa-dark.svg"><img src="assets/img/arch-mobile-octa-dark.svg" width="1200" height="785" loading="lazy" decoding="async" alt="Architecture figure of mobile-octa: eight 4-wide out-of-order cores, one drawn in full with its front end, instruction window, functional units and private caches, on a ring with four 2 MiB L3 slices and two LPDDR5 channels"></a>
+              <a class="only-light" href="assets/img/arch-mobile-octa-light.svg"><img src="assets/img/arch-mobile-octa-light.svg" width="1200" height="785" loading="lazy" decoding="async" alt="Architecture figure of mobile-octa: eight 4-wide out-of-order cores, one drawn in full with its front end, instruction window, functional units and private caches, on a ring with four 2 MiB L3 slices and two LPDDR5 channels"></a>
+            </div>
+            <figcaption class="figview__cap"><span><strong>mobile-octa</strong> from the library: eight out-of-order cores, a ring with four L3 slices and two LPDDR5 channels.</span><code>simpipe arch figure mobile-octa -o octa.svg</code></figcaption>
+          </div>
+          <div class="figview__panel" role="tabpanel" id="fig-panel-mac" aria-labelledby="fig-tab-mac">
+            <div class="figview__img">
+              <a class="only-dark" href="assets/img/arch-mac-soc-py-dark.svg"><img src="assets/img/arch-mac-soc-py-dark.svg" width="1200" height="440" loading="lazy" decoding="async" alt="Architecture figure of mac-soc-py: a dual-issue in-order core whose functional units sit next to a MAC-array custom unit written in Python, marked PY, with private L1 and L2 caches and one DRAM channel"></a>
+              <a class="only-light" href="assets/img/arch-mac-soc-py-light.svg"><img src="assets/img/arch-mac-soc-py-light.svg" width="1200" height="440" loading="lazy" decoding="async" alt="Architecture figure of mac-soc-py: a dual-issue in-order core whose functional units sit next to a MAC-array custom unit written in Python, marked PY, with private L1 and L2 caches and one DRAM channel"></a>
+            </div>
+            <figcaption class="figview__cap"><span><strong>mac-soc-py</strong>: a dual-issue in-order core with a MAC array written in Python, marked PY.</span><code>simpipe arch figure mac-soc-py -o mac.svg</code></figcaption>
+          </div>
+          <div class="figview__panel" role="tabpanel" id="fig-panel-gpu" aria-labelledby="fig-tab-gpu">
+            <div class="figview__img">
+              <a class="only-dark" href="assets/img/arch-tile-mma-gpu-py-dark.svg"><img src="assets/img/arch-tile-mma-gpu-py-dark.svg" width="1200" height="964" loading="lazy" decoding="async" alt="Architecture figure of tile-mma-gpu-py: four compute units, each with two SG schedulers, ALU, SFU, load/store and matrix pipes, a tile matrix-multiply unit written in Python, local memory, registers and an L1, above a crossbar, a shared L2 and four DRAM channels"></a>
+              <a class="only-light" href="assets/img/arch-tile-mma-gpu-py-light.svg"><img src="assets/img/arch-tile-mma-gpu-py-light.svg" width="1200" height="964" loading="lazy" decoding="async" alt="Architecture figure of tile-mma-gpu-py: four compute units, each with two SG schedulers, ALU, SFU, load/store and matrix pipes, a tile matrix-multiply unit written in Python, local memory, registers and an L1, above a crossbar, a shared L2 and four DRAM channels"></a>
+            </div>
+            <figcaption class="figview__cap"><span><strong>tile-mma-gpu-py</strong>: four CUs, each with a tile matrix-multiply unit written in Python.</span><code>simpipe arch figure tile-mma-gpu-py -o gpu.svg</code></figcaption>
+          </div>
+        </div>
+      </figure>
+
+      <div class="v7__cards">
+        <article class="feature">
+          <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+          <h3>A library you can grow</h3>
+          <p>Eleven ready-made designs ship next to the presets, from a classroom pipeline to a 16-core mesh server and GPUs with matrix units. Install yours, and its name works wherever a preset name does.</p>
+          <div class="code code--compact code--flush">
+<pre tabindex="0"><code>simpipe arch list
+simpipe run coremark -c mobile-octa
+simpipe arch install edge-quad.toml</code></pre>
+          </div>
+          <ul class="feature__list"><li>In the app's machine picker, with import and save</li><li><code>$SIMPIPE_ARCH_PATH</code> shares a folder with a class</li></ul>
+        </article>
+        <article class="feature">
+          <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+          <h3>Custom hardware in Python</h3>
+          <p>A MAC array, a matrix engine or a fused SG-wide operation as a small NumPy class with typed ports. Programs reach it with <code>cx</code> instructions on the CPU and <code>xop</code> instructions on the GPU, and the timing model charges its latency and its memory traffic through the caches.</p>
+          <ul class="feature__list"><li>NumPy, with PyTorch for operators NumPy lacks</li><li>Queued ops batch many calls into one</li><li>Warnings for slow, leaky or non-deterministic code</li></ul>
+        </article>
+        <article class="feature">
+          <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+          <h3>Python mode, only when you ask</h3>
+          <p>The command line and the app have no Python inside. Turn on Python mode in the app's Settings, with <code>simpipe python enable</code> or with the installer's <code>--with-python</code>, and simpipe sets up a private environment of about 60&nbsp;MB. One command removes it again.</p>
+          <ul class="feature__list"><li>Off by default; Rust-only machines never need it</li><li>A file runs Python only if it ships with simpipe, you installed it, or you allow it for one run</li></ul>
+        </article>
+      </div>
+
+      <div class="cost" role="group" aria-labelledby="cost-title">
+        <div class="cost__text">
+          <h3 id="cost-title"><svg class="icon" aria-hidden="true"><use href="#i-alert"/></svg>An honest note on speed</h3>
+          <p>Every call into a Python component crosses from the Rust engine into Python and back, so run time grows with how often a program calls it. Keep calls a hundred instructions or more apart, do a tile of work in each, and switch to the built-in Rust units once a design settles.</p>
+        </div>
+        <dl class="cost__grid">
+          <div class="cost__item"><dt>Rust models only, built-in units included</dt><dd><span class="cost__num">1&times;</span><span class="cost__unit">unchanged</span></dd></div>
+          <div class="cost__item"><dt>A call every 100 instructions, queued</dt><dd><span class="cost__num">1.04&times;</span></dd></div>
+          <div class="cost__item"><dt>A call every 100 instructions</dt><dd><span class="cost__num">1.2&times;</span></dd></div>
+          <div class="cost__item"><dt>A call every 10 instructions</dt><dd><span class="cost__num">3&times;</span></dd></div>
+        </dl>
+        <p class="cost__note">CoreMark calling a MAC array written in NumPy, against the same run without calls, on an Apple M4 class machine.</p>
+      </div>
+    </div>
+    <p class="section__foot">Read <a href="guide/custom-architectures.html">Custom architectures in Python</a>, <a href="guide/python-components.html">Python hardware components</a>, <a href="guide/python-mode.html">Python mode</a> and <a href="guide/architecture-figures.html">Architecture figures</a>, or open the <a href="https://github.com/leondavi/simpipe/tree/master/docs/notebooks">notebooks</a>: custom CPUs, a multi-core memory study, a custom GPU, a NumPy accelerator, a GPU matrix unit in Python and PyTorch components.</p>
+  </div>
+</section>
+
 <!-- ============================== NEW IN 0.1.6 ============================== -->
-<section class="section" id="new" aria-labelledby="new-title">
+<section class="section section--alt" id="new" aria-labelledby="new-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">New in 0.1.6</p>
@@ -328,7 +454,7 @@
 </section>
 
 <!-- ============================== FEATURES ============================== -->
-<section class="section section--alt" id="features" aria-labelledby="features-title">
+<section class="section" id="features" aria-labelledby="features-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Features</p>
@@ -389,7 +515,7 @@
 </section>
 
 <!-- ============================== ARCHITECTURE ============================== -->
-<section class="section" id="architecture" aria-labelledby="arch-title">
+<section class="section section--alt" id="architecture" aria-labelledby="arch-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Architecture</p>
@@ -540,7 +666,7 @@
 </section>
 
 <!-- ============================== GALLERY ============================== -->
-<section class="section section--alt" id="gallery" aria-labelledby="gallery-title">
+<section class="section" id="gallery" aria-labelledby="gallery-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Screenshot tour</p>
@@ -552,6 +678,8 @@
         <p class="tour__group">Start</p>
         <button role="tab" class="tour__tab" aria-selected="true" data-src="assets/screenshots/00-home.png" data-alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks">
           <span class="tour__name">Home</span><span class="tour__desc">One-click demos and bundled open-source benchmarks</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/28-program-menu-hover.png" data-alt="PROGRAM menu listing the built-in demos and bundled benchmarks, with a hover card for CoreMark that gives its description, what it stresses, the ISAs it runs on, its size and its origin and license">
+          <span class="tour__name">Program menu</span><span class="tour__desc">Every program with a hover card: what it stresses, size, origin</span></button>
         <p class="tour__group">CPU mode</p>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/01-cpu-dashboard.png" data-alt="simpipe GUI dashboard with KPI tiles, top-down breakdown and time series of IPC, L1D miss rate, MPKI and ROB occupancy">
           <span class="tour__name">Dashboard</span><span class="tour__desc">KPIs, top-down breakdown, IPC and miss-rate time series</span></button>
@@ -575,6 +703,8 @@
           <span class="tour__name">Sweep</span><span class="tour__desc">Any parameter, parallel runs, CSV export</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/17-cpu-architecture.png" data-alt="Architecture tab: a top view of the out-of-order core, its caches and memory controller, each block coloured by utilization">
           <span class="tour__name">Architecture</span><span class="tour__desc">The chip as a live heat map of utilization or power</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/27-cpu-architecture-custom-units.png" data-alt="Architecture tab of an out-of-order core with custom units: a built-in MAC array badged RS and two units written in Python badged PY, beside the core's own functional units, each coloured by utilization">
+          <span class="tour__name">Custom units</span><span class="tour__desc">Built-in and Python units drawn in the core, badged RS and PY</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/19-cpu-compare.png" data-alt="Compare tab: the same program on two machines, with the speedup, a table of key statistics and their differences, and overlaid IPC over time">
           <span class="tour__name">Compare</span><span class="tour__desc">Two runs side by side, with deltas and time series</span></button>
         <p class="tour__group">GPU mode</p>
@@ -584,6 +714,8 @@
           <span class="tour__name">Launch</span><span class="tour__desc">Grid, work-group size, buffers and scalars</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-CU IPC">
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/26-gpu-ipc-per-cu.png" data-alt="GPU dashboard's IPC per CU card for a tiled matrix multiply on 16 CUs: each CU's IPC against its peak, coloured by utilization, with the mean, minimum, maximum and a 28 percent imbalance">
+          <span class="tour__name">IPC per CU</span><span class="tour__desc">Each CU against its peak, with mean, min, max and imbalance</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/gpu-cores-barrier.png" data-alt="Cores tab in GPU mode during a paused launch of a reduction: four CUs, the selected CU's work-groups with one gathering at barrier 0 (7 of 8 SGs arrived), its schedulers, and a table of its sub-groups with their instructions, active lanes and what each waits on">
           <span class="tour__name">Cores</span><span class="tour__desc">Every CU, WG and SG; WGs gathering at barriers</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/25-gpu-cores-live.png" data-alt="Cores tab in GPU mode during a tiled matrix multiply on 16 CUs: a grid of compute units with their pipelines, the selected CU's occupancy, local memory, registers and pipeline utilization, and its sub-groups">
@@ -598,7 +730,7 @@
           <img class="tour__img" src="assets/screenshots/00-home.png" width="1600" height="900" alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks" loading="lazy" decoding="async">
         </div>
         <div class="tour__caption">
-          <span class="tour__count">1 / 20</span>
+          <span class="tour__count">1 / 23</span>
           <span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span>
           <button class="tour__expand" type="button" aria-label="Open the screenshot full size"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg><span>Full size</span></button>
         </div>
@@ -634,7 +766,7 @@
 </dialog>
 
 <!-- ============================== GET STARTED ============================== -->
-<section class="section" id="start" aria-labelledby="start-title">
+<section class="section section--alt" id="start" aria-labelledby="start-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Get started</p>
@@ -670,40 +802,50 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
         <h3 class="dl-heading">Python</h3>
         <div class="code">
           <div class="code__bar"><span class="code__lang">Python 3.9+ &middot; Linux, macOS, Windows</span><button class="copy-btn" type="button" aria-label="Copy the pip install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6</code></pre>
+<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7</code></pre>
         </div>
+        <h3 class="dl-heading">Python mode (optional)</h3>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">macOS and Linux &middot; with Python mode</span><button class="copy-btn" type="button" data-copy-text="curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh -s -- --with-python" aria-label="Copy the install command with Python mode"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh -s -- --with-python</code></pre>
+        </div>
+        <div class="code">
+          <div class="code__bar"><span class="code__lang">Windows &middot; PowerShell, with Python mode</span><button class="copy-btn" type="button" data-copy-text="$env:SIMPIPE_WITH_PYTHON = &quot;1&quot;; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex" aria-label="Copy the Windows install command with Python mode"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
+<pre tabindex="0"><code>$env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex</code></pre>
+        </div>
+        <p class="tabs__note">Python mode lets the command line and the app run architectures with <a href="guide/python-components.html">hardware components written in Python</a>. It sets up a private Python environment (Python 3.9+ needed, about 60 MB; add <code>--torch</code> for PyTorch) and is off unless you ask for it: with this flag, from the app's Settings, or later with <code>simpipe python enable</code>. If it can't be set up, simpipe is still installed. See <a href="guide/python-mode.html">Python mode</a>.</p>
         <h3 class="dl-heading">Or download an installer</h3>
         <div class="dl-grid">
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe_0.1.6-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe_0.1.6-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.6-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe_0.1.7-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe_0.1.7-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.7-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
-            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.6-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.7-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
           </div>
           <div class="dl-card" data-os="windows">
             <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.6/simpipe-0.1.6-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
             <p class="dl-card__note">Double-click the installer: it installs simpipe for you, with no administrator rights (or for all users), adds it to your PATH and the Start menu, and lists it in Settings &rsaquo; Apps for a clean uninstall. Or unzip the portable folder anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>. Neither is signed yet, so SmartScreen says &ldquo;Windows protected your PC&rdquo; the first time: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.6">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.7">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -732,7 +874,7 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.6</code></pre>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -822,7 +964,7 @@ pip install maturin &amp;&amp; maturin develop     <span class="c"># the Python 
 </section>
 
 <!-- ============================== ACCURACY ============================== -->
-<section class="section section--alt" id="accuracy" aria-labelledby="accuracy-title">
+<section class="section" id="accuracy" aria-labelledby="accuracy-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Accuracy you can verify</p>
@@ -881,7 +1023,7 @@ maturin develop &amp;&amp; pytest</code></pre>
 </section>
 
 <!-- ============================== TEACHING ============================== -->
-<section class="section" id="teaching" aria-labelledby="teaching-title">
+<section class="section section--alt" id="teaching" aria-labelledby="teaching-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">For teaching and research</p>
@@ -962,15 +1104,16 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
 </section>
 
 <!-- ============================== CITE ============================== -->
-<section class="section section--alt" id="cite" aria-labelledby="cite-title">
+<section class="section" id="cite" aria-labelledby="cite-title">
   <div class="container cite">
     <div class="cite__text">
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.6) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.7) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
-      <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.</p>
+      <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.<br>
+      <strong>Bundled benchmarks:</strong> CoreMark (EEMBC), Dhrystone 2.1, Embench-IoT, the Computer Language Benchmarks Game and MachSuite on the CPU; Rodinia, SHOC, Parboil and the Khronos OpenCL SDK on the GPU. Each keeps its own license, listed in <a href="https://github.com/leondavi/simpipe/tree/master/examples/third_party"><code>examples/third_party</code></a> and <a href="https://github.com/leondavi/simpipe/tree/master/examples/gpu/thirdparty"><code>examples/gpu/thirdparty</code></a>.</p>
     </div>
     <div class="code cite__code">
       <div class="code__bar"><span class="code__lang">BibTeX</span><button class="copy-btn" type="button" aria-label="Copy BibTeX entry"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy BibTeX</span></button></div>
@@ -978,7 +1121,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.6</span>},
+  version = {<span class="s">0.1.7</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -987,7 +1130,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
 </section>
 
 <!-- ============================== LIMITATIONS ============================== -->
-<section class="section" id="limitations" aria-labelledby="limits-title">
+<section class="section section--alt" id="limitations" aria-labelledby="limits-title">
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Limitations</p>
@@ -1027,6 +1170,8 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <h2>Documentation</h2>
       <a href="guide/index.html">Guides</a>
       <a href="guide/quick-start.html">Quick start</a>
+      <a href="guide/custom-architectures.html">Custom architectures</a>
+      <a href="guide/python-components.html">Python hardware components</a>
       <a href="guide/teaching.html">Teaching labs</a>
       <a href="https://github.com/leondavi/simpipe#readme">README</a>
       <a href="https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md">GPU ISA reference</a>
@@ -1038,9 +1183,10 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <a href="#film">The film</a>
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
-      <a href="#new">New</a>
+      <a href="#custom">New in 0.1.7</a>
       <a href="#start">Get started</a>
       <a href="#accuracy">Accuracy</a>
+      <a href="#limitations">Limitations</a>
       <a href="#cite">Cite</a>
     </nav>
   </div>

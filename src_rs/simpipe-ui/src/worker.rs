@@ -17,8 +17,59 @@ use simpipe_core::stats::SimStats;
 /// What to simulate on the CPU.
 #[derive(Clone, Debug)]
 pub enum Source {
-    Program { prog: Program, name: String, args: Vec<String> },
+    Program { prog: Program, name: String, args: Vec<String>, io: RunSpec },
     Trace { path: String },
+}
+
+/// What a program reads besides its arguments: a standard-input file,
+/// environment entries and host files or folders it can open (the CLI's
+/// `--stdin`, `--env`, `--file` and `--mount`). The host files are read
+/// when the program loads, never written.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RunSpec {
+    pub stdin: Option<std::path::PathBuf>,
+    /// `KEY=VALUE` entries (they extend PATH, HOME and LANG).
+    pub env: Vec<String>,
+    /// (guest path, host file or folder); a folder maps recursively.
+    pub files: Vec<(String, std::path::PathBuf)>,
+}
+
+impl RunSpec {
+    pub fn is_empty(&self) -> bool {
+        self.stdin.is_none() && self.env.is_empty() && self.files.is_empty()
+    }
+
+    /// Read the host files into the engine's run inputs.
+    pub fn build(&self) -> Result<simpipe_core::sim::RunIo, String> {
+        for kv in &self.env {
+            if !kv.contains('=') || kv.starts_with('=') {
+                return Err(format!("environment entry `{kv}` is not KEY=VALUE"));
+            }
+        }
+        let read = |p: &std::path::Path| {
+            simpipe_core::hostpath::read_input(p, simpipe_core::hostpath::MAX_PROGRAM_BYTES)
+                .map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let stdin = match &self.stdin {
+            Some(p) => read(p)?,
+            None => Vec::new(),
+        };
+        let mut files = Vec::new();
+        for (guest, host) in &self.files {
+            if !guest.starts_with('/') {
+                return Err(format!("guest path `{guest}` must be absolute (start with /)"));
+            }
+            if host.is_dir() {
+                for (rel, path) in simpipe_core::hostpath::tree_files(host)? {
+                    files.push((format!("{}/{rel}", guest.trim_end_matches('/')), read(&path)?));
+                }
+            } else {
+                files.push((guest.clone(), read(host)?));
+            }
+        }
+        Ok(simpipe_core::sim::RunIo { env: self.env.clone(), stdin, files, units: Default::default() })
+    }
 }
 
 impl Source {
@@ -33,11 +84,16 @@ impl Source {
 
     pub fn build(&self, cfg: SimConfig) -> Result<Simulation, String> {
         match self {
-            Source::Program { prog, name, args } => {
+            Source::Program { prog, name, args, io } => {
                 // With no arguments the program still gets its name as
                 // argv[0], as in the CLI, so both give the same results.
                 let argv = if args.is_empty() { std::slice::from_ref(name) } else { args.as_slice() };
-                let mut sim = Simulation::new(cfg, prog, argv).map_err(|e| e.to_string())?;
+                let mut sim = if io.is_empty() {
+                    Simulation::new(cfg, prog, argv).map_err(|e| e.to_string())?
+                } else {
+                    Simulation::new_io(cfg, std::slice::from_ref(prog), argv, &io.build()?)
+                        .map_err(|e| e.to_string())?
+                };
                 if let Some(m) = sim.meta.programs.first_mut() {
                     m.name = name.clone();
                 }
@@ -131,6 +187,11 @@ pub fn parse_scalar(s: &str) -> Result<u32, String> {
 }
 
 pub enum Cmd {
+    /// The generation of the commands that follow: a load, reset or new
+    /// configuration starts one. Snapshots, load notices and errors carry
+    /// it, so the UI can drop those of an earlier program or run that were
+    /// already on their way.
+    Generation(u64),
     Load {
         source: Source,
         cfg: Box<SimConfig>,
@@ -176,6 +237,25 @@ pub enum Cmd {
     /// The core shown in detail on the Cores tab: its recent PCs come
     /// with disassembly.
     SetCoresFocus(Option<usize>),
+    /// The app is closing: stop the GPU launch and any run in the Python
+    /// environment (its child process included), answer on the sender once
+    /// they have stopped (or after [`SHUTDOWN_WAIT`]), then end the worker.
+    Shutdown(Sender<()>),
+    /// Panic on the worker thread (tests of the recovery).
+    #[cfg(test)]
+    TestPanic,
+}
+
+/// The longest the worker waits at shutdown for a run in the Python
+/// environment to stop: it asks the child to stop, then kills it.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(4);
+
+/// The message of a caught panic.
+pub(crate) fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown error".into())
 }
 
 /// How fast a running GPU launch advances.
@@ -243,6 +323,9 @@ pub struct GpuSnap {
 }
 
 pub struct Snapshot {
+    /// The generation of the load or reset it belongs to (see
+    /// [`Cmd::Generation`]): the UI drops snapshots of an earlier one.
+    pub gen: u64,
     pub stats: SimStats,
     /// Every core's statistics combined (`SimStats::all_cores`), computed
     /// once per snapshot instead of once per frame.
@@ -344,8 +427,13 @@ pub fn gap_note(bytes: u64) -> String {
 /// Merge a snapshot the UI never took into the next one: its output comes
 /// first (a gap between them marked in the text), within the Console's
 /// limit.
+pub(crate) fn merge_snapshots_pub(old: Box<Snapshot>, new: &mut Snapshot) {
+    merge_snapshots(old, new)
+}
+
 fn merge_snapshots(old: Box<Snapshot>, new: &mut Snapshot) {
-    if new.output_reset {
+    // A snapshot of an earlier generation is dropped, not merged.
+    if new.output_reset || old.gen != new.gen {
         return;
     }
     let mut out = old.output_new;
@@ -394,7 +482,9 @@ pub fn cores_snapshot(run: &LaunchRun, cfg: &GpuConfig, detail: u32) -> GpuCores
 }
 
 pub enum Event {
+    /// A program loaded, in generation `gen`.
     Loaded {
+        gen: u64,
         name: String,
         symbols: BTreeMap<u64, String>,
     },
@@ -403,7 +493,10 @@ pub enum Event {
     /// A new snapshot is waiting in [`WorkerHandle::snapshots`].
     Snapshot,
     Log(String),
-    Error(String),
+    /// A warning for the log panel (a Python component's, for example).
+    Warn(String),
+    /// A CPU run's error, in its generation.
+    Error(u64, String),
     Kanata(String),
     /// A launch ended, with its epoch.
     GpuDone(u64, Box<GpuResult>),
@@ -436,6 +529,8 @@ pub fn spawn(repaint: impl Fn() + Send + Sync + 'static) -> WorkerHandle {
 type Repaint = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 struct Worker {
+    /// The current generation (see [`Cmd::Generation`]).
+    gen: u64,
     tx: Sender<Event>,
     repaint: Repaint,
     sim: Option<Simulation>,
@@ -465,6 +560,10 @@ struct Worker {
     /// starts the output over.
     out_sent: u64,
     out_reset: bool,
+    /// The machine has Python components: runs are delegated to the
+    /// Python environment (see `delegated.rs`).
+    delegated: bool,
+    deleg: Option<crate::delegated::Delegated>,
 }
 
 impl Worker {
@@ -475,6 +574,7 @@ impl Worker {
 
     fn new(tx: Sender<Event>, repaint: Repaint, snapshots: Mailbox<Snapshot>, gpu_snapshots: Mailbox<GpuSnap>) -> Self {
         Worker {
+            gen: 0,
             tx,
             repaint,
             sim: None,
@@ -497,6 +597,8 @@ impl Worker {
             gpu_snapshots,
             out_sent: 0,
             out_reset: true,
+            delegated: false,
+            deleg: None,
         }
     }
 
@@ -521,18 +623,62 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             };
-            if let Some(c) = cmd {
-                self.handle(c);
-                continue;
+            if let Some(Cmd::Shutdown(ack)) = cmd {
+                self.shutdown();
+                let _ = ack.send(());
+                return;
             }
-            if self.running {
-                self.advance();
+            // A panic in the simulator stops this run with an error instead
+            // of ending the worker (which would leave the app waiting).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(c) = cmd {
+                    self.handle(c);
+                } else if self.running {
+                    self.advance();
+                }
+            }));
+            if let Err(p) = r {
+                self.recover(&panic_text(&*p));
+            }
+        }
+    }
+
+    /// After a panic: drop the simulation (its state may be inconsistent)
+    /// and report the error.
+    fn recover(&mut self, msg: &str) {
+        self.running = false;
+        self.sim = None;
+        self.send(Event::Error(
+            self.gen,
+            format!("internal error: {msg}; the simulation was stopped (reset or load the program to start again)"),
+        ));
+    }
+
+    /// Stop everything this worker started, for the app's exit.
+    fn shutdown(&mut self) {
+        self.running = false;
+        if let Some(g) = self.gpu.take() {
+            let _ = g.send(GpuCmd::Stop);
+        }
+        if let Some(d) = self.deleg.take() {
+            d.silence();
+            let t0 = Instant::now();
+            while !d.finished() && t0.elapsed() < SHUTDOWN_WAIT {
+                thread::sleep(Duration::from_millis(10));
             }
         }
     }
 
     fn handle(&mut self, c: Cmd) {
+        if let Cmd::Generation(g) = c {
+            self.gen = g;
+            return;
+        }
+        if self.delegated && self.handle_delegated(&c) {
+            return;
+        }
         match c {
+            Cmd::Generation(_) => {}
             Cmd::Load { source, cfg } => {
                 self.running = false;
                 self.source = Some(source);
@@ -595,7 +741,7 @@ impl Worker {
                         self.send(Event::Log(msg.clone()));
                         self.send(Event::Notice(msg));
                     }
-                    Err(e) => self.send(Event::Error(format!("sampled run failed: {e}"))),
+                    Err(e) => self.send(Event::Error(self.gen, format!("sampled run failed: {e}"))),
                 }
                 self.snapshot();
             }
@@ -645,7 +791,13 @@ impl Worker {
                             running: run,
                             detail: 0,
                         };
-                        if let Some(r) = s.run(*cfg, &source, grid, block, &buffers, &scalars, grx) {
+                        // A panic in the simulator ends the launch with an
+                        // error instead of leaving the app waiting for it.
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            s.run(*cfg, &source, grid, block, &buffers, &scalars, grx)
+                        }))
+                        .unwrap_or_else(|p| Some(Err(format!("internal error: {}", panic_text(&*p)))));
+                        if let Some(r) = r {
                             let _ = tx.send(match r {
                                 Ok(res) => Event::GpuDone(epoch, Box::new(res)),
                                 Err(e) => Event::GpuError(epoch, e),
@@ -680,11 +832,34 @@ impl Worker {
                     self.snapshot();
                 }
             }
+            #[cfg(test)]
+            Cmd::TestPanic => panic!("a test panic"),
+            // Handled in `run` (it ends the worker).
+            Cmd::Shutdown(ack) => {
+                self.shutdown();
+                let _ = ack.send(());
+            }
         }
     }
 
     fn rebuild(&mut self) {
         let (Some(src), Some(cfg)) = (self.source.clone(), self.cfg.clone()) else { return };
+        // A delegated run in progress ends (its last snapshot is dropped).
+        if let Some(d) = self.deleg.take() {
+            d.silence();
+        }
+        // A configuration whose units cannot be read fails to build below.
+        self.delegated = crate::delegated::python_units(&cfg).is_ok_and(|u| !u.is_empty());
+        if self.delegated {
+            self.sim = None;
+            self.running = false;
+            self.send(Event::Loaded { gen: self.gen, name: src.name(), symbols: Default::default() });
+            self.send(Event::Log(format!(
+                "{} is ready to run in the Python environment (the machine has Python components)",
+                src.name()
+            )));
+            return;
+        }
         let t = Instant::now();
         // The output starts over with the new run.
         self.out_sent = 0;
@@ -693,14 +868,56 @@ impl Worker {
             Ok(sim) => {
                 let symbols = sim.symbols.clone();
                 self.sim = Some(sim);
-                self.send(Event::Loaded { name: src.name(), symbols });
+                self.send(Event::Loaded { gen: self.gen, name: src.name(), symbols });
                 self.send(Event::Log(format!("loaded {} in {:.0} ms", src.name(), t.elapsed().as_secs_f64() * 1e3)));
                 self.snapshot();
             }
             Err(e) => {
                 self.sim = None;
-                self.send(Event::Error(format!("cannot load {}: {e}", src.name())));
+                self.send(Event::Error(self.gen, format!("cannot load {}: {e}", src.name())));
             }
+        }
+    }
+
+    /// Commands for a machine with Python components; true if handled.
+    fn handle_delegated(&mut self, c: &Cmd) -> bool {
+        match c {
+            Cmd::Run => {
+                if self.deleg.as_ref().is_some_and(|d| !d.finished()) {
+                    return true;
+                }
+                let (Some(src), Some(cfg)) = (&self.source, &self.cfg) else { return true };
+                match crate::delegated::request(src, cfg) {
+                    Ok(req) => {
+                        self.deleg = Some(crate::delegated::start(
+                            req,
+                            self.gen,
+                            self.tx.clone(),
+                            self.snapshots.clone(),
+                            self.repaint.clone(),
+                        ));
+                    }
+                    Err(e) => self.send(Event::Error(self.gen, e)),
+                }
+                true
+            }
+            Cmd::Pause => {
+                if let Some(d) = &self.deleg {
+                    d.stop();
+                }
+                true
+            }
+            Cmd::Reset => {
+                if let Some(d) = self.deleg.take() {
+                    d.silence();
+                }
+                true
+            }
+            Cmd::Step(_) | Cmd::StepInsts(_) | Cmd::RunSampled | Cmd::Kanata => {
+                self.send(Event::Notice(crate::delegated::NO_STEPPING.into()));
+                true
+            }
+            _ => false,
         }
     }
 
@@ -708,7 +925,7 @@ impl Worker {
         let Some(sim) = self.sim.as_mut() else { return };
         if let Err(e) = sim.step(n) {
             self.running = false;
-            self.send(Event::Error(e.to_string()));
+            self.send(Event::Error(self.gen, e.to_string()));
         }
     }
 
@@ -733,7 +950,7 @@ impl Worker {
         let cycles = sim.now - start;
         if let Some(e) = err {
             self.running = false;
-            self.send(Event::Error(e));
+            self.send(Event::Error(self.gen, e));
         }
         if capped && notify {
             self.send(Event::Notice(format!(
@@ -867,6 +1084,7 @@ impl Worker {
             }
         }
         let snap = Snapshot {
+            gen: self.gen,
             all_cores: stats.all_cores(),
             committed: sim.committed_insts(),
             fine,
@@ -928,16 +1146,17 @@ impl GpuSession<'_> {
         let setup = || -> Result<(Gpu, simpipe_core::gpu::Kernel, Vec<u32>, Vec<u64>), String> {
             let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
             let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
-            let mut params = Vec::new();
             let mut addrs = Vec::new();
             for (i, b) in buffers.iter().enumerate() {
                 let words = b.initial_words(i)?;
                 let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
                 gpu.write_u32s(addr, &words);
-                params.push(addr as u32);
                 addrs.push(addr);
             }
-            params.extend_from_slice(scalars);
+            // Buffers and scalars bind to the parameters by kind when the
+            // kernel declares them (OpenCL kernels), else buffers first.
+            let words: Vec<u32> = addrs.iter().map(|&a| a as u32).collect();
+            let params = k.bind_args(&words, scalars).map_err(|e| e.to_string())?;
             Ok((gpu, k, params, addrs))
         };
         let (mut gpu, k, params, addrs) = match setup() {
@@ -1077,16 +1296,15 @@ fn gpu_launch(
 ) -> Result<GpuResult, String> {
     let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
     let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
-    let mut params = Vec::new();
     let mut addrs = Vec::new();
     for (i, b) in buffers.iter().enumerate() {
         let words = b.initial_words(i)?;
         let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
         gpu.write_u32s(addr, &words);
-        params.push(addr as u32);
         addrs.push(addr);
     }
-    params.extend_from_slice(scalars);
+    let words: Vec<u32> = addrs.iter().map(|&a| a as u32).collect();
+    let params = k.bind_args(&words, scalars).map_err(|e| e.to_string())?;
     let stats = gpu.launch(&k, grid, block, &params).map_err(|e| e.to_string())?;
     let out = buffers.iter().zip(addrs).map(|(b, a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect();
     Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None })
@@ -1103,7 +1321,12 @@ mod tests {
             ".text\n_start:\n  ld t0, 8(sp)\n  li a0, 0\n1:\n  lbu t1, 0(t0)\n  beqz t1, 2f\n  addi a0, a0, 1\n  \
                    addi t0, t0, 1\n  j 1b\n2:\n  li a7, 93\n  ecall\n";
         let name = "argv0.s".to_string();
-        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: name.clone(), args: vec![] };
+        let source = Source::Program {
+            prog: Program::RiscvAsm(src.into()),
+            name: name.clone(),
+            args: vec![],
+            io: Default::default(),
+        };
         let mut sim = source.build(simpipe_core::config::preset("ooo-small").unwrap()).unwrap();
         let st = sim.run().unwrap();
         assert_eq!(st.exit_code, Some(name.len() as i64));
@@ -1209,6 +1432,44 @@ mod tests {
         assert_eq!(done.buffers, reference.buffers);
     }
 
+    /// A panic on the worker thread becomes an error event; the worker
+    /// keeps serving commands, and a shutdown ends it.
+    #[test]
+    fn a_worker_panic_is_an_error_and_the_worker_lives_on() {
+        let h = spawn(|| {});
+        h.tx.send(Cmd::Generation(7)).unwrap();
+        h.tx.send(Cmd::TestPanic).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let msg = loop {
+            assert!(Instant::now() < deadline, "no error event");
+            if let Ok(Event::Error(gen, m)) = h.rx.recv_timeout(Duration::from_secs(1)) {
+                assert_eq!(gen, 7);
+                break m;
+            }
+        };
+        assert!(msg.contains("internal error: a test panic"), "{msg}");
+        load_tiny(&h);
+        h.tx.send(Cmd::Step(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline, "the worker stopped serving commands");
+            if let Some(s) = snapshot_event(&h, h.rx.recv_timeout(Duration::from_secs(1))) {
+                if s.cycle >= 5 {
+                    break;
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        h.tx.send(Cmd::Shutdown(tx)).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok());
+        // The worker has ended: its command channel is closed.
+        let t0 = Instant::now();
+        while h.tx.send(Cmd::Pause).is_ok() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "the worker did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn worker_runs_a_program() {
         let h = spawn(|| {});
@@ -1216,6 +1477,7 @@ mod tests {
             prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
             name: "demo".into(),
             args: vec![],
+            io: Default::default(),
         };
         let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
         cfg.sim.pipeview_capacity = 64;
@@ -1241,6 +1503,7 @@ mod tests {
             prog: Program::RiscvAsm(crate::wizard::EXAMPLE_ASM.into()),
             name: "tiny".into(),
             args: vec![],
+            io: Default::default(),
         };
         let cfg = simpipe_core::config::preset("ooo-small").unwrap();
         h.tx.send(Cmd::Load { source: src, cfg: Box::new(cfg) }).unwrap();
@@ -1274,6 +1537,7 @@ mod tests {
             prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
             name: "demo".into(),
             args: vec![],
+            io: Default::default(),
         };
         let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
         cfg.cores = 2;
@@ -1353,7 +1617,7 @@ mod tests {
         let src = ".data\nm: .ascii \"ab\"\n.text\n_start:\n  li s0, 3000\n1:\n  li a7, 64\n  li a0, 1\n  la a1, m\n  \
                    li a2, 2\n  ecall\n  addi s0, s0, -1\n  bnez s0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n";
         let prog = Program::RiscvAsm(src.into());
-        let source = Source::Program { prog: prog.clone(), name: "ab".into(), args: vec![] };
+        let source = Source::Program { prog: prog.clone(), name: "ab".into(), args: vec![], io: Default::default() };
         let cfg = simpipe_core::config::preset("ooo-small").unwrap();
         h.tx.send(Cmd::Load { source, cfg: Box::new(cfg.clone()) }).unwrap();
         // Many snapshots, none taken.
@@ -1396,7 +1660,12 @@ mod tests {
         let src =
             ".data\nm: .ascii \"line\\n\"\n.text\n_start:\n  li s0, 400\n1:\n  li a7, 64\n  li a0, 1\n  la a1, m\n  \
                    li a2, 5\n  ecall\n  addi s0, s0, -1\n  bnez s0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n";
-        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: "lines".into(), args: vec![] };
+        let source = Source::Program {
+            prog: Program::RiscvAsm(src.into()),
+            name: "lines".into(),
+            args: vec![],
+            io: Default::default(),
+        };
         h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
         let mut console = crate::app::Console::default();
         let mut pieces = 0;
@@ -1432,7 +1701,12 @@ mod tests {
                    lui s4, 16\nfill:\n  remu t2, t1, t3\n  addi t2, t2, 97\n  add t4, t0, t1\n  sb t2, 0(t4)\n  addi t1, t1, 1\n  \
                    blt t1, s4, fill\n  li s0, 416\nwrite:\n  li a7, 64\n  li a0, 1\n  la a1, buf\n  mv a2, s4\n  \
                    ecall\n  addi s0, s0, -1\n  bnez s0, write\n  li a7, 93\n  li a0, 0\n  ecall\n";
-        let source = Source::Program { prog: Program::RiscvAsm(src.into()), name: "big".into(), args: vec![] };
+        let source = Source::Program {
+            prog: Program::RiscvAsm(src.into()),
+            name: "big".into(),
+            args: vec![],
+            io: Default::default(),
+        };
         h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
         let mut console = crate::app::Console::default();
         let mut s = next_snapshot(&h);
@@ -1470,6 +1744,7 @@ mod tests {
             prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
             name: "demo".into(),
             args: vec![],
+            io: Default::default(),
         };
         let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
         cfg.cores = 2;
@@ -1565,6 +1840,7 @@ mod tests {
             prog: Program::RiscvAsm(crate::demos::DEMOS[0].source.into()),
             name: "demo".into(),
             args: vec![],
+            io: Default::default(),
         };
         let mut cfg = simpipe_core::config::preset("ooo-small").unwrap();
         cfg.sim.pipeview_capacity = 16;

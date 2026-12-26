@@ -7,12 +7,14 @@ pub mod finale;
 pub mod heat;
 pub mod layout_cpu;
 pub mod layout_gpu;
+pub mod layout_noc;
 pub mod metrics;
 pub mod model;
 pub mod panel;
 pub mod power;
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 use eframe::egui::{
@@ -22,7 +24,7 @@ use serde_json::Value;
 use simpipe_core::config::SimConfig;
 use simpipe_core::gpu::GpuConfig;
 
-use crate::app::{App, Mode};
+use crate::app::{App, Level, Mode};
 use crate::theme;
 use crate::widgets;
 use draw::Opts;
@@ -78,8 +80,50 @@ pub struct ArchView {
     pub finale: Option<finale::Finale>,
     /// Canvas of the last frame (for scripted demos).
     pub canvas: Rect,
-    cfg_cache: Option<(Value, SimConfig, u64)>,
-    gcfg_cache: Option<(Value, GpuConfig, u64)>,
+    /// Parsed configurations: the one the statistics come from (loaded,
+    /// applied or launched) and the editor's (shown before any run).
+    cpu_run: CfgCache<SimConfig>,
+    cpu_edit: CfgCache<SimConfig>,
+    gpu_run: CfgCache<GpuConfig>,
+    gpu_edit: CfgCache<GpuConfig>,
+    /// The configuration on show: CPU and GPU.
+    cpu_shown: Option<Arc<SimConfig>>,
+    gpu_shown: Option<Arc<GpuConfig>>,
+    /// Whether the editor's configuration differs from the one on show,
+    /// for the pair of parsed configurations it was computed for.
+    differs: Option<(usize, usize, bool)>,
+}
+
+/// A parsed configuration, reparsed only when its source changes: a run
+/// configuration when its generation changes, the editor's when its value
+/// does (failures are kept too, so an invalid edit is parsed once).
+struct CfgCache<T> {
+    gen: Option<u64>,
+    value: Option<Value>,
+    cfg: Option<(Arc<T>, u64)>,
+}
+
+impl<T> Default for CfgCache<T> {
+    fn default() -> Self {
+        CfgCache { gen: None, value: None, cfg: None }
+    }
+}
+
+impl<T: serde::de::DeserializeOwned> CfgCache<T> {
+    /// The configuration of generation `gen` (a run's), or of the value
+    /// itself (`gen` None: the editor's), with its hash.
+    fn get(&mut self, gen: Option<u64>, v: &Value) -> Option<(Arc<T>, u64)> {
+        let hit = match gen {
+            Some(g) => self.gen == Some(g),
+            None => self.gen.is_none() && self.value.as_ref() == Some(v),
+        };
+        if !hit {
+            self.cfg = serde_json::from_value::<T>(v.clone()).ok().map(|c| (Arc::new(c), hash_value(v)));
+            self.gen = gen;
+            self.value = if gen.is_none() { Some(v.clone()) } else { None };
+        }
+        self.cfg.clone()
+    }
 }
 
 impl Default for ArchView {
@@ -100,8 +144,13 @@ impl Default for ArchView {
             demo_hover: None,
             finale: None,
             canvas: Rect::NOTHING,
-            cfg_cache: None,
-            gcfg_cache: None,
+            cpu_run: CfgCache::default(),
+            cpu_edit: CfgCache::default(),
+            gpu_run: CfgCache::default(),
+            gpu_edit: CfgCache::default(),
+            cpu_shown: None,
+            gpu_shown: None,
+            differs: None,
         }
     }
 }
@@ -144,20 +193,48 @@ impl ArchView {
         self.video_time.unwrap_or_else(|| self.start.elapsed().as_secs_f64())
     }
 
-    fn cpu_cfg(&mut self, v: &Value) -> Option<(SimConfig, u64)> {
-        if self.cfg_cache.as_ref().is_none_or(|c| &c.0 != v) {
-            let cfg: SimConfig = serde_json::from_value(v.clone()).ok()?;
-            self.cfg_cache = Some((v.clone(), cfg, hash_value(v)));
-        }
-        self.cfg_cache.as_ref().map(|c| (c.1.clone(), c.2))
+    /// The CPU configuration to draw: the one the run's statistics come
+    /// from (`run`: its generation and value) while there are statistics,
+    /// else the editor's. Also notes whether the editor's differs from it.
+    fn cpu_cfg(&mut self, run: Option<(u64, &Value)>, edit: &Value) -> Option<(Arc<SimConfig>, u64)> {
+        let e = self.cpu_edit.get(None, edit);
+        let shown = match run {
+            Some((g, v)) => self.cpu_run.get(Some(g), v),
+            None => e.clone(),
+        };
+        self.note_differs(shown.as_ref().map(|c| &c.0), e.as_ref().map(|c| &c.0));
+        self.cpu_shown = shown.as_ref().map(|c| c.0.clone());
+        shown
     }
 
-    fn gpu_cfg(&mut self, v: &Value) -> Option<(GpuConfig, u64)> {
-        if self.gcfg_cache.as_ref().is_none_or(|c| &c.0 != v) {
-            let cfg: GpuConfig = serde_json::from_value(v.clone()).ok()?;
-            self.gcfg_cache = Some((v.clone(), cfg, hash_value(v)));
+    /// The GPU configuration to draw (see [`Self::cpu_cfg`]).
+    fn gpu_cfg(&mut self, run: Option<(u64, &Value)>, edit: &Value) -> Option<(Arc<GpuConfig>, u64)> {
+        let e = self.gpu_edit.get(None, edit);
+        let shown = match run {
+            Some((g, v)) => self.gpu_run.get(Some(g), v),
+            None => e.clone(),
+        };
+        self.note_differs(shown.as_ref().map(|c| &c.0), e.as_ref().map(|c| &c.0));
+        self.gpu_shown = shown.as_ref().map(|c| c.0.clone());
+        shown
+    }
+
+    /// Remember whether `edit` differs from `shown` (compared once per pair).
+    fn note_differs<T: PartialEq>(&mut self, shown: Option<&Arc<T>>, edit: Option<&Arc<T>>) {
+        let key = (shown.map_or(0, |a| Arc::as_ptr(a) as usize), edit.map_or(0, |a| Arc::as_ptr(a) as usize));
+        if self.differs.is_none_or(|d| (d.0, d.1) != key) {
+            let differs = match (shown, edit) {
+                (Some(a), Some(b)) => !Arc::ptr_eq(a, b) && **a != **b,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            self.differs = Some((key.0, key.1, differs));
         }
-        self.gcfg_cache.as_ref().map(|c| (c.1.clone(), c.2))
+    }
+
+    /// Whether the editor holds changes the view does not show.
+    fn edits_pending(&self) -> bool {
+        self.differs.is_some_and(|d| d.2)
     }
 
     fn update_pin_history(&mut self) {
@@ -174,12 +251,12 @@ impl ArchView {
 
     fn detail_rows(&self, probe: Probe, app_mode: Mode) -> Vec<(String, String)> {
         match app_mode {
-            Mode::Cpu => match &self.cfg_cache {
-                Some((_, cfg, _)) => CpuEval { cfg, w: &self.panel.cpu_win }.detail(probe),
+            Mode::Cpu => match &self.cpu_shown {
+                Some(cfg) => CpuEval { cfg, w: &self.panel.cpu_win }.detail(probe),
                 None => vec![],
             },
-            Mode::Gpu => match &self.gcfg_cache {
-                Some((_, cfg, _)) => GpuEval { cfg, w: &self.panel.gpu_win }.detail(probe, self.panel.regs_per_thread),
+            Mode::Gpu => match &self.gpu_shown {
+                Some(cfg) => GpuEval { cfg, w: &self.panel.gpu_win }.detail(probe, self.panel.regs_per_thread),
                 None => vec![],
             },
         }
@@ -241,20 +318,53 @@ fn toggle(ui: &mut egui::Ui, label: &str, on: bool, tip: &str) -> bool {
 }
 
 impl App {
+    /// Save the architecture figure of the machine on show (the same SVG
+    /// as `simpipe arch figure`, light theme).
+    fn export_arch_figure(&mut self, cpu: Option<&SimConfig>, gpu: Option<&GpuConfig>) {
+        use simpipe_core::figure::{cpu_figure, gpu_figure, FigureOptions};
+        let (svg, name) = match (self.mode, cpu, gpu) {
+            (Mode::Cpu, Some(c), _) => (cpu_figure(c, &FigureOptions::default()), self.preset.clone()),
+            (Mode::Gpu, _, Some(g)) => (gpu_figure(g, &FigureOptions::default()), self.gpu_preset.clone()),
+            _ => return self.log(Level::Error, "the configuration is not valid: no figure to export"),
+        };
+        if self.session.capture {
+            return;
+        }
+        let Some(p) = rfd::FileDialog::new()
+            .set_title("Export the architecture figure (SVG)")
+            .add_filter("SVG", &["svg"])
+            .set_file_name(format!("{name}.svg"))
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&p, svg) {
+            Ok(()) => self.toast(Level::Info, format!("Saved {}", p.display())),
+            Err(e) => self.log(Level::Error, format!("{}: {e}", p.display())),
+        }
+    }
+
     pub(crate) fn arch_tab(&mut self, ui: &mut egui::Ui) {
         let mode = self.mode;
         // ---------------------------------------------------- controls
         let mut cfg_cpu = None;
         let mut cfg_gpu = None;
+        // The statistics on show come from the loaded (or applied) and the
+        // launched configurations: edits show once applied or launched.
         match mode {
-            Mode::Cpu => cfg_cpu = self.arch.cpu_cfg(&self.cfg_value.clone()),
-            Mode::Gpu => {
-                // The statistics on show come from the launched configuration.
-                let v = match (&self.gpu_launch_cfg, &self.gpu_result) {
-                    (Some(c), Some(_)) => c.clone(),
-                    _ => self.gpu_cfg_value.clone(),
+            Mode::Cpu => {
+                let run = match (&self.cpu_run_cfg, &self.snap) {
+                    (Some(c), Some(_)) => Some((self.cpu_run_gen, c)),
+                    _ => None,
                 };
-                cfg_gpu = self.arch.gpu_cfg(&v)
+                cfg_cpu = self.arch.cpu_cfg(run, &self.cfg_value);
+            }
+            Mode::Gpu => {
+                let run = match (&self.gpu_launch_cfg, &self.gpu_result) {
+                    (Some(c), Some(_)) => Some((self.gpu_epoch, c)),
+                    _ => None,
+                };
+                cfg_gpu = self.arch.gpu_cfg(run, &self.gpu_cfg_value);
             }
         }
         ui.horizontal(|ui| {
@@ -325,6 +435,16 @@ impl App {
                 self.arch.flow = !self.arch.flow;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The figure of the configuration on show (the applied or
+                // launched one while a run exists).
+                if widgets::icon_button(ui, widgets::Icon::Export, "Export the architecture figure (SVG)").clicked() {
+                    self.export_arch_figure(cfg_cpu.as_ref().map(|c| &*c.0), cfg_gpu.as_ref().map(|c| &*c.0));
+                }
+                let pending = self.arch.edits_pending()
+                    && match mode {
+                        Mode::Cpu => self.snap.is_some(),
+                        Mode::Gpu => self.gpu_result.is_some(),
+                    };
                 let txt = if self.arch.panel.window_cycles > 0 {
                     let what = if self.arch.whole { "whole" } else { "last" };
                     let watts = if self.arch.panel.power {
@@ -337,6 +457,38 @@ impl App {
                     String::new()
                 };
                 ui.label(theme::hint(txt).font(FontId::monospace(11.5)));
+                if pending {
+                    let (what, how) = match mode {
+                        Mode::Cpu => ("applied", "apply to show edits"),
+                        Mode::Gpu => ("launched", "launch to apply edits"),
+                    };
+                    // The longest form that keeps the controls' spacing on
+                    // its left (narrow windows, the Core picker).
+                    let room = ui.available_width() - ui.spacing().item_spacing.x;
+                    let full = format!("Showing the {what} configuration · {how}");
+                    let short = format!("{} configuration", if what == "applied" { "Applied" } else { "Launched" });
+                    let tip =
+                        format!("{full}. The editor holds changes that the statistics on show were not run with.");
+                    let fit = [full, short].into_iter().find_map(|t| {
+                        let g = egui::WidgetText::from(theme::hint(t)).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::TextStyle::Body,
+                        );
+                        (g.size().x <= room).then_some(g)
+                    });
+                    match fit {
+                        Some(g) => {
+                            ui.label(g).on_hover_text(tip);
+                        }
+                        None => {
+                            let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(r.center(), 3.5, theme::WARN);
+                            resp.on_hover_text(tip);
+                        }
+                    }
+                }
             });
         });
         ui.add_space(6.0);
@@ -369,9 +521,9 @@ impl App {
                     self.arch.hover = None;
                     self.arch.hover_wire = None;
                 }
-                let snap = self.snap.as_ref();
                 let dirty = self.arch.panel.dirty;
-                self.arch.panel.ingest_cpu(now, &cfg, snap.map(|s| &s.stats), snap.map(|s| s.cycle).unwrap_or(0));
+                self.arch.panel.refresh_cpu(&cfg);
+                let snap = self.snap.as_ref();
                 if dirty || self.arch.panel.window_cycles > 0 {
                     self.arch.update_pin_history();
                 }
@@ -394,7 +546,7 @@ impl App {
                     self.arch.hover_wire = None;
                 }
                 let stats = self.gpu_result.as_ref().map(|r| &*r.stats);
-                self.arch.panel.ingest_gpu(now, &cfg, stats, self.gpu_epoch);
+                self.arch.panel.refresh_gpu(&cfg, stats);
                 let hint = (stats.is_none() && !self.gpu_busy)
                     .then_some("Launch a kernel: the compute units heat up as they work.");
                 (self.gpu_busy && self.gpu_running, hint)
@@ -502,8 +654,37 @@ impl App {
             p.galley(r.min + vec2(14.0, 9.0), g, theme::TEXT);
         }
         let legend_r = Rect::from_min_max(pos2(avail.left() + 4.0, canvas.bottom() + 6.0), avail.max);
-        let (title, note) = if a.panel.power { power_legend_text(mode, a.whole) } else { legend_text(mode, a.whole) };
-        draw::legend(&p, legend_r, title, note);
+        let chip = mode == Mode::Cpu && a.panel.scene.blocks.iter().any(|b| matches!(b.probe, Probe::Core(_)));
+        let (title, mut note) =
+            if a.panel.power { power_legend_text(mode, a.whole) } else { legend_text(mode, a.whole, chip) };
+        if chip && !a.panel.power && !a.panel.scene.wires.iter().any(|w| matches!(w.probe, Probe::NocLink(_))) {
+            note = "Cores: IPC / commit width (issue width in order) · wires: requests per port";
+        }
+        // Keys of the bars the view shows.
+        let keys: Vec<(metrics::Extra, &str)> = [
+            (metrics::Extra::Mshr, "MSHRs"),
+            (metrics::Extra::Mispredict, "mispredicts"),
+            (metrics::Extra::Redirect, "BTB redirects"),
+            (metrics::Extra::Contention, "contention"),
+        ]
+        .into_iter()
+        .filter(|(k, _)| {
+            !a.panel.power
+                && a.panel
+                    .scene
+                    .blocks
+                    .iter()
+                    .zip(&a.panel.targets)
+                    .any(|(b, t)| !b.mini && t.extra.is_some_and(|e| e.1 == *k))
+        })
+        .collect();
+        // The custom units' badges the view shows.
+        let badges: Vec<(Color32, &str, &str)> =
+            [(theme::CUSTOM_RS, "RS", "built-in custom unit"), (theme::CUSTOM_PY, "PY", "Python custom unit")]
+                .into_iter()
+                .filter(|(c, ..)| a.panel.scene.blocks.iter().any(|b| b.accent.is_some_and(|(ac, _)| ac == *c)))
+                .collect();
+        draw::legend(&p, legend_r, title, note, &keys, &badges);
         // ---------------------------------------------------- tooltip and card
         let tip = a
             .hover
@@ -672,8 +853,8 @@ fn power_rows(panel: &Panel, i: usize) -> Vec<(String, String)> {
 }
 
 fn power_legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
-    let note = "Share of the energy in the window · 100% = the block with the most power · the clock and parts \
-                without a block are shared within each core · first-order model";
+    let note = "Energy share in the window · 100% = the block with the most power · clock and parts without a \
+                block shared within each core";
     match (mode, whole) {
         (_, false) => ("Power, last 0.3 s (wall clock)", note),
         (Mode::Cpu, true) => ("Power, whole run", note),
@@ -681,27 +862,74 @@ fn power_legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
     }
 }
 
-fn legend_text(mode: Mode, whole: bool) -> (&'static str, &'static str) {
+/// Title and note of the legend (`chip`: the multi-core overview).
+fn legend_text(mode: Mode, whole: bool, chip: bool) -> (&'static str, &'static str) {
     match (mode, whole) {
+        (Mode::Cpu, false) if chip => {
+            ("Utilization, last 0.3 s (wall clock)", "Cores: IPC / commit width · links: flits per cycle")
+        }
+        (Mode::Cpu, true) if chip => ("Utilization, whole run", "Cores: IPC / commit width · links: flits per cycle"),
         (Mode::Cpu, false) => (
             "Utilization, last 0.3 s (wall clock)",
-            "Busy share of each unit · bars: MSHR occupancy (blue), mispredicts (red, full at 20%)",
+            "Units: busy cycles · queues: occupancy · red and amber bars full at 20%",
         ),
-        (Mode::Cpu, true) => (
-            "Utilization, whole run",
-            "Averages since the start · bars: MSHR occupancy (blue), mispredicts (red, full at 20%)",
-        ),
+        (Mode::Cpu, true) => ("Utilization, whole run", "Averages since the start · red and amber bars full at 20%"),
         (Mode::Gpu, false) => (
             "Utilization, last 0.3 s (wall clock)",
-            "Compute Unit (CU): issue-slot use · units: busy cycles · memories: accesses per port",
+            "CU: issue-slot use (hatched: no resident WG) · units: busy cycles · memories: accesses per port",
         ),
-        (Mode::Gpu, true) => ("Utilization, whole launch", "Averages over the launch · bars: MSHR occupancy (blue)"),
+        (Mode::Gpu, true) => (
+            "Utilization, whole launch",
+            "Averages over the launch · CU: issue-slot use (hatched: no resident WG) · units: busy cycles",
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edits_show_once_applied() {
+        use simpipe_core::config::preset;
+        let run = preset("ooo-medium").unwrap();
+        assert_eq!(run.ooo.rob_size, 192);
+        let run_v = serde_json::to_value(&run).unwrap();
+        let mut a = ArchView::default();
+        // A snapshot of the run: 96 entries on average over 1000 cycles.
+        let mut w = metrics::CpuCtr::default();
+        w.cores.push(metrics::CoreCtr { cycles: 1000, ..Default::default() });
+        w.cores[0].act.rob_occ = 96_000;
+        let rob = |a: &mut ArchView, edit: &Value, with_run: bool| {
+            let (cfg, _) = a.cpu_cfg(with_run.then_some((1, &run_v)), edit).unwrap();
+            CpuEval { cfg: &cfg, w: &w }.read(Probe::Rob(0)).util
+        };
+        assert!((rob(&mut a, &run_v, true) - 0.5).abs() < 1e-6);
+        assert!(!a.edits_pending());
+        // Editing the ROB to 64 entries without applying: the view keeps the
+        // run's configuration (50%, not 100%) and says edits are pending.
+        let mut edit = run_v.clone();
+        edit["ooo"]["rob_size"] = 64.into();
+        assert!((rob(&mut a, &edit, true) - 0.5).abs() < 1e-6);
+        assert!(a.edits_pending());
+        // An edit that does not parse leaves the view as it is.
+        let mut bad = run_v.clone();
+        bad["ooo"]["rob_size"] = "many".into();
+        assert!((rob(&mut a, &bad, true) - 0.5).abs() < 1e-6);
+        // Removing a functional-unit pool does not move the run's ports.
+        let mut fewer = run_v.clone();
+        fewer["ooo"]["fus"].as_array_mut().unwrap().remove(0);
+        let (cfg, _) = a.cpu_cfg(Some((1, &run_v)), &fewer).unwrap();
+        assert_eq!(cfg.ooo.fus, run.ooo.fus);
+        // Without statistics, the editor's configuration is drawn.
+        let (cfg, _) = a.cpu_cfg(None, &edit).unwrap();
+        assert_eq!(cfg.ooo.rob_size, 64);
+        assert!(!a.edits_pending());
+        // The run's configuration is parsed once per generation.
+        let (x, _) = a.cpu_cfg(Some((1, &run_v)), &edit).unwrap();
+        let (y, _) = a.cpu_cfg(Some((1, &run_v)), &edit).unwrap();
+        assert!(Arc::ptr_eq(&x, &y));
+    }
 
     #[test]
     fn small_canvases_show_a_scaled_layout() {

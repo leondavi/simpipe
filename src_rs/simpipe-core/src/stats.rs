@@ -257,6 +257,11 @@ pub struct CoreActivity {
     pub rename_hist: Vec<u64>,
     /// Micro-ops issued to a functional unit.
     pub issued: u64,
+    /// The part of `issued` that was then squashed (out-of-order:
+    /// wrong-path micro-ops, and correct-path ones flushed after they
+    /// issued and fetched again).
+    #[serde(default)]
+    pub squashed_issued: u64,
     /// Cycles by number of micro-ops issued.
     pub issue_hist: Vec<u64>,
     /// Committed micro-ops per cycle histogram (out-of-order).
@@ -278,6 +283,23 @@ pub struct CoreActivity {
     /// Busy cycles of every unit of every functional-unit pool, in the
     /// order of the configuration's pools (`ooo.fus` / `inorder.fus`).
     pub fu_unit_busy: Vec<Vec<u64>>,
+    /// The part of `fu_unit_busy` that lies after the core's last cycle (an
+    /// operation's whole occupancy is booked when it issues): live views
+    /// subtract it. Left out when nothing is booked ahead.
+    #[serde(default, skip_serializing_if = "all_zero")]
+    pub fu_unit_ahead: Vec<Vec<u64>>,
+    /// The part of `store_buffer_occ` that lies after the core's last cycle
+    /// (in-order: booked when the store issues).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_buffer_ahead: u64,
+}
+
+fn all_zero(v: &[Vec<u64>]) -> bool {
+    v.iter().all(|u| u.iter().all(|&x| x == 0))
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl CoreActivity {
@@ -308,6 +330,7 @@ impl CoreActivity {
         self.fetched += o.fetched;
         self.renamed += o.renamed;
         self.issued += o.issued;
+        self.squashed_issued += o.squashed_issued;
         addv(&mut self.fetch_hist, &o.fetch_hist);
         addv(&mut self.rename_hist, &o.rename_hist);
         addv(&mut self.issue_hist, &o.issue_hist);
@@ -325,6 +348,13 @@ impl CoreActivity {
             self.fu_unit_busy.resize(o.fu_unit_busy.len(), Vec::new());
         }
         for (a, b) in self.fu_unit_busy.iter_mut().zip(&o.fu_unit_busy) {
+            addv(a, b);
+        }
+        self.store_buffer_ahead += o.store_buffer_ahead;
+        if self.fu_unit_ahead.len() < o.fu_unit_ahead.len() {
+            self.fu_unit_ahead.resize(o.fu_unit_ahead.len(), Vec::new());
+        }
+        for (a, b) in self.fu_unit_ahead.iter_mut().zip(&o.fu_unit_ahead) {
             addv(a, b);
         }
     }
@@ -530,6 +560,36 @@ pub struct SimStats {
     /// Region of interest of a multithreaded run (see `multicore`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roi: Option<crate::multicore::RoiStats>,
+    /// Custom units (`custom.units`), per core and unit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_units: Vec<CustomUnitStats>,
+    /// Host-side summaries of Python components, by unit name (host
+    /// dependent, like `host_seconds`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub python_components: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+/// Statistics of one custom unit of one core (deterministic).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomUnitStats {
+    pub core: u32,
+    pub name: String,
+    pub slot: u8,
+    #[serde(rename = "impl")]
+    pub impl_: String,
+    /// Calls of the unit's functions (not `cx.setarg` or `cx.fence`).
+    pub calls: u64,
+    /// Calls per function: func -> count.
+    pub func_calls: std::collections::BTreeMap<u8, u64>,
+    /// Calls that were queued (asynchronous ops).
+    pub queued: u64,
+    /// Flushes of queued operations.
+    pub flushes: u64,
+    /// Cycles the unit's pool was occupied.
+    pub busy_cycles: u64,
+    /// Correct-path calls whose dynamic timing was lost (ring overflow).
+    pub timing_fallbacks: u64,
 }
 
 impl SimStats {
@@ -806,6 +866,32 @@ impl SimStats {
                 n.contention_cycles
             );
             crate::mem::coherence::report_noc(n, self.cycles, &mut s);
+        }
+        if !self.custom_units.is_empty() {
+            let _ = writeln!(s, "custom units:");
+            let _ = writeln!(
+                s,
+                "  {:<4} {:<16} {:>4} {:<26} {:>10} {:>8} {:>8} {:>12} {:>9}",
+                "core", "unit", "slot", "impl", "calls", "queued", "flushes", "busy cycles", "fallback"
+            );
+            for u in &self.custom_units {
+                let _ = writeln!(
+                    s,
+                    "  {:<4} {:<16} {:>4} {:<26} {:>10} {:>8} {:>8} {:>12} {:>9}",
+                    u.core, u.name, u.slot, u.impl_, u.calls, u.queued, u.flushes, u.busy_cycles, u.timing_fallbacks
+                );
+            }
+        }
+        for (name, r) in &self.python_components {
+            let n = |k: &str| r.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0);
+            let _ = writeln!(
+                s,
+                "python component {name}: calls {}  p50 {:.2} us  p99 {:.2} us  share of host time {:.1}%",
+                n("calls"),
+                n("p50_ns") / 1e3,
+                n("p99_ns") / 1e3,
+                n("share_of_host_time") * 100.0
+            );
         }
         let e = &self.energy;
         if e.total_j > 0.0 {

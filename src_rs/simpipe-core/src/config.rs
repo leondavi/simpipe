@@ -88,6 +88,173 @@ pub fn default_fus(alus: u32, muls: u32, fpus: u32, loads: u32, stores: u32) -> 
     ]
 }
 
+/// Custom hardware units of every core (`custom.units`), reached by the
+/// RISC-V custom-0 instruction `cx` (see [`crate::ext`]). Always serialized,
+/// even when empty, so files that list units pass the unknown-key check.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomConfig {
+    pub units: Vec<CustomUnit>,
+}
+
+/// One custom unit (`custom.units[i]`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomUnit {
+    /// Unique name, `[a-z][a-z0-9_]{0,15}`; also the name of its
+    /// functional-unit pool.
+    pub name: String,
+    /// `funct3` of the custom-0 instruction, 0..=3, unique.
+    pub slot: u8,
+    /// `builtin:<kind>` or `python:<module>:<qualname>`.
+    #[serde(rename = "impl")]
+    pub impl_: String,
+    /// Free-form parameters, validated by the implementation.
+    pub params: serde_json::Map<String, Value>,
+    /// Python units: directory put on `sys.path` (relative to the file that
+    /// set it).
+    pub path: String,
+    /// Units per core (1..=64).
+    pub count: u32,
+    /// Result latency in cycles (>= 1).
+    pub latency: u32,
+    /// As for [`FuOp`]: fully pipelined, or blocking.
+    pub pipelined: bool,
+    /// As for [`FuOp`]: cycles between operations (0 = derived).
+    pub interval: u32,
+    /// The instruction serializes like a fence.
+    pub serialize: bool,
+    /// Memory traffic model of the unit's gathers and scatters.
+    pub mem: CustomMem,
+    /// `cached`: an extra throughput cap of the unit's memory port (0 =
+    /// none). `bandwidth`: the only memory timing (0 = not timed).
+    pub mem_bytes_per_cycle: f64,
+    /// Energy per call in pJ (0 = 50 pJ).
+    pub energy_pj: f64,
+}
+
+impl Default for CustomUnit {
+    fn default() -> Self {
+        CustomUnit {
+            name: String::new(),
+            slot: 0,
+            impl_: String::new(),
+            params: serde_json::Map::new(),
+            path: String::new(),
+            count: 1,
+            latency: 1,
+            pipelined: true,
+            interval: 0,
+            serialize: false,
+            mem: CustomMem::Cached,
+            mem_bytes_per_cycle: 0.0,
+            energy_pj: 0.0,
+        }
+    }
+}
+
+/// How a custom unit's memory accesses are timed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomMem {
+    /// Gathered and scattered lines go through the core's L1D at issue.
+    #[default]
+    Cached,
+    /// A bandwidth term only (`mem_bytes_per_cycle`); the caches see nothing.
+    Bandwidth,
+}
+
+/// The optional `[arch]` table of an architecture file: metadata, never
+/// part of a configuration.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchMeta {
+    pub name: String,
+    pub description: String,
+    /// `cpu` or `gpu`.
+    pub kind: String,
+    pub author: String,
+    pub version: String,
+    pub tags: Vec<String>,
+}
+
+/// Keys of the `[arch]` table.
+const ARCH_META_KEYS: &[&str] = &["name", "description", "kind", "author", "version", "tags"];
+
+/// Remove a top-level `arch` table from a configuration tree. `kind`
+/// defaults to `gpu` when the tree's keys are GPU keys, else `cpu`.
+///
+/// In a TOML file every key after the `[arch]` header belongs to that
+/// table, so a file that starts with `[arch]` and then sets `preset = ...`
+/// puts `preset` in it. Keys of the table that are not metadata are
+/// therefore configuration keys: they move to the top level (a key also set
+/// there keeps the top-level value).
+pub fn split_arch_meta(mut v: Value) -> (Option<ArchMeta>, Value) {
+    let Some(obj) = v.as_object_mut() else { return (None, v) };
+    if !obj.get("arch").is_some_and(Value::is_object) {
+        return (None, v);
+    }
+    let Some(Value::Object(mut table)) = obj.remove("arch") else { unreachable!("checked") };
+    let extra: Vec<String> = table.keys().filter(|k| !ARCH_META_KEYS.contains(&k.as_str())).cloned().collect();
+    for k in extra {
+        let val = table.remove(&k).expect("listed");
+        obj.entry(k).or_insert(val);
+    }
+    let raw = Value::Object(table);
+    let mut meta: ArchMeta = serde_json::from_value(raw.clone()).unwrap_or_else(|_| ArchMeta {
+        // Keep what can be read of a malformed table.
+        name: raw.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
+        description: raw.get("description").and_then(Value::as_str).unwrap_or_default().to_string(),
+        kind: raw.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+        ..Default::default()
+    });
+    if meta.kind.is_empty() {
+        meta.kind = if is_gpu_tree(&v) { "gpu" } else { "cpu" }.into();
+    }
+    (Some(meta), v)
+}
+
+/// Whether a (partial) configuration tree describes a GPU: it names a GPU
+/// preset or has keys only GPU configurations have.
+fn is_gpu_tree(v: &Value) -> bool {
+    const GPU_KEYS: &[&str] = &["num_sms", "warp_size", "max_warps_per_sm", "sfu", "ldst", "custom_units", "l2_slices"];
+    let preset = v.get("preset").and_then(Value::as_str).unwrap_or("");
+    crate::gpu::PRESETS.contains(&preset) || v.as_object().is_some_and(|o| GPU_KEYS.iter().any(|k| o.contains_key(*k)))
+}
+
+/// Make the relative `path` of every custom unit in `tree` absolute,
+/// relative to `dir` (the current directory when `None`): the units of
+/// `custom.units` and those the heterogeneous GPU's overrides declare
+/// (`gpu.set`).
+fn absolute_unit_paths(tree: &mut Value, dir: Option<&std::path::Path>) {
+    let mut absolute = |p: &str| -> Option<String> {
+        if p.is_empty() || std::path::Path::new(p).is_absolute() {
+            return None;
+        }
+        let joined = match dir {
+            Some(d) => d.join(p),
+            None => std::path::PathBuf::from(p),
+        };
+        std::path::absolute(&joined).ok().map(|abs| abs.to_string_lossy().into_owned())
+    };
+    if let Some(units) = tree.pointer_mut("/custom/units").and_then(Value::as_array_mut) {
+        for u in units {
+            let Some(p) = u.get("path").and_then(Value::as_str) else { continue };
+            if let Some(abs) = absolute(p) {
+                u["path"] = Value::String(abs);
+            }
+        }
+    }
+    if let Some(set) = tree.pointer_mut("/gpu/set").and_then(Value::as_array_mut) {
+        for kv in set {
+            let Some(s) = kv.as_str() else { continue };
+            if let Some(new) = crate::hetero::map_setting_unit_paths(s, &mut absolute) {
+                *kv = Value::String(new);
+            }
+        }
+    }
+}
+
 /// The RISC-V vector unit (the "V" extension).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -155,7 +322,9 @@ pub struct OooConfig {
     pub mem_dep: MemDepPolicy,
     pub store_forward_latency: u32,
     /// x86: fuse a flag-setting ALU instruction with the conditional branch
-    /// that follows it into one rename and commit slot.
+    /// that follows it into one rename and commit slot. Only those slots
+    /// are saved: the branch keeps its own ROB entry, issue-queue entry and
+    /// issue slot.
     pub macro_fusion: bool,
     pub fus: Vec<FuPool>,
     /// After a misprediction, fetch and execute the predicted (wrong) path
@@ -565,6 +734,8 @@ pub struct SimConfig {
     /// Energy and power model (`energy.*`).
     pub energy: EnergyConfig,
     pub vector: VectorConfig,
+    /// Custom hardware units (`custom.units`, see [`crate::ext`]).
+    pub custom: CustomConfig,
 }
 
 impl Default for SimConfig {
@@ -598,6 +769,7 @@ pub fn preset(name: &str) -> Option<SimConfig> {
         gpu: Default::default(),
         energy: EnergyConfig::default(),
         vector: VectorConfig::default(),
+        custom: CustomConfig::default(),
     };
     let mut c = base;
     match name {
@@ -815,11 +987,12 @@ impl SimConfig {
 
     pub fn from_json(s: &str) -> SimResult<Self> {
         let v: Value = serde_json::from_str(s).map_err(|e| SimError::Config(e.to_string()))?;
+        let (_, v) = split_arch_meta(v);
         reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
         serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
     pub fn from_toml(s: &str) -> SimResult<Self> {
-        let v = toml_tree(s)?;
+        let (_, v) = split_arch_meta(toml_tree(s)?);
         reject_unknown_keys(&v, &serde_json::to_value(SimConfig::default()).unwrap())?;
         serde_json::from_value(v).map_err(|e| SimError::Config(e.to_string()))
     }
@@ -851,7 +1024,8 @@ impl SimConfig {
     /// Like [`SimConfig::from_file`], merging over preset `base` when the
     /// file names no `preset` of its own.
     pub fn from_file_over(path: &str, base: &str) -> SimResult<Self> {
-        let text = std::fs::read_to_string(path).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
+        let text = crate::hostpath::read_input_string(path, crate::hostpath::MAX_TEXT_BYTES)
+            .map_err(|e| SimError::Config(format!("{path}: {e}")))?;
         let v: Value = if crate::hostpath::has_extension(path, "toml") {
             toml_tree(&text).map_err(|e| {
                 SimError::Config(format!("{path}: {}", e.to_string().trim_start_matches("config error: ")))
@@ -859,6 +1033,9 @@ impl SimConfig {
         } else {
             serde_json::from_str(&text).map_err(|e| SimError::Config(format!("{path}: {e}")))?
         };
+        let (_, mut v) = split_arch_meta(v);
+        // Python components' directories are relative to the file.
+        absolute_unit_paths(&mut v, Some(std::path::Path::new(path).parent().unwrap_or(std::path::Path::new(""))));
         Self::from_partial_over(v, base)
     }
 
@@ -870,6 +1047,8 @@ impl SimConfig {
     /// Like [`SimConfig::from_partial`], with preset `base` used when the
     /// tree names no `preset`.
     pub fn from_partial_over(v: Value, base: &str) -> SimResult<Self> {
+        let (_, mut v) = split_arch_meta(v);
+        absolute_unit_paths(&mut v, None);
         let base_name = v.get("preset").and_then(|p| p.as_str()).unwrap_or(base).to_string();
         let base = preset(&base_name).ok_or_else(|| SimError::Config(format!("unknown preset `{base_name}`")))?;
         let mut tree = serde_json::to_value(&base).unwrap();
@@ -899,8 +1078,29 @@ impl SimConfig {
         self.set_value(path, parsed)
     }
 
+    /// Apply a list of `(path, value)` overrides with [`SimConfig::set`]:
+    /// those that set a prefetcher's `kind` (or a whole prefetcher) first,
+    /// then the others in their order, so a prefetcher parameter in the
+    /// list applies to the new kind wherever it appears (see
+    /// [`crate::mem::prefetch::kind_first`]). A parameter the new kind does
+    /// not have is an error.
+    pub fn set_all<K: AsRef<str>, V: AsRef<str>>(&mut self, pairs: &[(K, V)]) -> SimResult<()> {
+        let mut order: Vec<&(K, V)> = pairs.iter().collect();
+        crate::mem::prefetch::kind_first(&mut order, |kv| kv.0.as_ref());
+        for (k, v) in order {
+            self.set(k.as_ref().trim(), v.as_ref().trim())?;
+        }
+        Ok(())
+    }
+
     pub fn set_value(&mut self, path: &str, value: Value) -> SimResult<()> {
         let mut tree = serde_json::to_value(&*self).unwrap();
+        let kind_of = crate::mem::prefetch::kind_target(path);
+        let old_kind = kind_of
+            .as_ref()
+            .and_then(|p| tree.pointer(&format!("{p}/kind")))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let mut node = &mut tree;
         let parts: Vec<&str> = path.split('.').collect();
         for (i, p) in parts.iter().enumerate() {
@@ -908,6 +1108,9 @@ impl SimConfig {
             node = match node {
                 Value::Object(map) => {
                     if !map.contains_key(*p) {
+                        if i > 0 && parts[i - 1] == "prefetcher" && map.contains_key("kind") {
+                            return Err(SimError::Config(crate::mem::prefetch::unknown_param(path, p, map)));
+                        }
                         let keys: Vec<_> = map.keys().cloned().collect();
                         return Err(SimError::Config(format!(
                             "unknown config key `{p}` in `{path}` (valid: {})",
@@ -938,6 +1141,9 @@ impl SimConfig {
             };
         }
         crate::mem::dram_presets::after_set(&mut tree, path)?;
+        if let Some(p) = &kind_of {
+            crate::mem::prefetch::after_kind_set(&mut tree, p, old_kind.as_deref());
+        }
         *self = serde_json::from_value(tree).map_err(|e| SimError::Config(format!("{path}: {e}")))?;
         Ok(())
     }
@@ -1063,6 +1269,7 @@ impl SimConfig {
             ("tage_tables", b.tage_tables, 1, 16),
             ("tage_table_bits", b.tage_table_bits, 1, 24),
             ("tage_tag_bits", b.tage_tag_bits, 4, 16),
+            ("tage_tag_spread", b.tage_tag_spread, 0, 8),
             ("btb_assoc", b.btb_assoc, 1, 64),
             ("ras_entries", b.ras_entries, 1, 1 << 16),
         ] {
@@ -1182,10 +1389,112 @@ impl SimConfig {
         if let Err(e) = self.gpu.gpu_config() {
             errs.push(format!("gpu: {e}"));
         }
+        check_custom(self, &mut errs);
         if errs.is_empty() {
             Ok(())
         } else {
             Err(SimError::Config(errs.join("; ")))
+        }
+    }
+}
+
+/// Most units of one custom unit (`custom.units[i].count`).
+pub const MAX_CUSTOM_COUNT: u32 = 64;
+
+/// A custom unit name: `[a-z][a-z0-9_]{0,15}`.
+pub fn valid_unit_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=16).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// A Python implementation reference: `python:<module>:<qualname>`, both
+/// dotted identifiers.
+pub fn valid_python_impl(s: &str) -> bool {
+    let ident = |p: &str| {
+        let mut c = p.chars();
+        c.next().is_some_and(|f| f.is_alphabetic() || f == '_') && c.all(|ch| ch.is_alphanumeric() || ch == '_')
+    };
+    let dotted = |p: &str| !p.is_empty() && p.split('.').all(ident);
+    match s.strip_prefix("python:").and_then(|r| r.split_once(':')) {
+        Some((m, q)) => dotted(m) && dotted(q),
+        None => false,
+    }
+}
+
+/// The checks of `custom.units` (see [`crate::ext`]).
+fn check_custom(c: &SimConfig, errs: &mut Vec<String>) {
+    let units = &c.custom.units;
+    if units.is_empty() {
+        return;
+    }
+    if units.len() > 4 {
+        errs.push(format!("custom.units has {} units; at most 4 (one per slot 0..=3)", units.len()));
+    }
+    if c.sim.multithreaded {
+        errs.push("custom units are not supported with sim.multithreaded in this version".into());
+    }
+    for (path, fus) in [("ooo.fus", &c.ooo.fus), ("inorder.fus", &c.inorder.fus)] {
+        for (k, p) in fus.iter().enumerate() {
+            if p.ops.iter().any(|o| o.class.is_custom()) {
+                errs.push(format!(
+                    "{path}.{k} ({}) serves a custom* class: the timing of custom units is set in custom.units",
+                    p.name
+                ));
+            }
+        }
+    }
+    let pools = match c.model {
+        CoreModel::Ooo => &c.ooo.fus,
+        CoreModel::InOrder => &c.inorder.fus,
+    };
+    for (i, u) in units.iter().enumerate() {
+        let at = format!("custom.units.{i}");
+        if !valid_unit_name(&u.name) {
+            errs.push(format!("{at}.name `{}` must match [a-z][a-z0-9_]{{0,15}}", u.name));
+        }
+        if units[..i].iter().any(|o| o.name == u.name) {
+            errs.push(format!("{at}.name `{}` is used by another unit", u.name));
+        }
+        if pools.iter().any(|p| p.name == u.name) {
+            errs.push(format!("{at}.name `{}` is the name of a functional-unit pool", u.name));
+        }
+        if u.slot > 3 {
+            errs.push(format!("{at}.slot ({}) must be 0..=3", u.slot));
+        } else if units[..i].iter().any(|o| o.slot == u.slot) {
+            errs.push(format!("{at}.slot {} is used by another unit", u.slot));
+        }
+        if let Some(kind) = u.impl_.strip_prefix("builtin:") {
+            if !crate::ext::BUILTIN_CPU_KINDS.contains(&kind) {
+                errs.push(format!(
+                    "{at}.impl `{}`: unknown built-in unit (built-in: {})",
+                    u.impl_,
+                    crate::ext::BUILTIN_CPU_KINDS.join(", ")
+                ));
+            } else if let Err(e) = crate::ext::builtin_cpu_unit(u, 0) {
+                errs.push(e.to_string().trim_start_matches("config error: ").to_string());
+            }
+        } else if u.impl_.starts_with("python:") {
+            if !valid_python_impl(&u.impl_) {
+                errs.push(format!("{at}.impl `{}` must be python:<module>:<qualname>", u.impl_));
+            }
+        } else {
+            errs.push(format!("{at}.impl `{}` must be builtin:<kind> or python:<module>:<qualname>", u.impl_));
+        }
+        if u.count == 0 || u.count > MAX_CUSTOM_COUNT {
+            errs.push(format!("{at}.count must be in 1..={MAX_CUSTOM_COUNT} (got {})", u.count));
+        }
+        if u.latency == 0 || u.latency > 1 << 20 {
+            errs.push(format!("{at}.latency must be in 1..={} (got {})", 1 << 20, u.latency));
+        }
+        if u.interval > 1 << 20 {
+            errs.push(format!("{at}.interval must be <= {} (got {})", 1 << 20, u.interval));
+        }
+        for (k, v) in [("mem_bytes_per_cycle", u.mem_bytes_per_cycle), ("energy_pj", u.energy_pj)] {
+            if !v.is_finite() || v < 0.0 {
+                errs.push(format!("{at}.{k} must be >= 0 (got {v})"));
+            }
         }
     }
 }
@@ -1540,12 +1849,19 @@ fn toml_tree(text: &str) -> SimResult<Value> {
     Ok(v)
 }
 
+/// Merge the partial tree `src` into `dst`, object by object (arrays and
+/// values are replaced; so is a prefetcher of another kind, see
+/// [`crate::mem::prefetch::replaces_on_merge`]).
 fn merge(dst: &mut Value, src: &Value) {
     match (dst, src) {
         (Value::Object(d), Value::Object(s)) => {
             for (k, v) in s {
                 match d.get_mut(k) {
-                    Some(dv) if dv.is_object() && v.is_object() => merge(dv, v),
+                    Some(dv)
+                        if dv.is_object() && v.is_object() && !crate::mem::prefetch::replaces_on_merge(k, dv, v) =>
+                    {
+                        merge(dv, v)
+                    }
                     _ => {
                         d.insert(k.clone(), v.clone());
                     }

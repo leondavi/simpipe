@@ -1,0 +1,24 @@
+# Eight mobile-class out-of-order cores on a ring with four L3 slices and
+# two LPDDR5 channels.
+#   simpipe run par-matmul -c mobile-octa --multithreaded -- 8 64
+preset = "ooo-medium"
+name = "mobile-octa"
+cores = 8
+
+[arch]
+name = "mobile-octa"
+description = "Eight 4-wide out-of-order cores, a ring with 4 L3 slices, two LPDDR5 channels"
+kind = "cpu"
+version = "1"
+tags = ["mobile", "out-of-order", "multicore", "noc"]
+
+[mem.l3]
+size_kb = 8192
+
+[mem.noc]
+topology = "ring"
+l3_slices = 4
+
+[mem.dram]
+preset = "lpddr5-6400"
+channels = 2

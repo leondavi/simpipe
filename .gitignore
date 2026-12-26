@@ -91,3 +91,11 @@ __pycache__/
 # OpenMP runtime sources and builds (examples/multicore/build_openmp.sh)
 examples/multicore/.openmp-build/
 examples/multicore/build/
+
+# simpipe user data, should SIMPIPE_HOME point at a checkout (it is the data
+# folder: Python environments and state, saved architectures and programs).
+/python/
+/python-state.json
+/python-trust.json
+/architectures/
+/programs/

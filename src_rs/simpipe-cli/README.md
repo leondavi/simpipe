@@ -17,8 +17,14 @@ simpipe completions zsh > ~/.zfunc/_simpipe    # shell completions; `simpipe man
 `cargo install` builds only the command. The installers on the website also
 include the desktop app and the bundled benchmarks, so that
 `simpipe run coremark` works right away; with `cargo install`, point
-`SIMPIPE_HOME` at a checkout of the repository (the folder that contains
+`SIMPIPE_EXAMPLES` at a checkout of the repository (the folder that contains
 `examples/`) for the same.
+
+`SIMPIPE_HOME` is a different folder: where simpipe keeps your data (Python
+mode's environments and state, saved architectures and programs). It
+defaults to the per-user data folder (`~/Library/Application Support/simpipe`
+on macOS, `~/.local/share/simpipe` on Linux, `%APPDATA%\simpipe` on Windows);
+do not point it at a checkout.
 
 Guide: <https://leondavi.github.io/simpipe/guide/>.
 License: GPL-3.0-or-later. Author: David Leon.

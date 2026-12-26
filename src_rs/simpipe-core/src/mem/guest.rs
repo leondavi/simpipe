@@ -630,16 +630,52 @@ impl GuestMemory {
         }
     }
 
-    /// Load an image segment (tracks image bounds and maps its pages).
+    /// Load an image segment (tracks image bounds and maps its pages). The
+    /// part past `data` (up to `mem_size`) reads as zero: pages already
+    /// allocated there are cleared, and no page is allocated for it, so a
+    /// large zero-filled segment costs nothing until the program writes it.
     pub fn load_segment(&mut self, addr: u64, data: &[u8], mem_size: u64) {
-        self.map_region(addr, mem_size.max(data.len() as u64));
+        let len = mem_size.max(data.len() as u64);
+        self.map_region(addr, len);
         self.write_bytes(addr, data);
-        if mem_size as usize > data.len() {
-            let zeros = vec![0u8; mem_size as usize - data.len()];
-            self.write_bytes(addr + data.len() as u64, &zeros);
+        if mem_size > data.len() as u64 {
+            self.zero_range(addr.wrapping_add(data.len() as u64), mem_size - data.len() as u64);
         }
         self.image_lo = self.image_lo.min(addr);
-        self.image_hi = self.image_hi.max(addr + mem_size.max(data.len() as u64));
+        self.image_hi = self.image_hi.max(addr.saturating_add(len));
+    }
+
+    /// Clear the allocated bytes of `[addr, addr + len)` without allocating
+    /// any page (unallocated memory reads as zero already). Costs one step
+    /// per page of the range or per allocated page, whichever is fewer.
+    pub fn zero_range(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end = addr.saturating_add(len);
+        let (first, last) = (addr >> PAGE_BITS, (end - 1) >> PAGE_BITS);
+        let mut vpns: Vec<u64> = if last - first >= self.pages.len() as u64 {
+            self.pages.keys().copied().filter(|v| (first..=last).contains(v)).collect()
+        } else {
+            (first..=last).filter(|v| self.pages.contains_key(v)).collect()
+        };
+        vpns.sort_unstable();
+        for vpn in vpns {
+            let i = self.pages[&vpn];
+            let base = vpn << PAGE_BITS;
+            let lo = addr.max(base) - base;
+            let hi = end.min(base.saturating_add(PAGE_SIZE as u64)) - base;
+            self.store[i][lo as usize..hi as usize].fill(0);
+        }
+    }
+
+    /// The most bytes the allocated pages may hold (see
+    /// [`GuestMemory::set_max_pages`]; `u64::MAX` without a limit).
+    pub fn max_bytes(&self) -> u64 {
+        if self.max_pages == usize::MAX {
+            return u64::MAX;
+        }
+        (self.max_pages as u64).saturating_mul(PAGE_SIZE as u64)
     }
 
     #[inline(always)]
@@ -826,6 +862,25 @@ mod tests {
         // Inspection never faults.
         assert_eq!(m.peek_u8(3), 0);
         assert_eq!(m.take_fault(), None);
+    }
+
+    #[test]
+    fn zero_filled_segments_allocate_nothing() {
+        let mut m = GuestMemory::new();
+        // Stale bytes where the zero fill goes are cleared...
+        m.write_bytes(0x10_000, &[0xaa; 3 * PAGE_SIZE]);
+        let pages = m.num_pages();
+        m.load_segment(0x10_000, &[1, 2], 0x10_0000);
+        assert_eq!(m.peek_u8(0x10_001), 2);
+        assert!((2..3 * PAGE_SIZE as u64).all(|o| m.peek_u8(0x10_000 + o) == 0));
+        // ...and the rest of the segment is not allocated.
+        assert_eq!(m.num_pages(), pages);
+        // A huge zero fill costs no memory and keeps the bounds.
+        let mut m = GuestMemory::new();
+        m.load_segment(0x1000_0000, &[7; 16], 1 << 40);
+        assert_eq!((m.num_pages(), m.peek_u8(0x1000_000f), m.read_u64(0x1000_0000 + (1 << 39))), (1, 7, 0));
+        assert_eq!(m.image_hi, 0x1000_0000 + (1 << 40));
+        assert_eq!(GuestMemory::new().max_bytes(), 8 << 30);
     }
 
     #[test]

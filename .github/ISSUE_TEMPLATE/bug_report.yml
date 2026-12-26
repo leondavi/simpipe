@@ -36,7 +36,7 @@ body:
     attributes:
       label: simpipe version
       description: The output of `simpipe --version` (or `simpipe.__version__` in Python).
-      placeholder: simpipe 0.1.6
+      placeholder: simpipe 0.1.7
     validations:
       required: true
   - type: dropdown

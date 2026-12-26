@@ -1,0 +1,16 @@
+# A dual-issue in-order core with a 4x4 int8 MAC array in custom slot 0.
+#   simpipe run examples/accel/matmul_cx.s -c examples/accel/mac_soc.toml
+preset = "inorder-dual"
+
+[arch]
+name = "mac-soc-example"
+description = "Dual-issue in-order core with a 4x4 int8 MAC array (builtin:mac_array)"
+kind = "cpu"
+tags = ["accelerator", "example"]
+
+[[custom.units]]
+name = "mac"
+slot = 0
+impl = "builtin:mac_array"
+latency = 4
+params = { m = 4, n = 4, k = 16, dtype = "i8", macs_per_cycle = 64 }

@@ -14,15 +14,17 @@ simpipe run x86/embench-crc32 -q      # x86-64, one summary line
 `build.sh` in this directory rebuilds them from the sources here
 (`pip install ziglang`, then `CC="python -m ziglang cc" ./build.sh`).
 
-Every program checks its own result. For Dhrystone and the Embench programs,
-exit code 0 means the answer was correct. CoreMark prints CRCs instead (see
-below).
+Every program checks its own result. For Dhrystone, the Embench programs and
+the Benchmarks Game and MachSuite programs, exit code 0 means the answer was
+correct. CoreMark prints CRCs instead (see below).
 
 | Program | What it exercises | Source | License |
 |---|---|---|---|
 | `coremark` | EEMBC CoreMark: linked-list processing, matrix operations, a state machine and CRC (10 iterations by default, set `COREMARK_ITERATIONS`) | [eembc/coremark](https://github.com/eembc/coremark) @ `96a71e4` | Apache-2.0 + EEMBC acceptable-use terms ([`coremark/LICENSE.md`](coremark/LICENSE.md)) |
 | `dhrystone` | Dhrystone 2.1, the classic integer benchmark (port from riscv-tests) | [riscv-software-src/riscv-tests](https://github.com/riscv-software-src/riscv-tests) | BSD-3-Clause ([`dhrystone/LICENSE`](dhrystone/LICENSE)) |
 | `embench-*` | 17 programs from Embench-IoT (see below) | [embench/embench-iot](https://github.com/embench/embench-iot) @ `09c2ed8` | GPL-3.0-or-later ([`embench/COPYING`](embench/COPYING)) |
+| `bg-*` | 6 programs from the Computer Language Benchmarks Game (see below) | [benchmarksgame-team/benchmarksgame](https://salsa.debian.org/benchmarksgame-team/benchmarksgame) @ `4029666` | BSD-3-Clause ([`benchmarksgame/LICENSE`](benchmarksgame/LICENSE)) |
+| `mach-*` | 5 kernels from MachSuite (see below) | [breagen/MachSuite](https://github.com/breagen/MachSuite) @ `6236e59` | BSD-3-Clause ([`machsuite/LICENSE`](machsuite/LICENSE)) |
 
 The Embench-IoT programs are:
 
@@ -46,6 +48,35 @@ The Embench-IoT programs are:
 | `ud` | LU decomposition with integer arithmetic |
 | `wikisort` | Stable in-place merge sort |
 
+The Benchmarks Game and MachSuite programs take an input size, `small` (the
+default, under 4 million instructions) or `medium`, print one line that ends
+in a checksum (the same on RISC-V, x86-64 and a native build) and mark their
+kernel as the region of interest. Their sources, with what was changed, are
+in [`benchmarksgame/`](benchmarksgame/README.md) and
+[`machsuite/`](machsuite/README.md).
+
+| Program | Domain | small, RISC-V | small, x86-64 |
+|---|---|---|---|
+| `bg-nbody` | N-body orbits of the giant planets: doubles, `sqrt` | 680 k | 623 k |
+| `bg-spectralnorm` | Power iteration for a spectral norm: doubles, divides | 2.05 M | 2.16 M |
+| `bg-fannkuch` | Fannkuch-redux: flips of every permutation, integer and branchy | 1.85 M | 1.16 M |
+| `bg-binarytrees` | Allocating, walking and freeing binary trees: malloc, recursion | 2.87 M | 1.59 M |
+| `bg-fasta` | Generating DNA sequences: a random generator and table lookups | 1.06 M | 979 k |
+| `bg-mandelbrot` | Mandelbrot-set bitmap, rows shared by pthreads workers (multithreaded) | 2.69 M | 3.24 M |
+| `mach-nw` | Needleman-Wunsch sequence alignment: dynamic programming | 3.03 M | 3.32 M |
+| `mach-kmp` | Knuth-Morris-Pratt string search | 3.15 M | 3.68 M |
+| `mach-viterbi` | Viterbi decoding of a hidden Markov model | 3.81 M | 2.51 M |
+| `mach-radix` | Radix sort with histograms and prefix scans | 1.12 M | 830 k |
+| `mach-knn` | Molecular-dynamics forces from a neighbour list: scattered loads, divides | 2.63 M | 2.89 M |
+
+`bg-mandelbrot` starts one worker per processor online, so a
+`--multithreaded` run on several cores shares the rows among them (its second
+argument sets the count):
+
+```shell
+simpipe run bg-mandelbrot --multithreaded -s cores=4 -- medium
+```
+
 ## C libraries and runtimes inside the bundled executables
 
 The executables in `../bin` are static: each one contains the C library and
@@ -65,7 +96,8 @@ build of `mt-pthreads` on your machine (see
 
 ## Changes for simpipe
 
-The upstream sources are unmodified except for Dhrystone's timer: with
+The CoreMark, Dhrystone and Embench sources are unmodified except for
+Dhrystone's timer: with
 `-DSIMPIPE_CLOCK` (as `build.sh` builds it on both ISAs) `dhrystone.h` times
 the runs with `clock_gettime(CLOCK_MONOTONIC)` in nanoseconds, the simulated
 time, and `dhrystone_main.c` prints fractional microseconds per run and DMIPS
@@ -76,12 +108,18 @@ separate:
 - `simpipe_roi.h` defines a region-of-interest marker (a simpipe syscall,
   emitted on RISC-V and x86-64; on other targets it compiles to nothing).
   The bundled x86-64 benchmarks were built before the header emitted it on
-  x86-64 and carry no markers; rebuilt ones do. Use
+  x86-64 and carry no markers; rebuilt ones do, and the `bg-*` and `mach-*`
+  programs carry them on both ISAs. Use
   `-s sim.roi_only=true` to simulate only the measured region. Copy it next
   to your own programs to mark their kernels the same way.
 - `embench/simpipe/` holds the Embench board support. The triggers mark the
   ROI, and `CPU_MHZ=1` keeps the runs short enough for detailed simulation.
 - `dhrystone/util.h` replaces the riscv-tests utility header.
+
+The Benchmarks Game and MachSuite programs keep their upstream kernels, with
+an input size, a region of interest and a self-check around them, and the
+few fixes listed in [`benchmarksgame/README.md`](benchmarksgame/README.md)
+and [`machsuite/README.md`](machsuite/README.md).
 
 CoreMark is built with its POSIX port and a fixed iteration count
 (`SEED_METHOD=SEED_VOLATILE`, 10 iterations, about 3.5 M instructions), short
@@ -101,3 +139,18 @@ seedcrc          : 0xe9f5
 These are the reference values for a 2K performance run. Simulated
 performance numbers are for research, not official CoreMark scores; use
 simpipe's cycle and IPC statistics.
+
+## GPU benchmarks
+
+Eleven OpenCL C kernels from open-source GPU benchmark suites live with the
+other GPU examples, in
+[`../gpu/thirdparty`](../gpu/thirdparty/README.md), each with its SIMT
+translation, a launch plan and a verified result. Their sources keep their
+licenses, which are in each suite's directory there:
+
+| Suite | Benchmarks | Source | License |
+|---|---|---|---|
+| Rodinia 3.1 | `hotspot`, `bfs`, `pathfinder`, `lud` | [Rodinia download page](https://www.cs.virginia.edu/~skadron/lava/rodinia/downloads.html) | Rodinia license, BSD-style ([`rodinia/LICENSE`](../gpu/thirdparty/rodinia/LICENSE)) |
+| SHOC | `reduction`, `scan`, `md` | [vetter/shoc](https://github.com/vetter/shoc) @ `00b25e2` | BSD-3-Clause ([`shoc/LICENSE`](../gpu/thirdparty/shoc/LICENSE)) |
+| Parboil 2.5 | `spmv`, `tpacf`, `mri_q` | [Parboil download page](http://impact.crhc.illinois.edu/parboil/parboil_download_page.aspx) | University of Illinois/NCSA Open Source License ([`parboil/LICENSE`](../gpu/thirdparty/parboil/LICENSE)) |
+| Khronos OpenCL SDK | `convolution` | [KhronosGroup/OpenCL-SDK](https://github.com/KhronosGroup/OpenCL-SDK) @ `9739bf5` | Apache-2.0 ([`khronos/LICENSE`](../gpu/thirdparty/khronos/LICENSE)) |

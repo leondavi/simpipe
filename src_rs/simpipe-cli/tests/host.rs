@@ -173,6 +173,7 @@ fn bundled_programs_are_found_by_name_with_either_separator() {
             .args(["exec", name])
             .current_dir(&dir)
             .env_remove("SIMPIPE_HOME")
+            .env_remove("SIMPIPE_EXAMPLES")
             .output()
             .unwrap()
     };
@@ -196,6 +197,17 @@ fn bundled_programs_are_found_by_name_with_either_separator() {
         .args(["exec", "only_here.s"])
         .current_dir(&dir)
         .env("SIMPIPE_HOME", &home)
+        .env_remove("SIMPIPE_EXAMPLES")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{}", String::from_utf8_lossy(&out.stderr));
+    // SIMPIPE_EXAMPLES names the examples' folder, with SIMPIPE_HOME left
+    // for user data (a folder without examples).
+    let out = Command::new(env!("CARGO_BIN_EXE_simpipe"))
+        .args(["exec", "only_here.s"])
+        .current_dir(&dir)
+        .env("SIMPIPE_EXAMPLES", &home)
+        .env("SIMPIPE_HOME", dir.join("data"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(7), "{}", String::from_utf8_lossy(&out.stderr));

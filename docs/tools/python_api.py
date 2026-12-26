@@ -31,7 +31,7 @@ OUT = ROOT / "docs" / "guide" / "src" / "python-api.md"
 PACKAGE = "simpipe"
 # Public modules, in the order of the page. The command-line entry point
 # (simpipe.cli) and the extension module (simpipe._core) are not API.
-MODULES = ["simpipe.config", "simpipe.sim", "simpipe.sweep", "simpipe.stats", "simpipe.multicore", "simpipe.simpoint", "simpipe.gpu", "simpipe.legacy"]
+MODULES = ["simpipe.config", "simpipe.sim", "simpipe.sweep", "simpipe.stats", "simpipe.multicore", "simpipe.simpoint", "simpipe.gpu", "simpipe.legacy", "simpipe.arch", "simpipe.hw", "simpipe.hw.examples"]
 
 SECTION_NAMES = {
     "args", "arguments", "parameters", "params", "keyword arguments", "kwargs", "other parameters",

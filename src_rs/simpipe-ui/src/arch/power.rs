@@ -192,6 +192,16 @@ fn split_channels(out: &mut Vec<Instance>, name: &str, joules: f64, weights: &[u
 }
 
 /// Names of the DRAM instances.
+/// Cache level number of a level key.
+fn cache_lvl(key: &str) -> u8 {
+    match key {
+        "l1i" => 0,
+        "l1d" => 1,
+        "l2" => 2,
+        _ => 3,
+    }
+}
+
 fn dram_parts(channels: usize) -> Vec<String> {
     (0..channels.max(1)).map(|c| format!("dram#{c}")).collect()
 }
@@ -238,6 +248,15 @@ fn cpu_claims(cfg: &SimConfig, w: &CpuCtr, scene: &Scene) -> (Vec<Claim>, Vec<In
     }
     let ooo = cfg.model == CoreModel::Ooo;
     let fus = if ooo { &cfg.ooo.fus } else { &cfg.inorder.fus };
+    // With perfect memory: the DRAM and any cache the report prices.
+    let mem_parts: Vec<String> = inst
+        .iter()
+        .filter(|c| {
+            c.name.starts_with("dram#")
+                || ["l1i", "l1d", "l2", "l3"].iter().any(|l| is_part_of(&c.name, level_name(cfg, cache_lvl(l))))
+        })
+        .map(|c| c.name.clone())
+        .collect();
     let l3 = level_name(cfg, 3).to_string();
     let l3_parts: Vec<String> = e.parts.iter().filter(|(n, _)| is_part_of(n, &l3)).map(|(n, _)| n.clone()).collect();
     let parts = |k: u16, bases: &[&str]| {
@@ -274,7 +293,10 @@ fn cpu_claims(cfg: &SimConfig, w: &CpuCtr, scene: &Scene) -> (Vec<Claim>, Vec<In
             Probe::L3Slice(i) => Claim::Parts(Group::Uncore, vec![format!("{l3}.{i}")]),
             Probe::Dram => Claim::Parts(Group::Uncore, dram_parts(channels)),
             Probe::DramChannel(c) => Claim::Parts(Group::Uncore, vec![format!("dram#{c}")]),
-            Probe::Noc => Claim::None(Some(Group::Uncore)),
+            Probe::Noc | Probe::NocLink(_) | Probe::Directory | Probe::Router(_) => Claim::None(Some(Group::Uncore)),
+            Probe::PerfectMem(k) if k != u16::MAX => Claim::None(Some(Group::Core(k))),
+            // The perfect memory stands for the whole memory side.
+            Probe::PerfectMem(_) => Claim::Parts(Group::Uncore, mem_parts.clone()),
             Probe::Core(k) if b.frame => Claim::Frame(Group::Core(k)),
             Probe::Core(k) => Claim::Rest(Group::Core(k)),
             _ => Claim::None(None),

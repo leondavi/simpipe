@@ -85,6 +85,9 @@ impl RiscvFrontend {
             vtiming: VTiming { vlenb: vlen / 8, datapath_bits: 128, line_bytes: cbo_bytes as u32 },
             cbo_bytes,
             spec_saved: None,
+            custom: None,
+            cx_hart: 0,
+            cx_serial: 0,
         })
     }
 }

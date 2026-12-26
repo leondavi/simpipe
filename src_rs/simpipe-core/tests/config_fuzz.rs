@@ -137,6 +137,8 @@ fn random_config(r: &mut Rng) -> SimConfig {
     b.tage_tables = r.range(1, 8);
     b.tage_table_bits = r.range(2, 11);
     b.tage_max_history = r.range(8, 300);
+    b.tage_tag_bits = r.range(4, 16);
+    b.tage_tag_spread = r.range(0, 8);
     b.perceptron_tables = r.range(1, 32);
     b.perceptron_table_bits = r.range(4, 12);
     b.perceptron_history = r.range(b.perceptron_tables, b.perceptron_tables * 16).min(256);

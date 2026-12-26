@@ -128,7 +128,8 @@ impl PlanFile {
 
     /// Read and parse a plan file.
     pub fn load(path: &str) -> SimResult<PlanFile> {
-        let text = std::fs::read_to_string(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
+        let text = crate::hostpath::read_input_string(path, crate::hostpath::MAX_TEXT_BYTES)
+            .map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         PlanFile::parse(&text, Path::new(path).parent())
     }
 
@@ -201,7 +202,9 @@ impl PlanFile {
                     let block = dims(t.get("block")).map_err(at)?;
                     let mut params = Vec::new();
                     if let Some(a) = t.get("args") {
-                        for v in a.as_array().ok_or_else(|| at("`args` must be a list".into()))? {
+                        let a = a.as_array().ok_or_else(|| at("`args` must be a list".into()))?;
+                        check_kinds(k, a).map_err(at)?;
+                        for v in a {
                             params.push(match v {
                                 toml::Value::String(n) => find_buf(n)?.addr as u32,
                                 toml::Value::Integer(x) if (i32::MIN as i64..=u32::MAX as i64).contains(x) => *x as u32,
@@ -253,6 +256,44 @@ impl PlanFile {
         let (plan, bufs) = self.build(gpu)?;
         Ok((gpu.run_plan(&plan)?, bufs))
     }
+}
+
+/// When kernel `k` declares its parameters' kinds (`.params buffer,
+/// scalar, ...`, and every OpenCL or SPIR-V kernel): `args` must give one
+/// value per parameter, a buffer name for a buffer and a number for a
+/// scalar.
+fn check_kinds(k: &super::Kernel, args: &[toml::Value]) -> Result<(), String> {
+    use super::ParamKind;
+    if k.param_kinds.is_empty() {
+        return Ok(());
+    }
+    let name = |p: &ParamKind| match p {
+        ParamKind::Buffer => "buffer",
+        ParamKind::Scalar => "scalar",
+    };
+    if args.len() != k.param_kinds.len() {
+        let kinds: Vec<&str> = k.param_kinds.iter().map(name).collect();
+        return Err(format!(
+            "kernel `{}` takes {} parameters ({}), but `args` gives {}",
+            k.name,
+            k.param_kinds.len(),
+            kinds.join(", "),
+            args.len()
+        ));
+    }
+    for (i, (p, v)) in k.param_kinds.iter().zip(args).enumerate() {
+        let got = match v {
+            toml::Value::String(b) => Some((ParamKind::Buffer, format!("buffer `{b}`"))),
+            toml::Value::Integer(_) | toml::Value::Float(_) => Some((ParamKind::Scalar, format!("the scalar {v}"))),
+            _ => None,
+        };
+        if let Some((kind, what)) = got {
+            if kind != *p {
+                return Err(format!("kernel `{}`: parameter {i} is a {}, got {what}", k.name, name(p)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A kernel file: relative to the plan, as given, or a bundled example.
@@ -445,5 +486,22 @@ mod tests {
         bad("[kernels]\nk = { file = \"nope.simt\" }", "not found");
         bad("[[command]]\nlaunch = \"k\"", "unknown kernel `k`");
         bad("[buffers]\na = { count = 2, data = [1] }", "1 values for 2");
+        // Arguments are checked against the kernel's parameter kinds: the
+        // v0.1.6 order of saxpy.simt (n, a, x, y) fails with a clear error
+        // instead of faulting out of bounds.
+        let saxpy = |args: &str| {
+            format!(
+                "[buffers]\nx = {{ count = 8 }}\ny = {{ count = 8 }}\n[kernels]\ns = {{ file = \"saxpy.simt\" }}\n\
+                 [[command]]\nlaunch = \"s\"\nblock = 8\nargs = {args}"
+            )
+        };
+        bad(&saxpy("[8, 2.0, \"x\", \"y\"]"), "command 1: kernel `saxpy`: parameter 0 is a buffer, got the scalar 8");
+        bad(&saxpy("[\"x\", \"y\", \"x\", 2.0]"), "parameter 2 is a scalar, got buffer `x`");
+        bad(
+            &saxpy("[\"x\", \"y\", 8]"),
+            "kernel `saxpy` takes 4 parameters (buffer, buffer, scalar, scalar), but `args` gives 3",
+        );
+        let pf = PlanFile::parse(&saxpy("[\"x\", \"y\", 8, 2.0]"), Some(&ex_dir())).unwrap();
+        pf.build(&mut Gpu::new(preset("edu-tiny").unwrap()).unwrap()).unwrap();
     }
 }

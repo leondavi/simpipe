@@ -192,12 +192,33 @@ pub struct Roofline {
     pub ceilings: Vec<Ceiling>,
 }
 
+/// ALU lane operations one CU can sustain per cycle on `cfg` (the
+/// configured, not the MIMD-derived, configuration): the lanes the ALU
+/// pipelines keep busy, at most what the schedulers issue.
+pub fn cu_alu_lane_ops(cfg: &GpuConfig) -> u64 {
+    // An SG holds a pipeline for ceil(sg_size / lanes) cycles (`sm.rs`), so
+    // lanes beyond the SG size, or left over in the last pass, do no work;
+    // under MIMD every lane is a scalar unit.
+    let (units, lanes) = (cfg.alu.units as u64, cfg.alu.lanes.max(1) as u64);
+    let mimd = cfg.exec_model == crate::gpu::config::ExecModel::Mimd;
+    let ws = cfg.warp_size.max(1) as u64;
+    let busy = if mimd { units * lanes } else { units * ws / ws.div_ceil(lanes) };
+    // Each scheduler issues at most `issue_width` instructions per cycle,
+    // each of one SG's lanes (one thread on a MIMD core).
+    let issue = if mimd {
+        cfg.mimd_shape().0 as u64 * cfg.issue_width as u64
+    } else {
+        cfg.schedulers_per_sm as u64 * cfg.issue_width as u64 * ws
+    };
+    busy.min(issue)
+}
+
 /// Peak operations per cycle of each class on `cfg` (the configured, not
 /// the MIMD-derived, configuration: the hardware is the same).
 pub fn compute_peaks(cfg: &GpuConfig) -> [(&'static str, f64); 6] {
     let sms = cfg.num_sms as f64;
-    // One fma (two operations) per ALU lane per cycle.
-    let fp32 = sms * (cfg.alu.units * cfg.alu.lanes) as f64 * 2.0;
+    // One fma (two operations) per ALU lane operation.
+    let fp32 = sms * cu_alu_lane_ops(cfg) as f64 * 2.0;
     let mx = sms * cfg.matrix.units as f64 * 2.0;
     [
         ("fp32", fp32),

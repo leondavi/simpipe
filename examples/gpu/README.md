@@ -43,6 +43,12 @@ Every kernel in this directory is commented for students:
 | `barrier_imbalance.simt` | what a WG barrier costs, and load imbalance between the SGs of a WG |
 | `grid_reduce.simt` | WG collectives (`wgreduce`) and a grid-wide barrier (`grid.sync`): a whole reduction in one cooperative launch |
 
+Larger programs: [`opencl/suite/`](opencl/suite/README.md) has nine
+benchmark kernels written for simpipe, and [`thirdparty/`](thirdparty/README.md)
+eleven from open-source GPU benchmark suites (Rodinia, SHOC, Parboil, the
+Khronos OpenCL SDK), each with a launch plan in [`plans/`](plans) and a
+verified result.
+
 ## Quick start
 
 From the command line, run a kernel with its grid, WG size and parameters
@@ -567,23 +573,31 @@ finishes: the spinning lanes are on top of the stack, so the holder never
 runs again (set `max_cycles` to stop such a launch). Under ITS, the
 waiting lanes are released to continue on their own (a *yield*, counted in
 `its_yields`) when the running lanes spin: they take
-`its.yield_backedges` backward branches (default 2) of a loop that reads
-memory (`ld.global`, `ld.shared` or an atomic) with their registers and
-predicates unchanged from one iteration to the next, while other lanes wait
-and no lane arrives at a convergence barrier in between. The lock holder
-then leaves the critical section and the lock passes on: it waits for at
-most `yield_backedges` iterations of the spinning lanes, whatever their
-loop costs. A spin whose registers change (one that counts its attempts)
-is released after 32 times as many back edges.
+`its.yield_backedges` backward branches (default 2) of a loop whose exit
+depends on a value it reads from memory (`ld.global`, `ld.shared` or an
+atomic) with the loop's *watched* state unchanged from one iteration to
+the next, while other lanes wait and no lane arrives at a convergence
+barrier in between. The watched state is what can end the loop: the
+predicates of its branches and exits, the registers they are computed from
+within the loop (address registers included), and the results of its loads
+and atomics. The lock holder then leaves the critical section and the lock
+passes on: it waits for at most `yield_backedges` iterations of the
+spinning lanes, whatever their loop costs. A register the exit does not
+depend on is not watched, so a spin that also counts its attempts is still
+a spin. A loop whose watched state keeps changing (a poll whose exit also
+tests a timeout counter, a walk down a list) is released after
+`its.drift_backedges` back edges (default 64).
 
 Ordinary loops never yield. Running lanes can only wait for the waiting
-ones through memory, so a loop that computes in registers ends on its own;
-a loop that reads memory and whose lanes leave at different iterations
-changes its registers every iteration, and each lane that leaves arrives at
-the barrier and starts the count again. Such loops reconverge at their exit
-as under SIMT, issuing the same SG instructions, unless lanes leave more
-than `32 x yield_backedges` iterations apart. The price of a yield is that
-the lanes released no longer reconverge at that barrier.
+ones through memory, so a loop whose exit does not depend on memory (one
+that computes in registers, or a loop over a counter whose body loads
+data) has its trip count set when it starts and ends on its own: it never
+yields, and its lanes reconverge at its exit as under SIMT, issuing the
+same SG instructions, however far apart they leave. A loop whose exit
+depends on memory and whose lanes leave at different iterations
+reconverges the same way unless its running lanes take
+`its.drift_backedges` back edges after the last lane left. The price of a
+yield is that the lanes released no longer reconverge at that barrier.
 
 SG collectives (`shfl`, `vote`, `sgreduce`, `sgscan`) wait for the SG
 under ITS as they do under MIMD: lanes that reach one issue it only once
@@ -826,8 +840,11 @@ the moment it issues and then models what it costs in time:
   bytes arrives `latency + ceil(b / port_bytes) - 1` cycles after it was
   sent. Accesses that all fall in one slice (a stride of
   `N x interleave_bytes`) are limited by that slice's ports: a slice hot
-  spot. With the interleave equal to `dram.interleave_bytes` and N a
-  multiple of `dram.channels`, each slice talks to one DRAM channel.
+  spot. With the interleave equal to `dram.interleave_bytes`, N a
+  multiple of `dram.channels` and `dram.mapping = "linear"` or
+  `"bank_hash"`, each slice talks to one DRAM channel; the default `wide`
+  mapping hashes the higher address bits into the channel, so every slice
+  spreads its misses over all channels.
   `LaunchStats.l2` sums the slices; `l2_slices` has per-slice accesses,
   misses and port stalls, and `xbar` the bytes through every port and the
   cycles packets waited for a busy port. The defaults (one slice, an ideal
@@ -835,8 +852,10 @@ the moment it issues and then models what it costs in time:
   them.
 * **Streams and timed copies** (`gpu::stream`, `simpipe gpu --plan` or
   `--copy-timing`, `Device.run_plan` in Python): host-device copies take
-  `host_link.latency + ceil(bytes / host_link.bytes_per_cycle)` cycles, and
-  copies in one direction queue for the link (`host_link.full_duplex` lets
+  `host_link.latency + ceil(bytes * clock_ghz / host_link.bandwidth_gbs)`
+  cycles (the bandwidth is in GB/s, so the transfer takes the same time
+  at any GPU clock; the latency counts GPU cycles), and copies in one
+  direction queue for the link (`host_link.full_duplex` lets
   uploads and downloads overlap). Commands of one stream run in order,
   streams overlap, and `record`/`wait` events order streams. Concurrent
   kernels share the CUs at CU granularity with a left-over policy: every
@@ -913,7 +932,10 @@ command line). It includes:
   fp16 and int8, and special-function operations), bytes at each memory
   level (`mem_bytes`: local, L1, L2, DRAM) and a **roofline** summary
   (`roofline`): achieved operations and DRAM bandwidth per cycle and per
-  second (at `clock_ghz`) against the configured peaks, the arithmetic
+  second (at `clock_ghz`) against the configured peaks (the fp32 peak is
+  two operations per ALU lane operation a CU sustains: the lanes its ALU
+  pipelines keep busy, at most `schedulers_per_sm x issue_width x
+  warp_size` per cycle, what its schedulers issue), the arithmetic
   intensity, the ridge point and whether the kernel is memory or compute
   bound. Rates are taken over the launch plus its L2 write-back, whose
   bytes the DRAM count includes. `simpipe gpu --profile` prints all of it,

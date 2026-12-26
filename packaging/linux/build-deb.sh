@@ -79,11 +79,21 @@ License: GPL-3.0-or-later
 Files: usr/share/simpipe/examples/third_party/* usr/share/simpipe/examples/bin/*
 Copyright: their respective authors
 License: various
- The bundled benchmarks (CoreMark, Dhrystone, Embench) and the C library and
- runtime statically linked into the executables (musl libc and the Zig
- compiler runtime, MIT) keep their own licenses; see
+ The bundled benchmarks (CoreMark, Dhrystone, Embench, the Benchmarks Game
+ and MachSuite programs) and the C library and runtime statically linked
+ into the executables (musl libc and the Zig compiler runtime, MIT) keep
+ their own licenses; see
  /usr/share/simpipe/examples/third_party/README.md and the license files
  under /usr/share/simpipe/examples/third_party/.
+
+Files: usr/share/simpipe/examples/gpu/thirdparty/*
+Copyright: their respective authors
+License: various
+ The GPU benchmark kernels from Rodinia (BSD-style Rodinia license), SHOC
+ (BSD-3-Clause), Parboil (University of Illinois/NCSA Open Source License)
+ and the Khronos OpenCL SDK (Apache-2.0) keep their own licenses; see
+ /usr/share/simpipe/examples/gpu/thirdparty/README.md and the license file
+ in each suite's directory there.
 
 Files: usr/bin/*
 Copyright: their respective authors

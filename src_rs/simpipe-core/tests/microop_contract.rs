@@ -171,8 +171,10 @@ fn audit(name: &str, fe: &mut dyn Frontend, budget: u64, rep: &mut Report) -> (u
             if matches!(u.class, OpClass::Fence | OpClass::System) && !u.serialize {
                 rep.fail("fences, CSRs and syscalls serialize", || at(u));
             }
-            if u.serialize && !matches!(u.class, OpClass::Fence | OpClass::System) {
-                rep.fail("only fences/system serialize", || at(u));
+            // Custom-unit instructions serialize when their unit does
+            // (`custom.units[i].serialize`) and for `cx.fence`.
+            if u.serialize && !matches!(u.class, OpClass::Fence | OpClass::System) && !u.class.is_custom() {
+                rep.fail("only fences/system (and custom units) serialize", || at(u));
             }
             if is_syscall(&dis) && u.class != OpClass::System {
                 rep.fail("syscall class is system", || at(u));

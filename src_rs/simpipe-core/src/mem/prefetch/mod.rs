@@ -314,8 +314,12 @@ impl<'de> Deserialize<'de> for Prefetcher {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
         let v = Value::deserialize(d)?;
-        let kind =
-            v.get("kind").and_then(Value::as_str).ok_or_else(|| D::Error::custom("prefetcher needs a `kind`"))?;
+        let kind = v
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| D::Error::custom("prefetcher needs a `kind`"))?;
+        let kind = kind.as_str();
         if !BUILTIN.contains(&kind) {
             let mut params: BTreeMap<String, Value> = match v {
                 Value::Object(m) => m.into_iter().collect(),
@@ -323,6 +327,13 @@ impl<'de> Deserialize<'de> for Prefetcher {
             };
             let kind = params.remove("kind").and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default();
             return Ok(Prefetcher::Other { kind, params });
+        }
+        // A parameter left out takes the kind's default.
+        let mut v = v;
+        if let (Some(e), Value::Object(m)) = (find(kind), &mut v) {
+            for (k, d) in e.params {
+                m.entry(k.to_string()).or_insert_with(|| Value::from(*d));
+            }
         }
         Ok(match serde_json::from_value::<Builtin>(v).map_err(D::Error::custom)? {
             Builtin::None => Prefetcher::None,
@@ -332,6 +343,69 @@ impl<'de> Deserialize<'de> for Prefetcher {
             Builtin::BestOffset { degree } => Prefetcher::BestOffset { degree },
         })
     }
+}
+
+/// Before `path` is set in a configuration tree (`-s`): the prefetcher
+/// whose `kind` it sets, if any, as a JSON pointer.
+pub fn kind_target(path: &str) -> Option<String> {
+    let parent = path.strip_suffix(".kind")?;
+    (parent == "prefetcher" || parent.ends_with(".prefetcher")).then(|| format!("/{}", parent.replace('.', "/")))
+}
+
+/// Whether the dotted `path` sets a prefetcher's `kind` or a whole
+/// prefetcher object. In a list of overrides these go first (see
+/// [`kind_first`]), so the other keys of that prefetcher set in the same
+/// list apply to the new kind.
+pub fn sets_kind(path: &str) -> bool {
+    let path = path.trim();
+    kind_target(path).is_some() || path == "prefetcher" || path.ends_with(".prefetcher")
+}
+
+/// Order a list of overrides (`key(item)` gives each one's dotted path) so
+/// that those setting a prefetcher's kind ([`sets_kind`]) come first; the
+/// order is otherwise kept. A kind change resets that prefetcher to the
+/// new kind's defaults, so a parameter set in the same list applies to the
+/// new kind wherever it appears in the list.
+pub fn kind_first<T>(items: &mut [T], key: impl Fn(&T) -> &str) {
+    items.sort_by_key(|it| !sets_kind(key(it)));
+}
+
+/// After a prefetcher's `kind` was set by dotted path (see
+/// [`kind_target`]): if the kind changed, the old kind's parameters go and
+/// the object takes the new kind's defaults, which later keys may then set.
+/// (A whole prefetcher object set at once keeps its fields: a misspelt one
+/// is an error.)
+pub fn after_kind_set(root: &mut Value, pointer: &str, old_kind: Option<&str>) {
+    let Some(Value::Object(m)) = root.pointer_mut(pointer) else { return };
+    let Some(kind) = m.get("kind").and_then(Value::as_str).map(str::to_string) else { return };
+    if Some(kind.as_str()) != old_kind {
+        m.retain(|k, _| k == "kind");
+        if let Some(e) = find(&kind) {
+            for (k, d) in e.params {
+                m.insert((*k).to_string(), Value::from(*d));
+            }
+        }
+    }
+}
+
+/// When a configuration file's tree `src` is merged over `dst` under
+/// `key`: whether `src` is a prefetcher of another kind, which then
+/// replaces `dst` (its parameters left out take the new kind's defaults)
+/// instead of being merged key by key into the old kind's parameters.
+pub fn replaces_on_merge(key: &str, dst: &Value, src: &Value) -> bool {
+    key == "prefetcher"
+        && matches!(src.get("kind"), Some(Value::String(k)) if dst.get("kind").and_then(Value::as_str) != Some(k))
+}
+
+/// The error for a dotted-path key `name` that the prefetcher object `m`
+/// (of its `kind`) does not have, naming the parameters it has.
+pub fn unknown_param(path: &str, name: &str, m: &Map<String, Value>) -> String {
+    let kind = m.get("kind").and_then(Value::as_str).unwrap_or("?");
+    let params: Vec<&str> = m.keys().map(String::as_str).filter(|k| *k != "kind").collect();
+    format!(
+        "`{path}`: the `{kind}` prefetcher has no parameter `{name}` ({})",
+        if params.is_empty() { "it has none".to_string() } else { format!("its parameters: {}", params.join(", ")) }
+    )
 }
 
 /// The default configuration of the prefetcher `kind` (registry defaults).
@@ -351,6 +425,95 @@ pub fn default_of(kind: &str) -> Option<Prefetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prefetcher's kind changes by dotted path, its old parameters
+    /// dropped and the new kind's defaulted (setting the same kind keeps
+    /// them); an object may leave parameters out.
+    #[test]
+    fn the_kind_changes_by_dotted_path() {
+        let mut cfg = crate::config::preset("ooo-medium").unwrap();
+        for kind in ["next_line", "stride", "best_offset", "none", "stream", "next_line"] {
+            cfg.set("mem.l1d.prefetcher.kind", kind).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(cfg.mem.l1d.prefetcher, default_of(kind).unwrap(), "{kind}");
+        }
+        cfg.set("mem.l1d.prefetcher.degree", "3").unwrap();
+        cfg.set("mem.l1d.prefetcher.kind", "next_line").unwrap();
+        assert_eq!(cfg.mem.l1d.prefetcher, Prefetcher::NextLine { degree: 3 }, "the same kind keeps its parameters");
+        cfg.set("mem.l1d.prefetcher", r#"{"kind":"stream","degree":8}"#).unwrap();
+        let Prefetcher::Stream { degree, distance, .. } = cfg.mem.l1d.prefetcher.clone() else { panic!("stream") };
+        let Some(Prefetcher::Stream { distance: d, .. }) = default_of("stream") else { panic!("stream") };
+        assert_eq!((degree, distance), (8, d));
+        // A misspelt parameter is still an error.
+        assert!(cfg.set("mem.l1d.prefetcher", r#"{"kind":"stream","degre":8}"#).is_err());
+    }
+
+    /// In a list of overrides a prefetcher's kind applies first, so its
+    /// other keys apply to the new kind in either order; a key the new kind
+    /// lacks is an error naming its parameters.
+    #[test]
+    fn a_kind_in_a_list_of_overrides_applies_first() {
+        let base = crate::config::preset("ooo-medium").unwrap();
+        let (deg, kind) = (("mem.l1d.prefetcher.degree", "8"), ("mem.l1d.prefetcher.kind", "next_line"));
+        for list in [[deg, kind], [kind, deg]] {
+            let mut cfg = base.clone();
+            cfg.set_all(&list).unwrap();
+            assert_eq!(cfg.mem.l1d.prefetcher, Prefetcher::NextLine { degree: 8 }, "{list:?}");
+        }
+        // A whole prefetcher object also goes first.
+        let mut cfg = base.clone();
+        cfg.set_all(&[("mem.l1d.prefetcher.degree", "5"), ("mem.l1d.prefetcher", r#"{"kind":"stream"}"#)]).unwrap();
+        assert!(matches!(cfg.mem.l1d.prefetcher, Prefetcher::Stream { degree: 5, .. }), "{:?}", cfg.mem.l1d.prefetcher);
+        let e = base.clone().set_all(&[("mem.l1d.prefetcher.table", "128"), kind]).unwrap_err().to_string();
+        assert!(e.contains("the `next_line` prefetcher has no parameter `table` (its parameters: degree)"), "{e}");
+        // The order of the other keys is kept.
+        let mut cfg = base.clone();
+        cfg.set_all(&[("ooo.rob_size", "100"), ("ooo.rob_size", "120")]).unwrap();
+        assert_eq!(cfg.ooo.rob_size, 120);
+    }
+
+    /// A configuration file whose prefetcher has another kind than the
+    /// preset's replaces the preset's prefetcher (the parameters it leaves
+    /// out take the new kind's defaults) instead of merging into it.
+    #[test]
+    fn a_file_may_change_the_kind() {
+        let Some(Prefetcher::Stream { distance, streams, .. }) = default_of("stream") else { panic!("stream") };
+        for (text, want) in [
+            (r#"{"mem":{"l1d":{"prefetcher":{"kind":"stream"}}}}"#, default_of("stream").unwrap()),
+            (
+                r#"{"mem":{"l1d":{"prefetcher":{"kind":"stream","degree":6}}}}"#,
+                Prefetcher::Stream { degree: 6, distance, streams },
+            ),
+            (r#"{"mem":{"l1d":{"prefetcher":{"degree":3}}}}"#, {
+                let Prefetcher::Stride { table, .. } = crate::config::preset("ooo-medium").unwrap().mem.l1d.prefetcher
+                else {
+                    panic!("the preset has a stride prefetcher")
+                };
+                Prefetcher::Stride { degree: 3, table }
+            }),
+        ] {
+            let cfg = crate::config::SimConfig::from_partial(serde_json::from_str(text).unwrap()).unwrap();
+            assert_eq!(cfg.mem.l1d.prefetcher, want, "{text}");
+        }
+        let e = crate::config::SimConfig::from_partial(
+            serde_json::from_str(r#"{"mem":{"l1d":{"prefetcher":{"kind":"stream","table":6}}}}"#).unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("table"), "a key the new kind lacks is an error: {e}");
+        // The same for a GPU configuration, and by dotted path on a GPU.
+        let g = crate::gpu::GpuConfig::from_partial_over(
+            serde_json::from_str(r#"{"l1":{"prefetcher":{"kind":"stride","degree":2}}}"#).unwrap(),
+            "edu-small",
+        )
+        .unwrap();
+        assert!(matches!(g.l1.prefetcher, Prefetcher::Stride { degree: 2, .. }), "{:?}", g.l1.prefetcher);
+        let g = crate::hetero::apply_gpu_sets(
+            crate::gpu::preset("edu-small").unwrap(),
+            &["l1.prefetcher.degree=3".into(), "l1.prefetcher.kind=stride".into()],
+        )
+        .unwrap();
+        assert!(matches!(g.l1.prefetcher, Prefetcher::Stride { degree: 3, .. }), "{:?}", g.l1.prefetcher);
+    }
 
     #[test]
     fn configurations_round_trip_and_build() {
@@ -373,8 +536,13 @@ mod tests {
         let back: Value = serde_json::to_value(&other).unwrap();
         assert_eq!(back, serde_json::json!({"kind": "mine", "depth": 3}));
         assert!(build(&other, &g).err().unwrap().contains("unknown prefetcher kind `mine`"));
-        // Built-in kinds keep strict fields.
-        assert!(serde_json::from_str::<Prefetcher>(r#"{"kind":"stride","degree":2}"#).is_err());
+        // Built-in kinds reject unknown fields and default the missing ones.
+        assert!(serde_json::from_str::<Prefetcher>(r#"{"kind":"stride","degree":2,"depth":1}"#).is_err());
+        let Prefetcher::Stride { table, .. } = serde_json::from_str(r#"{"kind":"stride","degree":2}"#).unwrap() else {
+            panic!("a stride prefetcher")
+        };
+        let Some(Prefetcher::Stride { table: want, .. }) = default_of("stride") else { panic!("stride") };
+        assert_eq!(table, want);
         let bad = Prefetcher::Stream { degree: 0, distance: 16, streams: 4 };
         assert!(build(&bad, &g).err().unwrap().contains("degree must be in"));
     }

@@ -60,10 +60,15 @@ pub enum OpClass {
     VecPerm,
     /// Software prefetch: accesses the cache, nothing waits for the data.
     Prefetch,
+    /// Custom unit in slot 0..3 (RISC-V `cx`, see `crate::ext`).
+    Custom0,
+    Custom1,
+    Custom2,
+    Custom3,
 }
 
 impl OpClass {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 30;
     pub const ALL: [OpClass; Self::COUNT] = [
         OpClass::Nop,
         OpClass::IntAlu,
@@ -91,6 +96,10 @@ impl OpClass {
         OpClass::VecDiv,
         OpClass::VecPerm,
         OpClass::Prefetch,
+        OpClass::Custom0,
+        OpClass::Custom1,
+        OpClass::Custom2,
+        OpClass::Custom3,
     ];
     #[inline]
     pub fn idx(self) -> usize {
@@ -124,6 +133,10 @@ impl OpClass {
             OpClass::VecDiv => "vec_div",
             OpClass::VecPerm => "vec_perm",
             OpClass::Prefetch => "prefetch",
+            OpClass::Custom0 => "custom0",
+            OpClass::Custom1 => "custom1",
+            OpClass::Custom2 => "custom2",
+            OpClass::Custom3 => "custom3",
         }
     }
     pub fn from_name(s: &str) -> Option<OpClass> {
@@ -137,6 +150,16 @@ impl OpClass {
     #[inline]
     pub fn is_vector(self) -> bool {
         matches!(self, OpClass::VecAlu | OpClass::VecMul | OpClass::VecFp | OpClass::VecDiv | OpClass::VecPerm)
+    }
+    /// A custom-unit class (`Custom0..Custom3`).
+    #[inline]
+    pub fn is_custom(self) -> bool {
+        self as u8 >= OpClass::Custom0 as u8
+    }
+    /// The custom class of slot `slot` (0..=3).
+    #[inline]
+    pub fn custom(slot: u8) -> OpClass {
+        [OpClass::Custom0, OpClass::Custom1, OpClass::Custom2, OpClass::Custom3][slot as usize & 3]
     }
     #[inline]
     pub fn is_ctrl(self) -> bool {
@@ -362,6 +385,13 @@ pub enum SimError {
     Config(String),
     Asm(String),
     Other(String),
+    /// A custom hardware unit (`crate::ext`) failed; `message` holds the
+    /// component's own report (for Python, a traceback summary).
+    Component {
+        unit: String,
+        pc: Addr,
+        message: String,
+    },
 }
 
 impl fmt::Display for SimError {
@@ -382,6 +412,9 @@ impl fmt::Display for SimError {
             SimError::Config(s) => write!(f, "config error: {s}"),
             SimError::Asm(s) => write!(f, "assembler error: {s}"),
             SimError::Other(s) => f.write_str(s),
+            SimError::Component { unit, pc, message } => {
+                write!(f, "custom unit `{unit}` failed at pc 0x{pc:x}: {message}")
+            }
         }
     }
 }
@@ -393,12 +426,16 @@ impl SimError {
             SimError::IllegalInstruction { pc, .. }
             | SimError::Unsupported { pc, .. }
             | SimError::MemoryFault { pc, .. }
-            | SimError::MemoryLimit { pc, .. } => Some(*pc),
+            | SimError::MemoryLimit { pc, .. }
+            | SimError::Component { pc, .. } => Some(*pc),
             _ => None,
         }
     }
 }
 
 impl std::error::Error for SimError {}
+
+// Size guards: these records sit on the hottest paths.
+const _: () = assert!(std::mem::size_of::<MicroOp>() == 72);
 
 pub type SimResult<T> = Result<T, SimError>;

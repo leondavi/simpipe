@@ -21,6 +21,7 @@ docs/
   assets/video/demo.mp4      app walkthrough video (H.264/AAC)
   assets/video/demo.webm     app walkthrough video (VP9/Opus)
   assets/video/architecture.*    the Architecture view video and its posters
+  assets/img/arch-*.svg      architecture figures on the landing page (`simpipe arch figure NAME --theme T`)
   tools/poster.html          source of demo-poster.png
   tools/how_it_works.py      generates assets/figures/how-it-works-{light,dark}.svg (README figure)
   tools/logo.py              generates the logo, wordmarks, favicon and app icon (assets/img)
@@ -143,16 +144,32 @@ with a frame grabbed from the video:
 
 ### GUI screenshots
 
-The screenshot tour loads these files by name:
+The screenshot tour (and some guide pages) load the PNGs in
+`assets/screenshots/` by name. They are 1600x900 captures of the desktop app's
+screenshot mode (`SIMPIPE_UI_SHOTS=<dir> simpipe-ui`; the variables are listed
+at the top of `src_rs/simpipe-ui/src/shots.rs`). Most come from one full run;
+the live GPU views come from runs with a kernel of their own:
 
-```text
-01-cpu-dashboard.png  02-cpu-pipeline.png  03-cpu-code.png  04-cpu-registers.png
-05-cpu-memory.png     06-cpu-console.png   07-cpu-sweep.png  08-gpu-kernel.png
-09-gpu-launch.png     10-gpu-gpudashboard.png  11-gpu-buffers.png
+```bash
+# 25-gpu-cores-live.png: tiled matrix multiply on 16 CUs, paused at cycle 3000
+SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PRESET=research-medium SIMPIPE_UI_GPU_PAUSE_AT=3000 \
+SIMPIPE_UI_GPU_KERNEL=examples/gpu/matmul_tiled.simt \
+SIMPIPE_UI_GPU_LAUNCH='grid=8,8,1;block=16,16,1;scalars=128;buffers=f32:16384:rand,f32:16384:rand,f32:16384:zero'
+# gpu-cores-barrier.png: reduce_shared on edu-small, paused at cycle 1300
+SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PAUSE_AT=1300 SIMPIPE_UI_GPU_KERNEL=examples/gpu/reduce_shared.simt \
+SIMPIPE_UI_GPU_LAUNCH='grid=8,1,1;block=256,1,1;scalars=2048;buffers=u32:2048:ones,u32:1:zero'
+# 26-gpu-ipc-per-cu.png: the IPC per CU card of an uneven tiled matrix multiply
+SIMPIPE_UI_SHOTS_ONLY=gpudashboard SIMPIPE_UI_GPU_PRESET=research-medium SIMPIPE_UI_GPU_DASH_SCROLL=ipc \
+SIMPIPE_UI_GPU_KERNEL=examples/gpu/matmul_tiled.simt \
+SIMPIPE_UI_GPU_LAUNCH='grid=5,5,1;block=16,16,1;scalars=80;buffers=f32:6400:rand,f32:6400:rand,f32:6400:zero'
 ```
 
-To refresh them, capture new PNGs with the same names (any 16:10-ish size; the
-current ones are 1480x920) and run:
+`27-cpu-architecture-custom-units.png` is `39-settings-python-arch.png` of a
+`SIMPIPE_UI_SHOTS_ONLY=python` run, and `28-program-menu-hover.png` is
+`43-files-menu-cpu.png` of a `SIMPIPE_UI_SHOTS_ONLY=files` run. Point
+`SIMPIPE_HOME` and `SIMPIPE_EXAMPLES` at a neutral folder (no user name in the
+path), since some views show them, and look at every image before committing.
+Then run:
 
 ```bash
 python3 docs/tools/optimize_screenshots.py path/to/new/shots   # needs Pillow

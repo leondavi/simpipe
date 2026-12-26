@@ -159,6 +159,60 @@ fn sweep_reports_multicore_miss_rates_and_quotes_errors() {
     assert_eq!(rows, 4);
 }
 
+/// A prefetcher's kind in a list of overrides applies before its other
+/// keys, wherever it is: `-s ...degree=8 --param ...kind=next_line` runs a
+/// next-line prefetcher of degree 8, as a direct run with both keys does.
+#[test]
+fn sweep_applies_a_prefetcher_kind_before_its_parameters() {
+    let prog = repo("examples/bin/riscv/mem-stream");
+    let cycles = |out: &Output| -> u64 {
+        let text = String::from_utf8_lossy(&out.stderr);
+        let line = text.lines().find(|l| l.starts_with("cycles ")).unwrap_or_else(|| panic!("{text}"));
+        line.split(':').nth(1).unwrap().trim().parse().unwrap()
+    };
+    let direct = |sets: &[&str]| {
+        let mut a = vec!["run", &prog, "--max-insts", "30000"];
+        for s in sets {
+            a.extend(["-s", s]);
+        }
+        let out = simpipe(&a);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        cycles(&out)
+    };
+    let (deg, kind) = ("mem.l1d.prefetcher.degree=8", "mem.l1d.prefetcher.kind=next_line");
+    let want = direct(&[kind, deg]);
+    assert_eq!(direct(&[deg, kind]), want, "the order of -s does not matter");
+    assert_ne!(direct(&[kind]), want, "degree 8 must change the timing");
+    let out = simpipe(&[
+        "sweep",
+        &prog,
+        "--max-insts",
+        "30000",
+        "-s",
+        deg,
+        "--param",
+        "mem.l1d.prefetcher.kind=next_line,stride",
+        "-j",
+        "1",
+    ]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let row = text.lines().find(|l| l.starts_with("next_line,")).unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(row.split(',').nth(1).unwrap().parse::<u64>().unwrap(), want, "{text}");
+    // `simpipe config` resolves both orders the same way; a key the new kind
+    // does not have is an error that names the kind's parameters.
+    for sets in [[deg, kind], [kind, deg]] {
+        let out = simpipe(&["config", "-s", sets[0], "-s", sets[1]]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["mem"]["l1d"]["prefetcher"], serde_json::json!({"kind": "next_line", "degree": 8}), "{sets:?}");
+    }
+    let out = simpipe(&["config", "-s", "mem.l1d.prefetcher.table=128", "-s", kind]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("the `next_line` prefetcher has no parameter `table` (its parameters: degree)"), "{err}");
+}
+
 /// Bad `--param` axes fail before anything runs, with exit code 2.
 #[test]
 fn sweep_rejects_bad_parameters_up_front() {
@@ -539,4 +593,103 @@ fn the_sample_cap_bounds_long_runs() {
     let bad = simpipe(&["run", &prog, "-q", "-s", "sim.max_samples=1"]);
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("sim.max_samples"));
+}
+
+/// `--buffer` and `--scalar` bind to a kernel's parameters by kind when the
+/// kernel declares them (`.params`, as every translated OpenCL kernel
+/// does), whatever their order; a count that does not match is an error
+/// that lists the parameters.
+#[test]
+fn gpu_buffers_and_scalars_bind_by_parameter_kind() {
+    let d = scratch("gpu-params");
+    let k = write(
+        &d,
+        "scalar_first.simt",
+        ".kernel scalar_first\n.params scalar, buffer\nld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r1], r0\n",
+    );
+    let out = simpipe(&["gpu", &k, "--grid", "1", "--block", "1", "--buffer", "u32:1:zero", "--scalar", "42"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("buffer 0 (u32[1]): [42]"), "{text}");
+    let out = simpipe(&["gpu", &k, "--grid", "1", "--block", "1", "--buffer", "u32:1:zero"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(err.contains("takes 1 buffer and 1 scalar (parameters: scalar, buffer)"), "{err}");
+}
+
+/// A corrupt ELF whose segment claims 270 TB of memory (found by fuzzing)
+/// is a load error, not an abort on the allocation.
+#[test]
+fn corrupt_elfs_are_load_errors() {
+    let out = simpipe(&["run", &repo("src_rs/simpipe-cli/tests/data/corrupt-elf-huge-segment.bin"), "-q"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("more than the guest memory limit"), "{err}");
+}
+
+/// A GPU buffer larger than the device, one just over its 3.5 GiB, and
+/// buffers that fit alone but not together are refused before any host
+/// memory is filled.
+#[test]
+fn gpu_buffers_beyond_the_device_fail_fast() {
+    let t0 = std::time::Instant::now();
+    let k = repo("examples/gpu/vector_add.simt");
+    let just_over = ((3584u64 << 20) / 4 - 63).to_string();
+    for count in ["1000000000000", just_over.as_str()] {
+        let buf = format!("f32:{count}:zero");
+        let out = simpipe(&["gpu", &k, "--grid", "1", "--block", "1", "--buffer", &buf]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("do not fit in the device's 3584 MiB of global memory"), "{err}");
+    }
+    let half = format!("u32:{}:zero", (2048u64 << 20) / 4);
+    let out = simpipe(&[
+        "gpu",
+        &k,
+        "--grid",
+        "1",
+        "--block",
+        "1",
+        "--buffer",
+        "u32:1:zero",
+        "--buffer",
+        &half,
+        "--buffer",
+        &half,
+    ]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("do not fit with the buffers before it"), "{err}");
+    assert!(t0.elapsed().as_secs() < 20, "took {:?}", t0.elapsed());
+}
+
+/// A device never ends: refused before reading, with a clear error.
+#[cfg(unix)]
+#[test]
+fn devices_are_refused_as_programs() {
+    for dev in ["/dev/zero", "/dev/null"] {
+        let out = simpipe(&["run", dev, "--max-insts", "10", "-q"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(err.contains("not a regular file"), "{dev}: {err}");
+    }
+}
+
+/// `--mount` of a tree with a symbolic link back to a parent is an error,
+/// not an endless walk.
+#[cfg(unix)]
+#[test]
+fn mounts_with_symbolic_link_loops_are_refused() {
+    let dir = scratch("mount-loop");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::write(tree.join("sub/in.txt"), "x").unwrap();
+    let _ = std::fs::remove_file(tree.join("sub/up"));
+    std::os::unix::fs::symlink("..", tree.join("sub/up")).unwrap();
+    let prog = repo("examples/riscv/hello.s");
+    let mount = format!("/data={}", tree.display());
+    let out = simpipe(&["run", &prog, "-q", "--mount", &mount]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("a symbolic link loop"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

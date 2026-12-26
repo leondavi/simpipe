@@ -112,7 +112,7 @@ Even the `ideal` machine, with 16-wide everything and perfect memory, stays far 
 | `bimodal` | 5,460 | 60.3 | 78.2% | 0.79 |
 | `gshare` | 2,774 | 30.7 | 88.9% | 1.07 |
 | `tournament` | 2,704 | 29.9 | 89.2% | 1.08 |
-| `tage` | 2,499 | 27.6 | 90.0% | 1.11 |
+| `tage` | 2,538 | 28.0 | 89.8% | 1.10 |
 | `perfect` | 0 | 0 | 100% | 1.84 |
 
 History-based predictors learn the periodic branch; nothing can learn the random one, so even TAGE leaves a large gap to `perfect`. The gap between `tage` and `perfect` is the cost of the random branch alone.
@@ -146,10 +146,10 @@ History-based predictors learn the periodic branch; nothing can learn the random
 
 | L1D prefetcher | Cycles | IPC | Average load latency |
 |---|---|---|---|
-| stride (default) | 1,940,326 | 0.052 | 83.3 cycles |
-| none | 2,817,181 | 0.036 | 126.3 cycles |
+| stride (default) | 1,945,531 | 0.052 | 83.4 cycles |
+| none | 2,821,981 | 0.036 | 126.4 cycles |
 
-Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 31% of the cycles and cut the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,651 of 5,693 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
+Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 31% of the cycles and cut the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,612 of 5,670 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
 
 **Discussion questions.**
 
@@ -362,22 +362,22 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 
 **What to observe.**
 
-The 1,000 extra round trips of the ping-pong add 265,754 cycles and 1,998 cache-to-cache transfers, 1,998 invalidations and 2,000 true-sharing coherence misses: two of each per round trip, one per hand-off. A hand-off costs about 133 cycles, close to the sum of a cache-to-cache read (L1 3 + L2 14 + directory 40 + the other core's L2 14 = 71 cycles) and an upgrade (L1 3 + directory 40 + the other core's probe 14 = 57 cycles).
+The 1,000 extra round trips of the ping-pong add 273,709 cycles and 2,001 cache-to-cache transfers, 2,001 invalidations and 2,001 true-sharing coherence misses: two of each per round trip, one per hand-off. A hand-off costs about 137 cycles, close to the sum of a cache-to-cache read (L1 3 + L2 14 + directory 40 + the other core's L2 14 = 71 cycles) and an upgrade (L1 3 + directory 40 + the other core's probe 14 = 57 cycles).
 
 | Threads | `packed` cycles | `padded` cycles | Slowdown |
 |---|---|---|---|
-| 2 | 88,561 | 46,300 | 1.9x |
-| 4 | 159,208 | 48,282 | 3.3x |
-| 8 | 311,988 | 49,530 | 6.3x |
+| 2 | 80,596 | 46,275 | 1.7x |
+| 4 | 169,311 | 48,282 | 3.5x |
+| 8 | 341,965 | 49,563 | 6.9x |
 
-With `packed`, the line moves about every second increment (9,954 invalidations for 20,000 increments with four threads), and the report classifies 9,890 coherence misses as false sharing on a single line, the counters' line. Padded, the counters never leave their cores.
+With `packed`, the line moves about every second increment (10,589 invalidations for 20,000 increments with four threads), and the report classifies 10,529 coherence misses as false sharing on a single line, the counters' line. Padded, the counters never leave their cores.
 
 | Protocol | Cycles | Transfers | Write-backs on downgrade |
 |---|---|---|---|
-| MESI | 678,368 | 12,214 | 7,503 |
-| MOESI | 710,577 | 16,184 | 0 |
+| MESI | 709,073 | 12,350 | 7,209 |
+| MOESI | 691,809 | 16,183 | 0 |
 
-MOESI never writes a dirty line back when another core reads it, but every later reader must then get the line from its owner instead of the L3.
+MOESI never writes a dirty line back when another core reads it, but every later reader must then get the line from its owner instead of the L3: more cache-to-cache transfers, and here 2.4% fewer cycles than the write-backs cost MESI.
 
 **Discussion questions.**
 
@@ -422,13 +422,13 @@ MOESI never writes a dirty line back when another core reads it, but every later
 
 | Cores | Whole run | Speedup | Region of interest | Speedup | Efficiency |
 |---|---|---|---|---|---|
-| 1 | 957,984 | 1.00 | 814,146 | 1.00 | 100% |
-| 2 | 556,460 | 1.72 | 410,362 | 1.98 | 99% |
-| 4 | 359,652 | 2.66 | 210,406 | 3.87 | 97% |
-| 8 | 261,683 | 3.66 | 112,076 | 7.26 | 91% |
-| 16 | 219,794 | 4.36 | 67,783 | 12.01 | 75% |
+| 1 | 953,797 | 1.00 | 810,051 | 1.00 | 100% |
+| 2 | 556,538 | 1.71 | 409,426 | 1.98 | 99% |
+| 4 | 359,801 | 2.65 | 210,323 | 3.85 | 96% |
+| 8 | 264,250 | 3.61 | 113,753 | 7.12 | 89% |
+| 16 | 220,154 | 4.33 | 68,112 | 11.89 | 74% |
 
-The parallel phase scales almost linearly, the whole program does not: filling the matrices and checking the result take 143,838 cycles on every core count, 15% of the one-core run. Amdahl's law fitted to the whole runs gives *f* = 0.171 and predicts every speedup within 0.06; no core count can beat 1 / *f* = 5.8. Fitted to the region of interest, *f* = 0.016 with a larger error: there the overhead grows with the core count (creating more threads, more cores reading B), which the Karp-Flatt metric shows directly, rising from 0.008 on 2 cores to 0.022 on 16.
+The parallel phase scales almost linearly, the whole program does not: filling the matrices and checking the result take 144,000 to 152,000 cycles on every core count, 15% of the one-core run. Amdahl's law fitted to the whole runs gives *f* = 0.174 and predicts every speedup within 0.05; no core count can beat 1 / *f* = 5.7. Fitted to the region of interest, *f* = 0.018 with a larger error: there the overhead grows with the core count (creating more threads, more cores reading B), which the Karp-Flatt metric shows directly, rising from 0.011 on 2 cores to 0.023 on 16.
 
 The atomic histogram takes 689,703 cycles in its region on four cores, the private one 73,601: 9.4 times longer for the same counts. Its report shows 29,659 coherence misses against 43, and the top false-sharing lines are the bins' lines: eight bins share each 64-byte line, so threads that update different bins still take the line from each other. On one core the atomic version takes 330,319 cycles, so four cores are slower than one.
 

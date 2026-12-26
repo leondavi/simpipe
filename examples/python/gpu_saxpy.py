@@ -18,7 +18,7 @@ for policy in ["lrr", "gto", "two_level"]:
     x = dev.array([float(i) for i in range(n)], "f32")
     y = dev.array([1.0] * n, "f32")
     # Parameter order follows the kernel header comment in saxpy.simt.
-    st = dev.launch(kernel, grid=n // 256, block=256, args=[n, 2.0, x, y])
+    st = dev.launch(kernel, grid=n // 256, block=256, args=[x, y, n, 2.0])
     out = y.read(4, numpy=False)
     assert out == [1.0, 3.0, 5.0, 7.0], out
     rows.append({"scheduler": policy, "cycles": st["cycles"], "ipc": st.get("ipc")})

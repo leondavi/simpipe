@@ -61,6 +61,8 @@ pub struct InOrderCore {
     pub ports: CoreMemPorts,
     pub bpred: BranchUnit,
     fus: FuTable,
+    /// Scratch: the cache lines of a custom-unit operation.
+    cx_lines: Vec<u64>,
     /// Stores still being written to the cache (the store buffer, shared by
     /// the hardware threads): completion cycle, address and size.
     store_buf: VecDeque<(Cycle, MemInfo)>,
@@ -139,6 +141,7 @@ impl InOrderCore {
             .collect();
         InOrderCore {
             fus: FuTable::new(&cfg.fus),
+            cx_lines: Vec::new(),
             store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
             threads: hw,
             fetch_rr: 0,
@@ -341,7 +344,7 @@ impl InOrderCore {
             }
             let f = self.threads[t].fq.front().unwrap().clone();
             let u = f.uop;
-            let Some(lat) = self.fus.try_issue(u.class, now) else { break };
+            let Some((lat, unit)) = self.fus.try_issue(u.class, now) else { break };
             let mut complete = now + lat as u64;
             let mut mem_lat = 0;
             let mut lvl = 0u8;
@@ -398,14 +401,21 @@ impl InOrderCore {
                     self.act.store_buffer_occ += done.saturating_sub(now);
                     self.stats.stores += 1;
                 }
-            } else if u.class == OpClass::Load || u.class == OpClass::Atomic {
-                // Trace input without addresses: assume an L1 hit.
-                complete = now + lat as u64 + self.ports.l1d_latency as u64;
-                mem_lat = (complete - now) as u32;
-                self.load_lat_acc += complete - now;
-                self.stats.loads += 1;
-            } else if u.class == OpClass::Store {
-                self.stats.stores += 1;
+            } else {
+                match u.class {
+                    OpClass::Load | OpClass::Atomic => {
+                        // Trace input without addresses: assume an L1 hit.
+                        complete = now + lat as u64 + self.ports.l1d_latency as u64;
+                        mem_lat = (complete - now) as u32;
+                        self.load_lat_acc += complete - now;
+                        self.stats.loads += 1;
+                    }
+                    OpClass::Store => self.stats.stores += 1,
+                    OpClass::Custom0 | OpClass::Custom1 | OpClass::Custom2 | OpClass::Custom3 => {
+                        complete = self.custom_issue(t, &u, unit, now, lat, mem);
+                    }
+                    _ => {}
+                }
             }
             let avail = if self.cfg.forwarding { complete } else { complete.max(now + stages) };
             let th = &mut self.threads[t];
@@ -527,15 +537,31 @@ impl InOrderCore {
                             let p = self.bpred.predict(t, u.pc, u.pc + u.inst_bytes as u64, &b);
                             (p.outcome, p.bubble)
                         } else {
-                            self.bpred.stats.branches += 1;
-                            if b.kind == BranchKind::Cond {
-                                self.bpred.stats.cond_branches += 1;
+                            // No prediction: fetch goes on sequentially and
+                            // every taken branch flushes (a misprediction).
+                            // Conditional branches, returns and indirect
+                            // jumps count in their categories; the rest are
+                            // direct jumps and calls, always taken.
+                            let st = &mut self.bpred.stats;
+                            st.branches += 1;
+                            let taken = b.taken as u64;
+                            match b.kind {
+                                BranchKind::Cond => {
+                                    st.cond_branches += 1;
+                                    st.cond_mispredicts += taken;
+                                }
+                                BranchKind::Return | BranchKind::ReturnCall => {
+                                    st.returns += 1;
+                                    st.return_mispredicts += taken;
+                                }
+                                BranchKind::Indirect | BranchKind::IndirectCall => {
+                                    st.indirect += 1;
+                                    st.indirect_mispredicts += taken;
+                                }
+                                BranchKind::Direct | BranchKind::Call => {}
                             }
                             if b.taken {
-                                self.bpred.stats.mispredicts += 1;
-                                if b.kind == BranchKind::Cond {
-                                    self.bpred.stats.cond_mispredicts += 1;
-                                }
+                                st.mispredicts += 1;
                                 (Outcome::Mispredict, 0)
                             } else {
                                 (Outcome::Correct, 0)
@@ -843,7 +869,13 @@ impl InOrderCore {
             .collect();
         s.avg_load_latency = self.load_lat_acc as f64 / s.loads.max(1) as f64;
         s.fu_busy = self.fus.pools.iter().map(|p| (p.name.clone(), p.busy)).collect();
-        s.activity = CoreActivity { fu_unit_busy: self.fus.unit_busy(), ..self.act.clone() };
+        let at = s.cycles;
+        s.activity = CoreActivity {
+            fu_unit_busy: self.fus.unit_busy(),
+            fu_unit_ahead: self.fus.unit_ahead(at),
+            store_buffer_ahead: self.store_buf.iter().map(|&(done, _)| done.saturating_sub(at)).sum(),
+            ..self.act.clone()
+        };
         s.finalize();
         s
     }
@@ -853,6 +885,34 @@ impl InOrderCore {
             Some(p) => p.iter().map(|(&pc, &a)| a.to_profile(pc)).collect(),
             None => vec![],
         }
+    }
+
+    /// Completion of custom-unit op `u` of thread `t` issued at `now` on
+    /// functional unit `unit`: its dynamic timing from the frontend, or the
+    /// static latency `lat`.
+    #[cold]
+    #[inline(never)]
+    fn custom_issue(&mut self, t: usize, u: &MicroOp, unit: usize, now: Cycle, lat: u32, mem: &mut MemSystem) -> Cycle {
+        let mut lines = std::mem::take(&mut self.cx_lines);
+        let slot = u.class as u8 - OpClass::Custom0 as u8;
+        let th = &self.threads[t];
+        let complete = match th.ctx.fe.custom_timing(u.seq, slot, &mut lines) {
+            Some(ti) => crate::cpu::custom_complete(
+                &self.ports,
+                &mut self.fus,
+                mem,
+                u.class,
+                unit,
+                &lines,
+                ti,
+                u.pc,
+                th.ctx.addr_space,
+                now,
+            ),
+            None => now + lat as u64,
+        };
+        self.cx_lines = lines;
+        complete
     }
 
     pub fn threads_mut(&mut self) -> impl Iterator<Item = &mut ThreadCtx> {

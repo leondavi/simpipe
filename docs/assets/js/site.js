@@ -184,6 +184,9 @@
           if (n) { e.preventDefault(); select(n, true); }
         });
       });
+      // Panels are all visible without JavaScript; show only the selected one.
+      var initial = tabs.filter(function (t) { return t.getAttribute("aria-selected") === "true"; })[0] || tabs[0];
+      if (initial) select(initial, false);
     });
     // Highlight the installer for the visitor's system.
     var ua = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || "";
@@ -449,7 +452,7 @@
   /* ---------------------------------------------------------------- reveal on scroll */
   function initReveal() {
     if (reduceMotion.matches || !("IntersectionObserver" in window)) return;
-    var els = document.querySelectorAll(".section__head, .feature, .level, .teach__card, .limits li, .next__card, .table-wrap, .arch, .tour, .tabs, .cite > *, .video, .term");
+    var els = document.querySelectorAll(".section__head, .feature, .level, .teach__card, .limits li, .next__card, .table-wrap, .arch, .tour, .tabs, .cite > *, .video, .term, .v7__builder > *, .figview, .cost");
     var io = new IntersectionObserver(function (entries) {
       entries.forEach(function (en) {
         if (en.isIntersecting) { en.target.classList.add("is-visible"); io.unobserve(en.target); }

@@ -161,7 +161,11 @@ pub struct BpredConfig {
     /// TAGE: number of tagged tables and their log2 sizes.
     pub tage_tables: u32,
     pub tage_table_bits: u32,
+    /// TAGE: mean tag width; the tags of the shortest-history table are
+    /// `tage_tag_spread` bits narrower and those of the longest-history
+    /// table as much wider, growing linearly in between (each within 4..=16).
     pub tage_tag_bits: u32,
+    pub tage_tag_spread: u32,
     pub tage_max_history: u32,
     /// When the direction and indirect-target tables are trained.
     pub update_at: UpdateAt,
@@ -212,8 +216,12 @@ impl Default for BpredConfig {
             indirect_bits: 10,
             tage_tables: 7,
             tage_table_bits: 10,
+            // Tags of 7 to 13 bits: 15.1 KiB with the 8K-entry base table.
             tage_tag_bits: 10,
-            tage_max_history: 200,
+            tage_tag_spread: 3,
+            // Histories of 4, 8, 16, ... 256 branches: a loop body of two
+            // branches is learnt up to 128 iterations.
+            tage_max_history: 256,
             // Hardware trains at retirement (or resolution); the delay costs
             // up to ~1% more mispredictions on the bundled benchmarks.
             update_at: UpdateAt::Commit,

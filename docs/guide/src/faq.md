@@ -24,7 +24,7 @@ The script picks the right package for your system: `simpipe.app` and the `simpi
 
 ### Do I need Python?
 
-No. The command line and the desktop app are self-contained programs, and the bundled benchmarks are prebuilt, so `simpipe run coremark` works on a machine without Python. You need Python only for the Python package (`pip install simpipe`, see the [Python guide](python.html#installing)) and, if you want it, for the easiest way to get a cross compiler (`pip install ziglang`, see [Toolchains](#toolchains)).
+No. The command line and the desktop app are self-contained programs, and the bundled benchmarks are prebuilt, so `simpipe run coremark` works on a machine without Python. You need Python only for the Python package (`pip install simpipe`, see the [Python guide](python.html#installing)), for running [hardware components written in Python](python-components.html) from the command line or the app ([Python mode](python-mode.html), off unless you turn it on), and, if you want it, for the easiest way to get a cross compiler (`pip install ziglang`, see [Toolchains](#toolchains)).
 
 ### Can I install a particular version, or into another folder?
 
@@ -42,6 +42,8 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 | `SIMPIPE_APP_DIR`, `SIMPIPE_BIN_DIR` | macOS | Where to put `simpipe.app`, and where to link the `simpipe` command |
 | `SIMPIPE_INSTALL_DIR` | Windows | Install here instead of `%LOCALAPPDATA%\simpipe` (or, with the setup program, `%LOCALAPPDATA%\Programs\simpipe`) |
 | `SIMPIPE_NO_MODIFY_PATH` | Windows | Set to 1 to leave your user PATH alone |
+| `SIMPIPE_WITH_PYTHON` | all | Set to 1 to set up [Python mode](python-mode.html) after installing (the same as `--with-python`, or `-WithPython` in PowerShell) |
+| `SIMPIPE_WITH_TORCH` | all | Set to 1 to add PyTorch to Python mode (`--torch`, `-Torch`) |
 | `SIMPIPE_USE_SETUP` | Windows | Set to 1 to install with the setup program, so that simpipe is listed in Settings › Apps. Once simpipe is installed with the setup program, the script keeps using it |
 
 In PowerShell, set them before the command, for example `$env:SIMPIPE_USE_SETUP=1; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex`. With the setup program, `SIMPIPE_INSTALL_DIR` becomes its `/DIR` option and `SIMPIPE_NO_MODIFY_PATH` turns off its PATH task; a script install in `%LOCALAPPDATA%\simpipe` is removed first, so only one simpipe stays on your PATH.
@@ -55,10 +57,14 @@ The command went into a folder that is not on your PATH yet, usually `~/.local/b
 To update, run the same one-line command again: it installs the latest release over the old one. If you used the setup program, run the newer setup program (or the one-line command, which then updates through the setup program): it replaces the old version in place and keeps your folder and choices. To uninstall:
 
 - **Debian and Ubuntu:** `sudo apt remove simpipe`.
-- **Other Linux:** the installer prints the `rm` command for its prefix at the end of the install.
+- **Other Linux:** the installer prints the `rm` command for its prefix at the end of the install, or run it again with `--uninstall` (`curl -fsSL .../install.sh | sh -s -- --uninstall`), which also works on macOS and removes the Python environment of Python mode.
 - **macOS:** delete `simpipe.app` from Applications and the `simpipe` link (`/usr/local/bin/simpipe` or `~/.local/bin/simpipe`).
 - **Windows, installed with the setup program:** Settings › Apps › Installed apps › simpipe › **Uninstall**. That removes the files, the shortcuts and the PATH entry, and nothing else. From a script: `& "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT` (or `C:\Program Files\simpipe\unins000.exe` for an install for all users, from an administrator prompt).
 - **Windows, installed with the script:** run `uninstall.ps1` in the install folder: `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"`.
+
+### How do I remove Python mode?
+
+`simpipe python disable --remove`, or untick *Python components* in the app's Settings and accept the removal. `install.sh --uninstall` and the Windows `uninstall.ps1` remove it along with simpipe. Your saved architectures stay where they are (`simpipe arch path`).
 
 ## Programs that will not run
 
@@ -106,6 +112,10 @@ The timing model stopped making progress, which should not happen with a valid c
 
 Yes, the files you list. `--file GUEST=HOST` makes one host file visible at a guest path and `--mount GUEST=HOST` a whole directory (Python: `files=`). simpipe reads them once, before the run, so every run stays bit-for-bit reproducible; the time a program reads is simulated (see [determinism](accuracy.html#determinism)). `/dev/null`, `/dev/zero` and a deterministic `/dev/urandom` are always available, and `--stdin FILE` supplies standard input. Programs can also create, change and delete files, in memory only; `--out-dir DIR` (Python: `sim.written_files()`, `out_dir=`) saves what they wrote after the run. See [guest files](running-programs.html#guest-files).
 
+
+### Where does the app keep the programs I imported, and how do I remove one?
+
+Programs saved with **Save to Your programs** in the import wizard are JSON files (`<name>.simpipe.json`) in the `programs` folder of the simpipe home (`~/Library/Application Support/simpipe/programs` on macOS, `~/.local/share/simpipe/programs` on Linux, `%APPDATA%\simpipe\programs` on Windows), with a copy of each program file up to 64 MiB. They appear under **Your programs** in the **Program** menu; right-click one to edit its description or remove it. Removing it deletes the JSON file and the copy, never the file you imported. See [Describe and save your program](gui.html#your-programs).
 ## Multithreaded programs
 
 ### Does simpipe run multithreaded (pthreads) programs?
@@ -156,25 +166,25 @@ simpipe run mt-psum -s cores=2 --multithreaded -q --cores-report
 ```
 
 ```output
-ooo-medium: cycles=1175687 insts=4203922 ipc=3.5757 kips=3317
+ooo-medium: cycles=1181567 insts=4203390 ipc=3.5575 kips=3317
 --- multicore: 2 cores x 1 hardware thread, 3 software threads (2 created) on 2 contexts
-  scheduling: switches 7  preemptions 2  migrations 1  futex waits 3  wakeups 3
+  scheduling: switches 5  preemptions 2  migrations 2  futex waits 1  wakeups 1
   core     IPC         insts   share  L1D miss  coh. misses
-     0   1.791       2105591   50.1%    60.80%           10
-     1   1.785       2098331   49.9%    61.25%            6
-  2 busy cores: IPC min 1.785 mean 1.788 max 1.791  load imbalance (max/mean insts) 1.00
+     0   1.779       2101580   50.0%    60.94%            5
+     1   1.779       2101810   50.0%    61.11%            8
+  2 busy cores: IPC min 1.779 mean 1.779 max 1.779  load imbalance (max/mean insts) 1.00
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
-    1000          8003    0.2%   0.342  0                3      0       2    2.0%    0.0%    0.0%   98.0%    0.0%    0.0%    0.0%
-    1001       2097527   49.9%   1.817  1                2      0       0   99.9%    0.0%    0.1%    0.0%    0.0%    0.0%    0.0%
-    1002       2098392   49.9%   1.819  0,1              3      1       1   99.9%    0.1%    0.0%    0.0%    0.0%    0.0%    0.0%
-Cores at cycle 1175687 (riscv ooo, 2 cores, multithreaded)
+    1000          7475    0.2%   0.333  0,1              2      1       1    1.9%    0.0%    0.0%   98.1%    0.0%    0.0%    0.0%
+    1001       2097527   49.9%   1.806  1,0              2      1       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1002       2098388   49.9%   1.810  0                2      0       0   99.9%    0.1%    0.0%    0.0%    0.0%    0.0%    0.0%
+Cores at cycle 1181567 (riscv ooo, 2 cores, multithreaded)
   core         insts     ipc   br mpki   l1d mr     energy  stall            hardware threads
-     0       2105591   1.791      0.15   60.80%   0.295 mJ  Done             exited
-     1       2098331   1.785      0.02   61.25%   0.294 mJ  Done             exited
-Threads: 3 (0 running, 0 ready, 0 blocked, 3 exited); 7 context switches, 1 migrations, 3 futex waits
-  tid   1000  exited    last core 0           8003 insts  pc 0x1004376
-  tid   1001  exited    last core 1        2097527 insts  pc 0x0
-  tid   1002  exited    last core 1        2098392 insts  pc 0x0
+     0       2101580   1.779      0.08   60.94%   0.295 mJ  Done             exited
+     1       2101810   1.779      0.10   61.11%   0.295 mJ  Done             exited
+Threads: 3 (0 running, 0 ready, 0 blocked, 3 exited); 5 context switches, 2 migrations, 1 futex waits
+  tid   1000  exited    last core 1           7475 insts  pc 0x1004376
+  tid   1001  exited    last core 0        2097527 insts  pc 0x0
+  tid   1002  exited    last core 0        2098388 insts  pc 0x0
 ```
 
 To watch it live, open the program in the desktop app and use the [Cores tab](gui.html#cores-and-threads). From Python, `Simulator.cores()` and `Simulator.thread_snapshot()` read the same state between steps, and `Stats.threads_table()` gives the per-thread statistics afterwards.
@@ -356,6 +366,32 @@ cargo build --release -p simpipe-cli -p simpipe-ui   # target\release\simpipe.ex
 
 For the Python package, install Python 3.9 or newer from python.org or the Microsoft Store, then `py -m venv .venv`, `.venv\Scripts\Activate.ps1`, `pip install maturin` and `maturin develop`. Nothing else is needed: no MSYS2, no extra C libraries. If Git converts line endings on checkout (the default of Git for Windows), simpipe still reads every file, but the test suite expects the files exactly as committed, so contributors should set `git config --global core.autocrlf false` before cloning. [CONTRIBUTING.md](https://github.com/leondavi/simpipe/blob/master/CONTRIBUTING.md#building-on-windows) has the details.
 
+## Custom architectures and Python components
+
+### How do I create my own CPU or memory hierarchy?
+
+In Python, with `simpipe.arch`: start from a preset with `CpuArch.from_preset("ooo-medium").evolve(...)`, or compose `OooCore`, `Cache`, `Dram` and `Noc` objects, then `run()`, `sweep()`, `figure()` and `install()` it. Installed architectures work by name in `simpipe run -c NAME` and the app's machine picker. Without Python, write a configuration file over a preset (see [Configuration](configuration.html#in-a-file)) and install it with `simpipe arch install FILE`. [Custom architectures in Python](custom-architectures.html) covers both, and the notebooks in `docs/notebooks` walk through complete studies.
+
+### Do I need Python mode to build architectures?
+
+No. Building, running, saving and drawing architectures from Python needs only `pip install simpipe`, and architectures made of simpipe's Rust models (including the built-in custom units) run everywhere. Python mode is only for running architectures with [Python components](python-components.html) from the command line or the app.
+
+### "... needs Python components: run it from Python with python_components=True, or enable Python mode"
+
+The architecture has a component written in Python, which simpipe runs only when asked. In Python, pass `python_components=True` (or call `simpipe.hw.enable()`); from the command line or the app, turn on [Python mode](python-mode.html).
+
+### "this architecture would run Python code from ..."
+
+Python mode is on, but the file comes from somewhere simpipe has no reason to trust. Check the module it names, then run with `--allow-python`, or install it with `simpipe arch install FILE`, which asks once. See [the trust rule](python-mode.html#trust).
+
+### My simulation got much slower after adding a Python component
+
+Every call crosses into Python: about 2 us for a small NumPy kernel. Keep calls a hundred instructions or more apart, make each call do more work, or batch independent calls with queued ops. The [cost table](python-components.html#when-to-use-them) gives numbers, and the component's `PythonComponentPerformanceWarning` tells you its share of the run's time.
+
+### Can simpipe draw my architecture?
+
+Yes: `arch.figure()` in Python, `simpipe arch figure NAME -o arch.svg` on the command line, or *Export figure* in the app's Architecture tab. See [Architecture figures](architecture-figures.html).
+
 ## Everything else
 
 ### Which platforms are supported?
@@ -364,7 +400,7 @@ Linux, macOS and Windows, and CI tests every change on all three. Each release h
 
 ### Which version am I running?
 
-`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.6` is the release, `simpipe 0.1.6 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
+`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.7` is the release, `simpipe 0.1.7 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
 
 ### How do I cite simpipe?
 

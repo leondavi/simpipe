@@ -55,7 +55,17 @@ stats = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])
 ```
 
 Kernel arguments are passed in order. Buffers map to `__global T*`
-parameters, and Python ints and floats map to scalar parameters.
+parameters, and Python ints and floats map to scalar parameters;
+`k.bind([x, y], [4096, 2.0])` builds the same list from buffers and scalars
+given apart. `simpipe gpu` and the app bind `--buffer` and `--scalar` values
+by kind in the same way (the buffers to the pointer parameters, the scalars
+to the others), so every kernel here takes its buffers first on the command
+line, `saxpy.cl` included:
+
+```bash
+simpipe gpu examples/gpu/opencl/saxpy.cl --grid 4 --block 256 \
+    --buffer f32:1024:iota --buffer f32:1024:ones --scalar 1024 --scalar 2.0
+```
 
 OpenCL's execution terms carry over directly: `--grid` counts work-groups
 (WGs), `--block` (alias `--wg`) and `block=` give the work-group size, a
@@ -96,6 +106,9 @@ clang -cl-std=CL1.2 -cl-no-stdinc -cl-single-precision-constant -Xclang -fdeclar
 The [`suite/`](suite/README.md) directory holds a benchmark suite of nine
 larger kernels (BFS, stencil, k-means, histogram, scan, SpMV, n-body, a
 dense layer, Needleman-Wunsch), each verified against a CPU reference.
+[`../thirdparty/`](../thirdparty/README.md) holds eleven kernels from
+open-source GPU benchmark suites (Rodinia, SHOC, Parboil and the Khronos
+OpenCL SDK), adapted to this subset, with launch plans and result checks.
 
 ## Supported OpenCL C subset
 

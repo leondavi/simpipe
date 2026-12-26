@@ -49,6 +49,32 @@ def test_presets_and_config_paths():
         bad.validate()
 
 
+def test_a_prefetcher_kind_applies_before_its_parameters(tmp_path):
+    deg, kind = "mem.l1d.prefetcher.degree", "mem.l1d.prefetcher.kind"
+    # In a list of overrides the kind goes first, wherever it is.
+    for values in ({deg: 8, kind: "next_line"}, {kind: "next_line", deg: 8}):
+        cfg = sp.Config.preset("ooo-medium").update(values)
+        assert cfg["mem.l1d.prefetcher"] == {"kind": "next_line", "degree": 8}
+        cfg.validate()
+        assert cfg["mem.l1d.prefetcher"] == {"kind": "next_line", "degree": 8}
+    cfg = sp.Config.preset("ooo-medium", mem__l1d__prefetcher__degree=5, mem__l1d__prefetcher__kind="stream")
+    assert cfg["mem.l1d.prefetcher.kind"] == "stream" and cfg["mem.l1d.prefetcher.degree"] == 5
+    # A kind change by itself resets the parameters to the kind's defaults
+    # (the same kind keeps them), as in the engine.
+    cfg = sp.Config.preset("ooo-medium").set(deg, 3).set(kind, "stride")
+    assert cfg["mem.l1d.prefetcher.degree"] == 3
+    cfg.set(kind, "best_offset")
+    assert cfg["mem.l1d.prefetcher"] == json.loads(sp._core.prefetcher_default("best_offset"))
+    # A parameter the new kind lacks is a clear error.
+    with pytest.raises(KeyError, match="the `next_line` prefetcher has no parameter `table`"):
+        sp.Config.preset("ooo-medium").update({"mem.l1d.prefetcher.table": 128, kind: "next_line"})
+    # A file whose prefetcher has another kind than the preset's.
+    f = tmp_path / "pf.json"
+    f.write_text(json.dumps({"mem": {"l1d": {"prefetcher": {"kind": "stream", "degree": 6}}}}))
+    cfg = sp.Config.from_file(f)
+    assert cfg["mem.l1d.prefetcher.kind"] == "stream" and cfg["mem.l1d.prefetcher.degree"] == 6
+
+
 def test_run_asm_and_stats():
     sim = sp.Simulator(LOOP, "ooo-medium")
     st = sim.run()
@@ -354,6 +380,34 @@ def test_gpu_kernel_from_spirv_and_file():
     c = dev.zeros(n, "f32")
     dev.launch(k, grid=2, block=256, args=[a, b, c, n])
     assert c.read(numpy=False)[:3] == [1.5, 2.5, 3.5]
+
+
+def test_gpu_parameters_bind_by_kind():
+    # A translated kernel declares its parameters' kinds; buffers and scalars
+    # given apart go to them by kind, whatever their order.
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "opencl" / "vector_add.spv"))
+    assert k.param_kinds == ["buffer", "buffer", "buffer", "scalar"]
+    sf = gpu.Kernel(
+        ".kernel sf\n.params scalar, buffer\nld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r1], r0\n"
+    )
+    assert sf.param_kinds == ["scalar", "buffer"]
+    dev = gpu.Device("edu-tiny")
+    out = dev.zeros(1, "u32")
+    assert sf.bind([out], [42]) == [42, out]
+    dev.launch(sf, grid=1, block=1, args=sf.bind([out], [42]))
+    assert out.read(numpy=False) == [42]
+    with pytest.raises(ValueError, match="takes 1 buffer"):
+        sf.bind([out, out], [])
+    # launch checks the arguments against the kinds.
+    with pytest.raises(TypeError, match="argument 0 is a buffer"):
+        dev.launch(sf, grid=1, block=1, args=[out, 42])
+    with pytest.raises(TypeError, match="parameter 1 is a buffer"):
+        dev.launch(sf, grid=1, block=1, args=[42, 2.0])
+    with pytest.raises(ValueError, match="takes 2 argument"):
+        dev.launch(sf, grid=1, block=1, args=[42])
+    # Without declared kinds: buffers first, any arguments.
+    plain = gpu.Kernel("ld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r0], r1\n")
+    assert plain.param_kinds == [] and plain.bind([out], [7]) == [out, 7]
 
 
 @pytest.mark.skipif(not gpu.opencl_available(), reason="no SPIR-V capable clang (pip install ziglang)")

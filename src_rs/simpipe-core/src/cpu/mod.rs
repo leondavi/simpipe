@@ -360,26 +360,52 @@ impl FuTable {
         self.map[c.idx()].map(|m| m.latency).unwrap_or(1)
     }
 
-    /// Try to start an operation of class `c` at `now`; returns its latency.
+    /// Try to start an operation of class `c` at `now`; returns its latency
+    /// and the index of the unit it took in its pool (for [`FuTable::occupy`]).
     #[inline]
-    pub fn try_issue(&mut self, c: OpClass, now: Cycle) -> Option<u32> {
+    pub fn try_issue(&mut self, c: OpClass, now: Cycle) -> Option<(u32, usize)> {
         let m = self.map[c.idx()]?;
         let pool = &mut self.pools[m.pool];
-        for (u, b) in pool.units.iter_mut().zip(pool.unit_busy.iter_mut()) {
+        for (i, (u, b)) in pool.units.iter_mut().zip(pool.unit_busy.iter_mut()).enumerate() {
             if *u <= now {
                 let occ = m.occupancy as u64;
                 *u = now + occ;
                 pool.busy += occ;
                 *b += occ;
-                return Some(m.latency);
+                return Some((m.latency, i));
             }
         }
         None
     }
 
+    /// Extend (or shorten) the occupancy of unit `unit` (as returned by
+    /// [`FuTable::try_issue`]), which an operation of class `c` took at
+    /// `now` with the static occupancy, to end at `until`: the dynamic
+    /// timing of a custom unit.
+    pub fn occupy(&mut self, c: OpClass, unit: usize, now: Cycle, until: Cycle) {
+        let Some(m) = self.map[c.idx()] else { return };
+        let pool = &mut self.pools[m.pool];
+        let taken = now + m.occupancy as u64;
+        if pool.units.get(unit) == Some(&taken) {
+            pool.units[unit] = until;
+            let delta = until as i64 - taken as i64;
+            pool.busy = pool.busy.saturating_add_signed(delta);
+            pool.unit_busy[unit] = pool.unit_busy[unit].saturating_add_signed(delta);
+        }
+    }
+
     /// Busy cycles of every unit of every pool (pool order).
     pub fn unit_busy(&self) -> Vec<Vec<u64>> {
         self.pools.iter().map(|p| p.unit_busy.clone()).collect()
+    }
+
+    /// Busy cycles of every unit booked after cycle `at` (the remaining
+    /// occupancy of the operation it holds).
+    pub fn unit_ahead(&self, at: Cycle) -> Vec<Vec<u64>> {
+        self.pools
+            .iter()
+            .map(|p| p.units.iter().zip(&p.unit_busy).map(|(&u, &b)| u.saturating_sub(at).min(b)).collect())
+            .collect()
     }
 
     /// Earliest cycle after `now` at which a busy unit of any pool frees
@@ -395,6 +421,44 @@ impl FuTable {
             None => 0,
         }
     }
+}
+
+/// Completion of a custom-unit operation issued at `now` with dynamic
+/// timing `t`: it starts once its input lines have arrived through the L1D
+/// (and no earlier than its memory-port floor), computes for `t.latency`
+/// cycles, then writes its output lines (posted, as committed stores). The
+/// unit stays occupied for `t.busy` cycles from issue, or, if it is not
+/// pipelined, until `t.busy` cycles after the start (it cannot take
+/// another operation while this one waits for its inputs); `unit` is the
+/// unit it took ([`FuTable::try_issue`]). `lines` hold
+/// line addresses, writes with bit 0 set; `space` is the thread's
+/// address-space tag.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn custom_complete(
+    ports: &CoreMemPorts,
+    fus: &mut FuTable,
+    mem: &mut MemSystem,
+    class: OpClass,
+    unit: usize,
+    lines: &[u64],
+    t: crate::ext::CxTiming,
+    pc: Addr,
+    space: u64,
+    now: Cycle,
+) -> Cycle {
+    let mut start = now + t.mem_floor as u64;
+    for &l in lines.iter().filter(|&&l| l & 1 == 0) {
+        start = start.max(ports.load(mem, l.wrapping_add(space), pc, now));
+    }
+    let complete = start + t.latency.max(1) as u64;
+    for &l in lines.iter().filter(|&&l| l & 1 == 1) {
+        ports.store(mem, (l & !1).wrapping_add(space), pc, complete);
+    }
+    let from = if t.blocking { start } else { now };
+    fus.occupy(class, unit, now, from + t.busy.max(1) as u64);
+    complete
 }
 
 /// Memory-side handles of one core.
@@ -620,4 +684,34 @@ pub(crate) fn overlaps(a: Addr, asz: u8, b: Addr, bsz: u8) -> bool {
 #[inline]
 pub(crate) fn covers(store: Addr, ssz: u8, load: Addr, lsz: u8) -> bool {
     store <= load && load + lsz as u64 <= store + ssz as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::FuOp;
+
+    /// A custom unit's dynamic occupancy extends the unit the operation
+    /// took, even when another unit of the pool happens to be busy until the
+    /// same cycle, so per-unit busy cycles go to the right unit.
+    #[test]
+    fn occupy_extends_the_unit_the_operation_took() {
+        let pool = FuPool {
+            name: "cx".into(),
+            count: 2,
+            ops: vec![FuOp { class: OpClass::Custom0, latency: 1, pipelined: true, interval: 0 }],
+        };
+        let mut fus = FuTable::new(&[pool]);
+        let (_, a) = fus.try_issue(OpClass::Custom0, 0).unwrap();
+        assert_eq!(a, 0);
+        fus.occupy(OpClass::Custom0, a, 0, 5);
+        // At cycle 4 unit 0 is still busy; unit 1 takes the operation and,
+        // with its static occupancy of 1, frees at 5, as unit 0 does.
+        let (_, b) = fus.try_issue(OpClass::Custom0, 4).unwrap();
+        assert_eq!(b, 1);
+        fus.occupy(OpClass::Custom0, b, 4, 10);
+        assert_eq!(fus.unit_busy(), vec![vec![5, 6]]);
+        assert_eq!(fus.pools[0].busy, 11);
+        assert_eq!(fus.next_free(OpClass::Custom0), 5);
+    }
 }

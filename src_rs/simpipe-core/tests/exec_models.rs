@@ -68,7 +68,7 @@ fn cases() -> Vec<Case> {
         name: "saxpy",
         kernel: simt("saxpy.simt"),
         buffers: vec![f32s((0..n).map(|i| (i % 97) as f32 * 0.25)), f32s((0..n).map(|i| (i % 13) as f32 - 6.0))],
-        params: vec![P::Val(n), P::Val(2.5f32.to_bits()), P::Buf(0), P::Buf(1)],
+        params: vec![P::Buf(0), P::Buf(1), P::Val(n), P::Val(2.5f32.to_bits())],
         grid: [n / 256, 1, 1],
         block: [256, 1, 1],
     });
@@ -146,7 +146,7 @@ fn cases() -> Vec<Case> {
             name: "cl_saxpy",
             kernel: k,
             buffers: vec![f32s((0..n).map(|i| i as f32 * 0.25 - 7.0)), f32s((0..n).map(|i| (i % 13) as f32))],
-            params: vec![P::Val(n), P::Val(2.5f32.to_bits()), P::Buf(0), P::Buf(1)],
+            params: vec![P::Buf(0), P::Buf(1), P::Val(n), P::Val(2.5f32.to_bits())],
             grid: [n.div_ceil(128), 1, 1],
             block: [128, 1, 1],
         });

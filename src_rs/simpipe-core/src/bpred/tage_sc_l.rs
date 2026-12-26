@@ -143,7 +143,7 @@ impl TageScL {
 
 impl DirPredictor for TageScL {
     fn predict(&self, h: &History, pc: Addr, _info: &BranchInfo, meta: &mut PredMeta) -> bool {
-        let t = self.tage.predict_meta(pc, meta);
+        let t = self.tage.predict_meta(pc, h.path, meta);
         // Statistical corrector.
         let sc = &self.sc;
         let bi = sc.bias_index(pc, t.pred, t.conf);

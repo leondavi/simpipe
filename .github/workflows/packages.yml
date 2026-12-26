@@ -248,12 +248,145 @@ jobs:
           name: wheel-${{ matrix.name }}
           path: dist/*.whl
 
+  # The one-line installers against the packages and wheels built above,
+  # served from a local mirror: the default install (no Python environment),
+  # --with-python / -WithPython when Python mode cannot be set up (the base
+  # install still succeeds), the same flag through the environment variable
+  # with the wheel as the release assets, and the uninstaller, which removes
+  # the Python environment.
+  install-scripts:
+    name: install scripts (${{ matrix.os }})
+    needs: [linux, macos, windows, wheels]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, packages: linux-amd64, wheel: wheel-linux-x86_64 }
+          - { os: macos-latest, packages: macos, wheel: wheel-macos-universal2 }
+          - { os: windows-latest, packages: windows, wheel: wheel-windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.packages }}
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.wheel }}
+          path: wheels
+      - name: shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning scripts/install.sh
+      - name: install.sh
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          mkdir -p "$RUNNER_TEMP/mirror/v$version" "$RUNNER_TEMP/empty"
+          cp dist/* "$RUNNER_TEMP/mirror/v$version/"
+          python -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/mirror" >/dev/null 2>&1 &
+          server=$!
+          sleep 3
+          export SIMPIPE_VERSION="$version" SIMPIPE_DOWNLOAD_BASE=http://127.0.0.1:8765
+          export SIMPIPE_HOME="$RUNNER_TEMP/home"
+          export SIMPIPE_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          if [ "$RUNNER_OS" = macOS ]; then
+            export SIMPIPE_APP_DIR="$RUNNER_TEMP/apps" SIMPIPE_BIN_DIR="$RUNNER_TEMP/bin"
+            cli="$RUNNER_TEMP/bin/simpipe"
+          else
+            export SIMPIPE_PREFIX="$RUNNER_TEMP/prefix"
+            cli="$RUNNER_TEMP/prefix/bin/simpipe"
+          fi
+
+          # The default: no Python environment.
+          sh scripts/install.sh
+          "$cli" run coremark -q
+          test ! -e "$SIMPIPE_HOME/python"
+
+          # Python mode cannot be set up (no wheels at the release assets):
+          # reported, and the install still succeeds.
+          SIMPIPE_RELEASES_URL="file://$RUNNER_TEMP/empty" sh scripts/install.sh --with-python | tee out.txt
+          grep -q "Python mode was not set up" out.txt
+          "$cli" run coremark -q
+
+          # Through the environment variable, as with curl | sh, from the wheel.
+          SIMPIPE_RELEASES_URL="file://$PWD/wheels" SIMPIPE_WITH_PYTHON=1 sh < scripts/install.sh | tee out.txt
+          grep -q "Python mode is on" out.txt
+          "$cli" python status --json | python -c "import json, sys; s = json.load(sys.stdin); assert s['enabled'], s"
+          test -d "$SIMPIPE_HOME/python"
+
+          # The uninstaller removes simpipe and the Python environment, and
+          # keeps saved architectures.
+          mkdir -p "$SIMPIPE_HOME/architectures"
+          sh scripts/install.sh --uninstall
+          test ! -e "$cli"
+          test ! -e "$SIMPIPE_HOME/python"
+          test -d "$SIMPIPE_HOME/architectures"
+          kill "$server"
+      - name: install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/mirror/v$version", "$env:RUNNER_TEMP/empty" | Out-Null
+          Copy-Item dist/*.zip "$env:RUNNER_TEMP/mirror/v$version/"
+          $server = Start-Process python -ArgumentList "-m", "http.server", "8765", "--bind", "127.0.0.1", "--directory", "$env:RUNNER_TEMP/mirror" -PassThru
+          Start-Sleep -Seconds 3
+          $env:SIMPIPE_VERSION = $version
+          $env:SIMPIPE_DOWNLOAD_BASE = "http://127.0.0.1:8765"
+          $env:SIMPIPE_INSTALL_DIR = "$env:RUNNER_TEMP/simpipe"
+          $env:SIMPIPE_NO_MODIFY_PATH = "1"
+          $env:SIMPIPE_HOME = "$env:RUNNER_TEMP/home"
+          $env:SIMPIPE_PYTHON = (python -c "import sys; print(sys.executable)")
+          $exe = Join-Path $env:SIMPIPE_INSTALL_DIR "simpipe.exe"
+          function FileUrl([string]$p) { "file:///" + ((Resolve-Path $p).Path -replace "\\", "/") }
+
+          # The default: no Python environment.
+          ./scripts/install.ps1
+          if (Test-Path "$env:SIMPIPE_HOME/python") { throw "a Python environment was made without -WithPython" }
+
+          # Python mode cannot be set up: reported, the install succeeds.
+          $env:SIMPIPE_RELEASES_URL = FileUrl "$env:RUNNER_TEMP/empty"
+          $out = ./scripts/install.ps1 -WithPython *>&1 | Out-String
+          $out
+          if ($out -notmatch "Python mode was not set up") { throw "the failure was not reported" }
+          & $exe run coremark -q
+          if ($LASTEXITCODE -ne 0) { throw "simpipe failed" }
+
+          # Through the environment variable, as with irm | iex, from the wheel.
+          $env:SIMPIPE_RELEASES_URL = FileUrl "wheels"
+          # Any of 1, yes or true (as install.sh takes).
+          $env:SIMPIPE_WITH_PYTHON = "true"
+          Get-Content -Raw scripts/install.ps1 | Invoke-Expression
+          Remove-Item Env:SIMPIPE_WITH_PYTHON
+          $status = & $exe python status --json | ConvertFrom-Json
+          if (-not $status.enabled) { throw "Python mode is not enabled: $status" }
+
+          # The generated uninstaller removes the Python environment and
+          # keeps saved architectures.
+          New-Item -ItemType Directory -Force "$env:SIMPIPE_HOME/architectures" | Out-Null
+          & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:SIMPIPE_INSTALL_DIR "uninstall.ps1")
+          if (Test-Path $exe) { throw "simpipe.exe is still there" }
+          if (Test-Path "$env:SIMPIPE_HOME/python") { throw "the Python environment is still there" }
+          if (-not (Test-Path "$env:SIMPIPE_HOME/architectures")) { throw "the saved architectures were removed" }
+          Stop-Process -Id $server.Id
+          $global:LASTEXITCODE = 0
+
   sdist:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: Version strings agree
+        run: python3 scripts/check_versions.py
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 scripts/third_party_licenses.py -p simpipe-py -o src_py/simpipe/THIRD-PARTY-LICENSES.txt
       - uses: PyO3/maturin-action@v1
@@ -273,7 +406,9 @@ jobs:
           path: dist/*.tar.gz
 
   release:
-    needs: [linux, macos, windows, wheels, sdist]
+    # install-scripts installs these very packages with the one-line
+    # installers attached below: a release waits for it.
+    needs: [linux, macos, windows, wheels, sdist, install-scripts]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:

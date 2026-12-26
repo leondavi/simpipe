@@ -176,3 +176,26 @@ def test_ctrl_c_interrupts_run_and_the_results_stay_the_same():
     resumed = json.loads(s.run())
     for k in ("cycles", "insts", "exit_code"):
         assert resumed[k] == whole[k], k
+
+
+def test_input_files_that_never_end_are_refused(tmp_path):
+    import os
+
+    import simpipe as sp
+    from simpipe import _text
+
+    if os.path.exists("/dev/zero"):
+        # A device as a guest file, a program or a configuration: refused at
+        # once, before anything is read.
+        with pytest.raises(OSError, match="not a regular file"):
+            sp.run(str(ROOT / "examples/riscv/hello.s"), files={"/in": "/dev/zero"})
+        with pytest.raises(Exception, match="not a regular file"):
+            sp.run("/dev/zero")
+        with pytest.raises(OSError, match="not a regular file"):
+            _text.read_text("/dev/zero")
+    big = tmp_path / "big.toml"
+    big.write_bytes(b"x" * 101)
+    with pytest.raises(OSError, match="more than the limit of 100 bytes"):
+        _text.read_text(big, limit=100)
+    big.write_bytes(b"a\r\nb\rc\n")
+    assert _text.read_text(big) == "a\nb\nc\n"

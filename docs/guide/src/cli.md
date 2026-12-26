@@ -27,7 +27,9 @@ Commands:
   opencl       Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly
   presets      List CPU and GPU presets
   config       Print a complete configuration (JSON by default): a preset, or the result of a --config file and --set overrides
+  arch         Architectures: list the built-in library and your own, show one, install a file (so `-c NAME` finds it), draw a figure
   completions  Print a shell completion script to standard output
+  python       Turn Python mode on or off: a private Python environment for architectures with custom hardware components written in Python
   manpage      Print the manual page (roff) to standard output
   help         Print this message or the help of the given subcommand(s)
 
@@ -36,7 +38,7 @@ Options:
   -V, --version  Print version
 ```
 
-`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.6` for the release, `simpipe 0.1.6 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
+`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.7` for the release, `simpipe 0.1.7 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
 
 **Output files.** Every option that names an output file (`--json`, `--kanata`, `--csv`, `opencl -o`) also accepts `-`, meaning standard output. The result then has standard output to itself: program output, `--quiet` summaries and GPU summaries move to standard error, so `simpipe run prog --json - | jq .ipc` works. At most one output can be `-`.
 
@@ -49,8 +51,9 @@ Options:
 | Option | Default | Meaning |
 |---|---|---|
 | `-p, --preset NAME` | `ooo-medium` (`simpipe-mt` for `trace`) | Start from a preset (see `simpipe presets`) |
-| `-c, --config FILE` | | Load a TOML or JSON file that overrides any subset of fields. It applies over the `preset` it names, else over `--preset`, else over the default |
+| `-c, --config FILE\|NAME` | | Load a TOML or JSON file that overrides any subset of fields. It applies over the `preset` it names, else over `--preset`, else over the default. A name instead of a path selects an [architecture](#simpipe-arch) from the library or your architectures folder (an existing file always wins) |
 | `-s, --set KEY=VALUE` | | Override one value by dotted path. Repeatable |
+| `--allow-python` | off | Allow this run's architecture to run its Python components (`run`, `exec` and `gpu`; see [Python mode](#python-mode)) |
 | `--max-insts N` | 0 (no limit) | Stop after N committed instructions per thread |
 | `--max-cycles N` | 0 (no limit) | Stop after N cycles |
 | `--warmup N` | 0 | Functionally warm caches and predictors for N instructions before timing |
@@ -73,7 +76,7 @@ Options:
 A misspelled key never passes silently. simpipe rejects it with the list of valid keys at that level:
 
 ```output
-simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, macro_fusion, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, sq_size, store_buffer, store_drain_width, store_forward_latency, vec_phys_regs, wrong_path)
+simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, macro_fusion, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, smt, sq_size, store_buffer, store_drain_width, store_forward_latency, threads, vec_phys_regs, wrong_path)
 ```
 
 Options are applied in order: preset or file first, then each `-s`, then the stop and warm-up options. The [configuration reference](configuration.html) lists every key.
@@ -186,11 +189,11 @@ simpipe run examples/riscv/build/kernels --sample 10000:200000
 
 ```output title="report (stderr)"
 sampled simulation: 177 units of 10000 insts (after 5000 detailed warm-up insts) every 200000 insts
-  estimated IPC 1.2871 (CPI 0.7770 ± 0.1212 at 95%, ±15.59%)
-  estimated cycles 27406072 for 35273087 instructions (1758633 measured), host 1.29s
+  estimated IPC 1.2903 (CPI 0.7750 ± 0.1211 at 95%, ±15.62%)
+  estimated cycles 27337879 for 35273087 instructions (1758488 measured), host 1.37s
 ```
 
-On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.2871 against 1.2896 for the full detailed run, in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
+On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.2903 against 1.2905 for the full detailed run, in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
 
 ## simpipe sweep
 
@@ -238,7 +241,7 @@ program,bpred.kind,cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_rate,kips,
 examples/riscv/dep_chain.s,gshare,22371,40005,1.78825,0.825,0.00000,1.00000,11145,
 examples/riscv/dep_chain.s,tage,22198,40005,1.80219,0.250,0.00000,1.00000,10735,
 examples/riscv/branchy.s,gshare,84394,90510,1.07247,30.649,0.00000,1.00000,11802,
-examples/riscv/branchy.s,tage,81656,90510,1.10843,27.610,0.00000,1.00000,10685,
+examples/riscv/branchy.s,tage,82101,90510,1.10242,28.041,0.00000,1.00000,10685,
 ```
 
 With `--json`, every run keeps its complete statistics (the same document `run --json` writes), ready for pandas or the [A/B comparison in the GUI](gui.html):
@@ -466,7 +469,7 @@ simpipe gpu [OPTIONS] --plan <FILE>
 |---|---|---|
 | `--kernel NAME` | the first kernel | Which kernel to run when the file defines several |
 | `-p, --preset NAME` | `edu-small` | GPU preset |
-| `-c, --config FILE` | | A TOML or JSON file overriding any subset of GPU parameters. It applies over the `preset` it names, else over `--preset`. Unknown keys are errors |
+| `-c, --config FILE\|NAME` | | A TOML or JSON file overriding any subset of GPU parameters. It applies over the `preset` it names, else over `--preset`. Unknown keys are errors. A name selects a GPU [architecture](#simpipe-arch) |
 | `-s, --set KEY=VALUE` | | Override a GPU parameter, for example `-s scheduler=lrr` or `-s l1.size_kb=64` |
 | `--grid X[,Y[,Z]]` | `1` | Grid size in WGs; `4,4` and `4x4` both work |
 | `--block X[,Y[,Z]]`, `--wg` | `32` | WG size in threads |
@@ -585,6 +588,49 @@ simpipe config --gpu edu-small --toml > my-gpu.toml   # edit, then:
 simpipe gpu vector_add.simt -c my-gpu.toml --grid 4 --block 256 \
     --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024
 ```
+
+## simpipe arch {#simpipe-arch}
+
+Architectures are configuration files with a name and a description: the library that ships with simpipe, and the ones you save from Python (`arch.install()`), the desktop app or with `arch install`. Their names work wherever `-c` takes a file. See [Custom architectures in Python](custom-architectures.html).
+
+```text
+simpipe arch list [--json] [--kind cpu|gpu]
+simpipe arch show NAME|FILE
+simpipe arch install FILE [--name N] [--force] [--yes]
+simpipe arch path
+simpipe arch figure [NAME | -c FILE | -p PRESET | --gpu-preset P] [-s KEY=VALUE]...
+                    [--theme light|dark] [--detail auto|chip|core] [--width PX] [-o FILE]
+```
+
+| Command | Does |
+|---|---|
+| `list` | Every preset, library architecture and user architecture, with its kind and description. A user architecture with the name of a library one replaces it, and the list says so; a file that does not load is listed with its error |
+| `show` | An architecture's metadata, the Python modules and folders it would import (if any), a summary, and its TOML |
+| `install` | Copy a file into your architectures folder (`--name` renames it, `--force` replaces an existing one). If its Python components live in a local folder, the folder is copied too (at most 10 MB and 200 files). The command lists the Python code the architecture will run and asks first; `--yes` skips the question |
+| `path` | Print the architectures folder (more folders can be added with `SIMPIPE_ARCH_PATH`) |
+| `figure` | Draw the architecture as SVG; see [Architecture figures](architecture-figures.html) |
+
+```shell
+simpipe arch list --kind cpu
+simpipe arch install edge-quad.toml
+simpipe run coremark -c edge-quad
+simpipe arch figure server-16c-mesh --theme dark -o server.svg
+```
+
+## simpipe python {#python-mode}
+
+Python mode lets the command line and the desktop app run architectures with [hardware components written in Python](python-components.html), in a private Python environment that simpipe sets up. It is off until you turn it on; see [Python mode](python-mode.html).
+
+```text
+simpipe python enable  [--torch] [--python PATH] [--yes] [--upgrade]
+                       [--wheel FILE] [--find-links DIR|URL]... [--no-index]
+simpipe python status  [--json]
+simpipe python disable [--remove] [--yes]
+```
+
+`enable` says which interpreter, folder, source and size it will use and asks first (`--yes` skips the question and is required without a terminal). It exits with 0 on success and 2 on failure, leaving nothing half-installed. `disable` turns the mode off; `--remove` also deletes the environment.
+
+With Python mode on, `run`, `exec` and `gpu` hand architectures with Python components to that environment and print the usual results. Files from elsewhere need `--allow-python` or installing first ([the trust rule](python-mode.html#trust)). `--pipeview`, `--kanata`, `--cores-report`, `checkpoint` and `simpoint` need the live engine and are not available for them.
 
 ## Shell completions and the manual page
 

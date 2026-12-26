@@ -1,0 +1,16 @@
+# A 4-wide out-of-order core with an int32 dot-product unit in custom slot 1.
+#   simpipe run examples/accel/dot_cx.s -c examples/accel/dot_unit.toml
+preset = "ooo-medium"
+
+[arch]
+name = "dot-unit-example"
+description = "4-wide out-of-order core with an 8-lane int32 dot-product unit (builtin:dot)"
+kind = "cpu"
+tags = ["accelerator", "example"]
+
+[[custom.units]]
+name = "dot"
+slot = 1
+impl = "builtin:dot"
+latency = 2
+params = { dtype = "i32", lanes = 8 }

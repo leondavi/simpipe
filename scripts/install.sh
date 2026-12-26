@@ -10,14 +10,32 @@
 #   other Linux    the portable tarball (Fedora, Arch, openSUSE, ...): into
 #                  /usr/local when run as root (or with sudo), else ~/.local
 #
+# With Python mode (custom hardware components written in Python; optional,
+# see https://leondavi.github.io/simpipe/guide/python-mode.html):
+#
+#   curl -fsSL .../install.sh | sh -s -- --with-python [--torch]
+#   curl -fsSL .../install.sh | SIMPIPE_WITH_PYTHON=1 sh
+#
+# Options:
+#   --with-python   after installing, set up Python mode: a private Python
+#                   environment with NumPy and the simpipe package, made by
+#                   `simpipe python enable` (needs Python 3.9+ and network)
+#   --torch         with --with-python: also install PyTorch (CPU build)
+#   --uninstall     remove simpipe and its Python environment (your saved
+#                   architectures are kept)
+#   -h, --help      print this help
+#
 # Settings (environment variables):
 #   SIMPIPE_VERSION=0.1.4   install this version instead of the latest
-#   SIMPIPE_APP_DIR=DIR     macOS: where to put simpipe.app
+#   SIMPIPE_APP_DIR=DIR     macOS: where to put (or, with --uninstall, find)
+#                           simpipe.app
 #   SIMPIPE_BIN_DIR=DIR     macOS: where to link the simpipe command
 #   SIMPIPE_PREFIX=DIR      Linux: install the portable tarball into DIR
 #                           (also on Debian/Ubuntu, instead of the .deb)
 #   SIMPIPE_DOWNLOAD_BASE=URL  download from URL/v<version>/ instead of the
 #                           GitHub releases (a mirror, or a local test server)
+#   SIMPIPE_WITH_PYTHON=1   the same as --with-python
+#   SIMPIPE_WITH_TORCH=1    the same as --torch
 #
 # Source: https://github.com/leondavi/simpipe/blob/master/scripts/install.sh
 set -eu
@@ -56,6 +74,184 @@ path_hint() {
 step() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "this installer needs \`$1\`"; }
+# Run a command as root: directly, or with sudo. Defined before any step that
+# uses it (the uninstaller runs before the install functions are defined).
+as_root() {
+    if [ "$(id -u)" = 0 ]; then
+        "$@"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    else
+        die "this step needs root: run as root, or install sudo"
+    fi
+}
+
+# --- Options.
+WITH_PYTHON=${SIMPIPE_WITH_PYTHON:-0}
+WITH_TORCH=${SIMPIPE_WITH_TORCH:-0}
+UNINSTALL=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        --with-python) WITH_PYTHON=1 ;;
+        --torch) WITH_TORCH=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        -h|--help)
+            # The comment block at the top of this file.
+            if case $0 in *install.sh) [ -f "$0" ] ;; *) false ;; esac; then
+                sed -n '2,/^# Source:/s/^# \{0,1\}//p' "$0"
+            else
+                say "usage: install.sh [--with-python [--torch]] [--uninstall]"
+                say "See https://github.com/leondavi/simpipe/blob/master/scripts/install.sh"
+            fi
+            exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+    shift
+done
+case $WITH_PYTHON in 1|yes|true) WITH_PYTHON=1 ;; *) WITH_PYTHON=0 ;; esac
+case $WITH_TORCH in 1|yes|true) WITH_TORCH=1; WITH_PYTHON=1 ;; *) WITH_TORCH=0 ;; esac
+
+# The `simpipe` command this script installed (set by the install_* functions).
+INSTALLED_CLI=
+
+# Where Python mode keeps its environments and state (as `simpipe python`
+# does): SIMPIPE_HOME when set, else the per-user data folder.
+simpipe_home() {
+    if [ -n "${SIMPIPE_HOME:-}" ]; then
+        printf '%s\n' "$SIMPIPE_HOME"
+    elif [ "$(uname -s)" = Darwin ]; then
+        printf '%s\n' "$HOME/Library/Application Support/simpipe"
+    else
+        printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/simpipe"
+    fi
+}
+
+# Run the installed simpipe as the user who asked for the install: under
+# `sudo sh install.sh`, Python mode belongs in that user's home, not root's.
+# stdin is /dev/null: under `curl | sh` it is the rest of this script.
+as_user() {
+    if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; then
+        # sudo resets the environment: pass SIMPIPE_HOME on when it is set.
+        if [ -n "${SIMPIPE_HOME:-}" ]; then
+            sudo -u "$SUDO_USER" -H env SIMPIPE_HOME="$SIMPIPE_HOME" "$@" < /dev/null
+        else
+            sudo -u "$SUDO_USER" -H "$@" < /dev/null
+        fi
+    else
+        "$@" < /dev/null
+    fi
+}
+
+# Set up Python mode with the installed simpipe. Passing --with-python is the
+# consent, hence --yes. A failure (no suitable Python, no network) leaves the
+# base install as it is.
+enable_python() {
+    say ""
+    if [ -z "$INSTALLED_CLI" ] || [ ! -x "$INSTALLED_CLI" ]; then
+        INSTALLED_CLI=$(command -v simpipe 2>/dev/null || true)
+    fi
+    if [ -z "$INSTALLED_CLI" ]; then
+        say "  Python mode was not set up: the simpipe command was not found."
+        say "  Run \`simpipe python enable\` later to set it up."
+        return 0
+    fi
+    step "Setting up Python mode (simpipe python enable)"
+    if [ "$WITH_TORCH" = 1 ]; then
+        set -- python enable --yes --torch
+    else
+        set -- python enable --yes
+    fi
+    if as_user "$INSTALLED_CLI" "$@"; then
+        say ""
+        say "  Python mode is on: architectures with hardware components written in"
+        say "  Python run from the command line and the desktop app."
+    else
+        rc=$?
+        say ""
+        say "  Python mode was not set up (\`simpipe python enable\` exited with status $rc)."
+        say "  simpipe itself is installed and works. To try again later:"
+        say "    simpipe python enable"
+    fi
+}
+
+# Remove Python mode's environments and state; keep the user's architectures.
+remove_python() {
+    cli=$(command -v simpipe 2>/dev/null || true)
+    if [ -n "$cli" ]; then
+        as_user "$cli" python disable --remove --yes >/dev/null 2>&1 || true
+    fi
+    home=$(simpipe_home)
+    if [ -d "$home/python" ] || [ -f "$home/python-state.json" ]; then
+        step "Removing the Python environment in $home/python"
+        rm -rf "$home/python" "$home/python-state.json"
+    fi
+    if [ -d "$home/architectures" ]; then
+        say "  Your saved architectures are kept in $home/architectures"
+    fi
+}
+
+# Remove one installed file or link, as root when its folder is not ours.
+remove_path() {
+    [ -e "$1" ] || [ -L "$1" ] || return 0
+    if [ -w "$(dirname "$1")" ]; then rm -rf "$1"; else as_root rm -rf "$1"; fi
+}
+
+uninstall() {
+    remove_python
+    case $(uname -s) in
+        Darwin)
+            if [ -n "${SIMPIPE_APP_DIR:-}" ]; then
+                set -- "$SIMPIPE_APP_DIR"
+            else
+                set -- /Applications "$HOME/Applications"
+            fi
+            found=
+            for d in "$@"; do
+                [ -d "$d/simpipe.app" ] || continue
+                app="$d/simpipe.app"
+                # The links the installer made point into this simpipe.app.
+                for l in "${SIMPIPE_BIN_DIR:-/usr/local/bin}/simpipe" /usr/local/bin/simpipe "$HOME/.local/bin/simpipe" \
+                    /usr/local/share/man/man1/simpipe.1 /usr/local/share/zsh/site-functions/_simpipe \
+                    /usr/local/share/bash-completion/completions/simpipe \
+                    /usr/local/share/fish/vendor_completions.d/simpipe.fish; do
+                    if [ -L "$l" ]; then
+                        case $(readlink "$l") in "$app"/*) remove_path "$l" ;; esac
+                    fi
+                done
+                step "Removing $app"
+                remove_path "$app"
+                found=1
+            done
+            [ -n "$found" ] || die "simpipe.app was not found (set SIMPIPE_APP_DIR to its folder)"
+            ;;
+        Linux)
+            if command -v dpkg >/dev/null 2>&1 && dpkg -s simpipe >/dev/null 2>&1 && [ -z "${SIMPIPE_PREFIX:-}" ]; then
+                step "Removing the simpipe package"
+                as_root dpkg -r simpipe
+            else
+                prefix=${SIMPIPE_PREFIX:-}
+                if [ -z "$prefix" ]; then
+                    if [ "$(id -u)" = 0 ]; then prefix=/usr/local; else prefix="$HOME/.local"; fi
+                fi
+                [ -x "$prefix/bin/simpipe" ] || die "no simpipe install found in $prefix (set SIMPIPE_PREFIX)"
+                step "Removing simpipe from $prefix"
+                for f in bin/simpipe bin/simpipe-ui share/simpipe share/doc/simpipe share/man/man1/simpipe.1.gz \
+                    share/applications/simpipe.desktop share/bash-completion/completions/simpipe \
+                    share/zsh/site-functions/_simpipe share/fish/vendor_completions.d/simpipe.fish; do
+                    remove_path "$prefix/$f"
+                done
+                for f in "$prefix"/share/icons/hicolor/*/apps/simpipe.*; do remove_path "$f"; done
+            fi
+            ;;
+        *) die "no uninstaller for $(uname -s)" ;;
+    esac
+    step "simpipe is uninstalled"
+}
+
+if [ "$UNINSTALL" = 1 ]; then
+    uninstall
+    exit 0
+fi
 
 need curl
 need uname
@@ -79,22 +275,15 @@ cleanup() {
     if [ -n "${MOUNT:-}" ]; then hdiutil detach -quiet "$MOUNT" 2>/dev/null || true; fi
     rm -rf "$TMP"
 }
-trap cleanup EXIT INT TERM
+# An interrupt stops the install (a trapped signal alone would let the
+# script go on with the next step after the cleanup).
+trap cleanup EXIT
+trap 'cleanup; trap - EXIT; say ""; say "simpipe: installation interrupted"; exit 130' INT
+trap 'cleanup; trap - EXIT; exit 143' TERM HUP
 
 fetch() { # url file
     step "Downloading $(basename "$2")"
     curl -fL --progress-bar -o "$2" "$1" || die "download failed: $1"
-}
-
-# Run a command as root: directly, or with sudo.
-as_root() {
-    if [ "$(id -u)" = 0 ]; then
-        "$@"
-    elif command -v sudo >/dev/null 2>&1; then
-        sudo "$@"
-    else
-        die "this step needs root: run as root, or install sudo"
-    fi
 }
 
 install_macos() {
@@ -119,6 +308,7 @@ install_macos() {
     xattr -dr com.apple.quarantine "$app_dir/simpipe.app" 2>/dev/null || true
 
     cli="$app_dir/simpipe.app/Contents/MacOS/simpipe"
+    INSTALLED_CLI=$cli
     # The manual page and shell completions, linked next to the command in
     # /usr/local (where man, zsh, bash-completion and fish look by default).
     res="$app_dir/simpipe.app/Contents/Resources"
@@ -188,6 +378,7 @@ install_tarball() {
     tar -xzf "$TMP/$name.tar.gz" -C "$TMP/unpack" || die "cannot unpack $name.tar.gz"
     src="$TMP/unpack/$name"
     [ -x "$src/bin/simpipe" ] || die "the archive does not contain bin/simpipe"
+    INSTALLED_CLI="$prefix/bin/simpipe"
     # Start menu entries cannot rely on PATH (~/.local/bin often is not on it
     # for the desktop session): point the entry at the installed program.
     desktop="$src/share/applications/simpipe.desktop"
@@ -253,6 +444,7 @@ install_debian() {
     else
         as_root dpkg -i "$TMP/$file"
     fi
+    INSTALLED_CLI=$(command -v simpipe 2>/dev/null || printf '%s' /usr/bin/simpipe)
     say ""
     step "simpipe $VERSION is installed"
     say "  Command:  simpipe    Desktop app: simpipe-ui (or simpipe in the application menu)"
@@ -276,3 +468,7 @@ case $(uname -s) in
         ;;
     *) die "no installer for $(uname -s): build from source (https://leondavi.github.io/simpipe/guide/quick-start.html)" ;;
 esac
+
+if [ "$WITH_PYTHON" = 1 ]; then
+    enable_python
+fi

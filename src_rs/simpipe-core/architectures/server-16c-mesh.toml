@@ -1,0 +1,26 @@
+# Sixteen big out-of-order cores on a 4x4 mesh with one L3 slice per tile,
+# four DDR5 channels and the memory controllers on the mesh edges.
+#   simpipe run par-matmul -c server-16c-mesh --multithreaded -- 16 64
+preset = "ooo-large"
+name = "server-16c-mesh"
+cores = 16
+
+[arch]
+name = "server-16c-mesh"
+description = "Sixteen 8-wide out-of-order cores on a 4x4 mesh, 16 L3 slices, four DDR5 channels"
+kind = "cpu"
+version = "1"
+tags = ["server", "out-of-order", "multicore", "noc"]
+
+[mem.l3]
+size_kb = 32768
+
+[mem.noc]
+topology = "mesh"
+mesh_columns = 4
+l3_slices = 16
+mc_placement = "edges"
+
+[mem.dram]
+preset = "ddr5-4800"
+channels = 4

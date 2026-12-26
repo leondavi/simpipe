@@ -4,17 +4,23 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directory that contains `examples/`: `SIMPIPE_HOME` if set, else
-/// searched upward from the executable and then from the current directory,
-/// and last the locations the installers use.
+/// The directory that contains `examples/`: `SIMPIPE_EXAMPLES` if set (or,
+/// as before it existed, `SIMPIPE_HOME` when that folder holds the
+/// examples), else searched upward from the executable and then from the
+/// current directory, and last the locations the installers use.
+/// `SIMPIPE_HOME` is otherwise the user's data folder (Python environments,
+/// saved architectures and programs; see [`crate::pymode::Paths`]), so a
+/// checkout is better named by `SIMPIPE_EXAMPLES`.
 /// The executable comes first so that an installed copy is not misled by an
 /// unrelated `examples` folder where it was started (such as `~/examples`);
 /// its ancestors also reach the root of a checkout (`target/release/..`), the
 /// macOS app bundle's `Contents/Resources` and `<prefix>/share/simpipe`.
 pub fn root() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("SIMPIPE_HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
-        if is_root(&h) {
-            return Some(h);
+    for var in ["SIMPIPE_EXAMPLES", "SIMPIPE_HOME"] {
+        if let Some(h) = std::env::var_os(var).filter(|h| !h.is_empty()).map(PathBuf::from) {
+            if is_root(&h) {
+                return Some(h);
+            }
         }
     }
     let mut starts = vec![];
@@ -59,7 +65,7 @@ fn installed_for(os: Os, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Ve
     let mut v = vec![];
     if os == Os::Windows {
         // install.ps1 unpacks the release zip into %LOCALAPPDATA%\simpipe;
-        // the MSI installs per user into %LOCALAPPDATA%\Programs\simpipe,
+        // the setup program installs per user into %LOCALAPPDATA%\Programs\simpipe,
         // or for all users into %ProgramFiles%\simpipe.
         if let Some(local) = var("LOCALAPPDATA") {
             v.push(local.join("simpipe"));

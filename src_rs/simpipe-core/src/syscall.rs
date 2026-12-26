@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use crate::guestfs::{self, inode, Entry, GuestFs, StatInfo};
 use crate::loader::LoadedImage;
 use crate::mem::GuestMemory;
+use crate::types::SimError;
 
 pub mod capture;
 mod ckpt;
@@ -128,6 +129,7 @@ const ENOENT: i64 = 2;
 const ENXIO: i64 = 6;
 const EBUSY: i64 = 16;
 const ENODEV: i64 = 19;
+const EIO: i64 = 5;
 const EEXIST: i64 = 17;
 const ESRCH: i64 = 3;
 const EBADF: i64 = 9;
@@ -351,6 +353,12 @@ pub struct LinuxEnv {
     pub threads: Option<Box<crate::threads::ThreadTable>>,
     /// GPU of a heterogeneous simulation (see `hetero`).
     pub gpu: Option<crate::hetero::DeviceHandle>,
+    /// The core's custom units and the hart's index in the core
+    /// (`SIMPIPE_CX`; see `crate::ext`).
+    pub custom: Option<(crate::ext::CustomPort, u32)>,
+    /// A custom unit's failure in the last system call (see
+    /// [`LinuxEnv::take_unit_error`]).
+    unit_error: Option<SimError>,
 }
 
 const PAGE: u64 = 4096;
@@ -393,6 +401,8 @@ impl LinuxEnv {
             cwd: "/".into(),
             threads: None,
             gpu: None,
+            custom: None,
+            unit_error: None,
         }
     }
 
@@ -708,6 +718,59 @@ impl LinuxEnv {
         self.strict_error.take()
     }
 
+    /// A custom unit's failure in the last system call (`SIMPIPE_CX`, or
+    /// the flush of queued operations at exit), as the error of the
+    /// instruction at `pc`.
+    pub fn take_unit_error(&mut self, pc: u64) -> Option<SimError> {
+        let mut e = self.unit_error.take()?;
+        if let SimError::Component { pc: p, .. } = &mut e {
+            *p = pc;
+        }
+        Some(e)
+    }
+
+    /// `SIMPIPE_CX(slot, func, rs1, rs2)`: call a custom unit without the
+    /// `cx` instruction (x86-64, portable C), with the instruction's
+    /// functions: 0..123 call the unit, 127 is `cx.setarg` (rs1 = the value,
+    /// rs2 = the register) and 126 `cx.fence`. `-ENODEV` for an empty slot,
+    /// `-EINVAL` for a reserved function.
+    #[cold]
+    fn cx_syscall(&mut self, a: [u64; 6], mem: &mut GuestMemory) -> i64 {
+        use crate::isa::riscv::decode::{CX_FENCE, CX_MAX_FUNC, CX_SETARG};
+        let Some((port, hart)) = &self.custom else { return -ENODEV };
+        let mut u = port.lock();
+        if !u.has_slot(a[0]) {
+            return -ENODEV;
+        }
+        let (slot, m) = (a[0] as u8, &mut crate::ext::GuestUnitMemory(mem));
+        let r = match a[1] {
+            f if f <= CX_MAX_FUNC as u64 => u.call(*hart, slot, f as u8, a[2], a[3], 0, None, m),
+            f if f == CX_SETARG as u64 && a[3] < 8 => {
+                u.setarg(*hart, slot, a[3] as u8, a[2]);
+                Ok(0)
+            }
+            f if f == CX_FENCE as u64 => u.fence(*hart, slot, 0, None, m).map(|_| 0),
+            _ => return -EINVAL,
+        };
+        match r {
+            Ok(rd) => rd as i64,
+            Err(e) => {
+                drop(u);
+                self.unit_error = Some(e);
+                -EIO
+            }
+        }
+    }
+
+    /// Complete the queued custom-unit operations of the exiting hart.
+    fn cx_exit(&mut self, mem: &mut GuestMemory) {
+        if let Some((port, hart)) = &self.custom {
+            if let Err(e) = port.lock().flush_hart(*hart, 0, &mut crate::ext::GuestUnitMemory(mem)) {
+                self.unit_error = Some(e);
+            }
+        }
+    }
+
     /// Whether descriptor `fd` may be mapped with protection `prot` and
     /// `flags` (0, or a negative errno). A file mapping is a private copy of
     /// the file: it needs read access, and a shared writable mapping (which
@@ -1015,7 +1078,13 @@ impl LinuxEnv {
         use nr::*;
         let a = int_fd_args(num, a);
         let ret = match num {
-            EXIT | EXIT_GROUP => return SysOutcome::Exit(a[0] as i32 as i64),
+            EXIT | EXIT_GROUP => {
+                if self.custom.is_some() {
+                    self.cx_exit(mem);
+                }
+                return SysOutcome::Exit(a[0] as i32 as i64);
+            }
+            crate::ext::SIMPIPE_CX => self.cx_syscall(a, mem),
             WRITE => self.write_fd(mem, a[0], a[1], a[2], None),
             PWRITE64 => {
                 if (a[3] as i64) < 0 {

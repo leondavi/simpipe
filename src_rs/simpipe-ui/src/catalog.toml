@@ -1,0 +1,1302 @@
+# Program catalog of the desktop app: the PROGRAM menu, the Home cards and
+# the hover descriptions all come from this file.
+#
+# One [[program]] table per program. Required: key, title, about, stresses,
+# origin. Optional: tags, size, inputs, modes, args, config, speed, group,
+# launch, kernel. The key is the file's path relative to examples/
+# ("bin/<name>" for the prebuilt binaries of every ISA, "demo/<name>" for a
+# built-in demo). Sizes are measured at the default args, never guessed.
+# To add a program: put its file under examples/ and append one table here.
+# GPU launch: { grid, block, buffers = ["f32:4096:iota", ...], scalars = "4096" },
+# buffers are passed first, then the scalars.
+
+# ---------------------------------------------------------------------------
+# Built-in demos
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "demo/ILP: dependent vs independent"
+title = "ILP: dependent vs independent"
+about = "A chain of dependent adds, then the same number of adds spread over eight registers. IPC jumps in the second half on a wide core."
+stresses = ["instruction-level parallelism", "issue width"]
+size = "about 60K instructions (RISC-V)"
+speed = 20000
+origin = "written for simpipe"
+tags = ["ILP", "Out-of-order"]
+
+[[program]]
+key = "demo/Branchy: unpredictable branches"
+title = "Branchy: unpredictable branches"
+about = "A xorshift random bit decides a branch, so about half of its predictions are wrong and show up as bad speculation."
+stresses = ["branch prediction", "misprediction recovery"]
+size = "about 210K instructions (RISC-V)"
+speed = 20000
+origin = "written for simpipe"
+tags = ["Branch prediction"]
+
+[[program]]
+key = "demo/Pointer chase: memory latency"
+title = "Pointer chase: memory latency"
+about = "Builds a 4 MiB ring of nodes 4160 bytes apart, then follows it. Every load waits for the one before, so DRAM latency dominates."
+stresses = ["memory latency", "cache misses"]
+size = "about 65K instructions (RISC-V)"
+speed = 20000
+origin = "written for simpipe"
+tags = ["Memory", "Latency"]
+
+[[program]]
+key = "demo/Store-to-load forwarding"
+title = "Store-to-load forwarding"
+about = "Values are stored and immediately loaded back from the same address, so the loads take their data from the store queue."
+stresses = ["store-to-load forwarding", "load/store queue"]
+size = "about 90K instructions (RISC-V)"
+speed = 20000
+origin = "written for simpipe"
+tags = ["Memory", "Forwarding"]
+
+[[program]]
+key = "demo/GPU: vector add"
+title = "GPU: vector add"
+about = "c[i] = a[i] + b[i], one thread per element: the smallest complete SIMT kernel."
+stresses = ["thread indexing", "coalesced loads"]
+speed = 20000
+origin = "written for simpipe"
+tags = ["GPU", "SIMT"]
+
+# ---------------------------------------------------------------------------
+# Benchmarks: CoreMark, Dhrystone, Embench-IoT, mem-*, loop-*
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "bin/coremark"
+title = "CoreMark"
+about = "The EEMBC CPU benchmark: linked-list processing, matrix operations, a state machine and CRC, 10 iterations. Correct runs print the CRCs 0xe714, 0x1fd7 and 0x8e3a; the 10-second warning only refers to the short run."
+stresses = ["integer pipeline", "branch prediction", "pointer chasing"]
+size = "about 3.6M instructions (RISC-V)"
+origin = "CoreMark (EEMBC) · Apache-2.0 with EEMBC acceptable-use terms"
+tags = ["Integer", "Mixed"]
+
+[[program]]
+key = "bin/dhrystone"
+title = "Dhrystone 2.1"
+about = "The classic synthetic integer benchmark: string copies, record assignments and procedure calls, 500 runs. Prints microseconds per run and DMIPS on the simulated clock."
+stresses = ["integer pipeline", "calls and returns", "string copies"]
+size = "about 220K instructions (RISC-V)"
+origin = "Dhrystone (riscv-tests port) · BSD-3-Clause"
+tags = ["Integer", "Calls"]
+
+[[program]]
+key = "bin/embench-aha-mont64"
+title = "aha-mont64"
+about = "Embench: 64-bit Montgomery modular multiplication, based on code from Hacker's Delight."
+stresses = ["64-bit multiply", "integer pipeline"]
+size = "about 2.8M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Multiply"]
+
+[[program]]
+key = "bin/embench-crc32"
+title = "crc32"
+about = "Embench: table-driven CRC-32 checksum over a data buffer."
+stresses = ["table lookups", "bitwise operations"]
+size = "about 5.4M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Integer", "Memory"]
+
+[[program]]
+key = "bin/embench-edn"
+title = "edn"
+about = "Embench: DSP kernels on 16-bit data: FIR and IIR filters, multiply-accumulate loops, lattice synthesis and a codebook search."
+stresses = ["multiply-accumulate", "tight loops"]
+size = "about 3.7M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["DSP", "Multiply"]
+
+[[program]]
+key = "bin/embench-huffbench"
+title = "huffbench"
+about = "Embench: Huffman encoding and decoding of a buffer."
+stresses = ["data-dependent branches", "bit manipulation"]
+size = "about 2.8M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Branchy", "Memory"]
+
+[[program]]
+key = "bin/embench-matmult-int"
+title = "matmult-int"
+about = "Embench: integer matrix multiplication."
+stresses = ["integer multiply", "loop nests"]
+size = "about 2.0M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Multiply", "Memory"]
+
+[[program]]
+key = "bin/embench-md5sum"
+title = "md5sum"
+about = "Embench: MD5 message digest of a buffer."
+stresses = ["bitwise operations", "rotates and adds"]
+size = "about 2.7M instructions (RISC-V)"
+origin = "Embench-IoT · MIT (suite support code GPL-3.0-or-later)"
+tags = ["Integer", "Bitwise"]
+
+[[program]]
+key = "bin/embench-nettle-aes"
+title = "nettle-aes"
+about = "Embench: AES encryption and decryption from the Nettle library."
+stresses = ["table lookups", "bitwise operations"]
+size = "about 4.1M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Crypto", "Tables"]
+
+[[program]]
+key = "bin/embench-nettle-sha256"
+title = "nettle-sha256"
+about = "Embench: SHA-256 hashing from the Nettle library."
+stresses = ["bitwise operations", "rotates and adds"]
+size = "about 5.3M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Crypto", "Bitwise"]
+
+[[program]]
+key = "bin/embench-nsichneu"
+title = "nsichneu"
+about = "Embench: a large Petri-net state machine with thousands of branches in straight-line code."
+stresses = ["branch prediction", "instruction cache"]
+size = "about 2.0M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Branchy", "I-cache"]
+
+[[program]]
+key = "bin/embench-picojpeg"
+title = "picojpeg"
+about = "Embench: a small baseline JPEG decoder (Huffman decoding, inverse DCT, colour conversion)."
+stresses = ["mixed integer work", "data-dependent branches"]
+size = "about 3.3M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Mixed", "Branchy"]
+
+[[program]]
+key = "bin/embench-qrduino"
+title = "qrduino"
+about = "Embench: QR-code generation, including the error-correction code and the mask selection."
+stresses = ["integer pipeline", "data-dependent branches"]
+size = "about 3.5M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Integer", "Branchy"]
+
+[[program]]
+key = "bin/embench-sglib-combined"
+title = "sglib-combined"
+about = "Embench: generic data structures from SGLIB: linked lists, trees, hash tables and sorting."
+stresses = ["pointer chasing", "data-dependent branches"]
+size = "about 3.1M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Pointers", "Memory"]
+
+[[program]]
+key = "bin/embench-slre"
+title = "slre"
+about = "Embench: a small regular-expression engine matching patterns against text."
+stresses = ["data-dependent branches", "byte loads"]
+size = "about 3.2M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Branchy", "Strings"]
+
+[[program]]
+key = "bin/embench-statemate"
+title = "statemate"
+about = "Embench: generated automotive state-machine code with many flags and conditions."
+stresses = ["branch prediction", "byte loads and stores"]
+size = "about 1.9M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Branchy"]
+
+[[program]]
+key = "bin/embench-tarfind"
+title = "tarfind"
+about = "Embench: searches a tar archive in memory for a set of file names."
+stresses = ["string compares", "memory access"]
+size = "about 1.5M instructions (RISC-V)"
+origin = "Embench-IoT · MIT (suite support code GPL-3.0-or-later)"
+tags = ["Strings", "Memory"]
+
+[[program]]
+key = "bin/embench-ud"
+title = "ud"
+about = "Embench: solves a system of linear equations by LU decomposition in integer arithmetic."
+stresses = ["integer divide", "loop nests"]
+size = "about 2.6M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Integer", "Divide"]
+
+[[program]]
+key = "bin/embench-wikisort"
+title = "wikisort"
+about = "Embench: WikiSort, a stable in-place merge sort."
+stresses = ["data-dependent branches", "memory access"]
+size = "about 1.8M instructions (RISC-V)"
+origin = "Embench-IoT · GPL-3.0-or-later"
+tags = ["Memory", "Branchy"]
+
+[[program]]
+key = "bin/mem-stream"
+title = "mem-stream"
+about = "STREAM-style copy, scale, add and triad over three arrays of doubles: sustained memory bandwidth."
+stresses = ["memory bandwidth", "prefetching"]
+inputs = "size: small (3 x 32 KiB arrays, 4 repetitions, the default) or medium (3 x 512 KiB, 8 repetitions)"
+size = "about 690K instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Memory", "Bandwidth"]
+
+[[program]]
+key = "bin/mem-chase"
+title = "mem-chase"
+about = "A dependent pointer chase through 64-byte nodes linked in random order: the load-to-use latency at a given footprint."
+stresses = ["memory latency", "cache capacity"]
+inputs = "footprint: small (256 KiB, 4 laps, the default), medium (8 MiB, 2 laps) or a size in KiB; then optionally the number of laps"
+size = "about 260K instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Memory", "Latency"]
+
+[[program]]
+key = "bin/mem-spmv"
+title = "mem-spmv"
+about = "Sparse matrix-vector multiply in CSR form: streaming arrays plus scattered gathers from the vector."
+stresses = ["irregular memory access", "memory bandwidth"]
+inputs = "size: small (2048 rows, 8 entries per row, the default) or medium (32768 rows, 12 per row)"
+size = "about 2.0M instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Memory", "Irregular"]
+
+[[program]]
+key = "bin/mem-bfs"
+title = "mem-bfs"
+about = "Breadth-first search on a random graph: loads and branches that depend on the data."
+stresses = ["irregular memory access", "data-dependent branches"]
+inputs = "size: small (4096 vertices, degree 8, the default) or medium (65536 vertices)"
+size = "about 3.5M instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Memory", "Branchy"]
+
+[[program]]
+key = "bin/loop-matmul"
+title = "loop-matmul"
+about = "Dense matrix multiply as a plain i-j-k loop nest, with one unit-stride and one row-stride operand."
+stresses = ["floating point", "strided access", "loop nests"]
+inputs = "size: small (n = 48, the default) or medium (n = 128)"
+size = "about 1.8M instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Loops", "Floating point"]
+
+[[program]]
+key = "bin/loop-stencil2d"
+title = "loop-stencil2d"
+about = "A five-point 2D Jacobi stencil, two sweeps per time step over two grids."
+stresses = ["floating point", "spatial locality"]
+inputs = "size: small (64 x 64, 5 steps, the default) or medium (256 x 256, 8 steps)"
+size = "about 1.3M instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Loops", "Floating point"]
+
+[[program]]
+key = "bin/loop-lu"
+title = "loop-lu"
+about = "Right-looking LU decomposition without pivoting."
+stresses = ["floating-point divide", "loop nests"]
+inputs = "size: small (n = 48, the default) or medium (n = 160)"
+size = "about 520K instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Loops", "Divide"]
+
+[[program]]
+key = "bin/loop-trisolv"
+title = "loop-trisolv"
+about = "A lower-triangular solve by forward substitution, for several right-hand sides."
+stresses = ["floating-point divide", "dependent loop iterations"]
+inputs = "size: small (n = 128, 8 right-hand sides, the default) or medium (n = 512, 16)"
+size = "about 1.3M instructions (RISC-V, small)"
+origin = "written for simpipe"
+tags = ["Loops", "Divide"]
+
+# ---------------------------------------------------------------------------
+# Parallel programs: mt-*, par-*, hetero_demo
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "bin/mt-psum"
+title = "Parallel sum"
+about = "Each thread fills and sums its own slice of an array, then adds its partial sum to the total under a mutex. The result is checked against the closed form."
+stresses = ["scaling with cores", "mutex"]
+modes = "multithreaded"
+inputs = "threads, elements (defaults 4 262144)"
+args = ["4", "262144"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 4.2M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Memory"]
+
+[[program]]
+key = "bin/mt-counter"
+title = "Shared counter"
+about = "Every thread increments one counter under a pthread mutex, so the lock and the counter move between the cores on every critical section."
+stresses = ["lock contention", "coherence between cores"]
+modes = "multithreaded"
+inputs = "threads, increments per thread (defaults 4 2000)"
+args = ["4", "2000"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 1.8M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Locks"]
+
+[[program]]
+key = "bin/mt-stencil"
+title = "1-D stencil with barriers"
+about = "A 1-D Jacobi relaxation in integers: threads own blocks of points and meet at a pthread barrier after every step. Checked against a serial run."
+stresses = ["barriers", "sharing at block edges"]
+modes = "multithreaded"
+inputs = "threads, points, steps (defaults 4 4096 40)"
+args = ["4", "4096", "40"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 5.9M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Barriers"]
+
+[[program]]
+key = "bin/mt-prodcons"
+title = "Producer/consumer queue"
+about = "Producers put the numbers 1 to N into a small ring buffer guarded by a mutex and condition variables; consumers take them out and add them up."
+stresses = ["condition variables", "lock contention"]
+modes = "multithreaded"
+inputs = "producers, consumers, items (defaults 2 2 2000)"
+args = ["2", "2", "2000"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 2.1M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Queues"]
+
+[[program]]
+key = "bin/mt-falseshare"
+title = "False sharing"
+about = "Every thread increments only its own counter. With packed the counters share one cache line, which bounces between the cores; padded gives each counter its own line."
+stresses = ["false sharing", "coherence between cores"]
+modes = "multithreaded"
+inputs = "packed or padded, threads, increments per thread (defaults packed 4 20000)"
+args = ["packed", "4", "20000"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 410K instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Coherence"]
+
+[[program]]
+key = "bin/mt-pingpong"
+title = "Ping-pong"
+about = "Two threads hand a token back and forth through memory. Each round trip costs about two cache-to-cache transfers."
+stresses = ["cache-to-cache transfers", "coherence latency"]
+modes = "multithreaded"
+inputs = "round trips (default 1000); always two threads"
+args = ["1000"]
+config = ["sim.multithreaded=true", "cores=2"]
+size = "about 140K instructions with 2 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Coherence"]
+
+[[program]]
+key = "bin/mt-pthreads"
+title = "POSIX threads checks"
+about = "One check per POSIX threads primitive: mutexes, condition variables, read-write locks, barriers, semaphores, thread-local storage, detached threads, sleeps and CPU affinity. Each prints ok."
+stresses = ["thread library coverage", "futex waits"]
+modes = "multithreaded"
+inputs = "threads (default 4)"
+args = ["4"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 420K instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Basics"]
+
+[[program]]
+key = "bin/par-matmul"
+title = "Parallel matrix multiply"
+about = "C = A x B on 32-bit integers, each thread computing a block of rows. Every core reads all of B, so it scales almost linearly."
+stresses = ["scaling with cores", "read-only sharing"]
+modes = "multithreaded"
+inputs = "threads, matrix size n (defaults 4 64)"
+args = ["4", "64"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 2.4M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Compute"]
+
+[[program]]
+key = "bin/par-histogram"
+title = "Parallel histogram"
+about = "Threads count hashed items into 256 bins, either with atomic adds on one shared array or in private histograms merged once at the end."
+stresses = ["atomics", "coherence between cores"]
+modes = "multithreaded"
+inputs = "threads, items, atomic or private (defaults 4 40000 atomic)"
+args = ["4", "40000", "atomic"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 1.2M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Atomics"]
+
+[[program]]
+key = "bin/par-stencil"
+title = "2-D stencil with barriers"
+about = "An n x n integer grid relaxes step by step; threads own blocks of rows, share the rows at block edges and meet at a barrier after every step."
+stresses = ["barriers", "sharing at block edges"]
+modes = "multithreaded"
+inputs = "threads, grid size n, steps (defaults 4 64 16)"
+args = ["4", "64", "16"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 3.5M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Barriers"]
+
+[[program]]
+key = "bin/par-locks"
+title = "Lock contention"
+about = "Threads share the increments of one counter, protected by a mutex, a spinlock, or no lock at all (an atomic add)."
+stresses = ["lock contention", "futex waits", "atomics"]
+modes = "multithreaded"
+inputs = "threads, increments, mutex, spin or atomic (defaults 4 20000 mutex)"
+args = ["4", "20000", "mutex"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 4.6M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Locks"]
+
+[[program]]
+key = "bin/par-rwlock"
+title = "Reader/writer lock"
+about = "A table of 64 accounts behind a pthread rwlock: readers check the total concurrently, writers move units between accounts alone."
+stresses = ["read-write locks", "coherence between cores"]
+modes = "multithreaded"
+inputs = "threads, operations, read percent (defaults 4 4000 90)"
+args = ["4", "4000", "90"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 1.8M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Locks"]
+
+[[program]]
+key = "bin/par-workqueue"
+title = "Work queue"
+about = "The main thread hands uneven tasks to the workers through a bounded queue with a mutex and two condition variables; dynamic scheduling balances the load."
+stresses = ["condition variables", "load balance"]
+modes = "multithreaded"
+inputs = "workers, tasks (defaults 4 600)"
+args = ["4", "600"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 2.3M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Queues"]
+
+[[program]]
+key = "bin/par-stream"
+title = "Bandwidth scaling"
+about = "Each thread streams a triad a = b + 3c over its own block of three 64-bit arrays (6 MiB in all). Adding threads stops helping once memory is saturated."
+stresses = ["memory bandwidth", "scaling with cores"]
+modes = "multithreaded"
+inputs = "threads, elements, passes (defaults 4 262144 2)"
+args = ["4", "262144", "2"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 10M instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Bandwidth"]
+
+[[program]]
+key = "bin/par-firsttouch"
+title = "First-touch placement"
+about = "An array is initialized by one thread or by every thread for its own block, then each thread sums its block. Shows how who touches data first decides which cache holds it."
+stresses = ["data placement", "coherence transfers"]
+modes = "multithreaded"
+inputs = "threads, elements, serial or parallel, passes (defaults 4 32768 parallel 1)"
+args = ["4", "32768", "parallel", "1"]
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 350K instructions with 4 threads (RISC-V)"
+origin = "written for simpipe"
+tags = ["Threads", "Memory"]
+
+[[program]]
+key = "bin/hetero_demo"
+title = "CPU drives the GPU"
+about = "A RISC-V program that allocates device memory, copies data and launches the vector_add and reduce_shared kernels and one embedded kernel on the attached GPU, then checks every result on the CPU. The contend mode measures how GPU traffic slows a CPU loop at the shared DRAM."
+stresses = ["host-device copies", "kernel launch overhead", "shared DRAM contention"]
+modes = "drives the GPU from the CPU (heterogeneous)"
+inputs = "mode: check (the default) or contend (about 14M cycles)"
+config = ["gpu.preset=edu-small"]
+group = "parallel"
+size = "about 180K CPU instructions and 3 GPU kernels (RISC-V)"
+origin = "written for simpipe"
+tags = ["CPU + GPU"]
+
+# ---------------------------------------------------------------------------
+# RISC-V assembly examples
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "riscv/dep_chain.s"
+title = "ILP: dependency chains"
+about = "Two loops with the same instruction count: one long chain of dependent adds, then work spread over eight independent registers. Compare an in-order and an out-of-order core."
+stresses = ["instruction-level parallelism", "issue width"]
+size = "about 40K instructions"
+origin = "written for simpipe"
+tags = ["ILP"]
+
+[[program]]
+key = "riscv/branchy.s"
+title = "Branch prediction"
+about = "A branch on a pseudo-random bit, then a branch with a short periodic pattern. Global-history predictors learn the second; nothing learns the first. Compare bimodal, gshare, TAGE and perfect."
+stresses = ["branch prediction", "global history"]
+size = "about 91K instructions"
+origin = "written for simpipe"
+tags = ["Branch prediction"]
+
+[[program]]
+key = "riscv/mlp.s"
+title = "Memory-level parallelism"
+about = "Loads from pseudo-random addresses in a 64 MiB region whose misses are independent, so a larger reorder buffer keeps more of them in flight and IPC grows."
+stresses = ["memory-level parallelism", "reorder buffer size", "MSHRs"]
+size = "about 180K instructions"
+origin = "written for simpipe"
+tags = ["Memory", "ROB"]
+
+[[program]]
+key = "riscv/pointer_chase.s"
+title = "Pointer chase"
+about = "Builds a linked list whose nodes are 4 KiB apart (32 MiB in all), then walks it. The constant stride is caught by the L1D prefetcher; turn it off to see the raw latency."
+stresses = ["memory latency", "stride prefetching"]
+size = "about 100K instructions"
+origin = "written for simpipe"
+tags = ["Memory", "Latency"]
+
+[[program]]
+key = "riscv/store_forward.s"
+title = "Memory disambiguation"
+about = "A load speculates past a store whose address waits on a slow divide. Compare store-set learning, conservative waiting and the oracle with ooo.mem_dep."
+stresses = ["memory disambiguation", "speculation squashes"]
+size = "about 21K instructions"
+origin = "written for simpipe"
+tags = ["Memory", "Speculation"]
+
+[[program]]
+key = "riscv/vadd.s"
+title = "Vector add (RVV)"
+about = "A strip-mined RISC-V vector loop c[i] = a[i] + 3 * b[i] that runs at any vector length. Compare vector.vlen and vector.datapath_bits; the exit code is the result checksum."
+stresses = ["vector unit", "vector length"]
+size = "about 9.2K instructions (default vector length)"
+origin = "written for simpipe"
+tags = ["Vector"]
+
+[[program]]
+key = "riscv/hello.s"
+title = "Hello, world"
+about = "The smallest Linux user-mode program for the built-in assembler: one write and an exit."
+stresses = ["system calls"]
+size = "9 instructions"
+origin = "written for simpipe"
+tags = ["Basics"]
+
+# ---------------------------------------------------------------------------
+# GPU kernels (.simt)
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "gpu/vector_add.simt"
+title = "Vector add"
+about = "c[i] = a[i] + b[i] in f32, one thread per element: indexing, a bounds check and perfectly coalesced loads."
+stresses = ["coalesced loads", "thread indexing"]
+inputs = "a, b, c (f32 buffers), n"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:iota", "f32:4096:ones", "f32:4096:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["GPU", "Memory"]
+
+[[program]]
+key = "gpu/saxpy.simt"
+title = "SAXPY"
+about = "y = a*x + y in single precision: two loads and one store per fused multiply-add, so it is memory bound."
+stresses = ["memory bandwidth", "fused multiply-add"]
+inputs = "x, y (f32 buffers; y is updated in place), n, a (f32)"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:iota", "f32:4096:ones"], scalars = "4096 2.0" }
+origin = "written for simpipe"
+tags = ["GPU", "FP32"]
+
+[[program]]
+key = "gpu/reduce_shared.simt"
+title = "Tree reduction in local memory"
+about = "Each WG loads 256 values into local memory, sums them as a tree with barriers between the steps, and adds its partial sum to the result atomically."
+stresses = ["local memory", "barriers", "SIMD divergence"]
+inputs = "in (u32 buffer), out (one u32, zeroed), n"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["u32:4096:ones", "u32:1:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["GPU", "Local memory"]
+
+[[program]]
+key = "gpu/sg_shuffle_reduce.simt"
+title = "SG shuffle reduction"
+about = "Each SG sums its values in registers with shuffles, without local memory or barriers; lane 0 then adds the SG's sum atomically."
+stresses = ["SG shuffles", "atomics"]
+inputs = "in (u32 buffer), out (one u32, zeroed), n"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["u32:4096:ones", "u32:1:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["GPU", "Shuffles"]
+
+[[program]]
+key = "gpu/grid_reduce.simt"
+title = "Grid reduction"
+about = "A whole sum in one launch: each WG reduces its values with a WG collective, a grid-wide barrier waits for all partials, and WG 0 adds them up."
+stresses = ["WG collectives", "grid-wide barrier"]
+inputs = "in (u32 buffer), partial (one u32 per WG), out (one u32), n, warm (0 or 1). Needs a cooperative launch with a grid the device holds at once (simpipe gpu --cooperative)"
+origin = "written for simpipe"
+tags = ["GPU", "Collectives"]
+
+[[program]]
+key = "gpu/barrier_imbalance.simt"
+title = "Barrier imbalance"
+about = "In every phase each SG of a WG loops base + SG index x extra times and then waits at a barrier, so the SGs with less work wait for the last one."
+stresses = ["barrier cost", "load imbalance"]
+inputs = "out (one u32 per thread), phases, base, extra (extra = 0 balances the work)"
+size = "grid 4 x WG 256, 4 phases"
+launch = { grid = [4, 1, 1], block = [256, 1, 1], buffers = ["u32:1024:zero"], scalars = "4 16 8" }
+origin = "written for simpipe"
+tags = ["GPU", "Barriers"]
+
+[[program]]
+key = "gpu/divergence_demo.simt"
+title = "Branch divergence"
+about = "Even and odd lanes of every SG take different paths, which the SG runs one after the other with half its lanes masked, then reconverges."
+stresses = ["SIMD divergence", "reconvergence"]
+inputs = "out (one u32 per thread)"
+size = "grid 4 x WG 256, 1024 threads"
+launch = { grid = [4, 1, 1], block = [256, 1, 1], buffers = ["u32:1024:zero"] }
+origin = "written for simpipe"
+tags = ["GPU", "Divergence"]
+
+[[program]]
+key = "gpu/histogram_atomic.simt"
+title = "Histogram with global atomics"
+about = "bins[data[i] % nbins] += 1 with global atomics. Lanes that hit the same bin are serialized at the L2; fewer bins means more contention."
+stresses = ["global atomics", "contention"]
+inputs = "data (u32 buffer), bins (u32, zeroed), n, nbins"
+size = "grid 16 x WG 256, 4096 values, 64 bins"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["u32:4096:rand", "u32:64:zero"], scalars = "4096 64" }
+origin = "written for simpipe"
+tags = ["GPU", "Atomics"]
+
+[[program]]
+key = "gpu/matmul_naive.simt"
+title = "Matrix multiply (naive)"
+about = "C = A x B for f32 matrices, one thread per element reading straight from global memory: B loads are coalesced, A loads are broadcasts."
+stresses = ["global memory traffic", "broadcast loads"]
+inputs = "A, B, C (N x N f32 buffers), N"
+size = "grid 4 x 4 x WG 16 x 16, N = 64"
+launch = { grid = [4, 4, 1], block = [16, 16, 1], buffers = ["f32:4096:rand", "f32:4096:rand", "f32:4096:zero"], scalars = "64" }
+origin = "written for simpipe"
+tags = ["GPU", "FP32"]
+
+[[program]]
+key = "gpu/matmul_tiled.simt"
+title = "Matrix multiply (tiled)"
+about = "C = A x B with 16 x 16 tiles staged in local memory and reused 16 times, so global traffic drops sharply compared with the naive kernel."
+stresses = ["local memory reuse", "barriers"]
+inputs = "A, B, C (N x N f32 buffers), N a multiple of 16"
+size = "grid 4 x 4 x WG 16 x 16, N = 64"
+launch = { grid = [4, 4, 1], block = [16, 16, 1], buffers = ["f32:4096:rand", "f32:4096:rand", "f32:4096:zero"], scalars = "64" }
+origin = "written for simpipe"
+tags = ["GPU", "Local memory"]
+
+[[program]]
+key = "gpu/matmul_matrix_unit.simt"
+title = "Matrix multiply (matrix unit)"
+about = "C = A x B on the matrix unit: each SG computes a 16 x 16 tile of C from f16 inputs with f32 accumulation, using vector loads and stores."
+stresses = ["matrix unit", "vector loads"]
+inputs = "A, B (N x N f16, two per 32-bit word), C (N x N f32), N a multiple of 16; SG size 32. The menu fills A and B with 1.0, so every element of C equals N"
+size = "grid 4 x 4 x WG 32, N = 64"
+launch = { grid = [4, 4, 1], block = [32, 1, 1], buffers = ["u32:2048:1006648320", "u32:2048:1006648320", "f32:4096:zero"], scalars = "64" }
+origin = "written for simpipe"
+tags = ["GPU", "Matrix unit", "FP16"]
+
+[[program]]
+key = "gpu/message_passing.simt"
+title = "Message passing and fences"
+about = "WG 0 writes a message and a flag; WG 1 waits for the flag and reads the message. Under the relaxed memory model the consumer sees a stale value unless it fences."
+stresses = ["memory model", "fences"]
+inputs = "message word, flag word, out (2 words), consumer fences (0 or 1). Set memory_model = relaxed to see the stale read"
+size = "grid 2 x WG 32"
+launch = { grid = [2, 1, 1], block = [32, 1, 1], buffers = ["u32:1:zero", "u32:1:zero", "u32:2:zero"], scalars = "1" }
+origin = "written for simpipe"
+tags = ["GPU", "Memory model"]
+
+# ---------------------------------------------------------------------------
+# OpenCL kernels (examples/gpu/opencl)
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "gpu/opencl/vector_add.cl"
+title = "Vector add (OpenCL)"
+about = "The OpenCL C version of vector add, compiled to SPIR-V and translated to SIMT. Compare it with vector_add.simt."
+stresses = ["coalesced loads", "OpenCL translation"]
+inputs = "a, b, c (float buffers), n. Needs a SPIR-V capable clang (pip install ziglang)"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:iota", "f32:4096:ones", "f32:4096:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["OpenCL", "FP32"]
+
+[[program]]
+key = "gpu/opencl/vector_add.spv"
+title = "Vector add (SPIR-V)"
+about = "vector_add.cl precompiled to SPIR-V, so it runs without an OpenCL compiler."
+stresses = ["coalesced loads", "SPIR-V translation"]
+inputs = "a, b, c (float buffers), n"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:iota", "f32:4096:ones", "f32:4096:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["SPIR-V", "FP32"]
+
+[[program]]
+key = "gpu/opencl/saxpy.cl"
+title = "SAXPY (OpenCL)"
+about = "y = a*x + y in OpenCL C, with scalar float arguments. Its scalars come first, and values are bound to parameters by kind, so it takes the same buffers and scalars as saxpy.simt."
+stresses = ["memory bandwidth", "fused multiply-add"]
+inputs = "x, y (float buffers), n, a (float). Needs a SPIR-V capable clang"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:iota", "f32:4096:ones"], scalars = "4096 2.0" }
+origin = "written for simpipe"
+tags = ["OpenCL", "FP32"]
+
+[[program]]
+key = "gpu/opencl/reduce_local.cl"
+title = "Reduction in local memory (OpenCL)"
+about = "Each WG of 256 work-items sums its values as a tree in __local memory with barriers and writes one partial sum per WG."
+stresses = ["local memory", "barriers", "SIMD divergence"]
+inputs = "in (float buffer), out (one float per WG), n. Needs a SPIR-V capable clang"
+size = "grid 16 x WG 256, 4096 elements"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["f32:4096:ones", "f32:16:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Local memory"]
+
+[[program]]
+key = "gpu/opencl/matmul_tiled.cl"
+title = "Matrix multiply (OpenCL)"
+about = "C = A x B with 16 x 16 tiles in __local memory on a 2-D grid. The file also holds matmul_naive for comparison."
+stresses = ["local memory reuse", "2-D work-groups"]
+inputs = "A, B, C (n x n float buffers), n a multiple of 16. Needs a SPIR-V capable clang"
+size = "grid 4 x 4 x WG 16 x 16, n = 64"
+kernel = "matmul_tiled"
+launch = { grid = [4, 4, 1], block = [16, 16, 1], buffers = ["f32:4096:rand", "f32:4096:rand", "f32:4096:zero"], scalars = "64" }
+origin = "written for simpipe"
+tags = ["OpenCL", "FP32"]
+
+[[program]]
+key = "gpu/opencl/histogram.cl"
+title = "Byte histogram (OpenCL)"
+about = "A 64-bin histogram of byte data with global atomic increments; popular bins serialize at the L2."
+stresses = ["global atomics", "byte loads"]
+inputs = "data (n bytes, four per 32-bit word), bins (64 uints, zeroed), n. Needs a SPIR-V capable clang"
+size = "grid 16 x WG 256, 4096 bytes"
+launch = { grid = [16, 1, 1], block = [256, 1, 1], buffers = ["u32:1024:rand", "u32:64:zero"], scalars = "4096" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Atomics"]
+
+[[program]]
+key = "gpu/opencl/divergence.cl"
+title = "Branch divergence (OpenCL)"
+about = "Even and odd work-items run different loops, so SIMD efficiency drops to about half inside the if/else and recovers at the reconvergence point."
+stresses = ["SIMD divergence", "reconvergence"]
+inputs = "out (one int per work-item), iterations. Needs a SPIR-V capable clang"
+size = "grid 4 x WG 256, 16 iterations"
+launch = { grid = [4, 1, 1], block = [256, 1, 1], buffers = ["i32:1024:zero"], scalars = "16" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Divergence"]
+
+# ---------------------------------------------------------------------------
+# OpenCL benchmark suite (examples/gpu/opencl/suite)
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "gpu/opencl/suite/bfs.cl"
+title = "BFS (OpenCL suite)"
+about = "Breadth-first search on a CSR graph, one level per launch; the host repeats the launch until no vertex changes."
+stresses = ["irregular gathers", "SIMD divergence", "launch overhead"]
+inputs = "row_ptr, col_idx, level, changed (int buffers holding a CSR graph), n, depth. Needs a real graph, so it is run from the suite's host programs (run_suite.py)"
+origin = "written for simpipe"
+tags = ["OpenCL", "Graph"]
+
+[[program]]
+key = "gpu/opencl/suite/stencil2d.cl"
+title = "2-D heat stencil (OpenCL suite)"
+about = "One Jacobi step of 2-D heat diffusion with a fixed border; each WG copies its tile plus a one-cell halo into __local memory."
+stresses = ["local memory reuse", "barriers", "2-D work-groups"]
+inputs = "in, out (w x h floats), w, h, alpha. WG 16 x 8 is required"
+size = "grid 4 x 6 x WG 16 x 8, 64 x 48 grid"
+launch = { grid = [4, 6, 1], block = [16, 8, 1], buffers = ["f32:3072:rand", "f32:3072:zero"], scalars = "64 48 0.125" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Stencil"]
+
+[[program]]
+key = "gpu/opencl/suite/kmeans.cl"
+title = "k-means assignment (OpenCL suite)"
+about = "Assigns each point to its nearest of K centroids in D dimensions; the centroids are cached in __local memory and the points are read feature by feature."
+stresses = ["compute-bound loops", "local memory", "coalesced loads"]
+inputs = "points (d x n floats), centroids (k x d floats), assign (n ints), n, k, d"
+size = "grid 16 x WG 128, 2048 points, K = 8, D = 4"
+launch = { grid = [16, 1, 1], block = [128, 1, 1], buffers = ["f32:8192:rand", "f32:32:rand", "i32:2048:zero"], scalars = "2048 8 4" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Clustering"]
+
+[[program]]
+key = "gpu/opencl/suite/histogram.cl"
+title = "Privatized histogram (OpenCL suite)"
+about = "A 256-bin histogram: each WG counts into its own bins in __local memory with local atomics, then merges them with one global atomic per bin."
+stresses = ["atomics in local memory", "global atomics"]
+inputs = "data (n uints), bins (256 uints, zeroed), n; any grid (grid-stride loop)"
+size = "grid 8 x WG 128, 16384 values"
+launch = { grid = [8, 1, 1], block = [128, 1, 1], buffers = ["u32:16384:rand", "u32:256:zero"], scalars = "16384" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Atomics"]
+
+[[program]]
+key = "gpu/opencl/suite/scan.cl"
+title = "Prefix sum (OpenCL suite)"
+about = "Exclusive prefix sum of uints with the work-efficient up-sweep/down-sweep in __local memory. A full scan takes three launches; the menu runs the first (per-WG scans)."
+stresses = ["barriers in loops", "local memory bank conflicts"]
+inputs = "in, out (n uints), sums (one per WG of 256 elements), n. WG 128 is required"
+size = "grid 40 x WG 128, 10000 values"
+kernel = "scan_block"
+launch = { grid = [40, 1, 1], block = [128, 1, 1], buffers = ["u32:10000:ones", "u32:10000:zero", "u32:40:zero"], scalars = "10000" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Scan"]
+
+[[program]]
+key = "gpu/opencl/suite/spmv_csr.cl"
+title = "Sparse matrix-vector (OpenCL suite)"
+about = "y = A x with A in CSR form, two ways: one work-item per row, or 8 work-items per row combined by a tree in __local memory."
+stresses = ["uncoalesced access", "SIMD divergence", "local memory"]
+inputs = "row_ptr, col_idx (ints), val, x, y (floats), n_rows. Needs a real CSR matrix, so it is run from the suite's host programs (run_suite.py)"
+origin = "written for simpipe"
+tags = ["OpenCL", "Sparse"]
+
+[[program]]
+key = "gpu/opencl/suite/nbody.cl"
+title = "N-body (OpenCL suite)"
+about = "All-pairs gravitational acceleration with softening, bodies tiled through __local memory: rsqrt and fma chains with very little DRAM traffic."
+stresses = ["floating point", "special functions", "local memory reuse"]
+inputs = "px, py, pz, mass (n floats), ax, ay, az (n floats, output), n a multiple of 64, eps2 > 0. WG 64 is required"
+size = "grid 4 x WG 64, 256 bodies"
+launch = { grid = [4, 1, 1], block = [64, 1, 1], buffers = ["f32:256:rand", "f32:256:rand", "f32:256:rand", "f32:256:rand", "f32:256:zero", "f32:256:zero", "f32:256:zero"], scalars = "256 0.01" }
+origin = "written for simpipe"
+tags = ["OpenCL", "FP32"]
+
+[[program]]
+key = "gpu/opencl/suite/dense_layer.cl"
+title = "Dense layer (OpenCL suite)"
+about = "A fully connected layer with ReLU: the forward pass relu(W x + b) for a batch, and a gradient-descent update of the weights. The menu runs the forward pass."
+stresses = ["broadcast loads", "coalesced loads", "fused multiply-add"]
+inputs = "X (batch x n_in), WT (n_in x n_out), bias, Y (batch x n_out) floats, n_in, n_out, batch"
+size = "grid 3 x 2 x WG 16 x 4, 64 inputs, 48 outputs, batch 8"
+kernel = "dense_forward"
+launch = { grid = [3, 2, 1], block = [16, 4, 1], buffers = ["f32:512:rand", "f32:3072:rand", "f32:48:zero", "f32:384:zero"], scalars = "64 48 8" }
+origin = "written for simpipe"
+tags = ["OpenCL", "Neural network"]
+
+[[program]]
+key = "gpu/opencl/suite/nw.cl"
+title = "Needleman-Wunsch (OpenCL suite)"
+about = "Sequence-alignment scores in 16 x 16 tiles: one launch per tile anti-diagonal, with a wavefront inside each tile in __local memory."
+stresses = ["dependency wavefront", "low occupancy"]
+inputs = "seq_a, seq_b (n ints), H ((n + 1)^2 ints with its border set), n, tile_diag, match, mismatch, gap; one launch per anti-diagonal, so it is run from the suite's host programs (run_suite.py)"
+origin = "written for simpipe"
+tags = ["OpenCL", "Dynamic programming"]
+
+# ---------------------------------------------------------------------------
+# GPU launch plans (examples/gpu/plans)
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "gpu/plans/serial.toml"
+title = "Launch plan: one stream"
+about = "Uploads, a vector_add launch, a download, then the same for SAXPY, all on one stream, so every command waits for the one before."
+stresses = ["host-device copies", "serialization"]
+size = "8 commands, about 20K cycles (edu-small)"
+origin = "written for simpipe"
+tags = ["Plan", "Streams"]
+
+[[program]]
+key = "gpu/plans/overlap.toml"
+title = "Launch plan: two streams"
+about = "The commands of the one-stream plan split over two streams, so copies and kernels overlap. Compare its total time with the one-stream plan."
+stresses = ["copy/compute overlap", "streams"]
+size = "8 commands, about 12K cycles (edu-small)"
+origin = "written for simpipe"
+tags = ["Plan", "Streams"]
+
+# ---------------------------------------------------------------------------
+# Legacy gem5 traces
+# ---------------------------------------------------------------------------
+
+[[program]]
+key = "legacy/traces/histtab_tid_0_ctr_0.csv"
+title = "histtab trace"
+about = "A 49-instruction gem5 trace in the v1 format, replayed on the multithreaded in-order model the way the original simpipe did."
+stresses = ["in-order pipeline", "thread issue policy"]
+size = "49 instructions"
+origin = "original simpipe v1 (gem5 trace)"
+tags = ["Trace"]
+
+[[program]]
+key = "legacy/traces/dummy.csv"
+title = "Dummy trace"
+about = "A 6-instruction trace for quick checks of the legacy replay."
+stresses = ["in-order pipeline"]
+size = "6 instructions"
+origin = "original simpipe v1 (gem5 trace)"
+tags = ["Trace"]
+
+[[program]]
+key = "bin/bg-nbody"
+title = "N-body"
+about = "Steps the orbits of the Sun and the four giant planets 1000 times and checks that energy and momentum are conserved."
+stresses = ["floating point", "square root and divide latency", "dependent arithmetic"]
+inputs = "size: small (1000 steps, the default) or medium (20000 steps)"
+size = "about 680k instructions (623k on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Floating Point"]
+
+[[program]]
+key = "bin/bg-spectralnorm"
+title = "Spectral norm"
+about = "Estimates the largest singular value of an infinite matrix by power iteration, computing each matrix entry on the fly."
+stresses = ["floating-point divide", "loop throughput"]
+inputs = "size: small (n = 64, the default), medium (n = 200) or a number up to 1000"
+size = "about 2.1M instructions (2.2M on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Floating Point", "Divide"]
+
+[[program]]
+key = "bin/bg-fannkuch"
+title = "Fannkuch-redux"
+about = "Goes through every permutation of 7 items and counts how many prefix reversals each needs before the first item is 1."
+stresses = ["branch prediction", "short data-dependent loops", "integer"]
+inputs = "size: small (n = 7, the default) or medium (n = 8)"
+size = "about 1.8M instructions (1.2M on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Integer", "Branchy"]
+
+[[program]]
+key = "bin/bg-binarytrees"
+title = "Binary trees"
+about = "Builds thousands of small perfect binary trees, counts their nodes recursively and frees them again."
+stresses = ["memory allocation", "recursion and calls", "pointer chasing"]
+inputs = "size: small (depth 7, the default) or medium (depth 10)"
+size = "about 2.9M instructions (1.6M on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Allocation", "Recursion"]
+
+[[program]]
+key = "bin/bg-fasta"
+title = "FASTA"
+about = "Generates three DNA sequences, one by repeating a string and two by drawing weighted random letters, into a text buffer."
+stresses = ["integer multiply and divide", "table search branches", "string copies"]
+inputs = "size: small (n = 1000, the default) or medium (n = 25000); add `print` to also write the text"
+size = "about 1.1M instructions (980k on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Integer", "Strings"]
+
+[[program]]
+key = "bin/bg-mandelbrot"
+title = "Mandelbrot"
+about = "Draws a bitmap of the Mandelbrot set; pthreads workers take rows from a shared atomic counter."
+stresses = ["floating point", "parallel scaling", "atomics"]
+modes = "multithreaded (one worker per core; one core runs it in the main thread)"
+inputs = "size: small (64 x 64, the default) or medium (200 x 200), then the worker count (default: one per core)"
+config = ["sim.multithreaded=true", "cores=4"]
+size = "about 2.7M instructions on one core (3.2M on x86-64)"
+origin = "The Computer Language Benchmarks Game · BSD-3-Clause"
+tags = ["Floating Point", "Threads"]
+
+[[program]]
+key = "bin/mach-nw"
+title = "Needleman-Wunsch"
+about = "Aligns two DNA sequences of 256 bases by filling a dynamic-programming table, then tracing the best alignment back."
+stresses = ["branch prediction", "2D table access", "integer"]
+inputs = "size: small (256 bases, the default) or medium (1024 bases)"
+size = "about 3.0M instructions (3.3M on x86-64)"
+origin = "MachSuite · BSD-3-Clause"
+tags = ["Integer", "Branchy"]
+
+[[program]]
+key = "bin/mach-kmp"
+title = "KMP search"
+about = "Counts the occurrences of a self-overlapping 8-letter pattern in a 64 KiB text with the Knuth-Morris-Pratt algorithm."
+stresses = ["data-dependent branches", "byte loads", "streaming input"]
+inputs = "size: small (64 KiB text, the default) or medium (1.5 MiB)"
+size = "about 3.1M instructions (3.7M on x86-64)"
+origin = "MachSuite · BSD-3-Clause"
+tags = ["Strings", "Branchy"]
+
+[[program]]
+key = "bin/mach-viterbi"
+title = "Viterbi"
+about = "Finds the most likely state sequence of a 64-state hidden Markov model for 32 observations, then traces it back."
+stresses = ["floating-point adds and compares", "loop throughput"]
+inputs = "size: small (64 states, 32 observations, the default) or medium (128 states, 96 observations)"
+size = "about 3.8M instructions (2.5M on x86-64)"
+origin = "MachSuite · BSD-3-Clause"
+tags = ["Floating Point", "Loops"]
+
+[[program]]
+key = "bin/mach-radix"
+title = "Radix sort"
+about = "Sorts 2048 integers two bits at a time, with per-block histograms and a prefix scan in every pass."
+stresses = ["scattered stores", "memory bandwidth", "integer"]
+inputs = "size: small (2048 keys, the default) or medium (32768 keys)"
+size = "about 1.1M instructions (830k on x86-64)"
+origin = "MachSuite · BSD-3-Clause"
+tags = ["Integer", "Memory"]
+
+[[program]]
+key = "bin/mach-knn"
+title = "MD forces"
+about = "Computes Lennard-Jones forces on 2744 atoms from a list of 16 neighbours each, stored in random order."
+stresses = ["scattered loads", "floating-point divide", "cache misses"]
+inputs = "size: small (2744 atoms, the default) or medium (64000 atoms)"
+size = "about 2.6M instructions (2.9M on x86-64)"
+origin = "MachSuite · BSD-3-Clause"
+tags = ["Floating Point", "Irregular"]
+
+[[program]]
+key = "gpu/thirdparty/rodinia/hotspot.simt"
+title = "HotSpot (Rodinia)"
+about = "Simulates how heat spreads across a chip, advancing a grid of temperatures two time steps per launch with a five-point stencil."
+stresses = ["local memory reuse", "barriers in a loop", "2-D work-groups"]
+size = "grid 6 x 6 WGs of 16 x 16; 12.8k cycles per launch"
+inputs = "power, temperature in, temperature out (64 x 64 floats); steps per launch, columns, rows, border x 2, capacitance, Rx, Ry, Rz, time step. Exact inputs and both launches: gpu/plans/tp-hotspot.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["OpenCL", "Stencil"]
+launch = { grid = [6, 6, 1], block = [16, 16, 1], buffers = ["f32:4096:rand", "f32:4096:rand", "f32:4096:zero"], scalars = "2 64 64 2 2 2.734375e-05 10.0 10.0 80.0 1.4583333e-07" }
+
+[[program]]
+key = "gpu/thirdparty/rodinia/bfs.simt"
+title = "BFS (Rodinia)"
+about = "Breadth-first search on a random graph: each launch pair expands the current frontier by one level and labels the new nodes with their distance."
+stresses = ["SIMD divergence", "irregular memory access", "many short launches"]
+size = "1024 nodes, 8 WGs of 128; 20 launches, 32.9k kernel cycles"
+inputs = "nodes (first edge, edge count), edges, frontier mask, next mask, visited, cost; node count. The graph and the 20 launches: gpu/plans/tp-bfs.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["OpenCL", "Graph"]
+
+[[program]]
+key = "gpu/thirdparty/rodinia/pathfinder.simt"
+title = "PathFinder (Rodinia)"
+about = "Dynamic programming over a grid of weights: for every column, the cheapest path down from the top row, 16 rows per launch."
+stresses = ["local memory reuse", "barriers in a loop", "shrinking active work-items"]
+size = "grid 5 WGs of 256; 10.9k cycles per launch"
+inputs = "wall weights (64 x 1024 ints), costs in, costs out; rows this launch, columns, rows, first row, border. All four launches: gpu/plans/tp-pathfinder.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["OpenCL", "Dynamic Programming"]
+launch = { grid = [5, 1, 1], block = [256, 1, 1], buffers = ["i32:65536:rand", "i32:1024:rand", "i32:1024:zero"], scalars = "16 1024 65 0 16" }
+
+[[program]]
+key = "gpu/thirdparty/rodinia/lud.simt"
+title = "LU decomposition (Rodinia)"
+about = "Blocked LU decomposition of a dense matrix in place; this kernel factors one 16 x 16 diagonal block in local memory."
+stresses = ["local memory reuse", "SIMD divergence", "low occupancy"]
+size = "grid 1 WG of 16; 20.0k cycles (the whole 64 x 64 decomposition: 10 launches, 150k cycles)"
+inputs = "matrix (64 x 64 floats); size, block offset. The three kernels and all ten launches: gpu/plans/tp-lud.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["OpenCL", "Dense Algebra"]
+kernel = "lud_diagonal"
+launch = { grid = [1, 1, 1], block = [16, 1, 1], buffers = ["f32:4096:rand"], scalars = "64 0" }
+
+[[program]]
+key = "gpu/thirdparty/shoc/reduction.simt"
+title = "Reduction (SHOC)"
+about = "Sums 32768 floats: each work-group adds its share, then halves it in local memory with a barrier per step and writes one partial sum."
+stresses = ["local memory", "barriers", "memory bandwidth"]
+size = "grid 64 WGs of 256; 10.7k cycles"
+inputs = "data (32768 floats), partial sums (one per WG); element count"
+modes = "SIMT, ITS and MIMD"
+origin = "SHOC · BSD-3-Clause"
+tags = ["OpenCL", "Reduction"]
+launch = { grid = [64, 1, 1], block = [256, 1, 1], buffers = ["f32:32768:rand", "f32:64:zero"], scalars = "32768" }
+
+[[program]]
+key = "gpu/thirdparty/shoc/scan.simt"
+title = "Prefix sum (SHOC)"
+about = "Running totals of 65536 floats in three kernels: per-group sums, a scan of those sums, then each group's scan seeded with its offset."
+stresses = ["local memory", "barriers", "vector loads"]
+size = "grid 64 WGs of 256; 15.7k cycles for the first kernel, 34.2k for all three"
+inputs = "data (65536 floats), group sums (64); element count. The three launches: gpu/plans/tp-scan.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "SHOC · BSD-3-Clause"
+tags = ["OpenCL", "Scan"]
+kernel = "reduce"
+launch = { grid = [64, 1, 1], block = [256, 1, 1], buffers = ["f32:65536:rand", "f32:64:zero"], scalars = "65536" }
+
+[[program]]
+key = "gpu/thirdparty/shoc/md.simt"
+title = "Molecular dynamics (SHOC)"
+about = "Lennard-Jones forces on 512 atoms: each work-item reads its atom's 16 nearest neighbours and adds the force of those inside the cutoff."
+stresses = ["irregular memory access", "SIMD divergence", "floating point"]
+size = "grid 4 WGs of 128; 10.4k cycles"
+inputs = "forces out, positions (4 floats per atom), neighbour list; neighbours per atom, cutoff squared, lj1, lj2, atom count. Positions and neighbour list: gpu/plans/tp-md.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "SHOC · BSD-3-Clause"
+tags = ["OpenCL", "Gather"]
+
+[[program]]
+key = "gpu/thirdparty/parboil/spmv.simt"
+title = "Sparse matrix-vector (Parboil)"
+about = "Multiplies a 512 x 512 sparse matrix stored as jagged diagonals by a vector, one work-item per row."
+stresses = ["irregular memory access", "uneven work per work-item"]
+size = "grid 8 WGs of 64; 8.7k cycles"
+inputs = "result, values, column indices, row order, vector, diagonal starts, group lengths; row count. The matrix in JDS form: gpu/plans/tp-spmv.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["OpenCL", "Sparse"]
+
+[[program]]
+key = "gpu/thirdparty/parboil/tpacf.simt"
+title = "Angular correlation (Parboil)"
+about = "Counts pairs of points by the angle between them: every work-group compares two point sets, finds each pair's bin by binary search and counts it with atomics in local memory."
+stresses = ["atomics in local memory", "SIMD divergence", "compute"]
+size = "grid 5 WGs of 256; 479k cycles"
+inputs = "histograms out, point coordinates (3 sets of 256 points), bin bounds (21, decreasing); random sets, points per set. Points and bins: gpu/plans/tp-tpacf.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["OpenCL", "Atomics"]
+
+[[program]]
+key = "gpu/thirdparty/parboil/mri_q.simt"
+title = "MRI-Q (Parboil)"
+about = "A step of MRI image reconstruction: for each of 2048 voxels, a weighted sum of sines and cosines over 256 k-space samples, four voxels per work-item."
+stresses = ["compute bound", "special-function unit"]
+size = "grid 8 WGs of 64; 112k cycles"
+inputs = "x, y, z (2048 voxels), Q real and imaginary (accumulated), samples (Kx, Ky, Kz, weight); sample count, first sample. Both kernels: gpu/plans/tp-mri_q.toml"
+modes = "SIMT, ITS and MIMD"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["OpenCL", "FP32"]
+kernel = "ComputeQ_GPU"
+launch = { grid = [8, 1, 1], block = [64, 1, 1], buffers = ["f32:2048:rand", "f32:2048:rand", "f32:2048:rand", "f32:2048:zero", "f32:2048:zero", "f32:1024:rand"], scalars = "256 0" }
+
+[[program]]
+key = "gpu/thirdparty/khronos/convolution.simt"
+title = "3 x 3 convolution (Khronos)"
+about = "Filters a 128 x 96 image held in a buffer with a 3 x 3 mask, one work-item per output pixel."
+stresses = ["memory coalescing", "neighbourhood reuse in the cache", "2-D work-groups"]
+size = "grid 8 x 6 WGs of 16 x 16; 6.4k cycles"
+inputs = "image (130 x 98 floats, with a one-pixel border), output (128 x 96), mask (9); width, height"
+modes = "SIMT, ITS and MIMD"
+origin = "Khronos OpenCL SDK · Apache-2.0"
+tags = ["OpenCL", "Image"]
+launch = { grid = [8, 6, 1], block = [16, 16, 1], buffers = ["f32:12740:rand", "f32:12288:zero", "f32:9:ones"], scalars = "128 96" }
+
+# Plans of the third-party GPU benchmarks: each runs the whole benchmark
+# with its exact inputs and every launch.
+
+[[program]]
+key = "gpu/plans/tp-bfs.toml"
+title = "BFS: full run (Rodinia)"
+about = "The whole BFS benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["SIMD divergence", "irregular memory access", "many short launches"]
+size = "26 commands, 20 launches"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["Plan", "OpenCL", "Graph"]
+
+[[program]]
+key = "gpu/plans/tp-convolution.toml"
+title = "3 x 3 convolution: full run (Khronos)"
+about = "The whole 3 x 3 convolution benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["memory coalescing", "neighbourhood reuse in the cache", "2-D work-groups"]
+size = "4 commands, 1 launch"
+origin = "Khronos OpenCL SDK · Apache-2.0"
+tags = ["Plan", "OpenCL", "Image"]
+
+[[program]]
+key = "gpu/plans/tp-hotspot.toml"
+title = "HotSpot: full run (Rodinia)"
+about = "The whole HotSpot benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["local memory reuse", "barriers in a loop", "2-D work-groups"]
+size = "5 commands, 2 launches"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["Plan", "OpenCL", "Stencil"]
+
+[[program]]
+key = "gpu/plans/tp-lud.toml"
+title = "LU decomposition: full run (Rodinia)"
+about = "The whole LU decomposition benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["local memory reuse", "SIMD divergence", "low occupancy"]
+size = "12 commands, 10 launches"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["Plan", "OpenCL", "Dense Algebra"]
+
+[[program]]
+key = "gpu/plans/tp-md.toml"
+title = "Molecular dynamics: full run (SHOC)"
+about = "The whole Molecular dynamics benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["irregular memory access", "SIMD divergence", "floating point"]
+size = "4 commands, 1 launch"
+origin = "SHOC · BSD-3-Clause"
+tags = ["Plan", "OpenCL", "Gather"]
+
+[[program]]
+key = "gpu/plans/tp-mri_q.toml"
+title = "MRI-Q: full run (Parboil)"
+about = "The whole MRI-Q benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["compute bound", "special-function unit"]
+size = "11 commands, 2 launches"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["Plan", "OpenCL", "FP32"]
+
+[[program]]
+key = "gpu/plans/tp-pathfinder.toml"
+title = "PathFinder: full run (Rodinia)"
+about = "The whole PathFinder benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["local memory reuse", "barriers in a loop", "shrinking active work-items"]
+size = "7 commands, 4 launches"
+origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
+tags = ["Plan", "OpenCL", "Dynamic Programming"]
+
+[[program]]
+key = "gpu/plans/tp-reduction.toml"
+title = "Reduction: full run (SHOC)"
+about = "The whole Reduction benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["local memory", "barriers", "memory bandwidth"]
+size = "3 commands, 1 launch"
+origin = "SHOC · BSD-3-Clause"
+tags = ["Plan", "OpenCL", "Reduction"]
+
+[[program]]
+key = "gpu/plans/tp-scan.toml"
+title = "Prefix sum: full run (SHOC)"
+about = "The whole Prefix sum benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["local memory", "barriers", "vector loads"]
+size = "5 commands, 3 launches"
+origin = "SHOC · BSD-3-Clause"
+tags = ["Plan", "OpenCL", "Scan"]
+
+[[program]]
+key = "gpu/plans/tp-spmv.toml"
+title = "Sparse matrix-vector: full run (Parboil)"
+about = "The whole Sparse matrix-vector benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["irregular memory access", "uneven work per work-item"]
+size = "8 commands, 1 launch"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["Plan", "OpenCL", "Sparse"]
+
+[[program]]
+key = "gpu/plans/tp-tpacf.toml"
+title = "Angular correlation: full run (Parboil)"
+about = "The whole Angular correlation benchmark: uploads its exact inputs, runs every launch in order and downloads the result, so the totals cover the complete algorithm."
+stresses = ["atomics in local memory", "SIMD divergence", "compute"]
+size = "4 commands, 1 launch"
+origin = "Parboil 2.5 · NCSA Open Source License"
+tags = ["Plan", "OpenCL", "Atomics"]

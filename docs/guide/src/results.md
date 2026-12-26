@@ -12,21 +12,21 @@ Start with the text report that `simpipe run` prints when a program finishes. Th
 config        : ooo-medium (riscv)
 stop reason   : program exited
 exit code     : 0
-cycles        : 1463078
-instructions  : 3564162
-IPC           : 2.4361
-host time     : 0.367s (9698.7 KIPS)
+cycles        : 1456665
+instructions  : 3564371
+IPC           : 2.4469
+host time     : 0.338s (10541.5 KIPS)
 --- core 0 [ooo]
-  IPC 2.4361  CPI 0.4105  uops 3564162  squashed 2773
-  branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
-  top-down: retiring 60.9%  bad-spec 7.3%  frontend 18.3%  backend-mem 8.2%  backend-core 5.3%
-  avg ROB occ 56.5  IQ occ 30.4  avg load latency 4.0  store->load forwards 33627
-l1i   accesses     387972  miss rate   0.06%  MPKI    0.07  mshr-merge 172  prefetch 342/308 useful
-l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+  IPC 2.4469  CPI 0.4087  uops 3564371  squashed 2769
+  branches 751728  mispredicts 5259  MPKI 1.48  accuracy 99.30%
+  top-down: retiring 61.2%  bad-spec 6.7%  frontend 18.2%  backend-mem 8.4%  backend-core 5.5%
+  avg ROB occ 57.2  IQ occ 30.7  avg load latency 4.0  store->load forwards 33594
+l1i   accesses     387428  miss rate   0.06%  MPKI    0.07  mshr-merge 171  prefetch 342/308 useful
+l1d   accesses     800422  miss rate   0.08%  MPKI    0.18  mshr-merge 528  prefetch 51/38 useful
 l2    accesses        176  miss rate  86.36%  MPKI    0.04  mshr-merge 17  prefetch 135/41 useful
 l3    accesses        135  miss rate 100.00%  MPKI    0.04  mshr-merge 0  prefetch 0/0 useful
-dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
-energy 0.6324 mJ  avg power 1.297 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
+dram  reads 579  writes 0  row-hit 78.9%  avg latency 108.9
+energy 0.6313 mJ  avg power 1.300 W  0.177 nJ/inst  (first-order model; --energy for the breakdown)
 ```
 
 | Line | Meaning |
@@ -129,11 +129,11 @@ The dashboard's **Dispatch stalls** panel and `cores[i].stalls` in the JSON coun
 ## Branch prediction
 
 ```output
-branches 751703  mispredicts 5729  MPKI 1.61  accuracy 99.24%
+branches 751728  mispredicts 5259  MPKI 1.48  accuracy 99.30%
 ```
 
 - **accuracy** is the fraction of branches predicted correctly (direction and target).
-- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.61 MPKI means a misprediction every 620 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
+- **MPKI**, mispredictions per thousand instructions, is the more useful number because it is normalized by work: 1.48 MPKI means a misprediction every 676 instructions. On a modern core, each one costs roughly the pipeline refill time (front-end depth plus resolution time), so 10 MPKI is already a large loss while 1 MPKI is small.
 - The JSON adds conditional, indirect and return mispredictions separately, BTB misses, and *decode redirects*: direct branches that missed in the BTB and were redirected cheaply at decode instead of at execute.
 
 ### Wrong-path execution
@@ -152,7 +152,7 @@ The program's results and the committed instruction and micro-op counts are iden
 The report then adds a line per core (CoreMark on `ooo-medium`):
 
 ```output
-  wrong path: 5726 episodes  uops fetched 178121  executed 45300  loads 7247 (L1D misses 130)
+  wrong path: 5251 episodes  uops fetched 165476  executed 41332  loads 7338 (L1D misses 101)
 ```
 
 `cores[i].wrong_path` in the JSON counts:
@@ -170,7 +170,7 @@ Wrong-path loads are also counted in the caches' statistics (`accesses`, `misses
 ## Caches
 
 ```output
-l1d   accesses     800370  miss rate   0.08%  MPKI    0.18  mshr-merge 534  prefetch 51/38 useful
+l1d   accesses     800422  miss rate   0.08%  MPKI    0.18  mshr-merge 528  prefetch 51/38 useful
 ```
 
 ### Miss rate and MPKI
@@ -190,12 +190,10 @@ An MSHR (miss-status holding register) tracks one outstanding miss. When another
 
 The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 7.8 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
 
-A miss takes its MSHR at the first cycle, from the cycle it reaches the cache on, at which fewer than `mshrs` entries are live. An entry is live from its allocation until its data arrives. When every MSHR is held, the miss waits until enough of them free (`mshr_stall_cycles` counts the wait of demand misses), however many misses are queued ahead of it. The timing models do not simulate requests in time order, so an entry can be booked ahead of the cycle being simulated. A miss is resolved at its allocation cycle: one that reaches the cache earlier but is simulated after such bookings takes an MSHR that is free at its own cycle, and its fetch may still be in flight when the later bookings allocate. Two statistics in the JSON cache statistics show how often that happens:
+A miss takes its MSHR at the first cycle, from the cycle it reaches the cache on, at which fewer than `mshrs` entries are live. An entry is live from its allocation until its data arrives. When every MSHR is held, the miss waits until enough of them free (`mshr_stall_cycles` counts the wait of demand misses), however many misses are queued ahead of it. The timing models do not simulate requests in time order, so an entry can be booked ahead of the cycle being simulated. A miss that reaches the cache earlier but is simulated after such bookings waits, once its latency is known, for a stretch with a free MSHR as long as that latency, and its data arrives as much later. At most `mshrs` entries are ever live. Two statistics in the JSON cache statistics show it:
 
-- `mshr_peak_live` is the most entries live at once.
-- `mshr_overruns` counts the misses that made more than `mshrs` entries live at some cycle.
-
-With requests in time order the peak never exceeds `mshrs`.
+- `mshr_peak_live` is the most entries live at once, at most `mshrs`.
+- `mshr_overruns` counts the misses that made more than `mshrs` entries live at some cycle: always 0 since v0.1.7, kept as a consistency check.
 
 ### Prefetch accuracy and timeliness
 
@@ -208,7 +206,7 @@ The first number is the prefetches issued, the second how many were later used b
 ## DRAM
 
 ```output
-dram  reads 579  writes 0  row-hit 78.4%  avg latency 110.4
+dram  reads 579  writes 0  row-hit 78.9%  avg latency 108.9
 ```
 
 DRAM is organized in banks, each with one open **row** (page). An access to the open row is a **row hit** and costs only the column access time (`t_cas`). An access to a different row must close the current one (`t_rp`) and open the new one (`t_rcd`) first. Sequential access patterns give high row-hit rates; random patterns and bank conflicts give low ones. **avg latency** is the mean read latency in core cycles, including queuing and the controller overhead. The JSON separates `row_misses` (bank idle or row closed by the page policy or a refresh) from `row_conflicts` (another row open) and reports bus-busy cycles, which show how close the channel is to saturation, `reordered_hits` (row hits the FR-FCFS scheduler served ahead of an older request to another row), `turnarounds` (accesses delayed by a read/write bus turnaround) and `refresh_delays` (activates delayed by a refresh). With the default `timeout` page policy a row is closed after `page_timeout` idle cycles, so programs with little DRAM traffic show more row misses and fewer row hits than with an open-page policy.
@@ -224,22 +222,22 @@ simpipe run par-histogram -s cores=4 --multithreaded -s mem.noc.topology=mesh -q
 ```
 
 ```output
-ooo-medium: cycles=299705 insts=1315703 ipc=4.3900 kips=7498
+ooo-medium: cycles=299701 insts=1315741 ipc=4.3902 kips=7498
 --- multicore: 4 cores x 1 hardware thread, 5 software threads (4 created) on 4 contexts
-  region of interest: 73601 cycles (cycle 4709 to 78310, 24.6% of the run)
-  scheduling: switches 10  preemptions 0  migrations 1  futex waits 6  wakeups 6
+  region of interest: 73539 cycles (cycle 4709 to 78248, 24.5% of the run)
+  scheduling: switches 12  preemptions 3  migrations 3  futex waits 5  wakeups 5
   core     IPC         insts   share  L1D miss  coh. misses
-     0   2.747        823146   62.6%     0.88%           22
-     1   0.552        165208   12.6%     4.26%            7
-     2   0.547        163694   12.4%     2.37%            6
-     3   0.546        163655   12.4%     2.46%            8
-  4 busy cores: IPC min 0.546 mean 1.098 max 2.747  load imbalance (max/mean insts) 2.50
+     0   2.746        823108   62.6%     0.88%           22
+     1   0.552        165463   12.6%     4.40%            9
+     2   0.546        163501   12.4%     2.34%            4
+     3   0.546        163669   12.4%     2.46%            8
+  4 busy cores: IPC min 0.546 mean 1.098 max 2.746  load imbalance (max/mean insts) 2.50
   thread         insts   share     IPC  cores         disp   migr   waits     run   ready   preem   futex    join   sleep      os
-    1000        661853   50.3%   2.810  0                5      0       4   78.6%    0.0%    0.0%   21.4%    0.0%    0.0%    0.0%
-    1001        162995   12.4%   2.461  1                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
-    1002        163694   12.4%   2.471  2                1      0       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
-    1003        163655   12.4%   2.466  3                2      0       1   98.9%    0.0%    0.0%    1.1%    0.0%    0.0%    0.0%
-    1004        163506   12.4%   2.525  0,1              2      1       1   96.1%    2.3%    0.0%    1.6%    0.0%    0.0%    0.0%
+    1000        661823   50.3%   2.811  0                4      0       3   78.6%    0.0%    0.0%   21.4%    0.0%    0.0%    0.0%
+    1001        162995   12.4%   2.460  1,2              2      1       0   99.9%    0.0%    0.1%    0.0%    0.0%    0.0%    0.0%
+    1002        163748   12.4%   2.478  2,1              2      1       0  100.0%    0.0%    0.0%    0.0%    0.0%    0.0%    0.0%
+    1003        163669   12.4%   2.465  3                2      0       1   98.9%    0.0%    0.0%    1.1%    0.0%    0.0%    0.0%
+    1004        163506   12.4%   2.525  0,1              3      1       1   96.1%    2.3%    0.0%    1.6%    0.0%    0.0%    0.0%
 ```
 
 Read it from the top. The parallel phase (the region of interest) takes only a quarter of the run: the main thread, 1000, fills the input and checks the result on its own, which is why core 0 has half of all instructions and the load imbalance is 2.5. The four workers (1001 to 1004) each do an eighth of the work and spend almost all of their lives running.
@@ -278,18 +276,18 @@ simpipe run par-histogram -s cores=4 --multithreaded -s mem.noc.topology=mesh -q
 ```
 
 ```output
-ooo-medium: cycles=299705 insts=1315703 ipc=4.3900 kips=6606
-Cores at cycle 299705 (riscv ooo, 4 cores, multithreaded)
+ooo-medium: cycles=299701 insts=1315741 ipc=4.3902 kips=6606
+Cores at cycle 299701 (riscv ooo, 4 cores, multithreaded)
   core         insts     ipc   br mpki   l1d mr     energy  stall            hardware threads
-     0        823146   2.747      0.49    0.88%   0.094 mJ  Done             exited
-     1        165208   0.552      0.36    4.26%   0.047 mJ  Done             exited
-     2        163694   0.547      0.37    2.37%   0.047 mJ  Done             exited
-     3        163655   0.546      0.48    2.46%   0.047 mJ  Done             exited
-Threads: 5 (0 running, 0 ready, 0 blocked, 5 exited); 10 context switches, 1 migrations, 6 futex waits
-  tid   1000  exited    last core 0         661853 insts  pc 0x1004538
-  tid   1001  exited    last core 1         162995 insts  pc 0x0
-  tid   1002  exited    last core 2         163694 insts  pc 0x0
-  tid   1003  exited    last core 3         163655 insts  pc 0x0
+     0        823108   2.746      0.50    0.88%   0.094 mJ  Done             exited
+     1        165463   0.552      0.39    4.40%   0.047 mJ  Done             exited
+     2        163501   0.546      0.26    2.34%   0.047 mJ  Done             exited
+     3        163669   0.546      0.48    2.46%   0.047 mJ  Done             exited
+Threads: 5 (0 running, 0 ready, 0 blocked, 5 exited); 12 context switches, 3 migrations, 5 futex waits
+  tid   1000  exited    last core 0         661823 insts  pc 0x1004538
+  tid   1001  exited    last core 2         162995 insts  pc 0x0
+  tid   1002  exited    last core 1         163748 insts  pc 0x0
+  tid   1003  exited    last core 3         163669 insts  pc 0x0
   tid   1004  exited    last core 1         163506 insts  pc 0x0
 ```
 

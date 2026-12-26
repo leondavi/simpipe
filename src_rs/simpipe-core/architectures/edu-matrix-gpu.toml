@@ -1,0 +1,16 @@
+# The edu-small GPU with twice the matrix units per CU and the L2 split in
+# two address-interleaved slices: for tiled matrix kernels.
+#   simpipe gpu examples/gpu/matmul_tiled.simt -c edu-matrix-gpu ...
+preset = "edu-small"
+name = "edu-matrix-gpu"
+l2_slices = 2
+
+[arch]
+name = "edu-matrix-gpu"
+description = "edu-small with twice the matrix units per CU and two L2 slices"
+kind = "gpu"
+version = "1"
+tags = ["teaching", "matrix"]
+
+[matrix]
+units = 4

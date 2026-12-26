@@ -274,7 +274,18 @@ pub enum Op {
     VLOAD,
     VSTORE,
     VARITH,
+    // Custom-0 (major opcode 0x0b): the custom-unit instruction `cx`. funct3
+    // (slot, 0..=3) stays in `rm` and funct7 in `imm`: 0..=123 call function
+    // funct7 of the slot's unit, 126 is `cx.fence`, 127 `cx.setarg`.
+    Cx,
 }
+
+/// `cx` funct7 of `cx.fence.<slot>`.
+pub const CX_FENCE: u8 = 126;
+/// `cx` funct7 of `cx.setarg.<slot>`.
+pub const CX_SETARG: u8 = 127;
+/// Highest `cx` funct7 that calls the unit (124 and 125 are reserved).
+pub const CX_MAX_FUNC: u8 = 123;
 
 /// Register file of an operand.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,6 +649,10 @@ pub fn decode32(r: u32) -> Inst {
                 (0x4f, 2) => FNMADD_H,
                 _ => Illegal,
             }
+        }
+        0x0b if f3 < 4 && (f7 <= CX_MAX_FUNC as u32 || f7 >= CX_FENCE as u32) => {
+            i.imm = f7 as i64;
+            Cx
         }
         0x53 => decode_fp(r, f7, f3, rs2),
         0x57 => match f3 {

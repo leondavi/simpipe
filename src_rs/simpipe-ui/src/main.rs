@@ -12,12 +12,18 @@ mod compare_view;
 mod config_editor;
 mod cores_tab;
 mod cores_widgets;
+mod delegated;
 mod demos;
+mod dialogs;
 mod export;
 mod gpu_cores;
+mod gpu_ipc;
 mod gpu_profile;
 mod gpu_view;
+mod machine_picker;
 mod pipeline;
+mod programs;
+mod pymode_ui;
 mod render;
 mod session;
 mod shots;
@@ -28,6 +34,8 @@ mod views;
 mod widgets;
 mod wizard;
 mod worker;
+#[cfg(test)]
+mod workflow_tests;
 
 fn main() -> eframe::Result {
     // Screenshot / video modes render at a fixed 1600x900 window.

@@ -12,22 +12,33 @@
 //! Waiting must not starve the other lanes forever, or an intra-warp spin
 //! lock (the lock holder waits at the barrier while the other lanes spin for
 //! the lock) would never finish. The running lanes can only depend on the
-//! waiting ones through memory, so only the back edges of loops that read
-//! memory (`ld.global`, `ld.shared`, atomics; see [`spin_loops`]) count
-//! towards a *yield*, which releases the waiting lanes to run on their own;
-//! a loop that computes in registers ends on its own and always reconverges
-//! at its exit, as under SIMT. A back edge counts only if no lane arrived at
-//! a convergence barrier since the previous one (a lane leaving the loop is
-//! progress). The waiting lanes are released when the running lanes have
-//! taken `its.yield_backedges` such back edges with their registers and
-//! predicates unchanged from one iteration to the next (a spin: the lock is
-//! still held, the flag still clear), or `YIELD_DRIFT` times as many while
-//! their registers change (a spin that also counts, say, its attempts). So a
-//! lock holder waits for a few iterations of the spinning lanes, while a
-//! loop that reads memory and whose lanes leave at different iterations
-//! (divergent trip counts) still reconverges at its exit. The scheduler
-//! picks, among the groups whose next instruction can issue, the one with
-//! the lane that issued least recently, so no runnable group starves.
+//! waiting ones through memory, so only the back edges of loops whose
+//! branches or exits depend on a value the loop reads from memory
+//! (`ld.global`, `ld.shared`, atomics; see [`spin_loops`]) count towards a
+//! *yield*, which releases the waiting lanes to run on their own. A loop
+//! whose exits do not depend on memory has its trip count set by registers
+//! when it starts (whether or not its body reads memory): it ends, or not,
+//! whatever the other lanes do, so it never yields and always reconverges
+//! at its exit exactly as under SIMT, however far apart its lanes leave. A
+//! back edge counts only if no lane arrived at a convergence barrier since
+//! the previous one (a lane leaving the loop is progress). The waiting lanes
+//! are released when the running lanes have taken `its.yield_backedges`
+//! such back edges with the loop's *watched* state unchanged from one
+//! iteration to the next (a spin: the lock is still held, the flag still
+//! clear), or `its.drift_backedges` while it changes (a poll whose exit
+//! also tests a timeout counter; a walk over a list). The watched state
+//! ([`Watch`]) is what can end the loop: the predicates of its conditional
+//! branches and exits, the registers they are computed from within the loop
+//! (transitively, address registers included), and the results of its
+//! memory reads and atomics. A register the exit does not depend on, such
+//! as a count of attempts, is not watched, so a spin that counts its
+//! attempts is still a spin. So a lock holder waits for a few iterations of
+//! the spinning lanes, while a loop whose exits depend on memory and whose
+//! lanes leave at different iterations reconverges at its exit unless its
+//! running lanes take `its.drift_backedges` back edges after the last lane
+//! left. The scheduler picks, among the groups whose next instruction can
+//! issue, the one with the lane that issued least recently, so no runnable
+//! group starves.
 //!
 //! SG collectives (`shfl`, `vote`, `sgreduce`, `sgscan`) wait for the SG
 //! as under MIMD: lanes at one issue only once every other live lane waits
@@ -42,13 +53,47 @@ use super::*;
 
 const MAX_LANES: usize = 64;
 
-/// Back edges without an arrival, with changing registers, that release the
-/// waiting lanes, as a multiple of `its.yield_backedges`.
-pub(crate) const YIELD_DRIFT: u32 = 32;
-
 /// Loop iterations remembered for the no-progress test: (branch PC, lanes
-/// that took it, fingerprint of their registers and predicates).
+/// that took it, fingerprint of their watched registers and predicates).
 const FPS: usize = 8;
+
+/// The state the no-progress test of a spinning back edge compares from
+/// one iteration to the next (see [`spin_loops`]): registers (bit `r % 64`
+/// of word `r / 64`) and predicates (bit `p`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Watch {
+    regs: [u64; 4],
+    preds: u64,
+}
+
+impl Watch {
+    /// Every register and predicate (a loop too large to analyse).
+    const ALL: Watch = Watch { regs: [u64::MAX; 4], preds: u64::MAX };
+
+    fn has_reg(&self, r: u8) -> bool {
+        self.regs[r as usize / 64] >> (r % 64) & 1 == 1
+    }
+
+    fn has_pred(&self, p: u8) -> bool {
+        p < 64 && self.preds >> p & 1 == 1
+    }
+
+    /// Add register `r`; whether it was new.
+    fn add_reg(&mut self, r: u8) -> bool {
+        let new = !self.has_reg(r);
+        self.regs[r as usize / 64] |= 1 << (r % 64);
+        new
+    }
+
+    /// Add predicate `p`; whether it was new.
+    fn add_pred(&mut self, p: u8) -> bool {
+        let new = p < 64 && !self.has_pred(p);
+        if p < 64 {
+            self.preds |= 1 << p;
+        }
+        new
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Lanes {
@@ -332,7 +377,8 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
             lanes.add_barrier(ins.reconv, mask0 & lanes.live);
         }
         let took = if ins.target <= pc0 { lanes.at(mask0, ins.target) } else { 0 };
-        // Loops that do not read memory end on their own: they never yield.
+        // Loops whose exits do not depend on memory end on their own: they
+        // never yield.
         let waiting = if took != 0 && c.deps[pc0 as usize].spin { lanes.waiting() } else { 0 };
         if waiting != 0 {
             // Only back edges without progress count: a lane that arrived at
@@ -342,7 +388,7 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
                 lanes.progress();
             }
             lanes.seen = waiting;
-            let fp = fingerprint(w, c, took);
+            let fp = fingerprint(w, c, c.watch[pc0 as usize].as_ref().unwrap_or(&Watch::ALL), took);
             match lanes.fps.iter_mut().find(|e| e.0 == pc0 && e.1 == took) {
                 Some(e) if e.2 == fp => lanes.spins += 1,
                 Some(e) => {
@@ -357,8 +403,8 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
                     lanes.drift += 1;
                 }
             }
-            let yb = c.cfg.its.yield_backedges;
-            if lanes.spins >= yb || lanes.spins + lanes.drift >= yb.saturating_mul(YIELD_DRIFT) {
+            let its = &c.cfg.its;
+            if lanes.spins >= its.yield_backedges || lanes.spins + lanes.drift >= its.drift_backedges {
                 lanes.yield_waiting(mx);
             }
         }
@@ -377,17 +423,22 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
     w.x.its = Some(lanes);
 }
 
-/// A hash of the registers and predicates of `lanes` (the no-progress test
-/// of a spinning loop: an iteration that changes nothing has the hash of the
-/// previous one).
-fn fingerprint(w: &Warp, c: &Ctx, lanes: u64) -> u64 {
+/// A hash of the watched registers and predicates of `lanes` (the
+/// no-progress test of a spinning loop: an iteration that changes none of
+/// them has the hash of the previous one).
+fn fingerprint(w: &Warp, c: &Ctx, watch: &Watch, lanes: u64) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(K).rotate_left(29);
     let mut h = lanes;
-    for p in &w.preds {
-        h = mix(h, p & lanes);
+    for (i, p) in w.preds.iter().enumerate() {
+        if watch.has_pred(i as u8) {
+            h = mix(h, p & lanes);
+        }
     }
-    for col in w.regs.chunks_exact(c.ws) {
+    for (r, col) in w.regs.chunks_exact(c.ws).enumerate() {
+        if r > u8::MAX as usize || !watch.has_reg(r as u8) {
+            continue;
+        }
         let mut m = lanes;
         while m != 0 {
             let l = m.trailing_zeros() as usize;
@@ -398,14 +449,23 @@ fn fingerprint(w: &Warp, c: &Ctx, lanes: u64) -> u64 {
     h
 }
 
-/// For every instruction, whether it is a backward branch whose loop reads
-/// memory (`ld.global`, `ld.shared` or an atomic): only the lanes of such a
-/// loop can wait for a value other lanes write. The loop of a backward
+/// For every instruction that is a backward branch whose loop may wait for
+/// other lanes (a branch or exit of the loop depends on a value it reads
+/// with `ld.global`, `ld.shared` or an atomic), the state its no-progress
+/// test watches; `None` for every other instruction. Only the lanes of such
+/// a loop can wait for a value other lanes write. The loop of a backward
 /// branch at `i` to `t` is `t` and every instruction from which `i` can be
 /// reached without passing `t` (the natural loop when `t` is its header).
-pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<bool> {
+///
+/// The watched state is what decides whether the loop goes on: the guard
+/// predicates of its branches and exits, then, transitively within the
+/// loop, the sources (registers, address registers and predicates, guards
+/// included) of every instruction that writes a watched register or
+/// predicate. The results of the loop's memory reads and atomics are
+/// watched too. A register the loop only accumulates or counts in is not.
+pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<Option<Watch>> {
     let n = instrs.len();
-    let mut out = vec![false; n];
+    let mut out = vec![None; n];
     let reads = |ins: &Instr| matches!(ins.op, Opcode::Ld(Space::Global | Space::Shared) | Opcode::Atom(..));
     if !instrs.iter().any(reads) {
         return out;
@@ -425,17 +485,19 @@ pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<bool> {
     let mut budget: u64 = 1 << 26;
     let mut mark = vec![u32::MAX; n];
     let mut stack = Vec::new();
+    let mut body = Vec::new();
     for (i, ins) in instrs.iter().enumerate() {
         if ins.op != Opcode::Bra || ins.target as usize > i {
             continue;
         }
         if budget == 0 {
-            out[i] = true;
+            out[i] = Some(Watch::ALL);
             continue;
         }
         let t = ins.target;
-        let mut found = reads(&instrs[t as usize]);
         mark[t as usize] = i as u32;
+        body.clear();
+        body.push(t);
         stack.clear();
         if mark[i] != i as u32 {
             mark[i] = i as u32;
@@ -443,10 +505,7 @@ pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<bool> {
         }
         while let Some(x) = stack.pop() {
             budget = budget.saturating_sub(1);
-            if reads(&instrs[x as usize]) {
-                found = true;
-                break;
-            }
+            body.push(x);
             for &p in &preds[x as usize] {
                 if mark[p as usize] != i as u32 {
                     mark[p as usize] = i as u32;
@@ -454,30 +513,109 @@ pub(super) fn spin_loops(instrs: &[Instr]) -> Vec<bool> {
                 }
             }
         }
-        out[i] = found;
+        if !body.iter().any(|&x| reads(&instrs[x as usize])) {
+            continue;
+        }
+        if budget == 0 {
+            out[i] = Some(Watch::ALL);
+            continue;
+        }
+        out[i] = watched(instrs, &body, &mut budget);
     }
     out
+}
+
+/// The watched state of the loop made of the instructions `body` (see
+/// [`spin_loops`]), or `None` if none of its branches and exits depends on
+/// a value it reads from memory: its trip count is then set by registers
+/// when it starts, so it ends (or not) whatever other lanes do, and never
+/// yields.
+fn watched(instrs: &[Instr], body: &[u32], budget: &mut u64) -> Option<Watch> {
+    let reads = |ins: &Instr| matches!(ins.op, Opcode::Ld(Space::Global | Space::Shared) | Opcode::Atom(..));
+    let mut w = Watch::default();
+    for &x in body {
+        let ins = &instrs[x as usize];
+        if matches!(ins.op, Opcode::Bra | Opcode::Exit) {
+            if let Some((p, _)) = ins.guard {
+                w.add_pred(p);
+            }
+        }
+    }
+    // What the branches and exits depend on.
+    close(instrs, body, &mut w, budget);
+    let mut from_memory = false;
+    for &x in body {
+        let ins = &instrs[x as usize];
+        if reads(ins) {
+            from_memory |= ins.dst_regs().any(|r| w.has_reg(r));
+        }
+    }
+    if !from_memory {
+        return None;
+    }
+    for &x in body {
+        let ins = &instrs[x as usize];
+        if reads(ins) {
+            for r in ins.dst_regs() {
+                w.add_reg(r);
+            }
+        }
+    }
+    close(instrs, body, &mut w, budget);
+    Some(w)
+}
+
+/// Close `w` over the sources of what writes a watched value within the
+/// loop `body` (registers and predicates only grow, so this ends). With
+/// the analysis budget spent, `w` watches everything ([`Watch::ALL`]).
+fn close(instrs: &[Instr], body: &[u32], w: &mut Watch, budget: &mut u64) {
+    loop {
+        let mut grew = false;
+        for &x in body {
+            *budget = budget.saturating_sub(1);
+            let ins = &instrs[x as usize];
+            let writes = ins.dst_regs().any(|r| w.has_reg(r)) || ins.dst_pred().is_some_and(|p| w.has_pred(p));
+            if !writes {
+                continue;
+            }
+            for r in ins.src_regs() {
+                grew |= w.add_reg(r);
+            }
+            for p in ins.src_preds() {
+                grew |= w.add_pred(p);
+            }
+        }
+        if !grew {
+            return;
+        }
+        if *budget == 0 {
+            *w = Watch::ALL;
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::spin_loops;
 
-    /// The backward branches whose loops read memory, by label of the branch
-    /// target.
+    /// The backward branches whose loops may wait for other lanes (a branch
+    /// or exit depends on a value they read from memory), by label of the
+    /// branch target.
     fn spinning(src: &str) -> Vec<String> {
         let k = crate::gpu::assemble(src).unwrap();
         let s = spin_loops(&k.instrs);
         (0..k.instrs.len())
-            .filter(|&i| s[i])
+            .filter(|&i| s[i].is_some())
             .map(|i| k.label_at(k.instrs[i].target).unwrap_or("?").to_string())
             .collect()
     }
 
     #[test]
-    fn loops_that_read_memory_are_found() {
-        // A loop in registers; a loop with a load; an outer loop whose inner
-        // loop reads memory (the outer one reads it too, through the inner).
+    fn loops_whose_exits_depend_on_memory_are_found() {
+        // A loop in registers; a loop whose exit tests a load; an inner loop
+        // with an atomic whose exit counts, and its outer loop: their trip
+        // counts do not depend on memory, so neither may wait for others.
         let src = "
             .kernel k
             ld.param r0, [0]
@@ -501,7 +639,73 @@ mod tests {
             setp.lt.u32 p1, r1, 20
             @p1 bra OUT
         ";
-        assert_eq!(spinning(src), ["B", "IN", "OUT"]);
+        assert_eq!(spinning(src), ["B"]);
+        // When the inner loop's exit tests the atomic's result, it may wait,
+        // and so may the outer loop, through it.
+        let src = src.replace("setp.lt.u32 p0, r3, 4", "setp.lt.u32 p0, r4, 4");
+        assert_eq!(spinning(&src), ["B", "IN", "OUT"]);
+    }
+
+    /// The watched registers and predicates of the first spinning loop.
+    fn watch(src: &str) -> (Vec<u8>, Vec<u8>) {
+        let k = crate::gpu::assemble(src).unwrap();
+        let w = spin_loops(&k.instrs).into_iter().flatten().next().expect("a spinning loop");
+        ((0..=255u8).filter(|&r| w.has_reg(r)).collect(), (0..64u8).filter(|&p| w.has_pred(p)).collect())
+    }
+
+    #[test]
+    fn the_watch_holds_what_can_end_the_loop() {
+        // A spin lock that counts its attempts: the exit depends on the
+        // atomic's result (and its address), not on the count in r7.
+        let spin = "
+            .kernel k
+            ld.param r0, [0]
+            mov r7, 0
+        LOCK:
+            add r7, r7, 1
+            atom.global.cas.b32 r3, [r0], 0, 1
+            setp.ne.u32 p0, r3, 0
+            @p0 bra LOCK
+            st.global.u32 [r0+4], r7
+        ";
+        assert_eq!(watch(spin), (vec![0, 3], vec![0]));
+        // A loop over a changing counter that reads memory: the counter and
+        // its bound decide the exit, not the load, so the trip count is set
+        // when the loop starts and the loop never waits for other lanes.
+        let count = "
+            .kernel k
+            ld.param r0, [0]
+            mov r3, %laneid
+            mov r4, 0
+        L:
+            setp.ge.u32 p0, r4, r3
+            @p0 bra D
+            ld.global.u32 r7, [r0]
+            add r5, r5, r7
+            add r4, r4, 1
+            bra L
+        D:
+            st.global.u32 [r0], r5
+        ";
+        assert!(spinning(count).is_empty());
+        // When the exit also tests a value read from memory (a bounded
+        // poll), the counter, its bound, the load's result and its address
+        // are watched; the sum in r5 is not.
+        let poll = count.replace("add r4, r4, 1", "add r4, r4, 1\n setp.eq.u32 p1, r7, 0\n @p1 bra D");
+        assert_eq!(watch(&poll), (vec![0, 3, 4, 7], vec![0, 1]));
+        // A value that feeds the exit through a chain of instructions and a
+        // guarded write is watched, with the guard.
+        let chain = "
+            .kernel k
+            ld.param r0, [0]
+        L:
+            ld.global.u32 r1, [r0]
+            setp.eq.u32 p1, r9, 0
+            @p1 add r2, r1, r8
+            setp.ne.u32 p0, r2, 0
+            @p0 bra L
+        ";
+        assert_eq!(watch(chain), (vec![0, 1, 2, 8, 9], vec![0, 1]));
     }
 
     #[test]

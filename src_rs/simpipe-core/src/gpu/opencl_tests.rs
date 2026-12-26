@@ -103,7 +103,14 @@ fn opencl_saxpy() {
     g.write_f32s(px, &x);
     g.write_f32s(py, &y);
     let a = 2.5f32;
-    g.launch(&k, [n.div_ceil(128) as u32, 1, 1], [128, 1, 1], &[n as u32, a.to_bits(), px as u32, py as u32]).unwrap();
+    // The translation declares the parameters' kinds, so buffers and
+    // scalars given apart (as `simpipe gpu` and the app give them, buffers
+    // first) bind to `(int n, float a, x, y)`.
+    use super::ParamKind::{Buffer, Scalar};
+    assert_eq!(k.param_kinds, [Scalar, Scalar, Buffer, Buffer]);
+    let params = k.bind_args(&[px as u32, py as u32], &[n as u32, a.to_bits()]).unwrap();
+    assert_eq!(params, [n as u32, a.to_bits(), px as u32, py as u32]);
+    g.launch(&k, [n.div_ceil(128) as u32, 1, 1], [128, 1, 1], &params).unwrap();
     let out = g.read_f32s(py, n);
     let fused = k.disasm().contains("fma.f32");
     for i in 0..n {

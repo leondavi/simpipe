@@ -452,91 +452,94 @@ impl PipelineView {
     /// The toolbar, the filter row and the legend, one below the other;
     /// `lead` adds controls at the start of the toolbar's row.
     pub fn toolbar(&mut self, ui: &mut egui::Ui, n: usize, on_export: &mut bool, lead: &mut dyn FnMut(&mut egui::Ui)) {
-        // Narrow windows (or a large interface scale): the controls wrap
-        // onto a second row instead of running off the edge.
-        let narrow = ui.available_width() < 900.0;
-        let row = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-            if narrow {
-                ui.horizontal_wrapped(|ui| add(ui));
-            } else {
-                ui.horizontal(|ui| add(ui));
-            }
-        };
-        row(ui, &mut |ui: &mut egui::Ui| {
-            lead(ui);
-            // Fixed-width slots: the counts and the step readout change at
-            // every step, and the controls after them must not move.
-            let (text, template) = if self.filter.is_active() {
-                (
-                    format!(
-                        "{} of {} micro-ops match",
-                        widgets::fmt_sep(self.matched as u64),
-                        widgets::fmt_sep(n as u64)
-                    ),
-                    "8,888,888 of 8,888,888 micro-ops match",
-                )
-            } else {
-                (format!("{} micro-ops", widgets::fmt_sep(n as u64)), "8,888,888 micro-ops")
-            };
-            fixed_slot(ui, caption_width(ui, template).max(caption_width(ui, &text)), |ui| {
-                ui.label(theme::caption(&text));
+        // The controls come in groups that wrap as units: on a narrow
+        // window (or a large interface scale) a group moves to the next
+        // row whole, and Export Kanata keeps to the right end of its row.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            widgets::wrap_group(ui, "pipe_status", |ui| {
+                lead(ui);
+                // Fixed-width slots: the counts and the step readout change at
+                // every step, and the controls after them must not move.
+                let (text, template) = if self.filter.is_active() {
+                    (
+                        format!(
+                            "{} of {} micro-ops match",
+                            widgets::fmt_sep(self.matched as u64),
+                            widgets::fmt_sep(n as u64)
+                        ),
+                        "8,888,888 of 8,888,888 micro-ops match",
+                    )
+                } else {
+                    (format!("{} micro-ops", widgets::fmt_sep(n as u64)), "8,888,888 micro-ops")
+                };
+                widgets::fixed_slot(ui, caption_width(ui, template).max(caption_width(ui, &text)), |ui| {
+                    ui.label(theme::caption(&text));
+                });
+                ui.add_space(8.0);
+                let template = step_readout_width(ui, None);
+                match &self.change {
+                    Some(c) => {
+                        self.readout_w = self.readout_w.max(template).max(step_readout_width(ui, Some(c)));
+                        step_readout(ui, c, self.readout_w);
+                    }
+                    None => {
+                        // No step yet (or a new run): reserve the slot.
+                        self.readout_w = template;
+                        ui.allocate_exact_size(vec2(template, 26.0), Sense::hover());
+                    }
+                }
+                ui.add_space(4.0);
             });
-            ui.add_space(8.0);
-            let template = step_readout_width(ui, None);
-            match &self.change {
-                Some(c) => {
-                    self.readout_w = self.readout_w.max(template).max(step_readout_width(ui, Some(c)));
-                    step_readout(ui, c, self.readout_w);
+            widgets::wrap_group(ui, "pipe_view", |ui| {
+                let follow_kind = if self.follow { Kind::Primary } else { Kind::Secondary };
+                if widgets::button(ui, Some(Icon::Play), "Follow", follow_kind)
+                    .on_hover_text("Keep the newest instructions in view")
+                    .clicked()
+                {
+                    self.follow = !self.follow;
                 }
-                None => {
-                    // No step yet (or a new run): reserve the slot.
-                    self.readout_w = template;
-                    ui.allocate_exact_size(vec2(template, 26.0), Sense::hover());
+                if widgets::button(ui, None, "Fit", Kind::Secondary)
+                    .on_hover_text("Zoom so the visible instructions fill the width")
+                    .clicked()
+                {
+                    self.fit_pending = true;
                 }
+                ui.add_space(6.0);
+            });
+            widgets::wrap_group(ui, "pipe_density", |ui| {
+                let sel = match self.density {
+                    Density::Compact => 0,
+                    Density::Default => 1,
+                    Density::Comfortable => 2,
+                };
+                if let Some(i) = widgets::segmented(ui, "density", &["Compact", "Default", "Large"], sel, 28.0) {
+                    self.density = [Density::Compact, Density::Default, Density::Comfortable][i];
+                }
+                ui.add_space(6.0);
+            });
+            widgets::wrap_group(ui, "pipe_zoom", |ui| {
+                ui.label(theme::hint("Zoom"));
+                ui.add(
+                    egui::Slider::new(&mut self.px_per_cycle, 1.0..=48.0)
+                        .logarithmic(true)
+                        .show_value(false)
+                        .trailing_fill(true),
+                )
+                .on_hover_text("Pixels per cycle (Ctrl + wheel over the diagram)");
+                ui.checkbox(&mut self.show_squashed, theme::dim("Squashed"));
+            });
+            // Export Kanata at the right end of its row.
+            let w = widgets::wrap_group_width(ui, "pipe_export");
+            let gap = ui.available_size_before_wrap().x - w - ui.spacing().item_spacing.x;
+            if w > 0.0 && gap > 0.0 {
+                ui.add_space(gap);
             }
-            ui.add_space(4.0);
-            let follow_kind = if self.follow { Kind::Primary } else { Kind::Secondary };
-            if widgets::button(ui, Some(Icon::Play), "Follow", follow_kind)
-                .on_hover_text("Keep the newest instructions in view")
-                .clicked()
-            {
-                self.follow = !self.follow;
-            }
-            if widgets::button(ui, None, "Fit", Kind::Secondary)
-                .on_hover_text("Zoom so the visible instructions fill the width")
-                .clicked()
-            {
-                self.fit_pending = true;
-            }
-            ui.add_space(6.0);
-            let sel = match self.density {
-                Density::Compact => 0,
-                Density::Default => 1,
-                Density::Comfortable => 2,
-            };
-            if let Some(i) = widgets::segmented(ui, "density", &["Compact", "Default", "Large"], sel, 28.0) {
-                self.density = [Density::Compact, Density::Default, Density::Comfortable][i];
-            }
-            ui.add_space(6.0);
-            ui.label(theme::hint("Zoom"));
-            ui.add(
-                egui::Slider::new(&mut self.px_per_cycle, 1.0..=48.0)
-                    .logarithmic(true)
-                    .show_value(false)
-                    .trailing_fill(true),
-            )
-            .on_hover_text("Pixels per cycle (Ctrl + wheel over the diagram)");
-            ui.checkbox(&mut self.show_squashed, theme::dim("Squashed"));
-            let export = |ui: &mut egui::Ui| {
+            let clicked = widgets::wrap_group(ui, "pipe_export", |ui| {
                 widgets::button(ui, Some(Icon::Export), "Export Kanata", Kind::Secondary)
                     .on_hover_text("Save this window as a Kanata log for the Konata viewer")
                     .clicked()
-            };
-            let clicked = if narrow {
-                export(ui)
-            } else {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), export).inner
-            };
+            });
             if clicked {
                 *on_export = true;
             }
@@ -544,25 +547,41 @@ impl PipelineView {
         ui.add_space(6.0);
         self.filter_bar(ui);
         ui.add_space(4.0);
+        // Each key stays with its swatch when the legend wraps; wrapped
+        // rows sit close, as one block.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().interact_size.y = 18.0;
             for i in 0..6 {
-                legend_chip(ui, i);
+                widgets::wrap_group(ui, ("pipe_key", i), |ui| legend_chip(ui, i));
             }
             ui.add_space(6.0);
-            legend_custom(ui, "Long-latency load", theme::STAGE_LONG, true, "Execute took 20+ cycles (cache miss).");
-            legend_custom(ui, "Squashed", theme::ERROR, false, "Squashed by a memory-order violation and re-fetched.");
-            let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-            ui.painter().add(Shape::convex_polygon(
-                vec![
-                    pos2(r.left() + 1.0, r.top() + 2.0),
-                    pos2(r.right() - 1.0, r.center().y),
-                    pos2(r.left() + 1.0, r.bottom() - 2.0),
-                ],
-                theme::ERROR,
-                Stroke::NONE,
-            ));
-            resp.on_hover_text("Mispredicted branch: fetch was blocked until it resolved (dashed line).");
-            ui.label(RichText::new("Mispredicted branch").size(12.0).color(theme::TEXT_2));
+            widgets::wrap_group(ui, "pipe_key_long", |ui| {
+                legend_custom(ui, "Long-latency load", theme::STAGE_LONG, true, "Execute took 20+ cycles (cache miss).")
+            });
+            widgets::wrap_group(ui, "pipe_key_squashed", |ui| {
+                legend_custom(
+                    ui,
+                    "Squashed",
+                    theme::ERROR,
+                    false,
+                    "Squashed by a memory-order violation and re-fetched.",
+                )
+            });
+            widgets::wrap_group(ui, "pipe_key_mispredict", |ui| {
+                let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                ui.painter().add(Shape::convex_polygon(
+                    vec![
+                        pos2(r.left() + 1.0, r.top() + 2.0),
+                        pos2(r.right() - 1.0, r.center().y),
+                        pos2(r.left() + 1.0, r.bottom() - 2.0),
+                    ],
+                    theme::ERROR,
+                    Stroke::NONE,
+                ));
+                resp.on_hover_text("Mispredicted branch: fetch was blocked until it resolved (dashed line).");
+                ui.label(RichText::new("Mispredicted branch").size(12.0).color(theme::TEXT_2));
+            });
         });
     }
 
@@ -570,16 +589,17 @@ impl PipelineView {
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_3);
             let id = egui::Id::unique("pipeline_filter_text");
-            let resp = ui
-                .add(
+            let resp = widgets::wrap_group(ui, "pipe_filter_text", |ui| {
+                widgets::icon(ui, Icon::Search, 16.0, theme::TEXT_3);
+                ui.add(
                     egui::TextEdit::singleline(&mut self.filter.text)
                         .id(id)
                         .hint_text("Filter, e.g.  ld  a0  0x1006  main")
                         .desired_width(260.0),
                 )
-                .on_hover_text(FILTER_HELP);
+                .on_hover_text(FILTER_HELP)
+            });
             let focus = ui.input_mut(|i| {
                 i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))
             });
@@ -1155,15 +1175,6 @@ fn caption_width(ui: &egui::Ui, text: &str) -> f32 {
         .x
 }
 
-/// Lays `add` out left to right in a slot exactly `w` wide.
-fn fixed_slot(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
-    let h = ui.spacing().interact_size.y;
-    ui.allocate_ui_with_layout(vec2(w, h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.set_min_size(vec2(w, h));
-        add(ui);
-    });
-}
-
 /// The step readout's parts: "Cycle", the two cycles and the retired note.
 fn step_readout_texts(c: Option<&StepChange>) -> (String, String, String) {
     match c {
@@ -1347,7 +1358,7 @@ mod tests {
         // The micro-op count and the step readout sit in fixed slots so the
         // controls after them do not move as the numbers change.
         let ctx = egui::Context::default();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let slot = step_readout_width(ui, None);
             for (from, to, committed) in
                 [(0, 1, 0), (1_346, 1_347, 0), (9_999, 10_000, 1), (8_888_887, 9_999_999, 8_888), (5, 100_005, 1_234)]
@@ -1366,6 +1377,7 @@ mod tests {
             let w = caption_width(ui, "9,999,999 of 9,999,999 micro-ops match");
             assert!(w <= matched + 0.5, "{w} > {matched}");
         });
+        out.textures_delta.clear();
     }
 
     #[test]

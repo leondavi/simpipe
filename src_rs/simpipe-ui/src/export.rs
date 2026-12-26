@@ -26,6 +26,10 @@ pub enum ExportKind {
 
 type Slot = Arc<Mutex<Option<Arc<ColorImage>>>>;
 
+/// Frames a requested capture may take before the export gives up (the
+/// renderer answers within a frame or two).
+const CAPTURE_FRAMES: u16 = 120;
+
 /// A PNG export in progress.
 struct Job {
     path: PathBuf,
@@ -34,6 +38,8 @@ struct Job {
     /// Frames to wait before the capture, so menus have closed.
     wait: u8,
     requested: bool,
+    /// Frames since the capture was requested.
+    waited: u16,
 }
 
 /// PNG captures and the screen rectangles of exportable plots.
@@ -56,7 +62,9 @@ impl Exporter {
     }
 
     fn start(&mut self, path: PathBuf, plot: Option<String>) {
-        self.job = Some(Job { path, plot, wait: 2, requested: false });
+        // A capture of an abandoned export must not be saved under this name.
+        self.slot.lock().unwrap().take();
+        self.job = Some(Job { path, plot, wait: 2, requested: false, waited: 0 });
     }
 
     /// Drive a capture; returns the outcome when one finishes.
@@ -77,8 +85,19 @@ impl Exporter {
             }
             return None;
         }
-        let img = self.slot.lock().unwrap().take()?;
+        let img = self.slot.lock().unwrap().take();
+        let Some(img) = img else {
+            job.waited += 1;
+            if job.waited > CAPTURE_FRAMES {
+                self.job = None;
+                return Some(Err("the window could not be captured (the renderer sent no image)".into()));
+            }
+            return None;
+        };
         let job = self.job.take()?;
+        if img.width() == 0 || img.height() == 0 {
+            return Some(Err("the window capture was empty".into()));
+        }
         let out = match &job.plot {
             None => (*img).clone(),
             Some(id) => {
@@ -109,6 +128,18 @@ pub fn crop(img: &ColorImage, rect: Rect, pixels_per_point: f32) -> Option<Color
         pixels.extend_from_slice(&src[y * w + x0..y * w + x1]);
     }
     Some(ColorImage::new([x1 - x0, y1 - y0], pixels))
+}
+
+/// `p` with `.<ext>` added when it has another extension or none.
+pub fn with_extension(p: &Path, ext: &str) -> PathBuf {
+    if simpipe_core::hostpath::has_extension(p, ext) {
+        p.to_path_buf()
+    } else {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(".");
+        s.push(ext);
+        PathBuf::from(s)
+    }
 }
 
 pub fn save_png(path: &Path, img: &ColorImage) -> Result<(), String> {
@@ -185,7 +216,10 @@ impl App {
     /// Drive PNG captures; call once per frame.
     pub(crate) fn export_frame(&mut self, ctx: &egui::Context) {
         match self.export.poll(ctx) {
-            Some(Ok(p)) => self.log(Level::Info, format!("image saved to {}", p.display())),
+            Some(Ok(p)) => {
+                self.log(Level::Info, format!("image saved to {}", p.display()));
+                self.toast(Level::Info, format!("Image saved: {}", crate::session::file_label(&p)));
+            }
             Some(Err(e)) => self.log(Level::Error, format!("image not saved: {e}")),
             None => {}
         }
@@ -196,22 +230,23 @@ impl App {
         let stem = file_stem(&[&self.program_name, &chart.title]);
         match kind {
             ExportKind::Png => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = crate::dialogs::FileDialog::new()
                     .set_title("Save the plot as a PNG image")
                     .add_filter("PNG image", &["png"])
                     .set_file_name(format!("{stem}.png"))
                     .save_file()
                 {
-                    self.export.start(p, Some(id.to_string()));
+                    self.export.start(with_extension(&p, "png"), Some(id.to_string()));
                 }
             }
             ExportKind::Svg => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(p) = crate::dialogs::FileDialog::new()
                     .set_title("Save the plot as an SVG figure")
                     .add_filter("SVG figure", &["svg"])
                     .set_file_name(format!("{stem}.svg"))
                     .save_file()
                 {
+                    let p = with_extension(&p, "svg");
                     let text = svg::render(&chart, SVG_SIZE.0, SVG_SIZE.1);
                     match std::fs::write(&p, text) {
                         Ok(_) => self.log(Level::Info, format!("figure saved to {}", p.display())),
@@ -226,14 +261,20 @@ impl App {
     pub(crate) fn export_view_png(&mut self) {
         let tab = format!("{:?}", self.tab);
         let stem = file_stem(&["simpipe", &tab]);
-        if let Some(p) = rfd::FileDialog::new()
+        if let Some(p) = crate::dialogs::FileDialog::new()
             .set_title("Save the window as a PNG image")
             .add_filter("PNG image", &["png"])
             .set_file_name(format!("{stem}.png"))
             .save_file()
         {
-            self.export.start(p, None);
+            self.start_window_png(&p);
         }
+    }
+
+    /// Capture the window into the PNG file `p` (`.png` added when missing);
+    /// the image is saved a few frames later, when the renderer answers.
+    pub(crate) fn start_window_png(&mut self, p: &Path) {
+        self.export.start(with_extension(p, "png"), None);
     }
 
     /// The statistics JSON of the current run (CPU) or launch (GPU), as the
@@ -258,8 +299,8 @@ impl App {
             self.toast(Level::Info, format!("Nothing to export yet: {what} first."));
             return;
         };
-        let partial = self.mode == Mode::Cpu && self.snap.as_ref().is_some_and(|s| !s.done);
-        let Some(p) = rfd::FileDialog::new()
+        let partial = self.stats_partial();
+        let Some(p) = crate::dialogs::FileDialog::new()
             .set_title(if partial { "Export statistics so far (JSON)" } else { "Export statistics (JSON)" })
             .add_filter("JSON", &["json"])
             .set_file_name(format!("{stem}.json"))
@@ -267,6 +308,19 @@ impl App {
         else {
             return;
         };
+        self.write_stats_json(&p, &text);
+    }
+
+    /// Whether the CPU run is still going (its statistics are partial).
+    fn stats_partial(&self) -> bool {
+        self.mode == Mode::Cpu && self.snap.as_ref().is_some_and(|s| !s.done)
+    }
+
+    /// Write statistics `text` to `p` (`.json` added when missing); the path
+    /// written.
+    pub(crate) fn write_stats_json(&mut self, p: &Path, text: &str) -> Option<PathBuf> {
+        let p = with_extension(p, "json");
+        let partial = self.stats_partial();
         match std::fs::write(&p, text) {
             Ok(_) => {
                 if self.mode == Mode::Cpu {
@@ -274,9 +328,14 @@ impl App {
                 }
                 let note = if partial { " (the run is not finished: statistics so far)" } else { "" };
                 self.log(Level::Info, format!("statistics saved to {}{note}", p.display()));
-                self.toast(Level::Info, format!("Statistics saved to {}", p.display()));
+                let so_far = if partial { " (so far)" } else { "" };
+                self.toast(Level::Info, format!("Statistics{so_far} saved: {}", crate::session::file_label(&p)));
+                Some(p)
             }
-            Err(e) => self.log(Level::Error, format!("{}: {e}", p.display())),
+            Err(e) => {
+                self.log(Level::Error, format!("statistics not saved: {}: {e}", p.display()));
+                None
+            }
         }
     }
 

@@ -13,7 +13,7 @@ simpipe run hetero_demo --gpu-preset edu-small
 `hetero_demo` is a bundled RISC-V program ([`examples/hetero/hetero_demo.c`](https://github.com/leondavi/simpipe/blob/master/examples/hetero/hetero_demo.c)). It runs the bundled `vector_add` and `reduce_shared` kernels plus a kernel embedded in the program as a string, and checks every result on the CPU:
 
 ```output
-vector_add: 2048 elements, ok (waited 7764 cycles)
+vector_add: 2048 elements, ok (waited 10234 cycles)
 reduce_shared: sum 16772773, expected 16772773, ok
 stream_sum: 512 threads, ok
 all results correct
@@ -81,7 +81,7 @@ simpipe run prog --gpu-preset edu-small
 
 The CPU cores and the GPU run in lockstep on one clock: every cycle, simpipe first advances the GPU to that cycle and then the cores. The GPU therefore runs at the CPU's frequency (`freq_ghz`). While the GPU is idle, or only copies are in flight, cycles in which nothing happens are skipped as usual. Runs are deterministic: the same program and configuration give the same cycles on any host.
 
-Waiting is polling. `simpipe_gpu_sync` calls the query until it succeeds, so a waiting core keeps executing instructions, the way a driver spins on a completion flag, and the CPU statistics include those cycles. The `waited 7764 cycles` in the demo's first line is exactly that time.
+Waiting is polling. `simpipe_gpu_sync` calls the query until it succeeds, so a waiting core keeps executing instructions, the way a driver spins on a completion flag, and the CPU statistics include those cycles. The `waited 10234 cycles` in the demo's first line is exactly that time.
 
 ## One DRAM
 
@@ -94,13 +94,13 @@ simpipe run hetero_demo --gpu-preset edu-small -- contend
 It times a memory-bound CPU loop (one load per 64-byte line of a 4 MiB array), first alone and then while a GPU kernel streams through 4 MiB of device memory eight times:
 
 ```output
-cpu loop alone: 229409 cycles
-cpu loop with gpu: 234182 cycles
+cpu loop alone: 228429 cycles
+cpu loop with gpu: 236973 cycles
 gpu still running after the loop: yes
 gpu result ok, checksum 51538821120
 ```
 
-The loop runs about 2% slower the second time, because the GPU's traffic now takes turns with it at the shared DRAM; the third line confirms that the two really overlapped. This mode simulates almost 14 million cycles, so give it several seconds.
+The loop runs about 4% slower the second time, because the GPU's traffic now takes turns with it at the shared DRAM; the third line confirms that the two really overlapped. This mode simulates almost 14 million cycles, so give it several seconds.
 
 ## Statistics of the GPU kernels
 

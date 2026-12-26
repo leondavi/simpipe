@@ -6,9 +6,10 @@
 //! sweeps parallelize across threads.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
@@ -19,6 +20,9 @@ use simpipe_core::meta::file_name;
 use simpipe_core::sim::{Program, RunIo, Simulation};
 use simpipe_core::SimError;
 
+mod arch;
+mod figure;
+mod hw;
 mod legacy;
 mod stepped;
 
@@ -86,9 +90,23 @@ fn poisoned() -> PyErr {
 }
 
 /// Lock `m`. Call it with the GIL released (inside `Python::detach`), so a
-/// thread waiting for the lock never blocks the interpreter.
+/// thread waiting for the lock never blocks the interpreter. A Python
+/// component that calls back into the simulator from inside its own call
+/// gets an error instead of a deadlock (the thread already holds the lock);
+/// another thread waits as usual.
 fn lock<T>(m: &Mutex<T>) -> PyResult<MutexGuard<'_, T>> {
+    if let Some(name) = hw::in_call() {
+        return Err(hw::reentry_error(name));
+    }
     m.lock().map_err(|_| poisoned())
+}
+
+/// The core's view of a `simpipe.hw` provider (None: no Python units).
+/// `sg_size` is the SG size of the GPU its units run on.
+fn units(hw: Option<Bound<'_, PyAny>>, sg_size: u32) -> simpipe_core::ext::Units {
+    simpipe_core::ext::Units(
+        hw.map(|o| Arc::new(hw::PyUnitProvider::new(o.unbind(), sg_size)) as Arc<dyn simpipe_core::ext::UnitProvider>),
+    )
 }
 
 fn parse_cfg(json: &str) -> PyResult<SimConfig> {
@@ -141,6 +159,9 @@ fn guest_argv(args: Option<Vec<String>>, path: Option<&str>) -> Vec<String> {
 #[pyclass(module = "simpipe._core", name = "Simulation")]
 struct Simulation_ {
     inner: Mutex<Simulation>,
+    /// Set by `interrupt()` (from any thread, without the lock); `run()`
+    /// checks it between steps.
+    interrupt: AtomicBool,
 }
 
 #[pymethods]
@@ -148,7 +169,7 @@ impl Simulation_ {
     /// Build a simulation from a complete or partial configuration (JSON)
     /// and exactly one program source (or a legacy trace path).
     #[new]
-    #[pyo3(signature = (config_json, path=None, asm=None, elf=None, x86_code=None, csv=None, args=None, trace_path=None, trace_max=0, stdin=None, env=None, files=None, checkpoint=None))]
+    #[pyo3(signature = (config_json, path=None, asm=None, elf=None, x86_code=None, csv=None, args=None, trace_path=None, trace_max=0, stdin=None, env=None, files=None, checkpoint=None, hw=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -165,14 +186,18 @@ impl Simulation_ {
         env: Option<Vec<String>>,
         files: Option<BTreeMap<String, Vec<u8>>>,
         checkpoint: Option<&[u8]>,
+        hw: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let cfg = parse_cfg(config_json)?;
+        // The SG size of a heterogeneous GPU (for `"sg"` port dimensions).
+        let sg = cfg.gpu.gpu_config().ok().flatten().map_or(32, |g| g.warp_size);
+        let units = units(hw, sg);
         let sim = if let Some(data) = checkpoint {
             if path.is_some() || asm.is_some() || elf.is_some() || x86_code.is_some() || csv.is_some() {
                 return Err(PyValueError::new_err("give either a program or checkpoint=, not both"));
             }
             let prog = Program::Checkpoint(simpipe_core::checkpoint::Checkpoint::from_bytes(data).map_err(err)?);
-            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files: Vec::new() };
+            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files: Vec::new(), units };
             if files.is_some_and(|f| !f.is_empty()) {
                 return Err(PyValueError::new_err("a checkpoint carries its own files"));
             }
@@ -184,7 +209,7 @@ impl Simulation_ {
             let prog = make_program(path, asm, elf, x86_code, csv)?;
             let argv = guest_argv(args, path);
             let files = files.unwrap_or_default().into_iter().collect();
-            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files, units };
             let mut sim =
                 py.detach(move || Simulation::new_io(cfg, std::slice::from_ref(&prog), &argv, &io)).map_err(err)?;
             if let (Some(p), Some(m)) = (path, sim.meta.programs.first_mut()) {
@@ -192,7 +217,7 @@ impl Simulation_ {
             }
             sim
         };
-        Ok(Simulation_ { inner: Mutex::new(sim) })
+        Ok(Simulation_ { inner: Mutex::new(sim), interrupt: AtomicBool::new(false) })
     }
 
     /// Advance at most `cycles` cycles; returns True while not finished.
@@ -208,10 +233,21 @@ impl Simulation_ {
             // The steps of `Simulation::run`, with a check for signals
             // between them (which takes the GIL briefly).
             while s.run_step().map_err(err)? {
+                if self.interrupt.swap(false, Ordering::Relaxed) {
+                    return Err(PyKeyboardInterrupt::new_err("the run was interrupted"));
+                }
                 Python::attach(|py| py.check_signals())?;
             }
             Ok(s.stats().to_json())
         })?
+    }
+
+    /// Make the `run()` in progress (or the next one) stop with
+    /// `KeyboardInterrupt`, as Ctrl-C does; callable from any thread (Ctrl-C
+    /// itself reaches only the main thread's runs). The simulation stays
+    /// where it stopped.
+    fn interrupt(&self) {
+        self.interrupt.store(true, Ordering::Relaxed);
     }
 
     /// SMARTS-style sampled run (uses `sim.sampling`); returns JSON.
@@ -432,6 +468,18 @@ fn files_dict<'py>(py: Python<'py>, files: &[(String, Vec<u8>)]) -> PyResult<Bou
     Ok(d)
 }
 
+/// Instructions a functional run executes between two checks for Ctrl-C.
+const FUNCTIONAL_CHUNK: u64 = 50_000_000;
+
+/// A Python error (an interrupt) or a simulator error, inside `detach`.
+struct Interrupted(PyErr);
+
+impl From<SimError> for Interrupted {
+    fn from(e: SimError) -> Self {
+        Interrupted(err(e))
+    }
+}
+
 /// Run a program functionally (no timing). Returns (instructions, exit_code, output).
 /// With `out_dir`, the files the program created or changed are written there.
 #[pyfunction(name = "run_functional")]
@@ -455,18 +503,34 @@ fn run_functional_(
     let (n, code, out, written) = py
         .detach(move || {
             let files = files.unwrap_or_default().into_iter().collect();
-            let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+            let io = RunIo {
+                env: env.unwrap_or_default(),
+                stdin: stdin.unwrap_or_default(),
+                files,
+                units: Default::default(),
+            };
             let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;
-            let n = run_functional(fe.as_mut(), max_insts)?;
+            // In chunks, with a check for Ctrl-C between them (the GIL is
+            // taken briefly); the result does not depend on the chunking.
+            let mut n = 0u64;
+            while n < max_insts {
+                let want = (max_insts - n).min(FUNCTIONAL_CHUNK);
+                let done = run_functional(fe.as_mut(), want)?;
+                n += done;
+                if done < want || fe.exit_code().is_some() {
+                    break;
+                }
+                Python::attach(|py| py.check_signals()).map_err(Interrupted)?;
+            }
             let written = match out_dir {
                 Some(dir) => {
                     Some(simpipe_core::guestfs::write_tree_report(std::path::Path::new(&dir), &fe.written_files())?)
                 }
                 None => None,
             };
-            Ok::<_, SimError>((n, fe.exit_code(), String::from_utf8_lossy(fe.output()).into_owned(), written))
+            Ok::<_, Interrupted>((n, fe.exit_code(), String::from_utf8_lossy(fe.output()).into_owned(), written))
         })
-        .map_err(err)?;
+        .map_err(|e| e.0)?;
     if let Some(w) = &written {
         warn_renamed(py, w)?;
     }
@@ -498,7 +562,7 @@ fn checkpoint<'py>(
     let argv = guest_argv(args, path);
     let at = at.iter().map(|a| CkptAt::parse(a)).collect::<Result<Vec<_>, _>>().map_err(err)?;
     let files = files.unwrap_or_default().into_iter().collect();
-    let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+    let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files, units: Default::default() };
     let data = py
         .detach(move || {
             let (mut fe, syms) = prog.frontend_io(&argv, &io, false)?;
@@ -534,7 +598,8 @@ fn bbv(
     let argv = guest_argv(args, path);
     py.detach(move || {
         let files = files.unwrap_or_default().into_iter().collect();
-        let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+        let io =
+            RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files, units: Default::default() };
         let (mut fe, _) = prog.frontend_io(&argv, &io, false)?;
         let mut out = Vec::new();
         let s = simpipe_core::bbv::run_bbv(fe.as_mut(), interval, max_insts, &mut out)?;
@@ -572,7 +637,7 @@ fn checkpoint_simpoints(
     let argv = guest_argv(args, path);
     let plan = SimpointPlan::new(&parse_simpoints(simpoints, weights).map_err(err)?, interval, warmup).map_err(err)?;
     let files = files.unwrap_or_default().into_iter().collect();
-    let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files };
+    let io = RunIo { env: env.unwrap_or_default(), stdin: stdin.unwrap_or_default(), files, units: Default::default() };
     py.detach(move || {
         let (mut fe, syms) = prog.frontend_io(&argv, &io, false)?;
         simpipe_core::checkpoint::set_machine(fe.as_mut(), vlen, line_bytes)?;
@@ -638,6 +703,13 @@ fn apply_dram_preset(dram_json: &str, name: &str, core_ghz: f64) -> PyResult<Str
         serde_json::from_str(dram_json).map_err(|e| PyValueError::new_err(format!("dram: {e}")))?;
     d.apply_preset(name, core_ghz).map_err(PyValueError::new_err)?;
     Ok(serde_json::to_string(&d).unwrap())
+}
+
+/// The default configuration (JSON) of prefetcher `kind`, or None for a
+/// kind that is not registered.
+#[pyfunction]
+fn prefetcher_default(kind: &str) -> Option<String> {
+    simpipe_core::mem::prefetch::default_of(kind).map(|p| serde_json::to_string(&p).expect("a prefetcher serializes"))
 }
 
 /// The complete configuration of a CPU preset (JSON).
@@ -735,6 +807,20 @@ impl Kernel_ {
     fn regs_used(&self) -> u32 {
         self.k.regs_used
     }
+    /// The kind of every parameter (`"buffer"` or `"scalar"`) when the
+    /// kernel declares them (`.params`; OpenCL and SPIR-V kernels), else
+    /// empty.
+    #[getter]
+    fn param_kinds(&self) -> Vec<&'static str> {
+        self.k
+            .param_kinds
+            .iter()
+            .map(|k| match k {
+                gpu::ParamKind::Buffer => "buffer",
+                gpu::ParamKind::Scalar => "scalar",
+            })
+            .collect()
+    }
     /// Local memory per WG in bytes.
     #[getter]
     fn shared_bytes(&self) -> u64 {
@@ -781,10 +867,12 @@ impl Gpu_ {
 impl Gpu_ {
     /// A device with the given complete GPU configuration (JSON).
     #[new]
-    fn new(config_json: &str) -> PyResult<Self> {
+    #[pyo3(signature = (config_json, hw=None))]
+    fn new(config_json: &str, hw: Option<Bound<'_, PyAny>>) -> PyResult<Self> {
         let cfg: gpu::GpuConfig =
             serde_json::from_str(config_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(Gpu_ { g: Arc::new(Mutex::new(Some(gpu::Gpu::new(cfg).map_err(err)?))) })
+        let units = units(hw, cfg.warp_size);
+        Ok(Gpu_ { g: Arc::new(Mutex::new(Some(gpu::Gpu::with_units(cfg, units).map_err(err)?))) })
     }
     /// Allocate `bytes` of global memory; returns the device address.
     fn alloc(&self, py: Python<'_>, bytes: u64) -> PyResult<u64> {
@@ -1087,6 +1175,31 @@ impl Drop for GpuLaunch_ {
     }
 }
 
+/// Merge a partial GPU configuration (JSON, optionally naming a `preset`)
+/// over its preset; the complete configuration as JSON.
+#[pyfunction]
+fn gpu_normalize_config(json: &str) -> PyResult<String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let cfg = gpu::GpuConfig::from_partial_over(v, "edu-small").map_err(err)?;
+    cfg.validate().map_err(err)?;
+    Ok(serde_json::to_string(&cfg).expect("a GPU configuration serializes"))
+}
+
+/// The Python units `(name, impl, path)` of a configuration (JSON; a GPU
+/// configuration when `gpu`): every `python:` unit wherever the
+/// configuration declares it, by the engine's one scan (a CPU
+/// configuration's `custom.units` and its heterogeneous GPU's `gpu.set`).
+#[pyfunction]
+#[pyo3(signature = (json, gpu=false))]
+fn python_units(json: &str, gpu: bool) -> PyResult<Vec<(String, String, String)>> {
+    if gpu {
+        let v: serde_json::Value = serde_json::from_str(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let cfg = gpu::GpuConfig::from_partial_over(v, "edu-small").map_err(err)?;
+        return Ok(simpipe_core::ext::python_gpu_units(&cfg));
+    }
+    simpipe_core::ext::python_units(&parse_cfg(json)?).map_err(err)
+}
+
 /// Whether a SPIR-V capable clang for OpenCL C was found.
 #[pyfunction]
 fn opencl_available() -> bool {
@@ -1116,6 +1229,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(dram_presets, m)?)?;
     m.add_function(wrap_pyfunction!(apply_dram_preset, m)?)?;
+    m.add_function(wrap_pyfunction!(prefetcher_default, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_config, m)?)?;
     m.add_function(wrap_pyfunction!(config_to_toml, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_config_to_toml, m)?)?;
@@ -1123,6 +1237,11 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gpu_preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(opencl_available, m)?)?;
+    m.add_function(wrap_pyfunction!(gpu_normalize_config, m)?)?;
+    m.add_function(wrap_pyfunction!(python_units, m)?)?;
     legacy::register(m)?;
+    hw::register(m)?;
+    arch::register(m)?;
+    figure::register(m)?;
     Ok(())
 }

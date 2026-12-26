@@ -98,6 +98,20 @@ impl Tab {
     }
 }
 
+/// A start of a simulation. Every one goes through [`App::start`], which
+/// checks the Python trust gate first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start {
+    /// Run the loaded CPU program (Run, Space, a menu pick, the wizard).
+    Run,
+    /// Run the loaded CPU program sampled (the estimate comes at the end).
+    Sampled,
+    /// Step the loaded CPU program by `n` cycles or instructions.
+    Step { n: u64, insts: bool },
+    /// Start a GPU launch, running or paused at cycle 0.
+    GpuLaunch { run: bool },
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Info,
@@ -159,6 +173,19 @@ pub struct App {
     pub(crate) program_name: String,
     /// The latest snapshot, shared so that views copy it cheaply.
     pub(crate) snap: Option<Arc<Snapshot>>,
+    /// The configuration sent with the last load (or applied), which the
+    /// snapshots come from, and its generation (bumped at every send).
+    pub(crate) cpu_run_cfg: Option<Value>,
+    pub(crate) cpu_run_gen: u64,
+    /// Bumped at every load, reset or applied configuration (the
+    /// Architecture tab starts its history again).
+    pub(crate) cpu_epoch: u64,
+    /// The worker generation of the current program and run (see
+    /// [`worker::Cmd::Generation`]): snapshots, load notices and errors of
+    /// an earlier one are dropped.
+    pub(crate) cpu_gen: u64,
+    /// The run epoch `snap` arrived in.
+    pub(crate) snap_epoch: u64,
     /// The program's output (the most recent part of it).
     pub(crate) console: Console,
     /// The hardware thread of the Registers and Code tabs: (core, thread).
@@ -202,6 +229,13 @@ pub struct App {
     pub(crate) gpu_busy: bool,
     /// The live launch is advancing (false while paused).
     pub(crate) gpu_running: bool,
+    /// The live launch has been run or stepped at least once. A launch
+    /// prepared by a restart stays at cycle 0 until then, and the transport
+    /// offers "Launch" rather than "Resume".
+    pub(crate) gpu_started: bool,
+    /// The kernel source `kernel` was assembled from; a launch assembles
+    /// again when the editor's source differs.
+    pub(crate) gpu_assembled_src: String,
     /// Cycles simulated per step of a GPU launch.
     pub(crate) gpu_chunk: u64,
     pub(crate) gpu_speed: worker::GpuSpeed,
@@ -212,6 +246,8 @@ pub struct App {
     pub(crate) buffer_show: usize,
     /// Bumped at every GPU launch (the Architecture tab resets its history).
     pub(crate) gpu_epoch: u64,
+    /// The launch `gpu_result` belongs to.
+    pub(crate) gpu_result_epoch: u64,
     pub(crate) arch: crate::arch::ArchView,
     /// The GPU Cores tab.
     pub(crate) gpu_cores: crate::gpu_cores::CoresView,
@@ -234,6 +270,29 @@ pub struct App {
     /// The configuration panel: shown or hidden by the user, or (`None`)
     /// shown when the window has room for it ([`SIDE_AUTO_W`]).
     pub(crate) side_user: Option<bool>,
+    /// Settings > Python components and its sheet.
+    pub(crate) py: crate::pymode_ui::PyUi,
+    /// The architecture file the CPU machine came from (the trust rule of
+    /// Python components).
+    pub(crate) arch_file: Option<std::path::PathBuf>,
+    /// The machine picker's list of architectures.
+    pub(crate) picker: crate::machine_picker::PickerCache,
+    /// Screenshot mode: open the machine picker.
+    pub(crate) picker_open_shot: bool,
+    /// Where "Your programs" are saved (`<simpipe home>/programs`).
+    pub(crate) programs_dir: std::path::PathBuf,
+    pub(crate) prog_ui: crate::programs::ProgramsUi,
+    /// The SHA-256 of a large saved program's file, being computed.
+    pub(crate) prog_hash: Option<crate::programs::HashJob>,
+    /// Screenshot mode: open the PROGRAM menu with this entry's description shown.
+    pub(crate) program_menu_shot: Option<String>,
+    /// The start the Python trust gate held back (the trust sheet's Run
+    /// carries it out).
+    pub(crate) pending_start: Option<Start>,
+    /// A catalog entry's machine overrides: the machine before them and
+    /// with them. They belong to that entry only: the next program picked
+    /// gets the machine back, unless it was edited meanwhile.
+    pub(crate) entry_overrides: Option<(Value, Value)>,
 }
 
 /// Below this content width (points) the configuration panel starts hidden,
@@ -267,6 +326,9 @@ impl App {
     /// The app on an egui context, with the saved session in `storage`.
     pub(crate) fn with_context(egui_ctx: &egui::Context, storage: Option<&dyn eframe::Storage>) -> Self {
         theme::apply(egui_ctx);
+        // Python-mode children (only ever started after the user opts in)
+        // must not open console windows on Windows.
+        simpipe_core::pymode::set_no_console_window(true);
         let ctx = egui_ctx.clone();
         let worker = worker::spawn(move || ctx.request_repaint());
         let preset = "ooo-medium".to_string();
@@ -288,6 +350,11 @@ impl App {
             source: None,
             program_name: String::new(),
             snap: None,
+            cpu_run_cfg: None,
+            cpu_run_gen: 0,
+            cpu_epoch: 0,
+            cpu_gen: 0,
+            snap_epoch: 0,
             console: Console::default(),
             ctx_sel: (0, 0),
             prev_regs: HashMap::new(),
@@ -328,6 +395,8 @@ impl App {
             gpu_result: None,
             gpu_busy: false,
             gpu_running: false,
+            gpu_started: false,
+            gpu_assembled_src: String::new(),
             gpu_chunk: 1_000,
             gpu_speed: worker::GpuSpeed::Max,
             gpu_launch_cfg: None,
@@ -335,6 +404,7 @@ impl App {
             gpu_launch_from_kernel: false,
             buffer_show: 64,
             gpu_epoch: 0,
+            gpu_result_epoch: 0,
             arch: crate::arch::ArchView::from_env(),
             gpu_cores: Default::default(),
             buffer_hex: false,
@@ -349,8 +419,19 @@ impl App {
             session: Default::default(),
             cores: Default::default(),
             side_user: None,
+            py: Default::default(),
+            arch_file: None,
+            picker: Default::default(),
+            picker_open_shot: false,
+            programs_dir: crate::programs::store_dir(),
+            prog_ui: Default::default(),
+            prog_hash: None,
+            program_menu_shot: None,
+            pending_start: None,
+            entry_overrides: None,
         };
         app.restore_session(storage, egui_ctx);
+        app.refresh_programs();
         let n = app.catalog.len();
         app.log(Level::Info, format!("simpipe {}: {n} examples available", simpipe_core::VERSION));
         app
@@ -419,8 +500,12 @@ impl App {
     }
 
     fn load_source(&mut self, source: Source) {
+        // Another program: a catalog entry's overrides do not carry over.
+        self.drop_entry_overrides();
         match self.cpu_cfg() {
             Ok(cfg) => {
+                // The worker stops whatever ran before (see `Cmd::Load`).
+                self.running = false;
                 self.program_name = source.name();
                 self.source = Some(source.clone());
                 self.snap = None;
@@ -429,6 +514,8 @@ impl App {
                 self.last_error = None;
                 self.clear_run_view();
                 self.send(Cmd::SetCodeFocus(None));
+                self.note_run_cfg(&cfg);
+                self.next_cpu_gen();
                 self.send(Cmd::Load { source, cfg: Box::new(cfg) });
                 self.cfg_dirty = false;
                 self.mode = Mode::Cpu;
@@ -444,12 +531,17 @@ impl App {
         let d = &DEMOS[i];
         match d.kind {
             DemoKind::RiscvAsm => {
-                let src =
-                    Source::Program { prog: Program::RiscvAsm(d.source.into()), name: d.name.into(), args: vec![] };
+                let src = Source::Program {
+                    prog: Program::RiscvAsm(d.source.into()),
+                    name: d.name.into(),
+                    args: vec![],
+                    io: Default::default(),
+                };
                 self.load_source(src);
                 self.log(Level::Info, format!("demo: {}: {}", d.name, d.about));
             }
             DemoKind::Simt => {
+                self.end_gpu_launch();
                 self.kernel_src = d.source.into();
                 self.kernel_name = format!("{} (built-in)", d.name);
                 self.assemble();
@@ -459,11 +551,49 @@ impl App {
         }
     }
 
-    /// Load a catalog entry and start it at its demo speed.
+    /// Load a catalog entry (with its arguments, machine overrides or GPU
+    /// launch) and start it at its demo speed.
     pub(crate) fn launch_entry(&mut self, e: &Entry, autorun: bool) {
+        // The previous entry's machine overrides end with it.
+        self.drop_entry_overrides();
+        if let Some(meta) = &e.saved {
+            let meta = meta.clone();
+            self.open_saved_program(&meta, autorun);
+            return;
+        }
+        let mut before_overrides = None;
+        if !e.config.is_empty() && !e.gpu {
+            let before = self.cfg_value.clone();
+            if let Err(err) = self.apply_overrides(&e.config) {
+                return self.log(Level::Error, format!("{}: {err}", e.title));
+            }
+            before_overrides = Some(before);
+        }
         match &e.source {
             EntrySource::Demo(i) => self.load_demo(*i),
+            EntrySource::File(p) if e.gpu => match crate::programs::load_gpu_file(p, e.kernel.as_deref()) {
+                Ok(mut g) => {
+                    if e.launch.is_some() {
+                        g.launch = e.launch.clone();
+                    }
+                    g.name = e.title.clone();
+                    self.open_gpu_program(g);
+                }
+                Err(err) => self.log(Level::Error, err),
+            },
+            EntrySource::File(p) if !e.args.is_empty() => match Program::from_file(&p.to_string_lossy()) {
+                Ok(prog) => {
+                    let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut argv = vec![name.clone()];
+                    argv.extend(e.args.iter().cloned());
+                    self.load_source(Source::Program { prog, name, args: argv, io: Default::default() });
+                }
+                Err(err) => self.log(Level::Error, err.to_string()),
+            },
             EntrySource::File(p) => self.open_path(p),
+        }
+        if let Some(before) = before_overrides {
+            self.entry_overrides = Some((before, self.cfg_value.clone()));
         }
         if e.is_gpu() {
             self.tab = Tab::Kernel;
@@ -471,14 +601,39 @@ impl App {
         }
         self.set_speed(e.speed);
         if autorun && self.source.is_some() {
-            self.send(Cmd::Run);
-            self.running = true;
-            self.run_started = Some(Instant::now());
+            self.start(Start::Run);
         }
+    }
+
+    /// Give back the machine a catalog entry's overrides changed, unless it
+    /// was edited since (the edits stay).
+    fn drop_entry_overrides(&mut self) {
+        if let Some((before, with)) = self.entry_overrides.take() {
+            if self.cfg_value == with {
+                self.cfg_value = before;
+                self.cfg_dirty = true;
+            }
+        }
+    }
+
+    /// Apply `key=value` overrides to the machine of the left panel (they
+    /// show as changes from the preset).
+    pub(crate) fn apply_overrides(&mut self, sets: &[String]) -> Result<(), String> {
+        let mut c = self.cpu_cfg()?;
+        let mut pairs = Vec::with_capacity(sets.len());
+        for kv in sets {
+            pairs.push(kv.split_once('=').ok_or_else(|| format!("`{kv}` is not key=value"))?);
+        }
+        c.set_all(&pairs).map_err(|e| e.to_string())?;
+        c.validate().map_err(|e| e.to_string())?;
+        self.cfg_value = serde_json::to_value(&c).map_err(|e| e.to_string())?;
+        self.cfg_dirty = true;
+        Ok(())
     }
 
     pub(crate) fn assemble(&mut self) {
         self.kernel = gpu::Gpu::assemble(&self.kernel_src).map_err(|e| e.to_string());
+        self.gpu_assembled_src.clone_from(&self.kernel_src);
         match &self.kernel {
             Ok(k) => {
                 let msg = format!(
@@ -500,22 +655,27 @@ impl App {
 
     pub(crate) fn open_path(&mut self, path: &Path) {
         let p = path.to_string_lossy().to_string();
-        let lower = p.to_lowercase();
-        if lower.ends_with(".simt") {
-            match std::fs::read_to_string(path) {
-                Ok(t) => {
-                    self.kernel_src = t;
-                    self.kernel_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.assemble();
-                    self.mode = Mode::Gpu;
-                    self.tab = Tab::Kernel;
+        let ext = |e| simpipe_core::hostpath::has_extension(path, e);
+        if !path.exists() {
+            self.log(Level::Error, format!("{p}: no such file or folder"));
+            return;
+        }
+        if crate::programs::is_gpu_file(path) {
+            match crate::programs::load_gpu_file(path, None) {
+                Ok(g) => {
+                    self.open_gpu_program(g);
                     self.note_recent(path, crate::session::RecentKind::Program);
                 }
-                Err(e) => self.log(Level::Error, format!("{p}: {e}")),
+                Err(e) => self.log(Level::Error, e),
             }
             return;
         }
-        if path.is_dir() || lower.ends_with(".csv") {
+        if (ext("toml") || ext("json")) && path.is_file() {
+            // A configuration or architecture file, opened like Load configuration.
+            self.load_config_path(path);
+            return;
+        }
+        if path.is_dir() || ext("csv") {
             self.load_source(Source::Trace { path: p });
             self.note_recent(path, crate::session::RecentKind::Program);
             return;
@@ -523,22 +683,79 @@ impl App {
         match Program::from_file(&p) {
             Ok(prog) => {
                 let name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or(p.clone());
-                self.load_source(Source::Program { prog, name: name.clone(), args: vec![name] });
+                self.load_source(Source::Program {
+                    prog,
+                    name: name.clone(),
+                    args: vec![name],
+                    io: Default::default(),
+                });
                 self.note_recent(path, crate::session::RecentKind::Program);
             }
-            Err(e) => self.log(Level::Error, format!("{p}: {e}")),
+            Err(e) => self.log(Level::Error, e.to_string().trim_start_matches("load error: ").to_string()),
         }
     }
 
+    /// Show a GPU kernel read from a file in the Kernel tab (with its plan's
+    /// preset and launch, if it came from a plan).
+    /// Another kernel replaces the current one: its launch ends, its late
+    /// events (another epoch, not busy) are dropped, and its results are
+    /// not shown as the new kernel's.
+    pub(crate) fn end_gpu_launch(&mut self) {
+        if self.gpu_busy {
+            self.send(Cmd::Gpu(worker::GpuCmd::Stop));
+            self.gpu_busy = false;
+            self.gpu_running = false;
+        }
+        self.gpu_epoch += 1;
+        self.gpu_result = None;
+    }
+
+    pub(crate) fn open_gpu_program(&mut self, g: crate::programs::GpuProgram) {
+        self.end_gpu_launch();
+        if let Some(pr) = g.preset.as_deref().filter(|p| *p != self.gpu_preset) {
+            if gpu::preset(pr).is_some() {
+                self.set_gpu_preset(pr);
+            }
+        }
+        if let Some(l) = g.launch {
+            self.grid = l.grid;
+            self.block = l.block;
+            self.buffers = l.buffers;
+            self.scalars = l.scalars;
+        }
+        self.kernel_src = g.simt;
+        self.kernel_name = g.name;
+        self.assemble();
+        self.mode = Mode::Gpu;
+        self.tab = Tab::Kernel;
+        if let Some(n) = g.note {
+            self.log(Level::Info, n.clone());
+            self.toast(Level::Info, n);
+        }
+    }
+
+    /// Open the import wizard for the current mode (GPU kernels in GPU
+    /// mode, programs in CPU mode).
+    pub(crate) fn open_import(&mut self) {
+        self.wizard.gpu = self.mode == Mode::Gpu;
+        self.wizard.open_fresh();
+    }
+
     fn open_dialog(&mut self) {
-        let f = rfd::FileDialog::new()
-            .set_title("Open program, trace or kernel")
-            .add_filter("All supported", &["s", "S", "asm", "elf", "o", "csv", "simt", "rv64", "x86", "bin"])
-            .add_filter("RISC-V assembly", &["s", "S", "asm"])
-            .add_filter("SIMT GPU kernel", &["simt"])
-            .add_filter("gem5 CSV trace", &["csv"])
-            .add_filter("Any file (ELF)", &["*"])
-            .pick_file();
+        let d = crate::dialogs::FileDialog::new();
+        let f = if self.mode == Mode::Gpu {
+            d.set_title("Open a GPU kernel or launch plan")
+                .add_filter("GPU kernel or launch plan", &["simt", "cl", "spv", "toml"])
+                .add_filter("Any file", &["*"])
+                .pick_file()
+        } else {
+            d.set_title("Open a program or trace")
+                .add_filter("All supported", &["s", "S", "asm", "elf", "o", "csv", "rv64", "x86", "bin", "ckpt"])
+                .add_filter("RISC-V assembly", &["s", "S", "asm"])
+                .add_filter("gem5 CSV trace", &["csv"])
+                .add_filter("Any file (ELF, checkpoint)", &["*"])
+                .pick_file()
+        };
         if let Some(p) = f {
             self.open_path(&p);
         }
@@ -549,15 +766,25 @@ impl App {
         if self.cfg_dirty {
             self.apply_config();
         } else {
+            self.next_cpu_gen();
             self.send(Cmd::Reset);
             self.clear_run_view();
         }
+    }
+
+    /// Start a new worker generation before a load, reset or new
+    /// configuration: what the worker already sent for the previous program
+    /// or run is dropped when it arrives.
+    pub(crate) fn next_cpu_gen(&mut self) {
+        self.cpu_gen += 1;
+        self.send(Cmd::Generation(self.cpu_gen));
     }
 
     /// Forget what the views kept of the previous run (a reset, a reload or
     /// a run again): the IPC history, the run time, the plot bounds and the
     /// last step's highlights.
     pub(crate) fn clear_run_view(&mut self) {
+        self.cpu_epoch += 1;
         self.ipc_history.clear();
         self.run_secs = 0.0;
         self.run_started = None;
@@ -566,6 +793,23 @@ impl App {
         self.prev_regs.clear();
         self.reg_changed.clear();
         self.pipeline.fit();
+    }
+
+    /// Remember the configuration a load sends: the snapshots that follow
+    /// come from it (the editor may change meanwhile).
+    fn note_run_cfg(&mut self, cfg: &SimConfig) {
+        self.cpu_run_cfg = serde_json::to_value(cfg).ok();
+        self.cpu_run_gen += 1;
+    }
+
+    /// Take the latest statistics into the Architecture tab's history,
+    /// whatever tab is open, so its live window is ready when it opens.
+    fn arch_ingest(&mut self) {
+        let now = self.arch.now();
+        let snap = self.snap.as_ref();
+        self.arch.panel.push_cpu(now, snap.map(|s| &s.stats), snap.map_or(0, |s| s.cycle), self.snap_epoch);
+        let g = self.gpu_result.as_ref().map(|r| &*r.stats);
+        self.arch.panel.push_gpu(now, g, self.gpu_result_epoch);
     }
 
     /// Show the registers and code of another hardware thread.
@@ -582,6 +826,8 @@ impl App {
         match self.cpu_cfg() {
             Ok(cfg) => {
                 if let Some(src) = self.source.clone() {
+                    self.note_run_cfg(&cfg);
+                    self.next_cpu_gen();
                     self.send(Cmd::Load { source: src, cfg: Box::new(cfg) });
                     self.clear_run_view();
                 }
@@ -599,6 +845,7 @@ impl App {
     pub(crate) fn set_preset(&mut self, name: &str) {
         if let Some(c) = config::preset(name) {
             self.preset = name.to_string();
+            self.arch_file = None;
             self.cfg_editor.defaults = serde_json::to_value(&c).unwrap();
             self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap();
             self.apply_config();
@@ -619,27 +866,47 @@ impl App {
 
     /// Start a GPU launch, running or paused at cycle 0.
     pub(crate) fn launch_gpu_with(&mut self, run: bool) {
+        self.start(Start::GpuLaunch { run });
+    }
+
+    /// The GPU launch itself (see [`App::start`]).
+    fn gpu_launch_now(&mut self, run: bool) -> bool {
         if self.gpu_busy {
-            return;
+            return false;
+        }
+        // Launch what the editor shows: assemble again if the source changed.
+        if self.kernel_src != self.gpu_assembled_src {
+            self.assemble();
+        }
+        if self.kernel.is_err() {
+            return false;
         }
         let cfg = match self.gpu_cfg() {
             Ok(c) => c,
-            Err(e) => return self.log(Level::Error, e),
+            Err(e) => {
+                self.log(Level::Error, e);
+                return false;
+            }
         };
         let mut scalars = Vec::new();
         for s in self.scalars.split([',', ' ']).filter(|s| !s.trim().is_empty()) {
             match worker::parse_scalar(s) {
                 Ok(v) => scalars.push(v),
-                Err(e) => return self.log(Level::Error, e),
+                Err(e) => {
+                    self.log(Level::Error, e);
+                    return false;
+                }
             }
         }
         for (i, b) in self.buffers.iter().enumerate() {
             if let Err(e) = b.initial_words(i) {
-                return self.log(Level::Error, e);
+                self.log(Level::Error, e);
+                return false;
             }
         }
         self.gpu_busy = true;
         self.gpu_running = run;
+        self.gpu_started = run;
         self.gpu_epoch += 1;
         let epoch = self.gpu_epoch;
         self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
@@ -658,6 +925,7 @@ impl App {
             epoch,
         });
         self.log(Level::Info, format!("launching grid {:?} x WG {:?}", self.grid, self.block));
+        true
     }
 
     /// Launch / pause / resume the GPU launch (the split button's action).
@@ -669,6 +937,7 @@ impl App {
             self.send(Cmd::Gpu(worker::GpuCmd::Pause));
         } else {
             self.gpu_running = true;
+            self.gpu_started = true;
             self.send(Cmd::Gpu(worker::GpuCmd::Run));
         }
     }
@@ -676,16 +945,50 @@ impl App {
     /// Advance a paused GPU launch by one step (starting one if needed).
     pub(crate) fn gpu_step(&mut self) {
         if !self.gpu_busy {
-            if self.kernel.is_err() {
+            // Assembles first if the source changed; no launch on errors.
+            self.launch_gpu_with(false);
+            if !self.gpu_busy {
                 return;
             }
-            self.launch_gpu_with(false);
         }
         if self.gpu_running {
             self.gpu_running = false;
             self.send(Cmd::Gpu(worker::GpuCmd::Pause));
         }
+        self.gpu_started = true;
         self.send(Cmd::Gpu(worker::GpuCmd::Step));
+    }
+
+    /// The cycle at which the running launch's first WGs issue (the kernel
+    /// launch latency, then the WG launch latency), while the launch has
+    /// not reached it yet: until then no SG issues, so a step of a few
+    /// cycles changes nothing visible.
+    pub(crate) fn gpu_first_issue_pending(&self) -> Option<u64> {
+        if !self.gpu_busy {
+            return None;
+        }
+        let cfg = self.gpu_launch_cfg.as_ref()?;
+        let lat = |k: &str| cfg.get(k).and_then(Value::as_u64).unwrap_or(0);
+        let first = lat("kernel_launch_latency") + lat("block_launch_latency");
+        let now = self.gpu_result.as_ref().map_or(0, |r| r.stats.cycles);
+        (now < first).then_some(first)
+    }
+
+    /// Advance the paused launch to the cycle its first WGs issue at,
+    /// whatever the cycles per step (starting a launch if needed).
+    pub(crate) fn gpu_step_to_first_issue(&mut self) {
+        if !self.gpu_busy {
+            self.launch_gpu_with(false);
+        }
+        let Some(first) = self.gpu_first_issue_pending() else {
+            return;
+        };
+        let now = self.gpu_result.as_ref().map_or(0, |r| r.stats.cycles);
+        // One step of the remaining cycles, then the chosen step size again.
+        let chunk = self.gpu_chunk;
+        self.send(Cmd::Gpu(worker::GpuCmd::Chunk(first - now)));
+        self.gpu_step();
+        self.send(Cmd::Gpu(worker::GpuCmd::Chunk(chunk)));
     }
 
     /// Abandon the current launch and start again, paused at cycle 0, with
@@ -711,7 +1014,7 @@ impl App {
 
     pub(crate) fn start_running(&mut self) {
         if !self.running {
-            self.toggle_run();
+            self.start(Start::Run);
         }
     }
 
@@ -722,21 +1025,77 @@ impl App {
             if let Some(t) = self.run_started.take() {
                 self.run_secs += t.elapsed().as_secs_f64();
             }
-        } else if self.source.is_some() {
-            if self.cfg_dirty {
-                self.apply_config();
-            }
-            if self.snap.as_ref().map(|s| s.done).unwrap_or(false) {
-                self.clear_run_view();
-            }
-            self.send(Cmd::Run);
-            self.running = true;
-            self.last_error = None;
-            self.run_started = Some(Instant::now());
         } else {
-            self.toast(Level::Info, "Choose a program first: pick an example on the Home tab.");
-            self.tab = Tab::Home;
+            self.start(Start::Run);
         }
+    }
+
+    /// The one way a simulation starts: the transport buttons, their
+    /// shortcuts, a program picked from the menu or the Home tab, a saved
+    /// program, the import wizard and a GPU launch all come here. A CPU
+    /// start first passes the Python trust gate ([`App::py_gate`]: Python
+    /// mode on and current, the architecture's Python code trusted), as a
+    /// CPU machine with Python components runs in the Python environment; a
+    /// start the gate holds back is remembered, and the trust sheet's Run
+    /// carries it out. GPU launches, sweeps and comparisons run in the
+    /// app's own engine, which has no Python environment: a `python:` unit
+    /// fails there with the opt-in message, so they never run Python code
+    /// and need no gate. Returns whether the simulation started.
+    pub(crate) fn start(&mut self, s: Start) -> bool {
+        if let Start::GpuLaunch { run } = s {
+            return self.gpu_launch_now(run);
+        }
+        if self.source.is_none() {
+            self.toast(Level::Info, "Choose a program first: pick an example on the Home tab.");
+            if s == Start::Run {
+                self.tab = Tab::Home;
+            }
+            return false;
+        }
+        // A machine with Python components runs at full speed in the Python
+        // environment: no stepping (the Step controls are off for it).
+        if matches!(s, Start::Step { .. }) && self.py_machine() {
+            return false;
+        }
+        if !self.py_gate() {
+            self.pending_start = Some(s);
+            return false;
+        }
+        self.pending_start = None;
+        match s {
+            Start::Run => {
+                if self.cfg_dirty {
+                    self.apply_config();
+                }
+                if self.snap.as_ref().map(|s| s.done).unwrap_or(false) {
+                    self.clear_run_view();
+                }
+                self.send(Cmd::Run);
+                self.running = true;
+                self.last_error = None;
+                self.run_started = Some(Instant::now());
+            }
+            Start::Sampled => {
+                self.running = false;
+                self.send(Cmd::RunSampled);
+            }
+            Start::Step { n, insts } => {
+                if let Some(t) = self.run_started.take() {
+                    self.run_secs += t.elapsed().as_secs_f64();
+                }
+                self.running = false;
+                self.send(if insts { Cmd::StepInsts(n) } else { Cmd::Step(n) });
+            }
+            Start::GpuLaunch { .. } => unreachable!("handled above"),
+        }
+        true
+    }
+
+    /// Carry out the start the Python trust gate held back (after the trust
+    /// sheet's Run).
+    pub(crate) fn resume_start(&mut self) {
+        let s = self.pending_start.take().unwrap_or(Start::Run);
+        self.start(s);
     }
 
     /// Step `n` units of the current resolution (cycles or instructions).
@@ -745,15 +1104,7 @@ impl App {
     }
 
     pub(crate) fn step_unit(&mut self, n: u64, insts: bool) {
-        if self.source.is_none() {
-            self.toast(Level::Info, "Choose a program first: pick an example on the Home tab.");
-            return;
-        }
-        if let Some(t) = self.run_started.take() {
-            self.run_secs += t.elapsed().as_secs_f64();
-        }
-        self.running = false;
-        self.send(if insts { Cmd::StepInsts(n) } else { Cmd::Step(n) });
+        self.start(Start::Step { n, insts });
     }
 
     pub(crate) fn elapsed_run(&self) -> f64 {
@@ -764,7 +1115,8 @@ impl App {
     fn drain_events(&mut self) {
         while let Ok(ev) = self.worker.rx.try_recv() {
             match ev {
-                Event::Loaded { name, symbols } => {
+                Event::Loaded { gen, .. } | Event::Error(gen, _) if gen != self.cpu_gen => {}
+                Event::Loaded { name, symbols, .. } => {
                     self.symbols = symbols;
                     self.program_name = name;
                     self.last_error = None;
@@ -772,6 +1124,11 @@ impl App {
                 Event::Notice(m) => self.toast(Level::Info, m),
                 Event::Snapshot => {
                     let Some(mut s) = self.worker.snapshots.take() else { continue };
+                    // A snapshot of the previous program or run, sent
+                    // before the worker saw the load or reset.
+                    if s.gen != self.cpu_gen {
+                        continue;
+                    }
                     self.console.take(&mut s);
                     let now = Instant::now();
                     // Another hardware thread's registers did not change.
@@ -818,15 +1175,17 @@ impl App {
                         }
                     }
                     self.snap = Some(Arc::from(s));
+                    self.snap_epoch = self.cpu_epoch;
                 }
                 Event::Log(m) => self.log(Level::Info, m),
-                Event::Error(e) => {
+                Event::Warn(m) => self.log(Level::Warn, m),
+                Event::Error(_, e) => {
                     self.running = false;
                     self.last_error = Some(e.clone());
                     self.log(Level::Error, e);
                 }
                 Event::Kanata(text) => {
-                    if let Some(p) = rfd::FileDialog::new().set_file_name("simpipe.kanata.log").save_file() {
+                    if let Some(p) = crate::dialogs::FileDialog::new().set_file_name("simpipe.kanata.log").save_file() {
                         match std::fs::write(&p, text) {
                             Ok(_) => self.log(Level::Info, format!("Kanata log written to {}", p.display())),
                             Err(e) => self.log(Level::Error, e.to_string()),
@@ -839,9 +1198,11 @@ impl App {
                     let Some(sn) = self.worker.gpu_snapshots.take() else { continue };
                     if gpu_event_current(self.gpu_busy, self.gpu_epoch, sn.epoch) {
                         self.gpu_running = sn.running;
+                        self.gpu_started |= sn.running;
                         let sn = *sn;
                         self.gpu_result =
                             Some(Box::new(GpuResult { stats: sn.stats, buffers: sn.buffers, cores: sn.cores }));
+                        self.gpu_result_epoch = self.gpu_epoch;
                     }
                 }
                 Event::GpuDone(epoch, _) | Event::GpuError(epoch, _)
@@ -861,6 +1222,7 @@ impl App {
                     let prev = self.gpu_result.take().and_then(|g| g.cores);
                     self.gpu_cores.launch_done(self.gpu_epoch, prev);
                     self.gpu_result = Some(r);
+                    self.gpu_result_epoch = self.gpu_epoch;
                     if self.tab == Tab::Launch && !self.gpu_launch_from_kernel {
                         self.tab = Tab::GpuDashboard;
                     }
@@ -900,7 +1262,7 @@ impl App {
         });
         let space = space || cmd_r;
         if open {
-            self.wizard.open_fresh();
+            self.open_import();
         }
         self.app_shortcuts(ctx);
         match self.mode {
@@ -949,7 +1311,7 @@ impl App {
 
     // ------------------------------------------------------------- top bar
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let d = top_density(ui);
+        let d = self.top_density(ui);
         ui.horizontal_centered(|ui| {
             if d >= 4 {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -968,7 +1330,7 @@ impl App {
             if d < 2 {
                 ui.label(theme::hint(format!("v{}", simpipe_core::VERSION)));
             }
-            ui.add_space(if d < 3 { 14.0 } else { 6.0 });
+            ui.add_space(top_group_gap(d));
             let sel = if self.mode == Mode::Cpu { 0 } else { 1 };
             let (pick, rects) = widgets::segmented_ex(ui, "mode", &["CPU", "GPU"], sel, 32.0);
             for (n, r) in ["mode:CPU", "mode:GPU"].iter().zip(rects) {
@@ -992,7 +1354,7 @@ impl App {
             self.program_picker(ui);
             ui.add_space(4.0);
             self.preset_picker(ui);
-            ui.add_space(if d < 3 { 14.0 } else { 6.0 });
+            ui.add_space(top_group_gap(d));
             match self.mode {
                 Mode::Cpu => self.cpu_transport(ui),
                 Mode::Gpu => self.gpu_transport(ui),
@@ -1003,28 +1365,41 @@ impl App {
                 match self.mode {
                     Mode::Cpu => {
                         if let Some(s) = &self.snap {
+                            // Fixed-width values, so the pills keep still as the numbers change.
                             let st = &s.stats;
                             let room = ui.available_width();
-                            if room > 130.0 {
-                                widgets::stat_pill(ui, "IPC", &format!("{:.3}", st.ipc), theme::ACCENT_2);
+                            let id = egui::Id::unique("pills_cpu");
+                            let mut slots = widgets::Slots::load(ui, id, s.cycle);
+                            let pills = [
+                                ("IPC", fmt_ipc(st.ipc), T_IPC, theme::ACCENT_2, 130.0),
+                                ("Cycle", widgets::fmt_count(s.cycle), T_COUNT, theme::TEXT, 260.0),
+                                ("Insts", widgets::fmt_count(st.insts), T_COUNT, theme::TEXT, 380.0),
+                            ];
+                            for (i, (cap, v, t, c, min_room)) in pills.into_iter().enumerate() {
+                                if room > min_room {
+                                    let w = slots.fit(i, pill_w(ui, t), pill_w(ui, &v));
+                                    widgets::stat_pill_slot(ui, cap, &v, w, c);
+                                }
                             }
-                            if room > 260.0 {
-                                widgets::stat_pill(ui, "Cycle", &widgets::fmt_count(s.cycle), theme::TEXT);
-                            }
-                            if room > 380.0 {
-                                widgets::stat_pill(ui, "Insts", &widgets::fmt_count(st.insts), theme::TEXT);
-                            }
+                            slots.store(ui, id);
                         }
                     }
                     Mode::Gpu => {
                         if let Some(r) = &self.gpu_result {
                             let room = ui.available_width();
-                            if room > 120.0 {
-                                widgets::stat_pill(ui, "IPC", &format!("{:.2}", r.stats.ipc), theme::ACCENT_2);
+                            let id = egui::Id::unique("pills_gpu");
+                            let mut slots = widgets::Slots::load(ui, id, r.stats.cycles);
+                            let pills = [
+                                ("IPC", format!("{:.2}", r.stats.ipc), T_GPU_IPC, theme::ACCENT_2, 120.0),
+                                ("Cycles", widgets::fmt_sep(r.stats.cycles), T_SEP, theme::TEXT, 260.0),
+                            ];
+                            for (i, (cap, v, t, c, min_room)) in pills.into_iter().enumerate() {
+                                if room > min_room {
+                                    let w = slots.fit(i, pill_w(ui, t), pill_w(ui, &v));
+                                    widgets::stat_pill_slot(ui, cap, &v, w, c);
+                                }
                             }
-                            if room > 260.0 {
-                                widgets::stat_pill(ui, "Cycles", &widgets::fmt_sep(r.stats.cycles), theme::TEXT);
-                            }
+                            slots.store(ui, id);
                         }
                     }
                 }
@@ -1038,14 +1413,25 @@ impl App {
             Mode::Cpu => "Choose a program".to_string(),
             Mode::Gpu => self.kernel_name.clone(),
         };
-        let resp = picker_button(ui, &label, "PROGRAM", [210.0, 160.0, 130.0, 120.0, 128.0][top_density(ui)]);
+        let resp = picker_button(ui, &label, "PROGRAM", [210.0, 160.0, 130.0, 120.0, 128.0][self.top_density(ui)]);
+        self.marks.insert("program".into(), resp.rect);
         let mut chosen: Option<Entry> = None;
         let mut open = false;
+        let gpu = self.mode == Mode::Gpu;
+        let all = self.catalog.clone();
+        let shot_tip = self.program_menu_shot.clone();
+        if shot_tip.is_some() && !egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(&resp)) {
+            egui::Popup::open_id(&resp.ctx, egui::Popup::default_response_id(&resp));
+        }
+        let mut tip_shown = false;
         egui::Popup::menu(&resp).width(460.0).show(|ui| {
             ui.set_max_height(560.0);
+            // The menu's outer edges: the description cards sit beside it.
+            let m = ui.spacing().menu_margin;
+            let menu_x = egui::Rangef::new(ui.max_rect().left() - m.leftf(), ui.max_rect().right() + m.rightf());
             egui::ScrollArea::vertical().max_height(540.0).show(ui, |ui| {
-                for g in [Group::Demo, Group::Benchmark, Group::Assembly, Group::Gpu, Group::Trace] {
-                    let items: Vec<&Entry> = self.catalog.iter().filter(|e| e.group == g).collect();
+                for g in Group::ALL {
+                    let items = catalog::for_mode(&all, gpu, g);
                     if items.is_empty() {
                         continue;
                     }
@@ -1053,6 +1439,13 @@ impl App {
                     ui.label(theme::caption(g.title()));
                     for e in items {
                         let resp = catalog_row(ui, e);
+                        // Hover and keyboard focus show the description.
+                        let shot = !tip_shown && shot_tip.as_deref() == Some(e.key.as_str());
+                        tip_shown |= shot;
+                        let always = shot || (resp.has_focus() && !resp.hovered());
+                        beside_menu(&resp, menu_x, always).show(|ui| catalog::tooltip_ui(ui, &all, e));
+                        self.marks.insert(format!("prog:{}:{}", e.key, e.isa), resp.rect);
+                        self.saved_row_menu(&resp, e);
                         if resp.clicked() {
                             chosen = Some(e.clone());
                             ui.close();
@@ -1060,7 +1453,8 @@ impl App {
                     }
                 }
                 ui.separator();
-                if widgets::button(ui, Some(Icon::Upload), "Import program...", Kind::Ghost).clicked() {
+                let label = if gpu { "Import a GPU kernel..." } else { "Import program..." };
+                if widgets::button(ui, Some(Icon::Upload), label, Kind::Ghost).clicked() {
                     open = true;
                     ui.close();
                 }
@@ -1070,45 +1464,27 @@ impl App {
             self.launch_entry(&e, true);
         }
         if open {
-            self.wizard.open_fresh();
+            self.open_import();
         }
     }
 
     fn preset_picker(&mut self, ui: &mut egui::Ui) {
-        let (cur, list): (String, Vec<(String, String)>) = match self.mode {
-            Mode::Cpu => {
-                (self.preset.clone(), config::PRESETS.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect())
-            }
-            Mode::Gpu => {
-                (self.gpu_preset.clone(), gpu::PRESETS.iter().map(|n| (n.to_string(), gpu_preset_desc(n))).collect())
-            }
+        let cur = match self.mode {
+            Mode::Cpu => self.preset.clone(),
+            Mode::Gpu => self.gpu_preset.clone(),
         };
-        let resp = picker_button(ui, &cur, "MACHINE", [152.0, 128.0, 128.0, 124.0, 120.0][top_density(ui)]);
+        let resp = picker_button(ui, &cur, "MACHINE", [152.0, 128.0, 128.0, 124.0, 120.0][self.top_density(ui)]);
         self.marks.insert("preset".into(), resp.rect);
-        let mut chosen = None;
-        egui::Popup::menu(&resp).width(380.0).show(|ui| {
-            for (n, d) in &list {
-                let r = ui.add(egui::Button::selectable(*n == cur, RichText::new(n).family(theme::semibold())));
-                ui.label(theme::hint(d.clone()));
-                ui.add_space(2.0);
-                if r.clicked() {
-                    chosen = Some(n.clone());
-                    ui.close();
-                }
-            }
-        });
-        if let Some(n) = chosen {
-            match self.mode {
-                Mode::Cpu => self.set_preset(&n),
-                Mode::Gpu => self.set_gpu_preset(&n),
-            }
-        }
+        self.machine_picker_popup(&resp);
     }
 
     fn cpu_transport(&mut self, ui: &mut egui::Ui) {
-        let d = top_density(ui);
+        let d = self.top_density(ui);
         let done = self.snap.as_ref().map(|s| s.done).unwrap_or(false);
-        let (icon, label, kind) = if self.running {
+        let py = self.py_machine();
+        let (icon, label, kind) = if self.running && py {
+            (Icon::Close, "Stop", Kind::Secondary)
+        } else if self.running {
             (Icon::Pause, "Pause", Kind::Secondary)
         } else if done {
             (Icon::Reset, "Run again", Kind::Run)
@@ -1116,16 +1492,47 @@ impl App {
             (Icon::Play, "Run", Kind::Run)
         };
         // The narrowest top bar shows the buttons' icons only (the tooltips name them).
-        let tip = format!("{label}: run / pause (Space, {})", crate::session::sc("R"));
+        let tip = if py {
+            format!(
+                "{label}: run in the Python environment at full speed, or stop (Space, {})",
+                crate::session::sc("R")
+            )
+        } else {
+            format!("{label}: run / pause (Space, {})", crate::session::sc("R"))
+        };
         let shown = if d >= 4 { "" } else { label };
         if widgets::button_sized(ui, Some(icon), shown, kind, 32.0).on_hover_text(tip).clicked() {
             self.toggle_run();
         }
+        // Machines with Python components run at full speed in the Python
+        // environment: stepping, the step unit and the speed are off.
+        ui.add_enabled_ui(!py, |ui| self.cpu_step_controls(ui, d));
+        if py {
+            // In place of the speed picker (a delegated run is always at
+            // full speed).
+            ui.add_space(4.0);
+            let label = if d >= 2 { "Python" } else { "Python environment" };
+            ui.scope(|ui| crate::machine_picker::chip(ui, label, theme::ACCENT_2))
+                .response
+                .on_hover_text(crate::delegated::NO_STEPPING);
+        }
+        ui.add_space(4.0);
+        let reset = widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0);
+        self.marks.insert("reset".into(), reset.rect);
+        if reset.on_hover_text("Reset the simulation (R)").clicked() {
+            self.reset();
+        }
+    }
+
+    /// Step, the step unit and the speed picker of the CPU transport.
+    fn cpu_step_controls(&mut self, ui: &mut egui::Ui, d: usize) {
+        let enabled = ui.is_enabled();
         let unit = if self.step_insts { "instruction" } else { "cycle" };
         // A split button: the left part steps once, the chevron offers larger steps.
         let (step, chev) =
             widgets::split_button(ui, Some(Icon::Step), if d >= 4 { "" } else { "Step" }, Kind::Secondary, 32.0, "");
         self.marks.insert("step".into(), step.rect);
+        let step = if enabled { step } else { step.on_disabled_hover_text(crate::delegated::NO_STEPPING) };
         if step.on_hover_text(format!("Step one {unit} (S; Shift+S steps one instruction)")).clicked() {
             self.step(1);
         }
@@ -1154,17 +1561,11 @@ impl App {
         if let Some(i) = pick {
             self.step_insts = i == 1;
         }
-        // The narrowest top bar keeps the speed in the More menu.
-        if d < 4 {
+        // The narrowest top bar keeps the speed in the More menu; a machine
+        // with Python components shows its badge there instead.
+        if d < 4 && enabled {
             ui.add_space(4.0);
             self.speed_picker(ui);
-        }
-        ui.add_space(4.0);
-        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0)
-            .on_hover_text("Reset the simulation (R)")
-            .clicked()
-        {
-            self.reset();
         }
     }
 
@@ -1174,7 +1575,7 @@ impl App {
         let need =
             ui.painter().layout_no_wrap(cur.label.into(), FontId::new(13.0, theme::semibold()), theme::TEXT).size().x
                 + 40.0;
-        let width = [124.0, 108.0, 108.0, 96.0, 96.0][top_density(ui)];
+        let width = [124.0, 108.0, 108.0, 96.0, 96.0][self.top_density(ui)];
         let resp = picker_button(ui, cur.label, "SPEED", need.clamp(width, width + 32.0));
         self.marks.insert("speed".into(), resp.rect);
         let mut chosen = None;
@@ -1207,13 +1608,12 @@ impl App {
     }
 
     fn gpu_transport(&mut self, ui: &mut egui::Ui) {
-        if widgets::button_sized(ui, Some(Icon::Check), "", Kind::Secondary, 32.0)
-            .on_hover_text("Assemble the kernel")
-            .clicked()
-        {
-            self.assemble();
-        }
-        let (icon, label, kind, tip) = if !self.gpu_busy {
+        // Laid out like the CPU transport: run control, step split button,
+        // speed picker, reset. Launch assembles the kernel when its source
+        // changed (the Kernel tab keeps an explicit Assemble button).
+        let (icon, label, kind, tip) = if !self.gpu_busy || !self.gpu_started {
+            // No launch, or one a restart prepared at cycle 0 and nobody has
+            // run or stepped yet: it starts from the beginning.
             (Icon::Play, "Launch", Kind::Run, "Launch the kernel and run it step by step to the end (Space")
         } else if self.gpu_running {
             (Icon::Pause, "Pause", Kind::Secondary, "Pause after the current step (Space")
@@ -1221,22 +1621,42 @@ impl App {
             (Icon::Play, "Resume", Kind::Run, "Resume the launch (Space")
         };
         let tip = format!("{tip}, {})", crate::session::sc("R"));
-        let d = top_density(ui);
-        // Narrow top bars drop the caption, then the labels (the tooltips name them).
-        let caption = if d < 3 { format!("{} cyc/step", chunk_label(self.gpu_chunk)) } else { String::new() };
-        let label = if d >= 4 { "" } else { label };
+        let d = self.top_density(ui);
+        let shown = if d >= 4 { "" } else { label };
         let mut action = None;
-        ui.add_enabled_ui(self.kernel.is_ok() || self.gpu_busy, |ui| {
-            let (main, chev) = widgets::split_button(ui, Some(icon), label, kind, 32.0, &caption);
+        let can_run = self.kernel.is_ok() || self.gpu_busy || self.kernel_src != self.gpu_assembled_src;
+        ui.add_enabled_ui(can_run, |ui| {
+            let main = widgets::button_sized(ui, Some(icon), shown, kind, 32.0);
             self.marks.insert("launch".into(), main.rect);
             if main.on_hover_text(tip).clicked() {
                 action = Some(0);
             }
-            let chev = chev.on_hover_text(format!(
-                "Cycles per step ({}), speed and launch options",
-                widgets::fmt_sep(self.gpu_chunk)
-            ));
-            egui::Popup::menu(&chev).width(250.0).show(|ui| {
+            // A split button like the CPU's Step: the left part advances one
+            // step, the chevron sets the cycles per step.
+            let caption = if d < 3 { chunk_label(self.gpu_chunk) } else { String::new() };
+            let (step, chev) = widgets::split_button(
+                ui,
+                Some(Icon::Step),
+                if d >= 4 { "" } else { "Step" },
+                Kind::Secondary,
+                32.0,
+                &caption,
+            );
+            self.marks.insert("step".into(), step.rect);
+            let n = self.gpu_chunk;
+            let mut tip =
+                format!("Advance the launch by {} cycle{} (S)", widgets::fmt_sep(n), if n > 1 { "s" } else { "" });
+            // The launch overhead: no SG issues before this cycle.
+            let pending = self.gpu_first_issue_pending();
+            if let Some(first) = pending {
+                tip.push_str(&format!("\nLaunching: the first WGs issue at cycle {}", widgets::fmt_sep(first)));
+            }
+            if step.on_hover_text(tip).clicked() {
+                action = Some(1);
+            }
+            let chev = chev.on_hover_text(format!("Cycles per step ({})", widgets::fmt_sep(self.gpu_chunk)));
+            self.marks.insert("step_more".into(), chev.rect);
+            egui::Popup::menu(&chev).width(210.0).show(|ui| {
                 ui.label(theme::caption("Cycles per step"));
                 for n in [1u64, 10, 100, 1_000, 10_000, 100_000] {
                     let l = format!("{} cycle{}", widgets::fmt_sep(n), if n > 1 { "s" } else { "" });
@@ -1245,50 +1665,75 @@ impl App {
                         ui.close();
                     }
                 }
-                ui.add_space(4.0);
-                ui.label(theme::caption("Speed"));
-                for sp in worker::GpuSpeed::ALL {
-                    if widgets::check_row(ui, sp.label(), self.gpu_speed == sp, "").on_hover_text(sp.about()).clicked()
-                    {
-                        self.set_gpu_speed(sp);
+                if let Some(first) = pending {
+                    ui.separator();
+                    ui.label(theme::caption("Skip the launch overhead"));
+                    let l = format!("To first issue: cycle {}", widgets::fmt_sep(first));
+                    if widgets::check_row(ui, &l, false, "").clicked() {
+                        action = Some(3);
                         ui.close();
                     }
                 }
-                ui.separator();
-                if widgets::check_row(ui, "Step one chunk", false, "S").clicked() {
-                    action = Some(1);
-                    ui.close();
-                }
-                if widgets::check_row(ui, "Restart with fresh buffers", false, "R").clicked() {
-                    action = Some(2);
-                    ui.close();
-                }
             });
         });
-        let step = widgets::button_sized(ui, Some(Icon::Step), if d >= 4 { "" } else { "Step" }, Kind::Secondary, 32.0)
-            .on_hover_text(format!(
-                "Advance the launch by {} cycles (S); the split menu sets the cycles per step",
-                widgets::fmt_sep(self.gpu_chunk)
-            ));
-        if step.clicked() {
-            action = Some(1);
+        // The narrowest top bar keeps the speed in the More menu, as on the CPU.
+        if d < 4 {
+            ui.add_space(4.0);
+            self.gpu_speed_picker(ui);
         }
-        if widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0)
-            .on_hover_text("Restart the launch with fresh buffers (R)")
-            .clicked()
-        {
+        ui.add_space(4.0);
+        let reset = widgets::button_sized(ui, Some(Icon::Reset), "", Kind::Reset, 32.0);
+        self.marks.insert("reset".into(), reset.rect);
+        if reset.on_hover_text("Restart the launch with fresh buffers (R)").clicked() {
             action = Some(2);
         }
         match action {
             Some(0) => self.gpu_toggle(),
             Some(1) => self.gpu_step(),
             Some(2) => self.gpu_restart(),
+            Some(3) => self.gpu_step_to_first_issue(),
             _ => {}
         }
     }
 
+    /// The GPU's speed picker, styled like the CPU's.
+    fn gpu_speed_picker(&mut self, ui: &mut egui::Ui) {
+        let cur = self.gpu_speed;
+        let need =
+            ui.painter().layout_no_wrap(cur.label().into(), FontId::new(13.0, theme::semibold()), theme::TEXT).size().x
+                + 40.0;
+        let width = [124.0, 108.0, 108.0, 96.0, 96.0][self.top_density(ui)];
+        let resp = picker_button(ui, cur.label(), "SPEED", need.clamp(width, width + 32.0));
+        self.marks.insert("speed".into(), resp.rect);
+        let mut chosen = None;
+        egui::Popup::menu(&resp).width(300.0).show(|ui| {
+            ui.label(theme::caption("Launch speed"));
+            for sp in worker::GpuSpeed::ALL {
+                let r = ui.add(
+                    egui::Button::selectable(
+                        sp == self.gpu_speed,
+                        RichText::new(sp.label()).family(theme::semibold()).color(theme::TEXT),
+                    )
+                    .min_size(vec2(280.0, 0.0)),
+                );
+                ui.label(theme::hint(sp.about()));
+                if r.clicked() {
+                    chosen = Some(sp);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(sp) = chosen {
+            self.set_gpu_speed(sp);
+        }
+    }
+
+    fn top_density(&self, ui: &egui::Ui) -> usize {
+        density_for(ui.ctx().content_rect().width(), self.mode)
+    }
+
     fn more_menu(&mut self, ui: &mut egui::Ui) {
-        let d = top_density(ui);
+        let d = self.top_density(ui);
         let resp = widgets::button_sized(ui, Some(Icon::Chevron), if d >= 4 { "" } else { "More" }, Kind::Ghost, 32.0)
             .on_hover_text("Files, exports, Compare, Settings and the keyboard reference");
         self.marks.insert("more".into(), resp.rect);
@@ -1325,11 +1770,11 @@ impl App {
                 action = 2;
                 ui.close();
             }
-            if ui.button("Save configuration...").clicked() {
+            if ui.add(egui::Button::new("Save configuration...").shortcut_text(crate::session::sc("S"))).clicked() {
                 action = 3;
                 ui.close();
             }
-            if ui.button("Load configuration...").clicked() {
+            if ui.add(egui::Button::new("Load configuration...").shortcut_text(crate::session::sc("L"))).clicked() {
                 action = 4;
                 ui.close();
             }
@@ -1377,10 +1822,10 @@ impl App {
             self.select_speed(i);
         }
         match action {
-            1 => self.wizard.open_fresh(),
+            1 => self.open_import(),
             7 => self.open_dialog(),
             2 => {
-                if let Some(d) = rfd::FileDialog::new().pick_folder() {
+                if let Some(d) = crate::dialogs::FileDialog::new().pick_folder() {
                     self.open_path(&d);
                 }
             }
@@ -1414,6 +1859,8 @@ impl App {
                 });
                 ui.label(theme::hint(format!("Preset {}", self.preset)));
                 ui.add_space(6.0);
+                self.cfg_editor.search_ui(ui, "cpu");
+                ui.add_space(6.0);
                 let footer_h = 48.0 + if self.cfg_error.is_some() { 40.0 } else { 0.0 };
                 let avail = ui.available_height() - footer_h;
                 egui::ScrollArea::vertical().max_height(avail.max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
@@ -1438,7 +1885,7 @@ impl App {
                     if widgets::button(ui, None, "Revert", Kind::Ghost).on_hover_text("Revert to the preset").clicked()
                     {
                         let p = self.preset.clone();
-                        self.set_preset(&p);
+                        self.set_machine(&p);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if widgets::icon_button(ui, Icon::Open, "Load configuration (JSON/TOML)").clicked() {
@@ -1481,6 +1928,8 @@ impl App {
                     }
                 }
                 ui.add_space(6.0);
+                self.gpu_editor.search_ui(ui, "gpu");
+                ui.add_space(6.0);
                 let avail = ui.available_height() - 48.0;
                 egui::ScrollArea::vertical().max_height(avail.max(80.0)).auto_shrink([false, false]).show(ui, |ui| {
                     self.gpu_editor.ui(ui, &mut self.gpu_cfg_value, "gpu");
@@ -1492,24 +1941,11 @@ impl App {
                         self.set_gpu_preset(&p);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Open, "Load GPU configuration (JSON)").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
-                                match std::fs::read_to_string(&p)
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|t| serde_json::from_str::<GpuConfig>(&t).map_err(|e| e.to_string()))
-                                {
-                                    Ok(c) => self.gpu_cfg_value = serde_json::to_value(c).unwrap(),
-                                    Err(e) => self.log(Level::Error, e),
-                                }
-                            }
+                        if widgets::icon_button(ui, Icon::Open, "Load GPU configuration (JSON/TOML)").clicked() {
+                            self.load_config();
                         }
-                        if widgets::icon_button(ui, Icon::Save, "Save GPU configuration (JSON)").clicked() {
-                            if let Some(p) = rfd::FileDialog::new().set_file_name("gpu_config.json").save_file() {
-                                let s = serde_json::to_string_pretty(&self.gpu_cfg_value).unwrap();
-                                if let Err(e) = std::fs::write(&p, s) {
-                                    self.log(Level::Error, e.to_string());
-                                }
-                            }
+                        if widgets::icon_button(ui, Icon::Save, "Save GPU configuration (JSON/TOML)").clicked() {
+                            self.save_config();
                         }
                     });
                 });
@@ -1518,7 +1954,7 @@ impl App {
     }
 
     /// CPU parameters changed from the preset (the `sim.` run controls aside).
-    fn cfg_changed(&self) -> usize {
+    pub(crate) fn cfg_changed(&self) -> usize {
         let mut flat_now = serde_json::Map::new();
         let mut flat_def = serde_json::Map::new();
         flatten(&self.cfg_value, "", &mut flat_now);
@@ -1580,37 +2016,73 @@ impl App {
         }
     }
 
-    fn save_config(&mut self) {
-        let Some(p) = rfd::FileDialog::new()
+    /// Save the machine of the current mode (Cmd+S, the panel's save icon).
+    pub(crate) fn save_config(&mut self) {
+        let gpu = self.mode == Mode::Gpu;
+        let name = if gpu { "gpu_config.json" } else { "simpipe_config.json" };
+        let title = if gpu { "Save the GPU configuration" } else { "Save the machine configuration" };
+        let Some(p) = crate::dialogs::FileDialog::new()
+            .set_title(title)
             .add_filter("JSON", &["json"])
             .add_filter("TOML", &["toml"])
-            .set_file_name("simpipe_config.json")
+            .set_file_name(name)
             .save_file()
         else {
             return;
         };
-        let res = match self.cpu_cfg() {
-            Ok(c) => {
-                let text = if simpipe_core::hostpath::has_extension(&p, "toml") { c.to_toml() } else { c.to_json() };
-                std::fs::write(&p, text).map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e),
+        self.save_config_to(&p);
+    }
+
+    /// Write the machine of the current mode to `p` (TOML for `.toml`, else
+    /// JSON, `.json` added when the name has neither); the path written.
+    pub(crate) fn save_config_to(&mut self, p: &Path) -> Option<PathBuf> {
+        let p = crate::session::config_save_path(p);
+        let toml = simpipe_core::hostpath::has_extension(&p, "toml");
+        let text = match self.mode {
+            Mode::Cpu => self.cpu_cfg().map(|c| if toml { c.to_toml() } else { c.to_json() }),
+            Mode::Gpu => self.gpu_cfg().and_then(|c| {
+                if toml {
+                    let v = serde_json::to_value(&c).map_err(|e| e.to_string())?;
+                    simpipe_core::archlib::tree_to_toml(&v)
+                } else {
+                    serde_json::to_string_pretty(&c).map_err(|e| e.to_string())
+                }
+            }),
         };
+        let res = text.and_then(|t| std::fs::write(&p, t).map_err(|e| format!("{}: {e}", p.display())));
         match res {
-            Ok(_) => {
+            Ok(()) => {
                 self.note_recent(&p, crate::session::RecentKind::Config);
-                self.log(Level::Info, format!("configuration saved to {}", p.display()))
+                self.log(Level::Info, format!("configuration saved to {}", p.display()));
+                self.toast(Level::Info, format!("Saved {}", crate::session::file_label(&p)));
+                Some(p)
             }
-            Err(e) => self.log(Level::Error, e),
+            Err(e) => {
+                self.log(Level::Error, format!("configuration not saved: {e}"));
+                None
+            }
         }
     }
 
-    fn load_config(&mut self) {
-        let Some(p) = rfd::FileDialog::new().add_filter("Config", &["json", "toml"]).pick_file() else { return };
+    /// Load a CPU or GPU configuration or architecture file (Cmd+L, the
+    /// panel's open icon).
+    pub(crate) fn load_config(&mut self) {
+        let Some(p) = crate::dialogs::FileDialog::new()
+            .set_title("Load a configuration")
+            .add_filter("Configuration (TOML/JSON)", &["toml", "json", "TOML", "JSON"])
+            .pick_file()
+        else {
+            return;
+        };
         self.load_config_path(&p);
     }
 
     // ---------------------------------------------------------- status bar
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self) -> (Color32, &'static str) {
+        self.state()
+    }
+
     fn state(&self) -> (Color32, &'static str) {
         match self.mode {
             Mode::Gpu => {
@@ -1644,7 +2116,18 @@ impl App {
         ui.horizontal_centered(|ui| {
             let (c, state) = self.state();
             widgets::icon(ui, Icon::Dot, 10.0, c);
-            ui.label(RichText::new(state).family(theme::semibold()).size(12.5).color(c));
+            // As wide as the widest state of the mode, so the program name
+            // keeps its place when the run pauses or finishes.
+            let font = FontId::new(12.5, theme::semibold());
+            let states: &[&str] = match self.mode {
+                Mode::Cpu => &["Error", "Running", "Finished", "Paused", "No program"],
+                Mode::Gpu => &["GPU running", "GPU paused", "GPU finished", "GPU idle"],
+            };
+            let w = states.iter().map(|t| widgets::text_width(ui, t, font.clone())).fold(0.0, f32::max);
+            ui.allocate_ui_with_layout(vec2(w, ui.available_height()), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(w);
+                ui.label(RichText::new(state).font(font.clone()).color(c));
+            });
             sep(ui);
             match self.mode {
                 Mode::Cpu => {
@@ -1672,131 +2155,152 @@ impl App {
                     ui.label(theme::hint(&self.gpu_preset));
                 }
             }
+            if let Some(h) = &self.prog_hash {
+                sep(ui);
+                let name = h.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                ui.label(theme::hint(format!("Checking {name}  {:.0}%", h.fraction() * 100.0)));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(theme::hint(format!("simpipe {}", simpipe_core::VERSION)));
                 if let (Mode::Cpu, Some(s)) = (self.mode, &self.snap) {
                     sep(ui);
-                    ui.label(theme::hint(format!("{:.0} KIPS host speed", s.stats.kips)));
+                    // A fixed slot (it only grows during a run), so the separator keeps still.
+                    let id = egui::Id::unique("kips_slot");
+                    let mut slots = widgets::Slots::load(ui, id, s.cycle);
+                    let body = egui::TextStyle::Body.resolve(ui.style());
+                    let text = format!("{:.0} KIPS host speed", s.stats.kips);
+                    let tw = widgets::text_width(ui, "88888 KIPS host speed", body.clone());
+                    let w = slots.fit(0, tw, widgets::text_width(ui, &text, body));
+                    slots.store(ui, id);
+                    ui.allocate_ui_with_layout(
+                        vec2(w, ui.available_height()),
+                        Layout::right_to_left(Align::Center),
+                        |ui| {
+                            ui.set_min_width(w);
+                            ui.label(theme::hint(text));
+                        },
+                    );
                 }
             });
         });
     }
 
     /// Always-visible live metrics for the current run (CPU) or launch (GPU).
+    /// Every value sits right-aligned in a fixed-width slot (see
+    /// [`widgets::Slots`]), so the items after it keep still as the numbers
+    /// change; chips that do not fit are left out, with the ones after them.
     fn metrics_strip(&mut self, ui: &mut egui::Ui) {
-        // Chips that do not fit are left out, with the ones after them.
-        fn chip(ui: &mut egui::Ui, full: &mut bool, label: &str, value: Option<String>, color: Color32, tip: &str) {
-            let v = value.unwrap_or_else(|| "-".to_string());
-            let cap = theme::caption(label);
-            let val = RichText::new(&v).monospace().size(13.0).color(color);
-            let w = |t: egui::WidgetText| {
-                t.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x
-            };
-            let need = w(cap.clone().into()) + w(val.clone().into()) + ui.spacing().item_spacing.x * 2.0;
-            *full |= ui.available_width() < need;
-            if *full {
-                return;
-            }
-            ui.label(cap).on_hover_text(tip);
-            ui.label(val).on_hover_text(tip);
-            ui.add_space(14.0);
-        }
-        let mut full = false;
         let pct = |x: f64| format!("{:.1}%", x * 100.0);
+        let progress = match self.mode {
+            Mode::Cpu => self.snap.as_ref().map_or(0, |s| s.cycle),
+            Mode::Gpu => self.gpu_result.as_ref().map_or(0, |r| r.stats.cycles),
+        };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
+            let id = egui::Id::unique(("metric_slots", self.mode == Mode::Cpu));
+            let mut strip = Strip { full: false, slots: widgets::Slots::load(ui, id, progress) };
             match self.mode {
                 Mode::Cpu => {
                     let st = self.snap.as_ref().map(|s| &s.stats);
                     // All cores combined (the only core of a single-core run).
                     let core = self.snap.as_ref().map(|s| &s.all_cores);
                     let ipc = st.map(|s| s.ipc);
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        0,
                         "IPC",
-                        ipc.map(|v| format!("{v:.3}")),
+                        ipc.map(fmt_ipc),
+                        T_IPC,
                         theme::ACCENT,
                         "Committed instructions per cycle",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        1,
                         "CPI",
                         core.map(|c| format!("{:.3}", c.cpi)),
+                        T_CPI,
                         theme::TEXT,
                         "Cycles per instruction",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        2,
                         "Cycles",
                         st.map(|s| widgets::fmt_count(s.cycles)),
+                        T_COUNT,
                         theme::TEXT,
                         "Simulated cycles",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        3,
                         "Insts",
                         st.map(|s| widgets::fmt_count(s.insts)),
+                        T_COUNT,
                         theme::TEXT,
                         "Committed instructions",
                     );
                     let mpki = core.map(|c| c.branch_mpki);
                     let mpki_c = if mpki.unwrap_or(0.0) > 5.0 { theme::WARN } else { theme::TEXT };
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        4,
                         "Branch MPKI",
                         mpki.map(|v| format!("{v:.2}")),
+                        T_MPKI,
                         mpki_c,
                         "Branch mispredictions per 1000 instructions",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        5,
                         "Pred. acc.",
                         core.map(|c| pct(c.bpred.accuracy())),
+                        T_PCT,
                         theme::TEXT,
                         "Branch prediction accuracy",
                     );
                     let l1 = st.and_then(|s| s.level_miss_rate("l1d"));
                     let l1_c = if l1.unwrap_or(0.0) > 0.10 { theme::WARN } else { theme::TEXT };
-                    chip(ui, &mut full, "L1D miss", l1.map(pct), l1_c, "L1 data cache miss rate");
-                    chip(
+                    strip.chip(ui, 6, "L1D miss", l1.map(pct), T_PCT, l1_c, "L1 data cache miss rate");
+                    strip.chip(
                         ui,
-                        &mut full,
+                        7,
                         "L2 miss",
                         st.and_then(|s| s.level_miss_rate("l2")).map(pct),
+                        T_PCT,
                         theme::TEXT,
                         "L2 cache miss rate (of L2 accesses)",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        8,
                         "Load lat.",
-                        core.map(|c| format!("{:.1} cyc", c.avg_load_latency)),
+                        core.map(|c| fmt_latency(c.avg_load_latency)),
+                        T_LAT,
                         theme::TEXT,
                         "Average load latency",
                     );
                     if core.map(|c| c.avg_rob_occupancy > 0.0).unwrap_or(false) {
-                        chip(
+                        strip.chip(
                             ui,
-                            &mut full,
+                            9,
                             "ROB occ.",
                             core.map(|c| format!("{:.0}", c.avg_rob_occupancy)),
+                            T_ROB,
                             theme::TEXT,
                             "Average reorder-buffer occupancy",
                         );
                     }
                     if let Some(c) = core {
                         let slots = c.topdown.slots.max(1) as f64;
-                        chip(
+                        strip.chip(
                             ui,
-                            &mut full,
+                            10,
                             "Retiring",
                             Some(pct(c.topdown.retiring as f64 / slots)),
+                            T_PCT,
                             theme::SUCCESS,
                             "Top-down: share of issue slots doing useful work",
                         );
@@ -1807,11 +2311,12 @@ impl App {
                     // Under MIMD every issue slot holds one thread: there are
                     // no SG instructions and no SIMD lanes to be idle.
                     let mimd = st.is_some_and(|s| s.exec_model == "mimd");
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        0,
                         "IPC",
                         st.map(|s| format!("{:.2}", s.ipc)),
+                        T_GPU_IPC,
                         theme::ACCENT,
                         if mimd {
                             "Thread instructions issued per cycle (all CUs)"
@@ -1819,19 +2324,21 @@ impl App {
                             "SG instructions per cycle (all CUs)"
                         },
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        1,
                         "Cycles",
                         st.map(|s| widgets::fmt_count(s.cycles)),
+                        T_COUNT,
                         theme::TEXT,
                         "Kernel cycles",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        2,
                         if mimd { "Issued" } else { "SG insts" },
                         st.map(|s| widgets::fmt_count(s.warp_insts)),
+                        T_COUNT,
                         theme::TEXT,
                         if mimd {
                             "Instructions issued by the MIMD cores"
@@ -1839,52 +2346,66 @@ impl App {
                             "Sub-Group (SG) instructions issued"
                         },
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        3,
                         "Occupancy",
                         st.map(|s| pct(s.achieved_occupancy)),
+                        T_PCT,
                         theme::TEXT,
                         "Achieved occupancy (average active SGs / maximum)",
                     );
                     if mimd {
-                        chip(
+                        strip.chip(
                             ui,
-                            &mut full,
+                            4,
                             "Core util.",
                             st.map(|s| pct(s.issue_utilization)),
+                            T_PCT,
                             theme::TEXT,
                             "Issue slots of the MIMD cores that issued an instruction",
                         );
                     } else {
-                        chip(
+                        strip.chip(
                             ui,
-                            &mut full,
+                            4,
                             "SIMD eff.",
                             st.map(|s| pct(s.simd_efficiency)),
+                            T_PCT,
                             theme::TEXT,
                             "Average active lanes per SG instruction",
                         );
                     }
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        5,
                         "Coalescing",
                         st.map(|s| pct(s.coalescing_efficiency)),
+                        T_PCT,
                         theme::TEXT,
                         "Requested bytes / transferred bytes",
                     );
-                    chip(
+                    strip.chip(
                         ui,
-                        &mut full,
+                        6,
                         "L1 hit",
                         st.map(|s| pct(s.l1_hit_rate)),
+                        T_PCT,
                         theme::TEXT,
                         "L1 data cache hit rate",
                     );
-                    chip(ui, &mut full, "L2 hit", st.map(|s| pct(s.l2_hit_rate)), theme::TEXT, "L2 cache hit rate");
+                    strip.chip(
+                        ui,
+                        7,
+                        "L2 hit",
+                        st.map(|s| pct(s.l2_hit_rate)),
+                        T_PCT,
+                        theme::TEXT,
+                        "L2 cache hit rate",
+                    );
                 }
             }
+            strip.slots.store(ui, id);
         });
     }
 
@@ -2051,10 +2572,10 @@ impl App {
                 theme::mix(theme::BG, theme::SUCCESS, 0.08),
                 "Running".to_string(),
                 vec![
-                    BannerField::num("", format!("{:.1}", self.elapsed_run()), " s"),
-                    BannerField::num("", widgets::fmt_sep(s.cycle), " cycles"),
-                    BannerField::num("", widgets::fmt_sep(st.insts), " instructions"),
-                    BannerField::num("IPC ", format!("{:.3}", st.ipc), ""),
+                    BannerField::num("", format!("{:.1}", self.elapsed_run()), " s").like("888.8"),
+                    BannerField::num("", widgets::fmt_sep(s.cycle), " cycles").like(T_SEP),
+                    BannerField::num("", widgets::fmt_sep(st.insts), " instructions").like(T_SEP),
+                    BannerField::num("IPC ", fmt_ipc(st.ipc), "").like(T_IPC),
                 ],
             )
         } else if s.done {
@@ -2080,9 +2601,11 @@ impl App {
                     )]
                 } else {
                     vec![
+                        // Paused, the numbers do not change: the sentence
+                        // flows (fixed slots are for a running banner).
                         BannerField::num("cycle ", widgets::fmt_sep(s.cycle), ""),
                         BannerField::num("", widgets::fmt_sep(st.insts), " instructions"),
-                        BannerField::num("IPC ", format!("{:.3}", st.ipc), ""),
+                        BannerField::num("IPC ", fmt_ipc(st.ipc), ""),
                     ]
                 },
             )
@@ -2176,28 +2699,42 @@ impl App {
         let mut open = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(12.0);
-            ui.label(RichText::new("Simulate a processor in seconds").family(theme::semibold()).size(26.0).color(theme::TEXT));
-            ui.label(
-                RichText::new(
+            let gpu_home = self.mode == Mode::Gpu;
+            let (title, intro, button, formats) = if gpu_home {
+                (
+                    "Simulate a GPU kernel in seconds",
+                    "Pick a kernel below. It opens in the Kernel tab with its launch ready; Launch runs it and the GPU \
+                     views fill in: occupancy, the CU pipelines, memory traffic and the timeline.",
+                    "Open GPU kernel...",
+                    "SIMT assembly, OpenCL C, SPIR-V or a launch plan. You can also drop a file here.",
+                )
+            } else {
+                (
+                    "Simulate a processor in seconds",
                     "Pick a program below. It loads, starts running at a watchable speed, and every view fills in live: \
                      the pipeline diagram, top-down analysis, caches and branch prediction.",
+                    "Open program...",
+                    "ELF (RISC-V or x86-64), RISC-V assembly, a checkpoint or a gem5 trace. You can also drop a file here.",
                 )
-                .size(14.5)
-                .color(theme::TEXT_2),
-            );
+            };
+            ui.label(RichText::new(title).family(theme::semibold()).size(26.0).color(theme::TEXT));
+            ui.label(RichText::new(intro).size(14.5).color(theme::TEXT_2));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if widgets::button_sized(ui, Some(Icon::Open), "Open program...", Kind::Primary, 34.0).clicked() {
+                if widgets::button_sized(ui, Some(Icon::Open), button, Kind::Primary, 34.0).clicked() {
                     open = true;
                 }
-                ui.label(theme::hint("ELF (RISC-V or x86-64), RISC-V assembly, gem5 trace or SIMT kernel. You can also drop a file here."));
+                ui.add(egui::Label::new(theme::hint(formats)).wrap());
             });
             ui.add_space(16.0);
-            for g in [Group::Demo, Group::Benchmark, Group::Assembly, Group::Gpu, Group::Trace] {
-                let items: Vec<Entry> = self
-                    .catalog
-                    .iter()
-                    .filter(|e| e.group == g && !(g == Group::Benchmark && e.isa != "RISC-V" && e.title != "CoreMark" && e.title != "Dhrystone 2.1"))
+            let gpu = self.mode == Mode::Gpu;
+            let all = self.catalog.clone();
+            for g in Group::ALL {
+                // x86-64 builds of the benchmarks stay in the menu, but for CoreMark and Dhrystone.
+                let items: Vec<Entry> = catalog::for_mode(&all, gpu, g)
+                    .into_iter()
+                    .filter(|e| !(g == Group::Benchmark && e.isa != "RISC-V" && e.title != "CoreMark" && e.title != "Dhrystone 2.1"))
+                    .filter(|e| !(g == Group::Parallel && e.isa != "RISC-V"))
                     .cloned()
                     .collect();
                 if items.is_empty() {
@@ -2206,6 +2743,12 @@ impl App {
                 ui.label(theme::caption(g.title()));
                 if g == Group::Benchmark {
                     ui.label(theme::hint("CoreMark, Dhrystone and Embench-IoT, prebuilt as static Linux binaries (sources in examples/third_party)."));
+                }
+                if g == Group::Parallel {
+                    ui.label(theme::hint("One process, several threads: starting one turns on multithreaded simulation with a core per thread."));
+                }
+                if g == Group::Mine {
+                    ui.label(theme::hint("Programs you imported with a description. Right-click one to edit or remove it."));
                 }
                 ui.add_space(6.0);
                 let gap = 12.0;
@@ -2216,8 +2759,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for e in row {
-                            let r = example_card(ui, e, cw);
+                            let r = example_card(ui, e, cw).on_hover_ui(|ui| catalog::tooltip_ui(ui, &all, e));
                             self.marks.insert(format!("card:{}:{}", e.title, e.isa), r.rect);
+                            self.saved_row_menu(&r, e);
                             if r.clicked() {
                                 chosen = Some(e.clone());
                             }
@@ -2251,7 +2795,7 @@ impl App {
             }
         }
         if open {
-            self.wizard.open_fresh();
+            self.open_import();
         }
     }
 
@@ -2317,13 +2861,22 @@ impl App {
         match act {
             WizardAction::None => {}
             WizardAction::Browse => {
-                let mut d = rfd::FileDialog::new()
-                    .set_title("Choose a program to import")
-                    .add_filter("All supported", &["s", "S", "asm", "o", "elf", "csv", "simt", "rv64", "x86", "bin"])
-                    .add_filter("Executables and objects (ELF)", &["*"])
-                    .add_filter("RISC-V assembly", &["s", "S", "asm"])
-                    .add_filter("gem5 CSV trace", &["csv"])
-                    .add_filter("SIMT GPU kernel", &["simt"]);
+                let mut d = if self.wizard.gpu {
+                    crate::dialogs::FileDialog::new()
+                        .set_title("Choose a GPU kernel to import")
+                        .add_filter("GPU kernel or launch plan", &["simt", "cl", "spv", "toml"])
+                        .add_filter("Any file", &["*"])
+                } else {
+                    crate::dialogs::FileDialog::new()
+                        .set_title("Choose a program to import")
+                        .add_filter(
+                            "All supported",
+                            &["s", "S", "asm", "o", "elf", "csv", "rv64", "x86", "bin", "ckpt"],
+                        )
+                        .add_filter("Executables, objects and checkpoints", &["*"])
+                        .add_filter("RISC-V assembly", &["s", "S", "asm"])
+                        .add_filter("gem5 CSV trace", &["csv"])
+                };
                 if let Some(dir) = &self.wizard.last_dir {
                     d = d.set_directory(dir);
                 }
@@ -2332,8 +2885,17 @@ impl App {
                     self.wizard.go(1, true);
                 }
             }
+            WizardAction::BrowseStdin => {
+                let mut d = crate::dialogs::FileDialog::new().set_title("Choose the program's standard input");
+                if let Some(dir) = &self.wizard.last_dir {
+                    d = d.set_directory(dir);
+                }
+                if let Some(p) = d.pick_file() {
+                    self.wizard.stdin = p.display().to_string();
+                }
+            }
             WizardAction::BrowseDir => {
-                let mut d = rfd::FileDialog::new().set_title("Choose a directory of gem5 traces");
+                let mut d = crate::dialogs::FileDialog::new().set_title("Choose a directory of gem5 traces");
                 if let Some(dir) = &self.wizard.last_dir {
                     d = d.set_directory(dir);
                 }
@@ -2344,7 +2906,6 @@ impl App {
             }
             WizardAction::OpenExamples => {
                 self.wizard.close();
-                self.mode = Mode::Cpu;
                 self.tab = Tab::Home;
             }
             WizardAction::OpenDirect => {
@@ -2356,29 +2917,39 @@ impl App {
         }
     }
 
-    /// Load what the wizard configured, and optionally start it.
-    fn wizard_apply(&mut self, run: bool) {
+    /// Load what the wizard configured, and optionally start it; save it
+    /// into "Your programs" when asked.
+    pub(crate) fn wizard_apply(&mut self, run: bool) {
         let (Some(src), Some(ins)) = (self.wizard.source.clone(), self.wizard.inspection.clone()) else { return };
-        let name = src.name();
-        if ins.kind == ImportKind::Simt {
+        self.drop_entry_overrides();
+        let file_name = src.name();
+        let name = match self.wizard.name.trim() {
+            "" => file_name.clone(),
+            n => n.to_string(),
+        };
+        let spec = match self.wizard.run_spec() {
+            Ok(s) => s,
+            Err(e) => return self.toast(Level::Error, e),
+        };
+        if ins.kind.is_gpu() {
             let ImportSource::File(path) = &src else { return };
-            match std::fs::read_to_string(path) {
-                Ok(t) => {
-                    self.kernel_src = t;
-                    self.kernel_name = name.clone();
+            match crate::programs::load_gpu_file(path, None) {
+                Ok(mut g) => {
                     let gp = self.wizard.gpu_preset.clone();
-                    if gp != self.gpu_preset {
+                    if gp != self.gpu_preset && g.preset.is_none() {
                         self.set_gpu_preset(&gp);
                     }
-                    self.assemble();
-                    self.mode = Mode::Gpu;
+                    g.name = name.clone();
+                    self.open_gpu_program(g);
                     self.tab = Tab::Launch;
+                    self.note_recent(path, crate::session::RecentKind::Program);
+                    let saved = self.wizard.save.then(|| self.save_from_wizard()).flatten();
                     if run && self.kernel.is_ok() {
                         self.launch_gpu();
                         self.tab = Tab::GpuDashboard;
                     }
                     self.wizard.close();
-                    self.toast(Level::Info, format!("Imported {name}"));
+                    self.toast(Level::Info, imported_note(&name, saved.is_some()));
                 }
                 Err(e) => self.toast(Level::Error, format!("{name}: {e}")),
             }
@@ -2390,10 +2961,12 @@ impl App {
         if preset != self.preset {
             if let Some(c) = config::preset(&preset) {
                 self.preset = preset;
+                self.arch_file = None;
                 self.cfg_editor.defaults = serde_json::to_value(&c).unwrap_or_default();
                 self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap_or_default();
             }
         }
+        let w = &self.wizard;
         if let Some(sim) = self.cfg_value.get_mut("sim").and_then(|v| v.as_object_mut()) {
             sim.insert("max_insts".into(), w.max_insts.into());
             sim.insert("warmup_insts".into(), w.warmup.into());
@@ -2404,16 +2977,20 @@ impl App {
                 smp.insert("interval_insts".into(), w.interval.into());
             }
         }
-        let mut args = vec![name.clone()];
+        // argv[0] is the file's name (as the CLI gives it), whatever the
+        // program is called in the menu.
+        let mut args = vec![file_name.clone()];
         args.extend(w.argv());
         let small = w.dry_insts().map(|n| n <= 2_000_000).unwrap_or(ins.kind == ImportKind::Asm);
         let source = match &src {
-            ImportSource::Pasted(t) => Source::Program { prog: Program::RiscvAsm(t.clone()), name: name.clone(), args },
+            ImportSource::Pasted(t) => {
+                Source::Program { prog: Program::RiscvAsm(t.clone()), name: name.clone(), args, io: spec }
+            }
             ImportSource::File(p) if ins.kind == ImportKind::Trace => {
                 Source::Trace { path: p.to_string_lossy().into_owned() }
             }
             ImportSource::File(p) => match Program::from_file(&p.to_string_lossy()) {
-                Ok(prog) => Source::Program { prog, name: name.clone(), args },
+                Ok(prog) => Source::Program { prog, name: name.clone(), args, io: spec },
                 Err(e) => return self.toast(Level::Error, format!("{name}: {e}")),
             },
         };
@@ -2425,19 +3002,21 @@ impl App {
         if self.source.is_none() {
             return;
         }
+        let saved = self.wizard.save.then(|| self.save_from_wizard()).flatten();
         self.wizard.close();
         self.set_speed(if watch { crate::wizard::WATCH_SPEED } else { 0 });
+        let note = imported_note(&name, saved.is_some());
         if run && sampling {
-            self.send(Cmd::RunSampled);
-            self.tab = Tab::Dashboard;
-            self.toast(Level::Info, format!("Sampling {name}: the estimate appears when the run completes"));
+            if self.start(Start::Sampled) {
+                self.tab = Tab::Dashboard;
+                self.toast(Level::Info, format!("Sampling {name}: the estimate appears when the run completes"));
+            }
         } else if run {
-            self.send(Cmd::Run);
-            self.running = true;
-            self.last_error = None;
-            self.run_started = Some(Instant::now());
+            if !self.start(Start::Run) {
+                return;
+            }
             self.tab = if small && watch { Tab::Pipeline } else { Tab::Dashboard };
-            self.toast(Level::Info, format!("Running {name}"));
+            self.toast(Level::Info, if saved.is_some() { note } else { format!("Running {name}") });
         } else {
             self.tab = Tab::Pipeline;
             self.toast(Level::Info, format!("Loaded {name}: press Run, or Step to go cycle by cycle"));
@@ -2453,22 +3032,31 @@ impl App {
     }
 }
 
+/// The toast after an import.
+fn imported_note(name: &str, saved: bool) -> String {
+    if saved {
+        format!("Imported {name}; saved to Your programs")
+    } else {
+        format!("Imported {name}")
+    }
+}
+
 const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
 const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.6) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.7) [Computer software]. https://github.com/leondavi/simpipe";
 
 const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.6},
+  version = {0.1.7},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
 
-fn gpu_preset_desc(n: &str) -> String {
+pub(crate) fn gpu_preset_desc(n: &str) -> String {
     match gpu::preset(n) {
         Some(c) => format!(
             "{} CU{}, SG size {}, {} SGs/CU, {} scheduling",
@@ -2488,6 +3076,87 @@ pub(crate) fn chunk_label(n: u64) -> String {
         format!("{}K", n / 1_000)
     } else {
         n.to_string()
+    }
+}
+
+// --------------------------------------------------------- live statistics
+// Templates of the widest realistic value of each live statistic, which size
+// its fixed-width slot (the values are monospace, so digits do not jitter).
+/// CPU IPC: up to 88.888 (64 four-wide cores stay below it).
+pub(crate) const T_IPC: &str = "88.888";
+/// CPI: up to 88.888 (a run stalled on memory early on may widen it once).
+pub(crate) const T_CPI: &str = "88.888";
+/// Counts in [`widgets::fmt_count`]: up to 999.99M, or 999.99G.
+pub(crate) const T_COUNT: &str = "888.88M";
+pub(crate) const T_PCT: &str = "100.0%";
+pub(crate) const T_MPKI: &str = "888.88";
+pub(crate) const T_LAT: &str = "888.8 cyc";
+pub(crate) const T_ROB: &str = "8888";
+/// GPU IPC: up to 888.88 (all CUs).
+pub(crate) const T_GPU_IPC: &str = "888.88";
+/// Cycles with thousands separators: up to 9,999,999 (longer runs widen it once).
+pub(crate) const T_SEP: &str = "8,888,888";
+
+/// Font size of the metrics strip's values.
+const STRIP_VALUE: f32 = 13.0;
+
+fn fmt_ipc(v: f64) -> String {
+    format!("{v:.3}")
+}
+
+fn fmt_latency(v: f64) -> String {
+    format!("{v:.1} cyc")
+}
+
+/// Width of a stat pill's value `text`.
+fn pill_w(ui: &egui::Ui, text: &str) -> f32 {
+    widgets::text_width(ui, text, FontId::monospace(widgets::PILL_VALUE_FONT))
+}
+
+/// Width of a metrics-strip value `text`.
+fn strip_w(ui: &egui::Ui, text: &str) -> f32 {
+    widgets::text_width(ui, text, FontId::monospace(STRIP_VALUE))
+}
+
+/// The metrics strip being laid out: its fixed slots, and whether it is full.
+struct Strip {
+    full: bool,
+    slots: widgets::Slots,
+}
+
+impl Strip {
+    /// A caption and its value in slot `i`, right-aligned in a fixed width
+    /// sized from `template`. A chip that does not fit is left out, with
+    /// the ones after it (never overlapping).
+    #[allow(clippy::too_many_arguments)]
+    fn chip(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        label: &str,
+        value: Option<String>,
+        template: &str,
+        color: Color32,
+        tip: &str,
+    ) {
+        let v = value.unwrap_or_else(|| "-".to_string());
+        let cap = theme::caption(label);
+        let cap_w = egui::WidgetText::from(cap.clone())
+            .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+            .size()
+            .x;
+        let (tw, vw) = (strip_w(ui, template), strip_w(ui, &v));
+        let need = cap_w + self.slots.need(i, tw, vw) + ui.spacing().item_spacing.x * 2.0;
+        self.full |= ui.available_width() < need;
+        if self.full {
+            return;
+        }
+        let w = self.slots.fit(i, tw, vw);
+        ui.label(cap).on_hover_text(tip);
+        widgets::fixed_slot(ui, w, |ui| {
+            ui.label(RichText::new(&v).monospace().size(STRIP_VALUE).color(color)).on_hover_text(tip);
+        });
+        ui.add_space(14.0);
     }
 }
 
@@ -2550,17 +3219,30 @@ fn tab_fit(widths: &[f32], selected: Option<usize>, room: f32, more_w: f32) -> (
 /// windows, or a large interface scale), so the More menu stays in view.
 /// 3 drops the wordmark's name and narrows the pickers; 4 (the narrowest)
 /// shows the run buttons as icons and moves the speed into the More menu.
-fn top_density(ui: &egui::Ui) -> usize {
-    density_for(ui.ctx().content_rect().width())
+/// The CPU transport (step unit, speed) is wider than the GPU one, so the
+/// CPU bar tightens at larger widths.
+fn density_for(w: f32, mode: Mode) -> usize {
+    let steps: [f32; 4] = match mode {
+        Mode::Cpu => TOP_STEPS_CPU,
+        Mode::Gpu => TOP_STEPS_GPU,
+    };
+    steps.iter().position(|&s| w >= s).unwrap_or(4)
 }
 
-fn density_for(w: f32) -> usize {
-    match w {
-        w if w >= 1280.0 => 0,
-        w if w >= 1160.0 => 1,
-        w if w >= 1000.0 => 2,
-        w if w >= 880.0 => 3,
-        _ => 4,
+/// The narrowest window (points) of top-bar densities 0 to 3: the widest
+/// transport of each density (Run again, the longest speed name) fits with
+/// the group spacing before the More menu
+/// (`the_more_menu_keeps_clear_of_the_transport`).
+const TOP_STEPS_CPU: [f32; 4] = [1324.0, 1248.0, 1056.0, 940.0];
+const TOP_STEPS_GPU: [f32; 4] = [1280.0, 1160.0, 1036.0, 892.0];
+
+/// The space between groups of the top bar (and the least between the
+/// transport and the More menu) at density `d`.
+fn top_group_gap(d: usize) -> f32 {
+    if d < 3 {
+        14.0
+    } else {
+        6.0
     }
 }
 
@@ -2629,7 +3311,7 @@ fn isa_color(isa: &str) -> Color32 {
     match isa {
         "RISC-V" => theme::ACCENT,
         "x86-64" => theme::SERIES[1],
-        "SIMT" => theme::ACCENT_2,
+        "SIMT" | "OpenCL" | "SPIR-V" | "plan" => theme::ACCENT_2,
         _ => theme::TEXT_3,
     }
 }
@@ -2692,8 +3374,19 @@ fn catalog_row(ui: &mut egui::Ui, e: &Entry) -> egui::Response {
         FontId::new(13.0, theme::semibold()),
         theme::TEXT,
     );
-    let about: String = e.about.chars().take(70).collect();
-    p.text(r.left_bottom() + vec2(10.0, -5.0), Align2::LEFT_BOTTOM, about, FontId::proportional(11.5), theme::TEXT_3);
+    // One line of the description, cut at a word with an ellipsis.
+    let mut job = egui::text::LayoutJob::single_section(
+        e.about.clone(),
+        egui::TextFormat::simple(FontId::proportional(11.5), theme::TEXT_3),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: w - 20.0,
+        max_rows: 1,
+        break_anywhere: false,
+        overflow_character: Some('\u{2026}'),
+    };
+    let g = ui.fonts_mut(|f| f.layout_job(job));
+    p.galley(r.left_bottom() + vec2(10.0, -5.0 - g.size().y), g, theme::TEXT_3);
     let g = ui.painter().layout_no_wrap(e.isa.to_string(), FontId::new(10.5, theme::semibold()), isa_color(e.isa));
     p.galley(pos2(r.right() - g.size().x - 10.0, r.top() + 8.0), g, isa_color(e.isa));
     resp
@@ -2703,12 +3396,14 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events();
+        self.arch_ingest();
         self.drive_shots(&ctx);
         // Marks from the previous frame drive the scripted demo cursor.
         self.drive_video(&ctx);
         self.marks.clear();
         self.session_frame(&ctx);
         self.compare_poll();
+        self.hash_poll(&ctx);
         self.export_frame(&ctx);
         self.handle_drops(&ctx);
         self.shortcuts(&ctx);
@@ -2767,6 +3462,10 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 self.tabs_row(ui);
                 self.banner(ui);
+                let tab = self.tab;
+                if self.py_tab_note(ui, tab) {
+                    return;
+                }
                 match self.tab {
                     Tab::Home => self.home(ui),
                     Tab::Dashboard => self.dashboard(ui),
@@ -2788,6 +3487,10 @@ impl eframe::App for App {
             });
         self.about_window(&ctx);
         self.settings_window(&ctx);
+        self.python_sheet(&ctx);
+        self.python_trust_sheet(&ctx);
+        self.import_sheet(&ctx);
+        self.programs_sheets(&ctx);
         let act = self.wizard.show(&ctx);
         self.wizard_action(act);
         self.toasts(&ctx);
@@ -2800,8 +3503,35 @@ impl eframe::App for App {
         self.save_session(storage);
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown();
+    }
+
     fn persist_egui_memory(&self) -> bool {
         !self.session.capture
+    }
+}
+
+impl App {
+    /// Stop the background work before the process ends. Threads that only
+    /// compute end with the process; a run in the Python environment and
+    /// the Python-mode installer own child processes, so they are stopped
+    /// (their children killed, a half-made environment removed) first. Takes
+    /// at most a few seconds, and nothing when nothing runs.
+    pub(crate) fn shutdown(&mut self) {
+        self.sweep.cancel();
+        if let Some(h) = &self.prog_hash {
+            h.cancel();
+        }
+        if let Some(d) = &self.wizard.dry {
+            d.cancel();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = self.worker.tx.send(worker::Cmd::Shutdown(tx)).is_ok();
+        self.py_shutdown(worker::SHUTDOWN_WAIT);
+        if asked {
+            let _ = rx.recv_timeout(worker::SHUTDOWN_WAIT + std::time::Duration::from_secs(1));
+        }
     }
 }
 
@@ -2849,14 +3579,20 @@ struct BannerField {
     value: String,
     post: &'static str,
     numeric: bool,
+    /// The widest realistic value, which sizes the slot of a live number.
+    template: &'static str,
 }
 
 impl BannerField {
     fn num(pre: &'static str, value: String, post: &'static str) -> Self {
-        BannerField { pre, value, post, numeric: true }
+        BannerField { pre, value, post, numeric: true, template: "" }
     }
     fn text(value: String) -> Self {
-        BannerField { pre: "", value, post: "", numeric: false }
+        BannerField { pre: "", value, post: "", numeric: false, template: "" }
+    }
+    /// A live number whose slot starts as wide as `template`.
+    fn like(self, template: &'static str) -> Self {
+        BannerField { template, ..self }
     }
 }
 
@@ -2868,9 +3604,23 @@ struct BannerSlots {
     widths: Vec<f32>,
 }
 
-/// Lay out the banner fields. Numbers use the monospace font, right-aligned in
-/// slots that only grow, so labels and separators keep their place while the
-/// values change. The slots reset when the banner state changes or the run restarts.
+/// The tooltip of a menu row, beside the menu (on its right, or on its left
+/// near the screen's right edge) and level with the row, so it never covers
+/// the rows below. `menu_x` is the menu's horizontal extent; `always` shows
+/// it without hover (keyboard focus).
+fn beside_menu(row: &egui::Response, menu_x: egui::Rangef, always: bool) -> egui::Tooltip<'static> {
+    const SIDES: [egui::RectAlign; 1] = [egui::RectAlign::LEFT_START];
+    let mut t = if always { egui::Tooltip::for_widget(row) } else { egui::Tooltip::for_enabled(row) };
+    let anchor = Rect::from_x_y_ranges(menu_x, row.rect.y_range());
+    t.popup = t.popup.anchor(anchor).align(egui::RectAlign::RIGHT_START).align_alternatives(&SIDES).gap(6.0);
+    t
+}
+
+/// Lay out the banner fields. Numbers use the monospace font. Live numbers
+/// (with a template) sit right-aligned in slots that only grow, so labels and
+/// separators keep their place while the values change; the slots reset when
+/// the banner state changes or the run restarts. Other numbers take their own
+/// width, so a still banner reads as one sentence.
 fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerField]) {
     let size = egui::TextStyle::Body.resolve(ui.style()).size;
     let mono = egui::FontId::monospace(size);
@@ -2889,6 +3639,11 @@ fn banner_fields(ui: &mut egui::Ui, title: &str, cycle: u64, fields: &[BannerFie
         // A field that does not fit is left out, with the ones after it;
         // plain text (a stop reason, an error) is shortened instead.
         let galley = ui.painter().layout_no_wrap(f.value.clone(), mono.clone(), theme::TEXT);
+        if f.template.is_empty() {
+            slots.widths[i] = 0.0;
+        } else {
+            slots.widths[i] = slots.widths[i].max(widgets::text_width(ui, f.template, mono.clone()));
+        }
         let need = if f.numeric {
             let parts = [f.pre.trim_end(), f.post.trim_start()];
             parts.iter().filter(|p| !p.is_empty()).map(|p| text_w(ui, p) + gap).sum::<f32>()
@@ -2930,6 +3685,50 @@ mod tests {
     use super::*;
     use eframe::egui::{Event, PointerButton, Pos2, RawInput, Vec2};
 
+    /// The live statistics sit in fixed slots sized from templates: every
+    /// realistic value fits its slot, so the bars keep still as values change.
+    #[test]
+    fn stat_slots_fit_every_realistic_value() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let check = |what: &str, template: &str, values: Vec<String>| {
+                for (w, f) in [(strip_w as fn(&egui::Ui, &str) -> f32, "strip"), (pill_w, "pill")] {
+                    let slot = w(ui, template);
+                    for v in &values {
+                        assert!(w(ui, v) <= slot + 0.01, "{what} ({f}): {v:?} is wider than the slot of {template:?}");
+                    }
+                }
+            };
+            let f = |xs: &[f64], fmt: fn(f64) -> String| xs.iter().map(|&x| fmt(x)).collect::<Vec<_>>();
+            check("IPC", T_IPC, f(&[0.0, 0.5, 4.0, 9.999, 63.999], fmt_ipc));
+            check("CPI", T_CPI, f(&[0.25, 1.0, 12.5, 99.999], |x| format!("{x:.3}")));
+            let counts = [0u64, 7, 9_999, 10_000, 999_949, 1_000_000, 123_456_789, 999_994_999, 999_994_999_999];
+            check("count", T_COUNT, counts.iter().map(|&n| widgets::fmt_count(n)).collect());
+            check("percentage", T_PCT, f(&[0.0, 0.0004, 0.5, 0.9999, 1.0], |x| format!("{:.1}%", x * 100.0)));
+            check("MPKI", T_MPKI, f(&[0.0, 5.5, 99.99, 999.99], |x| format!("{x:.2}")));
+            check("load latency", T_LAT, f(&[0.0, 4.0, 250.5, 999.94], fmt_latency));
+            check("ROB occupancy", T_ROB, f(&[0.0, 56.0, 512.0, 9_999.0], |x| format!("{x:.0}")));
+            check("GPU IPC", T_GPU_IPC, f(&[0.0, 1.83, 55.48, 999.99], |x| format!("{x:.2}")));
+            let cycles = [0u64, 1_329, 1_463_078, 9_999_999];
+            check("cycles", T_SEP, cycles.iter().map(|&n| widgets::fmt_sep(n)).collect());
+            check("elapsed", "888.8", f(&[0.0, 12.3, 999.9], |x| format!("{x:.1}")));
+            // A slot only grows during a run, and starts over with a new one.
+            let id = egui::Id::unique("slots_test");
+            let mut s = widgets::Slots::load(ui, id, 10);
+            assert_eq!(s.fit(0, 50.0, 20.0), 50.0);
+            assert_eq!(s.fit(0, 50.0, 70.0), 70.0, "a longer value widens the slot");
+            s.store(ui, id);
+            let mut s = widgets::Slots::load(ui, id, 20);
+            assert_eq!(s.fit(0, 50.0, 20.0), 70.0, "it stays wide during the run");
+            s.store(ui, id);
+            let mut s = widgets::Slots::load(ui, id, 5);
+            assert_eq!(s.fit(0, 50.0, 20.0), 50.0, "a new run starts over");
+        });
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn speed_menu_lists_every_speed_once_in_rising_order() {
         let mut seen = vec![0; SPEEDS.len()];
@@ -2966,11 +3765,138 @@ mod tests {
         (app, ctx)
     }
 
+    /// Drain the worker's events until the launch shows cycle `want` (or 20
+    /// seconds pass); returns the cycle shown.
+    fn wait_gpu_cycle(app: &mut App, want: u64) -> u64 {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            app.drain_events();
+            let c = app.gpu_result.as_ref().map(|r| r.stats.cycles);
+            if c == Some(want) || Instant::now() > deadline {
+                return c.unwrap_or(u64::MAX);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// saxpy.simt with the arguments its `.params` line declares: buffers
+    /// x and y, scalars n and a.
+    fn load_saxpy(app: &mut App) {
+        app.kernel_src = include_str!("../../../examples/gpu/saxpy.simt").to_string();
+        app.buffers = vec![
+            BufSpec { ty: BufType::F32, count: 4096, init: "iota".into() },
+            BufSpec { ty: BufType::F32, count: 4096, init: "ones".into() },
+        ];
+        app.scalars = "4096 2.0".into();
+    }
+
+    /// With one cycle per step, every Step advances exactly one cycle: from
+    /// no launch, after a restart, and after running and pausing.
+    #[test]
+    fn gpu_step_with_one_cycle_per_step() {
+        let (mut app, _ctx) = app();
+        app.mode = Mode::Gpu;
+        load_saxpy(&mut app);
+        app.set_gpu_chunk(1);
+        // Step from nothing: a paused launch at 0, then exactly 1 cycle.
+        app.gpu_step();
+        assert!(app.gpu_busy && app.gpu_started && !app.gpu_running);
+        assert_eq!(wait_gpu_cycle(&mut app, 1), 1, "first step");
+        for k in 2..=5u64 {
+            app.gpu_step();
+            assert_eq!(wait_gpu_cycle(&mut app, k), k, "step {k}");
+        }
+        // Reset: a fresh launch at cycle 0, offering Launch.
+        app.gpu_restart();
+        assert!(app.gpu_busy && !app.gpu_started && !app.gpu_running);
+        assert_eq!(wait_gpu_cycle(&mut app, 0), 0, "restart shows cycle 0");
+        app.gpu_step();
+        assert_eq!(wait_gpu_cycle(&mut app, 1), 1, "first step after restart");
+        // Run, pause, then step: one more cycle after the pause point.
+        app.set_gpu_speed(worker::GpuSpeed::Watch);
+        app.gpu_toggle();
+        assert!(app.gpu_running);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        app.gpu_toggle();
+        assert!(!app.gpu_running);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        app.drain_events();
+        let at = app.gpu_result.as_ref().unwrap().stats.cycles;
+        assert!(at > 1, "Watch speed advanced ({at})");
+        assert!(!app.gpu_running, "paused after the pause snapshot");
+        app.gpu_step();
+        assert_eq!(wait_gpu_cycle(&mut app, at + 1), at + 1, "step after pause from {at}");
+    }
+
+    /// Until the first WGs issue (kernel launch plus WG launch latency) the
+    /// app says the launch is starting, and the Step menu's entry jumps
+    /// there in one step, keeping the chosen cycles per step.
+    #[test]
+    fn gpu_launch_overhead_is_announced_and_skippable() {
+        let (mut app, _ctx) = app();
+        app.mode = Mode::Gpu;
+        load_saxpy(&mut app);
+        assert_eq!(app.gpu_first_issue_pending(), None, "no launch");
+        app.set_gpu_chunk(1);
+        app.gpu_step();
+        assert_eq!(wait_gpu_cycle(&mut app, 1), 1);
+        let cfg = app.gpu_cfg().unwrap();
+        let first = (cfg.kernel_launch_latency + cfg.block_launch_latency) as u64;
+        assert_eq!(app.gpu_first_issue_pending(), Some(first));
+        app.gpu_step_to_first_issue();
+        assert_eq!(wait_gpu_cycle(&mut app, first), first);
+        assert_eq!(app.gpu_first_issue_pending(), None, "the first WGs issue now");
+        assert_eq!(app.gpu_chunk, 1);
+        app.gpu_step();
+        assert_eq!(wait_gpu_cycle(&mut app, first + 1), first + 1, "one cycle per step again");
+        let issued = app.gpu_result.as_ref().unwrap().stats.warp_insts;
+        assert!(issued > 0, "SGs issue from cycle {first}");
+    }
+
+    #[test]
+    fn a_restarted_gpu_launch_waits_at_cycle_0_and_offers_launch() {
+        let (mut app, _ctx) = app();
+        app.mode = Mode::Gpu;
+        app.launch_gpu_with(true);
+        assert!(app.gpu_busy && app.gpu_started);
+        app.gpu_restart();
+        // A fresh launch is prepared but nobody ran or stepped it yet: the
+        // transport offers "Launch", not "Resume".
+        assert!(app.gpu_busy, "the restart prepares a launch at cycle 0");
+        assert!(!app.gpu_started && !app.gpu_running);
+        app.gpu_toggle();
+        assert!(app.gpu_started && app.gpu_running);
+        app.gpu_toggle();
+        assert!(app.gpu_started && !app.gpu_running, "pausing a started launch offers Resume");
+    }
+
+    #[test]
+    fn a_launch_assembles_an_edited_kernel() {
+        let (mut app, _ctx) = app();
+        app.mode = Mode::Gpu;
+        app.kernel_src = include_str!("../../../examples/gpu/saxpy.simt").to_string();
+        assert_ne!(app.kernel_src, app.gpu_assembled_src);
+        app.launch_gpu_with(false);
+        assert_eq!(app.kernel.as_ref().map(|k| k.name.as_str()), Ok("saxpy"));
+        assert_eq!(app.kernel_src, app.gpu_assembled_src);
+        assert!(app.gpu_busy && !app.gpu_started);
+        app.gpu_restart();
+        // A source with an error launches nothing.
+        let (mut app, _ctx) = self::app();
+        app.mode = Mode::Gpu;
+        app.kernel_src = ".kernel broken\n    not_an_instruction r0\n".to_string();
+        app.launch_gpu_with(true);
+        assert!(app.kernel.is_err() && !app.gpu_busy);
+    }
+
     /// One frame of the whole app in a window of `size` points.
     fn frame(app: &mut App, ctx: &egui::Context, size: Vec2, events: Vec<Event>) {
         let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), events, ..Default::default() };
         let mut f = eframe::Frame::_new_kittest();
-        let _ = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut f));
+        // The textures (the font atlas) have no renderer here: drop them
+        // explicitly, as epaint asks in builds with debug assertions.
+        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut f));
+        out.textures_delta.clear();
     }
 
     fn click(app: &mut App, ctx: &egui::Context, size: Vec2, at: Pos2) {
@@ -3125,10 +4051,47 @@ mod tests {
 
     #[test]
     fn the_top_bar_tightens_with_the_width() {
-        assert_eq!(density_for(1600.0), 0);
-        assert_eq!(density_for(1100.0), 2);
-        assert_eq!(density_for(900.0), 3);
-        assert_eq!(density_for(800.0), 4);
+        for mode in [Mode::Cpu, Mode::Gpu] {
+            assert_eq!(density_for(1600.0, mode), 0);
+            assert_eq!(density_for(1100.0, mode), 2);
+            assert_eq!(density_for(800.0, mode), 4);
+            let d: Vec<usize> = (700..2000).step_by(10).map(|w| density_for(w as f32, mode)).collect();
+            assert!(d.windows(2).all(|p| p[0] >= p[1]), "density never grows with the width");
+        }
+        assert_eq!(density_for(1280.0, Mode::Cpu), 1);
+        assert_eq!(density_for(1280.0, Mode::Gpu), 0);
+        assert_eq!(density_for(900.0, Mode::Gpu), 3);
+    }
+
+    /// The transport's last button (reset) and the More menu keep the bar's
+    /// group spacing at every width and density, in both modes, with the
+    /// widest labels (Run again, the longest speed).
+    #[test]
+    fn the_more_menu_keeps_clear_of_the_transport() {
+        let (mut a, ctx) = app();
+        let size = vec2(1600.0, 900.0);
+        a.load_demo(0);
+        a.toggle_run();
+        until(&mut a, &ctx, size, |a| a.snap.as_ref().is_some_and(|s| s.done));
+        let longest = (0..SPEEDS.len()).max_by_key(|&i| SPEEDS[i].label.len()).unwrap();
+        a.select_speed(longest);
+        let mut worst = Vec::new();
+        for mode in [Mode::Cpu, Mode::Gpu] {
+            a.mode = mode;
+            a.tab = if mode == Mode::Cpu { Tab::Dashboard } else { Tab::GpuDashboard };
+            for w in (720..=1920).step_by(4) {
+                let size = vec2(w as f32, 800.0);
+                frame(&mut a, &ctx, size, vec![]);
+                frame(&mut a, &ctx, size, vec![]);
+                let (reset, more) = (a.marks["reset"], a.marks["more"]);
+                let d = density_for(w as f32, mode);
+                let gap = more.left() - reset.right();
+                if gap + 0.5 < top_group_gap(d) {
+                    worst.push(format!("{mode:?} {w} d{d}: gap {gap:.1}"));
+                }
+            }
+        }
+        assert!(worst.is_empty(), "More menu crowds the transport:\n{}", worst.join("\n"));
     }
 
     #[test]
@@ -3136,6 +4099,7 @@ mod tests {
         let mut c = Console::default();
         let snap = |c: &mut Console, out: &str, reset: bool, skipped: u64| {
             let mut s = Snapshot {
+                gen: 0,
                 stats: Default::default(),
                 all_cores: Default::default(),
                 pipeview: vec![],

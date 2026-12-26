@@ -262,7 +262,7 @@ fn gpu1() -> Gpu {
     Gpu::new(c).unwrap()
 }
 
-/// Shared memory is one bank array per SM serving one wavefront per cycle:
+/// Shared memory is one bank array per SM serving one round of bank accesses per cycle:
 /// a warp access with conflict degree `d` occupies it for `d` cycles,
 /// whichever LD/ST unit issued it. 8 warps x 64 loads at word stride `s`
 /// need 512 * gcd(s, 32) cycles (512 for s = 1: the units issue one warp

@@ -119,9 +119,11 @@ impl SweepState {
         for _ in 0..threads {
             let (values, next, tx, base, source, path) =
                 (values.clone(), next.clone(), tx.clone(), base.clone(), source.clone(), path.clone());
-            let (cancel, live) = (self.cancel.clone(), self.live.clone());
-            live.fetch_add(1, Ordering::SeqCst);
+            let cancel = self.cancel.clone();
+            self.live.fetch_add(1, Ordering::SeqCst);
+            let live = LiveThread(self.live.clone());
             thread::spawn(move || {
+                let _live = live;
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= values.len() || cancel.load(Ordering::Relaxed) {
@@ -133,7 +135,6 @@ impl SweepState {
                         break;
                     }
                 }
-                live.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }
@@ -190,6 +191,15 @@ impl SweepState {
     }
 }
 
+/// Counts a sweep thread as live until it ends, however it ends.
+struct LiveThread(Arc<AtomicUsize>);
+
+impl Drop for LiveThread {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Run one point of the sweep; `None` if it was cancelled.
 fn run_point(
     base: &SimConfig,
@@ -219,15 +229,24 @@ fn run_point(
     if max_insts > 0 {
         cfg.sim.max_insts = max_insts;
     }
-    let r = cfg.set(path, value).map_err(|e| e.to_string()).and_then(|_| source.build(cfg)).and_then(|mut sim| {
-        // In steps, so that a cancel stops the run soon.
-        while sim.run_step().map_err(|e| e.to_string())? {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(String::new());
-            }
+    // A panic in the simulator fails this point instead of ending its
+    // thread (which would leave the sweep running forever).
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if value == tests::PANIC_VALUE {
+            panic!("a test panic");
         }
-        Ok(sim.stats())
-    });
+        cfg.set(path, value).map_err(|e| e.to_string()).and_then(|_| source.build(cfg)).and_then(|mut sim| {
+            // In steps, so that a cancel stops the run soon.
+            while sim.run_step().map_err(|e| e.to_string())? {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(String::new());
+                }
+            }
+            Ok(sim.stats())
+        })
+    }))
+    .unwrap_or_else(|p| Err(format!("internal error: {}", crate::worker::panic_text(&*p))));
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
@@ -261,6 +280,7 @@ mod tests {
             prog: simpipe_core::sim::Program::RiscvAsm(src.into()),
             name: "long".into(),
             args: vec![],
+            io: Default::default(),
         };
         let mut s = SweepState { values: "16, 32, 64, 128".into(), max_insts: 0, ..Default::default() };
         s.start(simpipe_core::config::preset("ooo-small").unwrap(), source);
@@ -277,6 +297,37 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(5));
         assert!(s.results.iter().all(|r| r.is_none()), "no point of a two-billion-iteration loop finished");
         s.poll();
+    }
+
+    /// The sweep value whose point panics (tests only).
+    pub(super) const PANIC_VALUE: &str = "panic-in-test";
+
+    /// A point whose run panics fails with an error; the sweep finishes
+    /// and its threads end.
+    #[test]
+    fn a_panicking_point_fails_and_the_sweep_finishes() {
+        let source = Source::Program {
+            prog: simpipe_core::sim::Program::RiscvAsm(".text\n_start:\n  li a7, 93\n  ecall\n".into()),
+            name: "exit".into(),
+            args: vec![],
+            io: Default::default(),
+        };
+        let mut s = SweepState { values: format!("32, {PANIC_VALUE}, 64"), ..Default::default() };
+        s.start(simpipe_core::config::preset("ooo-small").unwrap(), source);
+        let t0 = std::time::Instant::now();
+        while s.running && t0.elapsed() < std::time::Duration::from_secs(30) {
+            s.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!s.running, "the sweep never finished");
+        let errs: Vec<_> = s.results.iter().map(|r| r.as_ref().unwrap().error.clone()).collect();
+        assert_eq!(errs[0], None);
+        assert!(errs[1].as_deref().unwrap_or_default().contains("internal error: a test panic"), "{errs:?}");
+        assert_eq!(errs[2], None);
+        while s.live_threads() > 0 && t0.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(s.live_threads(), 0);
     }
 
     #[test]

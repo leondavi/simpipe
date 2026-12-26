@@ -9,7 +9,7 @@ members = [
 default-members = ["src_rs/simpipe-core", "src_rs/simpipe-cli"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 authors = ["David Leon"]
 license = "GPL-3.0-or-later"
@@ -19,7 +19,9 @@ rust-version = "1.87"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip: floats read back from JSON (Python configurations, the
+# statistics of delegated runs) are the exact values that were written.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "1.2"
 
 [profile.release]

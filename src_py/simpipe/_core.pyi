@@ -5,7 +5,7 @@ Configurations and statistics cross the boundary as JSON strings; the
 :class:`simpipe.Stats`. Methods that simulate release the GIL.
 """
 
-from typing import Dict, List, Optional, Sequence, Tuple, final
+from typing import Any, Dict, List, Optional, Sequence, Tuple, final
 
 _Dim3 = Tuple[int, int, int]
 
@@ -14,7 +14,14 @@ __all__ = [
     "GpuLaunch",
     "Kernel",
     "Simulation",
+    "_CpuUnitDriver",
     "apply_dram_preset",
+    "arch_discover",
+    "arch_figure",
+    "arch_install",
+    "arch_library",
+    "arch_resolve",
+    "arch_user_dirs",
     "assemble_riscv",
     "bbv",
     "checkpoint",
@@ -23,6 +30,7 @@ __all__ = [
     "disasm_riscv",
     "dram_presets",
     "gpu_config_to_toml",
+    "gpu_normalize_config",
     "gpu_preset_config",
     "gpu_presets",
     "legacy_config",
@@ -32,10 +40,13 @@ __all__ = [
     "legacy_run",
     "normalize_config",
     "opencl_available",
+    "prefetcher_default",
     "preset_config",
     "presets",
+    "python_units",
     "run_functional",
     "run_simpoints",
+    "toml_to_json",
     "version",
 ]
 
@@ -58,6 +69,7 @@ class Simulation:
         env: Optional[Sequence[str]] = None,
         files: Optional[Dict[str, bytes]] = None,
         checkpoint: Optional[bytes] = None,
+        hw: Optional[Any] = None,
     ) -> "Simulation":
         """Give exactly one of ``path``, ``asm``, ``elf``, ``x86_code``,
         ``csv``, ``trace_path`` or ``checkpoint`` (a checkpoint file's
@@ -70,6 +82,9 @@ class Simulation:
     def run(self) -> str:
         """Run to completion; statistics as JSON. Ctrl-C raises
         ``KeyboardInterrupt`` and leaves the simulation where it stopped."""
+    def interrupt(self) -> None:
+        """Make the ``run()`` in progress (or the next one) raise
+        ``KeyboardInterrupt``; callable from any thread."""
     def run_sampled(self) -> str:
         """SMARTS sampled run (``sim.sampling``); sampled statistics as JSON."""
     def stats(self) -> str:
@@ -149,6 +164,9 @@ class Kernel:
     def regs_used(self) -> int:
         """Registers per thread."""
     @property
+    def param_kinds(self) -> List[str]:
+        """The kind of every parameter (``"buffer"`` or ``"scalar"``) when the kernel declares them, else empty."""
+    @property
     def shared_bytes(self) -> int:
         """Local memory per WG in bytes."""
     @property
@@ -162,8 +180,9 @@ class Gpu:
     """A simulated SIMT GPU device. While a stepped launch holds it, the
     other methods raise ``RuntimeError``."""
 
-    def __new__(cls, config_json: str) -> "Gpu":
-        """A device with the given complete GPU configuration (JSON)."""
+    def __new__(cls, config_json: str, hw: Optional[Any] = None) -> "Gpu":
+        """A device with the given complete GPU configuration (JSON).
+        ``hw`` is the provider of its ``python:`` custom units."""
     def alloc(self, bytes: int) -> int:
         """Allocate ``bytes`` of global memory; returns the device address."""
     def free_all(self) -> None:
@@ -320,6 +339,9 @@ def dram_presets() -> List[Tuple[str, str]]:
     """The DRAM technology presets as (name, description) pairs."""
 def apply_dram_preset(dram_json: str, name: str, core_ghz: float) -> str:
     """Load a DRAM preset into a DRAM configuration object (JSON)."""
+def prefetcher_default(kind: str) -> Optional[str]:
+    """The default configuration (JSON) of prefetcher ``kind``; ``None``
+    for a kind that is not registered."""
 def normalize_config(json: str) -> str:
     """Validate a (partial) configuration; the complete configuration as JSON."""
 def config_to_toml(json: str) -> str:
@@ -352,3 +374,70 @@ def legacy_regression(trace: str, rgr_json: str, params_json: str = "{}", max_in
     JSON) over the base parameters on a gem5 trace, in parallel on ``jobs``
     threads (0: all). Returns the rows as a JSON list, in permutation order.
     Releases the GIL."""
+
+# --- architecture library (simpipe.arch) ---
+
+def arch_library() -> str:
+    """The built-in architecture library entries (JSON list)."""
+def arch_discover() -> str:
+    """Every discovered architecture, user entries first (JSON list)."""
+def arch_resolve(arg: str) -> str:
+    """Resolve a path or architecture name; JSON object with ``kind``,
+    ``value`` (the partial tree), ``meta`` and ``file``."""
+def toml_to_json(text: str) -> str:
+    """A TOML document as JSON."""
+def arch_user_dirs() -> str:
+    """The user architecture directories in search order (JSON list)."""
+def arch_install(path: str, name: Optional[str] = None, overwrite: bool = False) -> str:
+    """Install an architecture file into the user architectures directory;
+    returns the installed file's path."""
+
+# --- architecture figures ---
+
+def arch_figure(config_json: str, kind: str = "cpu", theme: str = "light", detail: str = "auto", width: int = 1200) -> str:
+    """The SVG figure of a configuration (JSON) of kind ``cpu`` or ``gpu``."""
+
+# --- GPU configuration and hardware components (simpipe.hw) ---
+
+def gpu_normalize_config(json: str) -> str:
+    """Merge a partial GPU configuration (JSON, optionally naming a
+    ``preset``) over its preset; the complete configuration as JSON."""
+
+def python_units(json: str, gpu: bool = False) -> List[Tuple[str, str, str]]:
+    """The Python units ``(name, impl, path)`` of a configuration (JSON; a
+    GPU configuration when ``gpu``): every ``python:`` unit wherever the
+    configuration declares it, by the engine's one scan (a CPU
+    configuration's ``custom.units`` and its heterogeneous GPU's
+    ``gpu.set``)."""
+
+@final
+class _CpuUnitDriver:
+    """A CPU custom unit driven directly through the engine adapter, with a
+    flat memory per hardware thread (tests and benchmarks of
+    ``simpipe.hw``; not part of the API)."""
+
+    def __new__(
+        cls, provider: Any, unit_json: str, core: int = 0, harts: int = 1, mem_bytes: int = ...
+    ) -> "_CpuUnitDriver": ...
+    def call(
+        self,
+        func: int,
+        rs1: int = 0,
+        rs2: int = 0,
+        args: Optional[Sequence[int]] = None,
+        hart: int = 0,
+        pc: int = 0,
+    ) -> Tuple[int, Optional[int], Optional[int], int]:
+        """One call: (rd, latency or None, busy or None, bytes moved)."""
+    def flush(self, hart: int) -> None:
+        """Complete the hardware thread's queued operations."""
+    def bench(
+        self, n: int, func: int, rs1: int = 0, rs2: int = 0, args: Optional[Sequence[int]] = None, hart: int = 0
+    ) -> float:
+        """Host nanoseconds per call over ``n`` calls."""
+    def read(self, addr: int, n: int, hart: int = 0) -> bytes:
+        """Bytes of a hardware thread's memory."""
+    def write(self, addr: int, data: bytes, hart: int = 0) -> None:
+        """Write bytes into a hardware thread's memory."""
+    def report(self) -> Optional[str]:
+        """The unit's summary (JSON), if any."""

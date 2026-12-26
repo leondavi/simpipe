@@ -132,6 +132,7 @@ fn frag_regs(o: &Operand) -> (usize, usize) {
 /// configuration: `tmac` needs a matrix unit, one SG per lane group (not
 /// mimd), and fragments of the size its layout gives for the SG size.
 pub(super) fn check_kernel(cfg: &GpuConfig, k: &Kernel) -> SimResult<()> {
+    super::custom::resolve(cfg, k)?;
     for ins in &k.instrs {
         let Opcode::Tmac(tile) = ins.op else { continue };
         let at = || format!("kernel `{}` line {}", k.name, ins.line);

@@ -1,9 +1,10 @@
-//! The bundled memory and loop-kernel benchmarks (`examples/benchmarks`,
-//! built into `examples/bin/{riscv,x86}`). For each one, the small input
-//! passes the program's own self-check on both ISAs and prints the same
-//! checksum line on both, and on RISC-V `sim.roi_only` times only the kernel
-//! between its region-of-interest markers while the program still runs to
-//! its end.
+//! The bundled self-checking benchmarks built into `examples/bin/{riscv,x86}`:
+//! the memory and loop kernels (`examples/benchmarks`) and the Benchmarks
+//! Game and MachSuite programs (`examples/third_party`). For each one, the
+//! small input passes the program's own self-check on both ISAs and prints
+//! the same checksum line on both (the line a native build prints too), and
+//! on RISC-V `sim.roi_only` times only the kernel between its
+//! region-of-interest markers while the program still runs to its end.
 
 use simpipe_core::config::preset;
 use simpipe_core::sim::{Program, Simulation};
@@ -112,4 +113,80 @@ fn size_argument() {
     let (st, out) = run("riscv", "mem-spmv", &["large"], &[]);
     assert_eq!((st.exit_code, out.as_str()), (Some(2), "usage: mem-spmv [small|medium]\n"));
     assert!(st.insts < 20_000, "{} instructions for a usage error", st.insts);
+}
+
+// The Benchmarks Game programs (examples/third_party/benchmarksgame).
+
+#[test]
+fn bg_nbody() {
+    check("bg-nbody", "bg-nbody small steps=1000 energy=-0.169075164,-0.169087605 checksum=df710cce7594f4f5");
+}
+
+#[test]
+fn bg_spectralnorm() {
+    check("bg-spectralnorm", "bg-spectralnorm small n=64 norm=1.274209131 checksum=de95008baea206e2");
+}
+
+#[test]
+fn bg_fannkuch() {
+    check("bg-fannkuch", "bg-fannkuch small n=7 perms=5040 flips=16 sum=228 checksum=56e3dfcabd336181");
+}
+
+#[test]
+fn bg_binarytrees() {
+    check("bg-binarytrees", "bg-binarytrees small depth=7 nodes=8798 checksum=58a7a78a14dc9f31");
+}
+
+#[test]
+fn bg_fasta() {
+    check("bg-fasta", "bg-fasta small n=1000 bytes=10245 checksum=02f01b9e4cc650b8");
+}
+
+#[test]
+fn bg_mandelbrot() {
+    check("bg-mandelbrot", "bg-mandelbrot small size=64 workers=1 inside=1626 checksum=c95b0cf324adee20");
+}
+
+/// With `sim.multithreaded` the worker count defaults to the cores: four
+/// workers on four cores paint the same image, and the parallel phase (the
+/// region of interest) takes well under half the cycles it takes on one.
+#[test]
+fn bg_mandelbrot_threads() {
+    let mt = [("sim.multithreaded", "true")];
+    let (one, out) = run("riscv", "bg-mandelbrot", &[], &mt);
+    assert_eq!(out, "bg-mandelbrot small size=64 workers=1 inside=1626 checksum=c95b0cf324adee20\n");
+    let (four, out) = run("riscv", "bg-mandelbrot", &[], &[("sim.multithreaded", "true"), ("cores", "4")]);
+    assert_eq!(out, "bg-mandelbrot small size=64 workers=4 inside=1626 checksum=c95b0cf324adee20\n");
+    let (x86, out) = run("x86", "bg-mandelbrot", &["small", "3"], &[("sim.multithreaded", "true"), ("cores", "3")]);
+    assert_eq!(out, "bg-mandelbrot small size=64 workers=3 inside=1626 checksum=c95b0cf324adee20\n");
+    assert_eq!((one.exit_code, four.exit_code, x86.exit_code), (Some(0), Some(0), Some(0)));
+    let roi = |st: &SimStats| st.roi.as_ref().expect("region of interest").cycles;
+    assert!(roi(&four) * 2 < roi(&one), "{} cycles on 4 cores, {} on 1", roi(&four), roi(&one));
+}
+
+// The MachSuite kernels (examples/third_party/machsuite).
+
+#[test]
+fn mach_nw() {
+    check("mach-nw", "mach-nw small length=256 score=183 aligned=271 matches=227 gaps=30 checksum=3a5b53603948683c");
+}
+
+#[test]
+fn mach_kmp() {
+    check("mach-kmp", "mach-kmp small text=65536 pattern=abaababa matches=95 checksum=ad99cc2a831fe049");
+}
+
+#[test]
+fn mach_viterbi() {
+    check("mach-viterbi", "mach-viterbi small states=64 observations=32 cost=2029/64 checksum=33283a5ac3c8714b");
+}
+
+#[test]
+fn mach_radix() {
+    check("mach-radix", "mach-radix small keys=2048 min=383556 max=2145815884 checksum=e4246c8dd67bb087");
+}
+
+#[test]
+fn mach_knn() {
+    check("mach-knn", "mach-knn small atoms=2744 neighbours=16 checksum=3b10b41a6237d647");
 }

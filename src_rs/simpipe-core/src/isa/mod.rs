@@ -254,6 +254,18 @@ pub trait Frontend: Send {
     /// Give the program the GPU of a heterogeneous simulation (its device
     /// system calls, see `hetero`). Frontends without system calls ignore it.
     fn attach_gpu(&mut self, _dev: crate::hetero::DeviceHandle) {}
+
+    /// Give the program its core's custom units (RISC-V `cx`, the
+    /// `SIMPIPE_CX` system call); `hart` is its hart within the core.
+    fn attach_custom(&mut self, _port: crate::ext::CustomPort, _hart: u32) {}
+
+    /// The dynamic timing of custom-unit instruction `seq` (of the unit in
+    /// `slot`). `lines` is cleared, then filled with the call's cache-line
+    /// addresses: reads first, then writes with bit 0 set. `None`: use the
+    /// unit's static timing (counted as a timing fallback).
+    fn custom_timing(&self, _seq: u64, _slot: u8, _lines: &mut Vec<u64>) -> Option<crate::ext::CxTiming> {
+        None
+    }
 }
 
 /// Mutable access to the state the threads of a process share.

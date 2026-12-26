@@ -78,6 +78,9 @@ pub struct RunIo {
     /// initial contents of its in-memory file system: what it writes is
     /// never written back (see [`Simulation::written_files`]).
     pub files: Vec<(String, Vec<u8>)>,
+    /// The implementations of `python:` custom units (none: only
+    /// `builtin:` units can run).
+    pub units: crate::ext::Units,
 }
 
 impl Program {
@@ -89,7 +92,8 @@ impl Program {
                 "{path} is a directory: use Simulation::from_trace_path (`simpipe trace`) for gem5 trace directories"
             )));
         }
-        let data = std::fs::read(path).map_err(|e| SimError::Load(format!("{path}: {e}")))?;
+        let data = crate::hostpath::read_input(path, crate::hostpath::MAX_PROGRAM_BYTES)
+            .map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         if is_elf(&data) {
             return Ok(Program::Elf(data));
         }
@@ -376,6 +380,10 @@ pub struct Simulation {
     alive: Vec<bool>,
     /// Per core: its recent sampling intervals (`cores_snapshot`).
     core_hist: Vec<std::collections::VecDeque<crate::cores::CoreSample>>,
+    /// The custom units of every core (`custom.units`; empty without units).
+    custom: Vec<crate::ext::CustomPort>,
+    /// The queued custom-unit operations were completed at the end of the run.
+    custom_done: bool,
 }
 
 impl Simulation {
@@ -434,7 +442,7 @@ impl Simulation {
                 // Its misses go to the CPU's DRAM: describe that one, so its
                 // roofline and energy see the DRAM it really uses.
                 g.dram = cfg.mem.dram.clone();
-                Some(crate::hetero::DeviceHandle::new(&g)?)
+                Some(crate::hetero::DeviceHandle::with_units(&g, io.units.clone())?)
             }
             None => None,
         };
@@ -452,7 +460,12 @@ impl Simulation {
             }
             false => None,
         };
+        let mut custom = Vec::new();
         for core_id in 0..cfg.cores {
+            // The core's custom units, given to its harts before they run a
+            // single instruction (fast-forward and warm-up call them too).
+            let port = crate::ext::CustomPort::for_core(&cfg, core_id, threads_per_core, &io.units)?;
+            custom.extend(port.clone());
             let l2 = cfg.mem.l2.as_ref().map(|l2| {
                 let mut c = l2.clone();
                 c.name = format!("{}{}", c.name, if cfg.cores > 1 { format!(".{core_id}") } else { String::new() });
@@ -495,6 +508,9 @@ impl Simulation {
                 if let Some(g) = &gpu {
                     fe.attach_gpu(g.clone());
                 }
+                if let Some(p) = &port {
+                    fe.attach_custom(p.clone(), t as u32);
+                }
                 fe.set_uarch(&crate::isa::UarchParams {
                     vlen: cfg.vector.vlen,
                     vec_datapath_bits: cfg.vector.datapath_bits,
@@ -536,11 +552,17 @@ impl Simulation {
                     if core_id == 0 {
                         check_smt_registers(&cfg, &threads[0])?;
                     }
-                    Core::Ooo(Box::new(OooCore::new(core_id, cfg.ooo.clone(), threads, ports, bp, pv, cfg.sim.profile)))
+                    let mut ooo = cfg.ooo.clone();
+                    ooo.fus.extend(crate::ext::custom_pools(&cfg));
+                    Core::Ooo(Box::new(OooCore::new(core_id, ooo, threads, ports, bp, pv, cfg.sim.profile)))
                 }
                 CoreModel::InOrder => Core::InOrder(Box::new(InOrderCore::new(
                     core_id,
-                    cfg.inorder.clone(),
+                    {
+                        let mut ino = cfg.inorder.clone();
+                        ino.fus.extend(crate::ext::custom_pools(&cfg));
+                        ino
+                    },
                     threads,
                     ports,
                     bp,
@@ -588,9 +610,15 @@ impl Simulation {
             process: process.map(crate::threads::ProcessHandle::new),
             gpu,
             core_hist: vec![Default::default(); cfg_cores],
+            custom,
+            custom_done: false,
         };
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
+        }
+        // The units' statistics count the timed part of the run.
+        for p in &sim.custom {
+            p.lock().reset_stats();
         }
         sim.limit_streams();
         Ok(sim)
@@ -890,7 +918,32 @@ impl Simulation {
             self.finish_untimed()?;
             self.stop_reason = Some("program exited".into());
         }
+        if !self.custom.is_empty() && self.is_done() {
+            self.finish_custom()?;
+        }
         Ok(!self.is_done())
+    }
+
+    /// At the end of the run, complete every hart's queued custom-unit
+    /// operations in its own memory (once).
+    #[cold]
+    fn finish_custom(&mut self) -> SimResult<()> {
+        if std::mem::replace(&mut self.custom_done, true) {
+            return Ok(());
+        }
+        for (c, port) in self.cores.iter_mut().zip(&self.custom) {
+            for (hart, th) in c.threads().enumerate() {
+                let pc = th.fe.pc();
+                let r = port.lock().flush_hart(hart as u32, pc, &mut crate::ext::GuestUnitMemory(th.fe.memory()));
+                if let Err(e) = r {
+                    let msg = e.to_string();
+                    self.error = Some(e);
+                    self.stop_reason = Some(format!("error: {msg}"));
+                    return Err(SimError::Other(msg));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// With `sim.roi_only`, run each program to completion functionally once
@@ -1075,6 +1128,7 @@ impl Simulation {
             let mut clock = self.now;
             // Warming updates predictor and cache *state* only: statistics
             // must describe the detailed windows, so save and restore them.
+            self.mem.settle_mshr_stats();
             let cache_stats: Vec<_> = self.mem.caches.iter().map(|c| c.stats.clone()).collect();
             let dram_stats = self.mem.dram.stats.clone();
             for core in self.cores.iter_mut() {
@@ -1090,11 +1144,12 @@ impl Simulation {
                 }
                 bp.stats = bp_stats;
             }
+            // The next detailed window goes on at `self.now`.
+            self.mem.reset_timing_at(self.now);
             for (c, st) in self.mem.caches.iter_mut().zip(cache_stats) {
-                c.stats = st;
+                c.set_stats(st);
             }
             self.mem.dram.stats = dram_stats;
-            self.mem.reset_timing();
             let ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
             if ended {
                 break;
@@ -1141,6 +1196,7 @@ impl Simulation {
 
     /// Snapshot of the statistics so far.
     pub fn stats(&mut self) -> SimStats {
+        self.mem.settle_mshr_stats();
         let cycles = self.now.max(1);
         let mut cores = Vec::new();
         let mut profile: Vec<PcProfile> = Vec::new();
@@ -1226,9 +1282,24 @@ impl Simulation {
             energy: Default::default(),
             gpu: self.gpu.as_ref().map(|g| g.stats()),
             roi: self.process.as_ref().and_then(|p| crate::threads::locked(&p.proc).roi()),
+            custom_units: self.custom.iter().flat_map(|p| p.lock().stats()).collect(),
+            python_components: self.custom_reports(),
         };
         st.energy = crate::energy::cpu_report(&self.cfg, &st);
         st
+    }
+
+    /// Host-side reports of the custom units' implementations, by unit name
+    /// (the name alone for core 0, `name.N` for core N).
+    fn custom_reports(&self) -> BTreeMap<String, serde_json::Value> {
+        let mut out = BTreeMap::new();
+        for (core, p) in self.custom.iter().enumerate() {
+            for (name, r) in p.lock().reports() {
+                let key = if core == 0 { name } else { format!("{name}.{core}") };
+                out.insert(key, r);
+            }
+        }
+        out
     }
 
     /// Program output of thread 0 of core 0 (of the process, with
@@ -1538,7 +1609,7 @@ pub fn load_trace(path: &str, max_insts: usize) -> SimResult<(Vec<Gem5CsvTrace>,
 fn trace_sha256(path: &str, prefix: &str) -> String {
     let p = std::path::Path::new(path);
     if !p.is_dir() {
-        return std::fs::read(p).map(|d| sha256_hex(&d)).unwrap_or_default();
+        return crate::meta::sha256_file(p, |_| true).unwrap_or_default();
     }
     let mut files: Vec<_> = std::fs::read_dir(p)
         .map(|rd| {
@@ -1548,11 +1619,17 @@ fn trace_sha256(path: &str, prefix: &str) -> String {
         })
         .unwrap_or_default();
     files.sort();
-    let mut all = Vec::new();
+    // The files' bytes one after the other, streamed.
+    let mut h = crate::meta::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
     for f in files {
-        all.extend(std::fs::read(f).unwrap_or_default());
+        use std::io::Read;
+        let Ok(mut file) = std::fs::File::open(f) else { continue };
+        while let Ok(n @ 1..) = file.read(&mut buf) {
+            h.update(&buf[..n]);
+        }
     }
-    sha256_hex(&all)
+    h.finish_hex()
 }
 
 /// A simultaneously multithreaded out-of-order core reserves every
