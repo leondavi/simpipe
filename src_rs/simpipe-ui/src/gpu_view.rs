@@ -1,6 +1,5 @@
 //! GPU-mode tabs: kernel editor, launch setup, dashboard and buffers.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use eframe::egui::{self, pos2, text::LayoutJob, vec2, Color32, FontId, RichText, Stroke, TextFormat};
@@ -284,6 +283,9 @@ impl App {
     }
 
     pub(crate) fn launch_tab(&mut self, ui: &mut egui::Ui) {
+        if self.gpu_plan.is_some() {
+            return self.plan_launch_tab(ui);
+        }
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -320,7 +322,7 @@ impl App {
             ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                section_help(ui, "Kernel arguments", "Buffers are allocated in device memory and passed first (as 32-bit addresses), followed by the scalars. Read them with ld.param rD, [i].");
+                section_help(ui, "Kernel arguments", "Buffers are allocated in device memory and passed first (as 32-bit addresses), followed by the scalars. Read them with ld.arg rD, [i].");
                 let mut remove = None;
                 egui::Grid::new("bufs").num_columns(5).spacing([12.0, 6.0]).show(ui, |ui| {
                     for h in ["Param", "Type", "Elements", "Initial value", ""] {
@@ -398,6 +400,11 @@ impl App {
                 }
             });
         });
+    }
+
+    /// [`App::exec_model_card`] for the plan view.
+    pub(crate) fn exec_model_card_pub(&mut self, ui: &mut egui::Ui) {
+        self.exec_model_card(ui);
     }
 
     /// Execution-model selector and its parameters (edits the GPU configuration).
@@ -490,7 +497,8 @@ impl App {
     }
 
     pub(crate) fn gpu_dashboard(&mut self, ui: &mut egui::Ui) {
-        let Some(r) = &self.gpu_result else {
+        let launching = self.gpu_first_issue_pending();
+        let Some(r) = self.gpu_result.take() else {
             ui.add_space(70.0);
             ui.vertical_centered(|ui| {
                 widgets::icon(ui, Icon::Gpu, 34.0, theme::TEXT_3);
@@ -499,11 +507,36 @@ impl App {
             });
             return;
         };
+        // Held out of `self` while the views (which take `&mut self`) draw.
+        self.gpu_dashboard_with(ui, &r, launching);
+        if self.gpu_result.is_none() {
+            self.gpu_result = Some(r);
+            self.sync_plan_stats();
+        }
+    }
+
+    fn gpu_dashboard_with(&mut self, ui: &mut egui::Ui, r: &crate::worker::GpuResult, launching: Option<u64>) {
         // Shared, so the copy is cheap.
-        let s = r.stats.clone();
+        let mut s = r.stats.clone();
+        let plan = r.plan.clone();
         let mimd = s.exec_model == "mimd";
-        let launching = self.gpu_first_issue_pending();
+        let launching = if plan.is_some() { None } else { launching };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if let Some(view) = &plan {
+                match self.plan_dashboard_card(ui, view) {
+                    Some(i) => s = std::sync::Arc::clone(&view.kernels[i].1),
+                    None => {
+                        ui.add_space(30.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(theme::h1("Copying the inputs to the device"));
+                            ui.label(theme::dim("The statistics of the first launch appear when it starts."));
+                        });
+                        return;
+                    }
+                }
+                ui.add_space(12.0);
+            }
+            let mimd = mimd || s.exec_model == "mimd";
             ui.label(theme::dim(format!(
                 "Kernel {}  ·  {} model  ·  grid {:?}  ·  WG {:?}  ·  {} {} per WG  ·  {} registers per thread",
                 s.kernel,
@@ -622,43 +655,58 @@ impl App {
                 theme::card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
+                        // A plan's buffers go by their names.
+                        let name = match r.plan.as_ref().and_then(|p| p.buffer_names.get(i)) {
+                            Some(n) => n.clone(),
+                            None => format!("param [{i}]"),
+                        };
                         ui.label(theme::h(&format!(
-                            "param [{i}]  {}[{}]",
+                            "{name}  {}[{}]",
                             spec.ty.name(),
                             widgets::fmt_sep(spec.count as u64)
                         )));
                         ui.label(theme::hint(format!("initial: {}", spec.init)));
-                        if i == last && spec.init == "zero" {
+                        if i == last && spec.init == "zero" && r.plan.is_none() {
                             ui.label(RichText::new("output").family(theme::semibold()).color(theme::ACCENT_2));
                         }
                     });
+                    // Only the rows in view are laid out: "Show first 4096"
+                    // of three buffers is some 1,500 rows.
                     let cols = 8;
-                    egui::Grid::new(("buf", i)).num_columns(cols + 1).spacing([14.0, 3.0]).striped(true).show(
-                        ui,
-                        |ui| {
-                            ui.label("");
-                            for c in 0..cols {
-                                ui.label(theme::caption(&format!("+{c}")));
-                            }
-                            ui.end_row();
-                            for (row, chunk) in words.iter().take(n).collect::<Vec<_>>().chunks(cols).enumerate() {
-                                ui.label(RichText::new(format!("{:>6}", row * cols)).monospace().color(theme::TEXT_3));
-                                for &&w in chunk {
-                                    let s = if hex {
-                                        format!("{w:08x}")
-                                    } else {
-                                        match spec.ty {
-                                            BufType::F32 => format!("{:.4}", f32::from_bits(w)),
-                                            BufType::I32 => (w as i32).to_string(),
-                                            BufType::U32 => w.to_string(),
-                                        }
-                                    };
-                                    ui.label(RichText::new(s).monospace().color(theme::TEXT));
+                    let shown = &words[..words.len().min(n)];
+                    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+                    let gap = 14.0;
+                    let index_w = widgets::text_width(ui, "000000", mono.clone());
+                    let value_w = widgets::text_width(ui, &"0".repeat(widest_word(shown, spec.ty, hex)), mono)
+                        .max(widgets::text_width(ui, "+0", egui::TextStyle::Small.resolve(ui.style())));
+                    let width = index_w + cols as f32 * (gap + value_w);
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 3.0;
+                    let rows = shown.len().div_ceil(cols);
+                    ui.push_id(("buf", i), |ui| {
+                        widgets::visible_rows(ui, width, rows + 1, row_h, true, |ui, k| {
+                            widgets::cell(ui, index_w, gap, |ui| {
+                                if k > 0 {
+                                    ui.label(
+                                        RichText::new(format!("{:>6}", (k - 1) * cols))
+                                            .monospace()
+                                            .color(theme::TEXT_3),
+                                    );
                                 }
-                                ui.end_row();
+                            });
+                            if k == 0 {
+                                for c in 0..cols {
+                                    widgets::cell(ui, value_w, gap, |ui| ui.label(theme::caption(&format!("+{c}"))));
+                                }
+                                return;
                             }
-                        },
-                    );
+                            let start = (k - 1) * cols;
+                            for &w in &shown[start..(start + cols).min(shown.len())] {
+                                widgets::cell(ui, value_w, gap, |ui| {
+                                    ui.label(RichText::new(fmt_word(w, spec.ty, hex)).monospace().color(theme::TEXT))
+                                });
+                            }
+                        });
+                    });
                 });
                 ui.add_space(10.0);
             }
@@ -666,11 +714,68 @@ impl App {
     }
 }
 
+/// A buffer element as the Buffers tab shows it.
+fn fmt_word(w: u32, ty: BufType, hex: bool) -> String {
+    if hex {
+        return format!("{w:08x}");
+    }
+    match ty {
+        BufType::F32 => format!("{:.4}", f32::from_bits(w)),
+        BufType::I32 => (w as i32).to_string(),
+        BufType::U32 => w.to_string(),
+    }
+}
+
+/// The characters of the longest [`fmt_word`] of `words`, without writing
+/// them all: the extremes have the longest forms.
+fn widest_word(words: &[u32], ty: BufType, hex: bool) -> usize {
+    let len = |w: u32| fmt_word(w, ty, hex).len();
+    if hex {
+        return 8;
+    }
+    match ty {
+        BufType::U32 => words.iter().copied().max().map_or(1, len),
+        BufType::I32 => {
+            let lo = words.iter().map(|&w| w as i32).min().unwrap_or(0);
+            let hi = words.iter().map(|&w| w as i32).max().unwrap_or(0);
+            len(lo as u32).max(len(hi as u32))
+        }
+        BufType::F32 => {
+            let (mut lo, mut hi, mut special) = (0f32, 0f32, 0usize);
+            for &w in words {
+                let v = f32::from_bits(w);
+                if v.is_finite() {
+                    // -0.0 is written with its sign.
+                    if v < lo || (v == lo && v.is_sign_negative()) {
+                        lo = v;
+                    }
+                    hi = hi.max(v);
+                } else {
+                    special = special.max(len(w));
+                }
+            }
+            special.max(len(lo.to_bits())).max(len(hi.to_bits()))
+        }
+    }
+}
+
 /// A GPU Dashboard card whose contents are `inner` points wide (the frame
-/// adds its margins). In screenshot mode the card `SIMPIPE_UI_GPU_DASH_SCROLL`
-/// names is scrolled into view, and a card wider than its column is
-/// reported on standard error (once per card), for layout checks.
-fn dash_card<R>(ui: &mut egui::Ui, name: &str, inner: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+/// adds its margins). A card scrolled out of view keeps its place (its
+/// height of the last frame it was drawn) without being laid out. In
+/// screenshot mode the card `SIMPIPE_UI_GPU_DASH_SCROLL` names is scrolled
+/// into view, and a card wider than its column is reported on standard
+/// error (once per card), for layout checks.
+fn dash_card(ui: &mut egui::Ui, name: &str, inner: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let known = card_height(ui, name);
+    let scroll_target = shot_layout().is_some_and(|s| s.scroll_to.as_deref() == Some(name));
+    if known > 0.0 && !scroll_target {
+        let place = egui::Rect::from_min_size(ui.cursor().min, vec2(inner + CARD_MARGINS, known));
+        // A margin of a card's height: one about to scroll in is ready.
+        if !ui.clip_rect().expand2(vec2(0.0, known.min(400.0))).intersects(place) {
+            ui.allocate_space(place.size());
+            return;
+        }
+    }
     let card = theme::card_frame().show(ui, |ui| {
         ui.set_width(inner);
         add(ui)
@@ -687,7 +792,6 @@ fn dash_card<R>(ui: &mut egui::Ui, name: &str, inner: f32, add: impl FnOnce(&mut
             eprintln!("overflow: GPU Dashboard card {name} is {:.0} points wide, {allowed:.0} allowed", r.width());
         }
     }
-    card.inner
 }
 
 /// The cards of the GPU Dashboard's two columns, in reading order.
@@ -791,7 +895,7 @@ fn card_height(ui: &egui::Ui, name: &str) -> f32 {
 fn dash_card_body(
     ui: &mut egui::Ui,
     card: DashCard,
-    s: &simpipe_core::gpu::LaunchStats,
+    s: &Arc<simpipe_core::gpu::LaunchStats>,
     r: &crate::worker::GpuResult,
     mimd: bool,
 ) {
@@ -850,52 +954,42 @@ fn dash_card_body(
             if s.timeline.is_empty() {
                 ui.label(theme::hint("Set timeline_interval > 0 in the GPU configuration."));
             } else {
-                let mut warps: BTreeMap<u64, f64> = BTreeMap::new();
-                let mut issued: BTreeMap<u64, f64> = BTreeMap::new();
-                let mut mem: BTreeMap<u64, f64> = BTreeMap::new();
-                let mut at_bar: BTreeMap<u64, f64> = BTreeMap::new();
-                for t in &s.timeline {
-                    *warps.entry(t.cycle).or_default() += t.active_warps;
-                    *issued.entry(t.cycle).or_default() += t.issued as f64;
-                    *mem.entry(t.cycle).or_default() += t.stalls.memory as f64;
-                    *at_bar.entry(t.cycle).or_default() += t.barrier_warps;
-                }
-                if at_bar.values().all(|&v| v == 0.0) {
-                    at_bar.clear();
-                }
-                // Long launches: about PLOT_POINTS points per plot.
-                let to_pts = |m: &BTreeMap<u64, f64>| {
-                    let pts: Vec<[f64; 2]> = m.iter().map(|(&c, &v)| [c as f64, v]).collect();
-                    widgets::decimate(&pts, widgets::PLOT_POINTS)
-                };
+                // Grouped and decimated once per snapshot of the launch shown
+                // (in a plan, the selected launch's statistics).
+                let series = widgets::derived(
+                    ui.ctx(),
+                    egui::Id::unique("gpu_timeline_series"),
+                    s,
+                    (s.timeline.len(), s.cycles),
+                    TimelineSeries::new,
+                );
                 // Under MIMD every lane is a thread of its own: the SG slots are thread groups.
                 let (resident, waiting) = if mimd {
                     ("Resident thread groups", "Thread groups waiting at barriers")
                 } else {
                     ("Active SGs", "SGs waiting at barriers")
                 };
-                let plots: Vec<(&str, &BTreeMap<u64, f64>, Color32)> = [
-                    (resident, &warps, theme::SERIES[0]),
-                    ("Issued per interval", &issued, theme::SERIES[2]),
-                    ("Memory stalls per interval", &mem, theme::SERIES[1]),
-                    (waiting, &at_bar, theme::SERIES[5]),
+                let plots: Vec<(&str, &[[f64; 2]], Color32)> = [
+                    (resident, &series.resident[..], theme::SERIES[0]),
+                    ("Issued per interval", &series.issued[..], theme::SERIES[2]),
+                    ("Memory stalls per interval", &series.mem[..], theme::SERIES[1]),
+                    (waiting, &series.at_barrier[..], theme::SERIES[5]),
                 ]
                 .into_iter()
                 .filter(|p| !p.1.is_empty())
                 .collect();
                 let last = plots.len().saturating_sub(1);
-                for (k, (name, m, c)) in plots.into_iter().enumerate() {
-                    let pts = to_pts(m);
+                for (k, (name, pts, c)) in plots.into_iter().enumerate() {
                     ui.label(theme::caption(name));
                     let mut plot = crate::views::time_plot(&format!("gpu_{name}"), if k == last { 96.0 } else { 80.0 })
-                        .include_y(widgets::plot_top(&pts))
+                        .include_y(widgets::plot_top(pts))
                         .y_axis_formatter(|m, _| widgets::fmt_axis_fine(m.value));
                     // The bottom plot carries the shared time axis's title.
                     if k == last {
                         plot = plot.x_axis_label(RichText::new("cycles").size(11.0).color(theme::TEXT_3));
                     }
                     plot.show(ui, |p| {
-                        p.line(Line::new(name, pts).color(c).width(1.5));
+                        p.line(Line::new(name, pts.to_vec()).color(c).width(1.5));
                     });
                 }
             }
@@ -911,6 +1005,59 @@ fn dash_card_body(
             crate::gpu_ipc::card(ui, &crate::gpu_ipc::Input { stats: s, cores });
         }
         DashCard::Memory => crate::gpu_profile::memory_card(ui, s),
+    }
+}
+
+/// The Timeline card's series: every CU's samples summed per cycle, then
+/// decimated to about [`widgets::PLOT_POINTS`] points each.
+#[derive(Debug, Default, PartialEq)]
+struct TimelineSeries {
+    resident: Vec<[f64; 2]>,
+    issued: Vec<[f64; 2]>,
+    mem: Vec<[f64; 2]>,
+    /// Empty when no SG ever waited at a barrier.
+    at_barrier: Vec<[f64; 2]>,
+}
+
+impl TimelineSeries {
+    fn new(s: &simpipe_core::gpu::LaunchStats) -> TimelineSeries {
+        // The simulator sorts the timeline by (cycle, CU): one pass groups
+        // it. An unsorted one (an older results file) is sorted first.
+        let sorted;
+        let tl: &[simpipe_core::gpu::TimelineSample] = if s.timeline.is_sorted_by_key(|t| t.cycle) {
+            &s.timeline
+        } else {
+            let mut v = s.timeline.clone();
+            v.sort_by_key(|t| (t.cycle, t.sm));
+            sorted = v;
+            &sorted
+        };
+        let mut out = TimelineSeries::default();
+        let mut any_barrier = false;
+        for t in tl {
+            let x = t.cycle as f64;
+            let vals = [t.active_warps, t.issued as f64, t.stalls.memory as f64, t.barrier_warps];
+            any_barrier |= t.barrier_warps != 0.0;
+            let same = out.resident.last().is_some_and(|p| p[0] == x);
+            for (series, v) in
+                [&mut out.resident, &mut out.issued, &mut out.mem, &mut out.at_barrier].into_iter().zip(vals)
+            {
+                match series.last_mut() {
+                    Some(p) if same => p[1] += v,
+                    _ => series.push([x, v]),
+                }
+            }
+        }
+        if !any_barrier {
+            out.at_barrier.clear();
+        }
+        for series in [&mut out.resident, &mut out.issued, &mut out.mem, &mut out.at_barrier] {
+            // Long launches: about PLOT_POINTS points per plot.
+            if series.len() > widgets::PLOT_POINTS {
+                *series = widgets::decimate(series, widgets::PLOT_POINTS);
+            }
+        }
+        out
     }
 }
 
@@ -1044,9 +1191,9 @@ fn barrier_panel(ui: &mut egui::Ui, s: &simpipe_core::gpu::LaunchStats) {
     section_help(
         ui,
         "Work-group barriers",
-        "How long SGs wait at bar.sync. The arrival skew is the time from the first to the last SG of a barrier \
+        "How long SGs wait at barrier.wait. The arrival skew is the time from the first to the last SG of a barrier \
          instance (load imbalance inside a WG); the waiting SGs then resume after barrier.release_latency and, \
-         for a barrier with a fence (bar.sync.dev), once the WG's outstanding global memory operations are done. WG collectives and grid.sync count in the SG wait.",
+         for a barrier with a fence (barrier.wait.dev), once the WG's outstanding global memory operations are done. WG collectives and grid.sync count in the SG wait.",
     );
     let mut pills = vec![
         ("instances", fmt_count(b.executed)),
@@ -1136,6 +1283,63 @@ fn gpu_quick_check(src: &str) -> Result<simpipe_core::gpu::Kernel, String> {
 mod tests {
     use super::*;
 
+    /// The Buffers tab's column width fits the longest value, found from
+    /// the extremes instead of writing every value.
+    #[test]
+    fn widest_buffer_value_matches_writing_them_all() {
+        let mut x: u32 = 0x1234_5678;
+        let mut words: Vec<u32> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x
+            })
+            .collect();
+        let floats = [1.5f32, -0.0, -0.00001, 9.99996, -123456.7, f32::NAN, f32::NEG_INFINITY, 3.4e38];
+        words.extend(floats.map(f32::to_bits));
+        for ty in [BufType::F32, BufType::I32, BufType::U32] {
+            for hex in [false, true] {
+                for set in [&words[..], &words[4096..], &words[..10], &words[4097..4099], &words[4096..4098]] {
+                    let all = set.iter().map(|&w| fmt_word(w, ty, hex).len()).max().unwrap();
+                    assert_eq!(widest_word(set, ty, hex), all, "{ty:?} hex {hex} {set:x?}");
+                }
+            }
+        }
+    }
+
+    /// The Timeline series sum every CU's samples per cycle, in cycle
+    /// order, sorted or not; the barrier series is left out when no SG waited.
+    #[test]
+    fn timeline_series_sum_the_cus_per_cycle() {
+        use simpipe_core::gpu::{LaunchStats, TimelineSample};
+        let sample = |cycle: u64, sm: u32, warps: f64, issued: u64, bar: f64| {
+            let mut t =
+                TimelineSample { cycle, sm, active_warps: warps, issued, barrier_warps: bar, ..Default::default() };
+            t.stalls.memory = issued * 2;
+            t
+        };
+        let mut s = LaunchStats {
+            timeline: vec![sample(100, 0, 1.0, 3, 0.0), sample(100, 1, 2.0, 4, 0.0), sample(200, 0, 4.0, 5, 0.0)],
+            ..Default::default()
+        };
+        let a = TimelineSeries::new(&s);
+        assert_eq!(a.resident, vec![[100.0, 3.0], [200.0, 4.0]]);
+        assert_eq!(a.issued, vec![[100.0, 7.0], [200.0, 5.0]]);
+        assert_eq!(a.mem, vec![[100.0, 14.0], [200.0, 10.0]]);
+        assert!(a.at_barrier.is_empty());
+        s.timeline.swap(0, 2);
+        s.timeline[1].barrier_warps = 0.5;
+        let b = TimelineSeries::new(&s);
+        assert_eq!(b.resident, a.resident, "an unsorted timeline gives the same series");
+        assert_eq!(b.at_barrier, vec![[100.0, 0.5], [200.0, 0.0]]);
+        // Long launches are decimated.
+        s.timeline = (0..20_000).map(|i| sample(i * 10, (i % 4) as u32, 1.0, 1, 0.0)).collect();
+        let c = TimelineSeries::new(&s);
+        assert!(c.resident.len() <= widgets::PLOT_POINTS + 1 && c.resident.len() > 100);
+        assert_eq!(c.resident.last(), Some(&[199_990.0, 1.0]));
+    }
+
     /// The dashboard's columns end at about the same height: each card
     /// goes, in order, into the column that ends higher.
     #[test]
@@ -1165,7 +1369,7 @@ mod tests {
 
     #[test]
     fn highlighter_classifies_tokens() {
-        let toks = tokenize_line("loop:  @p0 add.f32 r1, r2, %tid.x  // comment");
+        let toks = tokenize_line("loop:  @p0 add.f32 r1, r2, %lid.x  // comment");
         let kinds: Vec<Tok> = toks.iter().filter(|t| t.2 != Tok::Plain).map(|t| t.2).collect();
         assert_eq!(
             kinds,

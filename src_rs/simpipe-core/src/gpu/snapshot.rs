@@ -21,7 +21,7 @@
 //!     .kernel spin
 //!     mov r0, 0
 //! L:  add r0, r0, 1
-//!     setp.lt.u32 p0, r0, 100
+//!     cmp.lt.u32 p0, r0, 100
 //!     @p0 bra L
 //! ").unwrap();
 //! let mut run = gpu.begin_launch(&k, [1, 1, 1], [16, 1, 1], &[]).unwrap();
@@ -55,7 +55,7 @@ pub enum SgState {
     /// It cannot issue in the next cycle; [`SgSnapshot::stall`] says why.
     Stalled,
     /// It waits at a synchronization point of its WG: a named barrier
-    /// (`bar.sync`), a WG collective or the grid barrier
+    /// (`barrier.wait`), a WG collective or the grid barrier
     /// ([`SgSnapshot::wait`] says which).
     Barrier,
     /// It exited; its WG still has running SGs.
@@ -83,7 +83,7 @@ impl SgState {
 pub enum SgStall {
     /// A source or destination register waits for an ALU or SFU result.
     Scoreboard,
-    /// A register waits for a memory result (or, before `membar` or exit,
+    /// A register waits for a memory result (or, before `fence` or exit,
     /// outstanding memory accesses).
     Memory,
     /// Its pipeline is busy, or it issued in the last cycle.
@@ -91,7 +91,7 @@ pub enum SgStall {
     /// Its memory instruction waits for the load/store unit, which is held
     /// by an earlier request waiting for an L1 MSHR or a cache port.
     Throttle,
-    /// It waits at a named WG barrier (`bar.sync`).
+    /// It waits at a named WG barrier (`barrier.wait`).
     Barrier,
     /// It waits for the rest of its WG at a WG collective (`wgreduce`,
     /// `wgscan`, `wgbcast`).
@@ -99,7 +99,7 @@ pub enum SgStall {
     /// It waits at the grid barrier (`grid.sync`, cooperative launches).
     Grid,
     /// MIMD: it waits for the other threads of its logical SG to reach the
-    /// SG collective (`shfl`, `vote`, `sgreduce`, `sgscan`).
+    /// SG collective (`sgshuffle`, `sgvote`, `sgreduce`, `sgscan`).
     Collective,
 }
 
@@ -206,7 +206,7 @@ pub struct SgSnapshot {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncKind {
-    /// A named WG barrier (`bar.sync id`, `bar.arrive id`).
+    /// A named WG barrier (`barrier.wait id`, `barrier.arrive id`).
     #[default]
     Barrier,
     /// A WG collective (`wgreduce`, `wgscan`, `wgbcast`).
@@ -232,9 +232,9 @@ pub struct SgWait {
 #[serde(default)]
 pub struct BarrierSnapshot {
     pub kind: SyncKind,
-    /// Barrier id (`bar.sync id`; 0 for a collective or the grid barrier).
+    /// Barrier id (`barrier.wait id`; 0 for a collective or the grid barrier).
     pub id: u8,
-    /// SGs that arrived (waiting at `bar.sync`, or passed by `bar.arrive`).
+    /// SGs that arrived (waiting at `barrier.wait`, or passed by `barrier.arrive`).
     pub arrived: u32,
     /// SGs the barrier releases at.
     pub expected: u32,

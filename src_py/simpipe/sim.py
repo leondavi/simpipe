@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, TypeVar, Union, cast
 
@@ -22,6 +23,15 @@ ProgramLike = Union[str, Path, bytes, "Program"]
 Address = Union[int, str]
 
 _R = TypeVar("_R")
+
+
+def _warn_run(stats: Stats) -> Stats:
+    """Raise the run's warnings (``meta.warnings``, such as a warm-up that
+    ran the program to its exit) as ``RuntimeWarning``."""
+    meta = stats.get("meta")
+    for w in (meta.get("warnings") if meta is not None else None) or ():
+        warnings.warn(f"simpipe: {w}", RuntimeWarning, stacklevel=3)
+    return stats
 
 
 def _has_python_units(tree: Mapping[str, Any], gpu: bool = False) -> bool:
@@ -143,6 +153,31 @@ def _arch_components(config: Any, components: Optional[Mapping[str, Any]]) -> Op
     return found or None
 
 
+def _named(name: str, gpu: bool = False) -> Any:
+    """A configuration by name: a preset name as is, else the architecture
+    of that name (:mod:`simpipe.arch.library`, as ``simpipe run -c NAME``
+    takes it). ``ValueError`` names both kinds when there is neither."""
+    presets = list(_core.gpu_presets()) if gpu else [n for n, _ in _core.presets()]
+    if name in presets:
+        return name
+    from .arch import library
+
+    kind = "gpu" if gpu else "cpu"
+    archs = library.names(kind)
+    if name in archs:
+        return library.load(name)
+    import difflib
+
+    close = difflib.get_close_matches(name, presets + archs, n=3)
+    hint = f"; did you mean {', '.join(close)}?" if close else ""
+    what = "GPU" if gpu else "CPU"
+    raise ValueError(
+        f"unknown {what} preset or architecture `{name}`{hint} (presets: {', '.join(presets)}; "
+        f"architectures: simpipe.arch.library.names({kind!r}), or build one with "
+        f"simpipe.arch.{'GpuArch' if gpu else 'CpuArch'})"
+    )
+
+
 def _cfg(config: Union[Config, str, Dict[str, Any], "Arch", None], overrides: Dict[str, Any]) -> Config:
     if config is not None and not isinstance(config, (Config, str, dict)) and hasattr(config, "to_config"):
         config = config.to_config()  # a simpipe.arch architecture
@@ -151,7 +186,8 @@ def _cfg(config: Union[Config, str, Dict[str, Any], "Arch", None], overrides: Di
     elif isinstance(config, Config):
         cfg = config.copy()
     elif isinstance(config, str):
-        cfg = Config.preset(config)
+        named = _named(config)
+        cfg = Config.preset(named) if isinstance(named, str) else named.to_config()
     else:
         cfg = Config.from_dict(cast(Dict[str, Any], config))
     return cfg.update({k.replace("__", "."): v for k, v in overrides.items()})
@@ -180,21 +216,30 @@ class Simulator:
         """Build a simulation of ``program`` (a :class:`Program`, a path,
         a bundled program name, ELF bytes or assembly text) on ``config`` (a
         :class:`Config`, a ``simpipe.arch`` architecture, a preset name or a
-        partial dict; default ``ooo-medium``). ``args`` is the full guest argv (default: the program's file name),
-        ``stdin`` its standard input, ``env`` extra ``KEY=VALUE`` environment
-        entries and ``files`` read-only guest files (guest path -> bytes or a
-        host path). Keyword overrides use ``__`` for dots
-        (``ooo__rob_size=256``).
+        partial dict; default ``ooo-medium``; a name may also be an
+        architecture of :mod:`simpipe.arch.library`, as ``simpipe run -c``
+        takes it).
+
+        ``args`` is the guest's complete ``argv``, program name included
+        (default: just the program's file name): ``args=["prog", "a",
+        "b"]`` is ``simpipe run prog -- a b``, whose ``argv[0]`` the
+        command line sets to the file name. ``stdin`` is its standard input
+        (bytes or str), ``env`` extra ``KEY=VALUE`` environment entries (a
+        dict or a list of such strings) and ``files`` read-only guest files
+        (guest path -> bytes or a host path). Keyword overrides use ``__``
+        for dots (``ooo__rob_size=256``).
 
         A configuration with Python custom units (``python:`` in
         ``custom.units``) needs ``python_components=True`` (or
         :func:`simpipe.hw.enable`); ``components`` maps unit names to
         component classes defined in memory (a notebook), which replace the
         units' ``impl``."""
+        if isinstance(config, str):
+            config = _named(config)  # an architecture keeps its component classes
         components = _arch_components(config, components)
         self.config = _cfg(config, overrides)
         self.program = Program.coerce(program)
-        self._args = list(args)
+        self._args = _argv(args)
         self._io = _io_kwargs(stdin, env, files)
         self._python_components = python_components
         self._components = dict(components) if components else None
@@ -218,10 +263,12 @@ class Simulator:
     def run(self) -> Stats:
         """Run to completion (or a stop condition) and return statistics.
 
-        Ctrl-C interrupts the run with ``KeyboardInterrupt``; calling
-        :meth:`run` again continues where it stopped, with the same results
-        as an uninterrupted run."""
-        return Stats.from_json(_hw_call(self._hw, self._sim.run))
+        The run goes in steps of about 50 ms of host time; between them the
+        simulation is free for other threads (``cycle``, ``stats``, memory).
+        Ctrl-C interrupts the run with ``KeyboardInterrupt`` within a step;
+        calling :meth:`run` again continues where it stopped, with the same
+        results as an uninterrupted run."""
+        return _warn_run(Stats.from_json(_hw_call(self._hw, self._sim.run)))
 
     def interrupt(self) -> None:
         """Make the :meth:`run` in progress (or the next one) stop with
@@ -256,6 +303,9 @@ class Simulator:
 
         Returns a record with ``ipc_estimate``, ``cpi_mean``, ``cpi_ci95``,
         ``rel_error_95``, ``cycles_estimate``, ``units`` and ``detailed`` stats.
+        With fewer than two measured units there is no estimate: those
+        fields are ``None`` and a ``RuntimeWarning`` says how to get more
+        units (a smaller interval or detailed warm-up, or more instructions).
         """
         if unit is not None or interval is not None or warmup is not None:
             if unit is not None:
@@ -265,14 +315,32 @@ class Simulator:
             if warmup is not None:
                 self.config["sim.sampling.detail_warmup_insts"] = int(warmup)
             self._sim = self._build()
-        return Record.wrap(json.loads(_hw_call(self._hw, self._sim.run_sampled)))
+        res: Record = json.loads(_hw_call(self._hw, self._sim.run_sampled), object_hook=Record)
+        if res.get("ipc_estimate") is None:
+            import warnings
+
+            warnings.warn(
+                f"too few sample units for an estimate: {res.get('units', 0)} measured, at least 2 needed; lower the "
+                "interval (sim.sampling.interval_insts) or the detailed warm-up (sim.sampling.detail_warmup_insts), "
+                "or run more instructions",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return res
 
     def step(self, cycles: int = 1) -> bool:
-        """Advance up to ``cycles`` cycles; returns ``True`` while running."""
+        """Advance up to ``cycles`` cycles; returns ``True`` while running.
+        A long step goes in pieces of about 50 ms of host time: Ctrl-C
+        raises ``KeyboardInterrupt`` between them and leaves the simulation
+        where it stopped."""
         return _hw_call(self._hw, self._sim.step, int(cycles))
 
     def run_until(self, insts: int, chunk: int = 10_000) -> Stats:
-        """Run until at least ``insts`` instructions committed (or done)."""
+        """Run until at least ``insts`` instructions committed (or done),
+        in steps of ``chunk`` cycles (at least 1)."""
+        chunk = int(chunk)
+        if chunk <= 0:
+            raise ValueError("chunk must be a positive number of cycles")
         while not self._sim.done and self._sim.committed < insts:
             _hw_call(self._hw, self._sim.step, chunk)
         return self.stats
@@ -487,6 +555,23 @@ def _struct_code(dtype: str) -> str:
         raise ValueError(f"dtype must be one of {', '.join(_STRUCT_CODES)}") from None
 
 
+def _argv(args: Sequence[str]) -> List[str]:
+    """The guest's argv from ``args``: a sequence of strings (a single str
+    would be split into characters, so it is refused)."""
+    if isinstance(args, str):
+        raise TypeError(
+            f"args must be a list of strings (the complete argv, program name first), not a str: "
+            f"for example args={args.split()!r}"
+        )
+    if isinstance(args, (bytes, bytearray)):
+        raise TypeError(f"args must be a list of strings, not {type(args).__name__}")
+    out = list(args)
+    for a in out:
+        if not isinstance(a, str):
+            raise TypeError(f"args must be strings; got {a!r} ({type(a).__name__})")
+    return out
+
+
 def _io_kwargs(
     stdin: Union[bytes, str, None],
     env: Union[Dict[str, str], Sequence[str], None],
@@ -495,14 +580,32 @@ def _io_kwargs(
     """Standard input, extra environment (``KEY=VALUE`` entries extending
     the default ``PATH=/usr/bin:/bin HOME=/ LANG=C``) and guest files (guest
     path -> contents as bytes, or a host file path read now: the initial
-    contents of the guest's in-memory file system) for the core API."""
+    contents of the guest's in-memory file system) for the core API. Inputs
+    of other types are refused, not converted."""
     kw: Dict[str, Any] = {}
     if files is not None:
         kw["files"] = {g: bytes(v) if isinstance(v, (bytes, bytearray)) else read_bytes(v) for g, v in files.items()}
     if stdin is not None:
-        kw["stdin"] = stdin.encode() if isinstance(stdin, str) else bytes(stdin)
+        if isinstance(stdin, str):
+            kw["stdin"] = stdin.encode()
+        elif isinstance(stdin, (bytes, bytearray, memoryview)):
+            kw["stdin"] = bytes(stdin)
+        else:
+            raise TypeError(f"stdin must be bytes or str, not {type(stdin).__name__}")
     if env is not None:
-        kw["env"] = [f"{k}={v}" for k, v in env.items()] if isinstance(env, dict) else [str(e) for e in env]
+        if isinstance(env, dict):
+            for k in env:
+                if not isinstance(k, str) or not k or "=" in k:
+                    raise ValueError(f"env: {k!r} is not a variable name (a non-empty string without '=')")
+            kw["env"] = [f"{k}={v}" for k, v in env.items()]
+        elif isinstance(env, (str, bytes)):
+            raise TypeError("env must be a dict or a list of KEY=VALUE strings, not a single string")
+        else:
+            entries = list(env)
+            for e in entries:
+                if not isinstance(e, str) or "=" not in e:
+                    raise ValueError(f"env entries must be KEY=VALUE strings, got {e!r}")
+            kw["env"] = entries
     return kw
 
 
@@ -549,18 +652,21 @@ def execute(
     out_dir: Union[str, Path, None] = None,
 ) -> Tuple[int, Optional[int], str]:
     """Run functionally (no timing): returns ``(instructions, exit_code, output)``.
-    With ``out_dir``, the files the program created or changed are written
-    there at their guest paths."""
+    ``args`` is the complete guest argv, as for :class:`Simulator`. With
+    ``out_dir``, the files the program created or changed are written there
+    at their guest paths."""
     p = Program.coerce(program)
     if "csv" in p.kind:
         raise ValueError("traces have no functional semantics")
+    if "checkpoint" in p.kind:
+        raise ValueError("a checkpoint runs with timing: use Simulator(Program.checkpoint(data), ...)")
     kw = dict(p.kind)
     if max_insts is not None:
         kw["max_insts"] = int(max_insts)
     if out_dir is not None:
         kw["out_dir"] = str(out_dir)
     kw.update(_io_kwargs(stdin, env, files))
-    return _core.run_functional(args=list(args) or None, **kw)
+    return _core.run_functional(args=_argv(args) or None, **kw)
 
 
 def run_trace(path: Union[str, Path], config: Union[Config, str, Dict[str, Any], None] = "simpipe-mt", max_insts: int = 0, **overrides: Any) -> Stats:

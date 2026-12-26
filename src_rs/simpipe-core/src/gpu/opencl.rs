@@ -76,13 +76,42 @@ fn run(cmd: &[String], src: &str, file_name: &str) -> Result<Vec<u8>, String> {
     result
 }
 
+/// The Python interpreter running simpipe, when it runs inside one (set by
+/// the Python bindings): its `-m ziglang` comes before the `python3` found
+/// on PATH, so a virtual environment with ziglang works without being
+/// activated.
+static PYTHON_HINT: OnceLock<String> = OnceLock::new();
+
+/// Record the running Python interpreter (`sys.executable`); see
+/// [`find_compiler`]. Only the first call counts, and only before the
+/// first search.
+pub fn set_python_interpreter(path: &str) {
+    if !path.is_empty() {
+        let _ = PYTHON_HINT.set(path.to_string());
+    }
+}
+
+/// The compilers to try, in order: `clang`, `zig clang`, then ziglang's
+/// clang through the running Python interpreter (if any) and through
+/// `python3` and `python` from PATH.
+fn candidates() -> Vec<Vec<String>> {
+    let mut c: Vec<Vec<String>> = vec![vec!["clang".into()], vec!["zig".into(), "clang".into()]];
+    let ziglang = |py: &str| vec![py.to_string(), "-m".into(), "ziglang".into(), "clang".into()];
+    if let Some(py) = PYTHON_HINT.get() {
+        c.push(ziglang(py));
+    }
+    for py in ["python3", "python"] {
+        c.push(ziglang(py));
+    }
+    c
+}
+
 /// Find a clang able to emit SPIR-V. The result is cached for the process.
 pub fn find_compiler() -> SimResult<Vec<String>> {
     static FOUND: OnceLock<Result<Vec<String>, String>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
             let probe = "__kernel void k(__global int *p) { p[get_global_id(0)] = 1; }";
-            let mut candidates: Vec<Vec<String>> = Vec::new();
             if let Ok(c) = std::env::var("SIMPIPE_CLANG") {
                 let parts: Vec<String> = c.split_whitespace().map(str::to_string).collect();
                 if !parts.is_empty() {
@@ -93,12 +122,7 @@ pub fn find_compiler() -> SimResult<Vec<String>> {
                     };
                 }
             }
-            candidates.push(vec!["clang".into()]);
-            candidates.push(vec!["zig".into(), "clang".into()]);
-            for py in ["python3", "python"] {
-                candidates.push(vec![py.into(), "-m".into(), "ziglang".into(), "clang".into()]);
-            }
-            for c in candidates {
+            for c in candidates() {
                 if run(&c, probe, "probe.cl").is_ok() {
                     return Ok(c);
                 }
@@ -127,4 +151,52 @@ pub fn to_simt(src: &str, name: Option<&str>) -> SimResult<String> {
 /// Whether a working OpenCL compiler is available (used by tests and tools).
 pub fn compiler_available() -> bool {
     find_compiler().is_ok()
+}
+
+/// The gate of every test that compiles OpenCL C: `true` when a compiler is
+/// available, otherwise see [`test_skip`].
+#[doc(hidden)]
+pub fn test_compiler_gate() -> bool {
+    match find_compiler() {
+        Ok(_) => true,
+        Err(e) => test_skip(&e.to_string()),
+    }
+}
+
+/// Skips (returns `false`) a test that needs clang, which is missing for the
+/// reason `why`. The note goes straight to the terminal, past the test
+/// harness's output capture, so local runs show what did not run. With
+/// `SIMPIPE_REQUIRE_CLANG=1` (set in CI) the test fails instead, so a broken
+/// compiler install cannot turn these tests green unnoticed.
+#[doc(hidden)]
+pub fn test_skip(why: &str) -> bool {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let test = std::thread::current().name().unwrap_or("a test").to_string();
+    if std::env::var("SIMPIPE_REQUIRE_CLANG").is_ok_and(|v| !v.is_empty() && v != "0") {
+        panic!("SIMPIPE_REQUIRE_CLANG is set but {test} has no clang: {why}");
+    }
+    static EXPLAINED: AtomicBool = AtomicBool::new(false);
+    let mut err = std::io::stderr().lock();
+    if !EXPLAINED.swap(true, Ordering::Relaxed) {
+        let _ = writeln!(
+            err,
+            "note: tests that need clang are skipped: {why}\n      (set SIMPIPE_REQUIRE_CLANG=1 to make this an error)"
+        );
+    }
+    let _ = writeln!(err, "skipped {test}: no clang");
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_running_python_comes_before_the_one_on_path() {
+        super::set_python_interpreter("/venv/bin/python");
+        let c = super::candidates();
+        let first_py = c.iter().position(|c| c.get(1).is_some_and(|a| a == "-m")).unwrap();
+        assert_eq!(c[first_py], ["/venv/bin/python", "-m", "ziglang", "clang"]);
+        assert_eq!(c[first_py + 1][0], "python3");
+        assert_eq!(c[0], ["clang"]);
+    }
 }

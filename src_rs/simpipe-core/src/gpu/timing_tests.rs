@@ -50,31 +50,29 @@ fn diff(a: &LaunchStats, b: &LaunchStats) -> String {
 fn stream_read() -> Kernel {
     let mut s = String::from(
         ".kernel stream_read
-        ld.param r0, [0]
-        ld.param r1, [1]
-        mov r4, %ctaid.x
-        mov r5, %ntid.x
-        mov r6, %tid.x
-        mad.lo.u32 r7, r4, r5, r6
-        mov r8, %nctaid.x
-        mul.lo.u32 r9, r8, r5
+        ld.arg r0, [0]
+        ld.arg r1, [1]
+        mov r4, %wgid.x
+        mov r5, %wgsize.x
+        mov r6, %lid.x
+        mad.u32 r7, r4, r5, r6
+        mov r8, %nwg.x
+        mul.u32 r9, r8, r5
         mov r20, 0
         LOOP:
-        setp.ge.u32 p0, r7, r1
+        cmp.ge.u32 p0, r7, r1
         @p0 bra DONE\n",
     );
     for j in 0..4 {
         s.push_str(&format!(
-            "mad.lo.u32 r10, r9, {j}, r7\nshl r11, r10, 2\nadd r11, r11, r0\nld.global.u32 r{}, [r11]\n",
+            "mad.u32 r10, r9, {j}, r7\nshl r11, r10, 2\nadd r11, r11, r0\nld.global.u32 r{}, [r11]\n",
             12 + j
         ));
     }
     for j in 0..4 {
         s.push_str(&format!("add r20, r20, r{}\n", 12 + j));
     }
-    s.push_str(
-        "mad.lo.u32 r7, r9, 4, r7\nbra LOOP\nDONE:\nshl r11, r6, 2\nadd r11, r11, r0\nst.global.u32 [r11], r20\n",
-    );
+    s.push_str("mad.u32 r7, r9, 4, r7\nbra LOOP\nDONE:\nshl r11, r6, 2\nadd r11, r11, r0\nst.global.u32 [r11], r20\n");
     Gpu::assemble(&s).unwrap()
 }
 
@@ -173,7 +171,7 @@ fn outstanding_misses_obey_littles_law() {
     let buf = g.alloc(64);
     let lat_k = Gpu::assemble(
         ".kernel lat
-        ld.param r0, [0]
+        ld.arg r0, [0]
         mov r1, %clock
         ld.global.u32 r2, [r0]
         add r3, r2, r1
@@ -231,7 +229,7 @@ fn memory_throttling_is_independent_of_event_skipping_and_threads() {
 #[test]
 fn atomic_serialization_counts_lanes_per_address() {
     let src = |addr: &str| {
-        let mut s = format!(".kernel k\nld.param r0, [0]\n{addr}add r2, r2, r0\n");
+        let mut s = format!(".kernel k\nld.arg r0, [0]\n{addr}add r2, r2, r0\n");
         for i in 0..8 {
             s.push_str(&format!("atom.global.add.u32 r{}, [r2], 1\n", 10 + i));
         }
@@ -240,8 +238,8 @@ fn atomic_serialization_counts_lanes_per_address() {
     let mut cycles = vec![];
     for (addr, passes) in [
         ("mov r2, 0\n", 32u64),                              // one address
-        ("mov r2, %laneid\nand r2, r2, 7\nshl r2, r2, 2\n", 4), // 8 addresses x 4 lanes
-        ("mov r2, %laneid\nand r2, r2, 7\nshl r2, r2, 2\nmov r3, %laneid\nshr.u32 r3, r3, 3\nshl r3, r3, 5\nadd r2, r2, r3\n", 1), // 4 sectors x 8 addresses
+        ("mov r2, %lane\nand r2, r2, 7\nshl r2, r2, 2\n", 4), // 8 addresses x 4 lanes
+        ("mov r2, %lane\nand r2, r2, 7\nshl r2, r2, 2\nmov r3, %lane\nshr.u32 r3, r3, 3\nshl r3, r3, 5\nadd r2, r2, r3\n", 1), // 4 sectors x 8 addresses
     ] {
         let mut g = gpu1();
         let a = g.alloc(4096);
@@ -271,9 +269,9 @@ fn gpu1() -> Gpu {
 fn shared_memory_bandwidth_is_per_sm() {
     for (stride, degree) in [(1u32, 1u64), (2, 2), (4, 4), (32, 32)] {
         let mut src =
-            format!(".kernel k\n.shared 8192\nmov r1, %tid.x\nand r1, r1, 31\nmul.lo.u32 r2, r1, {}\n", stride * 4);
+            format!(".kernel k\n.local 8192\nmov r1, %lid.x\nand r1, r1, 31\nmul.u32 r2, r1, {}\n", stride * 4);
         for i in 0..64 {
-            src.push_str(&format!("ld.shared.u32 r{}, [r2]\n", 3 + i % 16));
+            src.push_str(&format!("ld.local.u32 r{}, [r2]\n", 3 + i % 16));
         }
         let mut c = preset("edu-small").unwrap();
         c.kernel_launch_latency = 0;
@@ -321,7 +319,7 @@ fn two_level_scheduler_does_not_deadlock_at_barriers() {
 #[test]
 fn atomic_unit_sets_the_serialization_granularity() {
     let mut src =
-        String::from(".kernel k\nld.param r0, [0]\nmov r2, %ctaid.x\nand r2, r2, 7\nshl r2, r2, 2\nadd r2, r2, r0\n");
+        String::from(".kernel k\nld.arg r0, [0]\nmov r2, %wgid.x\nand r2, r2, 7\nshl r2, r2, 2\nadd r2, r2, r0\n");
     for i in 0..8 {
         src.push_str(&format!("atom.global.add.u32 r{}, [r2], 1\n", 10 + i));
     }
@@ -337,6 +335,37 @@ fn atomic_unit_sets_the_serialization_granularity() {
         let busy = s.cycles - g.cfg.kernel_launch_latency as u64;
         let slack = 8 * 250;
         assert!(busy >= expect && busy <= expect + slack, "{unit:?}: {busy} cycles, expected ~{expect}");
+    }
+}
+
+/// The atomic serialization points of a launch stay bounded: one atomic
+/// per thread on 65536 distinct addresses (one queue per address) keeps
+/// only the points still busy (a point that is already free delays no
+/// later atomic, so dropping it changes nothing), and every result is
+/// correct.
+#[test]
+fn atomic_serialization_points_stay_bounded() {
+    let src = ".kernel k\nld.param r0, [0]\nmov r1, %ctaid.x\nmov r2, %ntid.x\nmul.lo.u32 r1, r1, r2\nmov r3, %tid.x\n\
+               add r1, r1, r3\nshl r1, r1, 2\nadd r1, r1, r0\natom.global.add.u32 r4, [r1], 1\n";
+    let k = Gpu::assemble(src).unwrap();
+    let n = 65536u32;
+    for unit in [AtomicUnit::Address, AtomicUnit::Sector] {
+        let mut c = preset("edu-small").unwrap();
+        c.atomic_unit = unit;
+        let mut g1 = Gpu::new(c.clone()).unwrap();
+        let a1 = g1.alloc(4 * n as u64);
+        let want = g1.launch(&k, [n / 256, 1, 1], [256, 1, 1], &[a1 as u32]).unwrap();
+        let mut g2 = Gpu::new(c).unwrap();
+        let a2 = g2.alloc(4 * n as u64);
+        let params = [a2 as u32];
+        let mut run = g2.begin_launch(&k, [n / 256, 1, 1], [256, 1, 1], &params).unwrap();
+        let mut most = 0;
+        while run.step(500).unwrap() {
+            most = most.max(run.atomic_points());
+        }
+        assert!(most > 0 && most <= 8192, "{unit:?}: {most} points kept");
+        assert_eq!(run.finish().unwrap().to_json(), want.to_json(), "{unit:?}");
+        assert_eq!(g2.read_u32s(a2, n as usize), vec![1; n as usize]);
     }
 }
 
@@ -357,7 +386,7 @@ fn coalescing_efficiency_excludes_atomics() {
     assert!((s.coalescing_efficiency - 1.0).abs() < 1e-12);
 }
 
-/// Atomics write: the sectors an atomic (or `red`) modifies at the L2 are
+/// Atomics write: the sectors an atomic (or `atom.noret`) modifies at the L2 are
 /// dirty and reach the DRAM, on eviction or in the end-of-launch write-back.
 /// A 256-bin histogram (32 sectors of 32 bytes) writes exactly its 32
 /// sectors, also on a sliced L2. They used to be read-only at the L2, so
@@ -366,7 +395,8 @@ fn coalescing_efficiency_excludes_atomics() {
 fn atomic_results_reach_the_dram() {
     let k = Gpu::assemble(example!("histogram_atomic.simt")).unwrap();
     let red = Gpu::assemble(
-        &example!("histogram_atomic.simt").replace("atom.global.add.u32 r11, [r10], 1", "red.global.add.u32 [r10], 1"),
+        &example!("histogram_atomic.simt")
+            .replace("atom.global.add.u32 r11, [r10], 1", "atom.noret.global.add.u32 [r10], 1"),
     )
     .unwrap();
     assert!(red.instrs.iter().any(|i| matches!(i.op, isa::Opcode::Red(..))), "the example's atomic was replaced");
@@ -403,12 +433,12 @@ fn partial_stores_do_not_validate_a_whole_sector() {
         format!(
             "
             .kernel wv
-            ld.param r0, [0]
-            mov r1, %tid.x
+            ld.arg r0, [0]
+            mov r1, %lid.x
             shl r2, r1, {stride}
             add r2, r2, r0
             st.global.u32 [r2], r1
-            bar.sync
+            barrier.wait
             shl r3, r1, 2
             add r3, r3, r0
             ld.global.u32 r4, [r3]
@@ -441,15 +471,15 @@ fn partial_stores_do_not_validate_a_whole_sector() {
 /// Atomic requests carry their operands over the crossbar: 32 lanes adding
 /// to 32 consecutive words make 4 sector requests of 8 + 8 x 4 bytes, and
 /// the old values come back (8 x 4 bytes per sector); `cas` sends two
-/// operands per lane, and `red` gets an 8-byte acknowledgement.
+/// operands per lane, and `atom.noret` gets an 8-byte acknowledgement.
 #[test]
 fn atomics_carry_their_operands_over_the_crossbar() {
     let src = |op: &str| {
         format!(
             "
             .kernel at
-            ld.param r0, [0]
-            mov r1, %tid.x
+            ld.arg r0, [0]
+            mov r1, %lid.x
             shl r2, r1, 2
             add r2, r2, r0
             {op}
@@ -459,7 +489,7 @@ fn atomics_carry_their_operands_over_the_crossbar() {
     let cases = [
         ("atom.global.add.u32 r3, [r2], 1", 8 + 32, 32),
         ("atom.global.cas.b32 r3, [r2], 0, 1", 8 + 64, 32),
-        ("red.global.add.u32 [r2], 1", 8 + 32, 8),
+        ("atom.noret.global.add.u32 [r2], 1", 8 + 32, 8),
     ];
     for (op, req, resp) in cases {
         let mut c = preset("edu-small").unwrap();
@@ -615,7 +645,7 @@ fn sleeping_cus_and_idle_schedulers_do_not_change_results() {
 #[test]
 fn results_wait_for_every_pass_of_a_narrow_unit() {
     let chain = |n: u32| {
-        let mut src = String::from(".kernel chain\n    ld.param r1, [0]\n    mov r0, 1\n");
+        let mut src = String::from(".kernel chain\n    ld.arg r1, [0]\n    mov r0, 1\n");
         for _ in 0..n {
             src.push_str("    add.u32 r0, r0, 1\n");
         }

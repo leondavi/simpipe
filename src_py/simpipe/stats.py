@@ -23,7 +23,9 @@ class Record(dict):
 
     @classmethod
     def wrap(cls, v: Any) -> Any:
-        """Convert nested dicts (and dicts in lists) to records."""
+        """Convert nested dicts (and dicts in lists) to records (for JSON
+        text, ``json.loads(text, object_hook=Record)`` does the same in one
+        pass)."""
         if isinstance(v, dict):
             return cls({k: cls.wrap(x) for k, x in v.items()})
         if isinstance(v, list):
@@ -41,7 +43,7 @@ class Record(dict):
                 out[p] = float(v)
             elif isinstance(v, dict):
                 for k, x in v.items():
-                    if k in ("samples", "profile", "threads", "timeline", "meta", "pc_profile"):
+                    if k in ("samples", "profile", "threads", "timeline", "meta", "pc_profile", "schema_version"):
                         continue
                     walk(f"{p}.{k}" if p else k, x)
             elif isinstance(v, list):
@@ -126,7 +128,7 @@ class Stats(_ComponentsMixin, _EnergyMixin, Record):
     @classmethod
     def from_json(cls, text: str) -> "Stats":
         """Statistics from the engine's JSON (as written by ``--json``)."""
-        return cls(Record.wrap(json.loads(text)))
+        return cls(json.loads(text, object_hook=Record))
 
     @classmethod
     def load(cls, path: Any) -> "Stats":
@@ -378,7 +380,7 @@ class Cores(Record):
     @classmethod
     def from_json(cls, text: str) -> "Cores":
         """A snapshot from the engine's JSON."""
-        return cls(Record.wrap(json.loads(text)))
+        return cls(json.loads(text, object_hook=Record))
 
     def core(self, k: int) -> Record:
         """Core ``k``."""
@@ -439,7 +441,7 @@ class GpuStats(_ComponentsMixin, _EnergyMixin, Record):
     @classmethod
     def from_json(cls, text: str) -> "GpuStats":
         """Statistics from the engine's JSON (as written by ``simpipe gpu --json``)."""
-        return cls(Record.wrap(json.loads(text)))
+        return cls(json.loads(text, object_hook=Record))
 
     def hot_instructions(self, n: int = 10) -> List[Record]:
         """The ``n`` instructions that took the most issue slots (issued
@@ -472,7 +474,7 @@ class GpuStats(_ComponentsMixin, _EnergyMixin, Record):
         cols = ["line", "text", "execs", "slots", "sg_wait"]
         rows = [{"line": p["line"], "text": p["text"], "execs": p["execs"], "slots": p["stalls"]["barrier"],
                  "sg_wait": p.get("barrier_wait", 0)}
-                for p in self.get("pc_profile", []) if p["text"].startswith("bar.") and p["execs"]]
+                for p in self.get("pc_profile", []) if p["text"].startswith("barrier.") and p["execs"]]
         return table(rows, cols)
 
     def bound(self) -> str:

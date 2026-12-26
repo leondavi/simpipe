@@ -5,17 +5,21 @@ description: Model custom hardware in Python and NumPy (optionally PyTorch) insi
 lede: 'Have an idea for an accelerator? Write it as a small Python class with NumPy, give it typed ports, and simpipe runs it inside a simulated core or GPU: programs reach it with custom instructions, the timing model charges its latency and memory traffic, and its results land in the program''s memory. It is slower than simpipe''s Rust models, so it is off by default and you turn it on when you need it.'
 ---
 
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-overview-dark.svg"><img src="../assets/figures/py-overview-dark.svg" loading="lazy" alt="How Python fits into the simulator: in the Rust engine, CPU cores and GPU compute units reach custom-unit slots with cx and xop instructions; a slot holds a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views, results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app use a delegate process in Python mode's environment"></a><a class="only-light" href="../assets/figures/py-overview-light.svg"><img src="../assets/figures/py-overview-light.svg" loading="lazy" alt="How Python fits into the simulator: in the Rust engine, CPU cores and GPU compute units reach custom-unit slots with cx and xop instructions; a slot holds a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views, results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app use a delegate process in Python mode's environment"></a><figcaption>How Python fits in: a slot holds a built-in Rust unit or a Python component, only values cross into Python, and the timing stays in the engine. Click to open it full size.</figcaption></figure>
+
+**NumPy and PyTorch.** Components are written with NumPy: port arrays arrive as NumPy views of buffers simpipe allocates once. PyTorch is optional, for operators NumPy lacks; simpipe runs it single-threaded with deterministic algorithms, and Python mode installs the CPU build. The extras are `simpipe[components]` (NumPy) and `simpipe[torch]` (NumPy and PyTorch); in Python mode, `simpipe python enable --torch` or the installers' `--torch` add PyTorch. The base `simpipe` package depends on neither.
+
 ## When to use them
 
 A Python component is the fastest way from an idea to numbers: a matrix engine, a MAC array, a crypto or compression unit, a fused SG-wide operation. You describe *what* the unit computes with NumPy and *how long* it takes in a line or two, and simpipe takes care of decoding, operand movement, memory, timing and statistics.
 
-The price is speed. Every call crosses from the Rust engine into Python, so a simulation that calls a component often runs slower than one that uses only Rust models. Measured on an Apple M4 class machine:
+The price is speed. Every call crosses from the Rust engine into Python, so a simulation that calls a component often runs slower than one that uses only Rust models. Here is what that costs, measured on an Apple M4-class machine:
 
 | Case | Cost |
 |---|---|
-| Crossing into Python and back (an op with a trivial body) | well under 1 us per call |
-| A 16 x 16 int8 MAC-array op in NumPy, ports gathered and written back | about 2 to 3 us per call |
-| The same op queued, 64 per batch | about 0.4 us per op |
+| Crossing into Python and back (an op with a trivial body) | well under 1 µs per call |
+| A 16 x 16 int8 MAC-array op in NumPy, ports gathered and written back | about 2 to 3 µs per call |
+| The same op queued, 64 per batch | about 0.4 µs per op |
 | CoreMark calling the MAC array every 100 instructions | about 1.2x slower than without calls; about 1.04x with queued ops |
 | A call every 10 instructions | about 3x slower |
 | Starting a run of a Python architecture from the CLI or the app (a Python process with NumPy) | about 0.1 s, once per run |
@@ -28,7 +32,7 @@ Python components run Python code named in an architecture, and they slow simula
 
 ## A first component
 
-A 4 x 4 MAC array: `C (int32) += A (int8, 4 x 16) @ B (int8, 16 x 4)`, with A, B and C in the program's memory.
+Let's build a 4 x 4 MAC (multiply-accumulate) array that computes `C (int32) += A (int8, 4 x 16) @ B (int8, 16 x 4)`, with A, B and C in the program's memory. First, the component itself:
 
 ```python title="mac.py"
 import numpy as np
@@ -73,7 +77,7 @@ A program calls op 0 of the unit in slot 0 with `cx.0.0`, after setting the argu
     cx.0.1 a3, zero, zero      # op 1 (peak): a3 = 64
 ```
 
-And the architecture places the unit in slot 0 of every core:
+Finally, the architecture places the unit in slot 0 of every core:
 
 ```python
 import simpipe as sp
@@ -93,11 +97,11 @@ print(st.cycles, st.custom_units)
 Python components need NumPy. In your own environment:
 
 ```shell
-pip install "simpipe[components]==0.1.7" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7
-pip install "simpipe[torch]==0.1.7" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7   # with PyTorch
+pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
+pip install "simpipe[torch]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8   # with PyTorch
 ```
 
-(`-f` points pip at the wheels of the GitHub release; keep it while simpipe is not published on PyPI.) The base `simpipe` package does not depend on NumPy: `import simpipe`, `simpipe.arch` and `simpipe.hw` work without it, and only binding a component needs it.
+The `-f` option points pip at the wheels of the GitHub release; keep it while simpipe isn't published on PyPI. The base `simpipe` package doesn't depend on NumPy: `import simpipe`, `simpipe.arch` and `simpipe.hw` work without it, and only binding a component needs it.
 
 Then opt in, per process, in one of three ways:
 
@@ -115,6 +119,8 @@ Without the opt-in, an architecture with a `python:` unit fails at once with a m
 **Why an explicit switch.** An architecture file can name any Python module. Opting in per process means a file can never make simpipe run code on its own, even on a machine where Python components were used before. For the same reason the opt-in is not a configuration key and not an environment variable.
 
 From the **command line and the desktop app**, which have no Python inside, architectures with Python components run in a private Python environment that simpipe sets up on request: that is [Python mode](python-mode.html), with its own [trust rule](python-mode.html#trust) for files from elsewhere.
+
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-mode-dark.svg"><img src="../assets/figures/py-mode-dark.svg" loading="lazy" alt="Python mode off and on: off by default with no Python installed and Python-component architectures refused; turning it on asks, gets consent, installs a private environment with simpipe components, NumPy and optionally PyTorch, and verifies it; on, only trusted architectures run Python components and simulation is slower; turning it off disables components and can remove the environment"></a><a class="only-light" href="../assets/figures/py-mode-light.svg"><img src="../assets/figures/py-mode-light.svg" loading="lazy" alt="Python mode off and on: off by default with no Python installed and Python-component architectures refused; turning it on asks, gets consent, installs a private environment with simpipe components, NumPy and optionally PyTorch, and verifies it; on, only trusted architectures run Python components and simulation is slower; turning it off disables components and can remove the environment"></a><figcaption>Python mode for the command line and the app: off by default, installed only when you turn it on, and removed in one step.</figcaption></figure>
 
 ## CPU components
 
@@ -135,7 +141,7 @@ An architecture refers to the class either directly (`CustomUnit.python(MacArray
 
 ### Ops and ports
 
-Each method decorated with `@hw.op(func, ports=None, *, queue=0)` is one operation, selected by the function number `func` of the instruction (0 to 123 on a CPU, 0 to 255 on a GPU). `queue=0`, the default, runs every call at once; `queue=N` (1 to 64, CPU only) makes the op [queued](#queued-ops). Ports declare the arrays the op works on; simpipe gathers them from guest memory before the call and writes outputs back after it.
+Each method decorated with `@hw.op(func, ports=None, *, queue=0)` is one operation, selected by the function number `func` of the instruction (0 to 123 on a CPU, 0 to 255 on a GPU). `queue=0`, the default, runs every call at once; `queue=N` (1 to 64, CPU only) makes the op [queued](#queued-ops). Ports declare the arrays the op works on: simpipe gathers them from guest memory before the call and writes the outputs back after it.
 
 `hw.Port(shape, dtype, at, stride=None, io="in")`:
 
@@ -150,6 +156,8 @@ Each method decorated with `@hw.op(func, ports=None, *, queue=0)` is one operati
 Port arrays are **writable NumPy views of buffers simpipe keeps for the component**, allocated once when the unit is bound. Nothing is allocated per call, and shapes and dtypes are checked once, not on every call. Write outputs in place (`c[...] = ...`, `c += ...`, `np.matmul(a, b, out=c)`), or return a dictionary `{port_name: array}`, which simpipe converts to the port's dtype with `same_kind` casting and checks against its shape.
 
 Don't keep a reference to a port array after the call: the buffer is reused. If a component does, simpipe warns once and gives it a fresh buffer.
+
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-call-dark.svg"><img src="../assets/figures/py-call-dark.svg" loading="lazy" alt="Inside a Python component call: the program issues cx or xop, the engine gathers the operands and ports, the @hw.op method runs on NumPy views and sets ctx.latency and ctx.busy, the engine checks and writes back the results and schedules the completion; stability checks report exceptions, wrong types or shapes, kept port arrays, slow calls, memory growth and non-determinism"></a><a class="only-light" href="../assets/figures/py-call-light.svg"><img src="../assets/figures/py-call-light.svg" loading="lazy" alt="Inside a Python component call: the program issues cx or xop, the engine gathers the operands and ports, the @hw.op method runs on NumPy views and sets ctx.latency and ctx.busy, the engine checks and writes back the results and schedules the completion; stability checks report exceptions, wrong types or shapes, kept port arrays, slow calls, memory growth and non-determinism"></a><figcaption>One call, from issue to completion: Python computes the values, the engine keeps the time. The checks are described under <a href="#stability">Stability checks</a>.</figcaption></figure>
 
 ### Context and return value
 
@@ -205,7 +213,13 @@ Each unit becomes a functional-unit pool of the core, named after the unit, with
 | `mem_bytes_per_cycle` | with `"cached"`, an extra cap on the unit's memory port; with `"bandwidth"`, the only memory timing |
 | `energy_pj` | energy per call (0 means 50 pJ) |
 
-**Memory traffic.** With `mem = "cached"` the unit reads and writes through its core's L1D: the cache lines its ports touch are looked up in the caches at issue, inputs must arrive before compute starts, and outputs are stored when it completes. Cold data therefore costs DRAM latency, warm data an L1 hit, and outputs invalidate other cores' copies, exactly as for the core's own accesses. Two simplifications are worth knowing: the unit bypasses the core's load and store queues, and it issues all its line requests at once, limited by the L1D's MSHRs and ports. Calls that touch more than 256 lines are charged the rest by bandwidth. Bypassing the queues means the unit's reads are not ordered after older stores still in flight and get no forwarding from them, and the core's younger loads are not ordered after the unit's writes. The functional result is unaffected, but the timing is optimistic where the unit and nearby loads and stores overlap: when that matters, put a `fence` between them or give the unit `serialize = true`, so that each call waits for every older instruction to commit and younger ones wait for it. With `mem = "bandwidth"` the caches see nothing and the latency grows by `bytes / mem_bytes_per_cycle`.
+**Memory traffic.** With `mem = "cached"` the unit reads and writes through its core's L1D. The cache lines its ports touch are looked up in the caches at issue, inputs must arrive before compute starts, and outputs are stored when it completes. Cold data therefore costs DRAM latency and warm data an L1 hit, and outputs invalidate other cores' copies, exactly as for the core's own accesses.
+
+Two simplifications are worth knowing. The unit bypasses the core's load and store queues, and it issues all its line requests at once, limited by the L1D's MSHRs and ports. Calls that touch more than 256 lines are charged the rest by bandwidth.
+
+Bypassing the queues means the unit's reads are not ordered after older stores still in flight and get no forwarding from them, and the core's younger loads are not ordered after the unit's writes. The functional result is unaffected, but the timing is optimistic where the unit and nearby loads and stores overlap. When that matters, put a `fence` between them, or give the unit `serialize = true` so that each call waits for every older instruction to commit and younger ones wait for it.
+
+With `mem = "bandwidth"` the caches see nothing, and the latency grows by `bytes / mem_bytes_per_cycle`.
 
 In both models the functional result is exact: caches only decide the timing.
 
@@ -223,11 +237,13 @@ def mma_queued(self, ctx, a, b, c):       # a: (batch, m, k), b: (batch, k, n), 
     np.matmul(a.astype(np.int32), b.astype(np.int32), out=c)
 ```
 
-A hart's queue runs, and its outputs are written to memory, when it is full, when the hart executes `cx.fence.<slot>`, when it issues a non-queued op of the same unit, and when it exits. The program must `cx.fence` before it reads the outputs: the model is an asynchronous accelerator with a completion fence. Queued ops can't have `inout` ports (an accumulation inside one batch would read stale data) and can't set `ctx.latency`; they use the static timing, and their output traffic is charged at the fence.
+A hart's (hardware thread's) queue runs, and its outputs are written to memory, when it is full, when the hart executes `cx.fence.<slot>`, when it issues a non-queued op of the same unit, and when it exits. The program must `cx.fence` before it reads the outputs: the model is an asynchronous accelerator with a completion fence.
+
+Queued ops can't have `inout` ports, because an accumulation inside one batch would read stale data. They also can't set `ctx.latency`: they use the static timing, and their output traffic is charged at the fence.
 
 ### Multi-core and SMT
 
-Each core gets its own instance of the component, and cores call them in a fixed order. The hardware threads of an SMT core share their core's instance, but argument registers, queues and stacked buffers are per hart, because each hart has its own memory. A new simulation always makes new instances, so sweep points never share state.
+Each core gets its own instance of the component, and cores call them in a fixed order. The hardware threads (harts) of an SMT core share their core's instance, but argument registers, queues and stacked buffers are per hart, because each hart has its own memory. A new simulation always makes new instances, so sweep points never share state.
 
 ## GPU components
 
@@ -288,7 +304,7 @@ With `full_sg = False` a partial SG may execute the op, and simpipe restores the
 
 ## Stability checks and warnings {#stability}
 
-A component is user code inside a simulator, so simpipe watches it. Each issue is reported once per component per run.
+A component is your own code running inside a simulator, so simpipe keeps an eye on it. Each issue is reported once per component per run.
 
 | Check | Default | You see |
 |---|---|---|
@@ -311,11 +327,11 @@ class MacArray(hw.Accelerator):
 
 Warnings are ordinary Python warnings, so the usual filters apply: `warnings.simplefilter("error", hw.PythonComponentWarning)` turns them into errors in a test suite, and `-W error::simpipe.hw.PythonComponentWarning` does the same from the command line. Every run also records a summary per component in `stats.python_components` (calls, total and percentile call times, share of host time, escapes, determinism checks, memory growth, an output CRC and the warnings), and `stats.report()` prints it as a short table. Those numbers depend on the host, so they are kept apart from the simulated statistics.
 
-**Output and threads.** `print()` in a component is fine. If a component starts threads of its own, stop and join them before the run ends rather than leaving daemon threads that print: when a Python process exits while a daemon thread is writing to standard output or standard error, CPython can abort with "could not acquire lock ... at interpreter shutdown, possibly due to daemon threads". Delegated runs ([Python mode](python-mode.html)) are protected: there the child writes its output unbuffered and leaves without that shutdown step, and it does not wait for a component's threads.
+**Output and threads.** `print()` in a component is fine. If a component starts threads of its own, stop and join them before the run ends rather than leaving daemon threads that print. When a Python process exits while a daemon thread is writing to standard output or standard error, CPython can abort with "could not acquire lock ... at interpreter shutdown, possibly due to daemon threads". Delegated runs ([Python mode](python-mode.html)) are protected: there the child process writes its output unbuffered and exits without that shutdown step, and it doesn't wait for a component's threads.
 
 ## Determinism
 
-simpipe's results are deterministic, and a component should keep them so: the same program on the same architecture must give the same statistics. In practice:
+simpipe's results are deterministic, and a component should keep them that way: the same program on the same architecture must give the same statistics. In practice:
 
 - don't use random numbers without a fixed seed, the wall clock, or the order of a `set`;
 - keep state in the instance (it is created fresh for every simulation), not in module globals;
@@ -329,7 +345,7 @@ hw.check_determinism(lambda: soc.run("mma.s", python_components=True))
 
 ## PyTorch {#pytorch}
 
-A component may use PyTorch for operators NumPy lacks, such as convolutions or attention. Declare it, so that a missing package gives a clear message naming the `simpipe[torch]` extra:
+NumPy is the base for every component, and PyTorch is optional. A component may use PyTorch for operators NumPy lacks, such as convolutions or attention. Declare it in `requires`, so that a missing package gives a clear message naming the `simpipe[torch]` extra:
 
 ```python
 import torch
@@ -354,12 +370,12 @@ What to expect, measured with the PyTorch 2.16 CPU wheel on an Apple M4 (Python 
 | | NumPy | PyTorch |
 |---|---|---|
 | `import` | 40 to 80 ms | 0.7 s (4 s the first time after installing), +190 MB of memory |
-| 16 x 16 int8 MMA, one call | 3.2 us | 3.2 us |
-| 16 x 16 f16 to f32 MMA, one call | 2.2 us | 2.3 us |
-| 64 tiles of 16 x 16 f32, batched | 0.27 us per tile | 0.40 us per tile |
-| 3 x 3 convolution, 8 channels, 32 x 32 | 85 us (nine shifted products) | 26 us |
+| 16 x 16 int8 MMA, one call | 3.2 µs | 3.2 µs |
+| 16 x 16 f16 to f32 MMA, one call | 2.2 µs | 2.3 µs |
+| 64 tiles of 16 x 16 f32, batched | 0.27 µs per tile | 0.40 µs per tile |
+| 3 x 3 convolution, 8 channels, 32 x 32 | 85 µs (nine shifted products) | 26 µs |
 
-So PyTorch is not faster for small tiles: use NumPy for those, and PyTorch for the operators NumPy doesn't have, or for large, batched work. The CPU wheel is about 125 MB to download and 600 MB installed.
+So PyTorch isn't faster for small tiles. Use NumPy for those, and PyTorch for the operators NumPy doesn't have, or for large, batched work. The CPU wheel is about 125 MB to download and 600 MB installed.
 
 ## Supported and refused
 
@@ -390,7 +406,7 @@ Four units are implemented in Rust, are always available, and serve in simpipe's
 
 The two CPU built-ins are busy for their passes: a pipelined unit (or one with an `interval`) takes the next call `max(passes, interval)` cycles after one, so it never exceeds its MACs or lanes per cycle; a non-pipelined unit is busy for the whole latency, as any other. `hw.examples.MacArray` and `DotUnit` set `ctx.busy` by the same rule.
 
-A Python component that implements the same interface as a built-in can be checked against it: same outputs, and the same cycles when its latency and occupancy formulas are the same. The Python `TileMma` differs from `tmac` in the last bits of f16 results (NumPy sums in another order); use int8 inputs for a bit-exact comparison.
+A Python component that implements the same interface as a built-in can be checked against it: it should give the same outputs, and the same cycles when its latency and occupancy formulas are the same. The Python `TileMma` differs from `tmac` in the last bits of f16 results (NumPy sums in another order); use int8 inputs for a bit-exact comparison.
 
 ## Statistics
 

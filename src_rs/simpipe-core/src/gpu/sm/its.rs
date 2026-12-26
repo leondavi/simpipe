@@ -122,6 +122,8 @@ pub(super) struct Lanes {
     /// The lanes that waited at a convergence barrier at the last backward
     /// branch (a lane not among them has arrived since).
     seen: u64,
+    /// Scratch space for `select` (no allocation per issue check).
+    gbuf: Vec<Group>,
 }
 
 /// A group of lanes at the same PC: (pc, lanes, oldest last-issue cycle).
@@ -140,6 +142,7 @@ impl Lanes {
             drift: 0,
             fps: Vec::new(),
             seen: 0,
+            gbuf: Vec::new(),
         }
     }
 
@@ -228,7 +231,27 @@ impl Lanes {
     /// Runnable lane groups, oldest first (ties: lower PC).
     fn groups(&self, out: &mut Vec<Group>) {
         out.clear();
-        let mut m = self.live & !self.at_bar & !self.waiting();
+        let all = self.live & !self.at_bar & !self.waiting();
+        if all == 0 {
+            return;
+        }
+        // Converged fast path: every runnable lane at one PC.
+        let pc0 = self.pc[all.trailing_zeros() as usize];
+        let mut m = all;
+        let mut oldest = u64::MAX;
+        while m != 0 {
+            let l = m.trailing_zeros() as usize;
+            if self.pc[l] != pc0 {
+                break;
+            }
+            oldest = oldest.min(self.last[l]);
+            m &= m - 1;
+        }
+        if m == 0 {
+            out.push((pc0, all, oldest));
+            return;
+        }
+        let mut m = all;
         while m != 0 {
             let l = m.trailing_zeros() as usize;
             m &= m - 1;
@@ -287,7 +310,7 @@ pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check
     }
     let mut lanes = w.x.its.take().expect("ITS warp has lane state");
     lanes.release(mx);
-    let mut groups = Vec::with_capacity(4);
+    let mut groups = std::mem::take(&mut lanes.gbuf);
     lanes.groups(&mut groups);
     if groups.is_empty() {
         // Every runnable lane waits at a convergence barrier that cannot
@@ -326,6 +349,7 @@ pub(super) fn select(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check
             }
         }
     }
+    lanes.gbuf = groups;
     w.x.its = Some(lanes);
     if let Some(u) = ready {
         return Check::Ready(u);
@@ -354,6 +378,18 @@ pub(super) fn after_exec(sm: &mut Sm, c: &Ctx, wi: usize, (pc0, mask0): (u32, u6
     let mut first: Option<u32> = None;
     let mut diverged = false;
     let mut m = mask0;
+    if let [e] = w.stack[..] {
+        if e.mask == mask0 {
+            // Neither diverged nor exited: every lane continues at `e.pc`.
+            while m != 0 {
+                let l = m.trailing_zeros() as usize;
+                m &= m - 1;
+                lanes.pc[l] = e.pc;
+                lanes.last[l] = t;
+            }
+            first = Some(e.pc);
+        }
+    }
     while m != 0 {
         let l = m.trailing_zeros() as usize;
         m &= m - 1;

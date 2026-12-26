@@ -24,6 +24,8 @@ pub struct CompareState {
     /// Instruction limit of the two-configuration runs (0 = whole program).
     pub max_insts: u64,
     pub runner: Option<Runner>,
+    /// The sides the last Stop abandoned before they finished.
+    pub stopped: Vec<usize>,
     pub errors: [Option<String>; 2],
     /// Time series against committed instructions (else cycles).
     pub by_insts: bool,
@@ -40,6 +42,7 @@ impl Default for CompareState {
             overrides: [String::new(), String::new()],
             max_insts: 2_000_000,
             runner: None,
+            stopped: Vec::new(),
             errors: [None, None],
             by_insts: true,
             series: SeriesKind::Ipc,
@@ -55,6 +58,26 @@ impl CompareState {
 }
 
 impl App {
+    /// Stop the A/B runs, if any: their threads end within a step and
+    /// what they had not finished is discarded. `why`, when given, is
+    /// logged with it (another program loaded, the app closing).
+    pub(crate) fn compare_stop(&mut self, why: Option<&str>) {
+        if self.compare.runner.is_none() {
+            return;
+        }
+        // Results that came in before the stop still count.
+        self.compare_poll();
+        let Some(mut r) = self.compare.runner.take() else { return };
+        let left = r.cancel();
+        if left.is_empty() {
+            return;
+        }
+        let names = left.iter().map(|&i| NAME[i]).collect::<Vec<_>>().join(" and ");
+        let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+        self.log(Level::Info, format!("comparison stopped{why}: {names} did not finish"));
+        self.compare.stopped = left;
+    }
+
     /// Collect finished A/B runs; call once per frame.
     pub(crate) fn compare_poll(&mut self) {
         let Some(r) = self.compare.runner.as_mut() else { return };
@@ -158,6 +181,7 @@ impl App {
             Err(_) => return,
         };
         self.compare.errors = [None, None];
+        self.compare.stopped.clear();
         self.compare.runner = Some(Runner::start(src, cfgs, labels));
         self.log(Level::Info, format!("comparing {} on two configurations", self.program_name));
     }
@@ -207,6 +231,7 @@ impl App {
     fn compare_sources(&mut self, ui: &mut egui::Ui) {
         let mut act: Option<(usize, u8)> = None;
         let mut run = false;
+        let mut stop = false;
         let mut swap = false;
         let has_source = self.source.is_some();
         let busy = self.compare.busy();
@@ -230,10 +255,19 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 widgets::wrap_group(ui, "compare_run", |ui| {
-                    ui.add_enabled_ui(has_source && !busy, |ui| {
+                    if busy {
+                        if widgets::button_sized(ui, Some(Icon::Close), "Stop", Kind::Secondary, 32.0)
+                            .on_hover_text("Stop both runs; what they have not finished is discarded")
+                            .clicked()
+                        {
+                            stop = true;
+                        }
+                        return;
+                    }
+                    ui.add_enabled_ui(has_source, |ui| {
                         if widgets::button_sized(ui, Some(Icon::Play), "Run A and B", Kind::Run, 32.0)
                             .on_hover_text("Run the loaded program on both configurations, in parallel")
-                            .on_disabled_hover_text(if busy { "Running" } else { "Load a program first" })
+                            .on_disabled_hover_text("Load a program first")
                             .clicked()
                         {
                             run = true;
@@ -264,6 +298,9 @@ impl App {
                         .map(|r| (0..2).filter(|i| r.pending[*i]).map(|i| NAME[i]).collect())
                         .unwrap_or_default();
                     format!("running {}", left.join(" and "))
+                } else if !self.compare.stopped.is_empty() {
+                    let names: Vec<&str> = self.compare.stopped.iter().map(|&i| NAME[i]).collect();
+                    format!("Stopped: {} did not finish", names.join(" and "))
                 } else if !has_source {
                     format!("Load a program to run it on both ({} to import one).", crate::session::sc("O"))
                 } else {
@@ -282,6 +319,9 @@ impl App {
         });
         if run {
             self.compare_start();
+        }
+        if stop {
+            self.compare_stop(None);
         }
         if swap {
             self.compare.runs.swap(0, 1);

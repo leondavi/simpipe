@@ -39,6 +39,13 @@ pub enum Icon {
     Code,
     Wave,
     Book,
+    /// Settings: an outlined gear with eight teeth around a hole.
+    Gear,
+    /// Appearance: a circle, half filled.
+    Contrast,
+    Keyboard,
+    /// Privacy: a shield.
+    Shield,
 }
 
 /// Draw `icon` centred in `r` with colour `c`.
@@ -214,12 +221,96 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, c: Color32) {
                 .collect();
             p.add(Shape::line(pts, st));
         }
+        Icon::Gear => paint_gear(p, r, c),
+        Icon::Contrast => {
+            p.circle_stroke(pt(0.0, 0.0), s * 0.78, st);
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|k| {
+                    let a = std::f32::consts::FRAC_PI_2 + k as f32 / 16.0 * std::f32::consts::PI;
+                    pt(0.78 * a.cos(), 0.78 * a.sin())
+                })
+                .collect();
+            p.add(Shape::convex_polygon(pts, c, Stroke::NONE));
+        }
+        Icon::Keyboard => {
+            p.rect_stroke(Rect::from_min_max(pt(-0.9, -0.58), pt(0.9, 0.58)), 2.5, st, StrokeKind::Middle);
+            for (y, xs) in [(-0.22, [-0.52, -0.17, 0.17, 0.52])] {
+                for x in xs {
+                    p.circle_filled(pt(x, y), s * 0.1, c);
+                }
+            }
+            p.line_segment([pt(-0.42, 0.24), pt(0.42, 0.24)], st);
+        }
+        Icon::Shield => {
+            let mut pts = vec![pt(0.0, -0.86), pt(0.74, -0.6), pt(0.74, -0.05)];
+            // The lower sides curve in to the point.
+            for k in 1..=8 {
+                let t = k as f32 / 8.0;
+                let x = 0.74 * (1.0 - t * t);
+                let y = -0.05 + 0.93 * t;
+                pts.push(pt(x, y));
+            }
+            let right: Vec<Pos2> = pts.clone();
+            for q in right.iter().rev().skip(1).take(right.len() - 2) {
+                pts.push(pos2(2.0 * cx - q.x, q.y));
+            }
+            p.add(Shape::closed_line(pts, st));
+        }
         Icon::Book => {
             p.add(Shape::line(vec![pt(0.0, -0.6), pt(-0.85, -0.75), pt(-0.85, 0.7), pt(0.0, 0.85)], st));
             p.add(Shape::line(vec![pt(0.0, -0.6), pt(0.85, -0.75), pt(0.85, 0.7), pt(0.0, 0.85)], st));
             p.line_segment([pt(0.0, -0.6), pt(0.0, 0.85)], st);
         }
     }
+}
+
+/// The settings gear in `r`, outlined like the app's other icons: one
+/// closed stroke around eight slim, tapered teeth with rounded tips and
+/// open valleys, and a round centre hole. The centre sits on the pixel
+/// grid and the stroke is a whole number of pixels wide, so the outline
+/// stays crisp at small scales.
+fn paint_gear(p: &egui::Painter, r: Rect, c: Color32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    let ppp = p.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let ctr = pos2(snap(r.center().x), snap(r.center().y));
+    let s = r.width().min(r.height()) * 0.5;
+    // About 1.5 points, rounded to whole pixels (1.5 px at 1x is soft).
+    let width = ((1.5 * ppp).round().max(1.0)) / ppp;
+    let (r_tip, r_root, r_hole) = (s * 0.94, s * 0.68, s * 0.27);
+    const TEETH: usize = 8;
+    let step = TAU / TEETH as f32;
+    // Half-angles of a tooth at its tip and at its root (it tapers).
+    let (a_tip, a_root) = (step * 0.15, step * 0.26);
+    let at = |rad: f32, a: f32| ctr + vec2(a.cos(), a.sin()) * rad;
+    let mut pts: Vec<Pos2> = Vec::with_capacity(TEETH * 16);
+    for k in 0..TEETH {
+        let a = k as f32 * step - FRAC_PI_2;
+        pts.push(at(r_root, a - a_root));
+        for i in 0..=4 {
+            pts.push(at(r_tip, a - a_tip + 2.0 * a_tip * i as f32 / 4.0));
+        }
+        pts.push(at(r_root, a + a_root));
+        // The valley follows the root circle to the next tooth.
+        let (v0, v1) = (a + a_root, a + step - a_root);
+        for i in 1..4 {
+            pts.push(at(r_root, v0 + (v1 - v0) * i as f32 / 4.0));
+        }
+    }
+    // Round every corner (tips and valleys) with two passes of corner
+    // cutting.
+    for _ in 0..2 {
+        let n = pts.len();
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let (a0, a1) = (pts[i], pts[(i + 1) % n]);
+            out.push(a0 + (a1 - a0) * 0.25);
+            out.push(a0 + (a1 - a0) * 0.75);
+        }
+        pts = out;
+    }
+    p.add(Shape::closed_line(pts, Stroke::new(width, c)));
+    p.circle_stroke(ctr, r_hole, Stroke::new(width, c));
 }
 
 /// An icon-only widget of `size` points.
@@ -466,6 +557,89 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> Response {
     if resp.has_focus() {
         p.rect_stroke(rect.expand(2.0), CornerRadius::same(11), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
     }
+    resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+}
+
+/// A large on/off switch (Settings' main toggles): an animated knob with a
+/// soft shadow, clear on and off fills, the focus ring, and while `busy` a
+/// spinning arc in the knob with clicks ignored.
+pub fn switch_large(ui: &mut egui::Ui, on: &mut bool, busy: bool) -> Response {
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(46.0, 26.0), Sense::click());
+    let enabled = ui.is_enabled() && !busy;
+    if resp.clicked() && enabled {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let state = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state, ""));
+    let t = ui.ctx().animate_bool_responsive(resp.id, state);
+    let hovered = resp.hovered() && enabled;
+    let off = if hovered { theme::HOVER } else { theme::RAISED };
+    let on_fill = if hovered { theme::mix(theme::ACCENT_FILL, Color32::WHITE, 0.1) } else { theme::ACCENT_FILL };
+    let fill = if busy { theme::mix(theme::RAISED, theme::ACCENT_FILL, 0.55) } else { theme::mix(off, on_fill, t) };
+    let edge = theme::mix(if hovered { theme::BORDER_STRONG } else { theme::BORDER }, theme::ACCENT_FILL, t);
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(13), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let k = rect.height() / 2.0 - 3.0;
+    let x = egui::lerp((rect.left() + 3.0 + k)..=(rect.right() - 3.0 - k), t);
+    let c = pos2(x, rect.center().y);
+    p.circle_filled(c + vec2(0.0, 1.0), k + 0.5, Color32::from_black_alpha(70));
+    let knob = if state || busy { theme::ON_FILL } else { theme::TEXT_2 };
+    p.circle_filled(c, k, knob);
+    if busy {
+        // A short arc turning inside the knob.
+        let a0 = ui.input(|i| i.time) as f32 * 5.0;
+        let pts: Vec<Pos2> = (0..=12)
+            .map(|i| {
+                let a = a0 + i as f32 / 12.0 * 4.2;
+                c + vec2(a.cos(), a.sin()) * (k - 3.5)
+            })
+            .collect();
+        p.add(Shape::line(pts, Stroke::new(1.8, theme::ACCENT_FILL)));
+        ui.ctx().request_repaint();
+    }
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), CornerRadius::same(15), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    }
+    resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+}
+
+/// A square icon-only button of the top bar, `height` points, styled like
+/// its ghost buttons: hover and pressed fills, the focus ring, and while
+/// `active` (what it opens is open) a raised fill with the icon in the
+/// accent colour. `label` names it for screen readers.
+pub fn toolbar_icon(ui: &mut egui::Ui, i: Icon, label: &str, height: f32, icon_size: f32, active: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(height), Sense::click());
+    let enabled = ui.is_enabled();
+    let hovered = resp.hovered() && enabled;
+    let pressed = resp.is_pointer_button_down_on() && enabled;
+    let (mut fill, mut fg, mut stroke) = (Color32::TRANSPARENT, theme::TEXT_2, Stroke::NONE);
+    if active {
+        fill = theme::RAISED;
+        fg = theme::ACCENT;
+        stroke = Stroke::new(1.0, theme::BORDER_STRONG);
+    }
+    if hovered {
+        fill = theme::HOVER;
+        if !active {
+            fg = theme::TEXT;
+        }
+    }
+    if pressed {
+        fill = theme::mix(theme::HOVER, Color32::BLACK, 0.18);
+    }
+    if !enabled {
+        fg = theme::TEXT_3;
+    }
+    let p = ui.painter();
+    p.rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+    // Pressed: the glyph settles half a point, as a physical key would.
+    let off = if pressed { vec2(0.0, 0.5) } else { Vec2::ZERO };
+    paint_icon(p, Rect::from_center_size(rect.center() + off, Vec2::splat(icon_size)), i, fg);
+    if resp.has_focus() {
+        p.rect_stroke(rect.expand(2.0), CornerRadius::same(8), Stroke::new(2.0, theme::ACCENT), StrokeKind::Outside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, active, label));
     resp.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
 }
 
@@ -795,6 +969,54 @@ pub fn text_width(ui: &egui::Ui, text: &str, font: FontId) -> f32 {
     ui.painter().layout_no_wrap(text.to_string(), font, theme::TEXT).size().x
 }
 
+/// The rows of a long table, laid out only where they can be seen: the
+/// table takes the height of all `n` rows (so a surrounding scroll area
+/// sizes and scrolls it), and `row` fills those that meet the clip
+/// rectangle, each in a left-to-right child of its own. With `striped`,
+/// odd rows get the stripe of egui's striped grids.
+pub fn visible_rows(
+    ui: &mut egui::Ui,
+    width: f32,
+    n: usize,
+    row_h: f32,
+    striped: bool,
+    mut row: impl FnMut(&mut egui::Ui, usize),
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, n as f32 * row_h), Sense::hover());
+    let clip = ui.clip_rect();
+    if n == 0 || !clip.intersects(rect) {
+        return;
+    }
+    let first = (((clip.top() - rect.top()) / row_h).floor().max(0.0) as usize).min(n);
+    let last = (((clip.bottom() - rect.top()) / row_h).ceil().max(0.0) as usize).min(n);
+    let stripe = ui.visuals().grid_stripe_fill();
+    for i in first..last {
+        let r = Rect::from_min_size(pos2(rect.left(), rect.top() + i as f32 * row_h), vec2(width, row_h));
+        if striped && i % 2 == 1 {
+            ui.painter().rect_filled(r.expand2(vec2(2.0, 0.0)), 2.0, stripe);
+        }
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(r)
+                .id_salt(("visible_row", i))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 0.0;
+        row(&mut child, i);
+    }
+}
+
+/// One cell of a [`visible_rows`] row: what `add` lays out, left-aligned,
+/// then space up to `w` and `gap` past the cell's start. No child `Ui` per
+/// cell: a long table's visible rows hold hundreds of cells.
+pub fn cell<R>(ui: &mut egui::Ui, w: f32, gap: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let start = ui.cursor().min.x;
+    let r = add(ui);
+    let used = ui.cursor().min.x - start;
+    ui.add_space((w + gap - used).max(0.0));
+    r
+}
+
 /// Lays `add` out right-aligned in a slot exactly `w` wide (a live value
 /// that must not move what follows it).
 pub fn fixed_slot(ui: &mut egui::Ui, w: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -1040,13 +1262,25 @@ pub fn fmt_count(v: u64) -> String {
     }
 }
 
-/// Thousands separators: 8142109 -> "8,142,109".
+thread_local! {
+    /// The digit grouping of [`fmt_sep`] (Settings > Appearance).
+    static DIGIT_GROUPS: std::cell::Cell<crate::settings::DigitGroups> =
+        const { std::cell::Cell::new(crate::settings::DigitGroups::Comma) };
+}
+
+/// Set how [`fmt_sep`] groups digits (on the UI thread).
+pub fn set_digit_groups(g: crate::settings::DigitGroups) {
+    DIGIT_GROUPS.with(|d| d.set(g));
+}
+
+/// Thousands separators: 8142109 -> "8,142,109" (or as Settings groups them).
 pub fn fmt_sep(v: u64) -> String {
     let s = v.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let Some(sep) = DIGIT_GROUPS.with(|d| d.get()).separator() else { return s };
+    let mut out = String::with_capacity(s.len() + s.len() / 3 * sep.len_utf8());
     for (i, ch) in s.chars().enumerate() {
         if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
+            out.push(sep);
         }
         out.push(ch);
     }
@@ -1111,6 +1345,34 @@ pub fn decimate(pts: &[[f64; 2]], max: usize) -> Vec<[f64; 2]> {
         }
     }
     out
+}
+
+/// A value derived from shared data (series to plot, aggregated tables),
+/// computed again only when the data changes: when `src` is another
+/// allocation, or `key` differs. It lives in egui's temporary memory under
+/// `id`. `src` is held weakly there, so its address is not reused while the
+/// entry exists, and nothing is kept alive.
+pub fn derived<S, K, T>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    src: &std::sync::Arc<S>,
+    key: K,
+    make: impl FnOnce(&S) -> T,
+) -> std::sync::Arc<T>
+where
+    S: Send + Sync + 'static,
+    K: PartialEq + Clone + Send + Sync + 'static,
+    T: Send + Sync + 'static,
+{
+    type Entry<S, K, T> = (std::sync::Weak<S>, K, std::sync::Arc<T>);
+    if let Some((w, k, v)) = ctx.data(|d| d.get_temp::<Entry<S, K, T>>(id)) {
+        if k == key && std::ptr::eq(w.as_ptr(), std::sync::Arc::as_ptr(src)) {
+            return v;
+        }
+    }
+    let v = std::sync::Arc::new(make(src));
+    ctx.data_mut(|d| d.insert_temp::<Entry<S, K, T>>(id, (std::sync::Arc::downgrade(src), key, v.clone())));
+    v
 }
 
 /// The top of a plot's y range for these points: a little above the
@@ -1236,9 +1498,150 @@ pub fn horizontal_overflows(ctx: &egui::Context) -> Vec<Overflow> {
     })
 }
 
+/// Two texts of a frame painted over each other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextOverlap {
+    pub a: String,
+    pub b: String,
+    /// Where they overlap.
+    pub rect: Rect,
+}
+
+/// Texts of a frame's shapes that run into each other: two visible rows
+/// of text whose glyphs overlap by more than a sliver (2 points across and
+/// half the height of the shorter one, so the lines above and below do not
+/// count). This catches what [`horizontal_overflows`] cannot see: texts
+/// drawn by a painter in one row, such as a label under a right-aligned
+/// value. Where an opaque rectangle painted after the first of the two
+/// covers the place they meet (the panel of a window, a menu or a sheet
+/// over the view), the text under it is hidden and the pair does not count.
+pub fn text_overlaps(shapes: &[egui::epaint::ClippedShape]) -> Vec<TextOverlap> {
+    /// Text rows (with their paint order) and opaque rectangles large
+    /// enough to be panels, windows, menus or sheets.
+    struct Found<'a> {
+        texts: Vec<(Rect, &'a str, usize)>,
+        covers: Vec<(Rect, usize)>,
+        order: usize,
+    }
+    fn collect<'a>(shape: &'a Shape, clip: Rect, out: &mut Found<'a>) {
+        match shape {
+            Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+            Shape::Text(t) if t.angle == 0.0 && t.opacity_factor > 0.0 => {
+                // Row by row: a label wrapped in a flowing layout starts its
+                // first row after what precedes it and the next at the left.
+                for row in &t.galley.rows {
+                    let r = row.visuals.mesh_bounds.translate(t.pos.to_vec2() + row.pos.to_vec2()).intersect(clip);
+                    if r.is_positive() {
+                        out.texts.push((r, t.galley.text(), out.order));
+                    }
+                }
+            }
+            Shape::Rect(r) if r.fill.a() == 255 => {
+                let c = r.rect.intersect(clip);
+                if c.width() >= 120.0 && c.height() >= 40.0 {
+                    out.covers.push((c, out.order));
+                }
+            }
+            _ => {}
+        }
+        out.order += 1;
+    }
+    let mut found = Found { texts: Vec::new(), covers: Vec::new(), order: 0 };
+    for s in shapes {
+        collect(&s.shape, s.clip_rect, &mut found);
+    }
+    let Found { mut texts, covers, .. } = found;
+    texts.sort_by(|a, b| a.0.top().total_cmp(&b.0.top()));
+    let mut out = Vec::new();
+    for (i, (a, ta, oa)) in texts.iter().enumerate() {
+        for (b, tb, ob) in &texts[i + 1..] {
+            if b.top() >= a.bottom() {
+                break;
+            }
+            let x = a.intersect(*b);
+            if x.width() > 2.0
+                && x.height() > 0.5 * a.height().min(b.height())
+                && !covers.iter().any(|&(c, oc)| oc > (*oa).min(*ob) && c.contains_rect(x))
+            {
+                out.push(TextOverlap { a: ta.to_string(), b: tb.to_string(), rect: x });
+            }
+        }
+    }
+    out
+}
+
+/// Records the [`text_overlaps`] of every frame (screenshot mode reports
+/// them; see [`last_text_overlaps`]).
+pub struct TextOverlapCheck;
+
+impl egui::plugin::Plugin for TextOverlapCheck {
+    fn debug_name(&self) -> &'static str {
+        "text overlap check"
+    }
+
+    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
+        let found = text_overlaps(&output.shapes);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("text_overlaps"), found));
+    }
+}
+
+/// The text overlaps of the last frame, when [`TextOverlapCheck`] runs.
+pub fn last_text_overlaps(ctx: &egui::Context) -> Vec<TextOverlap> {
+    ctx.data(|d| d.get_temp(egui::Id::unique("text_overlaps"))).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two texts painted over each other in a row are found; texts side by
+    /// side or one above the other are not.
+    #[test]
+    fn overlapping_texts_are_found() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let f = FontId::proportional(12.0);
+            let c = Color32::WHITE;
+            p.text(pos2(10.0, 10.0), Align2::LEFT_TOP, "context 5 · hardware thread 0", f.clone(), c);
+            p.text(pos2(120.0, 10.0), Align2::LEFT_TOP, "88.0K instructions", f.clone(), c);
+            p.text(pos2(10.0, 40.0), Align2::LEFT_TOP, "left", f.clone(), c);
+            p.text(pos2(60.0, 40.0), Align2::LEFT_TOP, "right", f.clone(), c);
+            p.text(pos2(10.0, 56.0), Align2::LEFT_TOP, "below", f, c);
+        });
+        out.textures_delta.clear();
+        let found = text_overlaps(&out.shapes);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let mut pair = [found[0].a.as_str(), found[0].b.as_str()];
+        pair.sort();
+        assert_eq!(pair, ["88.0K instructions", "context 5 · hardware thread 0"]);
+    }
+
+    /// Texts under an opaque panel painted after them (a window or a menu
+    /// over the view) are hidden: they do not overlap the panel's texts.
+    #[test]
+    fn texts_under_an_opaque_panel_are_hidden() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let f = FontId::proportional(12.0);
+            p.text(pos2(-40.0, 20.0), Align2::LEFT_TOP, "partly behind the window", f.clone(), Color32::WHITE);
+            p.rect_filled(Rect::from_min_size(pos2(10.0, 10.0), vec2(300.0, 100.0)), 4.0, Color32::from_gray(30));
+            p.text(pos2(30.0, 20.0), Align2::LEFT_TOP, "Settings", f.clone(), Color32::WHITE);
+            // A translucent backdrop hides nothing.
+            p.text(pos2(20.0, 200.0), Align2::LEFT_TOP, "under a backdrop", f.clone(), Color32::WHITE);
+            p.rect_filled(
+                Rect::from_min_size(pos2(0.0, 190.0), vec2(400.0, 60.0)),
+                0.0,
+                Color32::from_black_alpha(160),
+            );
+            p.text(pos2(40.0, 200.0), Align2::LEFT_TOP, "over it", f, Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        let found = text_overlaps(&out.shapes);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].a.as_str().min(found[0].b.as_str()), "over it");
+    }
 
     #[test]
     fn metric_columns_fold_to_fit() {

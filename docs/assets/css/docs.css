@@ -273,6 +273,96 @@ a.card:hover { border-color: var(--line-strong); transform: translateY(-2px); co
 .docs-footer p { margin: 0; font-size: 0.84rem; color: var(--text-3); max-width: 90ch; }
 .docs-footer a { color: var(--text-2); }
 
+/* ------------------------------------------------------------------ sub-tabs
+   Long pages opt in with "tabs: true" (see build_docs.py). Without JavaScript
+   the bar and the part links stay hidden and every section shows in order. */
+.subtabs__bar, .subtab-pager { display: none; }
+.js .subtabs__bar {
+  display: block; position: sticky; top: var(--nav-h); z-index: 30;
+  margin: -10px -14px 26px; padding: 10px 14px;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(1.3); backdrop-filter: blur(14px) saturate(1.3);
+  border-bottom: 1px solid transparent; transition: border-color .2s, box-shadow .2s;
+}
+.js .subtabs__bar.is-stuck { border-bottom-color: var(--line); box-shadow: 0 12px 24px -22px rgba(0, 0, 0, .55); }
+.subtabs__track {
+  position: relative; padding: 4px; border-radius: 12px;
+  background: var(--surface-3); border: 1px solid var(--line);
+}
+.subtabs__list {
+  display: flex; gap: 4px; overflow-x: auto; scroll-behavior: smooth; scrollbar-width: none;
+  overscroll-behavior-x: contain; border-radius: 9px;
+}
+.subtabs__list::-webkit-scrollbar { display: none; }
+.subtabs__tab {
+  flex: none; display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 13px 7px 8px; border-radius: 9px; border: 1px solid transparent;
+  font-size: 0.86rem; font-weight: 600; line-height: 1.3; white-space: nowrap;
+  color: var(--text-2); text-decoration: none; transition: background-color .15s, color .15s, border-color .15s;
+}
+.subtabs__tab:hover { color: var(--text); background: color-mix(in srgb, var(--surface) 55%, transparent); }
+.subtabs__tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 9px; }
+.subtabs__tab[aria-selected="true"] {
+  color: var(--text); background: var(--surface); border-color: var(--line-strong);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .18);
+}
+.subtabs__num {
+  display: inline-grid; place-items: center; min-width: 21px; height: 21px; padding: 0 5px; border-radius: 6px;
+  font-size: 0.72rem; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--text-3);
+  background: var(--surface-2); border: 1px solid var(--line); transition: inherit;
+}
+.subtabs__tab[aria-selected="true"] .subtabs__num {
+  color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+/* edge fades and scroll buttons, shown only while the list overflows on that side */
+.subtabs__track::before, .subtabs__track::after {
+  content: ""; position: absolute; top: 4px; bottom: 4px; width: 56px; z-index: 1; pointer-events: none;
+  opacity: 0; transition: opacity .15s;
+}
+.subtabs__track::before { left: 4px; border-radius: 9px 0 0 9px; background: linear-gradient(90deg, var(--surface-3) 40%, transparent); }
+.subtabs__track::after { right: 4px; border-radius: 0 9px 9px 0; background: linear-gradient(270deg, var(--surface-3) 40%, transparent); }
+.subtabs__track.can-prev::before, .subtabs__track.can-next::after { opacity: 1; }
+.subtabs__scroll {
+  position: absolute; top: 50%; z-index: 2; width: 28px; height: 28px; margin-top: -14px;
+  display: grid; place-items: center; padding: 0; cursor: pointer;
+  color: var(--text-2); background: var(--surface); border: 1px solid var(--line-strong); border-radius: 50%;
+  box-shadow: var(--shadow); opacity: 0; visibility: hidden; transition: opacity .15s, color .15s, visibility .15s;
+}
+.subtabs__scroll:hover { color: var(--accent); }
+.subtabs__scroll .icon { width: 14px; height: 14px; }
+.subtabs__scroll--prev { left: 6px; }
+.subtabs__scroll--next { right: 6px; }
+.subtabs__track.can-prev .subtabs__scroll--prev, .subtabs__track.can-next .subtabs__scroll--next { opacity: 1; visibility: visible; }
+.subtabs .toc--inline { margin-top: -6px; }
+.js .subtabs:not(.is-ready) .subtab-panel + .subtab-panel, .subtab-panel[hidden] { display: none; }
+.subtab-panel:focus { outline: none; }
+.subtabs.is-ready .subtab-panel > h2:first-child { margin-top: 8px; }
+/* anchors land just below the sticky bar: one offset for native and scripted scrolling */
+html.has-subtabs { scroll-padding-top: calc(var(--tabs-offset, 140px) + 14px); }
+.subtabs.is-ready :is(h2, h3, h4) { scroll-margin-top: 0; }
+.js .subtab-pager { display: grid; margin-top: 44px; }
+.subtab-pager .pager__next {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--line));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+@media (max-width: 960px) {
+  .js .subtabs__bar { top: calc(var(--nav-h) + var(--docs-bar-h, 51px)); margin: -12px -20px 22px; padding: 8px 20px; }
+  .js .subtabs__bar.is-stuck { box-shadow: none; }
+}
+@media (max-width: 720px) {
+  .subtabs__tab { font-size: 0.84rem; padding: 6px 11px 6px 7px; gap: 7px; }
+  .subtabs__scroll { display: none; }
+  .subtabs__track::before, .subtabs__track::after { width: 32px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .subtabs__list { scroll-behavior: auto; }
+}
+@media print {
+  .subtabs__bar, .subtab-pager { display: none !important; }
+  .subtab-panel, .subtab-panel[hidden], .js .subtabs:not(.is-ready) .subtab-panel + .subtab-panel { display: block !important; }
+  .toc li[data-tab] { display: list-item !important; }
+}
+
 /* ------------------------------------------------------------------ responsive */
 @media (max-width: 1240px) {
   .docs { grid-template-columns: var(--sidebar-w) minmax(0, 1fr); }

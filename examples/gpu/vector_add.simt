@@ -1,7 +1,7 @@
 // vector_add.simt -- c[i] = a[i] + b[i]  (f32)
 //
 // The "hello world" of GPU programming. Every thread handles one element.
-// Parameters (32-bit words, read with ld.param):
+// Parameters (32-bit words, read with ld.arg):
 //   [0] a   device address of input a
 //   [1] b   device address of input b
 //   [2] c   device address of output c
@@ -11,19 +11,19 @@
 // touch consecutive 4-byte words), so coalescing efficiency is 100%.
 
 .kernel vector_add
-    ld.param r0, [0]            // a
-    ld.param r1, [1]            // b
-    ld.param r2, [2]            // c
-    ld.param r3, [3]            // n
+    ld.arg r0, [0]              // a
+    ld.arg r1, [1]              // b
+    ld.arg r2, [2]              // c
+    ld.arg r3, [3]              // n
 
-    // global thread index: i = ctaid.x * ntid.x + tid.x
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6
+    // global thread index: i = wgid.x * wgsize.x + lid.x
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6
 
     // threads past the end of the array do nothing
-    setp.ge.u32 p0, r7, r3
+    cmp.ge.u32 p0, r7, r3
     @p0 exit
 
     shl r8, r7, 2               // byte offset = i * 4

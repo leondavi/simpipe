@@ -111,6 +111,10 @@ cargo test --workspace --release
 ```
 
 `SIMPIPE_CLANG` may also name any clang that supports `-target spirv64`.
+A skipped test prints a `skipped <test>: no clang` line, even through the
+test harness's output capture. CI sets `SIMPIPE_REQUIRE_CLANG=1`, which makes
+a missing or broken compiler fail these tests instead (pytest too); set it
+locally to make sure every OpenCL test really ran.
 
 The Python package is tested against the extension built from your checkout:
 
@@ -119,6 +123,20 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install maturin pytest numpy
 maturin develop          # builds simpipe._core and installs the package in the venv
 pytest -q tests/python
+```
+
+## Rebuilding the bundled programs
+
+The executables in `examples/bin` are committed. They are built with zig
+0.17.1, pinned in `examples/requirements-build.txt`; the build scripts check
+the version, so a rebuild from unchanged sources reproduces every file byte
+for byte, and `git status` shows exactly the programs whose sources changed:
+
+```bash
+python3 -m pip install -r examples/requirements-build.txt
+export CC="python3 -m ziglang cc"
+examples/third_party/build.sh && examples/benchmarks/build.sh
+examples/multicore/build.sh && examples/hetero/build.sh
 ```
 
 ## Before you open a pull request
@@ -225,6 +243,36 @@ python3 docs/tools/build_api.py       # rustdoc of simpipe-core into docs/api/ (
 Run `python_api.py` after `maturin develop` whenever you change a docstring or
 the public Python API, then `build_docs.py`. Write documentation in plain,
 direct English, without emojis.
+
+## Profile-guided release builds
+
+The release packages are built with profile-guided optimization (PGO): an
+instrumented `simpipe` runs a fixed training set, and the release build lays
+out and inlines the code from the merged profile. The results of every
+simulation are identical; only the host code changes. On an Apple M4 it
+saved 10 to 12% of the host instructions on CoreMark (both ISAs, in-order
+and out-of-order), 8% on a tiled GPU matrix multiplication, 4.5% on a 4M
+element GPU vector add, 2 to 4% on multicore runs and about 30% on
+functional `exec`.
+
+```bash
+rustup component add llvm-tools   # llvm-profdata matching rustc's LLVM
+scripts/pgo.sh build              # profile + optimized target/release/{simpipe,simpipe-ui}
+scripts/pgo.sh profile            # only the profile: target/pgo/simpipe.profdata
+RUSTFLAGS="$(scripts/pgo.sh flags)" cargo build --release -p simpipe-cli
+```
+
+The training set is `scripts/pgo-train.sh`: bounded runs of the CPU presets
+on both ISAs, sampling and warm-up, multicore runs, GPU kernels and a launch
+plan, and functional execution (about 10 seconds with a normal build). Keep
+it covering the engine's main paths when you add one, and keep every run
+short. The Packages workflow (`.github/workflows/packages.yml`) makes the
+profile on each release runner (Linux x86-64 and ARM64, Windows x86-64, and
+the Apple silicon half of the macOS universal binaries) and falls back to a
+normal build, with a warning, if any step fails. To check a change to the
+training set, compare `--json` results and host instructions
+(`/usr/bin/time -l` on macOS, `perf stat` on Linux) of a PGO and a normal
+build: the JSON must be identical apart from host times.
 
 ## Commits and pull requests
 

@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use simpipe_core::config::SimConfig;
+use simpipe_core::gpu::plan::{PlanBuffer, PlanFile};
+use simpipe_core::gpu::stream::{CommandTiming, LinkStats, PlanRun, PlanScratch};
 use simpipe_core::gpu::{Gpu, GpuConfig, GpuCoresSnapshot, LaunchRun, LaunchStats};
 use simpipe_core::isa::RegValue;
 use simpipe_core::pipeview::PipeRecord;
@@ -133,57 +135,23 @@ pub struct BufSpec {
 }
 
 impl BufSpec {
-    /// Produce the initial raw 32-bit words. `idx` (the parameter slot)
-    /// seeds random initializers so different buffers get different data.
-    pub fn initial_words(&self, idx: usize) -> Result<Vec<u32>, String> {
-        let mut rng =
-            0x1234_5678u32 ^ (self.count as u32).wrapping_mul(2654435761) ^ (idx as u32 + 1).wrapping_mul(0x9E37_79B9);
-        let init = self.init.trim().to_lowercase();
-        let constant = match init.as_str() {
-            "zero" | "iota" | "rand" | "ones" => None,
-            other => Some(other.to_string()),
+    /// Produce the initial raw 32-bit words, drawing from `stream`: the
+    /// buffers of a launch share one stream, in parameter order, as on the
+    /// command line (see `simpipe_core::gpu::init`).
+    pub fn initial_words(&self, stream: &mut simpipe_core::gpu::init::Stream) -> Result<Vec<u32>, String> {
+        let elem = match self.ty {
+            BufType::F32 => simpipe_core::gpu::plan::Elem::F32,
+            BufType::U32 => simpipe_core::gpu::plan::Elem::U32,
+            BufType::I32 => simpipe_core::gpu::plan::Elem::I32,
         };
-        let mut out = Vec::with_capacity(self.count);
-        for i in 0..self.count {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            let w = match (&constant, self.ty) {
-                (None, t) => match (init.as_str(), t) {
-                    ("zero", _) => 0,
-                    ("iota", BufType::F32) => (i as f32).to_bits(),
-                    ("iota", _) => i as u32,
-                    ("ones", BufType::F32) => 1.0f32.to_bits(),
-                    ("ones", _) => 1,
-                    ("rand", BufType::F32) => ((rng % 10000) as f32 / 10000.0).to_bits(),
-                    (_, _) => rng % 1000,
-                },
-                (Some(c), BufType::F32) => {
-                    c.parse::<f32>().map_err(|_| format!("bad f32 initializer `{c}`"))?.to_bits()
-                }
-                (Some(c), BufType::U32) => c.parse::<u32>().map_err(|_| format!("bad u32 initializer `{c}`"))?,
-                (Some(c), BufType::I32) => c.parse::<i32>().map_err(|_| format!("bad i32 initializer `{c}`"))? as u32,
-            };
-            out.push(w);
-        }
-        Ok(out)
+        let init = simpipe_core::gpu::init::Init::parse(elem, &self.init)?;
+        Ok(stream.take(elem, init, self.count))
     }
 }
 
-/// Parse a scalar kernel parameter: integer (decimal/hex/negative) or f32 (contains `.` or `e`).
+/// Parse a scalar kernel parameter (see `simpipe_core::gpu::init::parse_scalar`).
 pub fn parse_scalar(s: &str) -> Result<u32, String> {
-    let t = s.trim();
-    if let Some(h) = t.strip_prefix("0x") {
-        return u32::from_str_radix(h, 16).map_err(|_| format!("bad hex scalar `{t}`"));
-    }
-    if t.contains('.') || t.contains('e') || t.ends_with('f') {
-        return t
-            .trim_end_matches('f')
-            .parse::<f32>()
-            .map(|f| f.to_bits())
-            .map_err(|_| format!("bad float scalar `{t}`"));
-    }
-    t.parse::<i64>().map(|v| v as u32).map_err(|_| format!("bad scalar `{t}`"))
+    simpipe_core::gpu::init::parse_scalar(s)
 }
 
 pub enum Cmd {
@@ -225,6 +193,18 @@ pub enum Cmd {
         run: bool,
         /// Tags every event of the launch, so that the UI drops those of a
         /// launch it abandoned (a restart).
+        epoch: u64,
+    },
+    /// Start a launch plan session (copies, launches and events on
+    /// streams), driven like a launch session.
+    GpuPlan {
+        cfg: Box<GpuConfig>,
+        plan: Box<PlanFile>,
+        /// The plan's file name (shown).
+        name: String,
+        chunk: u64,
+        speed: GpuSpeed,
+        run: bool,
         epoch: u64,
     },
     /// Control the current GPU launch session.
@@ -320,6 +300,39 @@ pub struct GpuSnap {
     pub running: bool,
     /// The compute units (the Cores tab).
     pub cores: Option<Box<GpuCoresSnapshot>>,
+    /// The plan's progress, for a plan session.
+    pub plan: Option<Arc<PlanView>>,
+}
+
+/// A launch plan's progress and results, as the GPU tabs show them.
+#[derive(Clone, Debug, Default)]
+pub struct PlanView {
+    /// The plan's file name.
+    pub name: String,
+    /// Cycles so far (the plan's total once it ended).
+    pub cycle: u64,
+    pub done: bool,
+    pub commands_done: usize,
+    /// Every command's timing (`end` is 0 until it completes).
+    pub timings: Vec<CommandTiming>,
+    /// Statistics of every launch that started: (command index, stats,
+    /// still running), in command order.
+    pub kernels: Vec<(usize, Arc<LaunchStats>, bool)>,
+    /// The name of each buffer of `GpuResult::buffers`.
+    pub buffer_names: Vec<String>,
+    /// The host link's totals (at the end).
+    pub link: Option<LinkStats>,
+}
+
+impl PlanView {
+    /// The launch the dashboard shows by default: the one running (the
+    /// oldest), else the longest.
+    pub fn default_kernel(&self) -> Option<usize> {
+        self.kernels
+            .iter()
+            .position(|k| k.2)
+            .or_else(|| self.kernels.iter().enumerate().max_by_key(|(_, k)| k.1.cycles).map(|(i, _)| i))
+    }
 }
 
 pub struct Snapshot {
@@ -339,6 +352,9 @@ pub struct Snapshot {
     /// output that the simulator does not keep, or what is beyond the
     /// [`CONSOLE_KEEP`] bytes the UI keeps.
     pub output_skipped: u64,
+    /// Where standard error, another guest thread's output, Python component
+    /// output or a note starts in `output_new` (empty: all standard output).
+    pub output_segs: Vec<crate::console::OutSeg>,
     /// The hardware thread of `regs`, `pc` and `code`: (core, thread).
     pub ctx: (usize, usize),
     pub regs: Vec<RegValue>,
@@ -419,11 +435,6 @@ impl<T> Mailbox<T> {
     }
 }
 
-/// The mark the Console shows where program output was left out.
-pub fn gap_note(bytes: u64) -> String {
-    format!("\n[simpipe: {bytes} bytes of program output not kept]\n")
-}
-
 /// Merge a snapshot the UI never took into the next one: its output comes
 /// first (a gap between them marked in the text), within the Console's
 /// limit.
@@ -436,15 +447,52 @@ fn merge_snapshots(old: Box<Snapshot>, new: &mut Snapshot) {
     if new.output_reset || old.gen != new.gen {
         return;
     }
+    use crate::console::{cut_segs, gap_text, join_segs, OutKind, OutSeg};
     let mut out = old.output_new;
+    let mut segs = old.output_segs;
     if new.output_skipped > 0 && !out.is_empty() {
-        out.push_str(&gap_note(new.output_skipped));
+        // A gap between the two: a note row where it is.
+        segs.push(OutSeg { at: out.len(), kind: OutKind::Note, tid: 0 });
+        out.push_str(&gap_text(new.output_skipped));
+        out.push('\n');
     }
+    segs = join_segs(segs, out.len(), &new.output_segs);
     out.push_str(&new.output_new);
     let before = if out.is_empty() { new.output_skipped } else { 0 };
-    new.output_skipped = old.output_skipped + before + keep_tail(&mut out, CONSOLE_KEEP) as u64;
+    let cut = keep_tail(&mut out, CONSOLE_KEEP);
+    cut_segs(&mut segs, cut);
+    new.output_skipped = old.output_skipped + before + cut as u64;
     new.output_new = out;
+    new.output_segs = segs;
     new.output_reset = old.output_reset;
+}
+
+/// A snapshot with only program output, for tests.
+#[cfg(test)]
+pub(crate) fn test_snapshot(out: &str, reset: bool, skipped: u64) -> Snapshot {
+    Snapshot {
+        gen: 0,
+        stats: Default::default(),
+        all_cores: Default::default(),
+        pipeview: vec![],
+        output_new: out.into(),
+        output_reset: reset,
+        output_skipped: skipped,
+        output_segs: vec![],
+        ctx: (0, 0),
+        regs: vec![],
+        pc: 0,
+        code: vec![],
+        hot: vec![],
+        running: false,
+        done: false,
+        cycle: 0,
+        committed: 0,
+        fine: false,
+        cores: Default::default(),
+        pipe_core: 0,
+        cores_disasm: Default::default(),
+    }
 }
 
 /// A GPU snapshot never replaces one of a newer launch.
@@ -460,6 +508,8 @@ pub struct GpuResult {
     pub buffers: Vec<(BufSpec, Vec<u32>)>,
     /// The compute units: live between steps, the final state at the end.
     pub cores: Option<Box<GpuCoresSnapshot>>,
+    /// A plan's progress and per-launch results (a plan session).
+    pub plan: Option<Arc<PlanView>>,
 }
 
 /// GPUs with at most this many SG slots in all carry every CU's WGs and
@@ -728,16 +778,24 @@ impl Worker {
                 let r = sim.run_sampled();
                 match r {
                     Ok(st) => {
-                        let msg = format!(
-                            "Sampled estimate: IPC {:.3} (95% CI +/- {:.1}%) from {} units of {} instructions; \
-                             {} instructions in {:.1} s",
-                            st.ipc_estimate,
-                            st.rel_error_95 * 100.0,
-                            st.units,
-                            st.unit_insts,
-                            st.total_insts,
-                            st.host_seconds
-                        );
+                        let msg = match (st.ipc_estimate, st.rel_error_95) {
+                            (Some(ipc), Some(rel)) => format!(
+                                "Sampled estimate: IPC {:.3} (95% CI +/- {:.1}%) from {} units of {} instructions; \
+                                 {} instructions in {:.1} s",
+                                ipc,
+                                rel * 100.0,
+                                st.units,
+                                st.unit_insts,
+                                st.total_insts,
+                                st.host_seconds
+                            ),
+                            _ => format!(
+                                "Sampled run: no estimate ({}); {} instructions in {:.1} s",
+                                st.warning().unwrap_or_default(),
+                                st.total_insts,
+                                st.host_seconds
+                            ),
+                        };
                         self.send(Event::Log(msg.clone()));
                         self.send(Event::Notice(msg));
                     }
@@ -768,44 +826,12 @@ impl Worker {
                 }
             }
             Cmd::GpuLaunch { cfg, source, grid, block, buffers, scalars, chunk, speed, run, epoch } => {
-                // GPU launches run on their own thread so CPU commands stay
-                // responsive; a new launch abandons the previous one.
-                if let Some(old) = self.gpu.take() {
-                    let _ = old.send(GpuCmd::Stop);
-                }
-                let (gtx, grx) = mpsc::channel();
-                self.gpu = Some(gtx);
-                let tx = self.tx.clone();
-                let mailbox = self.gpu_snapshots.clone();
-                let repaint = self.repaint_handle();
-                thread::Builder::new()
-                    .name("simpipe-gpu".into())
-                    .spawn(move || {
-                        let s = GpuSession {
-                            tx: tx.clone(),
-                            mailbox,
-                            epoch,
-                            repaint: &repaint,
-                            chunk: chunk.max(1),
-                            speed,
-                            running: run,
-                            detail: 0,
-                        };
-                        // A panic in the simulator ends the launch with an
-                        // error instead of leaving the app waiting for it.
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            s.run(*cfg, &source, grid, block, &buffers, &scalars, grx)
-                        }))
-                        .unwrap_or_else(|p| Some(Err(format!("internal error: {}", panic_text(&*p)))));
-                        if let Some(r) = r {
-                            let _ = tx.send(match r {
-                                Ok(res) => Event::GpuDone(epoch, Box::new(res)),
-                                Err(e) => Event::GpuError(epoch, e),
-                            });
-                        }
-                        repaint();
-                    })
-                    .expect("spawn gpu thread");
+                self.spawn_gpu(chunk, speed, run, epoch, move |s, grx| {
+                    s.run(*cfg, &source, grid, block, &buffers, &scalars, grx)
+                });
+            }
+            Cmd::GpuPlan { cfg, plan, name, chunk, speed, run, epoch } => {
+                self.spawn_gpu(chunk, speed, run, epoch, move |s, grx| s.run_plan(*cfg, &plan, &name, grx));
             }
             Cmd::Gpu(c) => {
                 if let Some(g) = &self.gpu {
@@ -840,6 +866,52 @@ impl Worker {
                 let _ = ack.send(());
             }
         }
+    }
+
+    /// Start a GPU session on its own thread, so CPU commands stay
+    /// responsive; a new session abandons the previous one.
+    fn spawn_gpu(
+        &mut self,
+        chunk: u64,
+        speed: GpuSpeed,
+        run: bool,
+        epoch: u64,
+        body: impl FnOnce(GpuSession<'_>, Receiver<GpuCmd>) -> Option<Result<GpuResult, String>> + Send + 'static,
+    ) {
+        if let Some(old) = self.gpu.take() {
+            let _ = old.send(GpuCmd::Stop);
+        }
+        let (gtx, grx) = mpsc::channel();
+        self.gpu = Some(gtx);
+        let tx = self.tx.clone();
+        let mailbox = self.gpu_snapshots.clone();
+        let repaint = self.repaint_handle();
+        thread::Builder::new()
+            .name("simpipe-gpu".into())
+            .spawn(move || {
+                let s = GpuSession {
+                    tx: tx.clone(),
+                    mailbox,
+                    epoch,
+                    repaint: &repaint,
+                    chunk: chunk.max(1),
+                    speed,
+                    running: run,
+                    detail: 0,
+                };
+                // A panic in the simulator ends the session with an error
+                // instead of leaving the app waiting for it.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(s, grx)))
+                    .unwrap_or_else(|p| Some(Err(format!("internal error: {}", panic_text(&*p)))));
+                if let Some(r) = r {
+                    let _ = tx.send(match r {
+                        Ok(res) => Event::GpuDone(epoch, Box::new(res)),
+                        Err(e) => Event::GpuError(epoch, e),
+                    });
+                }
+                repaint();
+            })
+            .expect("spawn gpu thread");
     }
 
     fn rebuild(&mut self) {
@@ -1074,6 +1146,9 @@ impl Worker {
             Err(_) => bytes.len(),
         };
         let output_new = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+        let at = from + skipped;
+        let output_segs =
+            crate::console::segs_from_engine(&sim.output_segs_between(at, at + valid as u64), at, output_new.len());
         let output_skipped = skipped;
         self.out_sent = from + skipped + valid as u64;
         let output_reset = std::mem::take(&mut self.out_reset);
@@ -1097,6 +1172,7 @@ impl Worker {
             output_new,
             output_reset,
             output_skipped,
+            output_segs,
             ctx,
             regs: sim.regs(ctx.0, ctx.1),
             pc,
@@ -1114,7 +1190,7 @@ impl Worker {
     }
 }
 
-/// One GPU launch driven chunk by chunk on its own thread.
+/// One GPU launch or plan driven chunk by chunk on its own thread.
 struct GpuSession<'r> {
     tx: Sender<Event>,
     mailbox: Mailbox<GpuSnap>,
@@ -1128,9 +1204,120 @@ struct GpuSession<'r> {
     detail: u32,
 }
 
+/// A launch or a plan in progress, as [`GpuSession::drive`] advances it.
+trait LiveRun {
+    /// Advance by at most `n` cycles; false once it ended (finished or
+    /// failed: its `finish` reports which).
+    fn step(&mut self, n: u64) -> bool;
+    /// A live view (`detail`: see `GpuCmd::Detail`).
+    fn snap(&mut self, epoch: u64, running: bool, detail: u32) -> GpuSnap;
+}
+
+/// A single launch (see [`GpuSession::run`]).
+struct LiveLaunch<'a, 'b> {
+    run: LaunchRun<'a>,
+    buffers: &'b [BufSpec],
+    addrs: &'b [u64],
+    cfg: &'b GpuConfig,
+}
+
+impl LiveRun for LiveLaunch<'_, '_> {
+    fn step(&mut self, n: u64) -> bool {
+        // An error ends the launch; `finish` reports it.
+        self.run.step(n).unwrap_or_default()
+    }
+
+    fn snap(&mut self, epoch: u64, running: bool, detail: u32) -> GpuSnap {
+        GpuSnap {
+            epoch,
+            stats: Arc::new(self.run.stats()),
+            buffers: self
+                .buffers
+                .iter()
+                .zip(self.addrs)
+                .map(|(b, &a)| (b.clone(), self.run.read_u32s(a, b.count.min(1 << 16))))
+                .collect(),
+            running,
+            cores: Some(Box::new(cores_snapshot(&self.run, self.cfg, detail))),
+            plan: None,
+        }
+    }
+}
+
+/// A launch plan (see [`GpuSession::run_plan`]).
+struct LivePlan<'a, 'b> {
+    run: PlanRun<'a>,
+    bufs: &'b [PlanBuffer],
+    specs: &'b [BufSpec],
+    name: &'b str,
+}
+
+impl LivePlan<'_, '_> {
+    /// The plan's view: the launches that finished, those running.
+    fn view(&mut self, done: bool) -> PlanView {
+        let mut kernels: Vec<(usize, Arc<LaunchStats>, bool)> =
+            self.run.finished().iter().map(|(i, st)| (*i, Arc::new(st.clone()), false)).collect();
+        kernels.extend(self.run.running().into_iter().map(|(i, st)| (i, Arc::new(st), true)));
+        kernels.sort_by_key(|k| k.0);
+        PlanView {
+            name: self.name.to_string(),
+            cycle: self.run.cycle(),
+            done,
+            commands_done: self.run.commands_done(),
+            timings: self.run.timings().to_vec(),
+            kernels,
+            buffer_names: self.bufs.iter().map(|b| b.name.clone()).collect(),
+            link: None,
+        }
+    }
+}
+
+impl LiveRun for LivePlan<'_, '_> {
+    fn step(&mut self, n: u64) -> bool {
+        self.run.step(n).unwrap_or_default()
+    }
+
+    fn snap(&mut self, epoch: u64, running: bool, _detail: u32) -> GpuSnap {
+        let view = self.view(false);
+        let stats = view.default_kernel().map(|i| Arc::clone(&view.kernels[i].1)).unwrap_or_default();
+        GpuSnap {
+            epoch,
+            stats,
+            buffers: plan_buffers(self.bufs, self.specs, |a, n| self.run.read_u32s(a, n)),
+            running,
+            cores: None,
+            plan: Some(Arc::new(view)),
+        }
+    }
+}
+
+/// The Launch-tab description of a plan's buffers (shown in the Buffers
+/// tab): type and count, initializer as the plan gives it.
+pub fn plan_buffer_specs(bufs: &[PlanBuffer]) -> Vec<BufSpec> {
+    use simpipe_core::gpu::plan::Elem;
+    bufs.iter()
+        .map(|b| BufSpec {
+            ty: match b.elem {
+                Elem::F32 => BufType::F32,
+                Elem::U32 => BufType::U32,
+                Elem::I32 => BufType::I32,
+            },
+            count: b.count,
+            init: b.init.describe(b.elem, b.count),
+        })
+        .collect()
+}
+
+fn plan_buffers(
+    bufs: &[PlanBuffer],
+    specs: &[BufSpec],
+    mut read: impl FnMut(u64, usize) -> Vec<u32>,
+) -> Vec<(BufSpec, Vec<u32>)> {
+    bufs.iter().zip(specs).map(|(b, s)| (s.clone(), read(b.addr, b.count.min(1 << 16)))).collect()
+}
+
 impl GpuSession<'_> {
-    /// Run the session until the launch ends (Some(result)) or is
-    /// abandoned (None).
+    /// Run a launch until it ends (Some(result)) or is abandoned (None).
     #[allow(clippy::too_many_arguments)]
     fn run(
         mut self,
@@ -1147,8 +1334,9 @@ impl GpuSession<'_> {
             let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
             let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
             let mut addrs = Vec::new();
-            for (i, b) in buffers.iter().enumerate() {
-                let words = b.initial_words(i)?;
+            let mut stream = simpipe_core::gpu::init::Stream::default();
+            for b in buffers {
+                let words = b.initial_words(&mut stream)?;
                 let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
                 gpu.write_u32s(addr, &words);
                 addrs.push(addr);
@@ -1163,29 +1351,98 @@ impl GpuSession<'_> {
             Ok(x) => x,
             Err(e) => return Some(Err(e)),
         };
-        let read = |f: &dyn Fn(u64, usize) -> Vec<u32>| -> Vec<(BufSpec, Vec<u32>)> {
-            buffers.iter().zip(&addrs).map(|(b, &a)| (b.clone(), f(a, b.count.min(1 << 16)))).collect()
+        // A kernel with a grid barrier (`grid.sync`) launches cooperatively:
+        // every WG of the grid resident at once.
+        let begun = if k.needs_cooperative() {
+            gpu.begin_launch_cooperative(&k, grid, block, &params)
+        } else {
+            gpu.begin_launch(&k, grid, block, &params)
         };
-        let mut run = match gpu.begin_launch(&k, grid, block, &params) {
+        let run = match begun {
             Ok(r) => r,
             Err(e) => return Some(Err(e.to_string())),
         };
-        let mut last_snap: Option<Instant> = None;
-        let (mailbox, epoch) = (self.mailbox.clone(), self.epoch);
-        let snap = |run: &LaunchRun, running: bool, tx: &Sender<Event>, detail: u32| {
-            let s = GpuSnap {
-                epoch,
-                stats: Arc::new(run.stats()),
-                buffers: read(&|a, n| run.read_u32s(a, n)),
-                running,
-                cores: Some(Box::new(cores_snapshot(run, &snap_cfg, detail))),
-            };
-            if mailbox.put(Box::new(s), merge_gpu) {
-                let _ = tx.send(Event::GpuSnapshot);
-            }
+        let mut live = LiveLaunch { run, buffers, addrs: &addrs, cfg: &snap_cfg };
+        if !self.drive(&mut live, &rx) {
+            return None;
+        }
+        // Finished (or failed): the final statistics, compute units and
+        // buffers.
+        let run = live.run;
+        let cores = run.is_done().then(|| Box::new(run.cores_snapshot()));
+        let r = run.finish().map_err(|e| e.to_string());
+        Some(r.map(|stats| GpuResult {
+            stats: Arc::new(stats),
+            buffers:
+                buffers.iter().zip(&addrs).map(|(b, &a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect(),
+            cores,
+            plan: None,
+        }))
+    }
+
+    /// Run a launch plan until it ends (Some(result)) or is abandoned
+    /// (None).
+    fn run_plan(
+        mut self,
+        cfg: GpuConfig,
+        pf: &PlanFile,
+        name: &str,
+        rx: Receiver<GpuCmd>,
+    ) -> Option<Result<GpuResult, String>> {
+        let setup = || -> Result<(Gpu, simpipe_core::gpu::stream::Plan, Vec<PlanBuffer>), String> {
+            let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
+            let (plan, bufs) = pf.build(&mut gpu).map_err(|e| e.to_string())?;
+            Ok((gpu, plan, bufs))
         };
-        snap(&run, self.running, &self.tx, self.detail);
+        let (mut gpu, plan, bufs) = match setup() {
+            Ok(x) => x,
+            Err(e) => return Some(Err(e)),
+        };
+        let specs = plan_buffer_specs(&bufs);
+        let mut scratch = PlanScratch::new(&plan);
+        let run = match gpu.begin_plan(&plan, &mut scratch) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let (mut view, r) = {
+            let mut live = LivePlan { run, bufs: &bufs, specs: &specs, name };
+            if !self.drive(&mut live, &rx) {
+                return None;
+            }
+            let view = live.view(true);
+            (view, live.run.finish().map_err(|e| e.to_string()))
+        };
+        Some(r.map(|res| {
+            // The final statistics of every launch, in command order.
+            let launches = res.commands.iter().enumerate().filter(|(_, c)| c.kind == "launch").map(|(i, _)| i);
+            view.kernels = launches.zip(&res.kernels).map(|(i, st)| (i, Arc::new(st.clone()), false)).collect();
+            view.cycle = res.cycles;
+            view.timings = res.commands.clone();
+            view.commands_done = res.commands.len();
+            view.link = Some(res.link.clone());
+            let stats = view.default_kernel().map(|i| Arc::clone(&view.kernels[i].1)).unwrap_or_default();
+            GpuResult {
+                stats,
+                buffers: plan_buffers(&bufs, &specs, |a, n| gpu.read_u32s(a, n)),
+                cores: None,
+                plan: Some(Arc::new(view)),
+            }
+        }))
+    }
+
+    fn send_snap(&self, live: &mut dyn LiveRun, running: bool) {
+        let s = live.snap(self.epoch, running, self.detail);
+        if self.mailbox.put(Box::new(s), merge_gpu) {
+            let _ = self.tx.send(Event::GpuSnapshot);
+        }
         (self.repaint)();
+    }
+
+    /// Advance `live` chunk by chunk, following the commands, until it
+    /// ends (true) or is abandoned (false).
+    fn drive(&mut self, live: &mut dyn LiveRun, rx: &Receiver<GpuCmd>) -> bool {
+        let mut last_snap: Option<Instant> = None;
+        self.send_snap(live, self.running);
         loop {
             // Commands: poll while running, wait while paused.
             let mut step_once = false;
@@ -1193,32 +1450,30 @@ impl GpuSession<'_> {
                 match rx.try_recv() {
                     Ok(c) => Some(c),
                     Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => return None,
+                    Err(mpsc::TryRecvError::Disconnected) => return false,
                 }
             } else {
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return None,
+                    Err(RecvTimeoutError::Disconnected) => return false,
                 }
             };
             match cmd {
                 Some(GpuCmd::Run) => self.running = true,
                 Some(GpuCmd::Pause) => {
                     self.running = false;
-                    snap(&run, false, &self.tx, self.detail);
-                    (self.repaint)();
+                    self.send_snap(live, false);
                 }
                 Some(GpuCmd::Step) => step_once = !self.running,
                 Some(GpuCmd::Chunk(n)) => self.chunk = n.max(1),
                 Some(GpuCmd::Speed(s)) => self.speed = s,
-                Some(GpuCmd::Stop) => return None,
+                Some(GpuCmd::Stop) => return false,
                 Some(GpuCmd::Detail(cu)) => {
                     let changed = cu != self.detail;
                     self.detail = cu;
                     if changed && !self.running {
-                        snap(&run, false, &self.tx, self.detail);
-                        (self.repaint)();
+                        self.send_snap(live, false);
                     }
                 }
                 None => {}
@@ -1227,38 +1482,20 @@ impl GpuSession<'_> {
                 continue;
             }
             let t0 = Instant::now();
-            // An error ends the launch; `finish` reports it.
-            let more: bool = run.step(self.chunk).unwrap_or_default();
-            if !more {
-                // Finished (or failed): the final statistics, compute units
-                // and buffers.
-                let cores = run.is_done().then(|| Box::new(run.cores_snapshot()));
-                let r = run.finish().map_err(|e| e.to_string());
-                return Some(r.map(|stats| {
-                    GpuResult {
-                        stats: Arc::new(stats),
-                        buffers: buffers
-                            .iter()
-                            .zip(&addrs)
-                            .map(|(b, &a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16))))
-                            .collect(),
-                        cores,
-                    }
-                }));
+            if !live.step(self.chunk) {
+                return true;
             }
             match self.speed.interval() {
                 Some(dt) if self.running => {
-                    snap(&run, true, &self.tx, self.detail);
-                    (self.repaint)();
+                    self.send_snap(live, true);
                     // Sleep in short slices so that commands stay responsive.
                     let until = t0 + dt;
                     while Instant::now() < until {
                         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                            Ok(GpuCmd::Stop) | Err(RecvTimeoutError::Disconnected) => return None,
+                            Ok(GpuCmd::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
                             Ok(GpuCmd::Pause) => {
                                 self.running = false;
-                                snap(&run, false, &self.tx, self.detail);
-                                (self.repaint)();
+                                self.send_snap(live, false);
                                 break;
                             }
                             Ok(GpuCmd::Detail(cu)) => self.detail = cu,
@@ -1275,8 +1512,7 @@ impl GpuSession<'_> {
                 _ => {
                     // Single steps refresh at once; a fast run every ~60 ms.
                     if step_once || last_snap.is_none_or(|t| t.elapsed() >= Duration::from_millis(60)) {
-                        snap(&run, self.running, &self.tx, self.detail);
-                        (self.repaint)();
+                        self.send_snap(live, self.running);
                         last_snap = Some(Instant::now());
                     }
                 }
@@ -1286,7 +1522,7 @@ impl GpuSession<'_> {
 }
 
 #[cfg(test)]
-fn gpu_launch(
+pub(crate) fn gpu_launch(
     cfg: GpuConfig,
     source: &str,
     grid: [u32; 3],
@@ -1297,17 +1533,23 @@ fn gpu_launch(
     let k = Gpu::assemble(source).map_err(|e| e.to_string())?;
     let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
     let mut addrs = Vec::new();
-    for (i, b) in buffers.iter().enumerate() {
-        let words = b.initial_words(i)?;
+    let mut stream = simpipe_core::gpu::init::Stream::default();
+    for b in buffers {
+        let words = b.initial_words(&mut stream)?;
         let addr = gpu.try_alloc(4 * b.count.max(1) as u64).map_err(|e| e.to_string())?;
         gpu.write_u32s(addr, &words);
         addrs.push(addr);
     }
     let words: Vec<u32> = addrs.iter().map(|&a| a as u32).collect();
     let params = k.bind_args(&words, scalars).map_err(|e| e.to_string())?;
-    let stats = gpu.launch(&k, grid, block, &params).map_err(|e| e.to_string())?;
+    let stats = if k.needs_cooperative() {
+        gpu.launch_cooperative(&k, grid, block, &params)
+    } else {
+        gpu.launch(&k, grid, block, &params)
+    }
+    .map_err(|e| e.to_string())?;
     let out = buffers.iter().zip(addrs).map(|(b, a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect();
-    Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None })
+    Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None, plan: None })
 }
 
 #[cfg(test)]
@@ -1336,15 +1578,21 @@ mod tests {
     #[test]
     fn buffer_initializers() {
         let b = BufSpec { ty: BufType::F32, count: 4, init: "iota".into() };
-        let w = b.initial_words(0).unwrap();
+        let w = b.initial_words(&mut Default::default()).unwrap();
         assert_eq!(w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 3.0]);
         let b = BufSpec { ty: BufType::I32, count: 3, init: "-7".into() };
-        assert_eq!(b.initial_words(0).unwrap(), vec![(-7i32) as u32; 3]);
+        assert_eq!(b.initial_words(&mut Default::default()).unwrap(), vec![(-7i32) as u32; 3]);
         let b = BufSpec { ty: BufType::U32, count: 2, init: "ones".into() };
-        assert_eq!(b.initial_words(0).unwrap(), vec![1, 1]);
+        assert_eq!(b.initial_words(&mut Default::default()).unwrap(), vec![1, 1]);
         let b = BufSpec { ty: BufType::F32, count: 100, init: "rand".into() };
-        assert!(b.initial_words(0).unwrap().iter().all(|&x| (0.0..1.0).contains(&f32::from_bits(x))));
-        assert!(BufSpec { ty: BufType::U32, count: 1, init: "abc".into() }.initial_words(0).is_err());
+        assert!(b
+            .initial_words(&mut Default::default())
+            .unwrap()
+            .iter()
+            .all(|&x| (0.0..1.0).contains(&f32::from_bits(x))));
+        assert!(BufSpec { ty: BufType::U32, count: 1, init: "abc".into() }
+            .initial_words(&mut Default::default())
+            .is_err());
     }
 
     #[test]
@@ -1354,6 +1602,50 @@ mod tests {
         assert_eq!(parse_scalar("0x10").unwrap(), 16);
         assert_eq!(parse_scalar("2.5").unwrap(), 2.5f32.to_bits());
         assert!(parse_scalar("nope").is_err());
+    }
+
+    /// The app's buffers are those of `simpipe gpu --buffer ...` (one
+    /// stream over the buffers in order) and, buffer by buffer, those of a
+    /// launch plan.
+    #[test]
+    fn app_buffers_match_the_command_line_and_plans() {
+        let specs = [
+            BufSpec { ty: BufType::F32, count: 1000, init: "rand".into() },
+            BufSpec { ty: BufType::U32, count: 64, init: "zero".into() },
+            BufSpec { ty: BufType::U32, count: 300, init: "rand".into() },
+        ];
+        let mut stream = simpipe_core::gpu::init::Stream::default();
+        let app: Vec<Vec<u32>> = specs.iter().map(|b| b.initial_words(&mut stream).unwrap()).collect();
+        // The command line's sequence: xorshift32 from 0x12345678 across
+        // the buffers (its first f32 values, as documented results show).
+        let mut r = 0x1234_5678u32;
+        let mut next = || {
+            r ^= r << 13;
+            r ^= r >> 17;
+            r ^= r << 5;
+            r
+        };
+        let cli: Vec<Vec<u32>> = vec![
+            (0..1000).map(|_| ((next() % 10000) as f32 / 10000.0).to_bits()).collect(),
+            (0..64)
+                .map(|_| {
+                    next();
+                    0
+                })
+                .collect(),
+            (0..300).map(|_| next() % 1000).collect(),
+        ];
+        assert_eq!(app, cli);
+        // A plan's first buffer starts the same stream.
+        let plan = simpipe_core::gpu::plan::PlanFile::parse(
+            "preset = \"edu-tiny\"\n[buffers]\na = { type = \"f32\", count = 1000, init = \"rand\" }\n\
+             [kernels]\nk = { source = \".kernel k\\nexit\" }\n[[command]]\nlaunch = \"k\"\ngrid = 1\nblock = 32\nargs = []\n",
+            None,
+        )
+        .unwrap();
+        let mut g = simpipe_core::gpu::Gpu::from_preset("edu-tiny").unwrap();
+        let (_, bufs) = plan.build(&mut g).unwrap();
+        assert_eq!(bufs[0].host, app[0]);
     }
 
     #[test]
@@ -1667,7 +1959,7 @@ mod tests {
             io: Default::default(),
         };
         h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
-        let mut console = crate::app::Console::default();
+        let mut console = crate::console::Console::default();
         let mut pieces = 0;
         loop {
             let mut s = next_snapshot(&h);
@@ -1682,13 +1974,13 @@ mod tests {
             h.tx.send(Cmd::Step(300)).unwrap();
         }
         assert!(pieces > 5, "{pieces} increments");
-        assert_eq!(console.text, "line\n".repeat(400));
+        assert_eq!(console.text(), "line\n".repeat(400));
         // A reset starts the output over.
         h.tx.send(Cmd::Reset).unwrap();
         let mut s = next_snapshot(&h);
         assert!(s.output_reset);
         console.take(&mut s);
-        assert!(console.text.is_empty());
+        assert!(console.text().is_empty());
     }
 
     /// 26 MiB of output, read late: the simulator dropped its middle. The
@@ -1708,7 +2000,7 @@ mod tests {
             io: Default::default(),
         };
         h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
-        let mut console = crate::app::Console::default();
+        let mut console = crate::console::Console::default();
         let mut s = next_snapshot(&h);
         console.take(&mut s);
         // The whole program in one step, then one more snapshot.
@@ -1724,15 +2016,77 @@ mod tests {
         assert!(s.output_new.len() <= CONSOLE_KEEP);
         console.take(&mut s);
         let total = 26u64 << 20;
-        let text = console.text.as_bytes();
-        assert!(text.len() <= CONSOLE_KEEP + 100);
+        let text = console.text();
+        let text = text.trim_end_matches('\n').as_bytes();
+        assert!(text.len() <= 2 * CONSOLE_KEEP + 200, "{}", text.len());
         // The last bytes are the program's last bytes.
         let tail = &text[text.len() - 4096..];
         for (k, b) in tail.iter().enumerate() {
             let pos = total - 4096 + k as u64;
             assert_eq!(*b as u64, (pos % 65536) % 26 + 97);
         }
-        assert!(console.skipped >= total - 2 * CONSOLE_KEEP as u64 - (8 << 20) && first > 0, "{}", console.skipped);
+        let skipped = console.buf.not_kept();
+        assert!(skipped >= total - 3 * CONSOLE_KEEP as u64 - (8 << 20) && first > 0, "{skipped}");
+    }
+
+    /// Standard error and output reach the Console apart, also when the UI
+    /// takes the snapshots late (merged).
+    #[test]
+    fn standard_error_is_told_apart() {
+        let h = spawn(|| {});
+        let src = ".data\no: .ascii \"out\\n\"\ne: .ascii \"err\\n\"\n.text\n_start:\n  li s0, 50\n1:\n  li a7, 64\n  \
+                   li a0, 1\n  la a1, o\n  li a2, 4\n  ecall\n  li a7, 64\n  li a0, 2\n  la a1, e\n  li a2, 4\n  ecall\n  \
+                   addi s0, s0, -1\n  bnez s0, 1b\n  li a7, 93\n  li a0, 0\n  ecall\n";
+        let source = Source::Program {
+            prog: Program::RiscvAsm(src.into()),
+            name: "streams".into(),
+            args: vec![],
+            io: Default::default(),
+        };
+        h.tx.send(Cmd::Load { source, cfg: Box::new(simpipe_core::config::preset("ooo-small").unwrap()) }).unwrap();
+        let mut console = crate::console::Console::default();
+        loop {
+            let mut s = next_snapshot(&h);
+            console.take(&mut s);
+            if s.done {
+                break;
+            }
+            h.tx.send(Cmd::Step(700)).unwrap();
+        }
+        let b = &console.buf;
+        assert_eq!(b.len(), 100);
+        for i in 0..100 {
+            let r = b.row(i);
+            let want =
+                if i % 2 == 0 { ("out", crate::console::OutKind::Out) } else { ("err", crate::console::OutKind::Err) };
+            assert_eq!((r.text, r.kind), want, "row {i}");
+        }
+        assert_eq!(b.err_rows(), 50);
+    }
+
+    /// Merged snapshots keep their segments and mark the gap between them.
+    #[test]
+    fn merged_snapshots_keep_their_streams() {
+        use crate::console::{OutKind, OutSeg};
+        let mut old = Box::new(test_snapshot("a\nb\n", false, 0));
+        old.output_segs = vec![OutSeg { at: 2, kind: OutKind::Err, tid: 0 }];
+        let mut new = test_snapshot("c\n", false, 10);
+        new.output_segs = vec![OutSeg { at: 0, kind: OutKind::Err, tid: 4 }];
+        merge_snapshots(old, &mut new);
+        let mut c = crate::console::Console::default();
+        c.take(&mut new);
+        let rows: Vec<(String, OutKind, u32)> =
+            (0..c.buf.len()).map(|i| (c.buf.row(i).text.to_string(), c.buf.row(i).kind, c.buf.row(i).tid)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("a".into(), OutKind::Out, 0),
+                ("b".into(), OutKind::Err, 0),
+                ("10 bytes of program output not kept".into(), OutKind::Note, 0),
+                ("c".into(), OutKind::Err, 4),
+            ]
+        );
+        assert_eq!(c.buf.not_kept(), 10);
     }
 
     /// The Registers and Code tabs' hardware thread: its registers and PC,
@@ -1819,7 +2173,14 @@ mod tests {
         // The mailbox keeps the newer launch's snapshot over a stale one.
         let m: Mailbox<GpuSnap> = Mailbox::default();
         let snap = |epoch| {
-            Box::new(GpuSnap { epoch, stats: Default::default(), buffers: vec![], running: false, cores: None })
+            Box::new(GpuSnap {
+                epoch,
+                stats: Default::default(),
+                buffers: vec![],
+                running: false,
+                cores: None,
+                plan: None,
+            })
         };
         assert!(m.put(snap(5), merge_gpu));
         assert!(!m.put(snap(4), merge_gpu), "still pending: no second notice");
@@ -1830,7 +2191,10 @@ mod tests {
     #[test]
     fn random_buffers_differ_per_parameter() {
         let b = BufSpec { ty: BufType::F32, count: 64, init: "rand".into() };
-        assert_ne!(b.initial_words(0).unwrap(), b.initial_words(1).unwrap());
+        // The buffers of a launch share one stream: the second continues it.
+        let mut stream = Default::default();
+        let first = b.initial_words(&mut stream).unwrap();
+        assert_ne!(first, b.initial_words(&mut stream).unwrap());
     }
 
     #[test]

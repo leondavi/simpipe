@@ -396,12 +396,12 @@ impl super::stats::LaunchStats {
     pub fn barrier_report(&self) -> String {
         let b = &self.barrier;
         let bars: Vec<&PcProfile> =
-            self.pc_profile.iter().filter(|p| p.text.starts_with("bar.") && p.execs > 0).collect();
+            self.pc_profile.iter().filter(|p| p.text.starts_with("barrier.") && p.execs > 0).collect();
         if b.executed == 0 && bars.is_empty() {
             return String::new();
         }
         let mut s = format!(
-            "barriers: {} executed ({} bar.sync and {} bar.arrive arrivals); arrival skew mean {:.1} max {} cycles; \
+            "barriers: {} executed ({} barrier.wait and {} barrier.arrive arrivals); arrival skew mean {:.1} max {} cycles; \
              release latency {} cycles; {} fenced, fence drain {} cycles; SG wait {} cycles; barrier slots {}\n",
             b.executed,
             b.sync_arrivals,

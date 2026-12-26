@@ -127,8 +127,8 @@ impl Default for MimdConfig {
 /// barrier completes when its last SG arrives at cycle `t`; the SGs waiting
 /// at it resume at `max(t, drain) + 1 + release_latency`, where `drain` is
 /// the completion of the arriving SGs' global memory operations when the
-/// barrier carries a fence (`bar.sync.wg`, `.dev`, `.sys`; the cycle a
-/// `membar` after them could issue) and `t` otherwise.
+/// barrier carries a fence (`barrier.wait.wg`, `.dev`, `.sys`; the cycle a
+/// `fence` after them could issue) and `t` otherwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarrierConfig {
@@ -209,8 +209,8 @@ pub enum MemoryModel {
     /// A store becomes visible to other CUs when it reaches the L2 (when
     /// the L2 has accepted it); its own CU sees it at once. A load that
     /// hits in the L1 returns the data the L1 filled the line with, which
-    /// can be stale. `membar` (or `ld.acquire`) invalidates the CU's L1,
-    /// `st.release` and `membar` wait for the SG's earlier accesses, and
+    /// can be stale. `fence` (or `ld.acquire`) invalidates the CU's L1,
+    /// `st.release` and `fence` wait for the SG's earlier accesses, and
     /// `ld.global.cg` reads at the L2.
     Relaxed,
 }
@@ -302,7 +302,8 @@ pub struct GpuConfig {
     /// Abort after this many cycles (0 = unlimited).
     pub max_cycles: u64,
     /// Host threads used to simulate the SMs of one launch (0 = automatic:
-    /// 2-4 threads for GPUs with 16 or more SMs, else sequential; 1 =
+    /// 2-4 threads for GPUs with 16 or more SMs, used only while parallel
+    /// cycles are measurably faster than serial ones, else sequential; 1 =
     /// sequential). Results are identical for every value.
     pub host_threads: u32,
     /// Execution model: `simt` (default), `its` or `mimd`.
@@ -371,6 +372,9 @@ impl Default for GpuCustomUnit {
         }
     }
 }
+
+/// The slowest host link accepted, in bytes per GPU cycle.
+const MIN_LINK_BYTES_PER_CYCLE: f64 = 1e-6;
 
 /// The host-device link of timed copies (see `gpu::stream`): a copy of `b`
 /// bytes occupies its direction of the link for `ceil(b /
@@ -831,6 +835,15 @@ impl GpuConfig {
         if !(self.host_link.bandwidth_gbs > 0.0 && self.host_link.bandwidth_gbs.is_finite()) {
             return e("host_link.bandwidth_gbs must be a positive number");
         }
+        // Slower links would take more than ~10^15 cycles per megabyte: the
+        // copy clock could not count them.
+        if self.clock_ghz > 0.0 && self.host_link.bytes_per_cycle(self.clock_ghz) < MIN_LINK_BYTES_PER_CYCLE {
+            return e(&format!(
+                "host_link.bandwidth_gbs must be at least {} GB/s at clock_ghz = {} ({MIN_LINK_BYTES_PER_CYCLE} bytes per GPU cycle)",
+                MIN_LINK_BYTES_PER_CYCLE * self.clock_ghz,
+                self.clock_ghz
+            ));
+        }
         if self.exec_model == ExecModel::Mimd {
             let (cores, tpc) = self.mimd_shape();
             if cores > 4096 || cores as u64 * tpc as u64 > 1 << 16 {
@@ -1005,5 +1018,22 @@ mod tests {
         let bad = GpuConfig { dram: DramConfig { bank_groups: 5, ..c.dram.clone() }, ..c.clone() };
         assert!(bad.validate().unwrap_err().to_string().contains("dram.bank_groups"));
         assert!(GpuConfig { clock_ghz: 0.0, ..c }.validate().is_err());
+    }
+
+    /// A host link too slow for the copy clock to count its cycles is
+    /// rejected; slow but countable links are accepted.
+    #[test]
+    fn host_link_bandwidth_has_a_floor() {
+        let c = preset("research-medium").unwrap();
+        let link =
+            |gbs: f64| GpuConfig { host_link: HostLinkConfig { bandwidth_gbs: gbs, ..c.host_link }, ..c.clone() };
+        let e = link(1e-300).validate().unwrap_err().to_string();
+        assert!(e.contains("host_link.bandwidth_gbs must be at least"), "{e}");
+        link(1e-3).validate().unwrap();
+        // The slowest accepted link still gives a finite copy time.
+        let slow = link(MIN_LINK_BYTES_PER_CYCLE * c.clock_ghz);
+        slow.validate().unwrap();
+        let n = crate::gpu::stream::copy_cycles(&slow.host_link, slow.clock_ghz, 1 << 20);
+        assert!(n < u64::MAX / 2, "{n}");
     }
 }

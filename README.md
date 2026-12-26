@@ -22,7 +22,7 @@ includes an open SIMT GPU for research and teaching.
 [Website and demo video](https://leondavi.github.io/simpipe) ·
 [Install](#install) ·
 [Quick start](#quick-start) ·
-[What's new](#whats-new-in-015) ·
+[What's new](#whats-new-in-018) ·
 [Documentation](#documentation) ·
 [Cite simpipe](#citing-simpipe)
 
@@ -33,11 +33,17 @@ includes an open SIMT GPU for research and teaching.
 ---
 
 simpipe tells you how fast a program would run on a given machine, and why.
-Give it a statically linked Linux binary, a few lines of RISC-V assembly or a
-GPU kernel; pick a core, or describe your own; and it simulates every cycle:
-instructions moving through the pipeline, loads travelling through the caches
-to DRAM, branch predictors guessing ahead, threads sharing cache lines,
-sub-groups waiting at a barrier. Then it shows you where the time went.
+You give it a statically linked Linux binary, a few lines of RISC-V assembly
+or a GPU kernel, and you pick a core or describe your own. simpipe then
+simulates every clock cycle: instructions moving through the pipeline, loads
+travelling through the caches to DRAM, branch predictors guessing ahead,
+threads sharing cache lines, sub-groups waiting at a barrier. At the end, it
+shows you where the time went.
+
+**Try it in a minute.** Install it with the one-line command below, then run
+`simpipe run coremark`. You'll get a full report for CoreMark on a 4-wide
+out-of-order core, and `simpipe-ui` opens the desktop app where you can watch
+programs run cycle by cycle.
 
 ## Install
 
@@ -60,7 +66,7 @@ irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | i
 Prefer a regular setup program on Windows? Download
 `simpipe-<version>-windows-x86_64-setup.exe` from the
 [latest release](https://github.com/leondavi/simpipe/releases/latest) and
-double-click it (see [below](#download-an-installer-yourself)).
+double-click it (see [Download an installer yourself](#download-an-installer-yourself)).
 
 Now try it:
 
@@ -80,16 +86,17 @@ Here is what the installer sets up:
 
 On macOS and Linux it may ask for your password once. You're welcome to read
 [install.sh](scripts/install.sh) or [install.ps1](scripts/install.ps1) first.
-Every package also brings the manual page (`man simpipe`) and completions for
-bash, zsh and fish; `simpipe completions <shell>` prints them, PowerShell
-included (add `simpipe completions powershell | Out-String | Invoke-Expression`
-to your `$PROFILE`). The [Windows notes](https://leondavi.github.io/simpipe/guide/faq.html#windows)
+Every package also brings the manual page (`man simpipe`) and shell
+completions for bash, zsh and fish. `simpipe completions <shell>` prints
+them, for PowerShell too: add
+`simpipe completions powershell | Out-String | Invoke-Expression` to your
+`$PROFILE`. The [Windows notes](https://leondavi.github.io/simpipe/guide/faq.html#windows)
 cover PATH, SmartScreen, file names and graphics drivers.
 
 **Python mode (optional).** Architectures whose hardware components are
 written in Python need a private Python environment for the command line and
 the app. simpipe sets it up only when you ask: add `--with-python` to the
-installer, tick *Python components* in the app's Settings, or run
+installer, turn on the *Python components* switch in the app's Settings, or run
 `simpipe python enable` later. Everything else works without it.
 
 ```bash
@@ -111,14 +118,14 @@ The Python package wraps the same engine (Python 3.9+, Linux x86-64/ARM64,
 macOS and Windows x86-64):
 
 ```bash
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
 ```
 
 For hardware components written in Python, add NumPy with the `components`
 extra (or `torch` for PyTorch as well):
 
 ```bash
-pip install "simpipe[components]==0.1.7" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7
+pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
 ```
 
 ### Download an installer yourself
@@ -172,8 +179,9 @@ pip install maturin && maturin develop                 # the Python package
 On Linux, the desktop app also needs `libxkbcommon-dev` (Debian and Ubuntu)
 to build. On Windows, rustup's default MSVC toolchain (with the Visual Studio
 Build Tools it offers to install) builds everything; see
-[CONTRIBUTING.md](CONTRIBUTING.md#building-on-windows). `docker build -t simpipe .` builds a container with the CLI and the
-examples, and `packaging/` builds the installers.
+[CONTRIBUTING.md](CONTRIBUTING.md#building-on-windows).
+`docker build -t simpipe .` builds a container with the CLI and the examples,
+and `packaging/` builds the installers.
 
 ## Quick start
 
@@ -252,20 +260,34 @@ edge.install()                               # now `simpipe run -c edge-quad` an
 - **Typed, validated building blocks** (`simpipe.arch`): `CpuArch`,
   `OooCore`, `InOrderCore`, `FuPool`, `Cache`, `Dram`, `Noc`, `GpuArch`,
   `Pipe`, `MatrixUnit` and more, whose fields are the engine's configuration
-  keys. Errors name the field; `evolve()`, `diff()`, TOML and JSON round trips.
+  keys. Errors name the field, and you get `evolve()`, `diff()` and TOML and
+  JSON round trips.
 - **A library of architectures** next to the presets (`simpipe arch list`),
   and your own in a folder the CLI (`-c NAME`), Python and the app share.
 - **Architecture figures** drawn from the configuration, sized by compute and
   capacity: `arch.figure()`, `simpipe arch figure`, or *Export figure* in the
   app.
-- **Hardware components written in Python.** A MAC array, a matrix engine
-  or any accelerator as a small class with NumPy (optionally PyTorch),
-  reached by RISC-V custom instructions (`cx`) on the CPU or `xop` on the
-  GPU, with typed ports, timing through the caches, batched calls, and
-  stability checks that catch slow, leaky or non-deterministic code. They are
-  slower than the Rust models, so they are off by default: opt in with
+- **Hardware components written in Python.** Write a multiply-accumulate
+  (MAC) array, a matrix engine or any other accelerator as a small class
+  using NumPy (and optionally PyTorch). Programs reach it through RISC-V
+  custom instructions (`cx`) on the CPU or `xop` on the GPU. You get typed
+  ports, timing through the caches, batched calls, and stability checks that
+  catch slow, leaky or non-deterministic code. Python components are slower
+  than the Rust models, so they are off by default: opt in with
   `python_components=True`, or turn on Python mode for the CLI and the app.
   Rust built-ins (`builtin:mac_array`, `builtin:tile_mma`) run at full speed.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/figures/py-overview-dark.svg">
+    <img alt="How Python fits into the simulator: custom-unit slots, reached by cx and xop instructions, hold a built-in Rust unit or a Python component written with NumPy (optionally PyTorch); operands and ports cross to Python as NumPy views, results and timing come back, and the timing model stays in the Rust engine. From Python everything runs in one process; the CLI and the app use a delegate process in Python mode's private environment" src="docs/assets/figures/py-overview-light.svg" width="100%">
+  </picture>
+</p>
+
+Components are written with NumPy; PyTorch is optional. The Python package
+has no dependency of its own: the `simpipe[components]` extra brings NumPy,
+and `simpipe[torch]` adds PyTorch. Python mode installs them only when you
+turn it on, PyTorch only with `--torch`.
 
 Six [notebooks](docs/notebooks) walk through complete studies: custom CPUs,
 a multi-core memory-hierarchy study, a custom GPU, a NumPy MAC accelerator, a
@@ -274,6 +296,42 @@ GPU matrix unit in Python, and PyTorch components. The guide chapters
 [Python hardware components](https://leondavi.github.io/simpipe/guide/python-components.html)
 and [Python mode](https://leondavi.github.io/simpipe/guide/python-mode.html)
 have every detail.
+
+## What's new in 0.1.8
+
+This release is about stability, accuracy and speed, with a friendlier
+desktop app.
+
+- **Every listed program runs.** Each program the desktop app lists starts
+  with one click, launch plans run whole in the app (every copy, launch and
+  event on its streams), and a launch that cannot run says what is wrong
+  and how to fix it.
+- **Vendor-neutral GPU assembly.** `.simt` kernels use simpipe's own names
+  (`%lid`, `%wgid`, `%wgsize`, `cmp`, `barrier.wait`, `.local`, `sgshuffle`,
+  ...) and the new `%gid`; every older spelling is still accepted and
+  assembles to the same program.
+- **Console, Events and Settings.** A full-height Console for the
+  program's output, an Events tab with every message of the app and the
+  simulator, and a Settings window with search, new settings and a guided,
+  cancellable setup of Python components.
+- **More accurate models.** Store sets converge, the in-order core has a
+  fetch line buffer and counts its refill as bad speculation, fused
+  branches count in the energy model, MIMD shares scalar units fairly,
+  prefetches and DRAM no longer book far ahead, and partial writes keep
+  their bytes. GPU barriers and collectives no longer release SGs of
+  another WG.
+- **Faster.** GPU kernels under ITS and MIMD take 13 to 41% fewer host
+  instructions, CPU runs 1 to 21% fewer, `exec --multithreaded` 65% fewer,
+  and the release packages are built with profile-guided optimization.
+  Python's `Simulator(path)` opens in 0.5 ms (56 ms before), and NumPy
+  buffers copy about 75 times faster.
+- **Docs.** The GPU guide in nine sub-tabs, a Python section with figures
+  on the website, and friendlier prose throughout.
+
+Some results differ from 0.1.7 on purpose (store sets, the in-order fetch
+line buffer and top-down, fused-branch energy, MIMD arbitration, prefetch
+and DRAM booking, partial-store masks, the app's `rand` buffers, sampled
+estimates below two units): see [CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.1.7
 
@@ -361,8 +419,8 @@ sub-groups in a work-group.
   where.
 - **OpenMP and better POSIX threads.** Statically linked OpenMP programs run
   with GCC's and LLVM's runtimes (build the example kernels locally with
-  `examples/multicore/build_openmp.sh`; they are not bundled). Timed waits and sleeps take simulated time,
-  `sched_setaffinity` is honoured, an optional operating-system cost model
+  `examples/multicore/build_openmp.sh`; they are not bundled). Timed waits
+  and sleeps take simulated time, `sched_setaffinity` is honoured, an optional operating-system cost model
   charges system calls and context switches, and every thread gets its own
   row of statistics.
 - **Simultaneous multithreading** in the out-of-order core: `ooo.threads`
@@ -404,7 +462,7 @@ the same time, and to let you see exactly what the machine is doing.
 - **Fast.** On one Apple M4 core the engine runs about 120–150 MIPS
   functionally on RISC-V (50–60 on x86-64) and 6–12 MIPS for a detailed
   4-wide out-of-order core. SMARTS sampling estimates long runs in a
-  fraction of the time: 0.2% IPC error on the 35-million-instruction kernel
+  fraction of the time: within 0.2% IPC on the 35-million-instruction kernel
   suite.
 - **Built for insight.** Top-down slot accounting, per-instruction cycle
   profiles, a Konata-compatible pipeline view, per-core and per-thread
@@ -412,7 +470,7 @@ the same time, and to let you see exactly what the machine is doing.
 - **Three interfaces.** A CLI for batch work, a Python package for notebooks
   and design-space exploration, and a desktop GUI for teaching and debugging.
 - **CPU and GPU.** An open SIMT GPU in the style of contemporary GPUs, with
-  its own ISA, automatic reconvergence, Sub-Group (SG) schedulers, coalescing,
+  its own ISA, automatic reconvergence, sub-group (SG) schedulers, coalescing,
   bank conflicts, occupancy limits and work-group synchronization, documented
   for students.
 
@@ -560,10 +618,10 @@ Inside you'll find:
 </p>
 
 `SIMPIPE_UI_SHOTS=<dir>` renders screenshots of every view, for papers and
-slides. Without a graphics driver (a virtual machine, a remote desktop) the
-app draws in software, and falls back to OpenGL if its default renderer cannot
-start; `SIMPIPE_UI_SOFTWARE=1` and `SIMPIPE_UI_RENDERER=glow` choose
-yourself (see the [GUI guide](https://leondavi.github.io/simpipe/guide/gui.html#graphics-drivers-virtual-machines-and-remote-desktops)).
+slides. Without a graphics driver (in a virtual machine or over a remote
+desktop, say) the app draws in software, and it falls back to OpenGL if its
+default renderer can't start. To choose for yourself, set
+`SIMPIPE_UI_SOFTWARE=1` or `SIMPIPE_UI_RENDERER=glow` (see the [GUI guide](https://leondavi.github.io/simpipe/guide/gui.html#graphics-drivers-virtual-machines-and-remote-desktops)).
 
 ### Configuration
 
@@ -628,7 +686,7 @@ bit-identical for any thread count, and the test suite checks it.
 |---|---|---|
 | Design-space sweeps and batches | `simpipe sweep a.elf b.elf --param k=v1,v2 -j N` | one simulation per thread; `-j` defaults to all cores |
 | Python sweeps | `sp.sweep(..., jobs=N)`, `sp.sweep_cores(...)` | thread pool; `run`, `step`, `run_sampled` and GPU `launch` release the GIL |
-| One GPU launch | `simpipe gpu ... -t N`, `-s host_threads=N`, `GpuConfig.host_threads` | CUs simulated in parallel every cycle; `0` (default) uses 2-4 threads on GPUs with 16+ CUs, `1` is sequential |
+| One GPU launch | `simpipe gpu ... -t N`, `-s host_threads=N`, `GpuConfig.host_threads` | CUs simulated in parallel every cycle; `0` (default) uses 2-4 threads on GPUs with 16+ CUs while they are at least 1.2x faster in wall time (memory-bound kernels stay on one), `1` is sequential |
 | One CPU simulation | | single host thread (see below) |
 
 How the GPU stays exact: during a cycle a CU only touches its own state.
@@ -642,11 +700,12 @@ Two things stay sequential, on purpose:
 
 - **A multi-core CPU simulation** runs on one host thread. Its cores share
   the L3 and DRAM, and the result of every shared access depends on the
-  accesses made before it in simulated order. Exact parallel cores would need
-  a conservative scheme: each core runs ahead freely between accesses to the
-  shared levels and waits at each such access until every other core has
-  passed that cycle, with global stop conditions (`--max-insts`, sampling,
-  deadlock detection) bounding how far a core may run ahead. Idle cores do
+  accesses made before it in simulated order. Running the cores in parallel
+  exactly would need a conservative scheme. Each core would run ahead freely
+  between accesses to the shared levels, then wait at each such access until
+  every other core has passed that cycle. Global stop conditions
+  (`--max-insts`, sampling, deadlock detection) would bound how far a core
+  may run ahead. Idle cores do
   skip their idle cycles independently, and the main loop no longer walks
   every core every cycle, so 64-core runs are 7 to 24% faster than in 0.1.4.
 - **SMARTS sampling windows** depend on each other: every window starts from
@@ -714,7 +773,7 @@ workloads, so you can track speed across versions.
 | Random vs perfect branch prediction | ~50% mispredicts; perfect ≥1.3× faster | pass |
 | Store-to-load forwarding, store-set learning | forward every iteration; violations ≤4 | pass |
 | DRAM latency, MLP, row-buffer locality | >80-cycle misses; 16 MSHRs ≫ 1; sequential ≫ conflicting | pass |
-| SMARTS sampling | full-detail IPC | 0.2% error on the kernel suite |
+| SMARTS sampling | full-detail IPC | within 0.2% on the kernel suite |
 
 The GPU suite checks:
 
@@ -863,7 +922,8 @@ in the guide and [`examples/legacy`](examples/legacy/README.md).
 
 ## Limitations
 
-These are listed so you can interpret results correctly.
+simpipe makes a few simplifications. They're listed here so you can
+interpret your results correctly.
 
 - **Wrong path:** by default wrong-path instructions are not executed: their
   cost is charged, but they do not touch the caches. `ooo.wrong_path = true`
@@ -893,9 +953,9 @@ These are listed so you can interpret results correctly.
   - With SMT, fetch serves one thread per cycle.
 - **Multi-core:** threads of a multithreaded program (`--multithreaded`)
   share memory, with a MESI or MOESI directory and an optional crossbar, ring
-  or mesh interconnect, but functional execution is sequentially consistent
-  in fetch order: coherence decides only timing, and there is no weaker memory
-  model. The directory is unbounded unless you size it
+  or mesh interconnect. Functional execution, however, is sequentially
+  consistent in fetch order: coherence decides only timing, and there is no
+  weaker memory model. The directory is unbounded unless you size it
   (`mem.coherence.directory_entries`), and operating-system costs are zero
   unless you set `sim.os.*`; signals are not delivered to individual
   threads. Without `--multithreaded` each core runs its own copy of the
@@ -905,7 +965,7 @@ These are listed so you can interpret results correctly.
   `fpatan`, `f2xm1`, `fyl2x`, `fyl2xp1`) and BCD loads/stores, so `long double`
   functions built on them (musl's `expl`, `logl`, `powl`, `atan2l`...) stop
   with an `Unsupported` error. Unmasked x87/SSE exceptions stop the simulation
-  (signal delivery is not modelled). The decoder front end (uop cache, legacy
+  (signal delivery is not modelled). The decoder frontend (uop cache, legacy
   decode limits) is simplified to fetch/decode width parameters; macro-fusion
   of a flag-setting instruction with a conditional branch is modelled at
   rename and commit.
@@ -917,8 +977,8 @@ These are listed so you can interpret results correctly.
   mappings). Programs read simulated time: core cycles of the timing model,
   converted to nanoseconds at `freq_ghz`, plus the time slept; untimed phases
   count one cycle per instruction, and `simpipe exec` one nanosecond.
-- **GPU:** instruction fetch is ideal, there is no constant cache, and it uses
-  a classic SIMT stack by default (independent thread scheduling and MIMD are
+- **GPU:** instruction fetch is ideal, there is no constant cache, and the GPU
+  uses a classic SIMT stack by default (independent thread scheduling and MIMD are
   optional models). The L2 is one cache by default; `l2_slices` splits it into
   address-interleaved slices behind a crossbar (`xbar`) with per-port
   bandwidth and latency. Atomics are performed at the L2 whatever their
@@ -939,7 +999,7 @@ repository" button uses [`CITATION.cff`](CITATION.cff) and produces APA and
 BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.7) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.8) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -947,7 +1007,7 @@ BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.7},
+  version   = {0.1.8},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

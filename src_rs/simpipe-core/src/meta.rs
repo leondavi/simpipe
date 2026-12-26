@@ -47,6 +47,10 @@ pub struct RunMeta {
     pub config_sha256: String,
     /// The complete configuration, every parameter included.
     pub config: SimConfig,
+    /// Problems that make the results misleading although the run
+    /// succeeded (for example a warm-up that ran the program to its exit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl RunMeta {
@@ -58,6 +62,7 @@ impl RunMeta {
             programs,
             config_sha256: config_sha256(cfg),
             config: cfg.clone(),
+            warnings: Vec::new(),
         }
     }
 }

@@ -18,9 +18,9 @@ pub struct Kernel {
     pub instrs: Vec<Instr>,
     /// Registers per thread (highest register used + 1, or `.reg N`).
     pub regs_used: u32,
-    /// Static shared memory per block, in bytes (`.shared N`).
+    /// Static local memory per WG, in bytes (`.local N`).
     pub shared_bytes: u32,
-    /// Number of 32-bit parameters referenced (max `ld.param` index + 1).
+    /// Number of 32-bit parameters referenced (max `ld.arg` index + 1).
     pub params_used: u32,
     /// Label name -> instruction index.
     pub labels: Vec<(String, u32)>,
@@ -116,6 +116,12 @@ impl Kernel {
                 ArgRef::Scalar(i) => scalars[i],
             })
             .collect())
+    }
+
+    /// The kernel uses `grid.sync`, so it needs a cooperative launch (every
+    /// WG of the grid resident at once).
+    pub fn needs_cooperative(&self) -> bool {
+        self.instrs.iter().any(|i| i.op == super::isa::Opcode::GridSync)
     }
 
     /// The custom unit an `xop` instruction names.
@@ -384,13 +390,82 @@ impl Ctx {
 
 /// Modifiers accepted on any instruction and ignored on purpose: they only
 /// matter on real hardware. `.rn` is already the IEEE rounding of every f32
-/// operation (it does select a rounding mode on `cvt`), `.lo` is the default
-/// half of an integer product, `.approx` results are computed exactly, the
-/// cache operators `.nc .ca .cg` have no functional effect, and `.sync`,
-/// `.uni` and `.pred` are hints or redundant type names.
-pub const IGNORED_MODIFIERS: [&str; 9] = ["lo", "rn", "approx", "sync", "pred", "nc", "ca", "cg", "uni"];
+/// operation (it does select a rounding mode on `cvt`), `.approx` results
+/// are computed exactly, and the cache operators `.nc .ca .cg` have no
+/// functional effect (`.cg` makes a global load bypass the L1).
+pub const IGNORED_MODIFIERS: [&str; 5] = ["rn", "approx", "nc", "ca", "cg"];
 
-/// Type names that exist in PTX but not in this 32-bit ISA.
+/// Older spellings of instructions, accepted as aliases: (legacy, primary).
+/// A kernel written with them assembles to exactly the same program, whose
+/// listing shows the primary spelling.
+pub const MNEMONIC_ALIASES: [(&str, &str); 14] = [
+    ("setp", "cmp"),
+    ("selp", "sel"),
+    ("mad.lo", "mad"),
+    ("ld.param", "ld.arg"),
+    ("bar.sync", "barrier.wait"),
+    ("bar.arrive", "barrier.arrive"),
+    ("membar", "fence"),
+    ("red", "atom.noret"),
+    ("vote", "sgvote"),
+    ("shfl", "sgshuffle"),
+    ("ex2", "exp2"),
+    ("lg2", "log2"),
+    ("popc", "popcount"),
+    ("brev", "bitrev"),
+];
+
+/// Older spellings of modifiers, accepted as aliases: (legacy, primary).
+/// `.bfly` is also accepted for the `.xor` mode of `sgshuffle`.
+pub const MODIFIER_ALIASES: [(&str, &str); 4] = [("shared", "local"), ("param", "arg"), ("cta", "wg"), ("gl", "dev")];
+
+/// Modifiers of the older spellings that have no effect, left out of the
+/// primary spelling: `.lo` (the low half of a product is the default),
+/// `.sync` (except in `grid.sync`), `.pred` and `.uni`.
+pub const LEGACY_NOOP_MODIFIERS: [&str; 4] = ["lo", "sync", "pred", "uni"];
+
+/// The primary spelling of an instruction's base name and modifiers (in
+/// lower case): older spellings are replaced and the no-op legacy modifiers
+/// dropped. The result is what the assembler parses and what listings show.
+fn primary_spelling(base: &str, mods: &[String]) -> (String, Vec<String>) {
+    let mut mods: Vec<String> = mods.to_vec();
+    let has = |mods: &[String], m: &str| mods.iter().any(|x| x == m);
+    let base = match base {
+        "bar" | "barrier" => {
+            if !has(&mods, "arrive") && !has(&mods, "wait") {
+                match mods.iter().position(|m| m == "sync") {
+                    Some(i) => mods[i] = "wait".into(),
+                    None => mods.insert(0, "wait".into()),
+                }
+            }
+            "barrier"
+        }
+        "red" => {
+            if !has(&mods, "noret") {
+                mods.insert(0, "noret".into());
+            }
+            "atom"
+        }
+        "shfl" | "sgshuffle" => {
+            for m in mods.iter_mut().filter(|m| m.as_str() == "bfly") {
+                *m = "xor".into();
+            }
+            "sgshuffle"
+        }
+        // `mad.lo` and `ld.param` are covered by the modifier rules.
+        b => MNEMONIC_ALIASES.iter().find(|(l, p)| *l == b && !p.contains('.')).map_or(b, |(_, p)| *p),
+    };
+    let grid = base == "grid";
+    let mods = mods
+        .into_iter()
+        .filter(|m| !(LEGACY_NOOP_MODIFIERS.contains(&m.as_str()) && !(grid && m == "sync")))
+        .map(|m| MODIFIER_ALIASES.iter().find(|(l, _)| *l == m).map_or(m, |(_, p)| p.to_string()))
+        .collect();
+    (base.to_string(), mods)
+}
+
+/// Type names that exist in other GPU assembly languages but not in this
+/// 32-bit ISA.
 const UNSUPPORTED_TYPES: [&str; 8] = ["u64", "s64", "b64", "f64", "b16", "b8", "b128", "tf32"];
 
 /// Vector widths of `ld` and `st`.
@@ -403,20 +478,19 @@ fn packed_ok(op: Opcode) -> bool {
         || matches!(op, O::Ld(Space::Global | Space::Shared) | O::St(_))
 }
 
-const SPACES: &[&str] = &["global", "shared", "param"];
+const SPACES: &[&str] = &["global", "local", "arg"];
 
-/// Memory scopes of orderings, fences and atomics (`.cta` and `.gl` are the
-/// older names of `.wg` and `.dev`).
-const SCOPES: &[&str] = &["sg", "wg", "cta", "dev", "gl", "sys"];
+/// Memory scopes of orderings, fences and atomics (`.cta` and `.gl` are
+/// accepted as the older names of `.wg` and `.dev`).
+const SCOPES: &[&str] = &["sg", "wg", "dev", "sys"];
 
 /// Scopes of the memory fence a barrier can include.
-const FENCE_SCOPES: &[&str] = &["wg", "cta", "dev", "gl", "sys"];
+const FENCE_SCOPES: &[&str] = &["wg", "dev", "sys"];
 
 /// Memory orderings of atomics.
 const ORDERS: &[&str] = &["relaxed", "acquire", "release", "acq_rel", "sc"];
 
-const SETP_CMPS: &[&str] =
-    &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
+const CMPS: &[&str] = &["eq", "ne", "lt", "le", "gt", "ge", "equ", "neu", "ltu", "leu", "gtu", "geu", "num", "nan"];
 
 /// Instruction-specific modifiers, in groups of which at most one may appear.
 fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
@@ -425,18 +499,21 @@ fn modifier_groups(op: Opcode) -> &'static [&'static [&'static str]] {
         O::Ld(_) => &[SPACES, VECTORS, &["acquire"], SCOPES],
         O::St(_) => &[SPACES, VECTORS, &["release"], SCOPES],
         O::Atom(..) => &[SPACES, &["add", "min", "max", "exch", "cas", "and", "or", "xor"], ORDERS, SCOPES],
-        O::Red(..) => &[SPACES, &["add", "min", "max", "and", "or", "xor"], &["relaxed", "release"], SCOPES],
+        O::Red(..) => {
+            &[&["noret"], SPACES, &["add", "min", "max", "and", "or", "xor"], &["relaxed", "release"], SCOPES]
+        }
         O::Tmac(_) => &[&["m8n8k8", "m16n16k16"]],
-        O::Bar => &[FENCE_SCOPES],
+        O::Bar => &[&["wait"], FENCE_SCOPES],
         O::BarArrive => &[&["arrive"], FENCE_SCOPES],
         O::SgReduce(_) | O::WgReduce(_) => &[&["add", "min", "max"]],
         O::SgScan(..) | O::WgScan(..) => &[&["add", "min", "max"], &["incl", "excl"]],
-        O::Setp(_) => &[SETP_CMPS],
+        O::Setp(_) => &[CMPS],
         O::Mul | O::MulHi => &[&["hi"]],
         O::Cvt => &[&["rni", "rzi", "rmi", "rpi", "rn", "rz", "rm", "rp"]],
         O::Vote(_) => &[&["any", "all", "ballot"]],
         O::Shfl(_) => &[&["idx", "up", "down", "bfly", "xor"]],
         O::Membar => &[&["acquire", "release", "acq_rel", "sc"], SCOPES],
+        O::GridSync => &[&["sync"]],
         _ => &[],
     }
 }
@@ -459,13 +536,13 @@ fn check_modifiers(op: Opcode, base: &str, mn: &str, mods: &[String], line: usiz
             if t.bytes() < 4 && !narrow_ok {
                 return Err(err(
                     line,
-                    format!("type `.{m}` in `{mn}` is only supported by global/shared ld/st and cvt (and as the input type of dot4 and tmac); registers are 32-bit (use .u32 .s32 .f32 .b32)"),
+                    format!("type `.{m}` in `{mn}` is only supported by global/local ld/st and cvt (and as the input type of dot4 and tmac); registers are 32-bit (use .u32 .s32 .f32 .b32)"),
                 ));
             }
             if t.is_packed() && !packed_ok(op) {
                 return Err(err(
                     line,
-                    format!("`{base}` does not support `.{m}`; the packed 16-bit float types work with mov add sub mul fma min max neg abs selp cvt and global/shared ld/st"),
+                    format!("`{base}` does not support `.{m}`; the packed 16-bit float types work with mov add sub mul fma min max neg abs sel cvt and global/local ld/st"),
                 ));
             }
             ntypes += 1;
@@ -613,7 +690,7 @@ fn assemble_one(name: &str, start_line: usize, body: &[(usize, String)]) -> SimR
                     .ok_or_else(|| err(line, format!("`.{dname}` needs a non-negative number")))
             };
             match dname {
-                "shared" => shared_bytes = num()?,
+                "local" | "shared" => shared_bytes = num()?,
                 "reg" | "regs" => reg_override = Some((num()?, line)),
                 // `.params N`, or the parameters' kinds: `.params buffer,
                 // buffer, scalar`.
@@ -794,14 +871,16 @@ fn parse_instr(
         // Unit names may look like types or modifiers (`u8`, `add`).
         return parse_xop(mn, &mods, &ops, guard, line, xops);
     }
+    let (base, mods) = primary_spelling(&base, &mods);
+    let primary = std::iter::once(base.as_str()).chain(mods.iter().map(String::as_str)).collect::<Vec<_>>().join(".");
 
     let types: Vec<Ty> = mods.iter().filter_map(|m| Ty::parse(m)).collect();
     let has = |m: &str| mods.iter().any(|x| x == m);
     let space = if has("global") {
         Some(Space::Global)
-    } else if has("shared") {
+    } else if has("local") {
         Some(Space::Shared)
-    } else if has("param") {
+    } else if has("arg") {
         Some(Space::Param)
     } else {
         None
@@ -843,45 +922,45 @@ fn parse_instr(
         "not" => O::Not,
         "shl" => O::Shl,
         "shr" => O::Shr,
-        "setp" => O::Setp(cmp.ok_or_else(|| {
-            err(line, "setp needs a comparison: .eq .ne .lt .le .gt .ge (and for .f32 .equ .neu .ltu .leu .gtu .geu .num .nan)")
+        "cmp" => O::Setp(cmp.ok_or_else(|| {
+            err(line, "cmp needs a comparison: .eq .ne .lt .le .gt .ge (and for .f32 .equ .neu .ltu .leu .gtu .geu .num .nan)")
         })?),
-        "selp" => O::Selp,
+        "sel" => O::Selp,
         "rcp" => O::Rcp,
         "sqrt" => O::Sqrt,
         "rsqrt" => O::Rsqrt,
         "sin" => O::Sin,
         "cos" => O::Cos,
-        "ex2" => O::Ex2,
-        "lg2" => O::Lg2,
+        "exp2" => O::Ex2,
+        "log2" => O::Lg2,
         "cvt" => O::Cvt,
-        "ld" => O::Ld(space.ok_or_else(|| err(line, "ld needs a state space: .global .shared .param"))?),
+        "ld" => O::Ld(space.ok_or_else(|| err(line, "ld needs a state space: .global .local .arg"))?),
         "st" => match space {
-            Some(Space::Param) => return Err(err(line, "cannot store to .param space")),
+            Some(Space::Param) => return Err(err(line, "cannot store to .arg space")),
             Some(s) => O::St(s),
-            None => return Err(err(line, "st needs a state space: .global .shared")),
+            None => return Err(err(line, "st needs a state space: .global .local")),
         },
-        "atom" => {
+        "atom" if has("noret") => {
             let s = match space {
-                Some(Space::Param) | None => return Err(err(line, "atom needs .global or .shared")),
-                Some(s) => s,
-            };
-            O::Atom(
-                s,
-                atom_op.ok_or_else(|| err(line, "atom needs an operation: .add .min .max .exch .cas .and .or .xor"))?,
-            )
-        }
-        "red" => {
-            let s = match space {
-                Some(Space::Param) | None => return Err(err(line, "red needs .global or .shared")),
+                Some(Space::Param) | None => return Err(err(line, "atom.noret needs .global or .local")),
                 Some(s) => s,
             };
             match atom_op {
                 Some(a @ (AtomOp::Add | AtomOp::Min | AtomOp::Max | AtomOp::And | AtomOp::Or | AtomOp::Xor)) => {
                     O::Red(s, a)
                 }
-                _ => return Err(err(line, "red needs an operation: .add .min .max .and .or .xor")),
+                _ => return Err(err(line, "atom.noret needs an operation: .add .min .max .and .or .xor")),
             }
+        }
+        "atom" => {
+            let s = match space {
+                Some(Space::Param) | None => return Err(err(line, "atom needs .global or .local")),
+                Some(s) => s,
+            };
+            O::Atom(
+                s,
+                atom_op.ok_or_else(|| err(line, "atom needs an operation: .add .min .max .exch .cas .and .or .xor"))?,
+            )
         }
         "sgreduce" | "sgscan" | "wgreduce" | "wgscan" => {
             let a = match atom_op {
@@ -898,39 +977,39 @@ fn parse_instr(
         "wgbcast" => O::WgBcast,
         "grid" if has("sync") => O::GridSync,
         "grid" => return Err(err(line, "the grid barrier is written `grid.sync`")),
-        "popc" => O::Popc,
+        "popcount" => O::Popc,
         "clz" => O::Clz,
-        "brev" => O::Brev,
+        "bitrev" => O::Brev,
         "bfe" => O::Bfe,
         "bfi" => O::Bfi,
         "perm" => O::Perm,
         "dot4" => O::Dot4,
         "tmac" => O::Tmac(tile.ok_or_else(|| err(line, "tmac needs a tile shape: .m8n8k8 or .m16n16k16"))?),
         "bra" => O::Bra,
-        "bar" if has("arrive") => O::BarArrive,
-        "bar" => O::Bar,
-        "membar" => O::Membar,
+        "barrier" if has("arrive") => O::BarArrive,
+        "barrier" => O::Bar,
+        "fence" => O::Membar,
         "exit" | "ret" => O::Exit,
         "nop" => O::Nop,
-        "vote" => O::Vote(if has("any") {
+        "sgvote" => O::Vote(if has("any") {
             VoteMode::Any
         } else if has("all") {
             VoteMode::All
         } else if has("ballot") {
             VoteMode::Ballot
         } else {
-            return Err(err(line, "vote needs a mode: .any .all .ballot"));
+            return Err(err(line, "sgvote needs a mode: .any .all .ballot"));
         }),
-        "shfl" => O::Shfl(if has("idx") {
+        "sgshuffle" => O::Shfl(if has("idx") {
             ShflMode::Idx
         } else if has("up") {
             ShflMode::Up
         } else if has("down") {
             ShflMode::Down
-        } else if has("bfly") || has("xor") {
+        } else if has("xor") {
             ShflMode::Xor
         } else {
-            return Err(err(line, "shfl needs a mode: .idx .up .down .xor"));
+            return Err(err(line, "sgshuffle needs a mode: .idx .up .down .xor"));
         }),
         _ => return Err(err(line, format!("unknown instruction `{base}`"))),
     };
@@ -945,7 +1024,7 @@ fn parse_instr(
             ),
         ));
     }
-    let mut ins = Instr::new(op, mn, line as u32);
+    let mut ins = Instr::new(op, &primary, line as u32);
     ins.guard = guard;
     let default_ty = match op {
         O::Rcp | O::Sqrt | O::Rsqrt | O::Sin | O::Cos | O::Ex2 | O::Lg2 | O::Fma => Ty::F32,
@@ -1102,7 +1181,7 @@ fn parse_instr(
             return Err(err(line, "atomics operate on 32-bit types"));
         }
         if ins.ty.is_float() && a != AtomOp::Add && a != AtomOp::Exch {
-            return Err(err(line, "only atom.add, atom.exch and red.add support .f32"));
+            return Err(err(line, "only atom.add, atom.exch and atom.noret.add support .f32"));
         }
     }
 
@@ -1209,7 +1288,7 @@ fn parse_instr(
             let m = ctx.mem(&ops[1])?;
             match m {
                 Operand::Mem { base: None, off } if off >= 0 => ins.srcs[0] = m,
-                _ => return Err(err(line, "ld.param takes a constant parameter index, e.g. `ld.param r1, [0]`")),
+                _ => return Err(err(line, "ld.arg takes a constant parameter index, e.g. `ld.arg r1, [0]`")),
             }
         }
         O::Ld(_) => {
@@ -1301,7 +1380,7 @@ fn parse_instr(
                 ins.srcs[2] = val(Ty::U32, &ops[3], line)?;
                 if let Operand::Imm(w) = ins.srcs[2] {
                     if !w.is_power_of_two() || w > 64 {
-                        return Err(err(line, format!("shfl segment width {w} must be a power of two up to 64")));
+                        return Err(err(line, format!("sgshuffle segment width {w} must be a power of two up to 64")));
                     }
                 }
             }
@@ -1422,7 +1501,7 @@ mod tests {
     #[test]
     fn params_bind_buffers_and_scalars_by_kind() {
         use ArgRef::{Buffer as B, Scalar as S};
-        let k = assemble(".kernel s\n.params scalar, scalar, buffer buffer\nld.param r0, [3]\n").unwrap();
+        let k = assemble(".kernel s\n.params scalar, scalar, buffer buffer\nld.arg r0, [3]\n").unwrap();
         use ParamKind::{Buffer, Scalar};
         assert_eq!(k.param_kinds, [Scalar, Scalar, Buffer, Buffer]);
         assert_eq!(k.bind(2, 2).unwrap(), [S(0), S(1), B(0), B(1)]);
@@ -1433,13 +1512,13 @@ mod tests {
             "{e}"
         );
         // No kinds: buffers first, then scalars, any counts.
-        let plain = assemble(".kernel p\n.params 4\nld.param r0, [3]\n").unwrap();
+        let plain = assemble(".kernel p\n.params 4\nld.arg r0, [3]\n").unwrap();
         assert!(plain.param_kinds.is_empty());
         assert_eq!(plain.bind(1, 3).unwrap(), [B(0), S(0), S(1), S(2)]);
         // Errors: an unknown kind, fewer kinds than parameters read.
         let e = assemble(".kernel e\n.params buffer, pointer\n").unwrap_err().to_string();
         assert!(e.contains("line 2") && e.contains("found `pointer`"), "{e}");
-        let e = assemble(".kernel e\n.params buffer\nld.param r0, [1]\n").unwrap_err().to_string();
+        let e = assemble(".kernel e\n.params buffer\nld.arg r0, [1]\n").unwrap_err().to_string();
         assert!(e.contains("reads parameter [1] but `.params` declares 1"), "{e}");
         // A count and the kinds, in either order, or either twice.
         for (a, b) in [("2", "buffer, scalar"), ("buffer, scalar", "2"), ("2", "2"), ("buffer", "buffer")] {
@@ -1465,7 +1544,7 @@ mod tests {
         assert!(e.contains("float immediate"), "{e}");
         let e = assemble("x:\nx:\nexit").unwrap_err().to_string();
         assert!(e.contains("duplicate label"), "{e}");
-        let e = assemble("ld.param r1, [r2]\n").unwrap_err().to_string();
+        let e = assemble("ld.arg r1, [r2]\n").unwrap_err().to_string();
         assert!(e.contains("constant parameter index"), "{e}");
     }
 
@@ -1474,7 +1553,7 @@ mod tests {
         // These used to panic (slicing an empty or non-ASCII operand), which
         // crashed the GUI's live assembler.
         for src in
-            ["ld.global.u32 r1, []", "ld.global.u32 r1, [ ]", "st.global.u32 [\u{e9}+4], r1", "ld.shared.u32 r1, [+]"]
+            ["ld.global.u32 r1, []", "ld.global.u32 r1, [ ]", "st.global.u32 [\u{e9}+4], r1", "ld.local.u32 r1, [+]"]
         {
             let e = assemble(src).unwrap_err().to_string();
             assert!(e.contains("line 1") && e.contains("memory operand"), "{src}: {e}");
@@ -1499,33 +1578,39 @@ mod tests {
         bad("ld.global.v8.f32 r1, [r2]", &["`.v8`", ".v2 and .v4"]);
         bad("ld.global.v4.f32 r1, [r2]", &["4 consecutive registers"]);
         bad("st.global.u64 [r1], r2", &["`.u64`"]);
-        bad("add.foo.u32 r1, r2, r3", &["`.foo`", "ignored on purpose: .lo .rn .approx .sync .pred .nc .ca .cg"]);
+        bad("add.foo.u32 r1, r2, r3", &["`.foo`", "ignored on purpose: .rn .approx .nc .ca .cg"]);
+        bad("atom.noret.global.cas.u32 [r1], r2", &["atom.noret needs an operation"]);
+        bad("ld.local.arg.u32 r1, [0]", &["conflicting"]);
         bad("mad.hi.u32 r1, r2, r3, r4", &["`.hi`"]);
         bad("mul.wide.u32 r1, r2, r3", &["`.wide`", ".hi"]);
         bad("add.u8 r1, r2, r3", &["`.u8`"]);
-        bad("ld.param.u16 r1, [0]", &["`.u16`"]);
+        bad("ld.arg.u16 r1, [0]", &["`.u16`"]);
         bad("bra.u32 L\nL: exit", &["does not take a type"]);
-        bad("ld.global.shared.u32 r1, [r2]", &["conflicting", ".global", ".shared"]);
-        bad("setp.lt.gt.u32 p0, r1, r2", &["conflicting"]);
+        bad("ld.global.local.u32 r1, [r2]", &["conflicting", ".global", ".local"]);
+        // Errors name the primary spelling, also for a kernel written with
+        // the older one.
+        bad("ld.global.shared.u32 r1, [r2]", &["conflicting", ".global", ".local"]);
+        bad("cmp.lt.gt.u32 p0, r1, r2", &["conflicting"]);
         bad("atom.global.add.min.u32 r1, [r2], 1", &["conflicting"]);
         bad("add.u32.s32 r1, r2, r3", &["more than 1 type"]);
-        bad("setp.lo.u32 p0, r1, r2", &["setp needs a comparison"]);
-        bad("setp.eq.hi.u32 p0, r1, r2", &["`.hi`", ".eq .ne .lt .le .gt .ge"]);
+        bad("cmp.u32 p0, r1, r2", &["cmp needs a comparison"]);
+        bad("setp.lo.u32 p0, r1, r2", &["cmp needs a comparison"]);
+        bad("cmp.eq.hi.u32 p0, r1, r2", &["`.hi`", ".eq .ne .lt .le .gt .ge"]);
         bad("cvt.rz.f32.s32 r1, r2", &["only supports .rn"]);
         bad("cvt.rni.u32.s32 r1, r2", &["no rounding"]);
         bad("ld.global.volatile.u32 r1, [r2]", &["`.volatile`"]);
         bad("shr.f32 r1, r2, 1", &["does not support .f32"]);
-        bad("setp.ltu.s32 p0, r1, r2", &["need .f32"]);
-        bad("setp.nan.u32 p0, r1, r2", &["need .f32"]);
+        bad("cmp.ltu.s32 p0, r1, r2", &["need .f32"]);
+        bad("cmp.nan.u32 p0, r1, r2", &["need .f32"]);
         bad("ld.global.u32 r1, [r2+0x100000000]", &["does not fit in 32 bits"]);
-        bad("st.shared.u32 [-0x80000001], r1", &["does not fit in 32 bits"]);
-        bad("bar.sync r1", &["constant barrier id"]);
+        bad("st.local.u32 [-0x80000001], r1", &["does not fit in 32 bits"]);
+        bad("barrier.wait r1", &["constant barrier id"]);
         bad(".reg 2\nadd r5, r1, r2", &["line 2", ".reg 2", "6 registers"]);
         // Accepted: everything the examples, tests and docs use, plus the
         // modifiers that are ignored on purpose.
         for ok in [
-            "mad.lo.s32 r1, r2, r3, r4",
-            "mul.lo.u32 r1, r2, 4",
+            "mad.s32 r1, r2, r3, r4",
+            "mul.u32 r1, r2, 4",
             "mul.hi.s32 r1, r2, r3",
             "fma.rn.f32 r1, r2, r3, r4",
             "add.rn.f32 r1, r2, r3",
@@ -1533,19 +1618,26 @@ mod tests {
             "ld.global.nc.f32 r1, [r2]",
             "ld.global.ca.u32 r1, [r2]",
             "ld.global.cg.u8 r1, [r2]",
-            "st.shared.s16 [r1], r2",
+            "st.local.s16 [r1], r2",
+            "sgshuffle.down.b32 r1, r2, 1",
+            "sgshuffle.xor.b32 r1, r2, 1",
+            "sgvote.any p0, p1",
+            "sgvote.ballot.b32 r1, p0",
+            "barrier.wait 0",
+            "fence.dev",
+            "grid.sync",
+            // Older spellings stay accepted.
             "shfl.sync.down.b32 r1, r2, 1",
-            "shfl.bfly.b32 r1, r2, 1",
             "vote.sync.any.pred p0, p1",
-            "vote.ballot.b32 r1, p0",
             "bar.sync 0",
             "membar.gl",
+            "mad.lo.s32 r1, r2, r3, r4",
             "cvt.rni.s32.f32 r1, r2",
             "cvt.rn.f32.s32 r1, r2",
             "cvt.u8.u32 r1, r2",
-            "atom.shared.cas.b32 r1, [r2], r3, r4",
-            "setp.geu.f32 p0, r1, r2",
-            "setp.num.f32 p0, r1, 0.5",
+            "atom.local.cas.b32 r1, [r2], r3, r4",
+            "cmp.geu.f32 p0, r1, r2",
+            "cmp.num.f32 p0, r1, 0.5",
             "ld.global.u32 r1, [r2+0xffffffff]",
         ] {
             assemble(ok).unwrap_or_else(|e| panic!("{ok}: {e}"));
@@ -1558,9 +1650,9 @@ mod tests {
     #[test]
     fn reconvergence_if_else() {
         let k = assemble(
-            "mov r0, %laneid\n\
+            "mov r0, %lane\n\
              and r1, r0, 1\n\
-             setp.eq.u32 p0, r1, 0\n\
+             cmp.eq.u32 p0, r1, 0\n\
              @p0 bra EVEN\n\
              add r2, r0, 100\n\
              bra JOIN\n\
@@ -1645,7 +1737,7 @@ mod tests {
         };
         for round in 0..200 {
             let len = 4 + rnd(60) as usize;
-            let mut src = String::from("mov r0, %laneid\nsetp.lt.u32 p0, r0, 5\n");
+            let mut src = String::from("mov r0, %lane\ncmp.lt.u32 p0, r0, 5\n");
             for i in 0..len {
                 src.push_str(&format!("L{i}:\n"));
                 match rnd(10) {
@@ -1661,7 +1753,7 @@ mod tests {
             let got: Vec<u32> = k.instrs.iter().map(|i| i.reconv).collect();
             assert_eq!(got, want, "round {round}:\n{}", k.disasm());
         }
-        let mut big = String::from("mov r0, %laneid\nsetp.lt.u32 p0, r0, 5\n");
+        let mut big = String::from("mov r0, %lane\ncmp.lt.u32 p0, r0, 5\n");
         for i in 0..16000 {
             big.push_str(&format!("L{i}:\n"));
             big.push_str(if i % 4 == 0 { "@p0 bra L0\n" } else { "add r1, r1, 1\n" });
@@ -1700,8 +1792,8 @@ mod tests {
     #[test]
     fn reconvergence_loop_and_exit() {
         let k = assemble(
-            "mov r0, 0\nLOOP:\nadd r0, r0, 1\nsetp.lt.u32 p0, r0, %laneid\n@p0 bra LOOP\nmov r1, r0\n\
-             setp.eq.u32 p1, r1, 3\n@p1 exit\nmov r2, 1\n",
+            "mov r0, 0\nLOOP:\nadd r0, r0, 1\ncmp.lt.u32 p0, r0, %lane\n@p0 bra LOOP\nmov r1, r0\n\
+             cmp.eq.u32 p1, r1, 3\n@p1 exit\nmov r2, 1\n",
         )
         .unwrap();
         assert_eq!(k.instrs[3].reconv, 4);
@@ -1713,24 +1805,24 @@ mod tests {
     fn parses_everything() {
         let src = "
             .kernel all
-            .shared 1024
-            ld.param r0, [0]
-            mov.u32 r1, %tid.x
+            .local 1024
+            ld.arg r0, [0]
+            mov.u32 r1, %lid.x
             mov.f32 r2, 1.5
-            mad.lo.s32 r3, r1, 4, r0
+            mad.s32 r3, r1, 4, r0
             ld.global.f32 r4, [r3+8]
-            st.shared.u32 [r1-4], r4
+            st.local.u32 [r1-4], r4
             atom.global.add.u32 r5, [r3], 1
             atom.global.cas.b32 r5, [r3], r6, r7
             fma.rn.f32 r6, r2, r4, r2
             sqrt.approx.f32 r7, r6
             cvt.rni.s32.f32 r8, r7
-            setp.ge.f32 p1, r7, 0.25
-            selp.u32 r9, 1, 0, !p1
-            vote.ballot.b32 r10, p1
-            vote.any.pred p2, !p1
-            shfl.sync.down.b32 r11, r10, 16
-            bar.sync 0
+            cmp.ge.f32 p1, r7, 0.25
+            sel.u32 r9, 1, 0, !p1
+            sgvote.ballot.b32 r10, p1
+            sgvote.any p2, !p1
+            sgshuffle.down.b32 r11, r10, 16
+            barrier.wait 0
             @!p2 exit
             ret
         ";
@@ -1740,7 +1832,7 @@ mod tests {
         assert_eq!(k.params_used, 1);
         let d = k.disasm();
         assert!(d.contains("ld.global.f32 r4, [r3+8]"), "{d}");
-        assert!(d.contains("st.shared.u32 [r1-4], r4"), "{d}");
+        assert!(d.contains("st.local.u32 [r1-4], r4"), "{d}");
         assert!(d.contains("@!p2 exit"), "{d}");
         // round trip: the pretty-printed program assembles to the same code
         let body: String = d
@@ -1759,7 +1851,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let k2 = assemble(&format!(".kernel all\n.shared 1024\n{body}")).unwrap();
+        let k2 = assemble(&format!(".kernel all\n.local 1024\n{body}")).unwrap();
         assert_eq!(k.instrs.len(), k2.instrs.len());
         for (a, b) in k.instrs.iter().zip(&k2.instrs) {
             assert_eq!((a.op, a.dst, a.srcs, a.ty, a.guard), (b.op, b.dst, b.srcs, b.ty, b.guard));
@@ -1822,6 +1914,84 @@ mod tests {
         ] {
             let e = assemble(src).unwrap_err().to_string();
             assert!(e.contains(want) && e.contains("line 1"), "{src}: {e}");
+        }
+    }
+
+    /// Every older spelling assembles to exactly the same program as its
+    /// primary spelling, and the listing shows the primary one.
+    #[test]
+    fn legacy_spellings_assemble_to_the_same_program() {
+        const PAIRS: &[(&str, &str)] = &[
+            ("mov r1, %tid.x", "mov r1, %lid.x"),
+            ("mov r1, %tid.z", "mov r1, %lid.z"),
+            ("mov r1, %ntid.y", "mov r1, %wgsize.y"),
+            ("mov r1, %ctaid.z", "mov r1, %wgid.z"),
+            ("mov r1, %nctaid.x", "mov r1, %nwg.x"),
+            ("mov r1, %laneid", "mov r1, %lane"),
+            ("mov r1, %warpid", "mov r1, %sgid"),
+            ("mov r1, %warpsize", "mov r1, %sgsize"),
+            ("mov r1, %smid", "mov r1, %cuid"),
+            ("add r1, %tid.y, %ctaid.x", "add r1, %lid.y, %wgid.x"),
+            ("setp.lt.s32 p0, r1, r2", "cmp.lt.s32 p0, r1, r2"),
+            ("setp.geu.f32 p3, r1, 0.5", "cmp.geu.f32 p3, r1, 0.5"),
+            ("selp.f32 r1, r2, 1.5, !p0", "sel.f32 r1, r2, 1.5, !p0"),
+            ("mad.lo.u32 r1, r2, r3, r4", "mad.u32 r1, r2, r3, r4"),
+            ("mul.lo.s32 r1, r2, r3", "mul.s32 r1, r2, r3"),
+            ("ld.param r1, [2]", "ld.arg r1, [2]"),
+            ("ld.shared.v4.f32 {r4..r7}, [r1+16]", "ld.local.v4.f32 {r4..r7}, [r1+16]"),
+            ("st.shared.u8 [r1], r2", "st.local.u8 [r1], r2"),
+            ("atom.shared.cas.b32 r1, [r2], r3, r4", "atom.local.cas.b32 r1, [r2], r3, r4"),
+            ("atom.global.add.acq_rel.cta.u32 r1, [r2], 1", "atom.global.add.acq_rel.wg.u32 r1, [r2], 1"),
+            ("red.global.add.f32 [r1], r2", "atom.noret.global.add.f32 [r1], r2"),
+            ("red.shared.max.release.cta.s32 [r1], r2", "atom.noret.local.max.release.wg.s32 [r1], r2"),
+            ("bar.sync", "barrier.wait"),
+            ("bar 3", "barrier.wait 3"),
+            ("barrier 3", "barrier.wait 3"),
+            ("bar.sync 1, 64", "barrier.wait 1, 64"),
+            ("bar.sync.gl 2", "barrier.wait.dev 2"),
+            ("bar.arrive.cta 1, 32", "barrier.arrive.wg 1, 32"),
+            ("membar.gl", "fence.dev"),
+            ("membar.acquire.cta", "fence.acquire.wg"),
+            ("vote.sync.any.pred p1, !p2", "sgvote.any p1, !p2"),
+            ("vote.all.pred p1, p2", "sgvote.all p1, p2"),
+            ("vote.ballot.b32 r1, p2", "sgvote.ballot.b32 r1, p2"),
+            ("shfl.sync.bfly.b32 r1, r2, 4", "sgshuffle.xor.b32 r1, r2, 4"),
+            ("shfl.up.b32 r1, r2, 1, 8", "sgshuffle.up.b32 r1, r2, 1, 8"),
+            ("ex2.approx.f32 r1, r2", "exp2.approx.f32 r1, r2"),
+            ("lg2.f32 r1, r2", "log2.f32 r1, r2"),
+            ("popc.b32 r1, r2", "popcount.b32 r1, r2"),
+            ("brev.b32 r1, r2", "bitrev.b32 r1, r2"),
+            ("ld.global.acquire.gl.u32 r1, [r2]", "ld.global.acquire.dev.u32 r1, [r2]"),
+            ("bra.uni L\nL: exit", "bra L\nL: exit"),
+            (".shared 256\nld.shared.u32 r1, [0]", ".local 256\nld.local.u32 r1, [0]"),
+        ];
+        for (legacy, primary) in PAIRS {
+            let a = assemble(&format!(".kernel k\n{legacy}\n")).unwrap_or_else(|e| panic!("{legacy}: {e}"));
+            let b = assemble(&format!(".kernel k\n{primary}\n")).unwrap_or_else(|e| panic!("{primary}: {e}"));
+            assert_eq!(a, b, "`{legacy}` and `{primary}` differ");
+            let mn = primary.lines().last().unwrap().split_whitespace().next().unwrap();
+            assert!(a.disasm().contains(mn), "the listing of `{legacy}` shows `{mn}`:\n{}", a.disasm());
+        }
+        // The pairs cover every alias of the tables.
+        for (l, p) in MNEMONIC_ALIASES {
+            assert!(PAIRS.iter().any(|(a, b)| a.starts_with(l) && b.starts_with(p)), "no pair for `{l}`");
+        }
+        for (l, p) in Sreg::LEGACY_NAMES {
+            let (l, p) = (format!("%{l}"), format!("%{p}"));
+            assert!(PAIRS.iter().any(|(a, b)| a.contains(&l) && b.contains(&p)), "no pair for `{l}`");
+        }
+        for (l, p) in MODIFIER_ALIASES {
+            let (l, p) = (format!(".{l}"), format!(".{p}"));
+            assert!(PAIRS.iter().any(|(a, b)| a.contains(&l) && b.contains(&p)), "no pair for `{l}`");
+        }
+        // Every primary special-register name is accepted.
+        for n in Sreg::NAMES {
+            let s = if matches!(n, "lid" | "wgsize" | "wgid" | "nwg" | "gid") {
+                format!("%{n}.y")
+            } else {
+                format!("%{n}")
+            };
+            assert_eq!(Sreg::parse(&s).unwrap().to_string(), s);
         }
     }
 }

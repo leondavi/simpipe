@@ -191,7 +191,7 @@ pub(super) fn tmac(cfg: &GpuConfig, ins: &Instr, tile: Tile, w: &mut Warp, ws: u
     matrix::macs(tile).div_ceil(rate.max(1))
 }
 
-/// Barrier id and thread count of a `bar.sync` / `bar.arrive`.
+/// Barrier id and thread count of a `barrier.wait` / `barrier.arrive`.
 pub(super) fn barrier_operands(ins: &Instr) -> (u8, u32) {
     let imm = |o: &Operand| match *o {
         Operand::Imm(v) => v,

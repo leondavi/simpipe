@@ -31,6 +31,35 @@ pub(crate) fn empty_state(ui: &mut egui::Ui, title: &str, msg: &str) -> bool {
 /// A plotted sample field: name, unit, colour and the value of a sample.
 type SampleSeries = (&'static str, &'static str, Color32, fn(&simpipe_core::stats::Sample) -> f64);
 
+/// (cycle, value) of every sample.
+fn sample_points(samples: &[simpipe_core::stats::Sample], f: fn(&simpipe_core::stats::Sample) -> f64) -> Vec<[f64; 2]> {
+    samples.iter().map(|s| [s.cycle as f64, f(s)]).collect()
+}
+
+/// The Dashboard's time series: interval and cumulative IPC, then the
+/// memory and speculation plots (L1D miss rate, branch MPKI, ROB occupancy).
+const DASH_SERIES: [fn(&simpipe_core::stats::Sample) -> f64; 5] = [
+    |s| s.ipc,
+    |s| s.insts as f64 / s.cycle.max(1) as f64,
+    |s| s.l1d_miss_rate * 100.0,
+    |s| s.branch_mpki,
+    |s| s.rob_occupancy,
+];
+
+/// [`DASH_SERIES`] of a snapshot, decimated to about
+/// [`widgets::PLOT_POINTS`] points each (minimum and maximum per bucket),
+/// computed once per snapshot rather than every frame.
+fn dash_series(ui: &egui::Ui, snap: &std::sync::Arc<crate::worker::Snapshot>) -> std::sync::Arc<Vec<Vec<[f64; 2]>>> {
+    let samples = &snap.stats.samples;
+    let key = (samples.len(), samples.last().map(|s| s.cycle));
+    widgets::derived(ui.ctx(), egui::Id::unique("dash_series"), snap, key, |snap| {
+        DASH_SERIES
+            .iter()
+            .map(|&f| widgets::decimate(&sample_points(&snap.stats.samples, f), widgets::PLOT_POINTS))
+            .collect()
+    })
+}
+
 /// Busy fraction of a functional-unit pool of `count` units per core:
 /// `busy` sums every core's busy cycles, so it is divided by every core's
 /// cycles (the run's cycles with one core).
@@ -278,12 +307,8 @@ impl App {
                     ui.set_width(colw - 30.0);
                     let pick = crate::export::plot_header(ui, "IPC over time", "dash_ipc");
                     if st.samples.len() >= 2 {
-                        // Long runs: about PLOT_POINTS points (minimum and maximum per bucket).
-                        let full: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, s.ipc]).collect();
-                        let pts = widgets::decimate(&full, widgets::PLOT_POINTS);
-                        let avg_full: Vec<[f64; 2]> =
-                            st.samples.iter().map(|s| [s.cycle as f64, s.insts as f64 / s.cycle.max(1) as f64]).collect();
-                        let avg = widgets::decimate(&avg_full, widgets::PLOT_POINTS);
+                        let series = dash_series(ui, &snap);
+                        let (pts, avg) = (series[0].clone(), series[1].clone());
                         let top = widgets::plot_top(&pts).max(widgets::plot_top(&avg));
                         let r = time_plot(&format!("ipc_plot{}", me.plot_epoch), 170.0)
                             .include_y(top)
@@ -297,6 +322,8 @@ impl App {
                         me.export.note("dash_ipc", r.response.rect);
                         if let Some(k) = pick {
                             let n = widgets::PLOT_POINTS * 2;
+                            let full: Vec<[f64; 2]> = sample_points(&st.samples, DASH_SERIES[0]);
+                            let avg_full: Vec<[f64; 2]> = sample_points(&st.samples, DASH_SERIES[1]);
                             let chart = crate::svg::Chart::new("IPC over time", "cycles", "IPC")
                                 .with(crate::svg::Series::new("interval", crate::export::rgb(theme::SERIES[2]), widgets::decimate(&full, n)))
                                 .with(crate::svg::Series::new("cumulative", crate::export::rgb(theme::SERIES[0]), widgets::decimate(&avg_full, n)));
@@ -311,10 +338,11 @@ impl App {
                     ui.set_width(colw - 30.0);
                     section(ui, "Memory and speculation over time");
                     if st.samples.len() >= 2 {
+                        let decimated = dash_series(ui, &snap);
                         let series: [SampleSeries; 3] = [
-                            ("L1D miss rate", "%", theme::SERIES[1], |s| s.l1d_miss_rate * 100.0),
-                            ("Branch MPKI", "", theme::SERIES[5], |s| s.branch_mpki),
-                            ("ROB occupancy", " entries", theme::SERIES[4], |s| s.rob_occupancy),
+                            ("L1D miss rate", "%", theme::SERIES[1], DASH_SERIES[2]),
+                            ("Branch MPKI", "", theme::SERIES[5], DASH_SERIES[3]),
+                            ("ROB occupancy", " entries", theme::SERIES[4], DASH_SERIES[4]),
                         ];
                         let last_k = series.len() - 1;
                         for (k, (name, unit, col, f)) in series.into_iter().enumerate() {
@@ -329,8 +357,7 @@ impl App {
                                     pick = crate::export::plot_menu(ui, &id);
                                 });
                             });
-                            let full: Vec<[f64; 2]> = st.samples.iter().map(|s| [s.cycle as f64, f(s)]).collect();
-                            let pts = widgets::decimate(&full, widgets::PLOT_POINTS);
+                            let pts = decimated[2 + k].clone();
                             let pct = unit == "%";
                             let mut plot = time_plot(&format!("sm_{name}{}", me.plot_epoch), if k == last_k { 86.0 } else { 70.0 })
                                 .include_y(widgets::plot_top(&pts))
@@ -345,6 +372,7 @@ impl App {
                             me.export.note(&id, r.response.rect);
                             if let Some(kind) = pick {
                                 let label = if unit.is_empty() { name.to_string() } else { format!("{name} ({})", unit.trim()) };
+                                let full = sample_points(&st.samples, f);
                                 let chart = crate::svg::Chart::new(format!("{name} over time"), "cycles", label)
                                     .with(crate::svg::Series::new(name, crate::export::rgb(col), widgets::decimate(&full, widgets::PLOT_POINTS * 2)));
                                 me.export_plot(kind, &id, chart);
@@ -577,11 +605,16 @@ impl App {
                             p.text(rect.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, format!("{pc:08x}"), FontId::monospace(12.0), theme::TEXT_3);
                             let (mn, ops) = text.split_once(' ').unwrap_or((text.as_str(), ""));
                             p.text(rect.left_center() + vec2(92.0, 0.0), Align2::LEFT_CENTER, mn, FontId::monospace(12.5), theme::TEXT);
-                            p.text(rect.left_center() + vec2(160.0, 0.0), Align2::LEFT_CENTER, ops, FontId::monospace(12.5), theme::TEXT_2);
+                            // The operands end before the counts, in an ellipsis when they are longer.
+                            let mut ops_end = rect.right() - 10.0;
                             if count > 0 {
                                 p.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, fmt_count(stall), FontId::monospace(11.5), if heat > 0.3 { theme::WARN } else { theme::TEXT_2 });
-                                p.text(rect.right_center() - vec2(84.0, 0.0), Align2::RIGHT_CENTER, fmt_count(count), FontId::monospace(11.5), theme::TEXT_2);
+                                let exec = p.text(rect.right_center() - vec2(84.0, 0.0), Align2::RIGHT_CENTER, fmt_count(count), FontId::monospace(11.5), theme::TEXT_2);
+                                ops_end = exec.left() - 10.0;
                             }
+                            let ops_font = FontId::monospace(12.5);
+                            let (ops, _) = crate::app::elide(ui, ops, &ops_font, ops_end - (rect.left() + 160.0));
+                            p.text(rect.left_center() + vec2(160.0, 0.0), Align2::LEFT_CENTER, ops, ops_font, theme::TEXT_2);
                             if resp.clicked() {
                                 new_focus = Some(Some(*pc));
                             }
@@ -777,61 +810,26 @@ impl App {
             ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                section(ui, "Caches");
+                section_help(
+                    ui,
+                    "Caches",
+                    "The private caches of the cores are summed per level: open a level to see each one. \
+                     Miss rates and MPKI of a level are over all of its caches.",
+                );
                 // Twelve columns: on a narrow window the table scrolls sideways.
-                let out =
-                    egui::ScrollArea::horizontal().id_salt("caches_table").auto_shrink([false, true]).show(ui, |ui| {
-                        egui::Grid::new("caches").striped(true).num_columns(12).spacing([18.0, 6.0]).show(ui, |ui| {
-                            for h in [
-                                "Cache",
-                                "Accesses",
-                                "Hits",
-                                "Misses",
-                                "Miss rate",
-                                "MPKI",
-                                "MSHR merges",
-                                "MSHR stall",
-                                "Port stall",
-                                "Writebacks",
-                                "Prefetches",
-                                "Useful",
-                            ] {
-                                ui.label(theme::caption(h));
-                            }
-                            ui.end_row();
-                            for c in &st.caches {
-                                let s = &c.stats;
-                                ui.label(
-                                    RichText::new(c.name.to_uppercase()).family(theme::semibold()).color(theme::TEXT),
-                                );
-                                for v in [s.accesses, s.hits, s.misses] {
-                                    ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
-                                }
-                                let mc = if c.miss_rate > 0.2 {
-                                    theme::ERROR
-                                } else if c.miss_rate > 0.05 {
-                                    theme::WARN
-                                } else {
-                                    theme::SUCCESS
-                                };
-                                ui.label(RichText::new(format!("{:.2}%", c.miss_rate * 100.0)).monospace().color(mc));
-                                ui.label(RichText::new(format!("{:.2}", c.mpki)).monospace().color(theme::TEXT_2));
-                                for v in [
-                                    s.mshr_merges,
-                                    s.mshr_stall_cycles,
-                                    s.port_stall_cycles,
-                                    s.writebacks,
-                                    s.prefetches,
-                                    s.useful_prefetches,
-                                ] {
-                                    ui.label(RichText::new(fmt_count(v)).monospace().color(theme::TEXT_2));
-                                }
-                                ui.end_row();
-                            }
-                        });
-                    });
-                widgets::note_hscroll(ui.ctx(), out.inner_rect);
+                let out = egui::ScrollArea::horizontal()
+                    .id_salt("caches_table")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| caches_table(ui, st));
+                // The table's full height: the area's own rectangle stops at
+                // the bottom of the view when the table runs past it.
+                let r = out.inner_rect;
+                widgets::note_hscroll(ui.ctx(), egui::Rect::from_min_size(r.min, vec2(r.width(), out.content_size.y)));
             });
+            // Screenshot mode with open cache levels shows the table.
+            if shots_scroll_to_caches() {
+                ui.scroll_to_rect(ui.min_rect().with_min_y(ui.min_rect().bottom() - 40.0), Some(egui::Align::Max));
+            }
             ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -866,102 +864,6 @@ impl App {
                     ],
                     None,
                 );
-            });
-        });
-    }
-
-    pub(crate) fn console_tab(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        ui.horizontal_top(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width(w * 0.5 - 8.0);
-                let out = &self.console;
-                ui.horizontal(|ui| {
-                    ui.label(theme::h("Program output"));
-                    if out.skipped > 0 {
-                        ui.label(theme::hint("long output: parts left out")).on_hover_text(format!(
-                            "The Console keeps the most recent {} KiB of output, and the simulator keeps the \
-                             first 8 MiB and the last 8 MiB of a longer one; a [simpipe: ...] line marks where \
-                             output was left out ({} bytes so far).",
-                            crate::worker::CONSOLE_KEEP / 1024,
-                            fmt_sep(out.skipped)
-                        ));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Copy, "Copy output").clicked() {
-                            ui.ctx().copy_text(out.text.clone());
-                        }
-                    });
-                });
-                theme::card_frame().fill(theme::BG).show(ui, |ui| {
-                    if out.text.is_empty() {
-                        ui.set_min_height(ui.available_height());
-                        ui.label(RichText::new("No output yet.").monospace().color(theme::TEXT_3));
-                        return;
-                    }
-                    // Only the visible lines are laid out, however long the output.
-                    let lines: Vec<&str> = out.text.lines().collect();
-                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-                    // Rows touch, and the scroll height counts them that way.
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let out = egui::ScrollArea::both()
-                        .id_salt("stdout")
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, false])
-                        .show_rows(ui, row_h, lines.len(), |ui, range| {
-                            for l in &lines[range] {
-                                ui.add(egui::Label::new(RichText::new(*l).monospace().color(theme::TEXT)).extend());
-                            }
-                        });
-                    widgets::note_hscroll(ui.ctx(), out.inner_rect);
-                });
-            });
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(theme::h("Event log"));
-                    for (i, (n, c)) in
-                        [("Info", theme::ACCENT), ("Warning", theme::WARN), ("Error", theme::ERROR)].iter().enumerate()
-                    {
-                        let on = self.log_filter[i];
-                        if ui
-                            .add(egui::Button::selectable(
-                                on,
-                                RichText::new(*n).size(12.0).color(if on { *c } else { theme::TEXT_3 }),
-                            ))
-                            .clicked()
-                        {
-                            self.log_filter[i] = !on;
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::icon_button(ui, Icon::Close, "Clear the log").clicked() {
-                            self.log.clear();
-                        }
-                    });
-                });
-                let filter = self.log_filter;
-                theme::card_frame().fill(theme::BG).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("log").stick_to_bottom(true).auto_shrink([false, false]).show(
-                        ui,
-                        |ui| {
-                            for (t, m, l) in &self.log {
-                                let (idx, c, tag) = match l {
-                                    Level::Info => (0, theme::ACCENT, "INFO"),
-                                    Level::Warn => (1, theme::WARN, "WARN"),
-                                    Level::Error => (2, theme::ERROR, "ERROR"),
-                                };
-                                if !filter[idx] {
-                                    continue;
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(t).monospace().size(11.5).color(theme::TEXT_3));
-                                    ui.label(RichText::new(tag).family(theme::semibold()).size(11.0).color(c));
-                                    ui.label(RichText::new(m).color(theme::TEXT));
-                                });
-                            }
-                        },
-                    );
-                });
             });
         });
     }
@@ -1337,21 +1239,259 @@ pub(crate) fn hier_layout(names: &[&str], avail: f32) -> HierLayout {
         x_of[i] = x;
         x += card_w + GAP;
     }
+    // Every cache's parent, once (a 64-core machine has some 200 caches).
+    let parents: Vec<Option<usize>> = (0..names.len()).map(parent_of).collect();
     // Outer levels: centre each cache over its children.
     for &lvl in &levels[1..] {
-        let row: Vec<usize> = (0..names.len()).filter(|&i| places[i].0 == lvl).collect();
-        for &i in &row {
-            let kids: Vec<f32> =
-                (0..names.len()).filter(|&j| !x_of[j].is_nan() && parent_of(j) == Some(i)).map(|j| x_of[j]).collect();
-            x_of[i] =
-                if kids.is_empty() { (width - card_w) / 2.0 } else { kids.iter().sum::<f32>() / kids.len() as f32 };
+        let (mut sum, mut count) = (vec![0.0f32; names.len()], vec![0usize; names.len()]);
+        for j in 0..names.len() {
+            if let Some(p) = parents[j].filter(|&p| places[p].0 == lvl && !x_of[j].is_nan()) {
+                sum[p] += x_of[j];
+                count[p] += 1;
+            }
+        }
+        for i in (0..names.len()).filter(|&i| places[i].0 == lvl) {
+            x_of[i] = if count[i] == 0 { (width - card_w) / 2.0 } else { sum[i] / count[i] as f32 };
         }
     }
     let nodes = (0..names.len())
         .filter(|&i| !x_of[i].is_nan())
-        .map(|i| (i, row_of(places[i].0), x_of[i], parent_of(i)))
+        .map(|i| (i, row_of(places[i].0), x_of[i], parents[i]))
         .collect();
     HierLayout { levels, nodes, width, card_w }
+}
+
+/// The caches of one level: every core's private copy (`l1d.0`, `l1d.1`,
+/// ...) or a single cache.
+struct CacheLevel<'a> {
+    name: &'a str,
+    caches: Vec<&'a simpipe_core::stats::NamedCacheStats>,
+    /// The caches' counters summed.
+    sum: simpipe_core::mem::cache::CacheStats,
+}
+
+/// The caches grouped by level, in the order the levels first appear.
+fn cache_levels(st: &simpipe_core::stats::SimStats) -> Vec<CacheLevel<'_>> {
+    let mut out: Vec<CacheLevel> = Vec::new();
+    for c in &st.caches {
+        let name = match c.name.split_once('.') {
+            Some((b, r)) if !r.is_empty() && r.chars().all(|ch| ch.is_ascii_digit()) => b,
+            _ => c.name.as_str(),
+        };
+        let i = match out.iter().position(|l| l.name == name) {
+            Some(i) => i,
+            None => {
+                out.push(CacheLevel { name, caches: Vec::new(), sum: Default::default() });
+                out.len() - 1
+            }
+        };
+        let (l, s) = (&mut out[i], &c.stats);
+        l.caches.push(c);
+        let t = &mut l.sum;
+        for (a, b) in [
+            (&mut t.accesses, s.accesses),
+            (&mut t.hits, s.hits),
+            (&mut t.misses, s.misses),
+            (&mut t.mshr_merges, s.mshr_merges),
+            (&mut t.mshr_stall_cycles, s.mshr_stall_cycles),
+            (&mut t.port_stall_cycles, s.port_stall_cycles),
+            (&mut t.writebacks, s.writebacks),
+            (&mut t.prefetches, s.prefetches),
+            (&mut t.useful_prefetches, s.useful_prefetches),
+        ] {
+            *a += b;
+        }
+    }
+    // Each core's copy in core order (`l1d.2` before `l1d.10`).
+    let index = |c: &&simpipe_core::stats::NamedCacheStats| {
+        c.name.rsplit_once('.').and_then(|(_, n)| n.parse::<u64>().ok()).unwrap_or(0)
+    };
+    for l in &mut out {
+        l.caches.sort_by_key(index);
+    }
+    out
+}
+
+/// Screenshot mode with `SIMPIPE_UI_MEMORY_OPEN`: the Memory tab scrolls
+/// to the caches table.
+fn shots_scroll_to_caches() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SIMPIPE_UI_SHOTS").is_some() && std::env::var_os("SIMPIPE_UI_MEMORY_OPEN").is_some()
+    })
+}
+
+/// Where the caches table keeps whether a level's row is open.
+pub(crate) fn cache_level_open_id(level: &str) -> egui::Id {
+    egui::Id::unique(("cache_level_open", level))
+}
+
+/// One row of the caches table: a level's summary, or one cache.
+enum CacheRow<'a> {
+    /// Level `.0` (index into the levels); `.1`: it has several caches.
+    Level(usize, bool),
+    Cache(&'a simpipe_core::stats::NamedCacheStats),
+}
+
+/// The Memory tab's caches table: one row per level, which opens to a row
+/// per cache when the cores have private copies. Only the rows in view are
+/// laid out (64 cores have some 200 caches).
+fn caches_table(ui: &mut egui::Ui, st: &simpipe_core::stats::SimStats) {
+    const HEADERS: [&str; 12] = [
+        "Cache",
+        "Accesses",
+        "Hits",
+        "Misses",
+        "Miss rate",
+        "MPKI",
+        "MSHR merges",
+        "MSHR stall",
+        "Port stall",
+        "Writebacks",
+        "Prefetches",
+        "Useful",
+    ];
+    let levels = cache_levels(st);
+    let open_id = cache_level_open_id;
+    let mut rows = Vec::new();
+    for (i, l) in levels.iter().enumerate() {
+        let group = l.caches.len() > 1;
+        rows.push(CacheRow::Level(i, group));
+        if group && ui.data(|d| d.get_temp::<bool>(open_id(l.name))).unwrap_or(false) {
+            rows.extend(l.caches.iter().map(|&c| CacheRow::Cache(c)));
+        }
+    }
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let gap = 18.0;
+    let indent = 18.0;
+    let caption_w =
+        |h: &str| widgets::text_width(ui, &h.to_uppercase(), FontId::proportional(10.5)) + h.len() as f32 * 0.7;
+    // A count is at most seven characters ("999.99M"), a rate "100.00%".
+    let num_w = widgets::text_width(ui, "00000000", mono);
+    let col_w: Vec<f32> = HEADERS[1..].iter().map(|h| caption_w(h).max(num_w)).collect();
+    let longest = st.caches.iter().map(|c| c.name.as_str()).max_by_key(|n| n.len()).unwrap_or("");
+    let name_w =
+        (widgets::text_width(ui, &longest.to_uppercase(), FontId::new(13.5, theme::semibold())) + indent + 4.0)
+            .max(caption_w(HEADERS[0]))
+            .max(widgets::text_width(ui, "L1D  × 999", FontId::new(13.5, theme::semibold())) + indent);
+    let width = name_w + col_w.iter().map(|w| w + gap).sum::<f32>();
+    let row_h =
+        ui.text_style_height(&egui::TextStyle::Body).max(ui.text_style_height(&egui::TextStyle::Monospace)) + 6.0;
+    let insts = st.insts;
+    // A level's summary row opens and closes; the values of the others can
+    // be selected and copied.
+    let num = |ui: &mut egui::Ui, w: f32, t: String, c: Color32, sel: bool| {
+        widgets::cell(ui, w, gap, |ui| ui.add(egui::Label::new(RichText::new(t).monospace().color(c)).selectable(sel)));
+    };
+    let values = |ui: &mut egui::Ui,
+                  s: &simpipe_core::mem::cache::CacheStats,
+                  miss_rate: f64,
+                  mpki: f64,
+                  text: Color32,
+                  sel: bool| {
+        for (k, v) in [s.accesses, s.hits, s.misses].into_iter().enumerate() {
+            num(ui, col_w[k], fmt_count(v), text, sel);
+        }
+        let mc = if miss_rate > 0.2 {
+            theme::ERROR
+        } else if miss_rate > 0.05 {
+            theme::WARN
+        } else {
+            theme::SUCCESS
+        };
+        num(ui, col_w[3], format!("{:.2}%", miss_rate * 100.0), mc, sel);
+        num(ui, col_w[4], format!("{mpki:.2}"), text, sel);
+        for (k, v) in
+            [s.mshr_merges, s.mshr_stall_cycles, s.port_stall_cycles, s.writebacks, s.prefetches, s.useful_prefetches]
+                .into_iter()
+                .enumerate()
+        {
+            num(ui, col_w[5 + k], fmt_count(v), text, sel);
+        }
+    };
+    let mut toggle = None;
+    widgets::visible_rows(ui, width, rows.len() + 1, row_h, true, |ui, k| {
+        if k == 0 {
+            widgets::cell(ui, name_w, gap, |ui| ui.label(theme::caption(HEADERS[0])));
+            for (h, w) in HEADERS[1..].iter().zip(&col_w) {
+                widgets::cell(ui, *w, gap, |ui| ui.label(theme::caption(h)));
+            }
+            return;
+        }
+        match rows[k - 1] {
+            CacheRow::Level(i, group) => {
+                let l = &levels[i];
+                let row = ui.max_rect();
+                let name = l.name.to_uppercase();
+                if group {
+                    let open = ui.data(|d| d.get_temp::<bool>(open_id(l.name))).unwrap_or(false);
+                    let resp = ui.interact(row, open_id(l.name).with("row"), Sense::click());
+                    let what = format!("{name}, {} caches", l.caches.len());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, open, &what));
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open {
+                        "Hide the caches of this level"
+                    } else {
+                        "Show each cache of this level"
+                    });
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            row.expand2(vec2(2.0, 0.0)),
+                            4.0,
+                            theme::mix(theme::CARD, theme::HOVER, 0.5),
+                        );
+                    }
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(row, 4.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+                    }
+                    if resp.clicked() {
+                        toggle = Some((open_id(l.name), !open));
+                    }
+                    // The disclosure chevron: right when closed, down when open.
+                    let t = ui.ctx().animate_bool_responsive(open_id(l.name).with("chev"), open);
+                    let c = pos2(row.left() + 6.0, row.center().y);
+                    let a = egui::emath::Rot2::from_angle(t * std::f32::consts::FRAC_PI_2);
+                    let sz = 3.5;
+                    let pts = [vec2(-sz * 0.5, -sz), vec2(sz * 0.5, 0.0), vec2(-sz * 0.5, sz)].map(|v| c + a * v);
+                    let col = if resp.hovered() { theme::TEXT_2 } else { theme::TEXT_3 };
+                    ui.painter().line(pts.to_vec(), Stroke::new(1.6, col));
+                }
+                widgets::cell(ui, name_w, gap, |ui| {
+                    ui.add_space(indent);
+                    ui.add(
+                        egui::Label::new(RichText::new(&name).family(theme::semibold()).color(theme::TEXT))
+                            .selectable(!group),
+                    );
+                    if group {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(RichText::new(format!("× {}", l.caches.len())).color(theme::TEXT_3))
+                                .selectable(false),
+                        );
+                    }
+                });
+                let (mr, mpki) = if group {
+                    let s = &l.sum;
+                    (
+                        if s.accesses > 0 { s.misses as f64 / s.accesses as f64 } else { 0.0 },
+                        if insts > 0 { s.misses as f64 * 1000.0 / insts as f64 } else { 0.0 },
+                    )
+                } else {
+                    (l.caches[0].miss_rate, l.caches[0].mpki)
+                };
+                values(ui, &l.sum, mr, mpki, theme::TEXT_2, !group);
+            }
+            CacheRow::Cache(c) => {
+                widgets::cell(ui, name_w, gap, |ui| {
+                    ui.add_space(indent + 12.0);
+                    ui.label(RichText::new(c.name.to_uppercase()).color(theme::TEXT_2));
+                });
+                values(ui, &c.stats, c.miss_rate, c.mpki, theme::TEXT_3, true);
+            }
+        }
+    });
+    if let Some((id, open)) = toggle {
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
 }
 
 /// Memory hierarchy as level cards connected by labelled arrows.
@@ -1676,6 +1816,36 @@ mod hierarchy_tests {
 mod tests {
     use super::*;
     use simpipe_core::stats::{CoreStats, SimStats};
+
+    /// The caches table sums the private caches of each level and keeps
+    /// single caches (and names that only look numbered) as they are.
+    #[test]
+    fn caches_group_by_level() {
+        let cache = |name: &str, acc: u64, miss: u64| {
+            let mut c = simpipe_core::stats::NamedCacheStats { name: name.into(), ..Default::default() };
+            c.stats.accesses = acc;
+            c.stats.misses = miss;
+            c.stats.writebacks = 1;
+            c
+        };
+        let st = SimStats {
+            caches: vec![
+                cache("l1d.10", 100, 10),
+                cache("l1i.0", 50, 1),
+                cache("l1d.2", 300, 30),
+                cache("l3", 40, 20),
+                cache("l2.s0", 5, 1),
+            ],
+            ..Default::default()
+        };
+        let levels = cache_levels(&st);
+        let names: Vec<(&str, usize)> = levels.iter().map(|l| (l.name, l.caches.len())).collect();
+        assert_eq!(names, [("l1d", 2), ("l1i", 1), ("l3", 1), ("l2.s0", 1)]);
+        assert_eq!((levels[0].sum.accesses, levels[0].sum.misses, levels[0].sum.writebacks), (400, 40, 2));
+        assert_eq!(levels[2].sum.accesses, 40);
+        let order: Vec<&str> = levels[0].caches.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(order, ["l1d.2", "l1d.10"], "in core order");
+    }
 
     /// A pool busy every cycle of every core is 100% busy, however many cores.
     #[test]

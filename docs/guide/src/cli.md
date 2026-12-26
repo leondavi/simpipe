@@ -1,12 +1,12 @@
 ---
 title: CLI reference
-description: Every simpipe subcommand and option - run, sweep, exec, checkpoint, simpoint, trace, legacy, asm, disasm, gpu, opencl, presets and config - with examples.
-lede: The `simpipe` command runs CPU simulations, parameter sweeps, checkpoints, simpipe v1 experiments and GPU kernel launches from your terminal or your scripts. This page lists every subcommand and option with a working example. `simpipe <command> --help` prints the same options in the terminal.
+description: Every simpipe subcommand and option, with examples: run, sweep, exec, checkpoint, simpoint, trace, legacy, asm, disasm, gpu, opencl, presets and config.
+lede: The `simpipe` command runs CPU simulations, parameter sweeps, checkpoints, simpipe v1 experiments and GPU kernel launches from your terminal or your scripts. This page lists every subcommand and option, each with a working example. In the terminal, `simpipe <command> --help` prints the same options.
 ---
 
 ## Overview
 
-Most of the time you will use `simpipe run` to simulate one program and `simpipe sweep` to compare configurations. The other commands help around them: `exec` checks that a binary runs, `checkpoint` and `simpoint` shorten long programs, `gpu` and `opencl` work with kernels, and `config` and `presets` show you the machine.
+Most of the time you will use `simpipe run` to simulate one program and `simpipe sweep` to compare configurations. The other commands support them: `exec` checks that a binary runs, `checkpoint` and `simpoint` shorten long programs, `gpu` and `opencl` work with kernels, and `config` and `presets` show you the machine.
 
 ```text
 simpipe — fast, flexible CPU/GPU micro-architecture simulator
@@ -38,11 +38,11 @@ Options:
   -V, --version  Print version
 ```
 
-`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.7` for the release, `simpipe 0.1.7 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
+`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.8` for the release, `simpipe 0.1.8 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
 
 **Output files.** Every option that names an output file (`--json`, `--kanata`, `--csv`, `opencl -o`) also accepts `-`, meaning standard output. The result then has standard output to itself: program output, `--quiet` summaries and GPU summaries move to standard error, so `simpipe run prog --json - | jq .ipc` works. At most one output can be `-`.
 
-**Exit codes.** When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0. Output piped into a command that stops reading early (`| head`) is simply cut short, for every command.
+**Exit codes.** When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise, `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0. Output piped into a command that stops reading early (`| head`) is simply cut short, for every command. Any other failure to write standard output (a full disk, a file size limit) leaves the output incomplete: simpipe says `simpipe: error writing standard output: ...` once, finishes the run (its files are still written) and exits with code 2.
 
 ## Configuration options
 
@@ -73,7 +73,7 @@ Options:
 -s ooo.fus.1.count=2                      # list element by index
 ```
 
-A misspelled key never passes silently. simpipe rejects it with the list of valid keys at that level:
+A misspelled key never passes silently: simpipe rejects it and lists the valid keys at that level:
 
 ```output
 simpipe: config error: unknown config key `rob` in `ooo.rob` (valid: commit_width, decode_redirect_penalty, fetch_block_bytes, fetch_buffer, fetch_width, fp_phys_regs, frontend_latency, fus, int_phys_regs, iq_size, issue_width, lq_size, macro_fusion, max_taken_per_cycle, mem_dep, mispredict_penalty, rename_width, rob_size, smt, sq_size, store_buffer, store_drain_width, store_forward_latency, threads, vec_phys_regs, wrong_path)
@@ -105,7 +105,7 @@ simpipe run [OPTIONS] --restore <CHECKPOINT>
 | `-q, --quiet` | Print one summary line instead of the report (program output is hidden unless `--echo` is given) |
 | `--energy` | Print the energy and power estimate with its per-structure breakdown (see [Energy and power](energy.html)) |
 | `--cores-report` | Report every core and thread: the multicore section of a multithreaded run in full (by default, runs with more than eight cores or threads show the busiest eight and a summary, and sum the private caches per level; see [Multithreaded programs](multicore.html#running-a-multithreaded-program)), then the state of each core and thread at the end: per core its instructions, IPC, branch MPKI, L1D miss rate, energy and stall; per thread of a multithreaded process its state, last core, instructions and PC (the data of the GUI's [Cores tab](gui.html#cores-and-threads)). With `-q`, only these follow the summary line. Not with `--sample`. `--threads-report` is another name for it |
-| `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` (not with `--kanata` or `--profile`) |
+| `--sample UNIT:INTERVAL` | SMARTS statistical sampling, for example `10000:1000000` (not with `--kanata` or `--profile`). `--max-insts` still bounds each thread's instructions, detailed and warmed |
 | `--stdin FILE` | Bytes the program reads from standard input (default: none, reads return end of file) |
 | `--env KEY=VALUE` | Add or replace a guest environment entry. Repeatable. The default environment is `PATH=/usr/bin:/bin HOME=/ LANG=C` on every host |
 | `--file GUEST=HOST` | Let the program open the host file `HOST` at the path `GUEST`. Repeatable. The contents are read once, before the run; the program may change them in memory, never on the host (see [guest files](running-programs.html#guest-files)) |
@@ -164,6 +164,8 @@ The [per-instruction profile](results.html#per-instruction-profile) section expl
 
 ### Pipeline logs for Konata
 
+To see the pipeline micro-op by micro-op, record a log with `--kanata`:
+
 ```shell
 simpipe run examples/riscv/dep_chain.s --kanata dep.kanata --pipeview 2000 -q
 ```
@@ -177,10 +179,16 @@ Open the file in [Konata](https://github.com/shioyadan/Konata), an open-source p
 
 ### Statistical sampling
 
-For long programs, simulating every instruction in detail takes a while. `--sample UNIT:INTERVAL` measures `UNIT` instructions in detail out of every `INTERVAL`, warming caches and predictors functionally in between, and reports CPI with a 95% confidence interval. Each unit is preceded by a detailed, unmeasured warm-up that refills the pipeline and the speculative state that functional warming does not cover, set with `-s sim.sampling.detail_warmup_insts=N` (default 5000).
+For long programs, simulating every instruction in detail takes a while. `--sample UNIT:INTERVAL` measures `UNIT` instructions in detail out of every `INTERVAL`, warming caches and predictors functionally in between, and reports CPI with a 95% confidence interval.
+
+Each unit is preceded by a detailed, unmeasured warm-up that refills the pipeline and the speculative state that functional warming does not cover, set with `-s sim.sampling.detail_warmup_insts=N` (default 5000).
 
 :::note Detailed warm-up and bias
-The confidence interval covers the variation between units, not systematic bias. Without detailed warm-up, every unit starts with an empty pipeline and the estimate is biased low: on CoreMark and five Embench programs, IPC came out 1-2% low on the in-order presets and 5% low on `ooo-medium` with `detail_warmup_insts=0`, while the reported interval looked tight. With the default 5000 the mean error is about 0.5%. simpipe prints a warning when the detailed warm-up is below 2000 instructions.
+The confidence interval covers the variation between units, not systematic bias. Without detailed warm-up, every unit starts with an empty pipeline and the estimate is biased low. On CoreMark and five Embench programs, IPC came out 1-2% low on the in-order presets and 5% low on `ooo-medium` with `detail_warmup_insts=0`, while the reported interval looked tight.
+
+With the default 5000 the bias is smaller but not gone. With `--sample 5000:50000` on `ooo-medium`, CoreMark came out 4.7% high, viterbi 2.0% and picojpeg 1.5% low and crc32 0.2% high (mean 2.1%), all but crc32 inside the reported interval (its units vary so little that the interval, plus or minus 0.03%, is narrower than the bias). Longer runs with more units do better: 0.08% on the kernel suite below.
+
+simpipe prints a warning when the detailed warm-up is below 2000 instructions.
 :::
 
 ```shell
@@ -189,11 +197,11 @@ simpipe run examples/riscv/build/kernels --sample 10000:200000
 
 ```output title="report (stderr)"
 sampled simulation: 177 units of 10000 insts (after 5000 detailed warm-up insts) every 200000 insts
-  estimated IPC 1.2903 (CPI 0.7750 ± 0.1211 at 95%, ±15.62%)
-  estimated cycles 27337879 for 35273087 instructions (1758488 measured), host 1.37s
+  estimated IPC 1.2900 (CPI 0.7752 ± 0.1210 at 95%, ±15.61%)
+  estimated cycles 27343271 for 35273135 instructions (1759258 measured), host 1.38s
 ```
 
-On the bundled kernel suite (35 million instructions), sampling estimates an IPC of 1.2903 against 1.2905 for the full detailed run, in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
+On the kernel suite (35 million instructions), sampling estimates an IPC of 1.2900 against 1.2911 for the full detailed run (0.08% low; the test allows 0.2%), in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
 
 ## simpipe sweep
 
@@ -228,7 +236,11 @@ ooo.rob_size,mem.l1d.mshrs,cycles,insts,ipc,branch_mpki,l1d_miss_rate,l2_miss_ra
 256,16,492745,180026,0.36535,0.083,0.99940,0.99465,4932,
 ```
 
-The columns are the swept parameters followed by cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates, host speed in KIPS and an error message (empty when the run succeeded). Every parameter name and value is checked before anything runs (an unknown key, an empty value or a value of the wrong type stops the sweep with exit code 2); a combination that turns out invalid, or a run that fails, gets its error in its row, and once every row is written `sweep` exits with code 2 and says how many runs failed. Instructions and miss rates are computed over all cores. With a single L1D MSHR every miss is serialized; 16 MSHRs let the core overlap misses and run 5.4 times faster with a 64-entry ROB and 7.8 times faster with a 256-entry ROB.
+The columns are the swept parameters followed by cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates, host speed in KIPS and an error message (empty when the run succeeded).
+
+Every parameter name and value is checked before anything runs (an unknown key, an empty value or a value of the wrong type stops the sweep with exit code 2); a combination that turns out invalid, or a run that fails, gets its error in its row. Once every row is written, `sweep` exits with code 2 and says how many runs failed. Instructions and miss rates are computed over all cores.
+
+In this example, the MSHRs (miss status holding registers) set how many misses the L1D can have in flight. With a single L1D MSHR every miss is serialized; 16 MSHRs let the core overlap misses and run 5.4 times faster with a 64-entry ROB and 7.8 times faster with a 256-entry ROB.
 
 With more than one program, every program runs at every point and the CSV starts with a `program` column (the path as given):
 
@@ -244,7 +256,7 @@ examples/riscv/branchy.s,gshare,84394,90510,1.07247,30.649,0.00000,1.00000,11802
 examples/riscv/branchy.s,tage,82101,90510,1.10242,28.041,0.00000,1.00000,10685,
 ```
 
-With `--json`, every run keeps its complete statistics (the same document `run --json` writes), ready for pandas or the [A/B comparison in the GUI](gui.html):
+With `--json`, every run keeps its complete statistics (the same document `run --json` writes) under `stats`, next to `program`, `params` and `schema_version`, ready for pandas or the [A/B comparison in the GUI](gui.html). Python's `simpipe.sweep()` returns flat rows instead (see [sweep rows](results.html#sweep-rows)):
 
 ```shell
 simpipe sweep examples/riscv/mlp.s --param ooo.rob_size=64,256 --json - | jq '.[] | [.params."ooo.rob_size", .stats.ipc]'
@@ -258,7 +270,7 @@ simpipe sweep prog --param 'mem.l1d.prefetcher={"kind":"none"},{"kind":"stride",
 
 ## simpipe exec
 
-Run a program functionally, with no timing model, and report the host speed. It is the quickest way to check that a binary runs at all and to measure its instruction count, and it writes the basic-block vectors SimPoint needs.
+Run a program functionally, with no timing model, and report the host speed. It's the quickest way to check that a binary runs at all and to measure its instruction count, and it writes the basic-block vectors SimPoint needs.
 
 ```text
 simpipe exec [--max-insts N] [--multithreaded] [--bbv FILE --bbv-interval N] [--stdin FILE] [--env KEY=VALUE] [--file GUEST=HOST] [--mount GUEST=HOST] [--out-dir DIR] <PROGRAM> [-- <ARGS>...]
@@ -473,8 +485,8 @@ simpipe gpu [OPTIONS] --plan <FILE>
 | `-s, --set KEY=VALUE` | | Override a GPU parameter, for example `-s scheduler=lrr` or `-s l1.size_kb=64` |
 | `--grid X[,Y[,Z]]` | `1` | Grid size in WGs; `4,4` and `4x4` both work |
 | `--block X[,Y[,Z]]`, `--wg` | `32` | WG size in threads |
-| `--buffer TYPE:COUNT:INIT` | | Allocate a buffer and pass its address. `TYPE` is `f32`, `u32` or `i32`; `INIT` is `zero`, `ones`, `iota`, `rand` or a number. Repeatable |
-| `--scalar VALUE` | | A scalar parameter: a `u32`, or an `f32` if it contains a decimal point. Repeatable |
+| `--buffer TYPE:COUNT:INIT` | | Allocate a buffer and pass its address. `TYPE` is `f32`, `u32` or `i32`; `INIT` is `zero`, `ones`, `iota`, `rand` or a number (an integer, negative or `0x` hex, for `u32` and `i32`). `rand` draws from one xorshift32 stream that starts at `0x12345678` and goes on from buffer to buffer in order (`f32` values in [0, 1), integers in 0..999); the app's GPU launches draw the same values, so a launch gives the same inputs in both. Repeatable |
+| `--scalar VALUE` | | A scalar parameter: an integer (`42`, `-1`, `0x10`), or an `f32` when it has a decimal point, an exponent or an `f` suffix (`2.5`, `1e-3`, `2.0f`), as in the app. Repeatable |
 | `--show N` | 8 | Print the first N elements of each buffer after the launch |
 | `--listing` | | Print the kernel listing with reconvergence points first |
 | `--json FILE` | | Write the launch statistics as JSON (with `--model all`, a list with one entry per execution model); `-` writes to standard output and moves the summary to standard error |
@@ -482,12 +494,12 @@ simpipe gpu [OPTIONS] --plan <FILE>
 | `-m, --model MODEL` | the preset's (`simt`) | Execution model: `simt`, `its` or `mimd`. `all` runs the kernel under each model and prints a side-by-side comparison table |
 | `--copy-timing` | | Also time the host-device copies: upload every buffer over the host link, launch, download every buffer, on one stream |
 | `--cooperative` | | Launch cooperatively: every WG of the grid is resident at once, so the kernel may synchronize the whole grid with `grid.sync`. A grid larger than the device holds at once is rejected |
-| `--plan FILE` | | Run a launch plan instead of one kernel: buffers, kernels and upload, launch, download, record and wait commands on streams (see [streams and launch plans](gpu-simt.html#streams-timed-copies-and-launch-plans)). The plan's `preset` applies unless `-p` is given |
+| `--plan FILE` | | Run a launch plan instead of one kernel: buffers, kernels and upload, launch, download, record and wait commands on streams (see [streams and launch plans](gpu-simt.html#streams-timed-copies-and-launch-plans)). The plan's `preset` applies unless `-p` is given. A bundled plan can be named from any folder (`--plan gpu/plans/tp-md.toml`, `--plan overlap.toml`), as kernels can (`simpipe gpu gpu/saxpy.simt`) |
 | `--energy` | | Print the launch's energy and power estimate with its breakdown. Not with `--model all` |
 | `--profile [N]` | 20 | Print the kernel profile: operations by precision, bytes per memory level, the roofline, and the N instructions that took the most issue slots (0 = all). Not with `--model all` |
 
-:::warning Parameter order
-Kernel parameters are numbered in this order: **all buffers first** (in the order given), **then all scalars**. Write kernels whose parameter list matches, or use the [Python API](python.html#gpu-device-kernel-and-buffer) to pass arguments in any order.
+:::note Parameter order
+`--buffer` and `--scalar` values bind by kind: the buffers go to the kernel's buffer (pointer) parameters and the scalars to its other parameters, each in the order given, whatever order the kernel declares them in. A SIMT kernel without a `.params` list of kinds takes its buffers first, then its scalars. The [Python API](python.html#gpu-device-kernel-and-buffer) passes arguments in the kernel's own order.
 :::
 
 ```shell
@@ -604,7 +616,7 @@ simpipe arch figure [NAME | -c FILE | -p PRESET | --gpu-preset P] [-s KEY=VALUE]
 
 | Command | Does |
 |---|---|
-| `list` | Every preset, library architecture and user architecture, with its kind and description. A user architecture with the name of a library one replaces it, and the list says so; a file that does not load is listed with its error |
+| `list` | Every library architecture and user architecture, with its kind, source and description (`simpipe presets` lists the presets). A user architecture with the name of a library one replaces it, and the list says so; a file that does not load is listed with its error |
 | `show` | An architecture's metadata, the Python modules and folders it would import (if any), a summary, and its TOML |
 | `install` | Copy a file into your architectures folder (`--name` renames it, `--force` replaces an existing one). If its Python components live in a local folder, the folder is copied too (at most 10 MB and 200 files). The command lists the Python code the architecture will run and asks first; `--yes` skips the question |
 | `path` | Print the architectures folder (more folders can be added with `SIMPIPE_ARCH_PATH`) |

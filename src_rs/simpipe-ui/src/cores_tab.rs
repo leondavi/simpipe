@@ -495,7 +495,7 @@ fn full_card(ui: &egui::Ui, p: &egui::Painter, r: Rect, c: &CoreSnapshot, whole:
     // IPC ring.
     let ipc = shown_ipc(c, whole);
     let frac = (ipc / c.width.max(1) as f64) as f32;
-    let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("ring", c.core)), frac, ANIM);
+    let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("ring", c.core)), frac, theme::motion(ANIM));
     let gc = pos2(x0 + 30.0, r.top() + 76.0);
     cw::ring_gauge(p, gc, 28.0, anim, &format!("{ipc:.2}"), "IPC");
     // Hardware threads: chip + PC line.
@@ -559,7 +559,8 @@ fn full_card(ui: &egui::Ui, p: &egui::Painter, r: Rect, c: &CoreSnapshot, whole:
             (*used, avg[i])
         };
         let target = if *cap > 0 { u as f32 / *cap as f32 } else { 0.0 };
-        let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("bar", c.core, i)), target, ANIM);
+        let anim =
+            ui.ctx().animate_value_with_time(ui.scope_id().with(("bar", c.core, i)), target, theme::motion(ANIM));
         let rr = Rect::from_min_max(pos2(x0, by + i as f32 * 16.0), pos2(x1, by + i as f32 * 16.0 + 14.0));
         cw::sparkbar(p, rr, cap_txt, u, *cap, anim, BAR_COLORS[i], a, 62.0);
     }
@@ -596,7 +597,7 @@ fn compact_card(ui: &egui::Ui, p: &egui::Painter, r: Rect, c: &CoreSnapshot, who
     let iw = cw::text_w(p, &format!("{ipc:.2}"), &FontId::monospace(12.0));
     p.text(pos2(x1 - iw - 5.0, ty), Align2::RIGHT_CENTER, "IPC", FontId::new(9.5, theme::semibold()), theme::TEXT_3);
     let frac = (ipc / c.width.max(1) as f64) as f32;
-    let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("cbar", c.core)), frac, ANIM);
+    let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("cbar", c.core)), frac, theme::motion(ANIM));
     cw::bar_gauge(p, Rect::from_min_max(pos2(x0, ty + 11.0), pos2(x1, ty + 15.0)), anim);
     // Thread dots and the first running context's PC.
     let ly = ty + 30.0;
@@ -651,7 +652,7 @@ fn compact_card(ui: &egui::Ui, p: &egui::Painter, r: Rect, c: &CoreSnapshot, who
         );
         p.rect_filled(rr, CornerRadius::same(2), theme::BG);
         let f = if *cap > 0 { (*used as f32 / *cap as f32).clamp(0.0, 1.0) } else { 0.0 };
-        let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("cocc", c.core, i)), f, ANIM);
+        let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("cocc", c.core, i)), f, theme::motion(ANIM));
         if anim > 0.002 {
             p.rect_filled(
                 Rect::from_min_size(rr.min, vec2((bw * anim).max(2.0), 5.0)),
@@ -906,15 +907,9 @@ fn contexts_card(
             let stw = cw::text_w(&p, st, &FontId::new(11.5, theme::semibold()));
             p.text(pos2(sx, chip.center().y), Align2::LEFT_CENTER, st, FontId::new(11.5, theme::semibold()), col);
             sx += stw + 10.0;
-            let sub = if cs.cores.len() > 1 || c.contexts.len() > 1 {
-                format!("context {} · hardware thread {}", h.context, h.hw_thread)
-            } else {
-                String::new()
-            };
-            p.text(pos2(sx, chip.center().y), Align2::LEFT_CENTER, sub, FontId::proportional(11.5), theme::TEXT_3);
             // Right: instructions and IPC.
             let right = r.right() - 8.0;
-            p.text(
+            let count = p.text(
                 pos2(right, chip.center().y),
                 Align2::RIGHT_CENTER,
                 if c.contexts.len() == 1 {
@@ -925,6 +920,16 @@ fn contexts_card(
                 FontId::monospace(11.5),
                 theme::TEXT_2,
             );
+            // Left: where the thread runs, shortened to the room before the count.
+            if cs.cores.len() > 1 || c.contexts.len() > 1 {
+                let sub = format!("context {} · hardware thread {}", h.context, h.hw_thread);
+                let font = FontId::proportional(11.5);
+                let room = count.left() - 12.0 - sx;
+                if room > 24.0 {
+                    let (sub, _) = crate::app::elide(ui, &sub, &font, room);
+                    p.text(pos2(sx, chip.center().y), Align2::LEFT_CENTER, sub, font, theme::TEXT_3);
+                }
+            }
             // Second line: the PC, its function, and why it waits.
             let y2 = r.top() + 38.0;
             let x2 = r.left() + 8.0;
@@ -959,7 +964,11 @@ fn contexts_card(
                     let br =
                         Rect::from_min_size(pos2(r.left() + 8.0 + j as f32 * (bw + 14.0), y3 - 7.0), vec2(bw, 14.0));
                     let f = if *cap > 0 { (*used as f32 / *cap as f32).clamp(0.0, 1.0) } else { 0.0 };
-                    let anim = ui.ctx().animate_value_with_time(ui.scope_id().with(("smtocc", c.core, i, j)), f, ANIM);
+                    let anim = ui.ctx().animate_value_with_time(
+                        ui.scope_id().with(("smtocc", c.core, i, j)),
+                        f,
+                        theme::motion(ANIM),
+                    );
                     cw::sparkbar(&p, br, name, *used, *cap, anim, BAR_COLORS[j], None, 34.0);
                 }
             }

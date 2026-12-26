@@ -299,6 +299,34 @@ fn a_closed_output_pipe_is_not_an_error() {
     assert!(std::fs::read_to_string(&json).unwrap().contains("\"stop_reason\": \"program exited\""));
 }
 
+/// A write to standard output that fails for another reason than a closed
+/// pipe (here a file size limit: `EFBIG`; on Linux also `/dev/full`:
+/// `ENOSPC`) leaves the output incomplete: exit status 2 with a message,
+/// not a silent success. Uses `sh` for `ulimit`, so Unix hosts only.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_to_standard_output_is_an_error() {
+    let dir = scratch("efbig");
+    let prog = write(&dir, "many.s", &many_lines(3000));
+    let out_file = dir.join("out.json");
+    let bin = env!("CARGO_BIN_EXE_simpipe");
+    let mut cases = vec![format!(
+        "ulimit -f 4; trap '' XFSZ; exec '{bin}' run '{prog}' -p ooo-small -q --json - > '{}'",
+        out_file.display()
+    )];
+    if Path::new("/dev/full").exists() {
+        cases.push(format!("exec '{bin}' run '{prog}' -p ooo-small -q --json - > /dev/full"));
+    }
+    for sh in cases {
+        let out = Command::new("sh").arg("-c").arg(&sh).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{sh}: {err}");
+        assert!(err.contains("simpipe: error writing standard output"), "{sh}: {err}");
+        assert_eq!(err.matches("error writing").count(), 1, "reported once: {err}");
+        assert!(!err.contains("panicked"), "{err}");
+    }
+}
+
 /// Uses `sh` for the pipe, so it runs on Unix hosts only.
 #[cfg(unix)]
 #[test]
@@ -605,7 +633,7 @@ fn gpu_buffers_and_scalars_bind_by_parameter_kind() {
     let k = write(
         &d,
         "scalar_first.simt",
-        ".kernel scalar_first\n.params scalar, buffer\nld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r1], r0\n",
+        ".kernel scalar_first\n.params scalar, buffer\nld.arg r0, [0]\nld.arg r1, [1]\nst.global.u32 [r1], r0\n",
     );
     let out = simpipe(&["gpu", &k, "--grid", "1", "--block", "1", "--buffer", "u32:1:zero", "--scalar", "42"]);
     let text = String::from_utf8_lossy(&out.stdout);
@@ -692,4 +720,159 @@ fn mounts_with_symbolic_link_loops_are_refused() {
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains("a symbolic link loop"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Peak host memory of `simpipe args...` in bytes, from `/usr/bin/time`
+/// (macOS `-l`, GNU `-v`); None where it cannot be measured.
+#[cfg(unix)]
+fn peak_rss(args: &[&str]) -> Option<u64> {
+    let flag = if cfg!(target_os = "macos") { "-l" } else { "-v" };
+    let out = Command::new("/usr/bin/time").arg(flag).arg(env!("CARGO_BIN_EXE_simpipe")).args(args).output().ok()?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let line = err.lines().find(|l| l.to_lowercase().contains("maximum resident set size"))?;
+    let num: u64 = line.split_whitespace().find_map(|w| w.trim_end_matches(':').parse().ok())?;
+    Some(if cfg!(target_os = "macos") { num } else { num * 1024 })
+}
+
+/// `--buffer` values go to the device a chunk at a time: a large buffer
+/// costs its device memory, not also a host copy of its values.
+#[cfg(unix)]
+#[test]
+fn gpu_buffers_do_not_hold_a_host_copy_of_their_values() {
+    let k = repo("examples/gpu/vector_add.simt");
+    let n: u64 = 4 << 20;
+    let big = format!("f32:{n}:rand");
+    let run = |b: &str| {
+        peak_rss(&[
+            "gpu",
+            &k,
+            "--grid",
+            "1",
+            "--block",
+            "32",
+            "--buffer",
+            b,
+            "--buffer",
+            "f32:32:ones",
+            "--buffer",
+            "f32:32:zero",
+            "--scalar",
+            "32",
+        ])
+    };
+    let (Some(small), Some(large)) = (run("f32:32:rand"), run(&big)) else {
+        return eprintln!("skipped: no /usr/bin/time with a peak RSS report");
+    };
+    // The device holds the 16 MiB; a whole host copy would add 16 MiB more.
+    let grew = large.saturating_sub(small);
+    assert!(grew < 4 * n * 3 / 2, "peak RSS grew by {grew} bytes for a {} MiB buffer", (4 * n) >> 20);
+}
+
+/// Copy the tree at `from` into `to` (GPU examples only: kernels, plans).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let p = e.unwrap().path();
+        let dest = to.join(p.file_name().unwrap());
+        if p.is_dir() {
+            copy_tree(&p, &dest);
+        } else {
+            std::fs::copy(&p, &dest).unwrap();
+        }
+    }
+}
+
+/// GPU kernels and launch plans resolve from the installed examples by
+/// short name, as programs do (`simpipe run coremark`), from any folder:
+/// `gpu/plans/tp-md.toml`, `examples/gpu/...`, `overlap.toml`, and the
+/// kernels a plan names.
+#[test]
+fn gpu_kernels_and_plans_resolve_from_the_installed_examples() {
+    // An installed copy elsewhere: only examples/bin (the marker) and
+    // examples/gpu.
+    let dir = scratch("gpu-resolve");
+    let inst = dir.join("installed");
+    std::fs::create_dir_all(inst.join("examples/bin")).unwrap();
+    copy_tree(Path::new(&repo("examples/gpu")), &inst.join("examples/gpu"));
+    let away = dir.join("elsewhere");
+    std::fs::create_dir_all(&away).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_simpipe"))
+            .args(args)
+            .current_dir(&away)
+            .env("SIMPIPE_EXAMPLES", &inst)
+            .output()
+            .expect("run simpipe")
+    };
+    for plan in ["gpu/plans/tp-md.toml", "examples/gpu/plans/overlap.toml", "serial.toml", "plans/tp-spmv.toml"] {
+        let out = run(&["gpu", "--plan", plan, "--show", "2"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{plan}: {err}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("plan:") && text.contains("cycles"), "{plan}: {text}");
+    }
+    for kernel in ["gpu/vector_add.simt", "examples/gpu/saxpy.simt", "vector_add.simt"] {
+        let out = run(&[
+            "gpu",
+            kernel,
+            "--grid",
+            "4",
+            "--block",
+            "64",
+            "--buffer",
+            "f32:256:iota",
+            "--buffer",
+            "f32:256:ones",
+            "--buffer",
+            "f32:256:zero",
+            "--scalar",
+            "256",
+        ]);
+        if kernel.contains("saxpy") {
+            // saxpy takes x, y, n, a: three buffers are one too many.
+            assert!(!out.status.success());
+            continue;
+        }
+        assert!(out.status.success(), "{kernel}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A kernel whose inputs only its launch plan holds, launched without the
+/// plan, fails with the parameters it takes and the plan to run.
+#[test]
+fn kernels_of_plans_hint_at_their_plan() {
+    let out = simpipe(&["gpu", &repo("examples/gpu/thirdparty/parboil/spmv.simt")]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("takes 7 buffers and 1 scalar"), "{err}");
+    assert!(err.contains("hint:") && err.contains("simpipe gpu --plan gpu/plans/tp-spmv.toml"), "{err}");
+    // The plan itself runs.
+    let out = simpipe(&["gpu", "--plan", "gpu/plans/tp-spmv.toml", "--show", "0"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A warm-up or fast-forward that runs the program to its exit is a warning
+/// on stderr and in the JSON's `meta.warnings`, not a silent result of zero
+/// instructions.
+#[test]
+fn warm_up_past_the_program_exit_warns() {
+    let dir = scratch("warmup-exit");
+    let prog = repo("examples/riscv/hello.s");
+    for (flag, phase) in [("--warmup", "warm-up"), ("--fast-forward", "fast-forward")] {
+        let json = dir.join(format!("{phase}.json")).to_string_lossy().into_owned();
+        let out = simpipe(&["run", &prog, "-q", "-p", "ooo-small", flag, "1000000", "--json", &json]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(err.contains(&format!("warning: the program exited during the {phase}")), "{err}");
+        assert!(err.contains(&format!("lower {flag}")), "{err}");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert_eq!(v["insts"], 0);
+        assert!(v["meta"]["warnings"][0].as_str().unwrap().contains(phase), "{v}");
+    }
+    // A warm-up shorter than the program warns of nothing.
+    let out = simpipe(&["run", &prog, "-q", "-p", "ooo-small", "--warmup", "2"]);
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning"), "{}", String::from_utf8_lossy(&out.stderr));
 }

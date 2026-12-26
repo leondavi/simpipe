@@ -848,7 +848,7 @@ mod tests {
         assert_eq!(call(&mut m, nr::GPU_UPLOAD, [0, buf, 0x1000, 64, 0, 0]), 0);
         // Kernels: unknown ids, unreadable text.
         assert_eq!(call(&mut m, nr::GPU_KERNEL, [0x9_0000_0000, 0, 0, 0, 0, 0]), EINVAL);
-        let src = b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0";
+        let src = b".kernel k\n ld.arg r0, [0]\n st.global.u32 [r0], r0\n\0";
         m.write_bytes(0x3000, src);
         let k = call(&mut m, nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0]);
         assert_eq!(k, 0);
@@ -906,7 +906,7 @@ mod tests {
     fn dropping_a_device_frees_its_kernels() {
         let (d, mut m) = dev();
         let buf = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
-        m.write_bytes(0x3000, b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0");
+        m.write_bytes(0x3000, b".kernel k\n ld.arg r0, [0]\n st.global.u32 [r0], r0\n\0");
         assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
         assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 1);
         let k = {
@@ -958,7 +958,7 @@ mod tests {
         assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0x1000, 64, 0, 0], &mut strict), 0);
         assert_eq!(d.syscall(nr::GPU_UPLOAD, [0, a, 0x1fe0, 64, 0, 0], &mut strict), EFAULT);
         assert_eq!(d.syscall(nr::GPU_DOWNLOAD, [0, 0x9000, a, 4, 0, 0], &mut strict), EFAULT);
-        m.write_bytes(0x3000, b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0");
+        m.write_bytes(0x3000, b".kernel k\n ld.arg r0, [0]\n st.global.u32 [r0], r0\n\0");
         assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, 0x9000, 0x1000, 1, 0], &mut strict), EFAULT);
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, 0, 0x1000, 0x9000, 1, 0], &mut strict), EFAULT);
@@ -972,7 +972,7 @@ mod tests {
     fn launch_statistics_are_bounded() {
         let (d, mut m) = dev();
         let buf = d.syscall(nr::GPU_ALLOC, [64, 0, 0, 0, 0, 0], &mut m) as u64;
-        let src = b".kernel k\n ld.param r0, [0]\n st.global.u32 [r0], r0\n\0";
+        let src = b".kernel k\n ld.arg r0, [0]\n st.global.u32 [r0], r0\n\0";
         m.write_bytes(0x3000, src);
         assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
         m.write_u32(0x1000, buf as u32);
@@ -1010,7 +1010,7 @@ mod tests {
     fn concurrent(n: usize, streams: u64) -> HeteroStats {
         let (d, mut m) = dev();
         let buf = d.syscall(nr::GPU_ALLOC, [4096, 0, 0, 0, 0, 0], &mut m) as u64;
-        let src = b".kernel k\n ld.param r0, [0]\n mov r1, %tid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n\0";
+        let src = b".kernel k\n ld.arg r0, [0]\n mov r1, %lid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n\0";
         m.write_bytes(0x3000, src);
         assert_eq!(d.syscall(nr::GPU_KERNEL, [0x3000, 0, 0, 0, 0, 0], &mut m), 0);
         m.write_u32(0x1000, buf as u32);
@@ -1127,9 +1127,9 @@ mod tests {
         let p = dims(&mut m, [1, 1, 1, 32, 1, 1]);
         let gs = kernel(&d, &mut m, ".kernel gs\n grid.sync\n");
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, gs, p, 0x1000, 1, 0], &mut m), EINVAL);
-        let big = kernel(&d, &mut m, ".kernel big\n .shared 1000000\n mov r0, 1\n");
+        let big = kernel(&d, &mut m, ".kernel big\n .local 1000000\n mov r0, 1\n");
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, big, p, 0x1000, 1, 0], &mut m), EINVAL);
-        let fill = kernel(&d, &mut m, ".kernel fill\n ld.param r0, [0]\n st.global.u32 [r0], r0\n");
+        let fill = kernel(&d, &mut m, ".kernel fill\n ld.arg r0, [0]\n st.global.u32 [r0], r0\n");
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, fill, p, 0, 1, 0], &mut m), EFAULT);
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [0, fill, p, 0x1000, 1, 0], &mut m), 0);
         drain(&d);
@@ -1150,12 +1150,12 @@ mod tests {
         let oob = kernel(
             &d,
             &mut m,
-            ".kernel oob\n ld.param r0, [0]\n mov r1, 0x7ffffff0\n add r2, r1, r0\n st.global.u32 [r2], r1\n",
+            ".kernel oob\n ld.arg r0, [0]\n mov r1, 0x7ffffff0\n add r2, r1, r0\n st.global.u32 [r2], r1\n",
         );
         let fill = kernel(
             &d,
             &mut m,
-            ".kernel fill\n ld.param r0, [0]\n mov r1, %tid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n",
+            ".kernel fill\n ld.arg r0, [0]\n mov r1, %lid.x\n shl r2, r1, 2\n add r2, r2, r0\n st.global.u32 [r2], r1\n",
         );
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [1, oob, w32, 0x1000, 1, 0], &mut m), 0);
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [2, fill, w32, 0x1000, 1, 0], &mut m), 0);
@@ -1172,7 +1172,7 @@ mod tests {
         let dead = kernel(
             &d,
             &mut m,
-            ".kernel dead\n mov r1, %tid.x\n setp.lt.u32 p0, r1, 32\n @p0 bra F\n bar.sync 0\n exit\nF:\n bar.sync 1\n",
+            ".kernel dead\n mov r1, %lid.x\n cmp.lt.u32 p0, r1, 32\n @p0 bra F\n barrier.wait 0\n exit\nF:\n barrier.wait 1\n",
         );
         let w128 = dims(&mut m, [1, 1, 1, 128, 1, 1]);
         assert_eq!(d.syscall(nr::GPU_LAUNCH, [3, dead, w128, 0x1000, 1, 0], &mut m), 0);

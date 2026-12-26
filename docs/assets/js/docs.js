@@ -1,4 +1,4 @@
-/* simpipe guides: search, sidebar drawer and table-of-contents highlighting.
+/* simpipe guides: search, sidebar drawer, sub-tabs and table-of-contents highlighting.
    Theme toggle, top menu and copy buttons come from site.js.
    Pages stay fully readable without JavaScript. */
 (function () {
@@ -51,9 +51,10 @@
         if (visible[heads[i].id]) { best = heads[i].id; break; }
       }
       if (!best) {
-        // nothing in the band: pick the last heading above the viewport
+        // nothing in the band: pick the last shown heading above the viewport
+        // (headings of hidden tab panels have no layout and are skipped)
         for (var j = heads.length - 1; j >= 0; j--) {
-          if (heads[j].getBoundingClientRect().top < 120) { best = heads[j].id; break; }
+          if (heads[j].offsetParent && heads[j].getBoundingClientRect().top < 120) { best = heads[j].id; break; }
         }
       }
       links.forEach(function (a) { a.classList.remove("is-active"); a.removeAttribute("aria-current"); });
@@ -65,6 +66,191 @@
     }, { rootMargin: "-70px 0px -65% 0px" });
     heads.forEach(function (h) { io.observe(h); });
     window.addEventListener("scroll", function () { if (!Object.keys(visible).some(function (k) { return visible[k]; })) update(); }, { passive: true });
+    document.addEventListener("docs:tabchange", update);
+  }
+
+  /* ---------------------------------------------------------------- sub-tabs */
+  // Pages built with "tabs: true" carry a tab bar of #tab-... links and one
+  // <section class="subtab-panel"> per tab. This turns them into an ARIA tab widget:
+  // the URL follows the open tab, deep links to any anchor open its tab, and
+  // the tables of contents list the open tab's sections.
+  function initTabs() {
+    var root = document.querySelector("[data-subtabs]");
+    if (!root) return;
+    var bar = root.querySelector(".subtabs__bar");
+    var track = root.querySelector(".subtabs__track");
+    var list = root.querySelector(".subtabs__list");
+    var tabs = Array.prototype.slice.call(list.querySelectorAll(".subtabs__tab"));
+    var panels = tabs.map(function (t) { return document.getElementById(t.getAttribute("href").slice(1)); });
+    if (!tabs.length || panels.indexOf(null) >= 0) return;
+    var tocItems = Array.prototype.slice.call(document.querySelectorAll(".toc li[data-tab]"));
+    var docsBar = document.querySelector(".docs-bar");
+    var html = document.documentElement;
+    var current = -1, lastHash = null;
+
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-label", "Parts of this page");
+    tabs.forEach(function (t, i) {
+      var p = panels[i];
+      t.id = p.id + "-tab";
+      t.setAttribute("role", "tab");
+      t.setAttribute("aria-controls", p.id);
+      p.setAttribute("role", "tabpanel");
+      p.setAttribute("aria-labelledby", t.id);
+      p.setAttribute("tabindex", "-1");
+    });
+
+    // Sticky offsets: the tab bar sits under the site header (and the guides bar on
+    // small screens); headings scroll into view just below it.
+    function stickyTop() {
+      var top = parseFloat(getComputedStyle(html).getPropertyValue("--nav-h")) || 64;
+      if (docsBar && getComputedStyle(docsBar).display !== "none") top += docsBar.offsetHeight;
+      return top;
+    }
+    function measure() {
+      if (docsBar) html.style.setProperty("--docs-bar-h", docsBar.offsetHeight + "px");
+      html.style.setProperty("--tabs-offset", (stickyTop() + bar.offsetHeight) + "px");
+      updateScroll();
+    }
+    function jump(y) {
+      // instant, whatever the page's smooth-scroll setting
+      var prev = html.style.scrollBehavior;
+      html.style.scrollBehavior = "auto";
+      window.scrollTo(0, Math.max(0, y));
+      html.style.scrollBehavior = prev;
+    }
+    function tabsTop() { return root.getBoundingClientRect().top + window.pageYOffset - stickyTop() + 10; }
+    function scrollToTabs() { if (window.pageYOffset > tabsTop()) jump(tabsTop()); }
+    function scrollToEl(el, smooth) {
+      var y = el.getBoundingClientRect().top + window.pageYOffset - (stickyTop() + bar.offsetHeight) - 14;
+      if (smooth) window.scrollTo({ top: y, behavior: "smooth" }); else jump(y);
+    }
+
+    // Overflowing tab list: edge fades, scroll buttons, active tab kept in view.
+    function updateScroll() {
+      var max = list.scrollWidth - list.clientWidth;
+      track.classList.toggle("can-prev", list.scrollLeft > 2);
+      track.classList.toggle("can-next", list.scrollLeft < max - 2);
+    }
+    function reveal(t, smooth) {
+      // centre the tab when it is not clear of the edge fades
+      var left = t.offsetLeft - list.offsetLeft, pad = 44;
+      if (left - pad >= list.scrollLeft && left + t.offsetWidth + pad <= list.scrollLeft + list.clientWidth) return;
+      var target = Math.max(0, Math.min(left + t.offsetWidth / 2 - list.clientWidth / 2, list.scrollWidth - list.clientWidth));
+      if (smooth && list.scrollTo) list.scrollTo({ left: target, behavior: "smooth" });
+      else { var b = list.style.scrollBehavior; list.style.scrollBehavior = "auto"; list.scrollLeft = target; list.style.scrollBehavior = b; }
+    }
+    list.addEventListener("scroll", updateScroll, { passive: true });
+    root.querySelectorAll(".subtabs__scroll").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var dir = b.classList.contains("subtabs__scroll--prev") ? -1 : 1;
+        list.scrollBy({ left: dir * list.clientWidth * 0.7, behavior: "smooth" });
+      });
+    });
+
+    function select(i, smooth) {
+      if (i === current) return;
+      current = i;
+      tabs.forEach(function (t, k) {
+        var on = k === i;
+        t.setAttribute("aria-selected", String(on));
+        t.setAttribute("tabindex", on ? "0" : "-1");
+        panels[k].hidden = !on;
+      });
+      var id = panels[i].id;
+      tocItems.forEach(function (li) { li.hidden = li.getAttribute("data-tab") !== id; });
+      reveal(tabs[i], smooth);
+      try { document.dispatchEvent(new CustomEvent("docs:tabchange", { detail: { id: id } })); } catch (e) {}
+    }
+    function indexOf(id) {
+      var el = id && document.getElementById(id);
+      if (!el) return -1;
+      var p = el.closest(".subtab-panel");
+      return p ? panels.indexOf(p) : -1;
+    }
+    // Show the tab that holds the URL's anchor and scroll to it.
+    function applyHash(initial) {
+      if (window.location.hash === lastHash) return;
+      lastHash = window.location.hash;
+      var id = "";
+      try { id = decodeURIComponent(window.location.hash.slice(1)); } catch (e) { id = window.location.hash.slice(1); }
+      var i = indexOf(id);
+      if (i < 0) {
+        if (current < 0 || !id) { select(0, false); if (!initial) scrollToTabs(); }
+        return;
+      }
+      var wasOpen = i === current;
+      select(i, !initial);
+      var el = document.getElementById(id);
+      if (el === panels[i]) { if (initial) jump(tabsTop()); else scrollToTabs(); }
+      else if (initial || !wasOpen) scrollToEl(el, false);
+    }
+    function go(i, focusTab) {
+      select(i, true);
+      var hash = "#" + panels[i].id;
+      if (window.location.hash !== hash) {
+        try { history.pushState(null, "", hash); } catch (e) { window.location.hash = hash; }
+      }
+      lastHash = window.location.hash;
+      scrollToTabs();
+      if (focusTab) tabs[i].focus(); else panels[i].focus({ preventScroll: true });
+    }
+
+    tabs.forEach(function (t, i) {
+      t.addEventListener("click", function (e) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button > 0) return; // open in a new tab
+        e.preventDefault();
+        go(i, true);
+      });
+      t.addEventListener("keydown", function (e) {
+        var n = tabs.length, k = null;
+        if (e.key === "ArrowRight") k = (i + 1) % n;
+        else if (e.key === "ArrowLeft") k = (i - 1 + n) % n;
+        else if (e.key === "Home") k = 0;
+        else if (e.key === "End") k = n - 1;
+        else if (e.key === " " || e.key === "Spacebar") { e.preventDefault(); go(i, true); return; }
+        if (k === null) return;
+        e.preventDefault();
+        go(k, true);
+      });
+    });
+    root.querySelectorAll("[data-tab-step]").forEach(function (a) {
+      a.addEventListener("click", function (e) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button > 0) return;
+        e.preventDefault();
+        go(Math.min(Math.max(current + parseInt(a.getAttribute("data-tab-step"), 10), 0), tabs.length - 1), false);
+      });
+    });
+    window.addEventListener("hashchange", function () { applyHash(false); });
+    window.addEventListener("popstate", function () { applyHash(false); });
+
+    var ticking = false;
+    function onScroll() {
+      if (ticking) return;
+      ticking = true;
+      window.requestAnimationFrame(function () {
+        ticking = false;
+        bar.classList.toggle("is-stuck", bar.getBoundingClientRect().top <= stickyTop() + 0.5 && window.pageYOffset > 0);
+      });
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", measure, { passive: true });
+    if ("scrollRestoration" in history && window.location.hash) history.scrollRestoration = "manual";
+
+    measure();
+    html.classList.add("has-subtabs");
+    root.classList.add("is-ready");
+    applyHash(true);
+    measure();
+    onScroll();
+    // Web fonts can change heights after the first layout: keep a deep link on its target.
+    if (document.fonts && document.fonts.ready && window.location.hash) {
+      document.fonts.ready.then(function () {
+        var el = document.getElementById(lastHash ? lastHash.slice(1) : "");
+        measure();
+        if (el && el.offsetParent && !el.classList.contains("subtab-panel") && Math.abs(el.getBoundingClientRect().top - (stickyTop() + bar.offsetHeight) - 14) > 4) scrollToEl(el, false);
+      });
+    }
   }
 
   /* ---------------------------------------------------------------- search */
@@ -150,7 +336,7 @@
         panel.innerHTML = res.map(function (r, k) {
           var e = r.e;
           var title = e.h ? highlightTerms(e.h, ts) : highlightTerms(e.p, ts);
-          var path = escapeHtml(e.s + " / " + e.p + (e.k ? " / " + e.k : ""));
+          var path = escapeHtml(e.s + " / " + e.p + (e.t ? " / " + e.t : "") + (e.k ? " / " + e.k : ""));
           return '<a class="search__item" role="option" id="sr-' + k + '" aria-selected="false" href="' + e.u + '">' +
             '<span class="search__item-path">' + path + '</span><span class="search__item-title">' + title + "</span>" +
             '<span class="search__item-text">' + snippet(e, ts) + "</span></a>";
@@ -209,7 +395,7 @@
     window.addEventListener("resize", update, { passive: true });
   }
 
-  function init() { initSidebar(); initToc(); initSearch(); initDiagrams(); }
+  function init() { initTabs(); initSidebar(); initToc(); initSearch(); initDiagrams(); }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
 })();

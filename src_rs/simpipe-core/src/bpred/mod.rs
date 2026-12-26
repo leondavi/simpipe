@@ -408,6 +408,9 @@ pub struct BranchUnit {
     btb_clock: u32,
     /// Level-0 BTB: (branch PC, last use), most recent taken branches.
     l0: Vec<(Addr, u32)>,
+    /// Open-addressing index of `l0` by branch PC: `i + 1` for entry `i`,
+    /// 0 for an empty slot (a power-of-two table at most half full).
+    l0_index: Vec<u32>,
     ras: Vec<Ras>,
     /// Updates waiting for their branch to commit, per hardware thread.
     pending: Vec<PendingQueue>,
@@ -450,6 +453,7 @@ impl Clone for BranchUnit {
             btb_ways: self.btb_ways,
             btb_clock: self.btb_clock,
             l0: self.l0.clone(),
+            l0_index: self.l0_index.clone(),
             ras: self.ras.clone(),
             pending: self.pending.clone(),
             scratch: self.scratch,
@@ -486,6 +490,7 @@ impl BranchUnit {
             btb_ways: ways,
             btb_clock: 0,
             l0: Vec::with_capacity(cfg.btb_l0_entries as usize),
+            l0_index: vec![0; (cfg.btb_l0_entries as usize * 2).next_power_of_two().max(2)],
             ras: vec![Ras::new(cfg.ras_entries as usize)],
             pending: Vec::new(),
             scratch: Pending { pc: 0, taken: false, target: 0, kind: MetaKind::None, meta: PredMeta::default() },
@@ -592,22 +597,74 @@ impl BranchUnit {
         self.btb[victim] = BtbEntry { tag: pc, target, lru: clock };
     }
 
-    /// Look up and update the level-0 BTB for a taken branch; true on a hit.
+    /// Home slot of branch `pc` in `l0_index`.
+    #[inline]
+    fn l0_home(&self, pc: Addr) -> usize {
+        let h = (pc >> 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (h >> 40) as usize & (self.l0_index.len() - 1)
+    }
+
+    /// The `l0_index` slot holding branch `pc`, or the empty slot that ends
+    /// its probe sequence.
+    #[inline]
+    fn l0_find(&self, pc: Addr) -> usize {
+        let m = self.l0_index.len() - 1;
+        let mut i = self.l0_home(pc);
+        loop {
+            let e = self.l0_index[i];
+            if e == 0 || self.l0[e as usize - 1].0 == pc {
+                return i;
+            }
+            i = (i + 1) & m;
+        }
+    }
+
+    /// Remove the `l0_index` slot `i` (backward-shift deletion keeps every
+    /// remaining entry reachable from its home slot).
+    fn l0_unindex(&mut self, mut i: usize) {
+        let m = self.l0_index.len() - 1;
+        let mut j = i;
+        loop {
+            j = (j + 1) & m;
+            let e = self.l0_index[j];
+            if e == 0 {
+                break;
+            }
+            let home = self.l0_home(self.l0[e as usize - 1].0);
+            // Move entry `j` into the hole unless its home lies cyclically in (i, j].
+            if (j.wrapping_sub(home) & m) >= (j.wrapping_sub(i) & m) {
+                self.l0_index[i] = e;
+                i = j;
+            }
+        }
+        self.l0_index[i] = 0;
+    }
+
+    /// Look up and update the level-0 BTB for a taken branch; true on a
+    /// hit. The table is fully associative with LRU replacement; the PC
+    /// index finds an entry without scanning the table.
     fn l0_access(&mut self, pc: Addr) -> bool {
         let cap = self.cfg.btb_l0_entries as usize;
         if cap == 0 {
             return false;
         }
         let clock = self.btb_clock;
-        if let Some(e) = self.l0.iter_mut().find(|e| e.0 == pc) {
-            e.1 = clock;
+        let slot = self.l0_find(pc);
+        let e = self.l0_index[slot];
+        if e != 0 {
+            self.l0[e as usize - 1].1 = clock;
             return true;
         }
         if self.l0.len() < cap {
             self.l0.push((pc, clock));
+            self.l0_index[slot] = self.l0.len() as u32;
         } else {
             let v = (0..self.l0.len()).max_by_key(|&i| clock.wrapping_sub(self.l0[i].1)).unwrap();
+            let old = self.l0_find(self.l0[v].0);
+            self.l0_unindex(old);
             self.l0[v] = (pc, clock);
+            let slot = self.l0_find(pc);
+            self.l0_index[slot] = v as u32 + 1;
         }
         false
     }

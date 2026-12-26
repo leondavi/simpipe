@@ -455,8 +455,11 @@ impl RiscvFrontend {
             }
         }
         if ff && new_vl < vl {
-            // Elements loaded past the new vl are rolled back (they were not
-            // written: the loop stops at the first faulting element).
+            // vl ends before the faulting element. No element past it is
+            // loaded (the loop stops there), but for a segment load
+            // (vlseg<nf>e<eew>ff) the fields of the trimmed element before
+            // the faulting field have been written: RVV 1.0 (section 7.7)
+            // allows destination elements past the new vl to be updated.
             self.v.vl = new_vl as u64;
         }
         self.v.vstart = 0;

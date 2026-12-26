@@ -445,7 +445,7 @@ def _run_gpu(req: Dict[str, Any], proto: _Proto, cancel: threading.Event) -> Opt
             words.frombytes(init[: len(init) // 4 * 4])
             if sys.byteorder != "little":
                 words.byteswap()
-            buf.write(words.tolist())
+            buf.write(words)
         bufs.append(buf)
     params: List[Any] = []
     for p in plan.get("params") or []:

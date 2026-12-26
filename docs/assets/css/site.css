@@ -554,6 +554,25 @@ strong { color: var(--text); font-weight: 650; }
 .figview__cap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; margin-top: 14px; color: var(--text-3); font-size: 0.9rem; }
 .figview__cap strong { color: var(--text-2); font-weight: 650; }
 
+/* python in simpipe */
+.section--py { isolation: isolate; overflow: hidden; border-top: 1px solid var(--line); }
+.section--py::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(40% 28% at 10% 6%, var(--glow-b), transparent 72%),
+    radial-gradient(34% 24% at 94% 44%, rgba(244, 114, 182, 0.10), transparent 72%),
+    radial-gradient(38% 26% at 20% 92%, var(--glow-a), transparent 72%);
+}
+.py { display: grid; gap: 20px; }
+.py__facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.py__facts .feature p { flex: 0 1 auto; }
+.py__facts .feature .code { align-self: stretch; margin: 0 0 16px; }
+.py__facts .feature__list { margin-top: auto; }
+.figview__img--fit { aspect-ratio: auto; padding: clamp(6px, 1.2vw, 14px); }
+.py__facts .feature__list code { white-space: nowrap; }
+.figview__img--fit img, .figview__img--fit > a { height: auto; }
+.figview__hint { display: none; }
+
 .v7__cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .v7__cards .feature p { flex: 0 1 auto; }
 .v7__cards .feature .code { align-self: stretch; margin: 0 0 16px; }
@@ -892,7 +911,7 @@ kbd {
   .footer__brand { grid-column: 1 / -1; }
   .next { grid-template-columns: 1fr; }
   .gui-help { grid-template-columns: 1fr; }
-  .v7__builder, .v7__cards { grid-template-columns: 1fr; }
+  .v7__builder, .v7__cards, .py__facts { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   body { font-size: 16px; }
@@ -959,6 +978,7 @@ kbd {
   .seg { width: 100%; }
   .seg__btn { flex: 1 1 0; padding: 8px 6px; font-size: 0.8rem; white-space: normal; line-height: 1.25; }
   .figview__img { aspect-ratio: auto; padding: 8px; }
+  .figview__hint { display: inline; color: var(--text-3); font-size: 0.82rem; }
   .figview__img img, .figview__img > a { height: auto; }
   .cost { padding: 22px 20px 18px; }
   .cost__grid { grid-template-columns: 1fr 1fr; gap: 16px 0; }

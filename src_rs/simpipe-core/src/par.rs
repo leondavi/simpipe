@@ -6,6 +6,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 /// Number of hardware threads available to this process.
 pub fn available_threads() -> usize {
@@ -58,8 +59,10 @@ fn backoff(spins: &mut u32) {
     }
 }
 
-/// Idle checks after which a rounds worker sleeps between checks.
-const IDLE_SLEEP_SPINS: u32 = 1 << 16;
+/// Idle checks after which a rounds worker parks until the next round (the
+/// spin and yield phase before it covers the gap between the rounds of
+/// consecutive simulated cycles).
+const IDLE_PARK_SPINS: u32 = 1 << 14;
 
 const IDX_BITS: u32 = 20;
 const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
@@ -68,11 +71,20 @@ const IDX_MASK: u64 = (1 << IDX_BITS) - 1;
 #[repr(align(128))]
 struct Padded(AtomicU64);
 
+/// `remaining` on a cache line of its own: every finished item decrements
+/// it, while idle workers poll `gen` and `stop`.
+#[repr(align(128))]
+struct PaddedCount(AtomicUsize);
+
 struct RoundsState {
     /// Generation of the current round (its tag + 1; 0 = none yet).
     gen: AtomicU64,
     /// Items of the current round not yet finished.
-    remaining: AtomicUsize,
+    remaining: PaddedCount,
+    /// Workers parked until the next round, and what they park on.
+    parked: AtomicUsize,
+    park: Mutex<()>,
+    wake: Condvar,
     /// Per participant range: (generation << IDX_BITS) | next index.
     claims: Vec<Padded>,
     ranges: Vec<(usize, usize)>,
@@ -81,6 +93,27 @@ struct RoundsState {
 }
 
 impl RoundsState {
+    /// Wake the workers parked since the last round (after `gen` or `stop`
+    /// changed). A worker checks both under `park` before it waits, so none
+    /// misses the change.
+    fn wake_parked(&self) {
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.wake.notify_all();
+        }
+    }
+
+    /// Park the calling worker until a round newer than `seen` starts or
+    /// the rounds stop.
+    fn park_worker(&self, seen: u64) {
+        let mut g = self.park.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        while self.gen.load(Ordering::SeqCst) == seen && !self.stop.load(Ordering::SeqCst) {
+            g = self.wake.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        self.parked.fetch_sub(1, Ordering::SeqCst);
+    }
+
     /// Claim the next unprocessed item of range `r` in generation `g`.
     #[inline]
     fn claim(&self, r: usize, g: u64) -> Option<usize> {
@@ -115,7 +148,7 @@ impl RoundsState {
                 if catch_unwind(AssertUnwindSafe(|| task(i, g - 1))).is_err() {
                     self.panicked.store(true, Ordering::Relaxed);
                 }
-                self.remaining.fetch_sub(1, Ordering::Release);
+                self.remaining.0.fetch_sub(1, Ordering::Release);
             }
         }
     }
@@ -139,11 +172,12 @@ impl Rounds<'_> {
         let st = self.state;
         let g = tag + 1;
         debug_assert!(g > st.gen.load(Ordering::Relaxed) && g <= u64::MAX >> IDX_BITS);
-        st.remaining.store(self.items, Ordering::Relaxed);
-        st.gen.store(g, Ordering::Release);
+        st.remaining.0.store(self.items, Ordering::Relaxed);
+        st.gen.store(g, Ordering::SeqCst);
+        st.wake_parked();
         st.work(0, g, self.task);
         let mut spins = 0u32;
-        while st.remaining.load(Ordering::Acquire) > 0 {
+        while st.remaining.0.load(Ordering::Acquire) > 0 {
             backoff(&mut spins);
         }
         if st.panicked.load(Ordering::Relaxed) {
@@ -164,7 +198,10 @@ pub(crate) fn with_rounds<R>(
     let parts = workers + 1;
     let state = RoundsState {
         gen: AtomicU64::new(0),
-        remaining: AtomicUsize::new(0),
+        remaining: PaddedCount(AtomicUsize::new(0)),
+        parked: AtomicUsize::new(0),
+        park: Mutex::new(()),
+        wake: Condvar::new(),
         claims: (0..parts).map(|_| Padded(AtomicU64::new(0))).collect(),
         ranges: (0..parts).map(|p| (p * items / parts, (p + 1) * items / parts)).collect(),
         stop: AtomicBool::new(false),
@@ -188,9 +225,11 @@ pub(crate) fn with_rounds<R>(
                         return;
                     }
                     // A caller may go long without rounds (it can do small
-                    // ones alone): stop burning a core after a while.
-                    if spins >= IDLE_SLEEP_SPINS {
-                        std::thread::sleep(std::time::Duration::from_micros(50));
+                    // ones alone, or simulate serially for a while): stop
+                    // using a core until the next round.
+                    if spins >= IDLE_PARK_SPINS {
+                        state.park_worker(seen);
+                        spins = 0;
                     } else {
                         backoff(&mut spins);
                     }
@@ -198,13 +237,14 @@ pub(crate) fn with_rounds<R>(
             });
         }
         // Stop the workers even if `body` panics.
-        struct StopOnDrop<'a>(&'a AtomicBool);
+        struct StopOnDrop<'a>(&'a RoundsState);
         impl Drop for StopOnDrop<'_> {
             fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
+                self.0.stop.store(true, Ordering::SeqCst);
+                self.0.wake_parked();
             }
         }
-        let _stop = StopOnDrop(&state.stop);
+        let _stop = StopOnDrop(&state);
         body(&Rounds { state: &state, task, items })
     })
 }
@@ -236,5 +276,28 @@ mod tests {
             }
         });
         assert_eq!(tags.load(Ordering::Relaxed), 19_999 * 3);
+    }
+
+    /// Workers park when the caller stops submitting rounds for a while and
+    /// take part again in the next round.
+    #[test]
+    fn parked_workers_resume() {
+        let hits: Vec<AtomicUsize> = (0..16).map(|_| AtomicUsize::new(0)).collect();
+        let task = |i: usize, _tag: u64| {
+            hits[i].fetch_add(1, Ordering::Relaxed);
+        };
+        with_rounds(3, hits.len(), &task, |r| {
+            for round in 0..6u64 {
+                r.run(round);
+                // Wait (bounded) until every worker has parked.
+                let t0 = std::time::Instant::now();
+                while r.state.parked.load(Ordering::SeqCst) < 3 && t0.elapsed().as_secs() < 20 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(r.state.parked.load(Ordering::SeqCst), 3, "idle workers park");
+            }
+            r.run(6);
+        });
+        assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 7));
     }
 }

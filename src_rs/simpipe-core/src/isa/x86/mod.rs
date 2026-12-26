@@ -1674,6 +1674,13 @@ impl X86Frontend {
                 u.serialize = true;
             }
             Op::Ud2 => return Err(SimError::IllegalInstruction { pc, raw: 0x0b0f }),
+            Op::Int3 => {
+                // A breakpoint trap: Linux delivers SIGTRAP, whose default
+                // action ends the process (exit status 128 + 5, as `ebreak`
+                // on RISC-V).
+                self.exit = Some(128 + 5);
+                e.uop(System, &[], &[]).serialize = true;
+            }
             Op::Hlt => return Err(SimError::Other(format!("x86 #GP: hlt is privileged in user mode at pc 0x{pc:x}"))),
             Op::Fence(_) => {
                 let u = e.uop(Fence, &[], &[]);

@@ -23,6 +23,25 @@ pub fn root() -> Option<PathBuf> {
             }
         }
     }
+    // The search below touches the file system a few dozen times: its
+    // result is kept for the process (per current directory, which it
+    // depends on).
+    static FOUND: std::sync::Mutex<Option<(Option<PathBuf>, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+    let cwd = std::env::current_dir().ok();
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((dir, root)) = found.as_ref() {
+        if *dir == cwd && root.as_ref().is_none_or(|r| is_root(r)) {
+            return root.clone();
+        }
+    }
+    let root = search();
+    *found = Some((cwd, root.clone()));
+    root
+}
+
+/// [`root`]'s search, from the executable, the current directory and the
+/// installers' locations.
+fn search() -> Option<PathBuf> {
     let mut starts = vec![];
     if let Ok(e) = std::env::current_exe() {
         // Resolved, so that a symbolic link in a bin folder leads to the
@@ -86,15 +105,12 @@ fn installed_for(os: Os, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Ve
         v.push(h.join(".local/share/simpipe"));
     }
     // The .deb, the tarball as root, Homebrew (Apple silicon and Linux).
-    v.extend(
-        [
-            "/usr/share/simpipe",
-            "/usr/local/share/simpipe",
-            "/opt/homebrew/share/simpipe",
-            "/home/linuxbrew/.linuxbrew/share/simpipe",
-        ]
-        .map(PathBuf::from),
-    );
+    v.extend(["/usr/share/simpipe", "/usr/local/share/simpipe", "/opt/homebrew/share/simpipe"].map(PathBuf::from));
+    // Linuxbrew lives on Linux only: on macOS `/home` is an automount, and
+    // looking there costs milliseconds.
+    if os == Os::Unix {
+        v.push(PathBuf::from("/home/linuxbrew/.linuxbrew/share/simpipe"));
+    }
     if os == Os::Mac {
         v.push(PathBuf::from("/Applications/simpipe.app/Contents/Resources"));
         if let Some(h) = &home {
@@ -159,6 +175,21 @@ pub fn resolve_in(root: &Path, name: &str) -> Option<PathBuf> {
 /// [`resolve_in`] the examples [`root`].
 pub fn resolve(name: &str) -> Option<PathBuf> {
     resolve_in(&root()?, name)
+}
+
+/// A GPU kernel or launch plan given as `name` that is not a file here:
+/// the bundled example of that name, under `examples/`, `examples/gpu/` or
+/// `examples/gpu/plans/` (`gpu/plans/tp-md.toml`, `opencl/saxpy.cl`,
+/// `overlap.toml`, `examples/gpu/saxpy.simt` all work from any folder).
+/// None when `name` is a file here or no example has that name.
+pub fn resolve_gpu(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || Path::new(name).exists() {
+        return None;
+    }
+    let root = root()?;
+    resolve_in(&root, name)
+        .or_else(|| resolve_in(&root, &format!("gpu/{name}")))
+        .or_else(|| resolve_in(&root, &format!("gpu/plans/{name}")))
 }
 
 /// The names of the bundled benchmarks under `root` (RISC-V builds).
@@ -238,6 +269,24 @@ mod tests {
         let mac = installed_for(Os::Mac, &env);
         assert!(mac.contains(&PathBuf::from("/Applications/simpipe.app/Contents/Resources")));
         assert!(mac.contains(&PathBuf::from("/home/dana/Applications/simpipe.app/Contents/Resources")));
+        // Linuxbrew on Linux only (macOS's /home is an automount).
+        assert!(linux.iter().any(|d| d.starts_with("/home/linuxbrew")));
+        assert!(!mac.iter().any(|d| d.starts_with("/home/linuxbrew")));
+    }
+
+    /// The examples are found once per process: later lookups (every
+    /// `Simulator(path)`, `simpipe run NAME`) cost next to nothing.
+    #[test]
+    fn the_examples_root_is_found_once() {
+        let first = root();
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(root(), first);
+        }
+        let each = t0.elapsed() / 100;
+        // A search touches the file system dozens of times (milliseconds
+        // on an automounted /home); a cached lookup takes microseconds.
+        assert!(each < std::time::Duration::from_millis(2), "{each:?} per lookup");
     }
 
     #[test]

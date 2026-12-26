@@ -684,6 +684,20 @@ fn fault_only_first_trims_vl_at_an_unmapped_page() {
     assert!(matches!(r, Err(SimError::MemoryFault { addr: 0x4000_0000, .. })), "{r:?}");
 }
 
+/// A segment fault-only-first load whose element 1 has its first field in
+/// the mapped page and its second in the unmapped one: vl becomes 1, and the
+/// first field of element 1 is written (RVV 1.0 section 7.7 allows
+/// destination elements past the new vl to be updated), the second is not.
+#[test]
+fn segment_fault_only_first_writes_the_fields_before_the_fault() {
+    let body = "la s0, buf\nli t1, 8189\nadd a1, s0, t1\nvsetivli zero, 4, e8, m1, ta, ma\n\
+                vmv.v.i v1, 9\nvmv.v.i v2, 9\nvlseg2e8ff.v v1, (a1)\ncsrr a0, vl";
+    let fe = run_ok(128, body, |fe, b| put(fe, b + 8189, &[1, 2, 3], 8));
+    assert_eq!(fe.x[10], 1);
+    assert_eq!((fe.v.get(1, 0, 8), fe.v.get(2, 0, 8)), (1, 2), "element 0");
+    assert_eq!((fe.v.get(1, 1, 8), fe.v.get(2, 1, 8)), (3, 9), "element 1: first field only");
+}
+
 #[test]
 fn permutations_and_mask_instructions() {
     let data: Vec<u64> = (0..16).map(|i| 10 + i).collect();

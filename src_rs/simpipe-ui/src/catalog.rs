@@ -97,6 +97,9 @@ pub struct Entry {
     pub launch: Option<LaunchSetup>,
     /// The kernel to pick in a file that defines several.
     pub kernel: Option<String>,
+    /// The launch plan a GPU kernel runs from (its inputs are structured
+    /// data the plan holds): the whole plan runs, the kernel shown.
+    pub plan: Option<PathBuf>,
     /// The metadata file of an imported program.
     pub saved: Option<PathBuf>,
     /// GPU program (shown in GPU mode only).
@@ -140,6 +143,7 @@ impl Entry {
             config: vec![],
             launch: None,
             kernel: None,
+            plan: None,
             saved: None,
             gpu,
         }
@@ -171,6 +175,8 @@ pub struct Info {
     pub group: Option<String>,
     pub launch: Option<LaunchInfo>,
     pub kernel: Option<String>,
+    /// A launch plan (a key under examples/) the kernel runs from.
+    pub plan: Option<String>,
 }
 
 /// A GPU launch as `catalog.toml` writes it.
@@ -303,7 +309,7 @@ fn group_of(key: &str) -> Group {
     }
 }
 
-fn entry_from(info: &Info, isa: &'static str, source: EntrySource) -> Entry {
+fn entry_from(info: &Info, isa: &'static str, source: EntrySource, ex: Option<&Path>) -> Entry {
     let group = info.group.as_deref().and_then(Group::parse).unwrap_or_else(|| group_of(&info.key));
     Entry {
         key: info.key.clone(),
@@ -324,6 +330,7 @@ fn entry_from(info: &Info, isa: &'static str, source: EntrySource) -> Entry {
         config: info.config.clone(),
         launch: info.launch.as_ref().and_then(|l| l.setup().ok()),
         kernel: info.kernel.clone(),
+        plan: info.plan.as_ref().and_then(|p| ex.map(|ex| ex.join(p))).filter(|p| p.is_file()),
         saved: None,
         gpu: group == Group::Gpu,
     }
@@ -350,7 +357,7 @@ pub fn build_from(infos: &[Info], root: Option<&Path>) -> Vec<Entry> {
         let key = format!("demo/{}", d.name);
         let isa = if d.kind == DemoKind::Simt { "SIMT" } else { "RISC-V" };
         let mut e = match infos.iter().find(|x| x.key == key) {
-            Some(info) => entry_from(info, isa, EntrySource::Demo(i)),
+            Some(info) => entry_from(info, isa, EntrySource::Demo(i), None),
             None => {
                 let mut e = Entry::generic(key, d.name.into(), Group::Demo, isa, EntrySource::Demo(i));
                 e.about = d.about.into();
@@ -374,7 +381,7 @@ pub fn build_from(infos: &[Info], root: Option<&Path>) -> Vec<Entry> {
             let p = ex.join("bin").join(dir).join(&info.key[4..]);
             if p.is_file() {
                 described.push(p.clone());
-                out.push(entry_from(info, isa, EntrySource::File(p)));
+                out.push(entry_from(info, isa, EntrySource::File(p), Some(&ex)));
             }
         }
     }
@@ -382,7 +389,7 @@ pub fn build_from(infos: &[Info], root: Option<&Path>) -> Vec<Entry> {
         let p = ex.join(&info.key);
         if p.exists() {
             described.push(p.clone());
-            out.push(entry_from(info, isa_of(&info.key), EntrySource::File(p)));
+            out.push(entry_from(info, isa_of(&info.key), EntrySource::File(p), Some(&ex)));
         }
     }
     // Files of a known kind without a table.
@@ -524,6 +531,25 @@ mod tests {
             }
             if let Some(l) = &i.launch {
                 l.setup().unwrap_or_else(|e| panic!("{}: {e}", i.key));
+            }
+            // A GPU kernel starts with a launch or from its launch plan,
+            // which must launch it.
+            let kernel_file = i.key.starts_with("gpu/") && !i.key.starts_with("gpu/plans/");
+            if kernel_file {
+                assert!(i.launch.is_some() || i.plan.is_some(), "{}: needs a launch or a plan", i.key);
+                assert!(!(i.launch.is_some() && i.plan.is_some()), "{}: a launch and a plan", i.key);
+            }
+            if let Some(plan) = &i.plan {
+                assert!(kernel_file, "{}: only GPU kernels run from a plan", i.key);
+                let p = ex.join(plan);
+                assert!(p.is_file(), "{}: no plan {plan}", i.key);
+                let plans =
+                    simpipe_core::gpu::plan::PlanFile::bundled_for_kernel(&ex.join(&i.key), i.kernel.as_deref());
+                assert!(
+                    plans.iter().any(|q| std::fs::canonicalize(q).ok() == std::fs::canonicalize(&p).ok()),
+                    "{}: {plan} does not launch it ({plans:?})",
+                    i.key
+                );
             }
             let lower = format!("{} {}", i.about, i.title).to_lowercase();
             for w in ["warp", "cuda", "real programs"] {

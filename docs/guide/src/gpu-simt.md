@@ -1,8 +1,11 @@
 ---
+tabs: true
 title: GPU programming with SIMT
 description: A hands-on tutorial for simpipe's open SIMT GPU - thread indexing, predication, global and local memory, work-group barriers, collectives and grid-wide synchronization, memory scopes, divergence, sub-group shuffles, atomics, occupancy, coalescing, bank conflicts, the matrix unit, profiling and the roofline, L2 slices and streams - plus an ISA quick reference.
-lede: simpipe's GPU is an open SIMT machine in the style of contemporary GPUs, built for learning and research. You program it in `.simt`, a small, readable virtual assembly language, or in OpenCL C. This tutorial starts with a first kernel and works up to the synchronization and optimizations that matter on every GPU. Every number on this page comes from simpipe, and every command reproduces it.
+lede: simpipe's GPU is an open SIMT (single instruction, multiple threads) machine in the style of contemporary GPUs, built for learning and research. You program it in `.simt`, a small, readable virtual assembly language, or in OpenCL C. This tutorial starts with your first kernel and works up to the synchronization and optimizations that matter on every GPU. Every number on this page comes from simpipe, and every command reproduces it.
 ---
+
+<!-- tab: Getting started -->
 
 ## The execution model in one minute
 
@@ -41,7 +44,7 @@ A **kernel** is a function that many threads run at the same time. You launch it
 
 The hardware runs threads in groups called **Sub-Groups (SGs)**. An SG executes one instruction at a time for all of its active **lanes**. Each WG runs on one **Compute Unit (CU)**, which holds the registers, the **local memory** and the SG schedulers that its WGs share. Most of GPU performance comes down to two things: keeping SGs busy (enough of them, with enough independent work) and keeping their memory accesses compact.
 
-If you know OpenCL, you already know the terms: a *work-item* is a thread, a *sub-group* is an SG, a *work-group* is a WG, and `__local` memory is the CU's local memory. "Local memory" follows OpenCL here: it is the fast scratchpad shared by the threads of one WG, not per-thread spill memory as in some other GPU programming models. The ISA, the configuration keys and the statistics keep their historical names (`%warpid`, `%ctaid`, `.shared`, `num_sms`, `max_warps_per_sm`, `warp_insts`, ...); this guide explains each one in the terms above.
+If you know OpenCL, you already know the terms: a *work-item* is a thread, a *sub-group* is an SG, a *work-group* is a WG, and `__local` memory is the CU's local memory. "Local memory" follows OpenCL here: it is the fast scratchpad shared by the threads of one WG, not per-thread spill memory as in some other GPU programming models. The ISA uses the same terms (`%sgid`, `%wgid`, `.local`, `barrier.wait`, ...; older spellings are still accepted, see [Legacy spellings](#legacy-spellings)). The configuration keys and the statistics keep their historical names (`num_sms`, `max_warps_per_sm`, `warp_insts`, ...); this guide explains each one in the terms above.
 
 ## Your first kernel: vector add
 
@@ -49,19 +52,19 @@ Every thread adds one pair of elements, `c[i] = a[i] + b[i]`. Here is the comple
 
 ```simt title="vector_add.simt"
 .kernel vector_add
-    ld.param r0, [0]            // a
-    ld.param r1, [1]            // b
-    ld.param r2, [2]            // c
-    ld.param r3, [3]            // n
+    ld.arg r0, [0]              // a
+    ld.arg r1, [1]              // b
+    ld.arg r2, [2]              // c
+    ld.arg r3, [3]              // n
 
-    // global thread index: i = ctaid.x * ntid.x + tid.x
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6
+    // global thread index: i = wgid.x * wgsize.x + lid.x
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6
 
     // threads past the end of the array do nothing
-    setp.ge.u32 p0, r7, r3
+    cmp.ge.u32 p0, r7, r3
     @p0 exit
 
     shl r8, r7, 2               // byte offset = i * 4
@@ -96,11 +99,15 @@ buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 2 (f32[1024]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 ```
 
-`c` holds 1, 2, 3, ...: correct. The summary already tells a story. SIMD efficiency is 100% (no divergence), coalescing is 100% (neighbouring threads read neighbouring words; the figure is the bytes the lanes request over the sector bytes moved, so a broadcast load, where many lanes read the same word as `matmul_naive.simt` does with its rows of A, can exceed 100%), and 60% of the issue slots wait for memory. Vector add does one addition per 12 bytes moved, so it is memory bound, as it should be. Most of the 21% *idle* slots are launch overhead: every launch spends its first 200 cycles (`kernel_launch_latency`) setting up the grid before the first WG starts. The 128 DRAM writes are the result `c`, written back from the L2 when the kernel ends. The rest of this page explains each of these numbers.
+`c` holds 1, 2, 3, ..., which is correct. The summary already tells a story. SIMD efficiency is 100%, so there is no divergence. Coalescing is 100% too, because neighbouring threads read neighbouring words. (The figure is the bytes the lanes request over the sector bytes moved, so a broadcast load, where many lanes read the same word as `matmul_naive.simt` does with its rows of A, can exceed 100%.)
+
+Meanwhile, 60% of the issue slots wait for memory. Vector add does one addition per 12 bytes moved, so it is memory bound, as it should be. Most of the 21% *idle* slots are launch overhead: every launch spends its first 200 cycles (`kernel_launch_latency`) setting up the grid before the first WG starts. The 128 DRAM writes are the result `c`, written back from the L2 when the kernel ends. The rest of this page explains each of these numbers.
 
 :::tip Try it in the GUI
 Open `examples/gpu/vector_add.simt` in the desktop app (or pick *vector add* from the GPU programs). The Kernel tab shows the listing, the Launch tab the grid and buffers, and the GPU Dashboard every statistic with explanations.
 :::
+
+<!-- tab: Indexing and memory -->
 
 ## Thread indexing
 
@@ -108,24 +115,25 @@ Each thread finds its work through special registers:
 
 | Register | Meaning |
 |---|---|
-| `%tid.x`, `%tid.y`, `%tid.z` | Thread index within its WG |
-| `%ntid.x`, `.y`, `.z` | WG size |
-| `%ctaid.x`, `.y`, `.z` | WG index within the grid |
-| `%nctaid.x`, `.y`, `.z` | Grid size, in WGs |
-| `%laneid`, `%warpid`, `%warpsize`, `%smid` | Lane in the SG, SG slot, SG size, CU index |
+| `%lid.x`, `%lid.y`, `%lid.z` | Thread index within its WG |
+| `%wgsize.x`, `.y`, `.z` | WG size |
+| `%wgid.x`, `.y`, `.z` | WG index within the grid |
+| `%nwg.x`, `.y`, `.z` | Grid size, in WGs |
+| `%gid.x`, `.y`, `.z` | Global index: `%wgid * %wgsize + %lid` in that dimension |
+| `%lane`, `%sgid`, `%sgsize`, `%cuid` | Lane in the SG, SG slot, SG size, CU index |
 | `%clock` | Current cycle (low 32 bits) |
 
-The global index of a 1-D launch is `ctaid.x * ntid.x + tid.x`, which `mad.lo.u32` computes in one instruction. For a 2-D problem such as a matrix, compute a row and a column (from `examples/gpu/matmul_naive.simt`):
+The global index of a 1-D launch is `wgid.x * wgsize.x + lid.x`, which `mad.u32` computes in one instruction. `%gid.x` holds it ready-made: reading a special register is one `mov`, one ALU instruction, where the idiom takes three `mov`s and a `mad`. The examples spell the idiom out, as OpenCL kernels compile to it. For a 2-D problem such as a matrix, compute a row and a column (from `examples/gpu/matmul_naive.simt`):
 
 ```simt
-    mov r4, %ctaid.y
-    mov r5, %ntid.y
-    mov r6, %tid.y
-    mad.lo.u32 r7, r4, r5, r6       // row = ctaid.y * ntid.y + tid.y
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r8, r4, r5, r6       // col = ctaid.x * ntid.x + tid.x
+    mov r4, %wgid.y
+    mov r5, %wgsize.y
+    mov r6, %lid.y
+    mad.u32 r7, r4, r5, r6          // row = wgid.y * wgsize.y + lid.y
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r8, r4, r5, r6          // col = wgid.x * wgsize.x + lid.x
 ```
 
 and launch with two-dimensional grid and WG sizes: `--grid 4,4 --block 16,16` covers a 64 x 64 matrix.
@@ -136,7 +144,7 @@ Grids come in whole WGs, so the last WG often has threads past the end of the da
 
 ## Parameters
 
-A launch passes a list of 32-bit words. `ld.param rD, [i]` reads word `i`. Buffers are passed as their device address, integers as themselves, and floats as their bit pattern:
+A launch passes a list of 32-bit words. `ld.arg rD, [i]` reads word `i`. Buffers are passed as their device address, integers as themselves, and floats as their bit pattern:
 
 | From | How to pass |
 |---|---|
@@ -148,12 +156,12 @@ Registers hold raw 32 bits; the instruction's type suffix says how to read them:
 
 ## Predication
 
-Every instruction can be guarded by a predicate register (`p0` to `p7`): `@p0 add ...` runs only in lanes where `p0` is true, and `@!p0` only where it is false. `setp` sets a predicate from a comparison, and `selp` picks one of two values without any branch:
+Every instruction can be guarded by a predicate register (`p0` to `p7`): `@p0 add ...` runs only in lanes where `p0` is true, and `@!p0` only where it is false. `cmp` sets a predicate from a comparison, and `sel` picks one of two values without any branch:
 
 ```simt
-    setp.lt.f32 p1, r12, 0.0        // p1 = (x < 0)
+    cmp.lt.f32 p1, r12, 0.0         // p1 = (x < 0)
     @p1 mov.f32 r12, 0.0            // ReLU: negative values become 0
-    selp.u32 r6, 40, 24, p0         // r6 = p0 ? 40 : 24
+    sel.u32 r6, 40, 24, p0          // r6 = p0 ? 40 : 24
 ```
 
 Predication is how short `if` statements avoid divergence entirely, as the next sections show.
@@ -163,10 +171,10 @@ Predication is how short `if` statements avoid divergence entirely, as the next 
 | Space | Scope | Speed | Instructions |
 |---|---|---|---|
 | **global** | All threads, persists across launches | Slow: through the L1, the L2 and DRAM | `ld.global`, `st.global`, `atom.global` |
-| **local** | One WG; reserved with `.shared BYTES` | Fast on-chip scratchpad in the CU, banked | `ld.shared`, `st.shared`, `atom.shared` |
-| **param** | Read-only launch parameters | ALU latency | `ld.param` |
+| **local** | One WG; reserved with `.local BYTES` | Fast on-chip scratchpad in the CU, banked | `ld.local`, `st.local`, `atom.local` |
+| **arg** | Read-only launch arguments | ALU latency | `ld.arg` |
 
-Local memory lets a WG load data from global memory once and reuse it many times. In the ISA it is the `.shared` state space: the `.shared` directive reserves it and `ld.shared`/`st.shared` access it. The classic example is matrix multiplication: `matmul_naive.simt` reads every operand from global memory, while `matmul_tiled.simt` stages 16 x 16 tiles in local memory. For a 64 x 64 multiplication:
+Local memory lets a WG load data from global memory once and reuse it many times. In the ISA it is the `.local` state space: the `.local` directive reserves it and `ld.local`/`st.local` access it. The classic example is matrix multiplication: `matmul_naive.simt` reads every operand from global memory, while `matmul_tiled.simt` stages 16 x 16 tiles in local memory. For a 64 x 64 multiplication:
 
 ```shell
 simpipe gpu examples/gpu/matmul_naive.simt --grid 4,4 --block 16,16 \
@@ -180,35 +188,39 @@ simpipe gpu examples/gpu/matmul_tiled.simt --grid 4,4 --block 16,16 \
 | `matmul_naive` | 16,384 | 32,768 | 47.2% | 24,024 |
 | `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,608 |
 
-Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size the L1 cache rescues the naive version, so it takes only 17% more cycles; the traffic difference is what grows with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
+Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size, the L1 cache rescues the naive version, so it takes only 17% more cycles. The traffic difference is what grows, with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
+
+<!-- tab: Synchronization -->
 
 ## Barriers
 
-The threads of a WG often need to wait for each other: after writing local memory, for example, and before reading what other threads wrote. `bar.sync` is a WG-wide barrier: no SG continues until every live SG of the WG has arrived. SGs that have already exited do not count, so an early `exit` cannot deadlock a barrier.
+The threads of a WG often need to wait for each other: after writing local memory, for example, and before reading what other threads wrote. `barrier.wait` is a WG-wide barrier: no SG continues until every live SG of the WG has arrived. SGs that have already exited do not count, so an early `exit` cannot deadlock a barrier.
 
-This section covers the whole synchronization toolbox, from the cheapest to the widest: barriers and what they cost, collectives that compute across the WG, fences and memory scopes, a barrier for the whole grid, and what simpipe tells you when synchronization goes wrong.
+This section walks you through the whole synchronization toolbox, from the cheapest tool to the widest: barriers and what they cost, collectives that compute across the WG, fences and memory scopes, a barrier for the whole grid, and what simpipe tells you when synchronization goes wrong.
 
-`examples/gpu/reduce_shared.simt` sums 256 values per WG with a tree in local memory. Each step halves the number of active threads, with a barrier between steps:
+`examples/gpu/reduce_shared.simt` sums 256 values per WG with a tree in local memory. Each step halves the number of active threads, with a barrier between steps (a WG whose size is not a power of two first folds its last elements into the first ones, in a step not shown here):
 
 ```simt
-    shl r9, r3, 2               // my shared slot = tid * 4
-    st.shared.u32 [r9], r7
-    bar.sync
-
-    shr r10, r5, 1              // s = ntid / 2
+    clz.b32 r10, r5
+    shr r10, 0x40000000, r10    // s = p / 2, p = largest power of two <= wgsize
+    ...
+    shl r9, r3, 2               // my local slot = lid * 4
+    st.local.u32 [r9], r7
+    barrier.wait
+    ...
 LOOP:
-    setp.eq.u32 p1, r10, 0
+    cmp.eq.u32 p1, r10, 0
     @p1 bra DONE
-    setp.lt.u32 p2, r3, r10     // active if tid < s
+    cmp.lt.u32 p2, r3, r10      // active if lid < s
     @!p2 bra SKIP
     add r11, r3, r10
     shl r11, r11, 2
-    ld.shared.u32 r12, [r11]    // sdata[tid + s]
-    ld.shared.u32 r13, [r9]     // sdata[tid]
+    ld.local.u32 r12, [r11]     // sdata[lid + s]
+    ld.local.u32 r13, [r9]      // sdata[lid]
     add r13, r13, r12
-    st.shared.u32 [r9], r13
+    st.local.u32 [r9], r13
 SKIP:
-    bar.sync
+    barrier.wait
     shr r10, r10, 1
     bra LOOP
 ```
@@ -220,19 +232,19 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 
 ```output
 kernel reduce_shared  grid [16, 1, 1] WG [256, 1, 1]
-cycles 2470  SG-insts 10928  IPC 4.424  SIMD eff 96.0%
-occupancy achieved 69.8% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+cycles 2557  SG-insts 11440  IPC 4.474  SIMD eff 96.2%
+occupancy achieved 70.1% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 128/0  transactions 512/0  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 1
 L2 write-back at end: 1 lines in 98 cycles (not in the cycle count)
-barriers 144  arrival skew mean 68.8 max 462  SG wait 42573 cycles  release latency 0  fence drain 0
-issue slots: issued 55.3% scoreboard 14.2% memory 8.3% pipeline 4.5% mem_throttle 0.0% barrier 4.9% idle 11.0% drained 1.8%
+barriers 144  arrival skew mean 81.7 max 876  SG wait 55557 cycles  release latency 0  fence drain 0
+issue slots: issued 55.9% scoreboard 13.3% memory 6.1% pipeline 5.1% mem_throttle 0.0% barrier 4.8% idle 10.6% drained 4.2%
 
 buffer 0 (u32[4096]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 1 (u32[1]): [4096]
 ```
 
-The sum is 4096, as expected. The `barriers` line says how the synchronization went. The 16 WGs passed 144 barrier instances (9 each). On average 68.8 cycles separate the first and the last SG arriving at an instance (the *arrival skew*), and the SGs spent 42,573 SG-cycles waiting in total. Yet only 4.9% of the issue slots are lost to barriers. A slot counts as a barrier stall only when every SG its scheduler could issue from waits at a barrier: while some SGs wait, the others keep the schedulers busy.
+The sum is 4096, as expected. The `barriers` line says how the synchronization went. The 16 WGs passed 144 barrier instances (9 each). On average 81.7 cycles separate the first and the last SG arriving at an instance (the *arrival skew*), and the SGs spent 55,557 SG-cycles waiting in total. Yet only 4.8% of the issue slots are lost to barriers. That's because a slot counts as a barrier stall only when every SG its scheduler could issue from waits at a barrier. While some SGs wait, the others keep the schedulers busy.
 
 ### Barrier timing
 
@@ -244,22 +256,22 @@ resume = max(t, drain) + 1 + barrier.release_latency
 
 Two terms can delay the release:
 
-- `barrier.release_latency` (default 0) is the cost of the barrier unit's release signal, paid once per instance. Set it to see how sensitive a kernel is to barrier cost: with `-s barrier.release_latency=20`, `reduce_shared` adds 2,880 cycles of release latency over its 144 instances and takes 2,605 cycles instead of 2,470.
-- `drain` only counts for a barrier with a memory fence, such as `bar.sync.dev` (or `bar.arrive` with a scope). The SGs arrive at once, and the barrier then also waits until the global memory operations its SGs issued before arriving have completed, as a `membar` would. The profile reports that wait as the *fence drain*. Local memory never needs a fence.
+- `barrier.release_latency` (default 0) is the cost of the barrier unit's release signal, paid once per instance. Set it to see how sensitive a kernel is to barrier cost: with `-s barrier.release_latency=20`, `reduce_shared` adds 2,880 cycles of release latency over its 144 instances and takes 2,639 cycles instead of 2,557.
+- `drain` only counts for a barrier with a memory fence, such as `barrier.wait.dev` (or `barrier.arrive` with a scope). The SGs arrive at once, and the barrier then also waits until the global memory operations its SGs issued before arriving have completed, as a `fence` would. The profile reports that wait as the *fence drain*. Local memory never needs a fence.
 
-`bar.arrive id` arrives without waiting: it is the producer side of a producer/consumer pair on a named barrier (ids 0 to 15). WG collectives (`wgreduce`, `wgscan`, `wgbcast`) and `grid.sync`, described below, count in the SG wait and pay the release latency too.
+`barrier.arrive id` arrives without waiting: it is the producer side of a producer/consumer pair on a named barrier (ids 0 to 15). WG collectives (`wgreduce`, `wgscan`, `wgbcast`) and `grid.sync`, described below, count in the SG wait and pay the release latency too.
 
 To find out *which* barrier costs the most and which SGs do the waiting, add `--profile`. After the instruction table it prints a barrier section:
 
 ```output
-barriers: 144 executed (1152 bar.sync and 0 bar.arrive arrivals); arrival skew mean 68.8 max 462 cycles; release latency 0 cycles; 0 fenced, fence drain 0 cycles; SG wait 42573 cycles; barrier slots 967
-SG wait by SG index in the WG: 1778 8524 6073 8678 3415 6307 2247 5551
+barriers: 144 executed (1152 barrier.wait and 0 barrier.arrive arrivals); arrival skew mean 81.7 max 876 cycles; release latency 0 cycles; 0 fenced, fence drain 0 cycles; SG wait 55557 cycles; barrier slots 972
+SG wait by SG index in the WG: 3238 8936 7092 9114 6934 8183 4926 7134
   pc  line barrier                                SG-insts     slots     SG wait
-  14    37 bar.sync                                    128         0        4535
-  26    52 bar.sync                                   1024       967       38038
+  18    44 barrier.wait                                128        64       11620
+  40    69 barrier.wait                               1024       908       43937
 ```
 
-The barrier inside the loop (line 52) takes almost all of the wait. The *SG wait by SG index* row is the load-imbalance view: an SG that waits much longer than its neighbours finishes its share of the work early. In Python the same numbers are in `stats.barrier`, and `stats.barrier_table()` prints the table. [Lab 12](teaching.html#lab-12-barriers-and-load-imbalance-in-a-work-group) measures barrier cost and load imbalance step by step with `barrier_imbalance.simt`, and the complete model, including the ITS and MIMD execution models, is in [Barrier timing](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md#barrier-timing).
+The barrier inside the loop (line 69) takes most of the wait. The *SG wait by SG index* row is the load-imbalance view: an SG that waits much longer than its neighbours finishes its share of the work early. In Python the same numbers are in `stats.barrier`, and `stats.barrier_table()` prints the table. [Lab 12](teaching.html#lab-12-barriers-and-load-imbalance-in-a-work-group) measures barrier cost and load imbalance step by step with `barrier_imbalance.simt`. The complete model, including the ITS and MIMD execution models, is in [Barrier timing](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md#barrier-timing).
 
 To *watch* a barrier gather its SGs, step the launch in the GUI and open the **Cores** tab. Every WG of the selected CU has a ring that fills as its SGs arrive (arrived over expected), and the SG table marks the SGs waiting there. From Python, a stepped launch (`dev.begin(...)`) gives the same data: `run.cores()` lists each WG's `barriers` with `arrived`, `expected` and `waiting`, and `run.barrier_waits()` lists every waiting SG with its barrier, the cycle it arrived and, once the barrier has completed, the cycle it resumes.
 
@@ -273,7 +285,7 @@ Think of them as a barrier that carries data. Each SG waits until every live SG 
 
 ### Fences and memory scopes
 
-A fence (`membar`) makes an SG wait until its earlier memory operations are done. How much more it has to do depends on *who* needs to see those operations, so fences, barriers and atomics take a **scope**:
+A fence (`fence`) makes an SG wait until its earlier memory operations are done. How much more it has to do depends on *who* needs to see those operations, so fences, barriers and atomics take a **scope**:
 
 | Scope | Who must see the effect |
 |---|---|
@@ -282,9 +294,9 @@ A fence (`membar`) makes an SG wait until its earlier memory operations are done
 | `.dev` | Every CU of the device |
 | `.sys` | The device and the host |
 
-and an **ordering**: `.relaxed`, `.acquire`, `.release`, `.acq_rel` or `.sc`. A plain `membar` is `.sc` at device scope.
+and an **ordering**: `.relaxed`, `.acquire`, `.release`, `.acq_rel` or `.sc`. A plain `fence` is `.sc` at device scope.
 
-Under the default `coherent` memory model every store is visible at once, so the scopes only change what the SG waits for. Under `memory_model = "relaxed"` each CU's L1 can hold stale copies, and the scope starts to matter: an acquire at device scope also invalidates the CU's L1, while a WG-scope fence needs nothing more than the wait, because the SGs of a WG share one L1. `bar.sync.dev` is a barrier and a device-scope fence in one; it is what OpenCL's `work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device)` becomes.
+Under the default `coherent` memory model every store is visible at once, so the scopes only change what the SG waits for. Under `memory_model = "relaxed"` each CU's L1 can hold stale copies, and the scope starts to matter: an acquire at device scope also invalidates the CU's L1, while a WG-scope fence needs nothing more than the wait, because the SGs of a WG share one L1. `barrier.wait.dev` is a barrier and a device-scope fence in one; it is what OpenCL's `work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_device)` becomes.
 
 `examples/gpu/message_passing.simt` shows why a consumer needs its fence. A producer WG writes 42 and then sets a flag; a consumer WG on another CU, which read the message once before, waits for the flag and reads the message again. The last scalar turns the consumer's fence on or off:
 
@@ -293,7 +305,7 @@ simpipe gpu examples/gpu/message_passing.simt --grid 2 --block 32 -s memory_mode
     --buffer u32:1:zero --buffer u32:1:zero --buffer u32:2:zero --scalar 0
 ```
 
-Without the fence the consumer reads `0` from its stale L1 line, although the flag said the message was there; with `--scalar 1` it reads `42`. Under the coherent model it reads `42` either way. The [GPU reference](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md#synchronization) has the full table of what each fence, ordering and barrier does.
+Without the fence, the consumer reads `0` from its stale L1 line, even though the flag said the message was there. With `--scalar 1` it reads `42`. Under the coherent model it reads `42` either way. The [GPU reference](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md#synchronization) has the full table of what each fence, ordering and barrier does.
 
 ### Synchronizing the whole grid
 
@@ -320,7 +332,7 @@ buffer 2 (u32[1]): [5000]
 
 The eight partials add up to 5,000. The 15.2% *barrier* slots are the SGs waiting at the collectives and at the grid barrier.
 
-The grid barrier is timed as an arrival counter at the L2: each WG's arrival is an atomic there, and the WGs continue one round trip after the last arrival was counted. It is also a device-scope release and acquire: an SG waits for its own memory operations before it arrives, and under the relaxed memory model every CU's L1 is invalidated when the grid continues, so every WG sees the others' stores. A grid that does not fit on the device at once is rejected before it starts, with an error that says how many WGs fit:
+The grid barrier is timed as an arrival counter at the L2. Each WG's arrival is an atomic there, and the WGs continue one round trip after the last arrival was counted. It is also a device-scope release and acquire: an SG waits for its own memory operations before it arrives, and under the relaxed memory model every CU's L1 is invalidated when the grid continues, so every WG sees the others' stores. A grid that doesn't fit on the device at once is rejected before it starts, with an error that says how many WGs fit:
 
 ```output
 simpipe: config error: a cooperative launch needs every WG resident at once, but the grid has 64 WGs and at most 32 fit (8 per CU on 4 CUs, limited by SGs); use fewer WGs (or smaller ones) and loop over the work
@@ -334,13 +346,13 @@ A barrier that some SGs never reach would hang a real GPU. simpipe stops the ker
 
 ```simt
 .kernel split_barrier
-    mov r1, %tid.x
-    setp.lt.u32 p0, r1, 32
+    mov r1, %lid.x
+    cmp.lt.u32 p0, r1, 32
     @p0 bra FIRST
-    bar.sync 0                  // SGs 1-3 wait here
+    barrier.wait 0              // SGs 1-3 wait here
     exit
 FIRST:
-    bar.sync 1                  // SG 0 waits here
+    barrier.wait 1              // SG 0 waits here
 ```
 
 ```shell
@@ -352,7 +364,9 @@ simpipe: kernel `split_barrier` deadlocked at cycle 222: SGs wait at synchroniza
   WG (0,0,0) on CU 0: barrier 1 (line 8) waits for 4 SGs, 1 arrived (waiting: SGs 0); barrier 0 (line 5) waits for 4 SGs, 3 arrived (waiting: SGs 1-3)
 ```
 
-Other mistakes are caught when they happen: mismatched thread counts on one barrier, an SG arriving twice in one barrier phase, and a guard on a barrier (`@p0 bar.sync`, rejected by the assembler: branch around the barrier instead).
+Other mistakes are caught when they happen: mismatched thread counts on one barrier, an SG arriving twice in one barrier phase, and a guard on a barrier (`@p0 barrier.wait`, rejected by the assembler: branch around the barrier instead).
+
+<!-- tab: Divergence and atomics -->
 
 ## Divergence and automatic reconvergence
 
@@ -367,13 +381,13 @@ simpipe gpu examples/gpu/divergence_demo.simt --grid 2 --block 64 --buffer u32:1
 ```output
 .kernel divergence_demo
 // regs/thread: 8  local mem: 0 B  params: 1
-     0  ld.param r0, [0]
-     1  mov r1, %tid.x
-     2  mov r2, %ctaid.x
-     3  mov r3, %ntid.x
-     4  mad.lo.u32 r4, r2, r3, r1
+     0  ld.arg r0, [0]
+     1  mov r1, %lid.x
+     2  mov r2, %wgid.x
+     3  mov r3, %wgsize.x
+     4  mad.u32 r4, r2, r3, r1
      5  and r5, r1, 1
-     6  setp.eq.u32 p0, r5, 0
+     6  cmp.eq.u32 p0, r5, 0
      7  mov r6, 0
      8  @p0 bra EVEN                                // reconverge at JOIN (pc 26)
      9  add r6, r6, 3
@@ -443,12 +457,12 @@ buffer 0 (u32[128]): [40, 24, 40, 24, 40, 24, 40, 24, ...]
 
 Both paths run one after the other with half the lanes idle, so SIMD efficiency drops to 71.7%. You can watch it happen: step the launch in the GUI and select an SG in the **Cores** tab. Its lane strip shows the active half, and its details list the reconvergence stack: the path running, the path waiting, and the entry that resumes all lanes at `JOIN`. Under ITS the same panel lists the lane groups by PC and the convergence barrier at `JOIN`, with the lanes already waiting there.
 
-A branch is free when all lanes of an SG agree; it costs only when they do not. When the two paths are short, predication avoids the branch altogether. [`parity_select.simt`](kernels/parity_select.simt) computes the same result with one `selp`:
+A branch is free when all lanes of an SG agree; it costs only when they do not. When the two paths are short, predication avoids the branch altogether. [`parity_select.simt`](kernels/parity_select.simt) computes the same result with one `sel`:
 
 ```simt title="parity_select.simt"
     and r5, r1, 1
-    setp.eq.u32 p0, r5, 0          // even lane?
-    selp.u32 r6, 40, 24, p0        // no branch: every lane stays active
+    cmp.eq.u32 p0, r5, 0           // even lane?
+    sel.u32 r6, 40, 24, p0         // no branch: every lane stays active
 ```
 
 | Kernel | SG instructions | SIMD efficiency | Cycles |
@@ -457,7 +471,11 @@ A branch is free when all lanes of an SG agree; it costs only when they do not. 
 | `parity_select` (predicated) | 48 | 100.0% | 361 |
 
 :::note SIMT, ITS and MIMD
-By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling of recent GPUs (per-thread PCs and convergence barriers), or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same; the timing and statistics differ, and code that relies on lanes of one SG making progress independently, such as spin locks between lanes, only completes under ITS and MIMD. Under ITS, lanes waiting to reconverge are released when the running lanes spin: they take `its.yield_backedges` back edges (default 2) of a loop whose exit depends on a value it reads from memory, without a change in what can end the loop (its branch predicates, the registers those are computed from, the values its loads and atomics return). A counter the exit does not test, such as a count of attempts, does not hide a spin. If what can end such a loop keeps changing (a poll whose exit also tests a timeout counter, a walk down a list), the waiting lanes are released after `its.drift_backedges` back edges (default 64) without any lane arriving. A loop whose exit does not depend on memory, such as a loop over a counter whose body loads data, has its trip count set when it starts: it never releases waiting lanes, so however far apart its lanes leave, they reconverge at its exit exactly as under SIMT. A loop whose exit depends on memory reconverges the same way unless its running lanes take `its.drift_backedges` back edges after the last lane left. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
+By default the simulated GPU uses a classic SIMT reconvergence stack. Set `exec_model = "its"` for the independent thread scheduling (ITS) of recent GPUs, with per-thread PCs and convergence barriers, or `exec_model = "mimd"` to run every thread on its own scalar core context. For well-structured kernels the results are the same, but the timing and statistics differ. Code that relies on lanes of one SG making progress independently, such as spin locks between lanes, only completes under ITS and MIMD.
+
+Under ITS, lanes waiting to reconverge are released when the running lanes spin: they take `its.yield_backedges` back edges (default 2) of a loop whose exit depends on a value it reads from memory, without a change in what can end the loop (its branch predicates, the registers those are computed from, the values its loads and atomics return). A counter the exit does not test, such as a count of attempts, does not hide a spin. If what can end such a loop keeps changing (a poll whose exit also tests a timeout counter, a walk down a list), the waiting lanes are released after `its.drift_backedges` back edges (default 64) without any lane arriving.
+
+A loop whose exit does not depend on memory, such as a loop over a counter whose body loads data, has its trip count set when it starts: it never releases waiting lanes, so however far apart its lanes leave, they reconverge at its exit exactly as under SIMT. A loop whose exit depends on memory reconverges the same way unless its running lanes take `its.drift_backedges` back edges after the last lane left. Compare them with `simpipe gpu ... --model all`; see *Execution models* in `examples/gpu/README.md`.
 :::
 
 ## Sub-group shuffles and votes
@@ -466,38 +484,46 @@ Lanes of an SG can exchange registers directly, without local memory or barriers
 
 | Instruction | Meaning |
 |---|---|
-| `shfl.idx.b32 d, a, b` | `d` = `a` from lane `b` modulo the SG size |
-| `shfl.up.b32 d, a, b` | from lane `laneid - b` |
-| `shfl.down.b32 d, a, b` | from lane `laneid + b` |
-| `shfl.xor.b32 d, a, b` | from lane `laneid ^ b` (butterfly) |
-| `vote.any.pred pD, p` / `vote.all.pred` | SG-wide OR / AND of a predicate |
-| `vote.ballot.b32 d, p` | Bit mask of the lanes where `p` is true |
+| `sgshuffle.idx.b32 d, a, b` | `d` = `a` from lane `b` modulo the SG size |
+| `sgshuffle.up.b32 d, a, b` | from lane `lane - b` |
+| `sgshuffle.down.b32 d, a, b` | from lane `lane + b` |
+| `sgshuffle.xor.b32 d, a, b` | from lane `lane ^ b` (butterfly) |
+| `sgvote.any pD, p` / `sgvote.all` | SG-wide OR / AND of a predicate |
+| `sgvote.ballot.b32 d, p` | Bit mask of the lanes where `p` is true |
 
-For `up`, `down` and `xor`, a source lane outside the SG gives the caller its own value; so does an inactive source lane, for every mode. `examples/gpu/sg_shuffle_reduce.simt` reduces an SG's values entirely in registers in log2(32) = 5 steps:
+For `up`, `down` and `xor`, a source lane outside the SG gives the caller its own value; so does an inactive source lane, for every mode. `examples/gpu/sg_shuffle_reduce.simt` reduces an SG's values entirely in registers in log2(32) = 5 steps. Because a missing source lane returns the caller's own value, each lane adds the shuffled value only when its source lane exists, and the first offset covers the SG's lanes, so the sum is right for any SG size and for the partial SG at the end of a WG:
 
 ```simt
-    mov r9, %warpsize
-    shr r9, r9, 1               // offset = warpsize / 2
+    mov r11, %lane
+    sub r13, r5, r11            // first thread of this SG in the WG
+    sub r13, r4, r13            // threads of the WG from there on
+    mov r12, %sgsize
+    min.u32 r13, r13, r12       // lanes of this SG
+    sub r9, r13, 1
+    clz.b32 r9, r9
+    shr r9, 0x80000000, r9      // offset = smallest power of two >= lanes / 2
+    cmp.eq.u32 p1, r9, 0
+    @p1 bra REDUCED             // a single lane has nothing to add
 SHUFFLE:
-    setp.eq.u32 p1, r9, 0
-    @p1 bra REDUCED
-    shfl.down.b32 r10, r7, r9   // value from lane + offset
-    add r7, r7, r10
+    sgshuffle.down.b32 r10, r7, r9 // value from lane + offset
+    add r14, r11, r9
+    cmp.lt.u32 p4, r14, r13     // the source lane exists
+    @p4 add r7, r7, r10
     shr r9, r9, 1
-    bra SHUFFLE
+    cmp.ne.u32 p1, r9, 0
+    @p1 bra SHUFFLE
 REDUCED:
-    mov r11, %laneid
-    setp.ne.u32 p2, r11, 0
+    cmp.ne.u32 p2, r11, 0
     @p2 exit
     atom.global.add.u32 r12, [r1], r7
     exit
 ```
 
-On the same 4096 values it needs 6,528 SG instructions and 1,909 cycles, against 10,928 instructions and 2,470 cycles for the local-memory tree, and it uses no barriers at all.
+On the same 4096 values it needs 7,808 SG instructions and 2,236 cycles, against 11,440 instructions and 2,557 cycles for the local-memory tree, and it uses no barriers at all.
 
 ## Atomics
 
-`atom.global.OP.T d, [addr], b` performs a read-modify-write at the L2 and returns the old value; `OP` is `add`, `min`, `max`, `exch`, `cas`, `and`, `or` or `xor` (`cas` takes a third operand). `atom.shared` does the same on local memory. Atomics to the same 32-byte sector, from any SG or CU, are serialized, so contention matters (set `atomic_unit = "address"` to serialize only atomics to the same address). `examples/gpu/histogram_atomic.simt` counts values into bins:
+`atom.global.OP.T d, [addr], b` performs a read-modify-write at the L2 and returns the old value; `OP` is `add`, `min`, `max`, `exch`, `cas`, `and`, `or` or `xor` (`cas` takes a third operand). `atom.local` does the same on local memory. Atomics to the same 32-byte sector, from any SG or CU, are serialized, so contention matters (set `atomic_unit = "address"` to serialize only atomics to the same address). `examples/gpu/histogram_atomic.simt` counts values into bins:
 
 ```shell
 simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
@@ -510,7 +536,9 @@ simpipe gpu examples/gpu/histogram_atomic.simt --grid 16 --block 256 \
 | 16 | 1,938 | Two lanes per bin in each SG (two passes), and every SG shares the same two sectors |
 | 256 | 1,229 | Neighbouring lanes hit different bins: one pass, little contention |
 
-A common optimization is a per-WG histogram in local memory (`atom.shared.add`), merged into global memory once per WG.
+A common optimization is a per-WG histogram in local memory (`atom.local.add`), merged into global memory once per WG.
+
+<!-- tab: Performance -->
 
 ## Occupancy and its limiter
 
@@ -521,7 +549,7 @@ A common optimization is a per-WG histogram in local memory (`atom.shared.add`),
 | SG slots | `max_warps_per_sm` (SGs per CU) | SGs per WG = WG size / SG size |
 | WG slots | `max_blocks_per_sm` (WGs per CU) | One per WG |
 | Registers | `regs_per_sm`, `reg_alloc_granularity` | Registers per thread (highest register used + 1, or `.reg N`) |
-| Local memory | `shared_mem_per_sm` (local memory per CU) | `.shared` bytes per WG |
+| Local memory | `shared_mem_per_sm` (local memory per CU) | `.local` bytes per WG |
 
 The resource that runs out first is the **limiter**, reported in every summary as `SGs` (`thread contexts` under MIMD, where every thread has a context of its own), `WGs`, `registers` or `local memory`. On `edu-small`, `reduce_shared` (16 registers, 1 KiB local memory, 256 threads) fits 4 WGs per CU, limited by SG slots. Shrink the register file and registers become the limiter:
 
@@ -531,11 +559,11 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 ```
 
 ```output
-cycles 2997  SG-insts 10928  IPC 3.646  SIMD eff 96.0%
-occupancy achieved 41.2% / theoretical 50.0% (limited by registers, 2 WGs/CU)
+cycles 3039  SG-insts 11440  IPC 3.764  SIMD eff 96.2%
+occupancy achieved 41.4% / theoretical 50.0% (limited by registers, 2 WGs/CU)
 ```
 
-Half the occupancy costs 21% more cycles here. Small WGs show another limit: with 64-thread WGs, `divergence_demo` reports *limited by WGs, 8 WGs/CU*: 8 WGs of 2 SGs fill only half of the 32 SG slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
+Half the occupancy costs 19% more cycles here. Small WGs hit another limit. With 64-thread WGs, `divergence_demo` reports *limited by WGs, 8 WGs/CU*: 8 WGs of 2 SGs fill only half of the 32 SG slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
 
 :::tip Occupancy is a means, not a goal
 Higher occupancy helps when SGs stall on latency. A kernel with plenty of independent work per thread can run at full speed with modest occupancy, and using more registers or local memory per thread can be worth a lower occupancy.
@@ -554,7 +582,7 @@ simpipe gpu docs/guide/kernels/strided_copy.simt --grid 16 --block 256 \
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
 | 2 | 1,024 | 66.7% | 1,432 |
-| 32 | 4,096 | 22.2% | 3,328 |
+| 32 | 4,096 | 22.2% | 3,338 |
 
 The loads alone go from 4 to 32 sectors per SG at stride 32 (12.5% efficiency); the stores stay coalesced. The fix is almost always in the data layout: store arrays of structures as structures of arrays, or stage a tile through local memory and read it transposed there.
 
@@ -573,6 +601,8 @@ simpipe gpu docs/guide/kernels/bank_stride.simt --grid 1 --block 1024 --buffer u
 | 32 | 992 | 32-way conflict: 31 extra cycles |
 
 Padding a local-memory array by one word per row (for example a 16 x 17 tile instead of 16 x 16) is the standard fix for column accesses.
+
+<!-- tab: Matrix and custom units -->
 
 ## 16-bit floats and the matrix unit
 
@@ -637,6 +667,8 @@ latency = 8
 
 A unit may also be a class written in Python with NumPy: see [Python hardware components](python-components.html#gpu-components). Names are checked when a kernel launches ("kernel `k` line 12: xop.pymma: no custom unit named `pymma` (configured: mma)"), and a partial SG is an error, as for `tmac`. `xop` is not available under `exec_model = "mimd"`. Launch statistics list each unit with its instructions and busy cycles (`custom_units`), and the Architecture tab draws the units in every CU next to the matrix units.
 
+<!-- tab: Profiling and L2 -->
+
 ## Profiling with the GPU dashboard
 
 Every launch reports where the issue slots went, and the dominant stall tells you what to try first:
@@ -681,7 +713,7 @@ DRAM traffic includes the write-back of the L2's dirty lines when the launch end
 
 ### Watching the CUs: the Cores tab
 
-The statistics summarize a whole launch. When you want to see *how* it got there, step the launch in the GUI (Launch, Pause, Step) and open the **Cores** tab. It shows every CU of the GPU at the current cycle: its occupancy, its SG slots by state (ready, issued, stalled, at a barrier, done) and how busy its ALU, SFU, LD/ST and matrix pipelines are. Select a CU to see its WGs with a ring for the barrier or collective each one is gathering at, its schedulers and what their issue slots did, and a table of its SGs: each SG's PC and next instruction, its active lanes, what it waits on and for how many more cycles, and the PCs it issued last. Select an SG to see its divergence (the reconvergence stack, or the ITS lane groups), and jump to its instruction in the Kernel tab. After the launch ends, the tab keeps the final state and the last live view.
+The statistics summarize a whole launch. When you want to see *how* it got there, step the launch in the GUI (Launch, Pause, Step) and open the **Cores** tab. It shows every CU of the GPU at the current cycle: its occupancy, its SG slots by state (ready, issued, stalled, at a barrier, done) and how busy its ALU, SFU, LD/ST and matrix pipelines are. Select a CU to see its WGs, each with a ring for the barrier or collective it is gathering at, its schedulers and what their issue slots did, and a table of its SGs. For each SG, the table shows its PC and next instruction, its active lanes, what it waits on and for how many more cycles, and the PCs it issued last. Select an SG to see its divergence (the reconvergence stack, or the ITS lane groups), and jump to its instruction in the Kernel tab. After the launch ends, the tab keeps the final state and the last live view.
 
 <figure class="shot"><a href="../assets/screenshots/25-gpu-cores-live.png"><img src="../assets/screenshots/25-gpu-cores-live.png" width="1600" height="900" loading="lazy" alt="GPU Cores tab: a grid of 16 compute units with state bars and pipeline meters, CU 0 selected with its occupancy, local memory, registers, L1 hits and pipelines, and a table of its sub-groups with PC, instruction, active lanes, state and what each one waits on"></a><figcaption>matmul_tiled on research-medium, paused at cycle 6,000: most SGs of CU 0 wait for memory or for a result, while a few issue.</figcaption></figure>
 
@@ -704,15 +736,15 @@ stats = run.finish()
 ```output
 0 []
 4 []
-8 [('barrier', 5, 8)]
-12 [('barrier', 4, 8)]
+8 [('barrier', 1, 8)]
+12 [('barrier', 6, 8)]
 ```
 
-At cycle 1,300 two of CU 0's four WGs are gathering at a barrier, with 5 and 4 of their 8 SGs arrived. Each SG in `snap["cus"][0]["schedulers"]` carries its state, stall reason, PC and instruction text; `help(gpu.LaunchRun.cores)` lists every field.
+At cycle 1,300 two of CU 0's four WGs are gathering at a barrier, with 1 and 6 of their 8 SGs arrived. Each SG in `snap["cus"][0]["schedulers"]` carries its state, stall reason, PC and instruction text; `help(gpu.LaunchRun.cores)` lists every field.
 
 ## L2 slices and the crossbar
 
-By default the L2 is one cache shared by all CUs, reached for free. Real GPUs cut it into slices, each in front of part of the memory, with an on-chip network between the CUs and the slices. That network has limited bandwidth, and an unlucky access pattern can pile every request onto one slice. Turn both on with two settings:
+By default, the L2 is one cache shared by all CUs and reached for free. Real GPUs cut it into slices, each in front of part of the memory, with an on-chip network between the CUs and the slices. That network has limited bandwidth, and an unlucky access pattern can pile every request onto one slice. Turn both on with two settings:
 
 ```shell
 simpipe gpu examples/gpu/vector_add.simt --grid 64 --block 256 \
@@ -735,7 +767,7 @@ The `L2 slices` line shows the accesses spread evenly (1,536 per slice) and 13,2
 
 * The L1s and the L2 (each slice) cap their outstanding misses at `l1.mshrs` and `l2.mshrs`: a miss allocates at the first cycle at which fewer entries are live and otherwise waits, however many requests of a burst are queued ahead of it (`mshr_stall_cycles`). `LaunchStats.l1` and `LaunchStats.l2` report `mshr_peak_live`, the most entries live at once (the largest over the CUs or slices), and `mshr_overruns`, always 0: misses resolved after bookings ahead of their cycle wait for a free MSHR for their whole latency ([MSHR merges](results.html#mshr-merges) explains the rule).
 * `l2_slices = N` makes N address-interleaved slices. Consecutive `xbar.interleave_bytes` (256) bytes belong to one slice, the next 256 to the next slice, and so on. `l2.size_kb`, `l2.ports` and `l2.mshrs` stay totals: each slice gets a share and has its own ports and miss registers.
-* `xbar` is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves `port_bytes` per cycle (0 = unlimited), and a packet takes `latency` cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network; an atomic sends the control word plus its lanes' operands and gets their old values back (`red`, which returns nothing, gets an 8-byte acknowledgement).
+* `xbar` is the crossbar between the CUs and the slices. Each CU and each slice has a port per direction that moves `port_bytes` per cycle (0 = unlimited), and a packet takes `latency` cycles between ports. A load miss sends an 8-byte request and gets its 32-byte sector back; a store carries its sector and is not acknowledged over the network; an atomic sends the control word plus its lanes' operands and gets their old values back (`atom.noret`, which returns nothing, gets an 8-byte acknowledgement).
 
 `LaunchStats.l2_slices` and `LaunchStats.xbar` hold the details. Three experiments to try:
 
@@ -746,6 +778,8 @@ The `L2 slices` line shows the accesses spread evenly (1,536 per slice) and 13,2
 | A narrow crossbar: `port_bytes = 16` | A CU needs two cycles per 32-byte sector; streaming kernels become crossbar-bound (`xbar.contention_cycles`) |
 
 The presets keep one slice and an ideal crossbar, so their results do not change unless you ask for slices.
+
+<!-- tab: Streams and plans -->
 
 ## Streams, timed copies and launch plans
 
@@ -771,7 +805,7 @@ host link: 3 uploads (12288 B), 3 downloads (12288 B)
 total 11558 cycles: copies 10560 (91.4%), kernel 998
 ```
 
-The copies take 91% of the time. A copy of `b` bytes takes `host_link.latency + ceil(b / bytes_per_cycle)` cycles, where the link moves `bytes_per_cycle = host_link.bandwidth_gbs / clock_ghz` bytes per GPU cycle (defaults: 1400 cycles, about 1 microsecond at 1.4 GHz, and 15.96 GB/s, 11.4 bytes per cycle at 1.4 GHz), so each 4 KiB buffer costs 1,760 cycles. The bandwidth is a rate in time: at a higher `clock_ghz` the transfer takes more cycles and the same time, while the latency stays a number of GPU cycles. Copies in the same direction wait for each other; uploads and downloads overlap unless `host_link.full_duplex = false`.
+The copies take 91% of the time. A copy of `b` bytes takes `host_link.latency + ceil(b / bytes_per_cycle)` cycles, where the link moves `bytes_per_cycle = host_link.bandwidth_gbs / clock_ghz` bytes per GPU cycle. The defaults are a latency of 1400 cycles (about 1 microsecond at 1.4 GHz) and 15.96 GB/s (11.4 bytes per cycle at 1.4 GHz), so each 4 KiB buffer costs 1,760 cycles. The bandwidth is a rate in time: at a higher `clock_ghz`, the transfer takes more cycles but the same time, while the latency stays a number of GPU cycles. Copies in the same direction wait for each other; uploads and downloads overlap unless `host_link.full_duplex = false`.
 
 The usual cure is overlap: copy the next piece of work while the GPU computes on the current one. To try it, write a **launch plan**: buffers, kernels and a list of commands on **streams**. Commands of one stream run in order, and different streams overlap. `record` marks a point of a stream and `wait` holds another stream until that point.
 
@@ -840,9 +874,13 @@ c (f32[4096]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 y (f32[4096]): [2.7674, 1.9382, 2.8727999, 2.1984, 1.2416, 1.7674, 2.4234, 1.5234001, ...]
 ```
 
-Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but `vadd` runs while stream 1 is still uploading, and `saxpy` while stream 0 downloads. `--json FILE` writes the whole result, with the statistics of every kernel. A buffer's `init` is its host data (`zero`, `iota`, `ones`, `rand` with an optional `seed`, a number, or a list); device buffers start at zero until an `upload`. Launch arguments are buffer names, integers or floats. A launch the GPU can never run (a WG that does not fit on a CU, too few arguments, or a kernel that uses `grid.sync`: streams have no cooperative launch) is refused before the plan starts.
+Every command shows its stream and its start and end cycles, followed by the first values of every downloaded buffer. The two streams' uploads share the host link, so stream 1's first upload ends later than stream 0's, but `vadd` runs while stream 1 is still uploading, and `saxpy` while stream 0 downloads. `--json FILE` writes the whole result, with the statistics of every kernel. A buffer's `init` is its host data (`zero`, `iota`, `ones`, `rand` with an optional `seed`, a number, or a list; `rand` starts the generator of `simpipe gpu --buffer` anew for every buffer, from its `seed`, default `0x12345678`); device buffers start at zero until an `upload`. Launch arguments are buffer names, integers or floats. A launch the GPU can never run (a WG that does not fit on a CU, too few arguments, or a kernel that uses `grid.sync`: streams have no cooperative launch) is refused before the plan starts.
 
-How concurrent kernels share the GPU: a CU runs the WGs of one kernel at a time. Every cycle the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill; a younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain. A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most `ceil(WGs / CUs)` of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Once one of its WGs has finished while older kernels still hold CUs, those CUs are taken to be held for good, and the shares go over the CUs left: a younger kernel that has only one free CU for a long time fills it up to the occupancy limit. Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.
+How do concurrent kernels share the GPU? A CU runs the WGs of one kernel at a time. Every cycle, the running kernels are visited oldest first, and each may start WGs on the CUs that hold no WGs of another kernel. An older kernel keeps every CU it can fill. A younger kernel starts on the CUs left free (when the older one has fewer WGs than CUs, or none left to start) and takes over CUs as they drain.
+
+A younger kernel spreads its WGs as it would on an idle GPU: a CU takes at most `ceil(WGs / CUs)` of them, and no more than an even share of the WGs still to start over the CUs that hold none of its WGs yet, so the WGs go to each CU as it frees up instead of filling the first CUs to drain. Once one of its WGs has finished while older kernels still hold CUs, those CUs are taken to be held for good, and the shares go over the CUs left: a younger kernel that has only one free CU for a long time fills it up to the occupancy limit.
+
+Two small kernels therefore run side by side, on different CUs, and two kernels that each fill the GPU take about as long as running them one after the other, or less. Running kernels share the L2, the crossbar and the DRAM, so each kernel's memory statistics include the others' traffic.
 
 From Python:
 
@@ -867,9 +905,11 @@ for cmd in res.commands:
 
 `dev.run_plan_file("overlap.toml")` runs a plan file, and the Rust API is `gpu::stream::Plan` with `Gpu::run_plan`.
 
+<!-- tab: Reference -->
+
 ## ISA quick reference
 
-`T` is a type suffix: `.u32`, `.s32`, `.f32`, `.b32`, and the packed 16-bit floats `.f16x2 .bf16x2`; memory accesses also accept `.u8 .s8 .u16 .s16 .f16 .bf16`. Vector operands name consecutive registers: `{r4, r5, r6, r7}` or `{r4..r7}`. Operands are registers `r0`-`r255`, predicates `p0`-`p7`, special registers, or immediates (decimal, `0x` hex, `0b` binary, floats such as `1.5` for `.f32`).
+`T` is a type suffix: `.u32`, `.s32`, `.f32`, `.b32`, and the packed 16-bit floats `.f16x2 .bf16x2`; memory accesses also accept `.u8 .s8 .u16 .s16 .f16 .bf16`. Vector operands name consecutive registers: `{r4, r5, r6, r7}` or `{r4..r7}`. Operands are registers `r0`-`r254` (the presets allow 255 registers per thread, `max_regs_per_thread`; `r255` needs a limit of 256), predicates `p0`-`p7`, special registers, or immediates (decimal, `0x` hex, `0b` binary, floats such as `1.5` for `.f32`).
 
 | Instruction | Semantics | Unit |
 |---|---|---|
@@ -881,31 +921,52 @@ for cmd in res.commands:
 | `neg`, `abs.T d, a`; `min`, `max.T d, a, b` | | ALU |
 | `and`, `or`, `xor d, a, b`; `not d, a` | Bitwise | ALU |
 | `shl d, a, b`; `shr.{u32,s32} d, a, b` | Shifts (logical or arithmetic) | ALU |
-| `setp.CMP.T pD, a, b` | `CMP` is `eq ne lt le gt ge` | ALU |
-| `selp.T d, a, b, [!]p` | `d = p ? a : b` | ALU |
-| `rcp`, `sqrt`, `rsqrt`, `sin`, `cos`, `ex2`, `lg2.f32 d, a` | Transcendentals | SFU |
+| `cmp.CMP.T pD, a, b` | `CMP` is `eq ne lt le gt ge` | ALU |
+| `sel.T d, a, b, [!]p` | `d = p ? a : b` | ALU |
+| `rcp`, `sqrt`, `rsqrt`, `sin`, `cos`, `exp2`, `log2.f32 d, a` | Transcendentals | SFU |
 | `cvt[.rni/.rzi/.rmi/.rpi].DT.ST d, a` | Type conversion | ALU |
-| `ld.{global,shared}.T d, [addr]`; `st.{global,shared}.T [addr], a` | Load and store; `[rN]`, `[rN+imm]`, `[imm]` | LDST |
-| `ld/st.{global,shared}.{v2,v4}.T` | Vector load and store of 2 or 4 consecutive registers | LDST |
-| `ld.param d, [i]` | Launch parameter `i` | ALU |
-| `atom.{global,shared}.OP.T d, [addr], b [, c]` | Atomic read-modify-write; returns the old value | LDST |
-| `red.{global,shared}.OP.T [addr], b` | Atomic without a result: the SG does not wait for it | LDST |
-| `vote.{any,all}.pred pD, [!]p`; `vote.ballot.b32 d, [!]p` | SG votes | ALU |
-| `shfl.{idx,up,down,xor}.b32 d, a, b [, w]` | SG shuffles, optionally within segments of `w` lanes | ALU |
+| `ld.{global,local}.T d, [addr]`; `st.{global,local}.T [addr], a` | Load and store; `[rN]`, `[rN+imm]`, `[imm]` | LDST |
+| `ld/st.{global,local}.{v2,v4}.T` | Vector load and store of 2 or 4 consecutive registers | LDST |
+| `ld.arg d, [i]` | Launch argument `i` | ALU |
+| `atom.{global,local}.OP.T d, [addr], b [, c]` | Atomic read-modify-write; returns the old value | LDST |
+| `atom.noret.{global,local}.OP.T [addr], b` | Atomic without a result: the SG does not wait for it | LDST |
+| `sgvote.{any,all} pD, [!]p`; `sgvote.ballot.b32 d, [!]p` | SG votes | ALU |
+| `sgshuffle.{idx,up,down,xor}.b32 d, a, b [, w]` | SG shuffles, optionally within segments of `w` lanes | ALU |
 | `sgreduce.OP.T d, a`; `sgscan[.excl].OP.T d, a` | SG-wide reduction and prefix scan (`add min max`) | ALU |
-| `popc`, `clz`, `brev.b32 d, a`; `bfe`, `bfi`, `perm` | Bit counting, bit reverse, bit-field extract and insert, byte permute | ALU |
+| `popcount`, `clz`, `bitrev.b32 d, a`; `bfe`, `bfi`, `perm` | Bit counting, bit reverse, bit-field extract and insert, byte permute | ALU |
 | `dot4.s32.s8 d, a, b, c` | `c` plus the dot product of the four bytes of `a` and `b` | ALU |
 | `add`, `mul`, `fma`, ... `.f16x2` / `.bf16x2` | Two 16-bit floats per register, correctly rounded | ALU |
 | `tmac.m16n16k16.f32.f16 D, A, B, C` | SG-wide tile multiply-accumulate on the matrix unit | MATRIX |
 | `bra label` | Branch; diverges when guarded and lanes disagree | CTRL |
-| `bar.sync[.S] [id [, n]]`; `bar.arrive[.S] id [, n]` | WG barrier `id` (0 to 15), optionally for `n` threads; `arrive` does not wait. With a scope `S` (`wg dev sys`) also a fence: it completes once the arriving SGs' earlier global accesses have | CTRL |
-| `membar[.O][.S]` | Fence: wait for this SG's outstanding memory operations (except at `.sg`); under `memory_model = "relaxed"` an acquire at `.dev` or `.sys` (the default) also invalidates the CU's L1 | CTRL |
+| `barrier.wait[.S] [id [, n]]`; `barrier.arrive[.S] id [, n]` | WG barrier `id` (0 to 15), optionally for `n` threads; `arrive` does not wait. With a scope `S` (`wg dev sys`) also a fence: it completes once the arriving SGs' earlier global accesses have | CTRL |
+| `fence[.O][.S]` | Fence: wait for this SG's outstanding memory operations (except at `.sg`); under `memory_model = "relaxed"` an acquire at `.dev` or `.sys` (the default) also invalidates the CU's L1 | CTRL |
 | `wgreduce.OP.T d, a`; `wgscan[.excl].OP.T d, a`; `wgbcast.b32 d, a, id` | WG-wide reduction, prefix scan and broadcast (`add min max`) | CTRL |
 | `grid.sync` | Grid-wide barrier (cooperative launches) | CTRL |
 | `exit`, `ret` | End the executing lanes | CTRL |
 | `nop` | | CTRL |
 
-Directives: `.kernel name` starts a kernel (a file may contain several; select one with `--kernel`), `.shared BYTES` reserves local memory per WG, `.reg N` reserves registers. Comments start with `//` or `#`. Every kernel ends with an implicit `exit`.
+Directives: `.kernel name` starts a kernel (a file may contain several; select one with `--kernel`), `.local BYTES` reserves local memory per WG, `.reg N` reserves registers, `.params` declares the arguments' kinds. Comments start with `//` or `#`. Every kernel ends with an implicit `exit`.
+
+### Legacy spellings {#legacy-spellings}
+
+The ISA is simpipe's own. Its first releases spelled some names after an existing GPU virtual assembly language; the names above replaced them in v0.1.8. The older spellings are still accepted, with no warning, and assemble to exactly the same program, so existing kernels keep working; listings, the profile and error messages show the names above.
+
+| Legacy | Primary | Legacy | Primary |
+|---|---|---|---|
+| `%tid` | `%lid` | `setp` | `cmp` |
+| `%ntid` | `%wgsize` | `selp` | `sel` |
+| `%ctaid` | `%wgid` | `mad.lo`, `mul.lo` | `mad`, `mul` |
+| `%nctaid` | `%nwg` | `ld.param` | `ld.arg` |
+| `%laneid` | `%lane` | `.shared` (space and directive) | `.local` |
+| `%warpid` | `%sgid` | `bar.sync`, `bar` | `barrier.wait` |
+| `%warpsize` | `%sgsize` | `bar.arrive` | `barrier.arrive` |
+| `%smid` | `%cuid` | `membar` | `fence` |
+| `.cta`, `.gl` (scopes) | `.wg`, `.dev` | `red` | `atom.noret` |
+| `ex2`, `lg2` | `exp2`, `log2` | `vote` | `sgvote` |
+| `popc` | `popcount` | `shfl` (mode `.bfly`) | `sgshuffle` (mode `.xor`) |
+| `brev` | `bitrev` | `.sync`, `.pred`, `.uni` | (no effect; dropped) |
+
+Names that are generic or already simpipe's own are unchanged: the arithmetic and bit-field instructions, `cvt` and its IEEE rounding suffixes (`.rn .rz .rm .rp`, `.rni ...`), `fma`, the type suffixes, `bra`, `exit`, `atom`, `grid.sync`, the SG and WG collectives, `dot4`, `tmac`, `xop` and the directives.
 
 The complete reference, including 16-bit floating point, the matrix unit and its fragment layout, the memory models, the timing model, the GPU presets and the known simplifications, is in [`examples/gpu/README.md`](https://github.com/leondavi/simpipe/blob/master/examples/gpu/README.md). Prefer to write C-like code? See [OpenCL kernels](opencl.html).
 
@@ -915,7 +976,7 @@ The complete reference, including 16-bit floating point, the matrix unit and its
 |---|---|
 | `vector_add.simt` | Indexing, bounds checks, perfectly coalesced loads |
 | `saxpy.simt` | A memory-bound kernel, `fma`, `f32` parameters |
-| `reduce_shared.simt` | Local memory, `bar.sync`, tree reduction, divergence inside a loop |
+| `reduce_shared.simt` | Local memory, `barrier.wait`, tree reduction, divergence inside a loop |
 | `matmul_naive.simt` | 2-D grids, broadcast and coalesced loads |
 | `matmul_tiled.simt` | Local-memory tiling: 8 times fewer global transactions |
 | `histogram_atomic.simt` | Global atomics and contention |

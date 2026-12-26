@@ -1,7 +1,7 @@
 ---
 title: Multithreaded programs
 description: Run pthreads and OpenMP programs on several cores with shared memory, coherent caches and an on-chip interconnect, and measure speedup, parallel efficiency, coherence traffic and false sharing with a bundled parallel benchmark suite.
-lede: Add one switch and simpipe runs a statically linked pthreads or OpenMP program as a single process whose threads share memory and spread over every core, with a coherence directory and an interconnect between the cores and the L3. This page shows how to run one, what the model covers, and how to read and measure the results.
+lede: Add one switch and simpipe runs a statically linked pthreads or OpenMP program as a single process whose threads share memory and spread over every core, with a coherence directory and an interconnect between the cores and the L3. This page shows you how to run one, what the model covers, and how to read and measure the results.
 ---
 
 ## Running a multithreaded program
@@ -40,13 +40,17 @@ coherence (mesi): c2c 192  invalidations 97  upgrades 69  downgrades 182  cohere
 ...
 ```
 
-The **multicore section** of the report answers the first questions you have about a parallel run: did the work spread evenly, and where did the time go? It has one line per core (IPC, instructions and their share, L1D miss rate, coherence misses) and one line per software thread (instructions, IPC while it was on a core, the cores it ran on, and how it spent its life; the columns are explained in [Per-thread statistics](#per-thread-statistics)). Here the main thread (1000) creates four workers, waits for them in a futex for 88% of its life, and the four workers each run on a core of their own from start to finish. A program that marks a region of interest also gets a `region of interest` line with its cycles (see [Measuring parallel programs](#measuring-parallel-programs)).
+The **multicore section** of the report answers the first questions you have about a parallel run: did the work spread evenly, and where did the time go? It has one line per core (IPC, instructions and their share, L1D miss rate, coherence misses) and one line per software thread (instructions, IPC while it was on a core, the cores it ran on, and how it spent its life). [Per-thread statistics](#per-thread-statistics) explains the columns.
+
+Here the main thread (1000) creates four workers and waits for them in a futex (the Linux wait primitive behind locks, condition variables and joins) for 88% of its life, while the four workers each run on a core of their own from start to finish. A program that marks a region of interest also gets a `region of interest` line with its cycles (see [Measuring parallel programs](#measuring-parallel-programs)).
 
 On more than eight cores the section stays readable: it shows the eight cores with the most coherence misses and the eight threads with the most instructions, then a summary line (IPC range, load imbalance, instruction range), and it sums the private caches per level (`l1d x16`).
 
 ### Every core and every thread
 
-`--cores-report` prints everything about every core and thread. In a multithreaded run the multicore section lists every core and every thread, however many there are. After the report comes a compact table of the state at the end of the run: per core its instructions, IPC, branch MPKI, L1D miss rate, energy and last stall, and per thread its state, last core, instructions and PC. The table is the data the GUI's [Cores tab](gui.html#cores-and-threads) shows live, and it works for single-process runs too. With `-q`, simpipe prints only the summary line, the section and the table, which is handy in scripts. (`--threads-report` is another name for the option.)
+`--cores-report` prints everything about every core and thread. In a multithreaded run the multicore section lists every core and every thread, however many there are.
+
+After the report comes a compact table of the state at the end of the run: per core its instructions, IPC, branch MPKI, L1D miss rate, energy and last stall, and per thread its state, last core, instructions and PC. The table is the data the GUI's [Cores tab](gui.html#cores-and-threads) shows live, and it works for single-process runs too. With `-q`, simpipe prints only the summary line, the section and the table, which is handy in scripts. (`--threads-report` is another name for the option.)
 
 ```shell
 simpipe run mt-psum -s cores=4 --multithreaded --cores-report -q -- 4 65536
@@ -92,11 +96,13 @@ Both RISC-V and x86-64 programs work, linked with glibc or musl. The in-order co
 
 ## Bundled examples
 
-Three sets of programs come prebuilt for both ISAs (`mt-psum` is the RISC-V build, `x86/mt-psum` the x86-64 one):
+Three sets of example programs come with simpipe:
 
-- small pthreads examples (`mt-*`), each showing one mechanism,
-- OpenMP kernels (`omp-*`),
-- a parallel benchmark suite (`par-*`, [below](#the-parallel-benchmark-suite)) for measuring scaling.
+- small pthreads examples (`mt-*`), each showing one mechanism, prebuilt for both ISAs,
+- a parallel benchmark suite (`par-*`, [below](#the-parallel-benchmark-suite)) for measuring scaling, also prebuilt for both ISAs,
+- OpenMP kernels (`omp-*`), which you build yourself (see [OpenMP](#openmp)).
+
+For the prebuilt ones, `mt-psum` is the RISC-V build and `x86/mt-psum` the x86-64 one.
 
 Each one checks its own result and prints `ok`. The thread count defaults to the number of hardware contexts the machine offers.
 
@@ -133,7 +139,9 @@ The sources are `examples/multicore/par_*.c`. `examples/multicore/run_suite.py` 
 
 This section describes what simpipe models, so you know which effects you can study and which ones you cannot.
 
-**One process.** The program's memory and its Linux state (open files, heap, mappings, output) belong to the process. Each thread has its own registers, including the RISC-V vector state (`vl`, `vtype` and `v0` to `v31`), and every thread runs with the configured `vector.vlen`. Functional execution still happens one instruction at a time, in the order the timing models fetch instructions, cycle by cycle and core by core. Every run is therefore one sequentially consistent interleaving of the threads, decided only by the simulated timing: the same binary and configuration always produce the same output, interleaving and cycle count. Atomic instructions (RISC-V AMOs, x86-64 `lock` instructions and `xchg`) are atomic by construction, and a store by one thread to the 8 bytes another thread has reserved with `lr` makes that thread's `sc` fail.
+**One process.** The program's memory and its Linux state (open files, heap, mappings, output) belong to the process. Each thread has its own registers, including the RISC-V vector state (`vl`, `vtype` and `v0` to `v31`), and every thread runs with the configured `vector.vlen`.
+
+Functional execution still happens one instruction at a time, in the order the timing models fetch instructions, cycle by cycle and core by core. Every run is therefore one sequentially consistent interleaving of the threads, decided only by the simulated timing. The same binary and configuration always produce the same output, interleaving and cycle count. Atomic instructions (RISC-V AMOs, x86-64 `lock` instructions and `xchg`) are atomic by construction, and a store by one thread to the 8 bytes another thread has reserved with `lr` makes that thread's `sc` fail.
 
 **System calls.** `clone` and `clone3` create threads with the flags glibc and musl use (shared memory, files and signal handlers, a new thread pointer, parent and child thread-id words). `exit` ends one thread, writing 0 to its child-tid word and waking a waiter (this is how glibc's `pthread_join` waits); `exit_group` ends the process. `futex` supports wait (with relative timeouts), wake, requeue, compare-and-requeue, wake-op and the bitset variants (with absolute timeouts on `CLOCK_MONOTONIC` or `CLOCK_REALTIME`). The rest of the set is `set_tid_address`, `gettid`, `sched_yield`, `nanosleep`, `clock_nanosleep`, `sched_getaffinity`, `sched_setaffinity`, `getcpu`, the scheduling queries (`sched_getscheduler`, `sched_getparam`, `sched_get_priority_max` and `_min`; `sched_setscheduler` and `sched_setparam` accept only the default policy) and `membarrier` (query); `rseq` reports that it is not available, as C libraries expect.
 
@@ -154,15 +162,21 @@ With more runnable threads than contexts, a thread is preempted after `sim.threa
 
 **Wrong-path execution.** With `ooo.wrong_path = true`, a thread's wrong path runs on its own registers and a store overlay of its own. Its stores never reach the shared memory, so no other thread reads them and none breaks another thread's `lr` reservation, and the thread stays on its context until the branch resolves. Wrong-path loads and fetches do go through the caches and the coherence protocol, which changes only timing. Like any timing change, that changes the interleaving on several cores, and with it how long spin loops run. On one hardware context the threads interleave by instruction counts and commit exactly the same instructions with and without the wrong path.
 
-**Blocking, timeouts and sleeping.** A futex wait blocks its thread right after the system call. Timeouts and sleeps run on the simulated clock (the time programs read, see [Time](running-programs.html#time)): a timed wait returns `-ETIMEDOUT` when the simulation reaches its deadline, whatever the other threads do, and `nanosleep` or `clock_nanosleep` blocks only the calling thread for the time asked. So `pthread_cond_timedwait`, `pthread_mutex_timedlock`, `sem_timedwait` and `pthread_timedjoin_np` wait as long as they would on a real machine: at 3 GHz a 1 ms timeout is exactly 3,000,000 cycles. When every live thread waits and some wait has a deadline, the cores sit idle until it, and idle cycles cost no host time: the run goes straight to the deadline, however far away. A wait that ends after `sim.max_cycles` stops the run at `sim.max_cycles` (`max_cycles reached`). Whatever `sim.max_cycles`, a run stops at 2^50 cycles (about 4.3 days at 3 GHz) with `cycle limit reached`: only a sleep gets there, and the statistics stay exact below it. If every live thread is blocked without a deadline, the run stops at once with an error that lists each thread and the futex it waits on (or the thread it joins). `simpipe exec --multithreaded`, which runs without timing, counts one cycle per instruction and moves the clock forward when every thread waits.
+**Blocking, timeouts and sleeping.** A futex wait blocks its thread right after the system call. Timeouts and sleeps run on the simulated clock (the time programs read, see [Time](running-programs.html#time)). A timed wait returns `-ETIMEDOUT` when the simulation reaches its deadline, whatever the other threads do, and `nanosleep` or `clock_nanosleep` blocks only the calling thread for the time asked. So `pthread_cond_timedwait`, `pthread_mutex_timedlock`, `sem_timedwait` and `pthread_timedjoin_np` wait as long as they would on a real machine: at 3 GHz a 1 ms timeout is exactly 3,000,000 cycles.
+
+When every live thread waits and some wait has a deadline, the cores sit idle until it. Idle cycles cost no host time: the run goes straight to the deadline, however far away. A wait that ends after `sim.max_cycles` stops the run at `sim.max_cycles` (`max_cycles reached`). Whatever `sim.max_cycles` is, a run stops at 2^50 cycles (about 4.3 days at 3 GHz) with `cycle limit reached`: only a sleep gets there, and the statistics stay exact below it. If every live thread is blocked without a deadline, the run stops at once with an error that lists each thread and the futex it waits on (or the thread it joins). `simpipe exec --multithreaded`, which runs without timing, counts one cycle per instruction and moves the clock forward when every thread waits.
 
 **Limits.** `sim.max_insts` counts the instructions of all threads together. Warm-up, fast-forward, simulating only the region of interest (`sim.roi_only`) and sampled simulation are not available in this mode, and a configuration that asks for them is rejected. The region-of-interest markers still work as a measurement: the whole program is simulated, and the results give the cycles between the first `simpipe_roi(1)` and the next `simpipe_roi(0)`, as `roi` in the JSON.
 
 ## OpenMP
 
-Statically linked OpenMP programs run with either runtime: GCC's libgomp (`gcc -fopenmp -static`) and LLVM's libomp (`clang -fopenmp=libomp -static` against a static `libomp.a`). Nothing about the program needs to change. The team size defaults to the number of hardware contexts, which both runtimes read from the affinity mask, and `OMP_NUM_THREADS`, `OMP_PROC_BIND` and `OMP_PLACES` (`threads`, `cores`) work as usual when you pass them with `--env`.
+Statically linked OpenMP programs run with either runtime: GCC's libgomp (`gcc -fopenmp -static`) and LLVM's libomp (`clang -fopenmp=libomp -static` against a static `libomp.a`). Nothing in the program needs to change. The team size defaults to the number of hardware contexts, which both runtimes read from the affinity mask, and `OMP_NUM_THREADS`, `OMP_PROC_BIND` and `OMP_PLACES` (`threads`, `cores`) work as usual when you pass them with `--env`.
 
-simpipe does not bundle OpenMP programs. A static OpenMP program contains its runtime and C library (libgomp and the GCC runtime: GPL with the runtime library exception; libomp: Apache-2.0; glibc: LGPL), and the bundled programs link only MIT-licensed runtimes (musl). Build the example kernels yourself: [`examples/multicore/build_openmp.sh`](https://github.com/leondavi/simpipe/blob/master/examples/multicore/build_openmp.sh) needs Docker, builds them with the GCC cross compilers in a Debian container (and libomp from the LLVM sources) and writes `examples/multicore/build/{riscv,x86}/`: `omp-kernels` (libgomp), `omp-kernels-llvm` (libomp) and `mt-pthreads-glibc` (`mt-pthreads` against glibc). `omp-kernels` takes `[kernel] [threads] [size]`, where the kernel is `parfor` (static, dynamic and guided loops), `reduction`, `barrier` (single, master, barriers), `critical` (critical sections, atomics, locks), `tasks` (recursive tasks with `taskwait`), or `all` (the default):
+simpipe does not bundle OpenMP programs. A static OpenMP program contains its runtime and C library (libgomp and the GCC runtime: GPL with the runtime library exception; libomp: Apache-2.0; glibc: LGPL), and the bundled programs link only MIT-licensed runtimes (musl).
+
+So you build the example kernels yourself: [`examples/multicore/build_openmp.sh`](https://github.com/leondavi/simpipe/blob/master/examples/multicore/build_openmp.sh) needs Docker, builds them with the GCC cross compilers in a Debian container (and libomp from the LLVM sources) and writes `examples/multicore/build/{riscv,x86}/`: `omp-kernels` (libgomp), `omp-kernels-llvm` (libomp) and `mt-pthreads-glibc` (`mt-pthreads` against glibc).
+
+`omp-kernels` takes `[kernel] [threads] [size]`, where the kernel is `parfor` (static, dynamic and guided loops), `reduction`, `barrier` (single, master, barriers), `critical` (critical sections, atomics, locks), `tasks` (recursive tasks with `taskwait`), or `all` (the default):
 
 ```shell
 examples/multicore/build_openmp.sh
@@ -241,7 +255,9 @@ In Python, `Stats.threads()`, `Stats.thread(tid)` and `Stats.thread_time_shares(
 
 ## Simultaneous multithreading
 
-A wide out-of-order core rarely fills all of its issue slots from one thread: a cache miss or a chain of dependent instructions leaves units idle. Simultaneous multithreading (SMT) fills them from other threads. `ooo.threads` (1 to 8) gives each out-of-order core that many hardware threads, which issue in the same cycles and share most of the core, and lets you measure how much throughput the sharing buys and what it costs each thread. Each thread is a hardware context: with `--multithreaded` the scheduler places the program's threads on them like on separate cores, and without it every thread runs its own copy of the program, as the in-order core's threads do.
+A wide out-of-order core rarely fills all of its issue slots from one thread: a cache miss or a chain of dependent instructions leaves units idle. Simultaneous multithreading (SMT) fills them from other threads. `ooo.threads` (1 to 8) gives each out-of-order core that many hardware threads, which issue in the same cycles and share most of the core, and lets you measure how much throughput the sharing buys and what it costs each thread.
+
+Each thread is a hardware context: with `--multithreaded` the scheduler places the program's threads on them like on separate cores, and without it every thread runs its own copy of the program, as the in-order core's threads do.
 
 ```shell
 simpipe run mt-psum --multithreaded -s ooo.threads=2 -- 2 65536
@@ -257,7 +273,11 @@ threads 2 elements 65536 sum 32610880 ok
   thread 1: IPC 1.1662  insts 524665  fetch 49.8%  ROB 48.5%  IQ 51.0%  retiring 61.0%  bad-spec 0.1%  frontend 11.8%  backend 27.1%
 ```
 
-**What each thread owns.** Its architectural registers, rename map, return-address stack, fetch buffer (`ooo.fetch_buffer` entries), its ring of reorder-buffer entries, its load and store queues and its store buffer. Every thread's architectural registers are reserved out of the physical register files, so the integer and FP files must hold `ooo.threads` x 32 registers plus at least two to rename (the configuration check says how many are needed). The integer and FP files do not grow with the thread count by themselves: a preset sized for one thread may be too small for several, as `ooo-small` (64 FP registers) is for two, and the check then suggests a size that keeps the single-thread rename pool, such as `-s ooo.fp_phys_regs=96`. RISC-V reserves 32 vector registers per thread too: the vector file sizes itself for the thread count (`ooo.vec_phys_regs = 0`, the default, means 32 x `ooo.threads` + 32, which is the 64 of a single-threaded core). A misprediction or a memory-order violation squashes only its own thread, loads are disambiguated against and forward from their own thread's stores only, a fence or system call waits only for its own thread's window to drain, and with `ooo.wrong_path` each thread follows its own wrong path with its own store overlay.
+**What each thread owns.** Its architectural registers, rename map, return-address stack, fetch buffer (`ooo.fetch_buffer` entries), its ring of reorder-buffer entries, its load and store queues and its store buffer.
+
+Every thread's architectural registers are reserved out of the physical register files, so the integer and FP files must hold `ooo.threads` x 32 registers plus at least two to rename (the configuration check says how many are needed). The integer and FP files don't grow with the thread count by themselves: a preset sized for one thread may be too small for several, as `ooo-small` (64 FP registers) is for two, and the check then suggests a size that keeps the single-thread rename pool, such as `-s ooo.fp_phys_regs=96`. RISC-V reserves 32 vector registers per thread too: the vector file sizes itself for the thread count (`ooo.vec_phys_regs = 0`, the default, means 32 x `ooo.threads` + 32, which is the 64 of a single-threaded core).
+
+A misprediction or a memory-order violation squashes only its own thread, loads are disambiguated against and forward from their own thread's stores only, a fence or system call waits only for its own thread's window to drain, and with `ooo.wrong_path` each thread follows its own wrong path with its own store overlay.
 
 **What the threads share.** The issue queue, the functional units, the caches and the memory ports, the branch-prediction tables (direction, BTB, indirect), the store-set predictor and the physical registers. The capacity of the reorder buffer, the issue queue, the load and store queues, the renaming registers and the store buffer is either one pool (`shared`) or split into equal shares (`partitioned`), one key each under `ooo.smt`. The defaults split the structures that hold instructions in program order (ROB, load and store queues, store buffer) and pool the issue queue and the registers. `ooo.smt.bpred_history` gives each thread its own global, path and predictor histories over the shared tables (`per_thread`, the default) or one interleaved history (`shared`).
 
@@ -493,7 +513,7 @@ An alternative was evaluated: copies change only when the invalidation or the fo
 
 A cycle costs host time only for the cores it ticks: a core that waits for memory or has no thread sleeps until its next event, and the per-cycle bookkeeping (finished cores, committed instructions, deadlock detection, thread errors) is incremental. The host time of a run is then close to proportional to the core-cycles actually simulated. Those grow with the core count, while each core's instructions per cycle fall when the cores contend for the L3 and memory.
 
-Host speed in million simulated instructions per second (MIPS), v0.1.4 against this release, measured on one shared 10-core laptop (best of three interleaved runs; absolute numbers depend on the host, the ratios less so):
+Host speed in million simulated instructions per second (MIPS), v0.1.4 against v0.1.5, measured on one shared 10-core laptop (best of three interleaved runs; absolute numbers depend on the host, the ratios less so):
 
 | Run (`ooo-medium`), host MIPS | v0.1.4 | v0.1.5 | Change |
 |---|---|---|---|

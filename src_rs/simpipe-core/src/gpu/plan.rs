@@ -88,6 +88,71 @@ pub struct PlanBuffer {
     pub addr: u64,
     /// Host data.
     pub host: Vec<u32>,
+    /// How the host data was given.
+    pub init: BufInit,
+}
+
+/// How a plan buffer's host data is given (`init` or `data`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum BufInit {
+    Zero,
+    Iota,
+    Ones,
+    /// Deterministic pseudo-random values (`seed` selects the sequence).
+    Rand,
+    /// Every element the same number (raw 32-bit word).
+    Value(u32),
+    /// An explicit list of values.
+    List,
+}
+
+impl BufInit {
+    /// A short description: "zeros", "0, 1, 2, ...", "512 values", ...
+    pub fn describe(&self, elem: Elem, count: usize) -> String {
+        match self {
+            BufInit::Zero => "zeros".into(),
+            BufInit::Iota => "0, 1, 2, ...".into(),
+            BufInit::Ones => "ones".into(),
+            BufInit::Rand => "random".into(),
+            BufInit::Value(v) => format!("all {}", elem.show(*v)),
+            BufInit::List => format!("{count} values"),
+        }
+    }
+}
+
+/// An argument of a plan launch.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlanArg {
+    /// A buffer, by name.
+    Buffer(String),
+    Int(i64),
+    Float(f64),
+}
+
+/// A launch command of a plan file, as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanLaunch {
+    /// The command's position among the plan's commands.
+    pub command: usize,
+    pub stream: u32,
+    /// The kernel's key in `[kernels]`.
+    pub kernel: String,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub args: Vec<PlanArg>,
+}
+
+/// A kernel of a plan file, as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanKernel {
+    /// Its key in `[kernels]`.
+    pub key: String,
+    /// The kernel file, resolved (None for inline `source`, or when not found).
+    pub file: Option<PathBuf>,
+    /// The kernel picked in a file that defines several.
+    pub name: Option<String>,
+    /// Inline SIMT source (`source`).
+    pub source: Option<String>,
 }
 
 /// A parsed plan file, ready to be built on a device.
@@ -128,6 +193,10 @@ impl PlanFile {
 
     /// Read and parse a plan file.
     pub fn load(path: &str) -> SimResult<PlanFile> {
+        // A bundled plan by name (`gpu/plans/overlap.toml`, `tp-md.toml`)
+        // when no such file exists here.
+        let found = crate::examples::resolve_gpu(path);
+        let path = found.as_deref().and_then(|p| p.to_str()).unwrap_or(path);
         let text = crate::hostpath::read_input_string(path, crate::hostpath::MAX_TEXT_BYTES)
             .map_err(|e| SimError::Load(format!("{path}: {e}")))?;
         PlanFile::parse(&text, Path::new(path).parent())
@@ -220,6 +289,146 @@ impl PlanFile {
         Ok((plan, bufs))
     }
 
+    /// The buffers with their host data, without a device (`addr` is 0).
+    pub fn buffers(&self) -> SimResult<Vec<PlanBuffer>> {
+        let Some(b) = self.doc.get("buffers") else { return Ok(vec![]) };
+        let t = b.as_table().ok_or_else(|| err("`buffers` must be a table"))?;
+        t.iter().map(|(name, spec)| host_buffer(name, spec)).collect()
+    }
+
+    /// The kernels of `[kernels]`, as written (files resolved).
+    pub fn kernels(&self) -> Vec<PlanKernel> {
+        let Some(t) = self.doc.get("kernels").and_then(|k| k.as_table()) else { return vec![] };
+        t.iter()
+            .map(|(key, spec)| PlanKernel {
+                key: key.clone(),
+                file: spec
+                    .get("file")
+                    .and_then(|f| f.as_str())
+                    .and_then(|f| resolve_kernel(f, self.dir.as_deref()))
+                    .map(PathBuf::from),
+                name: spec.get("name").and_then(|n| n.as_str()).map(String::from),
+                source: spec.get("source").and_then(|n| n.as_str()).map(String::from),
+            })
+            .collect()
+    }
+
+    /// Every command as written: (stream, kind, what it names): `upload`,
+    /// `download`, `launch`, `record` or `wait`, and the buffer, kernel or
+    /// event. Commands that do not read are left out.
+    pub fn steps(&self) -> Vec<(u32, &'static str, String)> {
+        let Some(cmds) = self.doc.get("command").and_then(|c| c.as_array()) else { return vec![] };
+        cmds.iter()
+            .filter_map(|c| {
+                let stream = c.get("stream").and_then(|s| s.as_integer()).unwrap_or(0).clamp(0, 63) as u32;
+                ["upload", "download", "launch", "record", "wait"]
+                    .into_iter()
+                    .find_map(|k| c.get(k).and_then(|v| v.as_str()).map(|v| (stream, k, v.to_string())))
+            })
+            .collect()
+    }
+
+    /// The streams the commands use.
+    pub fn streams(&self) -> usize {
+        let Some(cmds) = self.doc.get("command").and_then(|c| c.as_array()) else { return 0 };
+        cmds.iter()
+            .map(|c| c.get("stream").and_then(|s| s.as_integer()).unwrap_or(0).clamp(0, 63) as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The commands in the file.
+    pub fn commands(&self) -> usize {
+        self.doc.get("command").and_then(|c| c.as_array()).map_or(0, |a| a.len())
+    }
+
+    /// The launch commands, as written (those that do not read are left
+    /// out: [`PlanFile::build`] reports them).
+    pub fn launches(&self) -> Vec<PlanLaunch> {
+        let Some(cmds) = self.doc.get("command").and_then(|c| c.as_array()) else { return vec![] };
+        let mut out = Vec::new();
+        for (i, c) in cmds.iter().enumerate() {
+            let Some(kernel) = c.get("launch").and_then(|k| k.as_str()) else { continue };
+            let (Ok(grid), Ok(block)) = (dims(c.get("grid")), dims(c.get("block"))) else { continue };
+            let args = c
+                .get("args")
+                .and_then(|a| a.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| match v {
+                            toml::Value::String(n) => Some(PlanArg::Buffer(n.clone())),
+                            toml::Value::Integer(x) => Some(PlanArg::Int(*x)),
+                            toml::Value::Float(f) => Some(PlanArg::Float(*f)),
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stream = c.get("stream").and_then(|s| s.as_integer()).unwrap_or(0).clamp(0, 63) as u32;
+            out.push(PlanLaunch { command: i, stream, kernel: kernel.to_string(), grid, block, args });
+        }
+        out
+    }
+
+    /// Use SIMT `source` for kernel `key` instead of what the file names
+    /// (an edited kernel). An unknown key is an error.
+    pub fn set_kernel_source(&mut self, key: &str, source: &str) -> SimResult<()> {
+        let k = self
+            .doc
+            .get_mut("kernels")
+            .and_then(|k| k.as_table_mut())
+            .and_then(|t| t.get_mut(key))
+            .and_then(|k| k.as_table_mut())
+            .ok_or_else(|| err(format!("unknown kernel `{key}`")))?;
+        k.remove("file");
+        k.insert("source".into(), toml::Value::String(source.to_string()));
+        Ok(())
+    }
+
+    /// A hint for a launch of kernel `name` of `file` whose arguments do
+    /// not match: the bundled launch plan that holds its inputs, if any.
+    pub fn kernel_hint(file: &Path, name: Option<&str>) -> Option<String> {
+        let plan = PlanFile::bundled_for_kernel(file, name).into_iter().next()?;
+        let shown = plan
+            .file_name()
+            .map(|f| format!("gpu/plans/{}", f.to_string_lossy()))
+            .unwrap_or_else(|| plan.display().to_string());
+        Some(format!(
+            "its inputs are structured data held by a launch plan; run the whole benchmark with: \
+             simpipe gpu --plan {shown}"
+        ))
+    }
+
+    /// Plans that launch the kernel `name` of `file` (any kernel of it when
+    /// `name` is None), among the bundled launch plans
+    /// (`examples/gpu/plans`). A kernel whose inputs are structured data
+    /// (a graph, a sparse matrix) is run from its plan.
+    pub fn bundled_for_kernel(file: &Path, name: Option<&str>) -> Vec<PathBuf> {
+        let want = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        // The plans next to the kernel (an `examples/gpu` folder above it),
+        // else those of the bundled examples.
+        let near =
+            want.ancestors().take(6).find(|a| a.ends_with("gpu") && a.join("plans").is_dir()).map(|a| a.join("plans"));
+        let Some(dir) = near.or_else(|| crate::examples::root().map(|r| r.join("examples").join("gpu").join("plans")))
+        else {
+            return vec![];
+        };
+        let mut plans: Vec<PathBuf> =
+            std::fs::read_dir(&dir).map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+        plans.retain(|p| crate::hostpath::has_extension(p, "toml"));
+        plans.sort();
+        plans
+            .into_iter()
+            .filter(|p| {
+                let Ok(pf) = PlanFile::load(&p.to_string_lossy()) else { return false };
+                pf.kernels().iter().any(|k| {
+                    let same = k.file.as_ref().and_then(|f| std::fs::canonicalize(f).ok()).is_some_and(|f| f == want);
+                    same && (name.is_none() || k.name.is_none() || k.name.as_deref() == name)
+                })
+            })
+            .collect()
+    }
+
     fn kernel(&self, name: &str, spec: &toml::Value) -> SimResult<super::Kernel> {
         let at = |m: &str| err(format!("kernel `{name}`: {m}"));
         let t = spec.as_table().ok_or_else(|| at("must be a table with `file` or `source`"))?;
@@ -255,6 +464,18 @@ impl PlanFile {
     pub fn run(&self, gpu: &mut Gpu) -> SimResult<(PlanResult, Vec<PlanBuffer>)> {
         let (plan, bufs) = self.build(gpu)?;
         Ok((gpu.run_plan(&plan)?, bufs))
+    }
+
+    /// [`PlanFile::run`] in steps (see [`Gpu::run_plan_paced`]): `Ok(None)`
+    /// once `stop` returned true.
+    pub fn run_paced(
+        &self,
+        gpu: &mut Gpu,
+        pace: &mut crate::pace::Pacer,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> SimResult<Option<(PlanResult, Vec<PlanBuffer>)>> {
+        let (plan, bufs) = self.build(gpu)?;
+        Ok(gpu.run_plan_paced(&plan, pace, stop)?.map(|r| (r, bufs)))
     }
 }
 
@@ -333,7 +554,8 @@ fn dims(v: Option<&toml::Value>) -> Result<[u32; 3], String> {
     }
 }
 
-fn buffer(gpu: &mut Gpu, name: &str, spec: &toml::Value) -> SimResult<PlanBuffer> {
+/// Parse buffer `name` (host data only; `addr` is 0).
+fn host_buffer(name: &str, spec: &toml::Value) -> SimResult<PlanBuffer> {
     let at = |m: &str| err(format!("buffer `{name}`: {m}"));
     let t = spec.as_table().ok_or_else(|| at("must be a table"))?;
     if let Some(k) = t.keys().find(|k| !["type", "count", "init", "data", "seed"].contains(&k.as_str())) {
@@ -361,7 +583,9 @@ fn buffer(gpu: &mut Gpu, name: &str, spec: &toml::Value) -> SimResult<PlanBuffer
         }
     };
     let mut host = vec![0u32; count];
+    let mut how = BufInit::Zero;
     if let Some(l) = list {
+        how = BufInit::List;
         if l.len() != count {
             return Err(at(&format!("{} values for {count} elements", l.len())));
         }
@@ -369,37 +593,38 @@ fn buffer(gpu: &mut Gpu, name: &str, spec: &toml::Value) -> SimResult<PlanBuffer
             *h = num(v)?;
         }
     } else if let Some(init) = t.get("init") {
-        let mut rng = match t.get("seed") {
-            Some(v) => v.as_integer().ok_or_else(|| at("`seed` must be an integer"))? as u32 | 1,
-            None => 0x1234_5678,
+        // Each buffer starts the stream anew from its seed (see
+        // `gpu::init`).
+        let mut stream = match t.get("seed") {
+            Some(v) => super::init::Stream::new(v.as_integer().ok_or_else(|| at("`seed` must be an integer"))? as u32),
+            None => super::init::Stream::default(),
         };
         let kind = match init {
-            toml::Value::String(s) => s.clone(),
-            v => {
-                let x = num(v)?;
-                host.fill(x);
-                String::new()
-            }
+            toml::Value::String(s) => match s.as_str() {
+                "zero" => super::init::Init::Zero,
+                "iota" => super::init::Init::Iota,
+                "ones" => super::init::Init::Ones,
+                "rand" => super::init::Init::Rand,
+                x => return Err(at(&format!("unknown init `{x}` (zero, iota, ones, rand, a number or a list)"))),
+            },
+            v => super::init::Init::Value(num(v)?),
         };
-        for (i, h) in host.iter_mut().enumerate() {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            *h = match (elem, kind.as_str()) {
-                (_, "") => *h,
-                (_, "zero") => 0,
-                (Elem::F32, "iota") => (i as f32).to_bits(),
-                (Elem::F32, "ones") => 1.0f32.to_bits(),
-                (Elem::F32, "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
-                (_, "iota") => i as u32,
-                (_, "ones") => 1,
-                (_, "rand") => rng % 1000,
-                (_, x) => return Err(at(&format!("unknown init `{x}` (zero, iota, ones, rand, a number or a list)"))),
-            };
-        }
+        how = match kind {
+            super::init::Init::Zero => BufInit::Zero,
+            super::init::Init::Iota => BufInit::Iota,
+            super::init::Init::Ones => BufInit::Ones,
+            super::init::Init::Rand => BufInit::Rand,
+            super::init::Init::Value(x) => BufInit::Value(x),
+        };
+        stream.fill(elem, kind, 0, &mut host);
     }
-    let addr = gpu.try_alloc(4 * count as u64)?;
-    Ok(PlanBuffer { name: name.to_string(), elem, count, addr, host })
+    Ok(PlanBuffer { name: name.to_string(), elem, count, addr: 0, host, init: how })
+}
+
+fn buffer(gpu: &mut Gpu, name: &str, spec: &toml::Value) -> SimResult<PlanBuffer> {
+    let mut b = host_buffer(name, spec)?;
+    b.addr = gpu.try_alloc(4 * b.count as u64)?;
+    Ok(b)
 }
 
 #[cfg(test)]

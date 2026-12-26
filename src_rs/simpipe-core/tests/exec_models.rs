@@ -40,7 +40,7 @@ fn simt(file: &str) -> Kernel {
 
 /// OpenCL kernels, when a SPIR-V capable clang is available.
 fn opencl(file: &str, name: Option<&str>) -> Option<Kernel> {
-    if !gpu::opencl::compiler_available() {
+    if !gpu::opencl::test_compiler_gate() {
         return None;
     }
     Some(Kernel::from_file(&format!("{EX}/opencl/{file}"), name).unwrap().0)

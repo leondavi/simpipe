@@ -31,9 +31,9 @@ changes:
   default, under 4 million instructions) or `medium`. The macros still
   exist and now name those variables, so the kernels read as upstream.
 - The harness that read `input.data` and compared with `check.data` is
-  replaced: the inputs are generated in memory from a fixed seed, and each
+  replaced. The inputs are generated in memory from a fixed seed. Each
   program checks its own result with an independent recomputation or an
-  invariant, prints one line that ends in a 64-bit checksum and exits with 0
+  invariant, prints one line that ends in a 64-bit checksum, and exits with 0
   when the check passed, 1 when it failed and 2 on a usage error, like the
   memory benchmarks in [`../../benchmarks`](../../benchmarks) (it uses their
   `bench.h`).

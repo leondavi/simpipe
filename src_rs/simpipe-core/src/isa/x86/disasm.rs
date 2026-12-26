@@ -206,6 +206,7 @@ pub fn format(i: &Inst, pc: u64) -> String {
         Op::Rdtsc => "rdtsc".into(),
         Op::Ud2 => "ud2".into(),
         Op::Hlt => "hlt".into(),
+        Op::Int3 => "int3".into(),
         Op::Movs => format!("movs{}", sfx(sz)),
         Op::Stos => format!("stos{}", sfx(sz)),
         Op::Lods => format!("lods{}", sfx(sz)),

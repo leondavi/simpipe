@@ -263,11 +263,11 @@ fn stepping_reports_launch_errors() {
     // A kernel fault (an out-of-bounds shared memory access whose address
     // comes from a global load) in the middle of the launch.
     let src = "
-        .shared 16
-        ld.param r0, [0]
+        .local 16
+        ld.arg r0, [0]
         ld.global.u32 r1, [r0]
         add r2, r1, 16
-        ld.shared.u32 r3, [r2]
+        ld.local.u32 r3, [r2]
     ";
     let k = Gpu::assemble(src).unwrap();
     let mut g = Gpu::from_preset("edu-small").unwrap();

@@ -392,7 +392,9 @@ A CPU simulation.
 >>> stats.ipc, stats.core.topdown                                  # doctest: +SKIP
 ```
 
-Build a simulation of `program` (a `Program`, a path, a bundled program name, ELF bytes or assembly text) on `config` (a `Config`, a `simpipe.arch` architecture, a preset name or a partial dict; default `ooo-medium`). `args` is the full guest argv (default: the program's file name), `stdin` its standard input, `env` extra `KEY=VALUE` environment entries and `files` read-only guest files (guest path -> bytes or a host path). Keyword overrides use `__` for dots (`ooo__rob_size=256`).
+Build a simulation of `program` (a `Program`, a path, a bundled program name, ELF bytes or assembly text) on `config` (a `Config`, a `simpipe.arch` architecture, a preset name or a partial dict; default `ooo-medium`; a name may also be an architecture of `simpipe.arch.library`, as `simpipe run -c` takes it).
+
+`args` is the guest's complete `argv`, program name included (default: just the program's file name): `args=["prog", "a", "b"]` is `simpipe run prog -- a b`, whose `argv[0]` the command line sets to the file name. `stdin` is its standard input (bytes or str), `env` extra `KEY=VALUE` environment entries (a dict or a list of such strings) and `files` read-only guest files (guest path -> bytes or a host path). Keyword overrides use `__` for dots (`ooo__rob_size=256`).
 
 A configuration with Python custom units (`python:` in `custom.units`) needs `python_components=True` (or `simpipe.hw.enable`); `components` maps unit names to component classes defined in memory (a notebook), which replace the units' `impl`.
 
@@ -404,7 +406,7 @@ run() -> Stats
 
 Run to completion (or a stop condition) and return statistics.
 
-Ctrl-C interrupts the run with `KeyboardInterrupt`; calling `run` again continues where it stopped, with the same results as an uninterrupted run.
+The run goes in steps of about 50 ms of host time; between them the simulation is free for other threads (`cycle`, `stats`, memory). Ctrl-C interrupts the run with `KeyboardInterrupt` within a step; calling `run` again continues where it stopped, with the same results as an uninterrupted run.
 
 #### `Simulator.interrupt()` {#simpipe-sim-simulator-interrupt}
 
@@ -442,7 +444,7 @@ run_sampled(
 
 SMARTS-style statistical sampling. Configure via arguments or `sim.sampling.*` &#42;before&#42; construction; arguments here must be given at construction time too, so they are applied by rebuilding.
 
-Returns a record with `ipc_estimate`, `cpi_mean`, `cpi_ci95`, `rel_error_95`, `cycles_estimate`, `units` and `detailed` stats.
+Returns a record with `ipc_estimate`, `cpi_mean`, `cpi_ci95`, `rel_error_95`, `cycles_estimate`, `units` and `detailed` stats. With fewer than two measured units there is no estimate: those fields are `None` and a `RuntimeWarning` says how to get more units (a smaller interval or detailed warm-up, or more instructions).
 
 #### `Simulator.step()` {#simpipe-sim-simulator-step}
 
@@ -450,7 +452,7 @@ Returns a record with `ipc_estimate`, `cpi_mean`, `cpi_ci95`, `rel_error_95`, `c
 step(cycles: int = 1) -> bool
 ```
 
-Advance up to `cycles` cycles; returns `True` while running.
+Advance up to `cycles` cycles; returns `True` while running. A long step goes in pieces of about 50 ms of host time: Ctrl-C raises `KeyboardInterrupt` between them and leaves the simulation where it stopped.
 
 #### `Simulator.run_until()` {#simpipe-sim-simulator-run_until}
 
@@ -458,7 +460,7 @@ Advance up to `cycles` cycles; returns `True` while running.
 run_until(insts: int, chunk: int = 10000) -> Stats
 ```
 
-Run until at least `insts` instructions committed (or done).
+Run until at least `insts` instructions committed (or done), in steps of `chunk` cycles (at least 1).
 
 #### `Simulator.stats` {#simpipe-sim-simulator-stats}
 
@@ -748,7 +750,7 @@ execute(
 ) -> Tuple[int, Optional[int], str]
 ```
 
-Run functionally (no timing): returns `(instructions, exit_code, output)`. With `out_dir`, the files the program created or changed are written there at their guest paths.
+Run functionally (no timing): returns `(instructions, exit_code, output)`. `args` is the complete guest argv, as for `Simulator`. With `out_dir`, the files the program created or changed are written there at their guest paths.
 
 ### `run_trace()` {#simpipe-sim-run_trace}
 
@@ -797,7 +799,7 @@ print(table(rows, ["ooo.rob_size", "bpred.kind", "ipc"]))
 grid(params: Mapping[str, Sequence[Any]]) -> List[Dict[str, Any]]
 ```
 
-Cartesian product of parameter values.
+Cartesian product of parameter values (each a list of values; a single string is refused, as it would be split into characters).
 
 ### `sweep()` {#simpipe-sweep-sweep}
 
@@ -848,7 +850,7 @@ compare(
 ) -> List[Dict[str, Any]]
 ```
 
-Run the same program on several named configurations (a `Config`, a preset name, a partial dict or a `simpipe.arch` architecture each).
+Run the same program on several named configurations (a `Config`, a preset or architecture name, a partial dict or a `simpipe.arch` architecture each), at most `jobs` at once (default: one per CPU).
 
 ## Module `simpipe.stats` {#simpipe-stats}
 
@@ -869,7 +871,7 @@ A dict whose keys are also attributes (recursively).
 wrap(v: Any) -> Any
 ```
 
-Convert nested dicts (and dicts in lists) to records.
+Convert nested dicts (and dicts in lists) to records (for JSON text, `json.loads(text, object_hook=Record)` does the same in one pass).
 
 #### `Record.flat()` {#simpipe-stats-record-flat}
 
@@ -1446,7 +1448,7 @@ stats = dev.launch(k, grid=1, block=32, args=[x, y, 4, 2.0])
 print(y.read(), stats.cycles)
 ```
 
-`grid` counts Work-Groups (WGs) and `block` is the WG size in threads. Threads run in Sub-Groups (SGs) of `warp_size` lanes on Compute Units (CUs). NumPy arrays are accepted and returned when NumPy is installed.
+`grid` counts Work-Groups (WGs) and `block` is the WG size in threads. Threads run in Sub-Groups (SGs) of `warp_size` lanes on Compute Units (CUs). NumPy arrays are accepted and returned when NumPy is installed; NumPy arrays and other buffer-protocol objects (`array.array`, `memoryview`) are copied as a whole, without converting element by element.
 
 ### `Kernel` {#simpipe-gpu-kernel}
 
@@ -1491,7 +1493,7 @@ Translate a SPIR-V module produced from OpenCL C.
 from_file(path: str, name: Optional[str] = None) -> Kernel
 ```
 
-Load `.simt` (assembly), `.cl` (OpenCL C) or `.spv` (SPIR-V).
+Load `.simt` (assembly), `.cl` (OpenCL C) or `.spv` (SPIR-V). A path that is not a file here names a bundled example (`"gpu/saxpy.simt"`, `"opencl/saxpy.cl"`), as `simpipe gpu` does.
 
 #### `Kernel.name` {#simpipe-gpu-kernel-name}
 
@@ -1515,7 +1517,7 @@ Registers per thread; with the WG size it limits occupancy.
 shared_bytes: int  # read-only
 ```
 
-Local memory per WG in bytes (the kernel's `.shared` size).
+Local memory per WG in bytes (the kernel's `.local` size).
 
 #### `Kernel.param_kinds` {#simpipe-gpu-kernel-param_kinds}
 
@@ -1586,7 +1588,9 @@ Size in bytes.
 write(values: Any) -> Buffer
 ```
 
-Write `values` (a list or NumPy array, at most `count`) from the start of the buffer; returns the buffer.
+Write `values` (at most `count`) from the start of the buffer; returns the buffer.
+
+`values` is a sequence of numbers, a NumPy array (any shape, in C order) or another buffer-protocol object such as `array.array`. Arrays and buffers are copied as a whole, which is much faster than a list for large buffers; `bytes` and `bytearray` give one value per byte. To write raw little-endian data, give a typed view: `buf.write(memoryview(data).cast("f"))`.
 
 #### `Buffer.read()` {#simpipe-gpu-buffer-read}
 
@@ -1594,7 +1598,7 @@ Write `values` (a list or NumPy array, at most `count`) from the start of the bu
 read(n: Optional[int] = None, numpy: Optional[bool] = None) -> Any
 ```
 
-Read the first `n` values (default: all). Returns a NumPy array when NumPy is installed (`numpy=False`: always a list).
+Read the first `n` values (default: all). Returns a NumPy array (a writable copy) when NumPy is installed (`numpy=True` requires it; `numpy=False`: always a list).
 
 ### `Device` {#simpipe-gpu-device}
 
@@ -1609,7 +1613,7 @@ class Device(
 
 A simulated GPU (global memory + timing model).
 
-A device from a `GpuConfig`, a `simpipe.arch` GPU architecture or a preset name (default `edu-small`); keyword overrides use `__` for dots (`Device("edu-small", l1__hit_latency=20)`).
+A device from a `GpuConfig`, a `simpipe.arch` GPU architecture or a name (default `edu-small`): a GPU preset or a GPU architecture of `simpipe.arch.library`; keyword overrides use `__` for dots (`Device("edu-small", l1__hit_latency=20)`).
 
 A configuration with Python custom units (`python:` in `custom_units`, reached by `xop`) needs `python_components=True` (or `simpipe.hw.enable`); they run on one host thread. `components` maps unit names to component classes defined in memory.
 
@@ -1635,7 +1639,7 @@ Allocate a zero-filled buffer (fresh device memory is zero).
 array(values: Any, dtype: Optional[str] = None) -> Buffer
 ```
 
-Allocate a buffer initialized with `values` (list or NumPy array).
+Allocate a buffer initialized with `values` (a sequence, a NumPy array or a buffer-protocol object, see `Buffer.write`). The type defaults to the array's (floats: `f32`, unsigned: `u32`, signed: `i32`), else `f32` if any value is a float, else `i32`.
 
 #### `Device.free_all()` {#simpipe-gpu-device-free_all}
 
@@ -1669,7 +1673,7 @@ launch(
 
 Launch `kernel` on `grid` WGs of `block` threads each.
 
-`args` may mix buffers, ints and floats. With `cooperative=True` every WG of the grid is resident at once, so the kernel may synchronize the whole grid with `grid.sync`; a grid larger than the device holds at once raises `ValueError`.
+`args` may mix buffers, ints and floats. With `cooperative=True` every WG of the grid is resident at once, so the kernel may synchronize the whole grid with `grid.sync`; a grid larger than the device holds at once raises `ValueError`. Ctrl-C raises `KeyboardInterrupt` within about 50 ms of host time and abandons the launch (device memory keeps what it wrote so far).
 
 #### `Device.begin()` {#simpipe-gpu-device-begin}
 
@@ -1715,7 +1719,7 @@ Cycles a copy of `nbytes` takes on the idle host link (`host_link.latency + ceil
 run_plan(plan: Plan) -> PlanResult
 ```
 
-Run a `Plan` of copies, launches and events on streams.
+Run a `Plan` of copies, launches and events on streams. Ctrl-C raises `KeyboardInterrupt` and abandons the plan (device memory keeps what it wrote so far).
 
 #### `Device.run_plan_file()` {#simpipe-gpu-device-run_plan_file}
 
@@ -1723,7 +1727,7 @@ Run a `Plan` of copies, launches and events on streams.
 run_plan_file(path: str) -> PlanResult
 ```
 
-Run a TOML launch plan file (see `simpipe gpu --plan`).
+Run a TOML launch plan file (see `simpipe gpu --plan`); Ctrl-C abandons it as for `run_plan`.
 
 ### `LaunchRun` {#simpipe-gpu-launchrun}
 
@@ -1743,7 +1747,7 @@ Wrap the engine's run (use `Device.begin` to make one).
 step(cycles: int = 1000) -> bool
 ```
 
-Advance at most `cycles` cycles; `True` while unfinished. A kernel error (fault, deadlock, `max_cycles`) raises here.
+Advance at most `cycles` cycles; `True` while unfinished. A kernel error (fault, deadlock, `max_cycles`) raises here. Ctrl-C raises `KeyboardInterrupt` and leaves the launch where it stopped.
 
 #### `LaunchRun.cycle` {#simpipe-gpu-launchrun-cycle}
 
@@ -1814,7 +1818,7 @@ Run to the end, calling `callback(run)` every `every` cycles; returning `False` 
 finish() -> GpuStats
 ```
 
-Run to the end and return the final statistics, exactly those of `Device.launch` (also stored as `device.last_stats`). The device is free again afterwards.
+Run to the end and return the final statistics, exactly those of `Device.launch` (also stored as `device.last_stats`). The device is free again afterwards. Ctrl-C raises `KeyboardInterrupt` and leaves the launch where it stopped: call `finish` again to go on, or `abandon`.
 
 #### `LaunchRun.abandon()` {#simpipe-gpu-launchrun-abandon}
 

@@ -92,6 +92,7 @@ def main() -> int:
         pairs.append(("badge text on badge", C("badge-text"), badge_bg, 4.5))
         pairs.append(("search mark: text on highlight", C("text"), over(C("mark-bg"), C("surface")), 4.5))
         pairs.append(("toc active (accent) on bg", C("accent"), C("bg"), 4.5))
+        pairs.append(("sub-tab number (accent) on its tint", C("accent"), over(C("accent-soft"), C("surface")), 4.5))
         for name in ("green", "amber", "rose", "blue", "violet"):
             pairs.append((f"diagram {name} stroke on surface (graphics)", C(name), C("surface"), 3.0))
         # code surfaces are dark in both themes

@@ -2,14 +2,14 @@
 title: Custom architectures in Python
 badge: new
 description: Build your own CPU and GPU architectures in Python with simpipe.arch - typed classes for cores, functional units, caches, DRAM, interconnects and GPU compute units, validation with clear messages, evolve and diff, runs and sweeps, saving to TOML, installing by name for the CLI and the desktop app, the built-in library, and architecture figures.
-lede: '`simpipe.arch` lets you describe a machine as a few readable Python objects instead of a tree of dotted keys: a CpuArch with its core, caches, DRAM and interconnect, or a GpuArch with its compute units and pipes. The objects check every value as you type it, run programs and sweeps, draw themselves, and save to an ordinary configuration file that the command line and the desktop app open by name.'
+lede: '`simpipe.arch` lets you describe a machine as a few readable Python objects instead of a tree of dotted keys: a `CpuArch` with its core, caches, DRAM and interconnect, or a `GpuArch` with its compute units and pipes. The objects check every value as you set it, run programs and sweeps, draw themselves, and save to an ordinary configuration file that the command line and the desktop app open by name.'
 ---
 
 ## Why a builder
 
-simpipe has always been configurable: every parameter of the machine is a dotted key such as `ooo.rob_size` or `mem.l2.size_kb`, and the [configuration reference](configuration.html) lists them all. That is perfect for one change on the command line. For a whole design it gets long, and mistakes (a misspelt key, a size in bytes where KiB was meant) only show up when the engine reads the file.
+simpipe has always been configurable: every parameter of the machine is a dotted key such as `ooo.rob_size` or `mem.l2.size_kb`, and the [configuration reference](configuration.html) lists them all. That's perfect for one change on the command line. For a whole design, though, the list gets long, and mistakes such as a misspelt key or a size in bytes where KiB was meant only show up when the engine reads the file.
 
-`simpipe.arch` keeps the same keys but gives them a shape:
+`simpipe.arch` keeps the same keys but gives them a shape. Here is a whole quad-core design, built, run, swept and installed:
 
 ```python
 import simpipe as sp
@@ -30,13 +30,15 @@ rows = edge.sweep("mem-chase", {"mem.l2.size_kb": [256, 512, 1024]})
 edge.install()                                # now `simpipe run -c edge-quad` and the app's machine picker
 ```
 
-Everything in this chapter runs on simpipe's Rust models, with no extra dependency: `simpipe.arch` is plain Python on top of the engine, and the package does not need NumPy. Architectures that also contain [hardware components written in Python](python-components.html) are built with the same classes.
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-builder-dark.svg"><img src="../assets/figures/py-builder-dark.svg" loading="lazy" alt="From Python to the simulator: CpuArch or GpuArch objects, validate(), then run(), sweep() and figure() in Python, or install() and use the architecture by name with -c NAME, in the desktop app's machine picker and with simpipe arch figure NAME"></a><a class="only-light" href="../assets/figures/py-builder-light.svg"><img src="../assets/figures/py-builder-light.svg" loading="lazy" alt="From Python to the simulator: CpuArch or GpuArch objects, validate(), then run(), sweep() and figure() in Python, or install() and use the architecture by name with -c NAME, in the desktop app's machine picker and with simpipe arch figure NAME"></a><figcaption>From Python to the simulator: describe, validate, then run in Python or install and use the design by name everywhere.</figcaption></figure>
+
+Everything in this chapter runs on simpipe's Rust models, with no extra dependencies: `simpipe.arch` is plain Python on top of the engine, and it doesn't need NumPy. Architectures that also contain [hardware components written in Python](python-components.html) are built with the same classes.
 
 The [notebooks](https://github.com/leondavi/simpipe/tree/master/docs/notebooks) walk through complete studies: `01-custom-cpu-architectures`, `02-multicore-memory-hierarchy` and `03-custom-gpu-architecture`.
 
 ## Concepts
 
-- **An architecture is a value.** Every class is a frozen dataclass: fields have defaults, objects compare equal when their fields do, they hash, and they never change after construction. `evolve()` returns a modified copy. That makes them safe to share between cells, to put in a dictionary of designs, or to use as sweep points.
+- **An architecture is a value.** Every class is a frozen dataclass: fields have defaults, objects compare equal when their fields do, they're hashable, and they never change after construction. `evolve()` returns a modified copy. That makes them safe to share between cells, to put in a dictionary of designs, or to use as sweep points.
 - **Field names are configuration keys.** `OooCore.rob_size` is `ooo.rob_size`, `Cache.mshrs` is `mem.l1d.mshrs` (or `l2`, `l3`), `Dram.t_cas` is `mem.dram.t_cas`. Whatever the configuration reference says about a key applies to the field of the same name. The few exceptions are listed in the [key table](#key-table).
 - **Defaults come from the presets.** `OooCore()` is the core of `ooo-medium`, `GpuArch()` is `edu-small`; the values are read from the engine when `simpipe.arch` is imported, so they always match your version.
 - **The engine has the last word.** Fields are checked as you set them (types, ranges, choices, units), and `validate()` asks the engine, which also knows the rules that span several fields.
@@ -85,7 +87,7 @@ from simpipe.arch import (CpuArch, OooCore, InOrderCore, FuPool, FuOp, Smt, Bran
 
 ### The key table {#key-table}
 
-Field names equal configuration keys, with these exceptions:
+Field names match the configuration keys, with these exceptions:
 
 | Python | Configuration |
 |---|---|
@@ -95,7 +97,7 @@ Field names equal configuration keys, with these exceptions:
 | `CpuArch.name`, `.description` | `name` and the `[arch]` table of a saved file |
 | the `preset` field of `CpuArch` and `GpuArch` | `preset` of a saved file: the base of every key the file does not set |
 
-GPU configuration keys keep the names they have always had, but `GpuArch` uses the neutral names of this guide:
+GPU configuration keys keep the names they've always had, but `GpuArch` uses the neutral names used throughout this guide:
 
 | `GpuArch` field | GPU configuration key |
 |---|---|
@@ -126,7 +128,7 @@ Cache(name="l2", size_kb=2 * MiB)         # 2048: the constants are in each fiel
 CpuArch(freq_ghz="3200MHz")               # 3.2
 ```
 
-Every object checks its fields when it is made and names the field in its message. Errors are `ArchError`, a `ValueError`:
+Every object checks its fields when it's made, and the message names the field at fault. Errors are `ArchError`, a subclass of `ValueError`:
 
 ```python
 >>> OooCore(rob_size=0)
@@ -182,7 +184,7 @@ print(sp.table(rows, ["core.rob_size", "mem.l2.size_kb", "ipc"]))
 |---|---|
 | `run(program, *, args=(), stdin=None, env=None, files=None, max_insts=None, python_components=False, **overrides)` | Run to completion and return `Stats`; `overrides` are dotted configuration paths with `__`, as for `sp.run` |
 | `simulator(program, **kw)` | A `Simulator` on this architecture, for stepping and inspection |
-| `sweep(program, params, metrics=None, jobs=None, **run_kw)` | The cartesian product of `params` in parallel; parameter paths are **field paths** (`core.rob_size`, `cus`), and each row holds the parameters plus the metrics of `sp.sweep` |
+| `sweep(program, params, metrics=None, jobs=None, **run_kw)` | The Cartesian product of `params` in parallel; parameter paths are **field paths** (`core.rob_size`, `cus`), and each row holds the parameters plus the metrics of `sp.sweep` |
 | `to_config()`, `CpuArch.from_config(cfg)` | Convert to and from `Config` / `GpuConfig` (or a dictionary or a file path) |
 
 Architectures work everywhere a configuration does: `sp.run(prog, arch)`, `sp.Simulator(prog, arch)`, `sp.sweep`, `sp.compare(prog, {"a": arch_a, "b": arch_b})`, `sp.sweep_cores(prog, config=arch)` and `gpu.Device(gpu_arch)`.
@@ -242,7 +244,7 @@ edge.install()                    # -> Path of the installed file; overwrite=Tru
 
 ```shell
 simpipe arch install edge-quad.toml       # the same from the command line
-simpipe arch list                         # presets, the library and your architectures
+simpipe arch list                         # the library and your architectures
 simpipe arch show edge-quad               # metadata, Python modules it needs, the TOML
 simpipe run coremark -c edge-quad         # a name instead of a path
 simpipe arch path                         # the folder
@@ -321,6 +323,8 @@ Built-in units need nothing else. Python components need NumPy and an explicit o
 
 ### An in-order teaching core
 
+A scalar in-order pipeline with small caches and no L3, ready to hand to a class:
+
 ```python
 from simpipe.arch import CpuArch, BranchPredictor
 
@@ -340,6 +344,8 @@ teaching.save("teaching-5stage.toml")     # hand it to students: simpipe run pro
 
 ### A 16-core server with a mesh
 
+Sixteen out-of-order cores on a 4 x 4 mesh with four DDR5 channels, and a scaling study on it:
+
 ```python
 from simpipe.arch import CpuArch, Dram, Noc
 
@@ -357,6 +363,8 @@ server.figure().save("server-16c.svg")
 ```
 
 ### A GPU with wider compute units
+
+A GPU with four SG schedulers per CU, matrix units and a sliced L2, and how its cycle count changes with the number of CUs:
 
 ```python
 from simpipe import gpu

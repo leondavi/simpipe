@@ -16,10 +16,10 @@ const MODELS: [ExecModel; 3] = [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd
 /// `body` independent adds (eight rotating registers, so a thread can issue
 /// one per cycle). Every lane still evaluates all `k` conditions.
 fn divergence_kernel(k: u32, body: u32) -> Kernel {
-    let mut s = String::from(".kernel kway\nld.param r0, [0]\nmov r1, %laneid\n");
+    let mut s = String::from(".kernel kway\nld.arg r0, [0]\nmov r1, %lane\n");
     s.push_str(&format!("rem.u32 r2, r1, {k}\n"));
     for p in 0..k {
-        s.push_str(&format!("setp.ne.u32 p0, r2, {p}\n@p0 bra SKIP{p}\n"));
+        s.push_str(&format!("cmp.ne.u32 p0, r2, {p}\n@p0 bra SKIP{p}\n"));
         for i in 0..body {
             let r = 10 + i % 8;
             s.push_str(&format!("add r{r}, r{r}, {}\n", p + 1));
@@ -31,7 +31,7 @@ fn divergence_kernel(k: u32, body: u32) -> Kernel {
     for r in 10..18 {
         s.push_str(&format!("add r3, r3, r{r}\n"));
     }
-    s.push_str("mov r4, %tid.x\nshl r4, r4, 2\nadd r4, r4, r0\nst.global.u32 [r4], r3\n");
+    s.push_str("mov r4, %lid.x\nshl r4, r4, 2\nadd r4, r4, r0\nst.global.u32 [r4], r3\n");
     assemble(&s).unwrap()
 }
 
@@ -112,17 +112,17 @@ fn simd_efficiency_and_lane_activity() {
 /// forever while the holder waits for them at the reconvergence point.
 const SPIN_LOCK: &str = "
     .kernel spin_lock
-    ld.param r0, [0]            // lock
-    ld.param r1, [1]            // counter
-    mov r5, %laneid
+    ld.arg r0, [0]              // lock
+    ld.arg r1, [1]              // counter
+    mov r5, %lane
 LOCK:
     atom.global.cas.b32 r2, [r0], 0, 1
-    setp.ne.u32 p0, r2, 0
+    cmp.ne.u32 p0, r2, 0
     @p0 bra LOCK
     ld.global.u32 r3, [r1]      // critical section
     add r3, r3, 1
     st.global.u32 [r1], r3
-    membar
+    fence
     atom.global.exch.b32 r4, [r0], 0
 ";
 
@@ -186,14 +186,14 @@ fn its_loops_with_divergent_trip_counts_reconverge_at_the_exit() {
     let k = assemble(
         "
         .kernel trips
-        ld.param r0, [0]
-        mov r1, %laneid
+        ld.arg r0, [0]
+        mov r1, %lane
         add r2, r1, 1
         mov r3, 0
     L:
         add r3, r3, r2
         sub r2, r2, 1
-        setp.ne.u32 p0, r2, 0
+        cmp.ne.u32 p0, r2, 0
         @p0 bra L
         shl r4, r1, 2
         add r4, r4, r0
@@ -216,7 +216,7 @@ fn its_loops_with_divergent_trip_counts_reconverge_at_the_exit() {
 
 /// SG collectives after a loop with divergent trip counts (lane `l` runs
 /// `100 l` iterations, each reading memory): whatever the lanes did in the
-/// loop, `sgreduce` counts all 32 lanes and `shfl` reads lane 31's count,
+/// loop, `sgreduce` counts all 32 lanes and `sgshuffle` reads lane 31's count,
 /// under every model. The loop's exit depends on what it loads, so under
 /// ITS with a small `drift_backedges` the lanes that left the loop early are
 /// released by yields (the gaps between exits exceed it); they used to run
@@ -226,12 +226,12 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
     let k = assemble(
         "
         .kernel its_yield
-        ld.param r0, [0]
-        mov r1, %laneid
-        mul.lo.u32 r2, r1, 100
+        ld.arg r0, [0]
+        mov r1, %lane
+        mul.u32 r2, r1, 100
         mov r3, 0
     LOOP:
-        setp.ge.u32 p0, r3, r2
+        cmp.ge.u32 p0, r3, r2
         @p0 bra DONE
         ld.global.u32 r8, [r0]
         add r3, r3, 1
@@ -239,9 +239,9 @@ fn its_collectives_wait_for_lanes_released_by_yields() {
         bra LOOP
     DONE:
         sgreduce.add.u32 r4, 1
-        shfl.idx.b32 r5, r3, 31
-        vote.ballot.b32 r7, p0
-        mov r6, %tid.x
+        sgshuffle.idx.b32 r5, r3, 31
+        sgvote.ballot.b32 r7, p0
+        mov r6, %lid.x
         shl r6, r6, 4
         add r6, r6, r0
         st.global.u32 [r6], r4
@@ -287,14 +287,14 @@ fn its_loops_with_sparse_divergent_exits_issue_as_simt() {
         let body = if load { "ld.global.u32 r7, [r0]\n add r5, r5, r7\n" } else { "" };
         let src = format!(
             ".kernel sparse
-            ld.param r0, [0]
-            ld.param r1, [1]
-            mov r2, %laneid
-            mul.lo.u32 r3, r2, r1
+            ld.arg r0, [0]
+            ld.arg r1, [1]
+            mov r2, %lane
+            mul.u32 r3, r2, r1
             mov r4, 0
             mov r5, 0
         L:
-            setp.ge.u32 p0, r4, r3
+            cmp.ge.u32 p0, r4, r3
             @p0 bra D
             {body}
             add r5, r5, r4
@@ -302,7 +302,7 @@ fn its_loops_with_sparse_divergent_exits_issue_as_simt() {
             bra L
         D:
             {}
-            mov r6, %tid.x
+            mov r6, %lid.x
             shl r6, r6, 2
             add r6, r6, r0
             st.global.u32 [r6], r5",
@@ -339,16 +339,16 @@ fn its_loops_with_sparse_divergent_exits_issue_as_simt() {
 fn its_long_divergent_tails_reconverge_as_simt() {
     let src = format!(
         ".kernel tail
-        ld.param r0, [0]
-        ld.param r1, [1]
-        mov r2, %laneid
-        setp.eq.u32 p5, r2, 31
+        ld.arg r0, [0]
+        ld.arg r1, [1]
+        mov r2, %lane
+        cmp.eq.u32 p5, r2, 31
         mov r3, 1
         @p5 mov r3, r1
         mov r4, 0
         mov r5, 0
     L:
-        setp.ge.u32 p0, r4, r3
+        cmp.ge.u32 p0, r4, r3
         @p0 bra D
         ld.global.u32 r7, [r0]
         add r5, r5, r7
@@ -356,7 +356,7 @@ fn its_long_divergent_tails_reconverge_as_simt() {
         bra L
     D:
         {}
-        mov r6, %tid.x
+        mov r6, %lid.x
         shl r6, r6, 2
         add r6, r6, r0
         st.global.u32 [r6], r5",
@@ -391,21 +391,21 @@ fn its_spin_with_a_timeout_counter_completes_through_the_drift_bound() {
     let k = assemble(
         "
         .kernel timeout_spin
-        ld.param r0, [0]            // lock
-        ld.param r1, [1]            // counter
+        ld.arg r0, [0]              // lock
+        ld.arg r1, [1]              // counter
         mov r6, 0
     LOCK:
         atom.global.cas.b32 r2, [r0], 0, 1
-        setp.eq.u32 p0, r2, 0
+        cmp.eq.u32 p0, r2, 0
         @p0 bra GOT
         add r6, r6, 1
-        setp.lt.u32 p1, r6, 1000000000
+        cmp.lt.u32 p1, r6, 1000000000
         @p1 bra LOCK
     GOT:
         ld.global.u32 r3, [r1]      // critical section
         add r3, r3, 1
         st.global.u32 [r1], r3
-        membar
+        fence
         atom.global.exch.b32 r4, [r0], 0
         ",
     )
@@ -457,14 +457,14 @@ fn its_spin_lock_counting_attempts_is_still_a_spin() {
 /// Every thread loads `in[tid * stride]` and stores it to `out[tid]`.
 const STRIDED: &str = "
     .kernel strided
-    ld.param r0, [0]
-    ld.param r1, [1]
-    ld.param r2, [2]            // stride (elements)
-    mov r3, %ctaid.x
-    mov r4, %ntid.x
-    mov r5, %tid.x
-    mad.lo.u32 r6, r3, r4, r5
-    mul.lo.u32 r7, r6, r2
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    ld.arg r2, [2]              // stride (elements)
+    mov r3, %wgid.x
+    mov r4, %wgsize.x
+    mov r5, %lid.x
+    mad.u32 r6, r3, r4, r5
+    mul.u32 r7, r6, r2
     shl r7, r7, 2
     add r7, r7, r0
     ld.global.u32 r8, [r7]
@@ -575,27 +575,27 @@ fn collectives_in_divergent_code_match_simt() {
     // A warp-wide shuffle and votes follow the reconvergence point.
     let src = "
         .kernel coll
-        ld.param r0, [0]
-        mov r1, %laneid
+        ld.arg r0, [0]
+        mov r1, %lane
         mov r2, 100
-        setp.lt.u32 p0, r1, 16
+        cmp.lt.u32 p0, r1, 16
         @!p0 bra JOIN
-        shfl.xor.b32 r2, r1, 1
-        vote.ballot.b32 r6, p0
+        sgshuffle.xor.b32 r2, r1, 1
+        sgvote.ballot.b32 r6, p0
         add r2, r2, r6
     JOIN:
-        shfl.down.b32 r3, r2, 4
+        sgshuffle.down.b32 r3, r2, 4
         and r7, r1, 3
-        setp.eq.u32 p1, r7, 0
-        vote.ballot.b32 r8, p1
-        vote.any.pred p2, p1
-        vote.all.pred p3, p1
-        selp.u32 r9, 1, 0, p2
-        selp.u32 r10, 2, 0, p3
+        cmp.eq.u32 p1, r7, 0
+        sgvote.ballot.b32 r8, p1
+        sgvote.any p2, p1
+        sgvote.all p3, p1
+        sel.u32 r9, 1, 0, p2
+        sel.u32 r10, 2, 0, p3
         add r3, r3, r8
         add r3, r3, r9
         add r3, r3, r10
-        mov r4, %tid.x
+        mov r4, %lid.x
         shl r4, r4, 2
         add r4, r4, r0
         st.global.u32 [r4], r3
@@ -675,21 +675,21 @@ fn guarded_exit_in_a_loop_reconverges() {
     let src = |exit_lane: u32| {
         format!(
             ".kernel loop_exit
-    ld.param r0, [0]
-    mov r1, %laneid
+    ld.arg r0, [0]
+    mov r1, %lane
     and r2, r1, 3
     add r2, r2, 1
 LOOP:
-    setp.eq.u32 p2, r2, 0
+    cmp.eq.u32 p2, r2, 0
     @p2 bra END
     sub r2, r2, 1
-    setp.eq.u32 p4, r1, {exit_lane}
+    cmp.eq.u32 p4, r1, {exit_lane}
     @p4 exit
     bra LOOP
 END:
     sgreduce.add.u32 r4, 1
-    shfl.idx.b32 r7, r1, 31
-    mov r5, %tid.x
+    sgshuffle.idx.b32 r7, r1, 31
+    mov r5, %lid.x
     shl r5, r5, 3
     add r5, r5, r0
     st.global.u32 [r5], r4
@@ -714,25 +714,25 @@ END:
         // A WG barrier and a local-memory exchange after such a loop.
         let k = Gpu::assemble(
             ".kernel loop_exit_bar
-.shared 256
-    ld.param r0, [0]
-    mov r1, %tid.x
+.local 256
+    ld.arg r0, [0]
+    mov r1, %lid.x
     and r2, r1, 3
 LOOP:
-    setp.eq.u32 p2, r2, 0
+    cmp.eq.u32 p2, r2, 0
     @p2 bra END
     sub r2, r2, 1
-    setp.eq.u32 p4, r1, 999
+    cmp.eq.u32 p4, r1, 999
     @p4 exit
     bra LOOP
 END:
     shl r3, r1, 2
-    st.shared.u32 [r3], r1
-    bar.sync
+    st.local.u32 [r3], r1
+    barrier.wait
     add r4, r1, 33
     and r4, r4, 63
     shl r4, r4, 2
-    ld.shared.u32 r5, [r4]
+    ld.local.u32 r5, [r4]
     add r6, r0, r3
     st.global.u32 [r6], r5
 ",
@@ -743,5 +743,112 @@ END:
         g.launch(&k, [1, 1, 1], [64, 1, 1], &[out as u32]).unwrap();
         let want: Vec<u32> = (0..64).map(|t| (t + 33) % 64).collect();
         assert_eq!(g.read_u32s(out, 64), want, "{model:?} barrier after the loop");
+    }
+}
+
+/// MIMD cores share the scalar units they have fewer of than cores in round
+/// robin: on edu-tiny, 8 threads (8 cores) of independent `div.u32` share 2
+/// scalar SFU units, so each core issues one every 4 cycles. With fixed
+/// priority the first cores ran ahead into their write-after-write limit
+/// (16 destination registers, 40-cycle divides) and the others finished in
+/// a slow tail.
+#[test]
+fn mimd_shared_units_are_granted_round_robin() {
+    let kernel = |n: usize, regs: usize| {
+        let body: String = (0..n).map(|i| format!("div.u32 r{}, r1, 3\n", 2 + i % regs)).collect();
+        assemble(&format!(".kernel k\nld.param r0, [0]\nmov r1, 7\n{body}st.global.u32 [r0], r1\n")).unwrap()
+    };
+    let run = |n: usize, regs: usize| {
+        let mut g = Gpu::new(cfg("edu-tiny", ExecModel::Mimd)).unwrap();
+        let out = g.alloc(64);
+        g.launch(&kernel(n, regs), [1, 1, 1], [8, 1, 1], &[out as u32]).unwrap()
+    };
+    for regs in [16, 64] {
+        let (a, b) = (run(100, regs), run(200, regs));
+        let per = (b.cycles - a.cycles) as f64 / 100.0;
+        assert_eq!(per, 4.0, "{regs} registers: {per} cycles per divide");
+        // Every core issued the same number of instructions.
+        let issued: Vec<u64> = b.scheduler_stalls.iter().map(|s| s.issued).collect();
+        assert!(issued.iter().all(|&i| i == issued[0]), "{issued:?}");
+    }
+}
+
+/// A WG collective on each side of an if/else is an error under every
+/// model; a collective on one side only gives the same result under all.
+#[test]
+fn wg_collectives_in_divergent_code_behave_alike_under_every_model() {
+    let both = "
+        .kernel k
+        ld.param r0, [0]
+        mov r1, %tid.x
+        and r2, r1, 1
+        setp.eq.u32 p0, r2, 0
+        @p0 bra A
+        wgreduce.add.u32 r5, r1
+        bra J
+    A:
+        wgreduce.add.u32 r5, r2
+    J:
+        shl r3, r1, 2
+        add r3, r3, r0
+        st.global.u32 [r3], r5
+    ";
+    let one = "
+        .kernel k
+        ld.param r0, [0]
+        mov r1, %tid.x
+        mov r5, 0
+        and r2, r1, 1
+        setp.eq.u32 p0, r2, 0
+        @p0 bra J
+        wgreduce.add.u32 r5, r1
+    J:
+        shl r3, r1, 2
+        add r3, r3, r0
+        st.global.u32 [r3], r5
+    ";
+    let mut results = vec![];
+    for m in MODELS {
+        let mut g = Gpu::new(cfg("edu-small", m)).unwrap();
+        let out = g.alloc(4 * 64);
+        let e = g.launch(&assemble(both).unwrap(), [1, 1, 1], [64, 1, 1], &[out as u32]).unwrap_err().to_string();
+        assert!(e.contains("must reach the same collective"), "{m:?}: {e}");
+        let mut g = Gpu::new(cfg("edu-small", m)).unwrap();
+        let out = g.alloc(4 * 64);
+        g.launch(&assemble(one).unwrap(), [1, 1, 1], [64, 1, 1], &[out as u32]).unwrap();
+        results.push(g.read_u32s(out, 64));
+    }
+    // The odd work-items sum to 1 + 3 + ... + 63 = 1024.
+    let want: Vec<u32> = (0..64).map(|i| if i % 2 == 1 { 1024 } else { 0 }).collect();
+    for r in &results {
+        assert_eq!(*r, want);
+    }
+}
+
+/// Lanes of an SG that skipped a WG collective reaching another one is an
+/// error under every model: under ITS and MIMD the lanes that took part
+/// still wait at the first.
+#[test]
+fn wg_collective_after_a_divergent_one_is_rejected_under_every_model() {
+    let src = "
+        .kernel k
+        ld.param r0, [0]
+        mov r1, %tid.x
+        and r2, r1, 1
+        setp.eq.u32 p0, r2, 0
+        @p0 bra SKIP
+        wgreduce.add.u32 r5, r1
+    SKIP:
+        wgreduce.add.u32 r6, r2
+        add r5, r5, r6
+        shl r3, r1, 2
+        add r3, r3, r0
+        st.global.u32 [r3], r5
+    ";
+    for m in MODELS {
+        let mut g = Gpu::new(cfg("edu-small", m)).unwrap();
+        let out = g.alloc(4 * 64);
+        let e = g.launch(&assemble(src).unwrap(), [1, 1, 1], [64, 1, 1], &[out as u32]).unwrap_err().to_string();
+        assert!(e.contains("must reach the same collective"), "{m:?}: {e}");
     }
 }

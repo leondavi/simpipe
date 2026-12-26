@@ -12,31 +12,115 @@ An open, contemporary-GPU-style SIMT GPU for research and teaching::
 
 ``grid`` counts Work-Groups (WGs) and ``block`` is the WG size in threads.
 Threads run in Sub-Groups (SGs) of ``warp_size`` lanes on Compute Units (CUs).
-NumPy arrays are accepted and returned when NumPy is installed.
+NumPy arrays are accepted and returned when NumPy is installed; NumPy arrays
+and other buffer-protocol objects (``array.array``, ``memoryview``) are
+copied as a whole, without converting element by element.
 """
 
 from __future__ import annotations
 
+import array
 import json
 import numbers
 import struct
+import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import _core
 from .config import GpuConfig
-from .sim import _hw_call, _hw_provider
+from .sim import _hw_call, _hw_provider, _named
 from .stats import GpuStats, Record
 
 Dim = Union[int, Tuple[int, ...], List[int]]
 
 _DTYPES = {"f32": "f", "u32": "I", "i32": "i"}
+#: The little-endian NumPy type of each buffer type.
+_NP_DTYPES = {"f32": "<f4", "u32": "<u4", "i32": "<i4"}
+_LITTLE = sys.byteorder == "little"
 
 
 def _dim3(d: Dim) -> Tuple[int, int, int]:
     if isinstance(d, int):
         return (d, 1, 1)
     t = tuple(int(x) for x in d)
+    if not 1 <= len(t) <= 3:
+        raise ValueError(f"a grid or WG size has 1 to 3 dimensions, got {len(t)}: {d!r}")
     return (t + (1, 1, 1))[:3]  # type: ignore[return-value]
+
+
+def _numpy() -> Any:
+    """The NumPy module, or None when it is not installed."""
+    try:
+        import numpy
+
+        return numpy
+    except ModuleNotFoundError:
+        return None
+
+
+def _is_buffer(values: Any) -> bool:
+    """Whether ``values`` supports the buffer protocol (bytes, bytearray,
+    ``array.array``, ``memoryview``, NumPy arrays)."""
+    try:
+        memoryview(values).release()
+        return True
+    except TypeError:
+        return False
+
+
+def _fast_bytes(values: Any, dtype: str) -> Optional[Tuple[bytes, int]]:
+    """``values`` as the little-endian bytes of ``dtype`` and their count,
+    copied as a whole (no element-by-element conversion) when ``values`` is
+    a NumPy array or a buffer-protocol object; None for other values (and
+    for conversions whose element-by-element result could differ, which
+    then take the list path). Arrays of any shape are taken in C order;
+    ``bytes`` and ``bytearray`` give one value per byte."""
+    np = _numpy()
+    if np is not None and (isinstance(values, np.ndarray) or _is_buffer(values)):
+        a = values if isinstance(values, np.ndarray) else np.asarray(memoryview(values))
+        a = a.reshape(-1)
+        kind = a.dtype.kind
+        if dtype == "f32":
+            if kind == "f":
+                with np.errstate(over="ignore"):
+                    out = a.astype(_NP_DTYPES[dtype])
+            elif kind in "biu":
+                # Through float64, as float(v) then f32 does.
+                out = a.astype(np.float64).astype(_NP_DTYPES[dtype])
+            else:
+                return None
+        elif kind not in "biu":
+            return None
+        elif dtype == "u32":
+            # Wraps modulo 2**32, as int(v) & 0xFFFFFFFF does.
+            out = a.astype(_NP_DTYPES[dtype])
+        else:
+            if a.size and (a.dtype.itemsize > 4 or kind == "u") and not (-(2**31) <= int(a.min()) and int(a.max()) < 2**31):
+                return None  # out of range: the list path raises
+            out = a.astype(_NP_DTYPES[dtype])
+        return out.tobytes(), int(out.size)
+    if np is None and _is_buffer(values) and _LITTLE:
+        mv = memoryview(values)
+        if mv.c_contiguous and mv.format in (_DTYPES[dtype], "@" + _DTYPES[dtype]) and mv.itemsize == 4:
+            return mv.tobytes(), mv.nbytes // 4
+    return None
+
+
+def _decode(raw: bytes, dtype: str, numpy: Optional[bool]) -> Any:
+    """Little-endian ``dtype`` values: a NumPy array (a writable copy) when
+    NumPy is installed and ``numpy`` is not False, else a list."""
+    if numpy is not False:
+        np = _numpy()
+        if np is not None:
+            native = {"f32": np.float32, "u32": np.uint32, "i32": np.int32}[dtype]
+            return np.frombuffer(raw, dtype=_NP_DTYPES[dtype]).astype(native)
+        if numpy:
+            raise ModuleNotFoundError("No module named 'numpy'", name="numpy")
+    vals = array.array(_DTYPES[dtype])
+    vals.frombytes(raw)
+    if not _LITTLE:
+        vals.byteswap()
+    return vals.tolist()
 
 
 class Kernel:
@@ -55,6 +139,10 @@ class Kernel:
     ``disasm()`` the listing with automatically computed reconvergence points.
     """
 
+    #: The bundled file and kernel name of a kernel read with
+    #: :meth:`from_file` (for the launch plan hint).
+    _file: Optional[Tuple[str, Optional[str]]] = None
+
     def __init__(self, source: str):
         """Assemble a kernel from SIMT assembly ``source``."""
         self._k = _core.Kernel(source)
@@ -66,6 +154,12 @@ class Kernel:
         k._k = core_kernel
         k.source = source
         return k
+
+    def _hint(self) -> str:
+        """The launch plan hint of a kernel read from a bundled file."""
+        f = getattr(self, "_file", None)
+        h = _core.plan_hint(f[0], f[1]) if f else None
+        return f"; hint: {h}" if h else ""
 
     @classmethod
     def from_opencl(cls, source: str, name: Optional[str] = None) -> "Kernel":
@@ -80,9 +174,13 @@ class Kernel:
 
     @classmethod
     def from_file(cls, path: str, name: Optional[str] = None) -> "Kernel":
-        """Load ``.simt`` (assembly), ``.cl`` (OpenCL C) or ``.spv`` (SPIR-V)."""
+        """Load ``.simt`` (assembly), ``.cl`` (OpenCL C) or ``.spv`` (SPIR-V).
+        A path that is not a file here names a bundled example
+        (``"gpu/saxpy.simt"``, ``"opencl/saxpy.cl"``), as ``simpipe gpu`` does."""
         k = _core.Kernel.from_file(str(path), name)
-        return cls._wrap(k, k.simt_source)
+        out = cls._wrap(k, k.simt_source)
+        out._file = (str(path), name)
+        return out
 
     @property
     def name(self) -> str:
@@ -96,7 +194,7 @@ class Kernel:
 
     @property
     def shared_bytes(self) -> int:
-        """Local memory per WG in bytes (the kernel's ``.shared`` size)."""
+        """Local memory per WG in bytes (the kernel's ``.local`` size)."""
         return self._k.shared_bytes
 
     @property
@@ -125,6 +223,7 @@ class Kernel:
             raise ValueError(
                 f"kernel `{self.name}` takes {nb} buffer(s) and {len(kinds) - nb} scalar(s) "
                 f"(parameters: {', '.join(kinds)}), but {len(buffers)} and {len(scalars)} were given"
+                + self._hint()
             )
         b, s = iter(buffers), iter(scalars)
         return [next(b) if k == "buffer" else next(s) for k in kinds]
@@ -163,8 +262,22 @@ class Buffer:
         return 4 * self.count
 
     def write(self, values: Any) -> "Buffer":
-        """Write ``values`` (a list or NumPy array, at most ``count``) from
-        the start of the buffer; returns the buffer."""
+        """Write ``values`` (at most ``count``) from the start of the buffer;
+        returns the buffer.
+
+        ``values`` is a sequence of numbers, a NumPy array (any shape, in C
+        order) or another buffer-protocol object such as ``array.array``.
+        Arrays and buffers are copied as a whole, which is much faster than
+        a list for large buffers; ``bytes`` and ``bytearray`` give one
+        value per byte. To write raw little-endian data, give a typed view:
+        ``buf.write(memoryview(data).cast("f"))``."""
+        fast = _fast_bytes(values, self.dtype)
+        if fast is not None:
+            data, n = fast
+            if n > self.count:
+                raise ValueError(f"{n} values do not fit in a buffer of {self.count}")
+            self.device._gpu.write(self.addr, data)
+            return self
         vals = list(values.tolist() if hasattr(values, "tolist") else values)
         if len(vals) > self.count:
             raise ValueError(f"{len(vals)} values do not fit in a buffer of {self.count}")
@@ -179,21 +292,12 @@ class Buffer:
 
     def read(self, n: Optional[int] = None, numpy: Optional[bool] = None) -> Any:
         """Read the first ``n`` values (default: all). Returns a NumPy array
-        when NumPy is installed (``numpy=False``: always a list)."""
+        (a writable copy) when NumPy is installed (``numpy=True`` requires
+        it; ``numpy=False``: always a list)."""
         n = self.count if n is None else int(n)
         if not 0 <= n <= self.count:
             raise ValueError(f"cannot read {n} values from a buffer of {self.count}")
-        g = self.device._gpu
-        vals = {"f32": g.read_f32, "u32": g.read_u32, "i32": g.read_i32}[self.dtype](self.addr, n)
-        if numpy is not False:
-            try:
-                import numpy as np
-
-                return np.array(vals, dtype={"f32": np.float32, "u32": np.uint32, "i32": np.int32}[self.dtype])
-            except ModuleNotFoundError:
-                if numpy:
-                    raise
-        return vals
+        return _decode(self.device._gpu.read(self.addr, 4 * n), self.dtype, numpy)
 
     def __repr__(self) -> str:
         return f"Buffer({self.dtype}[{self.count}] @ {self.addr:#x})"
@@ -210,7 +314,8 @@ class Device:
         **overrides: Any,
     ):
         """A device from a :class:`GpuConfig`, a ``simpipe.arch`` GPU
-        architecture or a preset name (default ``edu-small``); keyword
+        architecture or a name (default ``edu-small``): a GPU preset or a
+        GPU architecture of :mod:`simpipe.arch.library`; keyword
         overrides use ``__`` for dots (``Device("edu-small",
         l1__hit_latency=20)``).
 
@@ -219,6 +324,8 @@ class Device:
         ``python_components=True`` (or :func:`simpipe.hw.enable`); they run
         on one host thread. ``components`` maps unit names to component
         classes defined in memory."""
+        if isinstance(config, str):
+            config = _named(config, gpu=True)
         if config is not None and not isinstance(config, (GpuConfig, str)) and hasattr(config, "to_config"):
             from .sim import _arch_components
 
@@ -260,10 +367,24 @@ class Device:
         return self.alloc(count, dtype)
 
     def array(self, values: Any, dtype: Optional[str] = None) -> Buffer:
-        """Allocate a buffer initialized with ``values`` (list or NumPy array)."""
+        """Allocate a buffer initialized with ``values`` (a sequence, a NumPy
+        array or a buffer-protocol object, see :meth:`Buffer.write`). The
+        type defaults to the array's (floats: ``f32``, unsigned: ``u32``,
+        signed: ``i32``), else ``f32`` if any value is a float, else ``i32``."""
         if dtype is None:
             kind = getattr(getattr(values, "dtype", None), "kind", None)
             dtype = {"f": "f32", "u": "u32", "i": "i32"}.get(kind or "", None)
+        if dtype is None and not hasattr(values, "dtype") and _is_buffer(values):
+            dtype = "f32" if memoryview(values).format.lstrip("@=<>!") in ("e", "f", "d") else "i32"
+        if dtype is not None:
+            if dtype not in _DTYPES:
+                raise ValueError(f"dtype must be one of {sorted(_DTYPES)}")
+            fast = _fast_bytes(values, dtype)
+            if fast is not None:
+                data, n = fast
+                buf = self.alloc(n, dtype)
+                self._gpu.write(buf.addr, data)
+                return buf
         vals = values.tolist() if hasattr(values, "tolist") else list(values)
         if dtype is None:
             # Any float makes the buffer f32 (an int first must not truncate the rest).
@@ -295,7 +416,9 @@ class Device:
         ``args`` may mix buffers, ints and floats. With ``cooperative=True``
         every WG of the grid is resident at once, so the kernel may
         synchronize the whole grid with ``grid.sync``; a grid larger than
-        the device holds at once raises ``ValueError``.
+        the device holds at once raises ``ValueError``. Ctrl-C raises
+        ``KeyboardInterrupt`` within about 50 ms of host time and abandons
+        the launch (device memory keeps what it wrote so far).
         """
         k = kernel if isinstance(kernel, Kernel) else Kernel(kernel)
         js = _hw_call(
@@ -332,7 +455,9 @@ class Device:
         return int(self._gpu.copy_cycles(int(nbytes)))
 
     def run_plan(self, plan: "Plan") -> "PlanResult":
-        """Run a :class:`Plan` of copies, launches and events on streams."""
+        """Run a :class:`Plan` of copies, launches and events on streams.
+        Ctrl-C raises ``KeyboardInterrupt`` and abandons the plan (device
+        memory keeps what it wrote so far)."""
         cmds, blobs, kernels = plan._encode()
         text, data = _hw_call(self._hw, self._gpu.run_plan, json.dumps(cmds), blobs, [k._k for k in kernels])
         res = PlanResult(json.loads(text), list(data), plan._downloads)
@@ -341,7 +466,8 @@ class Device:
         return res
 
     def run_plan_file(self, path: str) -> "PlanResult":
-        """Run a TOML launch plan file (see ``simpipe gpu --plan``)."""
+        """Run a TOML launch plan file (see ``simpipe gpu --plan``); Ctrl-C
+        abandons it as for :meth:`run_plan`."""
         text, data, bufs = _hw_call(self._hw, self._gpu.run_plan_file, str(path))
         by_addr = {b["addr"]: b for b in json.loads(bufs)}
         res = json.loads(text)
@@ -374,7 +500,8 @@ class LaunchRun:
 
     def step(self, cycles: int = 1000) -> bool:
         """Advance at most ``cycles`` cycles; ``True`` while unfinished.
-        A kernel error (fault, deadlock, ``max_cycles``) raises here."""
+        A kernel error (fault, deadlock, ``max_cycles``) raises here. Ctrl-C
+        raises ``KeyboardInterrupt`` and leaves the launch where it stopped."""
         return _hw_call(self.device._hw, self._run.step, int(cycles))
 
     @property
@@ -451,18 +578,7 @@ class LaunchRun:
         n = buf.count if n is None else int(n)
         if not 0 <= n <= buf.count:
             raise ValueError(f"cannot read {n} values from a buffer of {buf.count}")
-        words = self._run.read_u32(buf.addr, n)
-        raw = struct.pack(f"<{n}I", *words)
-        vals = list(struct.unpack(f"<{n}{_DTYPES[buf.dtype]}", raw))
-        if numpy is not False:
-            try:
-                import numpy as np
-
-                return np.array(vals, dtype={"f32": np.float32, "u32": np.uint32, "i32": np.int32}[buf.dtype])
-            except ModuleNotFoundError:
-                if numpy:
-                    raise
-        return vals
+        return _decode(self._run.read(buf.addr, 4 * n), buf.dtype, numpy)
 
     def barrier_waits(self) -> List[Record]:
         """The Sub-Groups (SGs) that wait at a work-group barrier now, CU by
@@ -490,7 +606,9 @@ class LaunchRun:
     def finish(self) -> GpuStats:
         """Run to the end and return the final statistics, exactly those of
         :meth:`Device.launch` (also stored as ``device.last_stats``). The
-        device is free again afterwards."""
+        device is free again afterwards. Ctrl-C raises ``KeyboardInterrupt``
+        and leaves the launch where it stopped: call :meth:`finish` again to
+        go on, or :meth:`abandon`."""
         st = GpuStats.from_json(_hw_call(self.device._hw, self._run.finish))
         self.device.last_stats = st
         return st
@@ -517,7 +635,10 @@ def _params(args: Sequence[Any], kernel: Optional[Kernel] = None) -> List[int]:
     kinds = kernel.param_kinds if kernel is not None else []
     if kernel is not None and kinds:
         if len(args) != len(kinds):
-            raise ValueError(f"kernel `{kernel.name}` takes {len(kinds)} argument(s) ({', '.join(kinds)}), got {len(args)}")
+            raise ValueError(
+                f"kernel `{kernel.name}` takes {len(kinds)} argument(s) ({', '.join(kinds)}), got {len(args)}"
+                + kernel._hint()
+            )
         for i, (a, kind) in enumerate(zip(args, kinds)):
             if isinstance(a, Buffer) and kind == "scalar":
                 raise TypeError(f"kernel argument {i} is a buffer, but parameter {i} is a scalar")
@@ -540,6 +661,9 @@ def _params(args: Sequence[Any], kernel: Optional[Kernel] = None) -> List[int]:
 
 
 def _pack(values: Any, dtype: str) -> bytes:
+    fast = _fast_bytes(values, dtype)
+    if fast is not None:
+        return fast[0]
     vals = values.tolist() if hasattr(values, "tolist") else list(values)
     if dtype == "f32":
         return struct.pack(f"<{len(vals)}f", *[float(v) for v in vals])
@@ -641,8 +765,7 @@ class PlanResult:
         self.link: dict = res["link"]
         self.downloads: List[List[Any]] = []
         for (dtype, _), d in zip(downloads, data):
-            fmt = {"f32": "f", "u32": "I", "i32": "i"}[dtype]
-            self.downloads.append(list(struct.unpack(f"<{len(d) // 4}{fmt}", d)))
+            self.downloads.append(_decode(d, dtype, numpy=False))
 
     def elapsed(self, start: str, end: str) -> int:
         """Cycles between the records of two events."""

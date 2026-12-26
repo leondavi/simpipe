@@ -8,7 +8,7 @@
 //! the WG collectives and the grid barrier reuse the SG side of it: an SG
 //! that reaches one waits with `Warp::at_barrier` set and `Warp::bar_id`
 //! equal to [`COLL_ID`] or [`GRID_ID`], so the execution-model front ends
-//! (ITS lane groups, MIMD threads) treat them exactly like `bar.sync`.
+//! (ITS lane groups, MIMD threads) treat them exactly like `barrier.wait`.
 //!
 //! **WG collectives.** Every lane that executes the collective records its
 //! value under its linear local id; the SG then waits. When every live SG of
@@ -44,7 +44,7 @@ pub(super) const GRID_ID: u8 = barrier::NUM_BARRIERS as u8 + 1;
 /// Per-WG synchronization state besides the named barriers' counts.
 #[derive(Clone, Default)]
 pub(super) struct WgSync {
-    /// SGs that passed a named barrier with `bar.arrive` in its current
+    /// SGs that passed a named barrier with `barrier.arrive` in its current
     /// phase: (barrier id, SG index within the WG).
     arrived_only: Vec<(u8, u32)>,
     /// Named barriers whose current phase includes a device- or
@@ -56,6 +56,9 @@ pub(super) struct WgSync {
     /// at the grid barrier.
     grid_sgs: u32,
     grid_arrived: bool,
+    /// SIMT: SGs whose last WG collective ran with only some of their live
+    /// lanes: (SG index in the WG, PC, line, those lanes).
+    div_coll: Vec<(u32, u32, u32, u64)>,
 }
 
 impl WgSync {
@@ -73,6 +76,7 @@ impl WgSync {
         self.coll.sgs = 0;
         self.grid_sgs = 0;
         self.grid_arrived = false;
+        self.div_coll.clear();
     }
 }
 
@@ -199,9 +203,9 @@ fn point_name(k: &Kernel, id: u8, pc: u32) -> String {
     }
 }
 
-/// ITS: lanes of the SG that wait at a synchronization point (`bar.sync`,
+/// ITS: lanes of the SG that wait at a synchronization point (`barrier.wait`,
 /// a WG collective, `grid.sync`) and lanes that arrived at a named barrier
-/// with `bar.arrive` in its current phase.
+/// with `barrier.arrive` in its current phase.
 fn its_waiting(w: &Warp) -> (u64, u64) {
     w.x.its.as_ref().map_or((0, 0), |l| (l.at_bar, l.arr))
 }
@@ -235,7 +239,7 @@ pub(super) fn check_sync(
     }
     if (arr != 0 && (w.bar_id != id || !arrive)) || (at_bar != 0 && arrive) {
         return Err(format!(
-            "lanes of the SG mix bar.arrive and bar.sync (or two barrier ids) in one phase: under exec_model = \"its\" \
+            "lanes of the SG mix barrier.arrive and barrier.wait (or two barrier ids) in one phase: under exec_model = \"its\" \
              an SG arrives once all of its live lanes have executed the same kind of barrier instruction [{}]",
             who()
         ));
@@ -262,11 +266,46 @@ pub(super) fn check_sync(
     }
     if blk.sync.arrived_only.contains(&(id, w.wib)) {
         return Err(format!(
-            "the {unit} arrives a second time at barrier {id} before the barrier completed (bar.arrive counts \
-             each {unit} once per phase; under exec_model = \"simt\" a bar.arrive on each side of a divergent \
+            "the {unit} arrives a second time at barrier {id} before the barrier completed (barrier.arrive counts \
+             each {unit} once per phase; under exec_model = \"simt\" a barrier.arrive on each side of a divergent \
              branch arrives twice) [{}]",
             who()
         ));
+    }
+    Ok(())
+}
+
+/// SIMT: check a WG collective against the last one the SG took part in
+/// with only some of its live lanes (in divergent code). Under ITS and MIMD
+/// those lanes wait at that collective until the SG's other lanes reach a
+/// synchronization point or exit, so other lanes reaching a different
+/// collective are an error (every lane of the WG must reach the same
+/// collective). SIMT runs the paths one after the other and would complete
+/// a collective per path instead: reject the same programs.
+fn simt_divergent(blk: &mut Block, w: &Warp, ins: &Instr, pc: usize) -> Result<(), String> {
+    let (Some(top), Some(base)) = (w.stack.last(), w.stack.first()) else { return Ok(()) };
+    let rec = &mut blk.sync.div_coll;
+    let mine = rec.iter().position(|r| r.0 == w.wib);
+    if let Some(i) = mine {
+        let (_, opc, oline, omask) = rec[i];
+        if opc != pc as u32 && top.mask & !omask != 0 {
+            let c = blk.ctaid;
+            return Err(format!(
+                "lanes of the SG reach the WG collective at line {} while other lanes of the SG took part in the \
+                 one at line {oline} without them (divergent code): every SG of the WG must reach the same \
+                 collective [WG ({},{},{}) SG {}]",
+                ins.line, c[0], c[1], c[2], w.wib
+            ));
+        }
+    }
+    match (top.mask == base.mask, mine) {
+        // Converged: every live lane takes part.
+        (true, Some(i)) => {
+            rec.swap_remove(i);
+        }
+        (true, None) => {}
+        (false, Some(i)) => rec[i] = (w.wib, pc as u32, ins.line, top.mask),
+        (false, None) => rec.push((w.wib, pc as u32, ins.line, top.mask)),
     }
     Ok(())
 }
@@ -285,6 +324,9 @@ pub(super) fn exec_collective(
     let mimd = c.cfg.exec_model == ExecModel::Mimd;
     let tpb = (c.block[0] * c.block[1] * c.block[2]) as usize;
     let ws = c.ws;
+    if c.cfg.exec_model == ExecModel::Simt {
+        simt_divergent(blk, w, ins, pc)?;
+    }
     let co = &mut blk.sync.coll;
     if co.open && co.pc != pc as u32 {
         let first = co.line;
@@ -444,7 +486,8 @@ impl Sm {
         };
         for &wslot in &warps {
             let wp = &mut self.warps[wslot];
-            if !(wp.live && wp.at_barrier && wp.bar_id == COLL_ID) {
+            // (A slot whose SG exited may hold an SG of another WG now.)
+            if !(wp.live && wp.block == bslot && wp.at_barrier && wp.bar_id == COLL_ID) {
                 continue;
             }
             if !out.is_empty() {
@@ -487,7 +530,7 @@ impl Sm {
             let (resume, after) = self.bar.sync_release(t);
             for &wslot in &warps {
                 let wp = &mut self.warps[wslot];
-                if wp.live && wp.at_barrier && wp.bar_id == GRID_ID {
+                if wp.live && wp.block == bslot && wp.at_barrier && wp.bar_id == GRID_ID {
                     barrier::release_waiter(wp, wslot, &mut self.bar, &mut self.prof, resume, after);
                 }
             }
@@ -513,7 +556,7 @@ impl Sm {
         }
     }
 
-    /// SG `wi` passes named barrier `id` with `bar.arrive`.
+    /// SG `wi` passes named barrier `id` with `barrier.arrive`.
     pub(super) fn note_arrive_only(&mut self, wi: usize, id: u8) {
         let w = &self.warps[wi];
         self.blocks[w.block].sync.arrived_only.push((id, w.wib));
@@ -660,13 +703,13 @@ impl Engine<'_> {
         let mut grid_wgs = 0u32;
         for cell in cells {
             let sm = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            for blk in sm.blocks.iter().filter(|b| b.live) {
+            for (bslot, blk) in sm.blocks.iter().enumerate().filter(|(_, b)| b.live) {
                 // Group the WG's SGs by what they wait at.
                 let mut points: Vec<(u8, u32, Vec<u32>)> = Vec::new();
                 let mut running: Vec<(u32, u32)> = Vec::new();
                 for &wslot in &blk.warps {
                     let w = &sm.warps[wslot];
-                    if !w.live {
+                    if !w.live || w.block != bslot {
                         continue;
                     }
                     if w.at_barrier {
@@ -714,7 +757,7 @@ impl Engine<'_> {
                             blk.sync.arrived_only.iter().filter(|a| a.0 == *id).map(|a| a.1).collect();
                         passed.sort_unstable();
                         if !passed.is_empty() {
-                            s.push_str(&format!("; passed with bar.arrive: {unit} {}", ranges(&passed)));
+                            s.push_str(&format!("; passed with barrier.arrive: {unit} {}", ranges(&passed)));
                         }
                     }
                     if *id == GRID_ID && blk.sync.grid_arrived {

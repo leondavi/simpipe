@@ -355,6 +355,40 @@ pub fn resolve(arg: &str) -> Result<Resolved, String> {
     if is_path_like(arg) || p.exists() {
         return Err(format!("{arg}: no such file"));
     }
+    // A name is found without parsing every architecture: a file or library
+    // entry can only be named `arg` by its stem or by a `name` that spells
+    // it out (valid names have no characters a TOML or JSON string would
+    // escape), so only those are parsed. The full pass below runs for the
+    // error message only.
+    let mentions = |stem: &str, text: &str| stem == arg || text.contains(arg);
+    for dir in user_dirs() {
+        for f in arch_files(&dir) {
+            let text = crate::hostpath::read_input_string(&f, crate::hostpath::MAX_TEXT_BYTES).unwrap_or_default();
+            if !mentions(&stem(&f), &text) {
+                continue;
+            }
+            match file_resolved(&f) {
+                Ok((name, r)) if name == arg => return Ok(r),
+                Ok(_) => {}
+                Err(e) if stem(&f) == arg => return Err(format!("architecture `{arg}` ({}): {e}", f.display())),
+                Err(_) => {}
+            }
+        }
+    }
+    // The library is built in: an entry found once is kept for the process
+    // (a command resolves its `-c` argument several times).
+    static FOUND: std::sync::Mutex<Vec<(String, Resolved)>> = std::sync::Mutex::new(Vec::new());
+    if let Some((_, r)) = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(n, _)| n == arg)
+    {
+        return Ok(r.clone());
+    }
+    for e in LIBRARY.iter().filter(|e| mentions(e.name, e.toml)) {
+        let (name, r) = library_resolved(e)?;
+        if name == arg {
+            FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((name, r.clone()));
+            return Ok(r);
+        }
+    }
     let mut names = BTreeSet::new();
     for dir in user_dirs() {
         for f in arch_files(&dir) {
@@ -696,6 +730,27 @@ mod tests {
             assert!(r.value.get("arch").is_none(), "{name}: [arch] stripped");
             assert!(config::preset(&name).is_none() && crate::gpu::preset(&name).is_none(), "{name} is a preset name");
         }
+    }
+
+    /// A library name resolves to its entry, and costs about what its file
+    /// does: only the entries that can carry the name are parsed (it parsed
+    /// every architecture before).
+    #[test]
+    fn names_resolve_without_parsing_everything() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("architectures/server-16c-mesh.toml");
+        let by_path = resolve(&file.to_string_lossy()).unwrap();
+        let by_name = resolve("server-16c-mesh").unwrap();
+        assert_eq!(by_path.value, by_name.value);
+        let time = |arg: &str| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                resolve(arg).unwrap();
+            }
+            t0.elapsed()
+        };
+        let (path, name) = (time(&file.to_string_lossy()), time("server-16c-mesh"));
+        assert!(name < path * 4 + std::time::Duration::from_millis(5), "by name {name:?}, by path {path:?}");
+        assert!(resolve("server-16c-mesj").unwrap_err().contains("did you mean `server-16c-mesh`"));
     }
 
     #[test]

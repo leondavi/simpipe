@@ -8,19 +8,15 @@
 //! compared bit for bit as well.
 //!
 //! The tests need a SPIR-V capable clang (`pip install ziglang`, or set
-//! `SIMPIPE_CLANG`); without one they are skipped with a message.
+//! `SIMPIPE_CLANG`); without one they are skipped with a message, or fail
+//! when `SIMPIPE_REQUIRE_CLANG=1` (as in CI).
 
 use simpipe_core::gpu::{opencl, Gpu, Kernel, LaunchStats};
 
 const SUITE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gpu/opencl/suite");
 
 fn have_compiler() -> bool {
-    if opencl::compiler_available() {
-        true
-    } else {
-        eprintln!("skipping OpenCL suite test: no SPIR-V capable clang (pip install ziglang or set SIMPIPE_CLANG)");
-        false
-    }
+    opencl::test_compiler_gate()
 }
 
 fn kernel(file: &str, name: &str) -> Kernel {

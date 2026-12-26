@@ -2,7 +2,7 @@
 title: Configuration reference
 wide: true
 description: Every simpipe CPU and GPU parameter with its type, default, meaning and typical range, plus presets and how to override values with -s, TOML and JSON files.
-lede: A simpipe machine is one tree of parameters. You start from a preset and change any field you like, from the command line, a file, Python or the GUI. This page explains how, and lists every parameter. The tables are generated from the output of `simpipe config`, so the defaults are exact.
+lede: A simpipe machine is one tree of parameters. You start from a preset and change any field you like, from the command line, a file, Python or the GUI. This page shows you how, and lists every parameter. The tables are generated from the output of `simpipe config`, so the defaults are exact.
 ---
 
 ## The configuration tree
@@ -74,9 +74,13 @@ simpipe run prog -p ooo-medium -s ooo.rob_size=256 -s bpred.kind=gshare -s mem.l
 simpipe run prog -s mem.l1d.prefetcher='{"kind":"none"}'
 ```
 
-A prefetcher's `kind` can be changed by its own path, `-s mem.l1d.prefetcher.kind=stream`. A kind change resets that prefetcher to the new kind's default parameters (setting the kind it already has keeps them). In one list of overrides (the `-s` flags of a run; the `-s` flags and `--param` values of a sweep point; the dict of Python's `Config.update` and the keyword overrides of `simpipe.run`), the overrides that set a prefetcher's `kind` or a whole prefetcher apply first, then the others in their order. So `-s mem.l1d.prefetcher.degree=8 --param mem.l1d.prefetcher.kind=next_line,stride` sweeps both kinds at degree 8, whichever comes first on the command line. A parameter the new kind does not have is an error that names the parameters it has, for example `the next_line prefetcher has no parameter table (its parameters: degree)`. The same holds in a file: a prefetcher table of another kind than the preset's replaces the preset's prefetcher, and the parameters it leaves out take the new kind's defaults. GPU configurations (`simpipe gpu -s`, a plan's `set`) follow the same rules.
+A prefetcher's `kind` can be changed by its own path, `-s mem.l1d.prefetcher.kind=stream`. A kind change resets that prefetcher to the new kind's default parameters (setting the kind it already has keeps them).
 
-Set a cache level to `null` to remove it; for example `-s mem.l3=null` gives a two-level hierarchy. A removed level cannot be indexed (`mem.l3.size_kb` then fails), so set the whole object to bring it back. TOML has no null: in a TOML file write `l3 = false` under `[mem]` (`simpipe config --toml` and Python's `cfg.save("x.toml")` write removed levels that way).
+In one list of overrides (the `-s` flags of a run; the `-s` flags and `--param` values of a sweep point; the dict of Python's `Config.update` and the keyword overrides of `simpipe.run`), the overrides that set a prefetcher's `kind` or a whole prefetcher apply first, then the others in their order. So `-s mem.l1d.prefetcher.degree=8 --param mem.l1d.prefetcher.kind=next_line,stride` sweeps both kinds at degree 8, whichever comes first on the command line.
+
+A parameter the new kind doesn't have is an error that names the parameters it has, for example `the next_line prefetcher has no parameter table (its parameters: degree)`. The same holds in a file: a prefetcher table of another kind than the preset's replaces the preset's prefetcher, and the parameters it leaves out take the new kind's defaults. GPU configurations (`simpipe gpu -s`, a plan's `set`) follow the same rules.
+
+Set a cache level to `null` to remove it: for example, `-s mem.l3=null` gives a two-level hierarchy. A removed level can't be indexed (`mem.l3.size_kb` then fails), so set the whole object to bring it back. TOML has no null: in a TOML file write `l3 = false` under `[mem]` (`simpipe config --toml` and Python's `cfg.save("x.toml")` write removed levels that way).
 
 ### In a file
 
@@ -143,7 +147,7 @@ Without a `preset` key, a file is merged over `ooo-medium`. The GUI's **Save con
 
 ### Architecture files and names {#architecture-files}
 
-A configuration file may carry an `[arch]` table with a name and a description. It is metadata only: every loader removes it before reading the configuration, so `simpipe config -c file` prints the tree without it.
+A configuration file may carry an `[arch]` table with a name and a description. It's metadata only: every loader removes it before reading the configuration, so `simpipe config -c file` prints the tree without it.
 
 ```toml title="mac-soc.toml"
 [arch]
@@ -185,7 +189,9 @@ Files with a name become **architectures**: the ones in simpipe's library and th
 | `mem_bytes_per_cycle` | 0.0 | with `"cached"`, an extra cap on the unit's memory port (0 = none); with `"bandwidth"`, the only memory timing (0 = not timed) |
 | `energy_pj` | 0.0 | energy per call; 0 means 50 pJ |
 
-Each unit becomes a functional-unit pool named after it, with one op of class `custom0` to `custom3` (by slot), appended to the core's `fus`. Those classes can't appear in `ooo.fus` or `inorder.fus` themselves: their timing is set here. `sim.multithreaded` with custom units is refused in this version. The GPU has the same idea under `custom_units` (below), reached by `xop` instructions. `[[custom.units]]` entries reject unknown keys, and `simpipe config` always prints `[custom]`, with `units = []` when there are none.
+Each unit becomes a functional-unit pool named after it, with one op of class `custom0` to `custom3` (by slot), appended to the core's `fus`. Those classes can't appear in `ooo.fus` or `inorder.fus` themselves: their timing is set here.
+
+`sim.multithreaded` with custom units is refused in this version. The GPU has the same idea under `custom_units` (below), reached by `xop` instructions. `[[custom.units]]` entries reject unknown keys, and `simpipe config` always prints `[custom]`, with `units = []` when there are none.
 
 ### Validation
 
@@ -210,7 +216,9 @@ The engine checks every configuration before it runs and reports all problems at
 
 Memory is often the bottleneck you want to study, so simpipe lets you swap in a real DRAM technology with one key, and keeps memory latency honest when you change the core clock.
 
-The DRAM timings count cycles of `mem.dram.clock_ghz`, not core cycles. The model converts each value `n` to `ceil(n x freq_ghz / clock_ghz)` core cycles, as a controller cannot issue a command before its constraint has elapsed. A DRAM access therefore keeps its time in nanoseconds when `freq_ghz` changes, and a frequency sweep shows the memory wall: at twice the clock a memory-bound program takes almost twice the cycles. The defaults count cycles of a 3 GHz reference clock, the clock of every CPU preset, so at 3 GHz they are the values of earlier versions unchanged. Set `mem.dram.clock_ghz = 0` to give the timings in core cycles that do not follow the clock (the behaviour before 0.1.4).
+The DRAM timings count cycles of `mem.dram.clock_ghz`, not core cycles. The model converts each value `n` to `ceil(n x freq_ghz / clock_ghz)` core cycles, since a controller can't issue a command before its constraint has elapsed.
+
+A DRAM access therefore keeps its time in nanoseconds when `freq_ghz` changes, and a frequency sweep shows the memory wall: at twice the clock, a memory-bound program takes almost twice the cycles. The defaults count cycles of a 3 GHz reference clock, the clock of every CPU preset, so at 3 GHz they are the values of earlier versions unchanged. Set `mem.dram.clock_ghz = 0` to give the timings in core cycles that do not follow the clock (the behaviour before 0.1.4).
 
 `mem.dram.preset` loads a DRAM technology. The presets follow the JEDEC speed bins and give their timings in clock cycles of the device (nCK), so `t_cas = 40` with `clock_ghz = 2.4` is the CL40 of DDR5-4800:
 
@@ -238,11 +246,13 @@ simpipe gpu kernel.simt -s dram.preset=hbm2e -s clock_ghz=1.8
 
 In Python, `cfg.set("mem.dram.preset", "ddr5-4800")` loads the preset the same way, and `simpipe.dram_presets()` lists them. In the GUI, choose the technology in the DRAM section of the configuration editor.
 
-A row is precharged no earlier than `t_rtp` after its last read column and `t_wr` after the end of its last write's data, and write data follows its column after the write latency `t_cwl` (read data after `t_cas`); a conflict after a write therefore costs more than one after a read (60 cycles more with the DDR4-3200 defaults at 3 GHz). These three keys are new in 0.1.5 and every DRAM preset sets JEDEC values for them; with them, write-heavy runs take longer than in 0.1.4.
+A row is precharged no earlier than `t_rtp` after its last read column and `t_wr` after the end of its last write's data. Write data follows its column after the write latency `t_cwl` (read data after `t_cas`), so a conflict after a write costs more than one after a read (60 cycles more with the DDR4-3200 defaults at 3 GHz). These three keys are new in 0.1.5, and every DRAM preset sets JEDEC values for them. With them, write-heavy runs take longer than in 0.1.4.
 
 With `bank_groups > 1` the controller applies the same-group spacings: column commands to the same bank group are `t_ccd_l` apart, activates `t_rrd_l`, and a read waits `t_wtr_l` after write data of its own group; across groups `t_ccd`, `t_rrd` and `t_wtr` apply. Consecutive `interleave_bytes` chunks of a channel rotate through the bank groups, so a sequential stream alternates groups. With one bank group the controller is the one of earlier versions. Ranks are not modelled: a channel's banks behave as one rank.
 
-Refresh is all-bank (REFab) per channel, staggered across the channels, with the preset's tREFI and tRFC. DDR5, LPDDR5 and HBM also define per-bank refresh, which a controller can use to hide most of it; the model does not, so a preset with many channels (`hbm2e` has 16) pays more for refresh than such a controller would: a stream that touches every channel meets a refresh in one of them every tREFI / channels. Set `t_refi = 0` to see that cost. The `timeout` page policy keeps its 160 ns: with many channels and bank groups a slow stream comes back to a row later, so it finds fewer rows still open than on single-channel DDR4.
+Refresh is all-bank (REFab) per channel, staggered across the channels, with the preset's tREFI and tRFC. DDR5, LPDDR5 and HBM also define per-bank refresh, which a controller can use to hide most of it. The model doesn't, so a preset with many channels (`hbm2e` has 16) pays more for refresh than such a controller would: a stream that touches every channel meets a refresh in one of them every tREFI / channels. Set `t_refi = 0` to see that cost.
+
+The `timeout` page policy keeps its 160 ns: with many channels and bank groups a slow stream comes back to a row later, so it finds fewer rows still open than on single-channel DDR4.
 
 The GPU's DRAM works the same way. Its presets count the DRAM timings in cycles of 1.4 GHz (`dram.clock_ghz = 1.4`), the GPU clock `clock_ghz` defaults to 1.4, and a GPU configuration written before 0.1.4 keeps that meaning.
 

@@ -1,8 +1,8 @@
 //! Timing of work-group (WG) barriers.
 //!
 //! A WG has [`NUM_BARRIERS`] barriers. An instance of barrier `id` collects
-//! arrivals: an SG arrives when it issues `bar.sync id` (and then waits) or
-//! `bar.arrive id` (and runs on). The instance completes at cycle `t` when
+//! arrivals: an SG arrives when it issues `barrier.wait id` (and then waits) or
+//! `barrier.arrive id` (and runs on). The instance completes at cycle `t` when
 //! the last SG it waits for arrives (or when an exiting SG leaves only
 //! arrived SGs behind). The SGs waiting at it resume at
 //!
@@ -13,7 +13,7 @@
 //! where `drain` is the cycle at which every global memory operation that
 //! the arriving SGs had issued before they arrived has completed (stores
 //! acknowledged by the L2, loads returned), counted only when the barrier
-//! carries a memory fence (a scope: `bar.sync.wg`, `.dev`, `.sys`). Without
+//! carries a memory fence (a scope: `barrier.wait.wg`, `.dev`, `.sys`). Without
 //! a fence and with no release latency an SG resumes the cycle after the
 //! last arrival.
 //!
@@ -38,13 +38,13 @@
 use super::*;
 use crate::gpu::stats::{BarrierIdStats, BarrierStats, BarrierWait};
 
-/// Barrier ids per WG (`bar.sync 0` .. `bar.sync 15`).
+/// Barrier ids per WG (`barrier.wait 0` .. `barrier.wait 15`).
 pub(super) const NUM_BARRIERS: usize = 16;
 
 /// The arrivals of the current instance of one WG barrier.
 #[derive(Clone, Copy, Default)]
 pub(super) struct BarState {
-    /// SGs that arrived (waiting at `bar.sync` or passed by `bar.arrive`).
+    /// SGs that arrived (waiting at `barrier.wait` or passed by `barrier.arrive`).
     pub(super) arrived: u32,
     /// SGs the barrier waits for (0: every live SG of the WG).
     pub(super) need: u32,
@@ -287,7 +287,7 @@ impl Sm {
         let b = self.blocks[bslot].bars[id as usize];
         let after = t + 1;
         // A fenced barrier completes once its SGs' memory operations have
-        // (at `drain`, when a `membar` after them could issue).
+        // (at `drain`, when a `fence` after them could issue).
         let ready = if b.fenced { after.max(b.drain + 1) } else { after };
         let resume = ready + self.bar.latency;
         let wait = t - b.first;
@@ -304,10 +304,12 @@ impl Sm {
         ia.executed += 1;
         ia.wait_total += wait;
         ia.wait_max = ia.wait_max.max(wait);
+        // The WG's SG slots: a slot whose SG exited may already hold an SG
+        // of a WG dispatched since, which this barrier must not release.
         let warps = std::mem::take(&mut self.blocks[bslot].warps);
         for &w in &warps {
             let wp = &mut self.warps[w];
-            if wp.live && wp.at_barrier && wp.bar_id == id && wp.bt.until == u64::MAX {
+            if wp.live && wp.block == bslot && wp.at_barrier && wp.bar_id == id && wp.bt.until == u64::MAX {
                 release_waiter(wp, w, &mut self.bar, &mut self.prof, resume, after);
             }
         }

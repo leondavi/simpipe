@@ -19,6 +19,18 @@ pub struct FileDialog {
     pub directory: Option<PathBuf>,
 }
 
+thread_local! {
+    /// The folders open and save dialogs start in (Settings > Files).
+    static DEFAULT_DIRS: std::cell::RefCell<(Option<PathBuf>, Option<PathBuf>)> =
+        const { std::cell::RefCell::new((None, None)) };
+}
+
+/// Set the folders dialogs start in when they name none (None: the
+/// system's choice). Dialogs run on the UI thread.
+pub fn set_default_dirs(open: Option<PathBuf>, save: Option<PathBuf>) {
+    DEFAULT_DIRS.with(|d| *d.borrow_mut() = (open, save));
+}
+
 /// What a dialog was asked to do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
@@ -53,15 +65,32 @@ impl FileDialog {
     }
 
     pub fn pick_file(self) -> Option<PathBuf> {
-        self.show(Purpose::Open)
+        self.with_default_dir(Purpose::Open).show(Purpose::Open)
     }
 
     pub fn save_file(self) -> Option<PathBuf> {
-        self.show(Purpose::Save)
+        self.with_default_dir(Purpose::Save).show(Purpose::Save)
     }
 
     pub fn pick_folder(self) -> Option<PathBuf> {
-        self.show(Purpose::Folder)
+        self.with_default_dir(Purpose::Folder).show(Purpose::Folder)
+    }
+
+    /// The dialog starting in the folder Settings > Files chose for its
+    /// purpose, unless it names one itself (or that folder is gone).
+    fn with_default_dir(mut self, purpose: Purpose) -> Self {
+        if self.directory.is_none() {
+            self.directory = DEFAULT_DIRS
+                .with(|d| {
+                    let d = d.borrow();
+                    match purpose {
+                        Purpose::Save => d.1.clone(),
+                        Purpose::Open | Purpose::Folder => d.0.clone(),
+                    }
+                })
+                .filter(|p| p.is_dir());
+        }
+        self
     }
 
     #[cfg(not(test))]

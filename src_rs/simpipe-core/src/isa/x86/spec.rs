@@ -49,7 +49,7 @@ impl X86Frontend {
                 return false;
             }
         };
-        if matches!(inst.op, Op::Syscall | Op::Cpuid | Op::Rdtsc | Op::Fence(_) | Op::Ud2 | Op::Hlt) {
+        if matches!(inst.op, Op::Syscall | Op::Cpuid | Op::Rdtsc | Op::Fence(_) | Op::Ud2 | Op::Hlt | Op::Int3) {
             return false;
         }
         let n = out.len();

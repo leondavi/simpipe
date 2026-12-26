@@ -22,8 +22,8 @@ adapted to run as short, self-checking simulations. They are built into
 
 ## Changes for simpipe
 
-The kernels keep their upstream code; the changes are around them, and each
-file's header comment lists its own:
+The kernels keep their upstream code. The changes are all around them, and
+each file's header comment lists its own changes:
 
 - The problem size comes from an input size, `small` (the default, under 4
   million instructions) or `medium`, instead of a number on the command line.
@@ -43,7 +43,7 @@ file's header comment lists its own:
   the text.
 - `bg-mandelbrot` compares its two-lane vectors with the generic vector
   extension instead of the x86 builtins `cmplepd` and `movmskpd`, so it
-  builds for RISC-V; it takes the worker count as its second argument
+  builds for RISC-V. It takes the worker count as its second argument
   (default: the processors online, one per core in a `--multithreaded` run)
   and runs in the main thread when there is one worker.
 - `bg-binarytrees` computes `pow(2, k)` as a shift and drops `<malloc.h>`;

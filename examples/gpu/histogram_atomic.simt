@@ -4,19 +4,19 @@
 // Launch: grid = ceil(n / 256), block = 256.
 // Things to observe: lanes that hit the same bin are serialized at the L2
 // (see atomic_insts and the memory stall share). Fewer bins => more
-// contention. A common optimization is a per-block histogram in shared
-// memory (atom.shared.add) merged into global memory at the end.
+// contention. A common optimization is a per-WG histogram in local
+// memory (atom.local.add) merged into global memory at the end.
 
 .kernel histogram_atomic
-    ld.param r0, [0]            // data
-    ld.param r1, [1]            // bins
-    ld.param r2, [2]            // n
-    ld.param r3, [3]            // nbins
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6
-    setp.ge.u32 p0, r7, r2
+    ld.arg r0, [0]              // data
+    ld.arg r1, [1]              // bins
+    ld.arg r2, [2]              // n
+    ld.arg r3, [3]              // nbins
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6
+    cmp.ge.u32 p0, r7, r2
     @p0 exit
     shl r8, r7, 2
     add r8, r8, r0

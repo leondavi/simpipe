@@ -121,5 +121,12 @@ fn skipping_a_sleep_matches_stepping_through_it() {
             while s.step(k).unwrap() {}
             assert_eq!(timing(&s.stats()), timing(&st), "{} cores, steps of {k}", cfg.cores);
         }
+        // Steps of `run` of changing sizes (as a paced caller takes them).
+        let mut s = sim(cfg.clone(), &prog, args);
+        let mut k = 1u64;
+        while s.run_step_for(k).unwrap() {
+            k = (k * 7 + 3) % 200_003;
+        }
+        assert_eq!(timing(&s.stats()), timing(&st), "{} cores, run steps of changing sizes", cfg.cores);
     }
 }

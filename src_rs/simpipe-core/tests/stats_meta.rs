@@ -106,6 +106,44 @@ fn sampled_results_report_their_detailed_warmup() {
     assert!(st.report().contains("warning"), "a sampled run without detailed warm-up must warn about its bias");
 }
 
+/// With fewer than two measured units there is no estimate: the estimates
+/// are null, and the report says why instead of showing a zero error.
+#[test]
+fn sampled_results_from_too_few_units_have_no_estimate() {
+    let src = example("riscv/mlp.s");
+    for (max_insts, want_units) in [(150, 0), (5_000, 1)] {
+        let mut cfg = preset("inorder-scalar").unwrap();
+        cfg.sim.sampling.unit_insts = 1000;
+        cfg.sim.sampling.detail_warmup_insts = 0;
+        cfg.sim.sampling.interval_insts = 1_000_000;
+        cfg.sim.max_insts = max_insts;
+        let st = Simulation::new(cfg, &Program::RiscvAsm(src.clone()), &[]).unwrap().run_sampled().unwrap();
+        assert_eq!(st.units, want_units, "max_insts {max_insts}");
+        assert_eq!(
+            (st.ipc_estimate, st.cpi_mean, st.cpi_stddev, st.cpi_ci95, st.rel_error_95, st.cycles_estimate),
+            (None, None, None, None, None, None)
+        );
+        let w = st.warning().expect("a warning");
+        assert!(w.contains(&format!("{want_units} measured")), "{w}");
+        let report = st.report();
+        assert!(report.contains("no estimate") && !report.contains("±0.00%"), "{report}");
+        let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert!(v["ipc_estimate"].is_null() && v["rel_error_95"].is_null(), "{v}");
+        let back: simpipe_core::stats::SampledStats = serde_json::from_value(v).unwrap();
+        assert_eq!((back.units, back.ipc_estimate, back.rel_error_95), (st.units, None, None));
+    }
+    // Files written before the estimates could be null still read.
+    let mut old = serde_json::to_value(simpipe_core::stats::SampledStats::default()).unwrap();
+    old["ipc_estimate"] = serde_json::json!(1.5);
+    let back: simpipe_core::stats::SampledStats = serde_json::from_value(old).unwrap();
+    assert_eq!(back.ipc_estimate, Some(1.5));
+    // An interval of 0 is refused up front.
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.sim.sampling.interval_insts = 0;
+    let err = Simulation::new(cfg, &Program::RiscvAsm(src), &[]).err().expect("must fail");
+    assert!(err.to_string().contains("sim.sampling.interval_insts must be >= 1"), "{err}");
+}
+
 #[test]
 fn all_cores_combines_every_core_consistently() {
     let mut cfg = preset("ooo-medium").unwrap();
@@ -145,4 +183,46 @@ fn roi_only_requires_a_region_of_interest_marker() {
                li a7, 93\n  ecall\n";
     let st = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap().run().unwrap();
     assert!(st.insts > 50 * 4 && st.insts < 50 * 10, "only the region is timed: {} instructions", st.insts);
+}
+
+/// A fast-forward or warm-up that runs the program to its exit leaves
+/// nothing to time: the run says so in `meta.warnings` and in the report
+/// (no top-down breakdown of zero instructions), while a warm-up shorter
+/// than the program warns of nothing.
+#[test]
+fn warm_up_past_the_program_exit_is_reported() {
+    let prog = Program::RiscvAsm(strided(2_000));
+    let run = |ff: u64, wu: u64| {
+        let mut cfg = preset("ooo-small").unwrap();
+        cfg.sim.fast_forward_insts = ff;
+        cfg.sim.warmup_insts = wu;
+        Simulation::new(cfg, &prog, &[]).unwrap().run().unwrap()
+    };
+    let st = run(0, 1_000_000);
+    assert_eq!(st.insts, 0);
+    assert_eq!(st.exit_code, Some(0));
+    assert_eq!(st.meta.warnings.len(), 1, "{:?}", st.meta.warnings);
+    let w = &st.meta.warnings[0];
+    assert!(w.contains("exited during the warm-up after 8005 instructions"), "{w}");
+    assert!(w.contains("sim.warmup_insts = 1000000") && w.contains("--warmup"), "{w}");
+    let v: serde_json::Value = serde_json::from_str(&st.to_json()).unwrap();
+    assert_eq!(v["meta"]["warnings"][0], w.as_str());
+    let report = st.report();
+    assert!(report.contains(&format!("warning       : {w}")), "{report}");
+    assert!(!report.contains("top-down"), "{report}");
+
+    let st = run(1_000_000, 0);
+    assert_eq!((st.insts, st.meta.warnings.len()), (0, 1));
+    assert!(st.meta.warnings[0].contains("during the fast-forward"), "{:?}", st.meta.warnings);
+    assert!(st.meta.warnings[0].contains("--fast-forward"), "{:?}", st.meta.warnings);
+    // The fast-forward leaves instructions that the warm-up then runs out.
+    let st = run(4_000, 1_000_000);
+    assert!(st.meta.warnings[0].contains("during the warm-up"), "{:?}", st.meta.warnings);
+
+    // Shorter than the program: timed instructions and no warning, and the
+    // JSON has no `warnings` key at all.
+    let st = run(1_000, 2_000);
+    assert!(st.insts > 4_000 && st.meta.warnings.is_empty(), "{} {:?}", st.insts, st.meta.warnings);
+    let v: serde_json::Value = serde_json::from_str(&st.to_json()).unwrap();
+    assert!(v["meta"].get("warnings").is_none());
 }

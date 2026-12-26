@@ -251,9 +251,18 @@ pub struct CoreActivity {
     /// the last entry also counts larger groups): entry `i` is how often the
     /// fetch group filled lane `i`.
     pub fetch_hist: Vec<u64>,
-    /// Micro-ops renamed and dispatched into the window (out-of-order).
+    /// Rename slots used (out-of-order): micro-ops renamed and dispatched
+    /// into the window, where a macro-fused compare-and-branch pair takes
+    /// one slot (its branch is counted in `fused`).
     pub renamed: u64,
-    /// Cycles by number of micro-ops renamed (out-of-order).
+    /// Macro-fused branches dispatched into the window (x86 out-of-order
+    /// with `ooo.macro_fusion`). Each shares the rename slot of its
+    /// flag-setting instruction, so it is not in `renamed`, but has its own
+    /// ROB and issue-queue entry: `renamed + fused` micro-ops entered the
+    /// window. Left out when zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fused: u64,
+    /// Cycles by number of rename slots used (out-of-order).
     pub rename_hist: Vec<u64>,
     /// Micro-ops issued to a functional unit.
     pub issued: u64,
@@ -329,6 +338,7 @@ impl CoreActivity {
         }
         self.fetched += o.fetched;
         self.renamed += o.renamed;
+        self.fused += o.fused;
         self.issued += o.issued;
         self.squashed_issued += o.squashed_issued;
         addv(&mut self.fetch_hist, &o.fetch_hist);
@@ -458,7 +468,39 @@ pub struct NamedCacheStats {
 /// is measurably biased low (pipeline and speculative state start cold).
 pub const MIN_UNBIASED_DETAIL_WARMUP: u64 = 2000;
 
-/// Results of a sampled (SMARTS-style) simulation.
+/// Version of the JSON results (`simpipe run/gpu/sweep --json`, the Python
+/// statistics): every result object carries it as `schema_version`. It
+/// grows when a field is removed or changes meaning; new fields keep it.
+/// Results without the field come from simpipe 0.1.7 or earlier.
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// `inner` serialized with `schema_version` ([`SCHEMA_VERSION`]) as its
+/// first field. `inner` must serialize as a JSON object.
+#[derive(Serialize)]
+pub struct Versioned<'a, T: Serialize> {
+    schema_version: u32,
+    #[serde(flatten)]
+    inner: &'a T,
+}
+
+/// See [`Versioned`].
+pub fn versioned<T: Serialize>(inner: &T) -> Versioned<'_, T> {
+    Versioned { schema_version: SCHEMA_VERSION, inner }
+}
+
+/// `inner` as pretty JSON with `schema_version` first.
+pub fn versioned_json<T: Serialize>(inner: &T) -> String {
+    serde_json::to_string_pretty(&versioned(inner)).unwrap_or_default()
+}
+
+/// Fewest measured units a sampled simulation estimates from: with fewer
+/// the estimates are `None` (`null` in JSON) and [`SampledStats::warning`]
+/// says why.
+pub const MIN_SAMPLE_UNITS: u64 = 2;
+
+/// Results of a sampled (SMARTS-style) simulation. The estimates are
+/// `None` (`null` in JSON) when fewer than [`MIN_SAMPLE_UNITS`] units were
+/// measured.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SampledStats {
     pub units: u64,
@@ -471,14 +513,14 @@ pub struct SampledStats {
     pub total_insts: u64,
     pub measured_insts: u64,
     pub measured_cycles: u64,
-    pub cpi_mean: f64,
-    pub cpi_stddev: f64,
+    pub cpi_mean: Option<f64>,
+    pub cpi_stddev: Option<f64>,
     /// Half-width of the 95% confidence interval of the mean CPI.
-    pub cpi_ci95: f64,
+    pub cpi_ci95: Option<f64>,
     /// `cpi_ci95 / cpi_mean`.
-    pub rel_error_95: f64,
-    pub ipc_estimate: f64,
-    pub cycles_estimate: f64,
+    pub rel_error_95: Option<f64>,
+    pub ipc_estimate: Option<f64>,
+    pub cycles_estimate: Option<f64>,
     /// Per-unit (instructions, cycles).
     pub unit_samples: Vec<(u64, u64)>,
     pub host_seconds: f64,
@@ -487,24 +529,47 @@ pub struct SampledStats {
 }
 
 impl SampledStats {
+    /// Why there is no estimate (fewer than [`MIN_SAMPLE_UNITS`] units
+    /// measured), or None.
+    pub fn warning(&self) -> Option<String> {
+        (self.units < MIN_SAMPLE_UNITS).then(|| {
+            format!(
+                "too few sample units for an estimate: {} measured, at least {MIN_SAMPLE_UNITS} needed; lower the \
+                 interval (sim.sampling.interval_insts) or the detailed warm-up \
+                 (sim.sampling.detail_warmup_insts), or run more instructions",
+                self.units
+            )
+        })
+    }
+
+    /// Pretty JSON, with `schema_version` ([`SCHEMA_VERSION`]) first.
+    pub fn to_json(&self) -> String {
+        versioned_json(self)
+    }
+
     pub fn report(&self) -> String {
+        let estimate = match (self.ipc_estimate, self.cpi_mean, self.cpi_ci95, self.rel_error_95, self.cycles_estimate)
+        {
+            (Some(ipc), Some(cpi), Some(ci), Some(rel), Some(cycles)) => format!(
+                "estimated IPC {ipc:.4} (CPI {cpi:.4} ± {ci:.4} at 95%, ±{:.2}%)\n  estimated cycles {cycles:.0}",
+                rel * 100.0
+            ),
+            _ => "no estimate (too few units)\n  estimated cycles unavailable".to_string(),
+        };
         let mut s = format!(
             "sampled simulation: {} units of {} insts (after {} detailed warm-up insts) every {} insts\n  \
-             estimated IPC {:.4} (CPI {:.4} ± {:.4} at 95%, ±{:.2}%)\n  \
-             estimated cycles {:.0} for {} instructions ({} measured), host {:.2}s\n",
+             {estimate} for {} instructions ({} measured), host {:.2}s\n",
             self.units,
             self.unit_insts,
             self.detail_warmup_insts,
             self.interval_insts,
-            self.ipc_estimate,
-            self.cpi_mean,
-            self.cpi_ci95,
-            self.rel_error_95 * 100.0,
-            self.cycles_estimate,
             self.total_insts,
             self.measured_insts,
             self.host_seconds
         );
+        if let Some(w) = self.warning() {
+            s.push_str(&format!("  warning: {w}\n"));
+        }
         if self.detail_warmup_insts < MIN_UNBIASED_DETAIL_WARMUP {
             s.push_str(&format!(
                 "  warning: with less than {MIN_UNBIASED_DETAIL_WARMUP} detailed warm-up instructions per unit the \
@@ -593,8 +658,9 @@ pub struct CustomUnitStats {
 }
 
 impl SimStats {
+    /// Pretty JSON, with `schema_version` ([`SCHEMA_VERSION`]) first.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap()
+        versioned_json(self)
     }
 
     /// Flat key -> number map (handy for sweeps / DataFrames).
@@ -747,6 +813,9 @@ impl SimStats {
         if let Some(c) = self.exit_code {
             let _ = writeln!(s, "exit code     : {c}");
         }
+        for w in &self.meta.warnings {
+            let _ = writeln!(s, "warning       : {w}");
+        }
         let _ = writeln!(s, "cycles        : {}", self.cycles);
         let _ = writeln!(s, "instructions  : {}", self.insts);
         let _ = writeln!(s, "IPC           : {:.4}", self.ipc);
@@ -762,7 +831,9 @@ impl SimStats {
                 c.branch_mpki,
                 c.bpred.accuracy() * 100.0
             );
-            if c.topdown.slots > 0 {
+            // No top-down breakdown when nothing was timed (it would read as
+            // all front-end stalls).
+            if c.topdown.slots > 0 && c.insts > 0 {
                 let f = c.topdown.fractions();
                 let _ = writeln!(
                     s,

@@ -363,6 +363,24 @@ fn disassembly() {
     assert_eq!(fe.disasm(BASE + 8).0, "ret");
 }
 
+/// `int3` raises SIGTRAP, which ends the process with status 128 + 5, as
+/// `ebreak` does on RISC-V; the instructions before it execute, nothing
+/// after it, with micro-ops (`step`) and without (`step_untimed`).
+#[test]
+fn int3_ends_the_program_with_sigtrap() {
+    // mov eax, 7; int3; mov eax, 9; ret
+    let code = [0xb8, 7, 0, 0, 0, 0xcc, 0xb8, 9, 0, 0, 0, 0xc3];
+    let (mut fe, uops) = run(&code);
+    assert_eq!(fe.exit_code(), Some(133));
+    assert_eq!((fe.instret(), fe.gpr[0]), (2, 7));
+    assert!(uops_at(&uops, BASE + 5).iter().all(|u| u.class == OpClass::System && u.serialize));
+    assert_eq!(fe.disasm(BASE + 5).0, "int3");
+    let mut fe = X86Frontend::from_code(&code, BASE);
+    let mut scratch = Vec::new();
+    while fe.step_untimed(&mut scratch).unwrap() {}
+    assert_eq!((fe.exit_code(), fe.instret(), fe.gpr[0]), (Some(133), 2, 7));
+}
+
 #[test]
 fn unsupported_reports_error() {
     // x87 fsin (d9 fe), a transcendental, is outside the supported subset.
@@ -1514,9 +1532,13 @@ fn cvtdq2pd_and_cvtps2pd_read_a_64_bit_operand() {
     assert_eq!(disasm::format(&i, BASE), "cvtdq2pd xmm0, qword ptr [rbx]");
 }
 
-/// Compile C to an x86-64 relocatable object with SIMPIPE_CLANG (skipped when unset).
+/// Compile C to an x86-64 relocatable object with SIMPIPE_CLANG (skipped when
+/// unset, or failed when `SIMPIPE_REQUIRE_CLANG=1`).
 fn compile_x86_object(src: &str, flags: &[&str]) -> Option<Vec<u8>> {
-    let cc = std::env::var("SIMPIPE_CLANG").ok()?;
+    let Ok(cc) = std::env::var("SIMPIPE_CLANG") else {
+        crate::gpu::opencl::test_skip("SIMPIPE_CLANG is not set (it compiles the x86-64 test objects)");
+        return None;
+    };
     let parts: Vec<&str> = cc.split_whitespace().collect();
     let dir = std::env::temp_dir().join(format!("simpipe-x86-obj-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -1,38 +1,48 @@
 // sg_shuffle_reduce.simt -- sum of n u32 values with Sub-Group (SG) shuffles.
 //
-// Each SG reduces its values entirely in registers with shfl.down
-// (log2(SG size) steps, no local memory, no barriers); lane 0 of every
-// SG then atomically adds the SG's sum to *out. Works for any SG size
-// thanks to %warpsize.
+// Each SG reduces its values entirely in registers with sgshuffle.down
+// (about log2(SG size) steps, no local memory, no barriers); lane 0 of every
+// SG then atomically adds the SG's sum to *out. Works for any SG size and any
+// WG size: the offsets start at the smallest power of two that covers half of
+// the SG's lanes, and a lane adds a shuffled value only when its source lane
+// exists (a shuffle from a missing lane returns the caller's own value).
 // Parameters: [0] in (u32)  [1] out (u32, zeroed)  [2] n
-// Launch: grid = ceil(n / 256), block = 256.
+// Launch: grid = ceil(n / WG size), any 1-D WG size (for example 256).
 
 .kernel sg_shuffle_reduce
-    ld.param r0, [0]
-    ld.param r1, [1]
-    ld.param r2, [2]
-    mov r3, %ctaid.x
-    mov r4, %ntid.x
-    mov r5, %tid.x
-    mad.lo.u32 r6, r3, r4, r5   // global index
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    ld.arg r2, [2]
+    mov r3, %wgid.x
+    mov r4, %wgsize.x
+    mov r5, %lid.x
+    mad.u32 r6, r3, r4, r5      // global index
     mov r7, 0
-    setp.lt.u32 p0, r6, r2
+    cmp.lt.u32 p0, r6, r2
     @p0 shl r8, r6, 2
     @p0 add r8, r8, r0
     @p0 ld.global.u32 r7, [r8]
 
-    mov r9, %warpsize
-    shr r9, r9, 1               // offset = warpsize / 2
+    mov r11, %lane
+    sub r13, r5, r11            // first thread of this SG in the WG
+    sub r13, r4, r13            // threads of the WG from there on
+    mov r12, %sgsize
+    min.u32 r13, r13, r12       // lanes of this SG
+    sub r9, r13, 1
+    clz.b32 r9, r9
+    shr r9, 0x80000000, r9      // offset = smallest power of two >= lanes / 2
+    cmp.eq.u32 p1, r9, 0
+    @p1 bra REDUCED             // a single lane has nothing to add
 SHUFFLE:
-    setp.eq.u32 p1, r9, 0
-    @p1 bra REDUCED
-    shfl.down.b32 r10, r7, r9   // value from lane + offset
-    add r7, r7, r10
+    sgshuffle.down.b32 r10, r7, r9 // value from lane + offset
+    add r14, r11, r9
+    cmp.lt.u32 p4, r14, r13     // the source lane exists
+    @p4 add r7, r7, r10
     shr r9, r9, 1
-    bra SHUFFLE
+    cmp.ne.u32 p1, r9, 0
+    @p1 bra SHUFFLE
 REDUCED:
-    mov r11, %laneid
-    setp.ne.u32 p2, r11, 0
+    cmp.ne.u32 p2, r11, 0
     @p2 exit
     atom.global.add.u32 r12, [r1], r7
     exit

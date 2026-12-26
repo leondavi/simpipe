@@ -15,16 +15,16 @@
 
 .kernel saxpy
 .params buffer, buffer, scalar, scalar
-    ld.param r2, [0]            // x
-    ld.param r3, [1]            // y
-    ld.param r0, [2]            // n
-    ld.param r1, [3]            // a (f32 bits)
+    ld.arg r2, [0]              // x
+    ld.arg r3, [1]              // y
+    ld.arg r0, [2]              // n
+    ld.arg r1, [3]              // a (f32 bits)
 
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6   // i
-    setp.ge.u32 p0, r7, r0
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6      // i
+    cmp.ge.u32 p0, r7, r0
     @p0 exit
 
     shl r8, r7, 2

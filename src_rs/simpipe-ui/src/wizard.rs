@@ -1440,7 +1440,11 @@ impl Wizard {
                 let body_h = h - HEADER_H - FOOTER_H;
                 let (rect, _) = ui.allocate_exact_size(vec2(w, body_h), Sense::hover());
                 // Slide and fade between steps.
-                let t = ((now - self.step_changed) as f32 / 0.24).clamp(0.0, 1.0);
+                let t = if theme::reduced_motion() {
+                    1.0
+                } else {
+                    ((now - self.step_changed) as f32 / 0.24).clamp(0.0, 1.0)
+                };
                 let e = 1.0 - (1.0 - t).powi(3);
                 if t < 1.0 {
                     ctx.request_repaint();
@@ -1539,7 +1543,8 @@ impl Wizard {
         let y = rect.top() + 90.0;
         let x0 = rect.left() + 28.0;
         let span = (w - 56.0) / 4.0;
-        let prog = ui.ctx().animate_value_with_time(ui.scope_id().with("wiz_prog"), self.step as f32, 0.3);
+        let prog =
+            ui.ctx().animate_value_with_time(ui.scope_id().with("wiz_prog"), self.step as f32, theme::motion(0.3));
         let font = FontId::new(13.0, theme::semibold());
         for (i, label) in STEPS.iter().enumerate() {
             let cx = x0 + i as f32 * span + 12.0;
@@ -1703,7 +1708,7 @@ impl Wizard {
         let (zone, zresp) = ui.allocate_exact_size(vec2(ui.available_width(), 116.0), Sense::click());
         let p = ui.painter().clone();
         let hot = hovering_files || zresp.hovered();
-        let a = ui.ctx().animate_bool_with_time(ui.scope_id().with("wiz_drop_hot"), hot, 0.15);
+        let a = ui.ctx().animate_bool_with_time(ui.scope_id().with("wiz_drop_hot"), hot, theme::motion(0.15));
         p.rect_filled(zone, CornerRadius::same(12), theme::mix(theme::BG, theme::ACCENT, 0.03 + 0.07 * a));
         dashed_rect(&p, zone.shrink(1.0), theme::mix(theme::BORDER_STRONG, theme::ACCENT, a));
         let c = zone.center();
@@ -2735,7 +2740,7 @@ fn preset_card(ui: &mut egui::Ui, w: f32, name: &str, desc: &str, sel: bool) -> 
     let (r, resp) = ui.allocate_exact_size(vec2(w, 62.0), Sense::click());
     let p = ui.painter().clone();
     let hovered = resp.hovered();
-    let a = ui.ctx().animate_bool_with_time(ui.scope_id().with(("preset_sel", name)), sel, 0.15);
+    let a = ui.ctx().animate_bool_with_time(ui.scope_id().with(("preset_sel", name)), sel, theme::motion(0.15));
     let fill = theme::mix(if hovered { theme::RAISED } else { theme::CARD }, theme::ACCENT, 0.10 * a);
     let stroke = if sel {
         Stroke::new(1.5, theme::ACCENT)

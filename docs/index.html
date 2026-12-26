@@ -88,7 +88,7 @@
     <nav class="nav__links" id="nav-links" aria-label="Primary">
       <a href="#film">Film</a>
       <a href="#demo">Demo</a>
-      <a href="#custom">New in 0.1.7</a>
+      <a href="#whatsnew">New in 0.1.8</a>
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
@@ -117,13 +117,13 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.7 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.8 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
-      simpipe shows you how fast a program would run on a given machine, and why. Its Rust engine
-      runs unmodified RISC-V and x86-64 Linux binaries on in-order, out-of-order and SMT cores, with
-      caches, coherence, DRAM and modern branch predictors, plus an open SIMT GPU. No gem5, no traces.
-      Drive it from the command line, from Python or from a native desktop app.
+      simpipe shows you how fast a program would run on a given machine, and why. Hand it an
+      unmodified RISC-V or x86-64 Linux binary and it runs it cycle by cycle on in-order, out-of-order
+      or SMT cores, with caches, coherence, DRAM and modern branch predictors, plus an open SIMT GPU.
+      No disk images, no traces: drive it from the command line, Python or a native desktop app.
     </p>
     <div class="hero__ctas">
       <a class="btn btn--primary btn--lg" href="#start">Get started<svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
@@ -151,7 +151,7 @@
       <code class="install-chip__cmd">curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh</code>
       <button class="copy-btn" type="button" data-copy-text="curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh" aria-label="Copy the install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button>
     </div>
-    <p class="install-chip__note">One line installs simpipe on macOS and Linux; then try <code>simpipe run coremark</code>. <a href="#start" data-open-tab="tab-install">Windows and other ways to install</a></p>
+    <p class="install-chip__note">One line installs simpipe on macOS and Linux. Then run <code>simpipe run coremark</code> and read your first report a second later. <a href="#start" data-open-tab="tab-install">Windows and other ways to install</a></p>
     <ul class="hero__tags" aria-label="Highlights">
       <li>Rust engine</li><li>Python API</li><li>Native GUI</li><li>RISC-V &middot; x86-64 &middot; SIMT</li><li>Deterministic</li>
     </ul>
@@ -169,7 +169,7 @@
       <div class="stat"><dt>ISAs: RV64GC, x86-64, SIMT, plus gem5 traces</dt><dd><span class="stat__num">3</span><span class="stat__unit">ISAs</span></dd></div>
       <div class="stat"><dt>CPU and GPU presets, every parameter editable</dt><dd><span class="stat__num">7 + 4</span><span class="stat__unit">presets</span></dd></div>
     </dl>
-    <p class="stats__note">Measured on one core of an Apple M4 laptop, release build. Architectural results are bit-exact under every timing configuration.</p>
+    <p class="stats__note">Measured on one core of an Apple M4 laptop with a release build. Whatever timing configuration you choose, the program's results stay bit-exact.</p>
   </div>
 </section>
 
@@ -179,7 +179,7 @@
     <header class="section__head">
       <p class="eyebrow">See it run</p>
       <h2 id="demo-title">From a binary to a top&#8209;down breakdown in minutes</h2>
-      <p class="section__lede">One command runs a compiled program on a simulated core and tells you where every cycle went. The desktop app shows the same machine at work: the pipeline, the caches and the branch predictors, and then a GPU kernel.</p>
+      <p class="section__lede">One command runs a compiled program on a simulated core and tells you where every cycle went. Below, a breadth-first search loses half its issue slots to branch mispredictions. The desktop app shows the same machine at work: the pipeline, the caches, the branch predictors, and then a GPU kernel.</p>
     </header>
     <div class="demo">
     <h3 class="demo__label"><svg class="icon" aria-hidden="true"><use href="#i-code"/></svg>On the command line</h3>
@@ -243,7 +243,7 @@
     <header class="section__head">
       <p class="eyebrow">Architecture view</p>
       <h2 id="heatmap-title">Watch the chip heat up</h2>
-      <p class="section__lede">The Architecture view draws the simulated machine as a top view of the die, built from your configuration, and colours every block by how hard it is working: cool when idle, through amber and red, to brown at saturation. Data moves along the interconnect as pulses of light.</p>
+      <p class="section__lede">The Architecture view draws the simulated machine as a top view of the die, built from your configuration. Every block is coloured by how hard it is working, from cool when idle through amber and red to brown at saturation, and data moves along the interconnect as pulses of light. You can see a bottleneck before you read a single number.</p>
     </header>
     <figure class="video" data-video data-video-label="Play the architecture heat-map video">
       <div class="video__frame">
@@ -264,11 +264,61 @@
   </div>
 </section>
 
-<!-- ============================== NEW IN 0.1.7 ============================== -->
+<!-- ============================== NEW IN 0.1.8 ============================== -->
+<section class="section" id="whatsnew" aria-labelledby="whatsnew-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">New in 0.1.8</p>
+      <h2 id="whatsnew-title">Steadier, more accurate, faster</h2>
+      <p class="section__lede">Every program the desktop app lists now starts with one click, and launch plans run whole. The app gains a full-height Console, an Events tab and a Settings window, GPU assembly speaks simpipe's own vendor-neutral terms, several models got more accurate, and simulation got faster across the board.</p>
+    </header>
+    <div class="features">
+      <article class="feature">
+        <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
+        <h3>Every listed program runs</h3>
+        <p>Third-party GPU kernels with structured inputs run from their launch plans, and a plan runs every copy, launch and event on its streams in the app.</p>
+        <ul class="feature__list"><li>Plan totals and a stream timeline on the GPU Dashboard</li><li>Launch problems explained, with a fix to apply</li><li>Bundled kernels and plans found by name from any folder</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
+        <h3>Console and Events</h3>
+        <p>The program's output fills its own tab, and every message of the app and the simulator lands in an Events tab with its cycle, severity and source.</p>
+        <ul class="feature__list"><li>Search, wrap, line numbers, standard error marks</li><li>A million lines of output stay smooth</li><li>Warnings and errors counted on the tab</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+        <h3>Settings, and Python step by step</h3>
+        <p>A Settings window with search gathers every option, and a switch sets up Python components with each step shown, cancellable at any time.</p>
+        <ul class="feature__list"><li>Machines, speeds and folders at start</li><li>Clear causes and Retry when an install fails</li><li>Update, add PyTorch, repair or remove later</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+        <h3>Vendor-neutral GPU assembly</h3>
+        <p>Kernels read <code>%lid</code>, <code>%wgid</code> and the new <code>%gid</code>, and use <code>cmp</code>, <code>barrier.wait</code> and <code>.local</code>. Every older spelling still assembles to the same program.</p>
+        <ul class="feature__list"><li>Listings, profiles and errors use the new names</li><li>A legacy spellings table in the guide</li><li>Semantics and timing unchanged</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+        <h3>More accurate models</h3>
+        <p>Store sets converge, the in-order core has a fetch line buffer, MIMD shares scalar units fairly, and prefetches no longer book the memory system far ahead.</p>
+        <ul class="feature__list"><li>GPU barriers release only their own WG</li><li>Partial writes keep their bytes</li><li>Fused branches counted in the energy model</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
+        <h3>Faster everywhere</h3>
+        <p>GPU kernels under ITS and MIMD take 13 to 41% fewer host instructions and CPU runs 1 to 21% fewer, with identical results.</p>
+        <ul class="feature__list"><li>Profile-guided release builds</li><li><code>exec --multithreaded</code>: 65% fewer instructions</li><li>NumPy buffers copied about 75 times faster</li></ul>
+      </article>
+    </div>
+    <p class="section__foot">Some results differ from 0.1.7 on purpose, where a model was corrected. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
+  </div>
+</section>
+
+<!-- ============================== FROM 0.1.7 ============================== -->
 <section class="section section--glow" id="custom" aria-labelledby="custom-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.7</p>
+      <p class="eyebrow">From 0.1.7</p>
       <h2 id="custom-title">Design your own architecture</h2>
       <p class="section__lede">Describe a CPU or a GPU as a few typed Python objects, run programs and sweeps on it, draw it, and share it by name with the command line and the desktop app. When an idea needs hardware simpipe doesn't model, write that unit in Python with NumPy.</p>
     </header>
@@ -391,13 +441,121 @@ simpipe arch install edge-quad.toml</code></pre>
   </div>
 </section>
 
+<!-- ============================== PYTHON IN SIMPIPE ============================== -->
+<section class="section section--py" id="python" aria-labelledby="python-title">
+  <div class="container">
+    <header class="section__head">
+      <p class="eyebrow">Python in simpipe</p>
+      <h2 id="python-title">Your idea in Python, the timing in Rust</h2>
+      <p class="section__lede">A custom unit can be a few lines of NumPy, with PyTorch when you need it. simpipe hands it the operands, runs it inside the simulated CPU or GPU, and keeps every cycle in its Rust engine. Nothing Python-related is installed until you ask for it.</p>
+    </header>
+
+    <div class="py">
+      <figure class="figview py__fig" aria-labelledby="py-fig1-cap">
+        <div class="figview__head">
+          <div class="figview__intro">
+            <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+            <div>
+              <h3>One engine, two kinds of unit</h3>
+              <p>Programs reach custom-unit slots with <code>cx</code> on the CPU and <code>xop</code> on the GPU. Each slot holds a built-in Rust unit or a Python component. Only the values cross into Python; latency, occupancy and cache traffic stay in the engine.</p>
+            </div>
+          </div>
+        </div>
+        <div class="figview__img figview__img--fit">
+          <a class="only-dark" href="assets/figures/py-overview-dark.svg"><img src="assets/figures/py-overview-dark.svg" width="1200" height="820" loading="lazy" decoding="async" alt="How Python fits into the simulator: the Rust engine holds the CPU cores with caches and DRAM and the GPU compute units with L1, L2 and DRAM. Custom-unit slots, reached by cx and xop instructions, hold either a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views; results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app hand the run to a delegate process in Python mode's private environment."></a>
+          <a class="only-light" href="assets/figures/py-overview-light.svg"><img src="assets/figures/py-overview-light.svg" width="1200" height="820" loading="lazy" decoding="async" alt="How Python fits into the simulator: the Rust engine holds the CPU cores with caches and DRAM and the GPU compute units with L1, L2 and DRAM. Custom-unit slots, reached by cx and xop instructions, hold either a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views; results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app hand the run to a delegate process in Python mode's private environment."></a>
+        </div>
+        <figcaption class="figview__cap" id="py-fig1-cap"><span>From Python, the engine and your component share one process. The command line and the app hand the run to <code>python -m simpipe delegate</code>.</span><span class="figview__hint">Tap the figure to open it full size</span></figcaption>
+      </figure>
+
+      <div class="py__facts">
+        <article class="feature">
+          <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-grid"/></svg></span>
+          <h3>Written with NumPy</h3>
+          <p>Components are small classes, <code>hw.Accelerator</code> for the CPU and <code>hw.GpuUnit</code> for the GPU. Their ports arrive as NumPy arrays that simpipe allocates once and reuses, so a call copies nothing it doesn't have to.</p>
+          <div class="code code--compact code--flush"><pre tabindex="0"><code>@hw.op(0, ports=PORTS)
+<span class="k">def</span> <span class="f">mma</span>(self, ctx, a, b, c):
+    c += a.astype(np.int32) @ b
+    ctx.latency = <span class="lbl">4</span></code></pre></div>
+          <ul class="feature__list"><li>The extra <code>simpipe[components]</code> brings NumPy; the base package depends on nothing</li><li>Typed ports with shapes and dtypes, checked once</li></ul>
+        </article>
+        <article class="feature">
+          <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
+          <h3>PyTorch, if you want it</h3>
+          <p>Reach for PyTorch when NumPy lacks an operator, such as a convolution. <code>torch.from_numpy</code> shares the port's memory, and simpipe sets single-threaded, deterministic PyTorch for you.</p>
+          <div class="code code--compact code--flush"><pre tabindex="0"><code>simpipe python enable --torch</code></pre></div>
+          <ul class="feature__list"><li>The extra <code>simpipe[torch]</code> in your own environment; CPU builds, never required</li><li>Also the installers' <code>--torch</code> and the app's <em>Also install PyTorch</em></li></ul>
+        </article>
+        <article class="feature">
+          <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-download"/></svg></span>
+          <h3>Installed only on demand</h3>
+          <p>The command line and the desktop app ship without Python. Python mode sets up a private environment of about 60&nbsp;MB when you turn it on, and removes it again in one step.</p>
+          <div class="code code--compact code--flush"><pre tabindex="0"><code>simpipe python enable
+simpipe python disable --remove</code></pre></div>
+          <ul class="feature__list"><li>Or the app's Settings, or the installers' <code>--with-python</code></li><li>Rust-only machines never need it, and run as fast as before</li></ul>
+        </article>
+      </div>
+
+      <figure class="figview py__fig" aria-labelledby="py-fig2-cap">
+        <div class="figview__head">
+          <div class="figview__intro">
+            <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
+            <div>
+              <h3>Off until you turn it on</h3>
+              <p>Off is the default, and it costs nothing. Turning it on asks first, builds the environment, and checks it. Even then, an architecture file runs Python only if it ships with simpipe, you installed it, or you allow it for one run.</p>
+            </div>
+          </div>
+        </div>
+        <div class="figview__img figview__img--fit">
+          <a class="only-dark" href="assets/figures/py-mode-dark.svg"><img src="assets/figures/py-mode-dark.svg" width="1200" height="622" loading="lazy" decoding="async" alt="Python mode off and on. Off, the default: no Python installed, built-in Rust units at full speed, Python-component architectures refused with a message, zero overhead. Turning it on: ask from Settings, simpipe python enable or the installers' --with-python flag; consent; install a private environment with simpipe components, NumPy and optionally PyTorch; verify. On: only trusted architectures run Python components, those shipped with simpipe, installed by you, or allowed for one run, and simulation is slower. Turning it off disables components at once and can delete the environment."></a>
+          <a class="only-light" href="assets/figures/py-mode-light.svg"><img src="assets/figures/py-mode-light.svg" width="1200" height="622" loading="lazy" decoding="async" alt="Python mode off and on. Off, the default: no Python installed, built-in Rust units at full speed, Python-component architectures refused with a message, zero overhead. Turning it on: ask from Settings, simpipe python enable or the installers' --with-python flag; consent; install a private environment with simpipe components, NumPy and optionally PyTorch; verify. On: only trusted architectures run Python components, those shipped with simpipe, installed by you, or allowed for one run, and simulation is slower. Turning it off disables components at once and can delete the environment."></a>
+        </div>
+        <figcaption class="figview__cap" id="py-fig2-cap"><span>Python mode serves the command line and the app. From Python you opt in per run with <code>python_components=True</code>.</span><span class="figview__hint">Tap the figure to open it full size</span></figcaption>
+      </figure>
+
+      <figure class="figview py__fig" data-tabs aria-labelledby="py-more-title">
+        <div class="figview__head">
+          <div class="figview__intro">
+            <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+            <div>
+              <h3 id="py-more-title">A closer look</h3>
+              <p>What happens during one call of a component, with the checks that catch unstable code, and how an architecture written in Python reaches the command line and the app.</p>
+            </div>
+          </div>
+          <div class="seg" role="tablist" aria-label="More Python figures">
+            <button class="seg__btn" role="tab" type="button" id="py-tab-call" aria-controls="py-panel-call" aria-selected="true">Inside a call</button>
+            <button class="seg__btn" role="tab" type="button" id="py-tab-builder" aria-controls="py-panel-builder" aria-selected="false" tabindex="-1">Python to simulator</button>
+          </div>
+        </div>
+        <div class="figview__stage">
+          <div class="figview__panel" role="tabpanel" id="py-panel-call" aria-labelledby="py-tab-call">
+            <div class="figview__img figview__img--fit">
+              <a class="only-dark" href="assets/figures/py-call-dark.svg"><img src="assets/figures/py-call-dark.svg" width="1200" height="588" loading="lazy" decoding="async" alt="Inside a Python component call: the program issues cx or xop; the engine gathers the operands and ports into buffers allocated once; the component's @hw.op method runs on NumPy views and sets ctx.latency and ctx.busy; the engine checks the return type, dtype and shape, writes the outputs back and schedules the completion. Stability checks report exceptions, wrong types or shapes, kept port arrays, slow calls, memory growth and non-deterministic results."></a>
+              <a class="only-light" href="assets/figures/py-call-light.svg"><img src="assets/figures/py-call-light.svg" width="1200" height="588" loading="lazy" decoding="async" alt="Inside a Python component call: the program issues cx or xop; the engine gathers the operands and ports into buffers allocated once; the component's @hw.op method runs on NumPy views and sets ctx.latency and ctx.busy; the engine checks the return type, dtype and shape, writes the outputs back and schedules the completion. Stability checks report exceptions, wrong types or shapes, kept port arrays, slow calls, memory growth and non-deterministic results."></a>
+            </div>
+            <figcaption class="figview__cap"><span><strong>One call</strong>: Python computes the values, the engine keeps the time.</span><a href="guide/python-components.html#stability">Stability checks</a></figcaption>
+          </div>
+          <div class="figview__panel" role="tabpanel" id="py-panel-builder" aria-labelledby="py-tab-builder">
+            <div class="figview__img figview__img--fit">
+              <a class="only-dark" href="assets/figures/py-builder-dark.svg"><img src="assets/figures/py-builder-dark.svg" width="1200" height="432" loading="lazy" decoding="async" alt="From Python to the simulator: describe the machine with CpuArch or GpuArch objects, check it with validate(), then run(), sweep() and figure() in Python, or install() it and use it by name with -c NAME on the command line, in the desktop app's machine picker, and with simpipe arch figure NAME."></a>
+              <a class="only-light" href="assets/figures/py-builder-light.svg"><img src="assets/figures/py-builder-light.svg" width="1200" height="432" loading="lazy" decoding="async" alt="From Python to the simulator: describe the machine with CpuArch or GpuArch objects, check it with validate(), then run(), sweep() and figure() in Python, or install() it and use it by name with -c NAME on the command line, in the desktop app's machine picker, and with simpipe arch figure NAME."></a>
+            </div>
+            <figcaption class="figview__cap"><span><strong>Describe once</strong>, then run it from Python or share it by name.</span><a href="guide/custom-architectures.html">The builder</a></figcaption>
+          </div>
+        </div>
+      </figure>
+    </div>
+    <p class="section__foot">Read <a href="guide/python-components.html">Python hardware components</a> and <a href="guide/python-mode.html">Python mode</a>, or open the notebooks <code>04-cpu-numpy-mac-accelerator</code>, <code>05-gpu-python-matrix-unit</code> and <code>06-pytorch-components</code> in the <a href="https://github.com/leondavi/simpipe/tree/master/docs/notebooks">notebooks folder</a>.</p>
+  </div>
+</section>
+
 <!-- ============================== NEW IN 0.1.6 ============================== -->
 <section class="section section--alt" id="new" aria-labelledby="new-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.6</p>
+      <p class="eyebrow">From 0.1.6</p>
       <h2 id="new-title">At home on Windows, steadier everywhere</h2>
-      <p class="section__lede">Windows gets a setup program and the same care for paths, file names and graphics that macOS and Linux have. Under the hood, functional runs are faster, bursts of cache misses no longer slip past the MSHR limit, divergent GPU loops reconverge under ITS, and validation catches machines that could never run.</p>
+      <p class="section__lede">Windows got a setup program and the same care for paths, file names and graphics that macOS and Linux have. Under the hood, functional runs got faster, bursts of cache misses no longer slip past the MSHR limit, divergent GPU loops reconverge under ITS (independent thread scheduling), and validation catches machines that could never run.</p>
     </header>
     <div class="features">
       <article class="feature">
@@ -449,7 +607,7 @@ simpipe arch install edge-quad.toml</code></pre>
         <ul class="feature__list"><li>Long sleeps cost no host time</li><li>One per-PC profile entry across all cores</li><li>Overflow fixes in prefetchers and energy tables</li></ul>
       </article>
     </div>
-    <p class="section__foot">The desktop app also gains a 100 cycles/s speed and an orange reset button next to the speed picker. Still fresh from 0.1.5: OpenMP and POSIX threads with timed waits, SMT in the out-of-order core, a bounded coherence directory, GPU work-group synchronization with scopes, collectives and <code>grid.sync</code>, the Cores tab, the <code>par-*</code> suite and simpipe v1 in Rust. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
+    <p class="section__foot">The desktop app also gained a 100 cycles/s speed and an orange reset button next to the speed picker. Still fresh from 0.1.5: OpenMP and POSIX threads with timed waits, SMT in the out-of-order core, a bounded coherence directory, GPU work-group synchronization with scopes, collectives and <code>grid.sync</code>, the Cores tab, the <code>par-*</code> suite and simpipe v1 in Rust. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
   </div>
 </section>
 
@@ -459,7 +617,7 @@ simpipe arch install edge-quad.toml</code></pre>
     <header class="section__head">
       <p class="eyebrow">Features</p>
       <h2 id="features-title">A complete machine, every parameter in reach</h2>
-      <p class="section__lede">simpipe is functional-first: an ISA frontend executes the program exactly, and the timing models decide only <em>when</em> things happen. So you can change any parameter and trust that the program still computes the same thing: output, exit code and instruction count stay identical under every configuration.</p>
+      <p class="section__lede">simpipe is functional-first: an ISA frontend executes the program exactly, and the timing models decide only <em>when</em> things happen. That means you can change any parameter and trust that the program still computes the same thing. Its output, exit code and instruction count stay identical under every configuration.</p>
     </header>
     <div class="features">
       <article class="feature">
@@ -520,7 +678,7 @@ simpipe arch install edge-quad.toml</code></pre>
     <header class="section__head">
       <p class="eyebrow">Architecture</p>
       <h2 id="arch-title">Functional first, timing second</h2>
-      <p class="section__lede">Frontends execute the program and emit a correct-path micro-op stream. Cycle-level timing models consume it and talk to the branch units and the memory system. Wrong-path effects are charged in cycles, or the wrong path is fetched and executed speculatively and then undone exactly, and memory-order violations are squashed and replayed exactly.</p>
+      <p class="section__lede">Frontends execute the program and emit a correct-path stream of micro-ops. Cycle-level timing models consume that stream and talk to the branch units and the memory system. A mispredicted path is either charged in cycles or, if you turn it on, fetched and executed speculatively and then undone exactly. Memory-order violations are squashed and replayed exactly too.</p>
     </header>
 
     <figure class="arch" aria-labelledby="arch-cap">
@@ -671,7 +829,7 @@ simpipe arch install edge-quad.toml</code></pre>
     <header class="section__head">
       <p class="eyebrow">Screenshot tour</p>
       <h2 id="gallery-title">A desktop app that shows the machine at work</h2>
-      <p class="section__lede">Pick a view to preview it. <em>Full size</em>, or a click on the picture, opens it over the page, and the arrow keys browse the rest.</p>
+      <p class="section__lede">Pick a view to preview it. Click the picture or <em>Full size</em> to open it over the page, then use the arrow keys to browse the rest.</p>
     </header>
     <div class="tour" data-tour>
       <div class="tour__list" role="tablist" aria-label="GUI views" aria-orientation="vertical">
@@ -697,8 +855,10 @@ simpipe arch install edge-quad.toml</code></pre>
           <span class="tour__name">Registers</span><span class="tour__desc">Change highlighting, hex and decimal</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/05-cpu-memory.png" data-alt="Memory hierarchy diagram coloured by miss rate, with cache table and DRAM statistics">
           <span class="tour__name">Memory</span><span class="tour__desc">Hierarchy coloured by miss rate, DRAM stats</span></button>
-        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/06-cpu-console.png" data-alt="Console with program output and event log">
-          <span class="tour__name">Console</span><span class="tour__desc">Program output and event log</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/06-cpu-console.png" data-alt="Console with the program's output, standard error marked, line numbers and search">
+          <span class="tour__name">Console</span><span class="tour__desc">Program output, standard error, search</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/29-cpu-events.png" data-alt="Events tab with severity filters, wall time, simulated cycle and source of each event">
+          <span class="tour__name">Events</span><span class="tour__desc">Every message, filtered by severity and source</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/07-cpu-sweep.png" data-alt="Parameter sweep plotted against IPC">
           <span class="tour__name">Sweep</span><span class="tour__desc">Any parameter, parallel runs, CSV export</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/17-cpu-architecture.png" data-alt="Architecture tab: a top view of the out-of-order core, its caches and memory controller, each block coloured by utilization">
@@ -714,6 +874,8 @@ simpipe arch install edge-quad.toml</code></pre>
           <span class="tour__name">Launch</span><span class="tour__desc">Grid, work-group size, buffers and scalars</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-CU IPC">
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/30-gpu-plan-dashboard.png" data-alt="GPU dashboard of a launch plan, the Rodinia hotspot benchmark: the plan's total cycles, commands, launches, copy time and host-link traffic, a timeline of its uploads, launches and downloads on stream 0, chips to pick either launch, and that launch's statistics">
+          <span class="tour__name">Launch plan</span><span class="tour__desc">A whole plan: copies and launches on their streams, then each launch</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/26-gpu-ipc-per-cu.png" data-alt="GPU dashboard's IPC per CU card for a tiled matrix multiply on 16 CUs: each CU's IPC against its peak, coloured by utilization, with the mean, minimum, maximum and a 28 percent imbalance">
           <span class="tour__name">IPC per CU</span><span class="tour__desc">Each CU against its peak, with mean, min, max and imbalance</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/gpu-cores-barrier.png" data-alt="Cores tab in GPU mode during a paused launch of a reduction: four CUs, the selected CU's work-groups with one gathering at barrier 0 (7 of 8 SGs arrived), its schedulers, and a table of its sub-groups with their instructions, active lanes and what each waits on">
@@ -730,7 +892,7 @@ simpipe arch install edge-quad.toml</code></pre>
           <img class="tour__img" src="assets/screenshots/00-home.png" width="1600" height="900" alt="simpipe welcome screen with cards for built-in demos and the bundled CoreMark, Dhrystone and Embench-IoT benchmarks" loading="lazy" decoding="async">
         </div>
         <div class="tour__caption">
-          <span class="tour__count">1 / 23</span>
+          <span class="tour__count">1 / 25</span>
           <span class="tour__caption-text">Home: one-click demos and bundled open-source benchmarks</span>
           <button class="tour__expand" type="button" aria-label="Open the screenshot full size"><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg><span>Full size</span></button>
         </div>
@@ -770,8 +932,8 @@ simpipe arch install edge-quad.toml</code></pre>
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Get started</p>
-      <h2 id="start-title">Running in a few minutes</h2>
-      <p class="section__lede">One line installs the simulator, the desktop app and the bundled benchmarks on macOS, Linux or Windows. You don't need a compiler, Rust or a checkout.</p>
+      <h2 id="start-title">Up and running in a minute</h2>
+      <p class="section__lede">One line installs the simulator, the desktop app and the bundled benchmarks on macOS, Linux or Windows. You don't need a compiler, Rust or a checkout. Install, run <code>simpipe run coremark</code>, and you have your first report.</p>
     </header>
 
     <div class="tabs" data-tabs>
@@ -802,7 +964,7 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
         <h3 class="dl-heading">Python</h3>
         <div class="code">
           <div class="code__bar"><span class="code__lang">Python 3.9+ &middot; Linux, macOS, Windows</span><button class="copy-btn" type="button" aria-label="Copy the pip install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7</code></pre>
+<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8</code></pre>
         </div>
         <h3 class="dl-heading">Python mode (optional)</h3>
         <div class="code">
@@ -819,33 +981,33 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe_0.1.7-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe_0.1.7-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.7-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe_0.1.8-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe_0.1.8-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.8-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
-            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.7-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.8-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
           </div>
           <div class="dl-card" data-os="windows">
             <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.7/simpipe-0.1.7-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
             <p class="dl-card__note">Double-click the installer: it installs simpipe for you, with no administrator rights (or for all users), adds it to your PATH and the Start menu, and lists it in Settings &rsaquo; Apps for a clean uninstall. Or unzip the portable folder anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>. Neither is signed yet, so SmartScreen says &ldquo;Windows protected your PC&rdquo; the first time: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.7">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.8">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -874,7 +1036,7 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7</code></pre>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -927,7 +1089,7 @@ python -m ziglang cc -target x86_64-linux-musl  -static -O2 -o prog prog.c
 
 simpipe run prog -p ooo-medium</code></pre>
         </div>
-        <p class="tabs__note">Any static RV64GC or x86-64 Linux toolchain works. Small experiments can be written in RISC-V assembly (<code>simpipe run prog.s</code>) and need no compiler at all.</p>
+        <p class="tabs__note">Any static RV64GC or x86-64 Linux toolchain works. For small experiments you can write RISC-V assembly (<code>simpipe run prog.s</code>) and skip the compiler altogether.</p>
       </div>
 
       <div role="tabpanel" id="panel-src" aria-labelledby="tab-src" class="tabs__panel" hidden>
@@ -939,7 +1101,7 @@ cargo build --release                       <span class="c"># target/release/sim
 cargo run --release -p simpipe-ui           <span class="c"># the desktop app</span>
 pip install maturin &amp;&amp; maturin develop     <span class="c"># the Python package</span></code></pre>
         </div>
-        <p class="tabs__note">For Windows, other Linux distributions, the newest changes, or to change simpipe itself. On Linux the desktop app also needs <code>libxkbcommon-dev</code> to build. The <a href="guide/quick-start.html">quick start guide</a> walks through it.</p>
+        <p class="tabs__note">Build from source to follow the newest changes, to run on a system without a package, or to change simpipe itself. On Linux the desktop app also needs <code>libxkbcommon-dev</code> to build. The <a href="guide/quick-start.html#build-from-source">quick start guide</a> walks you through it.</p>
       </div>
     </div>
 
@@ -968,8 +1130,8 @@ pip install maturin &amp;&amp; maturin develop     <span class="c"># the Python 
   <div class="container">
     <header class="section__head">
       <p class="eyebrow">Accuracy you can verify</p>
-      <h2 id="accuracy-title">Validated against first principles, not folklore</h2>
-      <p class="section__lede">Every claim below is an automated test in the repository. Run them yourself with <code>cargo test --workspace --release</code> and <code>pytest</code>.</p>
+      <h2 id="accuracy-title">Validated against first principles</h2>
+      <p class="section__lede">You shouldn't have to take a simulator's word for it. Every claim below is an automated test in the repository, and you can run them yourself with <code>cargo test --workspace --release</code> and <code>pytest</code>.</p>
     </header>
 
     <div class="levels">
@@ -1028,7 +1190,7 @@ maturin develop &amp;&amp; pytest</code></pre>
     <header class="section__head">
       <p class="eyebrow">For teaching and research</p>
       <h2 id="teaching-title">Built for the lecture hall and the paper deadline</h2>
-      <p class="section__lede">Transparent models, small programs that make one idea visible, and enough fidelity to answer real design questions.</p>
+      <p class="section__lede">Transparent models, small programs that each make one idea visible, and enough fidelity to answer serious design questions.</p>
     </header>
 
     <div class="teach">
@@ -1042,7 +1204,7 @@ maturin develop &amp;&amp; pytest</code></pre>
         <div class="code code--flush">
           <div class="code__bar"><span class="code__lang">examples/gpu/divergence_demo.simt</span></div>
 <pre tabindex="0"><code>    and r5, r1, 1
-    setp.eq.u32 p0, r5, 0       <span class="c">// even lane?</span>
+    cmp.eq.u32 p0, r5, 0        <span class="c">// even lane?</span>
     mov r6, 0
     @p0 bra EVEN
     add r6, r6, 3               <span class="c">// odd lanes; even lanes masked</span>
@@ -1110,7 +1272,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.7) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.8) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.<br>
       <strong>Bundled benchmarks:</strong> CoreMark (EEMBC), Dhrystone 2.1, Embench-IoT, the Computer Language Benchmarks Game and MachSuite on the CPU; Rodinia, SHOC, Parboil and the Khronos OpenCL SDK on the GPU. Each keeps its own license, listed in <a href="https://github.com/leondavi/simpipe/tree/master/examples/third_party"><code>examples/third_party</code></a> and <a href="https://github.com/leondavi/simpipe/tree/master/examples/gpu/thirdparty"><code>examples/gpu/thirdparty</code></a>.</p>
@@ -1121,7 +1283,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.7</span>},
+  version = {<span class="s">0.1.8</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -1135,14 +1297,14 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
     <header class="section__head">
       <p class="eyebrow">Limitations</p>
       <h2 id="limits-title">Know what is modelled</h2>
-      <p class="section__lede">Every model simplifies somewhere. Here is where simpipe does, so you can read its results with the right caveats.</p>
+      <p class="section__lede">Every model simplifies somewhere. Here is where simpipe does, so you can read its results with the right caveats in mind.</p>
     </header>
     <ul class="limits">
-      <li><h3>Wrong path</h3><p>Off by default: a misprediction costs fetch blocking until resolution plus the redirect penalty, and the wrong path does not touch the caches. With <code>ooo.wrong_path</code> the out-of-order core fetches and executes it (predictor tables are only read on the wrong path; it stops at system calls).</p></li>
-      <li><h3>Multi-core</h3><p>Multithreaded pthreads and OpenMP programs share memory with MESI or MOESI coherence and an optional crossbar, ring or mesh. Execution is sequentially consistent in fetch order (coherence decides timing only). The directory is unbounded and operating-system costs are zero unless you configure them, and signals are not delivered to individual threads.</p></li>
+      <li><h3>Wrong path</h3><p>Off by default. A misprediction blocks fetch until the branch resolves and then adds the redirect penalty, and the wrong path does not touch the caches. With <code>ooo.wrong_path</code> the out-of-order core fetches and executes the wrong path. Predictor tables are only read there, and it stops at system calls.</p></li>
+      <li><h3>Multi-core</h3><p>Multithreaded pthreads and OpenMP programs share memory with MESI or MOESI coherence and an optional crossbar, ring or mesh. Execution is sequentially consistent in fetch order, and coherence decides timing only. The directory is unbounded unless you size it, operating-system costs are zero unless you configure them, and signals are not delivered to individual threads.</p></li>
       <li><h3>Linux emulation</h3><p>User mode only: one process, or one per hardware thread, with no <code>fork</code>. Signals are not delivered to handlers, and files live in memory (<code>--file</code> and <code>--mount</code> in, <code>--out-dir</code> out). Programs read simulated time.</p></li>
       <li><h3>x86-64</h3><p>No AVX/VEX, SSE3+ or 0F38/0F3A opcodes, and no x87 transcendentals; the rest of the x87 FPU is exact. The decode front end (length, uop cache) is reduced to width parameters; macro-fusion is modelled at rename and commit.</p></li>
-      <li><h3>GPU</h3><p>Ideal instruction fetch, no constant cache, a classic SIMT stack by default (ITS and MIMD are simplified optional models), and one L2 by default; <code>l2_slices</code> splits it into address-interleaved slices behind a crossbar (<code>xbar</code>). Atomics are performed at the L2 whatever their scope.</p></li>
+      <li><h3>GPU</h3><p>Instruction fetch is ideal and there is no constant cache. The default is a classic SIMT stack; ITS and MIMD are simplified optional models. There is one L2 by default, and <code>l2_slices</code> splits it into address-interleaved slices behind a crossbar (<code>xbar</code>). Atomics are performed at the L2 whatever their scope.</p></li>
     </ul>
   </div>
 </section>
@@ -1183,7 +1345,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <a href="#film">The film</a>
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
-      <a href="#custom">New in 0.1.7</a>
+      <a href="#whatsnew">New in 0.1.8</a>
       <a href="#start">Get started</a>
       <a href="#accuracy">Accuracy</a>
       <a href="#limitations">Limitations</a>

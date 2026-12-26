@@ -184,6 +184,7 @@ pub enum Op {
     Rdtsc,
     Ud2,
     Hlt,
+    Int3,
     Movs,
     Stos,
     Lods,
@@ -757,7 +758,7 @@ pub fn decode(bytes: &[u8], pc: u64) -> SimResult<Inst> {
             i = Inst::new(Op::Leave);
             i.size = 8;
         }
-        0xcc => return Err(unsupported(pc, "int3".into())),
+        0xcc => i = Inst::new(Op::Int3),
         0xe3 => {
             i = Inst::new(Op::Jrcxz);
             i.size = 8;

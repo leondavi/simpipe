@@ -28,10 +28,20 @@ pub mod capture;
 mod ckpt;
 
 pub const STACK_TOP: u64 = 0x7fff_f000_0000;
+/// The stack limit that `getrlimit(RLIMIT_STACK)` reports. Only the top
+/// `STACK_SIZE` bytes below [`STACK_TOP`] are a mapped region, so with
+/// strict memory a stack that grows past the limit faults, as on Linux
+/// (SIGSEGV); without it the stack may grow into the reserve below.
 pub const STACK_SIZE: u64 = 8 << 20;
 pub const MMAP_BASE: u64 = 0x2000_0000_0000;
 /// Mappings end below this, leaving the stack 4 GiB to grow into.
-const MMAP_LIMIT: u64 = STACK_TOP - (1 << 32);
+pub(crate) const MMAP_LIMIT: u64 = STACK_TOP - (1 << 32);
+
+/// `addr` lies in the reserve below the stack limit: an access there that
+/// strict memory refuses is a stack overflow.
+pub(crate) fn below_stack_limit(addr: u64) -> bool {
+    (MMAP_LIMIT..STACK_TOP - STACK_SIZE).contains(&addr)
+}
 
 pub mod nr {
     pub const GETCWD: u64 = 17;
@@ -598,9 +608,9 @@ impl LinuxEnv {
         match self.fds.get(&fd).copied() {
             // The terminal cannot seek.
             Some(Fd::Stdin | Fd::Stdout | Fd::Stderr) if at.is_some() => -ESPIPE,
-            Some(Fd::Stdout | Fd::Stderr) => {
+            Some(f @ (Fd::Stdout | Fd::Stderr)) => {
                 let buf = read(mem);
-                self.emit(&buf);
+                self.emit(&buf, f == Fd::Stderr);
                 len as i64
             }
             Some(Fd::Null | Fd::Zero | Fd::Urandom) => len as i64,
@@ -962,20 +972,25 @@ impl LinuxEnv {
         }
     }
 
-    fn emit(&mut self, data: &[u8]) {
+    /// Keep what the program wrote to standard output or error (`stderr`),
+    /// with the stream and the writing thread (see [`capture::OutputSeg`]).
+    fn emit(&mut self, data: &[u8], stderr: bool) {
         if self.echo {
             use std::io::Write;
             let _ = std::io::stdout().write_all(data);
             let _ = std::io::stdout().flush();
         }
-        self.stdout.push(data);
+        let tid = self.threads.as_ref().map_or(0, |t| t.current_tid());
+        self.stdout.push_from(data, stderr, tid);
     }
 
     /// Build the initial process stack (argc, argv, envp, auxv) and return sp.
     pub fn setup_stack(mem: &mut GuestMemory, img: &LoadedImage, args: &[String], envs: &[String]) -> u64 {
         // Touch the stack pages lazily: GuestMemory allocates on write. The
-        // stack may grow down to the end of the mmap region.
-        mem.map_region(MMAP_LIMIT, STACK_TOP - MMAP_LIMIT);
+        // region is the RLIMIT_STACK that getrlimit reports, which strict
+        // memory enforces; without strict memory the stack may grow down to
+        // the end of the mmap region.
+        mem.map_region(STACK_TOP - STACK_SIZE, STACK_SIZE);
         let mut sp = STACK_TOP - 64;
         let push_str = |mem: &mut GuestMemory, s: &str, sp: &mut u64| -> u64 {
             *sp -= s.len() as u64 + 1;
@@ -2227,6 +2242,43 @@ mod tests {
         assert_eq!(aux[&17], 100, "AT_CLKTCK");
         assert_eq!(aux[&23], 0, "AT_SECURE");
         assert_eq!(aux[&31], mem.read_u64(sp + 8), "AT_EXECFN is argv[0]");
+    }
+
+    #[test]
+    fn strict_memory_enforces_the_reported_stack_limit() {
+        use crate::mem::guest::MemFault;
+        let img = LoadedImage {
+            isa: crate::types::Isa::Riscv,
+            entry: 0x1_0000,
+            phdr_addr: 0,
+            phnum: 0,
+            phentsize: 56,
+            brk: 0x2_0000,
+            symbols: Vec::new(),
+            text_ranges: Vec::new(),
+            tohost: None,
+        };
+        let bottom = STACK_TOP - STACK_SIZE;
+        // Without strict memory the stack may grow past the limit.
+        let mut mem = GuestMemory::new();
+        LinuxEnv::setup_stack(&mut mem, &img, &["prog".into()], &[]);
+        mem.write_u64(bottom - 0x10_0000, 1);
+        assert_eq!(mem.take_fault(), None);
+        // With it, the last byte inside the limit is fine and the first one
+        // below faults with a stack overflow.
+        let mut mem = GuestMemory::new();
+        LinuxEnv::setup_stack(&mut mem, &img, &["prog".into()], &[]);
+        mem.set_strict(true);
+        mem.write_u64(bottom, 2);
+        assert_eq!((mem.take_fault(), mem.read_u64(bottom)), (None, 2));
+        mem.write_u64(bottom - 8, 3);
+        let fault = mem.take_fault();
+        assert_eq!(fault, Some(MemFault::Unmapped { addr: bottom - 8, write: true }));
+        let msg = fault.unwrap().error(0x1_0040).to_string();
+        assert!(msg.contains("stack overflow") && msg.contains("8 MiB stack limit (RLIMIT_STACK)"), "{msg}");
+        // Other wild accesses keep the plain message.
+        let msg = MemFault::Unmapped { addr: 0x10, write: false }.error(0x1_0040).to_string();
+        assert_eq!(msg, "memory fault: access to unmapped address 0x10 at pc 0x10040");
     }
 
     #[test]

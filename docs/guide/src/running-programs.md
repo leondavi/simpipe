@@ -1,12 +1,14 @@
 ---
 title: Running programs
 description: Run the bundled benchmarks, RISC-V assembly and your own C programs compiled with zig for RISC-V and x86-64, with region-of-interest markers, arguments and exit codes.
-lede: simpipe runs unmodified, statically linked Linux binaries for RISC-V and x86-64. This page covers every kind of input it accepts, how to build your own programs with a compiler you can install with pip, and how to time only the part of a program you care about.
+lede: simpipe runs unmodified, statically linked Linux binaries for RISC-V and x86-64. On this page you'll find every kind of input it accepts, how to build your own programs with a compiler you can install with pip, and how to time just the part of a program you care about.
 ---
 
 ## What simpipe can run
 
-You give `simpipe run` a file and it works out what it is. Most of the time that file is a compiled program, but small experiments are often easier to write in assembly, and the original simpipe traces still replay:
+You give `simpipe run` a file and it works out what it is. Most of the time that file is a compiled program, but small experiments are often easier to write in assembly, and the original simpipe traces still replay. If you just want to see something run, skip ahead to the [bundled benchmarks](#bundled-benchmarks): no compiler needed.
+
+Here's everything `simpipe run` accepts:
 
 | Input | Example | Notes |
 |---|---|---|
@@ -36,7 +38,7 @@ You do not need a compiler to get started: simpipe ships a set of well-known ben
 | `bg-*` | Six programs from the Computer Language Benchmarks Game (BSD-3-Clause): `bg-nbody` (planetary orbits), `bg-spectralnorm` (power iteration), `bg-fannkuch` (permutation flips), `bg-binarytrees` (allocation and recursion), `bg-fasta` (sequence generation), `bg-mandelbrot` (a bitmap shared by pthreads workers) |
 | `mach-*` | Five MachSuite kernels (BSD-3-Clause): `mach-nw` (Needleman-Wunsch alignment), `mach-kmp` (string search), `mach-viterbi` (hidden Markov model decoding), `mach-radix` (radix sort), `mach-knn` (molecular-dynamics forces from a neighbour list) |
 
-The binaries live in `examples/bin/riscv/` and `examples/bin/x86/`, and `simpipe` finds them by name: `dhrystone` is the RISC-V build and `x86/dhrystone` the x86-64 one. (Installed, the examples are in `/usr/share/simpipe/examples` on Linux and `/Applications/simpipe.app/Contents/Resources/examples` on macOS.)
+The binaries live in `examples/bin/riscv/` and `examples/bin/x86/`, and `simpipe` finds them by name: `dhrystone` is the RISC-V build and `x86/dhrystone` the x86-64 one. (In an installed copy, the examples are in `/usr/share/simpipe/examples` on Linux and `/Applications/simpipe.app/Contents/Resources/examples` on macOS.)
 
 ```shell
 simpipe run dhrystone -p ooo-medium -q
@@ -45,7 +47,7 @@ simpipe run x86/embench-crc32 -p inorder-dual -q
 
 ```output
 ooo-medium: cycles=93235 insts=217607 ipc=2.3340 kips=8799
-inorder-dual: cycles=4038691 insts=2806705 ipc=0.6950 kips=6725
+inorder-dual: cycles=4038848 insts=2806711 ipc=0.6949 kips=6725
 ```
 
 For Dhrystone, Embench and the `bg-*` and `mach-*` programs, **exit code 0 means the program computed the right answer**. CoreMark prints CRCs instead; the [quick start](quick-start.html#3-run-your-first-benchmark) shows the expected values. Sources, licenses and the build script are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
@@ -63,14 +65,14 @@ done
 
 ### Memory and loop-kernel benchmarks
 
-The `mem-*` and `loop-*` programs were written for simpipe, to give the memory hierarchy and dense loop nests something to chew on. Each takes an input size, `small` (the default, under 4 million instructions) or `medium` (about 20 to 30 times larger), prints one line ending in a checksum that is the same on both ISAs, and exits with 0 when its self-check passed. `mem-chase` also takes a footprint in KiB and a number of laps, for latency-versus-footprint curves. The RISC-V builds mark their kernel as the region of interest (see [Region of interest](#region-of-interest)):
+The `mem-*` and `loop-*` programs were written for simpipe, to give the memory hierarchy and dense loop nests something to chew on. Each takes an input size: `small` (the default, under 4 million instructions) or `medium` (about 20 to 30 times larger). Each prints one line ending in a checksum that's the same on both ISAs, and exits with 0 when its self-check passed. `mem-chase` also takes a footprint in KiB and a number of laps, for latency-versus-footprint curves. The RISC-V builds mark their kernel as the region of interest (see [Region of interest](#region-of-interest)):
 
 ```shell
 simpipe run mem-stream -- medium
 simpipe run mem-chase -q -s sim.roi_only=true -- 4096 2
 ```
 
-The Benchmarks Game (`bg-*`) and MachSuite (`mach-*`) programs follow the same conventions: `small` or `medium`, one checksum line that is the same on both ISAs and in a native build, exit code 0 when the self-check passed, and the kernel marked as the region of interest on both ISAs. `bg-mandelbrot` is multithreaded: it starts one pthreads worker per core in a `--multithreaded` run (its second argument sets the count) and runs in the main thread on one core. Sources, licenses and the changes made are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
+The Benchmarks Game (`bg-*`) and MachSuite (`mach-*`) programs follow the same conventions: `small` or `medium`, one checksum line that is the same on both ISAs and in a native build, exit code 0 when the self-check passed, and the kernel marked as the region of interest on both ISAs. `bg-mandelbrot` is multithreaded. In a `--multithreaded` run it starts one pthreads worker per core (its second argument sets the count), and on one core it runs in the main thread. Sources, licenses and the changes made are in [`examples/third_party`](https://github.com/leondavi/simpipe/blob/master/examples/third_party/README.md).
 
 ```shell
 simpipe run bg-nbody -p inorder-scalar -q
@@ -176,11 +178,13 @@ simpipe run examples/riscv/vadd.s -q -s vector.vlen=512 -s vector.datapath_bits=
 
 All three exit with code 52 (the sum of the results). The longer vectors need fewer instructions, and the wider datapath fewer cycles.
 
-To compile C for the vector unit, pass `-march=rv64gcv` (add `_zvfh` for `_Float16` vectors) to a clang that targets RISC-V and link statically; clang auto-vectorizes loops at `-O2` and `-O3` and provides the `riscv_vector.h` intrinsics. `simpipe exec`, the functional-only command, always uses VLEN 128; `simpipe run` and the Python API use `vector.vlen`.
+To compile C for the vector unit, pass `-march=rv64gcv` (add `_zvfh` for `_Float16` vectors) to a clang that targets RISC-V, and link statically. clang auto-vectorizes loops at `-O2` and `-O3` and provides the `riscv_vector.h` intrinsics. `simpipe exec`, the functional-only command, always uses VLEN 128; `simpipe run` and the Python API use `vector.vlen`.
 
 ### How vector instructions are timed
 
-The vector unit is a *beat* model: it times each instruction by how many slices of its registers the datapath has to process. A beat is `vector.datapath_bits` (128 by default) of one register, so the unit does `datapath_bits / SEW` elements per cycle: with the defaults, 16 bytes, 8 halfwords, 4 words or 2 doublewords. An instruction over `vl` elements takes the beats its active elements need in each register of its group (an LMUL 4 instruction over a full group at VLEN 256 takes 8 beats). Each beat is one micro-op of class `vec_alu`, `vec_mul`, `vec_fp`, `vec_div` or `vec_perm`, served by the `vec` and `vecdiv` functional-unit pools of the core model, so their count, latency and interval set the throughput and the chime: independent instructions stream at one beat per cycle per vector pipe, and a dependent instruction waits for the register it reads. Only the last beat that writes a register writes it, so each destination register takes one physical register (`ooo.vec_phys_regs`) and a consumer waits for the whole register. Ordered floating-point reductions take one dependent step per element.
+The vector unit is a *beat* model: it times each instruction by how many slices of its registers the datapath has to process. A beat is `vector.datapath_bits` (128 by default) of one register, so the unit does `datapath_bits / SEW` elements per cycle: with the defaults, 16 bytes, 8 halfwords, 4 words or 2 doublewords. An instruction over `vl` elements takes the beats its active elements need in each register of its group (an LMUL 4 instruction over a full group at VLEN 256 takes 8 beats).
+
+Each beat is one micro-op of class `vec_alu`, `vec_mul`, `vec_fp`, `vec_div` or `vec_perm`, served by the `vec` and `vecdiv` functional-unit pools of the core model, so their count, latency and interval set the throughput and the chime (how many cycles one vector instruction keeps a pipe busy). Independent instructions stream at one beat per cycle per vector pipe, and a dependent instruction waits for the register it reads. Only the last beat that writes a register writes it, so each destination register takes one physical register (`ooo.vec_phys_regs`) and a consumer waits for the whole register. Ordered floating-point reductions take one dependent step per element.
 
 Vector loads and stores become one load or store micro-op per cache line and pair of registers they touch, and go through the load/store queues and caches like scalar accesses. A unit-stride access of a register group reads each line once per two registers it holds; a segment access interleaves its fields (one register group each) within a line, so it takes one micro-op per line per pair of fields: `vlseg8e8.v` over 128 bytes at VLEN 128 is 8 micro-ops where `vle8.v` with LMUL 8 is 4. Elements of a strided or indexed access that fall into the same line and register pair share a micro-op. Masked-off elements cause no access. Under the undisturbed policies (`tu`, and `mu` for masked instructions) a result register also waits for its old value.
 
@@ -247,14 +251,18 @@ int main(void) {
 }
 ```
 
-Threaded programs need only `-pthread` as well; run them with `--multithreaded` (see [Multithreaded programs](multicore.html)). The repository's build scripts compile the bundled C examples the same way: `CC="python3 -m ziglang cc" examples/riscv/build.sh` and `CC="python3 -m ziglang cc" examples/x86/build.sh`.
+Threaded programs just need `-pthread` as well; run them with `--multithreaded` (see [Multithreaded programs](multicore.html)). The repository's build scripts compile the bundled C examples the same way: `CC="python3 -m ziglang cc" examples/riscv/build.sh` and `CC="python3 -m ziglang cc" examples/x86/build.sh`.
 
 :::warning macOS clang cannot target RISC-V
 Apple's `clang` has no RISC-V backend and cannot link Linux executables. Use zig as shown above. On Linux, a distribution `riscv64-linux-gnu-gcc` works too, as long as you pass `-static`.
 :::
 
 :::note x86-64 floating point
-x86-64 programs may use SSE and SSE2, with every MXCSR mode (rounding control, flush-to-zero, denormals-are-zero, exception flags and masks), so `fenv.h` works. The x87 FPU is modelled exactly, with 80-bit `long double` arithmetic, rounding and precision control and every exception flag, so musl's `printf("%f")`, `strtod` and `strtold`, C++ stream formatting and `long double` code run unchanged. The x87 transcendental instructions (`fsin`, `fyl2x`, `f2xm1` and others), MMX and AVX are not supported: a program that reaches one stops with an unsupported-instruction error. musl's `long double` math functions such as `expl`, `logl` and `powl` use those transcendentals. The packed-BCD instructions `fbld` and `fbstp` and 16-bit `push` and `pop` (with the `0x66` prefix) are not supported either; compilers do not emit them for 64-bit code. The CPU faults a program can hit are reported as errors that stop the run: an instruction longer than 15 bytes is illegal, and a legacy-SSE instruction whose 16-byte memory operand is not 16-byte aligned (`movaps`, `movdqa`, `addps` and the like, but not `movups`, `movdqu` or `lddqu`) raises #GP, as on hardware.
+x86-64 programs may use SSE and SSE2, with every MXCSR mode (rounding control, flush-to-zero, denormals-are-zero, exception flags and masks), so `fenv.h` works. The x87 FPU is modelled exactly, with 80-bit `long double` arithmetic, rounding and precision control and every exception flag, so musl's `printf("%f")`, `strtod` and `strtold`, C++ stream formatting and `long double` code run unchanged.
+
+The x87 transcendental instructions (`fsin`, `fyl2x`, `f2xm1` and others), MMX and AVX aren't supported: a program that reaches one stops with an unsupported-instruction error. musl's `long double` math functions such as `expl`, `logl` and `powl` use those transcendentals. The packed-BCD instructions `fbld` and `fbstp` and 16-bit `push` and `pop` (with the `0x66` prefix) are not supported either; compilers don't emit them for 64-bit code.
+
+The CPU faults a program can hit are reported as errors that stop the run: an instruction longer than 15 bytes is illegal, and a legacy-SSE instruction whose 16-byte memory operand is not 16-byte aligned (`movaps`, `movdqa`, `addps` and the like, but not `movups`, `movdqu` or `lddqu`) raises #GP, as on hardware.
 :::
 
 :::note Compiler choices change the instruction stream
@@ -282,14 +290,14 @@ int main(void) {
 simpipe run roi-prog -s sim.roi_only=true
 ```
 
-Only the region is timed: the statistics cover the instructions from `simpipe_roi(1)` to `simpipe_roi(0)`, and only the first region counts. Before and after it the program still executes, functionally and untimed, to its end, so its output (including what it prints after the region) and its exit code are those of a full run. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region.
+Only the region is timed: the statistics cover the instructions from `simpipe_roi(1)` to `simpipe_roi(0)`, and only the first region counts. Before and after it, the program still executes to its end, functionally and untimed, so its output (including what it prints after the region) and its exit code are those of a full run. Outside simpipe the marker system call fails harmlessly, so the same binary runs natively too. If the program ends without reaching `simpipe_roi(1)`, the run stops with an error instead of reporting an empty region.
 
-The bundled Embench binaries mark their benchmark loop, the `mem-*`, `loop-*`, `bg-*` and `mach-*` programs their kernel, and the `par-*` suite its parallel phase; CoreMark and Dhrystone have no markers. In a multithreaded run (`--multithreaded`) `sim.roi_only` is not available, but the markers still work as a measurement: the whole program is timed and the report adds a `region of interest` line with the cycles between them (see [Measuring parallel programs](multicore.html#measuring-parallel-programs)).
+The bundled Embench binaries mark their benchmark loop, Dhrystone its timed runs, the `mem-*`, `loop-*`, `bg-*` and `mach-*` programs their kernel, and the `par-*` suite its parallel phase, on both ISAs; CoreMark has no markers. In a multithreaded run (`--multithreaded`) `sim.roi_only` is not available, but the markers still work as a measurement: the whole program is timed and the report adds a `region of interest` line with the cycles between them (see [Measuring parallel programs](multicore.html#measuring-parallel-programs)).
 
 With `--warmup N`, the warm-up starts at the region's first instruction: the first N instructions of the region warm the caches and predictors and are not timed. `--fast-forward N` is applied before the search for the region starts.
 
 :::note ROI markers on x86-64
-`simpipe_roi.h` emits the marker on both ISAs: an `ecall` with `a7 = 0x5150` and the flag (1 = begin, 0 = end) in `a0` on RISC-V, a `syscall` with `rax = 0x5150` and the flag in `rdi` on x86-64. The bundled single-threaded x86-64 builds predate the x86-64 marker and carry none (rebuild them with `examples/third_party/build.sh` to add it); the parallel suite emits it on both ISAs (see `par_roi` in [`examples/multicore/par_common.h`](https://github.com/leondavi/simpipe/blob/master/examples/multicore/par_common.h)). Without markers, use `--fast-forward` and `--max-insts` to select a region.
+`simpipe_roi.h` emits the marker on both ISAs: an `ecall` with `a7 = 0x5150` and the flag (1 = begin, 0 = end) in `a0` on RISC-V, a `syscall` with `rax = 0x5150` and the flag in `rdi` on x86-64. The bundled x86-64 builds carry it like the RISC-V ones, so `simpipe run x86/mem-stream -s sim.roi_only=true` times only the kernel; the parallel suite emits it with its own copy of the marker (see `par_roi` in [`examples/multicore/par_common.h`](https://github.com/leondavi/simpipe/blob/master/examples/multicore/par_common.h)). Without markers, use `--fast-forward` and `--max-insts` to select a region.
 :::
 
 ## Warm-up, fast-forward and instruction limits
@@ -313,7 +321,9 @@ For very long programs, statistical sampling (`--sample`) is usually better: see
 
 ## Checkpoints and SimPoint
 
-If you compare many configurations on the same point of a long program, executing the start of the program again for each one wastes time. A checkpoint saves the program's whole architectural state once: registers, memory, the heap and `mmap` layout, open files, signal state, standard input, the output so far and the program's clock. `simpipe checkpoint` runs the program functionally to an instruction count, or to its region-of-interest marker, and writes the state to a file. Any configuration can then continue from it, as often as you like:
+If you compare many configurations on the same point of a long program, executing the start of the program again for each one wastes time.
+
+A checkpoint saves the program's whole architectural state once: registers, memory, the heap and `mmap` layout, open files, signal state, standard input, the output so far and the program's clock. `simpipe checkpoint` runs the program functionally to an instruction count, or to its region-of-interest marker, and writes the state to a file. Any configuration can then continue from it, as often as you like:
 
 ```shell
 simpipe checkpoint examples/bin/riscv/coremark --at 2000000 -o coremark-2M.ckpt
@@ -323,7 +333,7 @@ simpipe run --restore coremark-2M.ckpt -p ooo-large --warmup 100000 --max-insts 
 
 Caches and predictors are not part of the state: they start cold after a restore, so warm them with `--warmup`. A restored run continues exactly where the checkpoint was taken: run to the end, it prints the same output, exits with the same code and executes the same total number of instructions as a run that was never interrupted.
 
-`--at` takes several positions (`--at 1000000,roi` with `-o ckpt-{at}.ckpt`), and the restored program keeps its own arguments, environment, standard input and files. RISC-V vector registers are saved too, so restore with the vector length the checkpoint was taken with (`simpipe checkpoint --vlen BITS`, default 128, and `-s vector.vlen=BITS`); another one is refused. The same holds for the cache-block size of the Zicbo instructions (`--line-bytes`, default 64, and `mem.l1d.line_bytes`). Program arguments cannot be given to a restored program either.
+`--at` takes several positions (`--at 1000000,roi` with `-o ckpt-{at}.ckpt`), and the restored program keeps its own arguments, environment, standard input and files. RISC-V vector registers are saved too, so restore with the vector length the checkpoint was taken with (`simpipe checkpoint --vlen BITS`, default 128, and `-s vector.vlen=BITS`); a different one is refused. The same holds for the cache-block size of the Zicbo instructions (`--line-bytes`, default 64, and `mem.l1d.line_bytes`). Program arguments cannot be given to a restored program either.
 
 A checkpoint holds one single-threaded process without a GPU: a multithreaded process, or one with an attached GPU (`--gpu-preset`), cannot be saved. The format is described in [`checkpoint/mod.rs`](https://github.com/leondavi/simpipe/blob/master/src_rs/simpipe-core/src/checkpoint/mod.rs); a file from another format version is rejected with a clear message.
 
@@ -364,7 +374,12 @@ In Python, pass the complete argument vector, including `argv[0]`: `sp.run(prog,
 
 ## Guest files
 
-A simulated program cannot see the host's file system unless you let it, which keeps runs reproducible. To give it input files, list them on the command line. `--file GUEST=HOST` makes one host file appear at a guest path; `--mount GUEST=HOST` makes every file under a host directory, recursively, appear under a guest directory. Both can be repeated, and both work with `simpipe run`, `simpipe exec` and `simpipe sweep`. simpipe reads the files once, before the run starts, so a run does not depend on later changes on the host and stays deterministic.
+A simulated program can't see the host's file system unless you let it, which keeps runs reproducible. To give it input files, list them on the command line:
+
+- `--file GUEST=HOST` makes one host file appear at a guest path.
+- `--mount GUEST=HOST` makes every file under a host directory, recursively, appear under a guest directory.
+
+Both can be repeated, and both work with `simpipe run`, `simpipe exec` and `simpipe sweep`. simpipe reads the files once, before the run starts, so a run does not depend on later changes on the host and stays deterministic.
 
 For example, a program that counts the lines of the files named on its command line (`wc.c`, compiled with zig as above to `wc-rv`):
 
@@ -389,7 +404,11 @@ Programs can also create, write, append to, truncate, rename and delete files, a
 
 Errors follow Linux (`ENOENT`, `EEXIST`, `EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EACCES`, `EXDEV` for a rename into or out of `/dev`, `EBADF` for writing a descriptor opened read-only, ...); a file deleted while open stays usable through its descriptors; duplicated descriptors share their file offset. Like everything else this is deterministic: timestamps are fixed, directories list in name order, and inode numbers depend only on the paths and the order of operations.
 
-Files are sparse, as on Linux: extending a file with `ftruncate` or seeking past its end takes no memory, and only the bytes up to the last one written are kept. What the program writes shares the memory limit `sim.max_guest_mem_mb` with its memory pages (see [memory protection](#memory-protection)): a write that would pass it fails with `ENOSPC`, and a file larger than 4 GiB with `EFBIG`, so neither a stray seek nor a program that fills files without end can exhaust the host's memory. Program output is kept up to 24 MiB; longer output keeps its first 8 MiB and its last 8 MiB or more, with a note of how many bytes were left out between them (`--echo` still prints every byte as the program writes it).
+Files are sparse, as on Linux: extending a file with `ftruncate` or seeking past its end takes no memory, and only the bytes up to the last one written are kept.
+
+What the program writes shares the memory limit `sim.max_guest_mem_mb` with its memory pages (see [memory protection](#memory-protection)): a write that would pass it fails with `ENOSPC`, and a file larger than 4 GiB with `EFBIG`, so neither a stray seek nor a program that fills files without end can exhaust the host's memory.
+
+Program output is kept up to 24 MiB; longer output keeps its first 8 MiB and its last 8 MiB or more, with a note of how many bytes were left out between them (`--echo` still prints every byte as the program writes it).
 
 To keep what the program wrote, give `--out-dir DIR`. After the run, every file the program created or changed is written under `DIR` at its guest path (`/out/result.txt` becomes `DIR/out/result.txt`); deleted files and unchanged inputs are not written. The report mentions how many files were written.
 
@@ -412,6 +431,7 @@ A file mapping (`mmap`) is a private copy of the file at the time of the call; a
 - Piping into a command that stops reading early, such as `| head`, is fine: the rest of the output is dropped and the run still finishes (and writes its `--json` file).
 - `-q` prints a one-line summary instead of the report and hides the program output unless you also pass `--echo`.
 - The **exit code** of `simpipe run` is the program's exit code (clamped to 0..255). A program ended by a signal exits with 128 + the signal number, as a shell reports it: `abort()` gives 134 and a RISC-V `ebreak` (`__builtin_trap()`) 133. If simpipe itself fails (bad option, unknown preset, a file it cannot load, an unsupported instruction), it prints `simpipe: <error>` and exits with code 2.
+- **Signals** with their default action work as on Linux: a signal that terminates the program ends it with 128 + the signal number, and ignored signals are dropped. Signal handlers are not supported: delivering a signal to a handler installed with `sigaction` or `signal` stops the run with `simpipe: unsupported delivery of signal N to a handler` (exit code 2). Installing a handler is fine as long as the signal is never delivered.
 
 ```shell
 simpipe run examples/bin/riscv/embench-crc32 -q; echo "exit code: $?"
@@ -424,7 +444,9 @@ exit code: 0
 
 ## Time
 
-Programs see the simulated time of the configuration they run on: cycle counters (`rdcycle`, `rdtsc`) count core cycles, and `clock_gettime`, `gettimeofday` and the RISC-V `time` counter count simulated nanoseconds at `freq_ghz`. CoreMark run on `inorder-scalar` and on `ooo-large` reports two different scores, each matching the simulated cycles. A purely functional run (`simpipe exec`) counts one nanosecond per instruction. In a multithreaded run, `nanosleep`, `clock_nanosleep` and timed waits such as `pthread_cond_timedwait` block only the calling thread, for exactly the simulated time asked (see [Multithreaded programs](multicore.html#how-threads-run)). The [determinism notes](accuracy.html#determinism) give the exact rules.
+Programs see the simulated time of the configuration they run on. Cycle counters (`rdcycle`, `rdtsc`) count core cycles, and `clock_gettime`, `gettimeofday` and the RISC-V `time` counter count simulated nanoseconds at `freq_ghz`. So CoreMark run on `inorder-scalar` and on `ooo-large` reports two different scores, each matching the simulated cycles.
+
+A purely functional run (`simpipe exec`) counts one nanosecond per instruction. In a multithreaded run, `nanosleep`, `clock_nanosleep` and timed waits such as `pthread_cond_timedwait` block only the calling thread, for exactly the simulated time asked (see [Multithreaded programs](multicore.html#how-threads-run)). The [determinism notes](accuracy.html#determinism) give the exact rules.
 
 ## Memory protection
 
@@ -436,7 +458,13 @@ A program's memory is created as it is used, so a load from an address the progr
   simpipe: memory fault: access to unmapped address 0x8 at pc 0x10004 (thread 0, after 1 instructions)
   ```
 
-  It is off by default because programs with fixed addresses rely on the permissive behaviour. Every bundled benchmark also runs with it on, and the check costs nothing measurable.
+  It also holds the stack to the 8 MiB that `getrlimit(RLIMIT_STACK)` reports, as Linux does, where a deeper stack ends the program with `SIGSEGV`. A recursion with 64 KiB frames, 200 levels deep, stops with:
+
+  ```output
+  simpipe: memory fault: stack overflow: access to 0x7fffef7fe5f8 at pc 0x1005f2a, below the 8 MiB stack limit (RLIMIT_STACK) (thread 0, after 3130273 instructions)
+  ```
+
+  Without strict memory, the stack may grow past that limit into the 4 GiB reserved below it. It's off by default because programs with fixed addresses rely on the permissive behaviour. Every bundled benchmark also runs with it on, and the check costs nothing measurable.
 - `sim.max_guest_mem_mb` (default 8192) stops a runaway program with an error once the memory it has written exceeds that many MiB, instead of exhausting the host's memory. The files the program writes count against the same limit (a write beyond it fails with `ENOSPC`; see [guest files](#guest-files)). Each hardware thread's copy of the program has its own limit; `0` removes it. `simpipe exec` applies the default limit too. A program that grows its heap forever, run with a 64 MiB limit:
 
   ```output

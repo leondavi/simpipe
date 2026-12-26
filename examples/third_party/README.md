@@ -11,8 +11,14 @@ simpipe run coremark                  # RISC-V
 simpipe run x86/embench-crc32 -q      # x86-64, one summary line
 ```
 
-`build.sh` in this directory rebuilds them from the sources here
-(`pip install ziglang`, then `CC="python -m ziglang cc" ./build.sh`).
+`build.sh` in this directory rebuilds them from the sources here with zig
+0.17.1 (clang 22.1.8), the version that built the committed executables; the
+script checks it, so a rebuild reproduces them byte for byte:
+
+```shell
+python3 -m pip install -r ../requirements-build.txt    # ziglang==0.17.1
+CC="python3 -m ziglang cc" ./build.sh
+```
 
 Every program checks its own result. For Dhrystone, the Embench programs and
 the Benchmarks Game and MachSuite programs, exit code 0 means the answer was
@@ -97,21 +103,20 @@ build of `mt-pthreads` on your machine (see
 ## Changes for simpipe
 
 The CoreMark, Dhrystone and Embench sources are unmodified except for
-Dhrystone's timer: with
-`-DSIMPIPE_CLOCK` (as `build.sh` builds it on both ISAs) `dhrystone.h` times
-the runs with `clock_gettime(CLOCK_MONOTONIC)` in nanoseconds, the simulated
-time, and `dhrystone_main.c` prints fractional microseconds per run and DMIPS
-(Dhrystones per second / 1757). Without the macro both files behave as
-upstream. The glue that adapts them to Linux user mode on simpipe is
-separate:
+Dhrystone's timer. With `-DSIMPIPE_CLOCK` (which is how `build.sh` builds it
+on both ISAs), `dhrystone.h` times the runs with
+`clock_gettime(CLOCK_MONOTONIC)` in nanoseconds, which is the simulated
+time. `dhrystone_main.c` then prints fractional microseconds per run and
+DMIPS (Dhrystones per second / 1757). Without the macro, both files behave
+as upstream. The glue that adapts the programs to Linux user mode on simpipe
+is kept separate:
 
 - `simpipe_roi.h` defines a region-of-interest marker (a simpipe syscall,
   emitted on RISC-V and x86-64; on other targets it compiles to nothing).
-  The bundled x86-64 benchmarks were built before the header emitted it on
-  x86-64 and carry no markers; rebuilt ones do, and the `bg-*` and `mach-*`
-  programs carry them on both ISAs. Use
-  `-s sim.roi_only=true` to simulate only the measured region. Copy it next
-  to your own programs to mark their kernels the same way.
+  Dhrystone, the Embench programs and the `bg-*`, `mach-*`, `mem-*` and
+  `loop-*` programs carry it on both ISAs. Use `-s sim.roi_only=true` to
+  simulate only the measured region. To mark the kernels of your own
+  programs the same way, copy the header next to them.
 - `embench/simpipe/` holds the Embench board support. The triggers mark the
   ROI, and `CPU_MHZ=1` keeps the runs short enough for detailed simulation.
 - `dhrystone/util.h` replaces the riscv-tests utility header.
@@ -125,8 +130,8 @@ CoreMark is built with its POSIX port and a fixed iteration count
 (`SEED_METHOD=SEED_VOLATILE`, 10 iterations, about 3.5 M instructions), short
 enough for detailed simulation. Because such a run is below CoreMark's
 10-second rule for official scores, it prints
-`ERROR! Must execute for at least 10 secs` and `Errors detected`. Both
-messages refer only to the run length. The CRCs confirm correct
+`ERROR! Must execute for at least 10 secs` and `Errors detected`. Don't
+worry: both messages refer only to the run length. The CRCs confirm correct
 execution, and must read:
 
 ```text

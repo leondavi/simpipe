@@ -1,12 +1,12 @@
 ---
 title: Teaching with simpipe
-description: Twelve ready-to-use computer architecture labs - hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence, GPU memory, cache coherence and false sharing, scaling a parallel program, and GPU barriers and load imbalance - with commands, expected observations and discussion questions.
-lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea, a small program that makes it visible, a handful of commands and a set of questions. The numbers on this page come from a release build. Results are deterministic: the same version, program and preset give the same cycles on any machine, so students can check their runs against a reference run by their instructor. Timing models improve between releases, so rerun a lab to refresh its numbers.
+description: Twelve ready-to-use computer architecture labs on hazards and forwarding, ILP, branch prediction, caches and prefetching, memory-level parallelism, memory disambiguation, multithreading, SIMT divergence, GPU memory, cache coherence and false sharing, scaling a parallel program, and GPU barriers and load imbalance, each with commands, expected observations and discussion questions.
+lede: simpipe was built for the lecture hall as much as for research. Each lab below takes one idea and gives you a small program that makes it visible, a handful of commands and a set of discussion questions. The numbers on this page come from a release build. Results are deterministic: the same version, program and preset give the same cycles on any machine, so students can check their runs against a reference run by their instructor. Timing models improve between releases, so rerun a lab to refresh its numbers.
 ---
 
 ## Before the first lab
 
-Students need two things: simpipe itself and a copy of the repository for the lab files. No compiler or cross toolchain is needed, because every lab program is RISC-V assembly, a bundled kernel or a bundled binary.
+Students need two things: simpipe itself and a copy of the repository for the lab files. No compiler or cross toolchain is needed: every lab program is RISC-V assembly, a bundled kernel or a bundled binary.
 
 The one-line installer gives every student the CLI and the GUI in a minute, on macOS, Linux or Windows:
 
@@ -17,9 +17,9 @@ git clone https://github.com/leondavi/simpipe && cd simpipe    # the lab files
 simpipe --version
 ```
 
-Run the labs from the top of the clone, so that paths such as `examples/riscv/dep_chain.s` resolve; the bundled benchmarks (`coremark`, `mt-pingpong`, `par-matmul`, ...) are found by name from anywhere. Students who prefer to build from source can run `cargo build --release -p simpipe-cli` and `cargo run --release -p simpipe-ui` in the clone instead (see [building from source](quick-start.html#build-from-source)).
+Run the labs from the top of the clone, so that paths such as `examples/riscv/dep_chain.s` resolve. The bundled benchmarks (`coremark`, `mt-pingpong`, `par-matmul`, ...) are found by name from anywhere. Students who prefer to build from source can run `cargo build --release -p simpipe-cli` and `cargo run --release -p simpipe-ui` in the clone instead (see [building from source](quick-start.html#build-from-source)).
 
-Every lab works from the command line, and the GUI makes most of them visual: load the program, choose the preset in the **Machine** picker, change parameters in the left panel, press **Apply & reset**, and watch the **Pipeline** and **Dashboard** tabs. For the multicore and GPU labs, the **Cores** tab shows every core, thread, work-group and sub-group as the run goes.
+Every lab works from the command line, and the GUI makes most of them visual. Load the program, choose the preset in the **Machine** picker, change parameters in the left panel, press **Apply & reset**, and watch the **Pipeline** and **Dashboard** tabs. For the multicore and GPU labs, the **Cores** tab shows every core, thread, work-group and sub-group as the run goes.
 
 ## Lab 1: Data hazards and forwarding
 
@@ -47,7 +47,7 @@ Every lab works from the command line, and the GUI makes most of them visual: lo
 | No forwarding | 88,005 | 0.455 |
 | Forwarding | 52,005 | 0.769 |
 
-Forwarding removes 36,000 cycles, 41% of the run. Ask students to account for them: how many back-to-back dependent pairs does the program contain, and how many cycles does each one wait without a bypass? In the GUI's Pipeline tab, dependent instructions sit in **Q** until their operand is ready; with forwarding the wait shrinks.
+Forwarding removes 36,000 cycles, 41% of the run. Ask students to account for them: how many back-to-back dependent pairs does the program contain, and how many cycles does each one wait without a bypass? In the GUI's Pipeline tab, dependent instructions sit in **Q** until their operand is ready. With forwarding, the wait shrinks.
 
 **Discussion questions.**
 
@@ -82,7 +82,7 @@ Forwarding removes 36,000 cycles, 41% of the run. Ask students to account for th
 | `ooo-large` | 20,217 | 1.98 |
 | `ideal` | 17,803 | 2.25 |
 
-Even the `ideal` machine, with 16-wide everything and perfect memory, stays far below its width. The dependent loop runs at one add per cycle on every machine; only the independent loop speeds up.
+Even the `ideal` machine, with 16-wide everything and perfect memory, stays far below its width. Why? The dependent loop runs at one add per cycle on every machine; only the independent loop speeds up.
 
 **Discussion questions.**
 
@@ -102,7 +102,7 @@ Even the `ideal` machine, with 16-wide everything and perfect memory, stays far 
    ```shell
    simpipe sweep examples/riscv/branchy.s --param bpred.kind=static_not_taken,bimodal,gshare,tournament,tage,perfect
    ```
-2. **Look at top-down** for `bimodal` and `tage`: `simpipe run examples/riscv/branchy.s -s bpred.kind=bimodal`.
+2. **Look at the [top-down breakdown](results.html#top-down-analysis)** for `bimodal` and `tage`: `simpipe run examples/riscv/branchy.s -s bpred.kind=bimodal`.
 
 **What to observe.**
 
@@ -115,7 +115,7 @@ Even the `ideal` machine, with 16-wide everything and perfect memory, stays far 
 | `tage` | 2,538 | 28.0 | 89.8% | 1.10 |
 | `perfect` | 0 | 0 | 100% | 1.84 |
 
-History-based predictors learn the periodic branch; nothing can learn the random one, so even TAGE leaves a large gap to `perfect`. The gap between `tage` and `perfect` is the cost of the random branch alone.
+History-based predictors learn the periodic branch, but nothing can learn the random one, so even TAGE leaves a large gap to `perfect`. The gap between `tage` and `perfect` is the cost of the random branch alone.
 
 **Discussion questions.**
 
@@ -128,7 +128,7 @@ History-based predictors learn the periodic branch; nothing can learn the random
 
 <ul class="lab-meta"><li>Program: <code>examples/riscv/pointer_chase.s</code></li><li>Core: <code>ooo-small</code></li><li>About 45 minutes</li></ul>
 
-**Goals.** Feel DRAM latency, see why dependent loads cannot be overlapped, and see what a stride prefetcher can and cannot do.
+**Goals.** Feel DRAM latency, see why dependent loads can't be overlapped, and find out what a stride prefetcher can and can't do.
 
 {.steps}
 1. **Run the pointer chase.** It builds a linked list with nodes 4 KiB apart (32 MiB, larger than every cache) and follows it 20,000 times. Each load needs the previous one's result.
@@ -149,7 +149,7 @@ History-based predictors learn the periodic branch; nothing can learn the random
 | stride (default) | 1,945,531 | 0.052 | 83.4 cycles |
 | none | 2,821,981 | 0.036 | 126.4 cycles |
 
-Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead and save 31% of the cycles and cut the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,612 of 5,670 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
+Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead: it saves 31% of the cycles and cuts the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,612 of 5,670 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
 
 **Discussion questions.**
 
@@ -162,7 +162,7 @@ Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. 
 
 <ul class="lab-meta"><li>Program: <code>examples/riscv/mlp.s</code></li><li>Core: <code>ooo-medium</code></li><li>About 45 minutes</li></ul>
 
-**Goals.** Contrast with Lab 4: when misses are *independent*, an out-of-order core can overlap them, limited by the window and by MSHRs.
+**Goals.** Contrast with Lab 4: when misses are *independent*, an out-of-order core can overlap them. How many it overlaps is limited by the window and by the MSHRs (miss status holding registers, which track the misses in flight).
 
 {.steps}
 1. **Sweep the ROB size and the number of L1D MSHRs.** `mlp.s` loads from pseudo-random addresses computed without memory, so the misses are independent.
@@ -187,7 +187,7 @@ Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. 
 |---|---|---|---|---|---|
 | IPC | 0.155 | 0.252 | 0.342 | 0.365 | 0.365 |
 
-With one or four MSHRs the window does not matter: the MSHRs limit how many misses are in flight. With 16 MSHRs the window becomes the limit: IPC grows 2.4 times from a 32-entry to a 256-entry ROB, then flattens at 512, where the MSHRs and DRAM are the bottleneck again.
+With one or four MSHRs, the window doesn't matter, because the MSHRs limit how many misses are in flight. With 16 MSHRs, the window becomes the limit: IPC grows 2.4 times from a 32-entry to a 256-entry ROB, then flattens at 512, where the MSHRs and DRAM are the bottleneck again.
 
 **Discussion questions.**
 
@@ -215,7 +215,7 @@ Memory-bound programs simulate more slowly because every miss is modelled. Add `
    ```
 2. **Inspect** `cores[0].stalls.memory_order_violations`, `squashed_uops` and `store_forwards` in each JSON file (or `st.core.stalls` in Python).
 
-**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 11 squashed micro-ops. The predictor then learns the pair, and from then on every load receives its data by store-to-load forwarding (3,000 forwards in 3,000 iterations, the replayed load included). The three policies end within 24 cycles of each other (54,217 against 54,193), because the divide dominates. Top-down shows 73% *backend core*.
+**What to observe.** With `store_sets`, the first load speculates past the store, gets the wrong value, and is squashed and replayed: 1 violation, 11 squashed micro-ops. The predictor then learns the pair. From then on, every load receives its data by store-to-load forwarding (3,000 forwards in 3,000 iterations, the replayed load included). The three policies end within 24 cycles of each other (54,217 against 54,193), because the divide dominates. Top-down shows 73% *backend core*.
 
 **Discussion questions.**
 
@@ -227,7 +227,7 @@ Memory-bound programs simulate more slowly because every miss is modelled. Add `
 
 <ul class="lab-meta"><li>Program: <code>examples/riscv/dep_chain.s</code></li><li>Core: <code>simpipe-mt</code></li><li>About 45 minutes</li></ul>
 
-**Goals.** See fine-grained multithreading hide pipeline latency, and compare thread-selection policies. `simpipe-mt` is the original simpipe design: a barrel processor without forwarding or branch prediction, where each hardware thread runs its own copy of the program.
+**Goals.** Watch fine-grained multithreading hide pipeline latency, and compare thread-selection policies. `simpipe-mt` is the original simpipe design: a barrel processor without forwarding or branch prediction, where each hardware thread runs its own copy of the program.
 
 {.steps}
 1. **Vary the number of threads.**
@@ -249,7 +249,7 @@ Memory-bound programs simulate more slowly because every miss is modelled. Add `
 | 4 | rr, event, coarse | 160,020 | 168,023 | 0.952 |
 | 4 | icount | 160,020 | 180,010 | 0.889 |
 
-Four threads do four times the work in 1.5 times the cycles: while one thread waits for its dependency, another issues. The policy matters most when there are just enough threads to cover the latency.
+Four threads do four times the work in 1.5 times the cycles: while one thread waits for its dependency, another one issues. The policy matters most when there are just enough threads to cover the latency.
 
 **Discussion questions.**
 
@@ -288,14 +288,14 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 **Discussion questions.**
 
 1. Compute the SIMD efficiency of `divergence_demo` by hand from the listing. Does it match 71.7%?
-2. Change the condition so that whole SGs take the same path (for example `%warpid`, the SG index, instead of the lane parity). What happens to SIMD efficiency and `divergent_branches`?
+2. Change the condition so that whole SGs take the same path (for example `%sgid`, the SG index, instead of the lane parity). What happens to SIMD efficiency and `divergent_branches`?
 3. When is a branch better than predication? Think about long paths taken by few lanes.
 
 ## Lab 9: GPU memory
 
 <ul class="lab-meta"><li>Kernels: <code>matmul_naive.simt</code>, <code>matmul_tiled.simt</code>, <code>strided_copy.simt</code></li><li>GPU: <code>edu-small</code>, <code>edu-tiny</code></li><li>About 60 minutes</li></ul>
 
-**Goals.** Measure coalescing, and see how tiling in local memory (the per-Work-Group (WG) scratchpad, OpenCL `__local`) cuts global memory traffic.
+**Goals.** Measure coalescing (how well neighbouring threads' accesses combine into few memory transactions), and see how tiling in local memory cuts global memory traffic. Local memory is the scratchpad that the threads of one Work-Group (WG) share, OpenCL's `__local`.
 
 {.steps}
 1. **Coalescing.** Run the strided copy with strides 1, 2 and 32.
@@ -321,7 +321,7 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
 | 2 | 1,024 | 66.7% | 1,432 |
-| 32 | 4,096 | 22.2% | 3,328 |
+| 32 | 4,096 | 22.2% | 3,338 |
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
@@ -341,7 +341,7 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 
 <ul class="lab-meta"><li>Programs: <code>mt-pingpong</code>, <code>mt-falseshare</code>, <code>mt-counter</code></li><li>Cores: <code>ooo-medium</code>, 2 to 8 cores</li><li>About 45 minutes</li></ul>
 
-**Goals.** Measure what it costs to move a cache line between cores, see false sharing slow down threads that share no data, and compare the MESI and MOESI protocols. The programs are bundled pthreads binaries; `--multithreaded` runs each as one process on all cores (see [Multithreaded programs](multicore.html)).
+**Goals.** Measure what it costs to move a cache line between cores, see false sharing (threads writing different words of the same cache line) slow down threads that share no data, and compare the MESI and MOESI protocols. The programs are bundled pthreads binaries; `--multithreaded` runs each as one process on all cores (see [Multithreaded programs](multicore.html)).
 
 {.steps}
 1. **Ping-pong.** Two threads hand a token back and forth. Run 1,000 and 2,000 round trips and take the difference, which removes start-up costs:
@@ -362,7 +362,7 @@ Every result element is 64 (a row of ones times a column of ones), in both versi
 
 **What to observe.**
 
-The 1,000 extra round trips of the ping-pong add 273,709 cycles and 2,001 cache-to-cache transfers, 2,001 invalidations and 2,001 true-sharing coherence misses: two of each per round trip, one per hand-off. A hand-off costs about 137 cycles, close to the sum of a cache-to-cache read (L1 3 + L2 14 + directory 40 + the other core's L2 14 = 71 cycles) and an upgrade (L1 3 + directory 40 + the other core's probe 14 = 57 cycles).
+The 1,000 extra round trips of the ping-pong add 273,709 cycles, plus 2,001 cache-to-cache transfers, 2,001 invalidations and 2,001 true-sharing coherence misses. That's two of each per round trip, one per hand-off. A hand-off costs about 137 cycles, close to the sum of a cache-to-cache read (L1 3 + L2 14 + directory 40 + the other core's L2 14 = 71 cycles) and an upgrade (L1 3 + directory 40 + the other core's probe 14 = 57 cycles).
 
 | Threads | `packed` cycles | `padded` cycles | Slowdown |
 |---|---|---|---|
@@ -370,21 +370,21 @@ The 1,000 extra round trips of the ping-pong add 273,709 cycles and 2,001 cache-
 | 4 | 169,311 | 48,282 | 3.5x |
 | 8 | 341,965 | 49,563 | 6.9x |
 
-With `packed`, the line moves about every second increment (10,589 invalidations for 20,000 increments with four threads), and the report classifies 10,529 coherence misses as false sharing on a single line, the counters' line. Padded, the counters never leave their cores.
+With `packed`, the line moves about every second increment (10,589 invalidations for 20,000 increments with four threads), and the report classifies 10,529 coherence misses as false sharing on a single line, the counters' line. With padding, the counters never leave their cores.
 
 | Protocol | Cycles | Transfers | Write-backs on downgrade |
 |---|---|---|---|
-| MESI | 709,073 | 12,350 | 7,209 |
-| MOESI | 691,809 | 16,183 | 0 |
+| MESI | 707,476 | 12,206 | 7,025 |
+| MOESI | 710,602 | 16,503 | 0 |
 
-MOESI never writes a dirty line back when another core reads it, but every later reader must then get the line from its owner instead of the L3: more cache-to-cache transfers, and here 2.4% fewer cycles than the write-backs cost MESI.
+MOESI never writes a dirty line back when another core reads it, but every later reader must then get the line from its owner instead of the L3. The result is more cache-to-cache transfers. Here the two balance out: MOESI takes 0.4% more cycles than MESI, which pays for its write-backs instead. With `-s ooo.mem_dep=conservative`, which changes how the lock's loads wait for older stores, MOESI is 3.2% faster (875,977 against 904,985 cycles).
 
 **Discussion questions.**
 
 1. Why does the false-sharing slowdown grow with the number of threads, while the padded runs take the same time?
 2. The threads never read each other's counters. Which words does the false-sharing classification compare, and why does it work at 8-byte granularity?
 3. Add an interconnect: `-s mem.noc.topology=crossbar -s mem.noc.hop_latency=8`. How much longer is a ping-pong round trip, and how many network traversals does that suggest per hand-off?
-4. Why is MOESI slower here? Which traffic does it save, and for which workloads would that matter more?
+4. Which traffic does MOESI save, and which does it add? For which workloads would the saving matter more?
 
 ## Lab 11: Scaling a parallel program
 
@@ -428,11 +428,11 @@ MOESI never writes a dirty line back when another core reads it, but every later
 | 8 | 264,250 | 3.61 | 113,753 | 7.12 | 89% |
 | 16 | 220,154 | 4.33 | 68,112 | 11.89 | 74% |
 
-The parallel phase scales almost linearly, the whole program does not: filling the matrices and checking the result take 144,000 to 152,000 cycles on every core count, 15% of the one-core run. Amdahl's law fitted to the whole runs gives *f* = 0.174 and predicts every speedup within 0.05; no core count can beat 1 / *f* = 5.7. Fitted to the region of interest, *f* = 0.018 with a larger error: there the overhead grows with the core count (creating more threads, more cores reading B), which the Karp-Flatt metric shows directly, rising from 0.011 on 2 cores to 0.023 on 16.
+The parallel phase scales almost linearly, but the whole program doesn't. Filling the matrices and checking the result take 144,000 to 152,000 cycles on every core count, 15% of the one-core run. Amdahl's law fitted to the whole runs gives *f* = 0.174 and predicts every speedup within 0.05; no core count can beat 1 / *f* = 5.7. Fitted to the region of interest, *f* = 0.018 with a larger error. There, the overhead grows with the core count (creating more threads, more cores reading B). The Karp-Flatt metric shows this directly: it rises from 0.011 on 2 cores to 0.023 on 16.
 
-The atomic histogram takes 689,703 cycles in its region on four cores, the private one 73,601: 9.4 times longer for the same counts. Its report shows 29,659 coherence misses against 43, and the top false-sharing lines are the bins' lines: eight bins share each 64-byte line, so threads that update different bins still take the line from each other. On one core the atomic version takes 330,319 cycles, so four cores are slower than one.
+The atomic histogram takes 689,822 cycles in its region on four cores, the private one 73,539: 9.4 times longer for the same counts. Its report shows 29,644 coherence misses against 43, and the top false-sharing lines are the bins' lines: eight bins share each 64-byte line, so threads that update different bins still take the line from each other. On one core the atomic version takes 330,319 cycles, so four cores are slower than one.
 
-The work queue's region takes 575,588 cycles on four workers against 1,183,671 on one (2.06x). Every worker blocks on a futex well over a hundred times (126 to 139 waits): the queue is empty while the main thread, the only producer, prepares the next task. The suite's table shows the same program at 2.09 on 8 cores and 1.59 on 16.
+The work queue's region takes 482,817 cycles on four workers against 1,183,289 on one (2.45x). Every worker blocks on a futex (the Linux primitive a waiting thread sleeps on) 73 to 82 times. The queue is empty while the main thread, the only producer, prepares the next task. The suite's table shows the same program at 2.48 on 8 cores and 2.35 on 16.
 
 **Discussion questions.**
 
@@ -448,7 +448,7 @@ The work queue's region takes 575,588 cycles on four workers against 1,183,671 o
 
 **Goals.** Measure what a work-group barrier costs: the time Sub-Groups (SGs) wait for the last SG of their Work-Group (WG) to arrive, how unequal work and the SG scheduler create that wait, and what a slower barrier release adds.
 
-The kernel runs `phases` phases. In each phase every thread runs a loop of `base + sg * extra` iterations, where `sg` is the index of its SG in the WG, and then waits at `bar.sync`. The scalars are `phases`, `base` and `extra`. Every launch below runs one WG of 256 threads (8 SGs, 4 per scheduler) on one CU.
+The kernel runs `phases` phases. In each phase every thread runs a loop of `base + sg * extra` iterations, where `sg` is the index of its SG in the WG, and then waits at `barrier.wait`. The scalars are `phases`, `base` and `extra`. Every launch below runs one WG of 256 threads (8 SGs, 4 per scheduler) on one CU.
 
 {.steps}
 1. **Equal work.** Run with `extra = 0`, first with the default greedy-then-oldest scheduler, then with loose round robin:
@@ -463,7 +463,7 @@ The kernel runs `phases` phases. In each phase every thread runs a loop of `base
 2. **Unequal work.** Repeat both with `--scalar 16` as the last scalar: SG 0 now runs 32 iterations per phase and SG 7 runs 144.
 3. **Release latency.** Add `-s barrier.release_latency=20` to the first command (and to the unequal one).
 
-**What to observe.** The summary's `barriers` line and the profile's `barriers:` line give the numbers below (the [results page](results.html#work-group-barriers) explains each field; in the GUI, the GPU Dashboard's **Work-group barriers** card shows the same, and the **Cores** tab shows the SGs gathering at the barrier as you step the launch). The *arrival skew* is the time from the first to the last SG arriving at a barrier instance; the *SG wait* adds up, over the SGs, the cycles each one waited.
+**What to observe.** The summary's `barriers` line and the profile's `barriers:` line give the numbers below, and the [results page](results.html#work-group-barriers) explains each field. In the GUI, the GPU Dashboard's **Work-group barriers** card shows the same numbers, and the **Cores** tab shows the SGs gathering at the barrier as you step the launch. The *arrival skew* is the time from the first to the last SG arriving at a barrier instance; the *SG wait* adds up, over the SGs, the cycles each one waited.
 
 | Run | Cycles | Arrival skew, mean / max | SG wait (SG-cycles) | Barrier slots |
 |---|---|---|---|---|
@@ -483,12 +483,12 @@ A release latency of 20 cycles adds exactly 4 x 20 = 80 cycles, once per barrier
 
 1. With equal work under `gto`, the SGs arrive up to 450 cycles apart but no issue slot is lost. When would the same skew cost slots? (Think of a WG with one SG per scheduler.)
 2. With unequal work the SGs average 88 iterations per phase. Estimate the cycles if the work were spread evenly. What fraction of the run does the imbalance cost?
-3. Replace `bar.sync` with `bar.sync.dev` (a barrier with a device-scope fence). Why is the fence drain 0? Add a `st.global` just before the barrier and measure the drain.
+3. Replace `barrier.wait` with `barrier.wait.dev` (a barrier with a device-scope fence). Why is the fence drain 0? Add a `st.global` just before the barrier and measure the drain.
 4. Where does `--json` put the barrier slots of each SG (`barrier.slots_by_sg`), and why do they add up to the `barrier` share of the issue slots?
 
 ## Tips for instructors
 
-- **Start in the GUI, then move to the CLI.** The pipeline view builds intuition in minutes; the CLI and Python make experiments repeatable and gradable.
+- **Start in the GUI, then move to the CLI.** The pipeline view builds intuition in minutes, and the CLI and Python make experiments repeatable and gradable.
 - **Change one parameter at a time.** Every lab compares two or three configurations that differ in a single field. Configuration files (`-c`) make the baseline explicit; `simpipe config <preset> --toml` produces a starting file.
 - **Let students predict first.** Ask for a predicted cycle count or IPC before each run. Functional-first simulation makes the instruction count identical across configurations (for programs that do not act on the time they read), so every difference is explained by the machine.
 - **Results are deterministic.** The same binary and configuration give the same cycle count on every computer, so you can publish expected answers, as in the tables above.

@@ -85,7 +85,7 @@ fn reduce_shared() {
 fn bank_conflicts_stride() {
     let src = |stride: u32| {
         format!(
-            ".kernel k\n.shared 16384\nmov r0, %tid.x\nmul.lo.u32 r1, r0, {}\nst.shared.u32 [r1], r0\nld.shared.u32 r2, [r1]\n",
+            ".kernel k\n.local 16384\nmov r0, %lid.x\nmul.u32 r1, r0, {}\nst.local.u32 [r1], r0\nld.local.u32 r2, [r1]\n",
             stride * 4
         )
     };
@@ -98,7 +98,7 @@ fn bank_conflicts_stride() {
     assert_eq!(s32.shared_bank_conflicts, 2 * 31, "stride 32: 32-way conflict on st and ld");
     assert!(s32.cycles > s1.cycles + 50);
     // broadcast: all lanes read the same word -> no conflict
-    let b = Gpu::assemble(".kernel k\n.shared 64\nld.shared.u32 r1, [16]\n").unwrap();
+    let b = Gpu::assemble(".kernel k\n.local 64\nld.local.u32 r1, [16]\n").unwrap();
     assert_eq!(g.launch(&b, [1, 1, 1], [32, 1, 1], &[]).unwrap().shared_bank_conflicts, 0);
 }
 
@@ -123,7 +123,7 @@ fn divergence() {
     assert!((s.simd_efficiency - expect).abs() < 1e-9, "{} vs {}", s.simd_efficiency, expect);
 
     // A long divergent region: efficiency approaches 0.5.
-    let mut src = String::from("mov r1, %laneid\nand r2, r1, 1\nsetp.eq.u32 p0, r2, 0\n@p0 bra E\n");
+    let mut src = String::from("mov r1, %lane\nand r2, r1, 1\ncmp.eq.u32 p0, r2, 0\n@p0 bra E\n");
     for _ in 0..200 {
         src.push_str("add r3, r3, 1\n");
     }
@@ -141,15 +141,15 @@ fn nested_divergence_and_loops() {
     // Each lane loops laneid times (data-dependent trip counts), with a
     // nested if inside; checks the reconvergence stack on loops.
     let src = "
-        ld.param r0, [0]
-        mov r1, %laneid
+        ld.arg r0, [0]
+        mov r1, %lane
         mov r2, 0          // i
         mov r3, 0          // acc
     LOOP:
-        setp.ge.u32 p0, r2, r1
+        cmp.ge.u32 p0, r2, r1
         @p0 bra END
         and r4, r2, 1
-        setp.eq.u32 p1, r4, 0
+        cmp.eq.u32 p1, r4, 0
         @p1 bra EV
         add r3, r3, 100
         bra NEXT
@@ -269,19 +269,19 @@ fn histogram_atomics() {
 fn shared_atomics_votes_and_misc_ops() {
     let src = "
         .kernel misc
-        .shared 64
-        ld.param r0, [0]
-        mov r1, %laneid
-        atom.shared.add.u32 r2, [0], 1        // count lanes
-        bar.sync
-        ld.shared.u32 r3, [0]
+        .local 64
+        ld.arg r0, [0]
+        mov r1, %lane
+        atom.local.add.u32 r2, [0], 1         // count lanes
+        barrier.wait
+        ld.local.u32 r3, [0]
         and r4, r1, 3
-        setp.eq.u32 p0, r4, 0
-        vote.ballot.b32 r5, p0
-        vote.any.pred p1, p0
-        vote.all.pred p2, p0
-        selp.u32 r6, 1, 0, p1
-        selp.u32 r7, 1, 0, p2
+        cmp.eq.u32 p0, r4, 0
+        sgvote.ballot.b32 r5, p0
+        sgvote.any p1, p0
+        sgvote.all p2, p0
+        sel.u32 r6, 1, 0, p1
+        sel.u32 r7, 1, 0, p2
         cvt.f32.u32 r8, r1
         sqrt.approx.f32 r9, r8
         cvt.rni.s32.f32 r10, r9
@@ -350,7 +350,7 @@ fn dependent_chain_timing() {
 fn coalesced_vs_strided() {
     let src = |stride: u32| {
         format!(
-            ".kernel k\nld.param r0, [0]\nmov r1, %tid.x\nmul.lo.u32 r2, r1, {}\nadd r2, r2, r0\nld.global.u32 r3, [r2]\nadd r3, r3, 1\n",
+            ".kernel k\nld.arg r0, [0]\nmov r1, %lid.x\nmul.u32 r2, r1, {}\nadd r2, r2, r0\nld.global.u32 r3, [r2]\nadd r3, r3, 1\n",
             stride * 4
         )
     };
@@ -374,7 +374,7 @@ fn occupancy_limits() {
     let (n, lim, occ) = g.occupancy(&k, [256, 1, 1]).unwrap();
     assert_eq!((n, lim.as_str()), (2, "registers"));
     assert!((occ - 0.5).abs() < 1e-9);
-    let k2 = Gpu::assemble(".shared 40000\nmov r0, 1\n").unwrap();
+    let k2 = Gpu::assemble(".local 40000\nmov r0, 1\n").unwrap();
     assert_eq!(g.occupancy(&k2, [64, 1, 1]).unwrap().1, "local memory");
     let k3 = Gpu::assemble("mov r0, 1\n").unwrap();
     let s = g.launch(&k3, [64, 1, 1], [1024, 1, 1], &[]).unwrap();
@@ -386,13 +386,13 @@ fn occupancy_limits() {
 fn errors_are_reported() {
     let mut g = gpu("edu-small");
     let d = g.alloc(16);
-    let k = Gpu::assemble("ld.param r0, [0]\nmov r1, %tid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
+    let k = Gpu::assemble("ld.arg r0, [0]\nmov r1, %lid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
         .unwrap();
     let e = g.launch(&k, [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap_err().to_string();
     assert!(e.contains("out-of-bounds global access"), "{e}");
     let e = g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("parameter"), "{e}");
-    let mis = Gpu::assemble("ld.param r0, [0]\nld.global.u32 r1, [r0+2]\n").unwrap();
+    let mis = Gpu::assemble("ld.arg r0, [0]\nld.global.u32 r1, [r0+2]\n").unwrap();
     let e = g.launch(&mis, [1, 1, 1], [1, 1, 1], &[d as u32]).unwrap_err().to_string();
     assert!(e.contains("misaligned"), "{e}");
 }
@@ -401,10 +401,10 @@ fn errors_are_reported() {
 fn barrier_with_early_exit_does_not_deadlock() {
     // Warp 1 exits before the barrier; warp 0 must still pass it.
     let src = "
-        mov r0, %tid.x
-        setp.ge.u32 p0, r0, 32
+        mov r0, %lid.x
+        cmp.ge.u32 p0, r0, 32
         @p0 exit
-        bar.sync
+        barrier.wait
         add r1, r0, 1
     ";
     let mut g = gpu("edu-small");
@@ -477,12 +477,12 @@ fn all_examples_assemble_and_print() {
 /// count containing continue, an if/else, break, an early return and a
 /// nested loop; then an if after the loop. See `control_flow_reference`.
 const CONTROL_FLOW: &str = "
-    ld.param r0, [0]
-    ld.param r1, [1]
-    mov r2, %ctaid.x
-    mov r7, %ntid.x
-    mov r8, %tid.x
-    mad.lo.u32 r2, r2, r7, r8
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    mov r2, %wgid.x
+    mov r7, %wgsize.x
+    mov r8, %lid.x
+    mad.u32 r2, r2, r7, r8
     shl r11, r2, 2
     add r7, r0, r11
     ld.global.u32 r3, [r7]
@@ -493,29 +493,29 @@ const CONTROL_FLOW: &str = "
     mov r5, 0
     mov r6, 0
 LOOP:
-    setp.ge.u32 p0, r5, r4
+    cmp.ge.u32 p0, r5, r4
     @p0 bra DONE            // loop exit (lane-dependent trip count)
     rem.u32 r7, r5, 3
-    setp.eq.u32 p1, r7, 0
+    cmp.eq.u32 p1, r7, 0
     @p1 bra NEXT            // continue
     shr r7, r3, r5
     and r7, r7, 1
-    setp.ne.u32 p2, r7, 0
+    cmp.ne.u32 p2, r7, 0
     @p2 bra ODD             // if/else inside the loop
     xor r6, r6, r5
-    setp.gt.u32 p3, r6, 12
+    cmp.gt.u32 p3, r6, 12
     @p3 bra DONE            // break
     bra INNER0
 ODD:
     shl r7, r5, 1
     add r6, r6, r7
-    setp.gt.u32 p4, r6, 20
+    cmp.gt.u32 p4, r6, 20
     @p4 bra EARLY           // early return of some lanes
 INNER0:
     rem.u32 r10, r5, 3
     mov r9, 0
 INNER:
-    setp.ge.u32 p5, r9, r10
+    cmp.ge.u32 p5, r9, r10
     @p5 bra NEXT            // nested loop exit
     add r6, r6, r9
     add r6, r6, 1
@@ -530,7 +530,7 @@ EARLY:
     exit
 DONE:
     and r7, r6, 7
-    setp.eq.u32 p6, r7, 3
+    cmp.eq.u32 p6, r7, 3
     @p6 bra MARK
     st.global.u32 [r11], r6
     exit
@@ -598,18 +598,18 @@ fn barrier_semantics() {
     // Warps 2 and 3 exit before the barrier and lanes 40..63 of warp 1 too:
     // exited lanes and warps do not count, the rest exchange through shared
     // memory after the barrier.
-    let src = ".shared 256
-        ld.param r0, [0]
-        mov r1, %tid.x
-        setp.ge.u32 p0, r1, 40
+    let src = ".local 256
+        ld.arg r0, [0]
+        mov r1, %lid.x
+        cmp.ge.u32 p0, r1, 40
         @p0 exit
         shl r2, r1, 2
-        st.shared.u32 [r2], r1
-        bar.sync
+        st.local.u32 [r2], r1
+        barrier.wait
         sub r3, r1, 39
         neg.s32 r3, r3          // 39 - tid
         shl r3, r3, 2
-        ld.shared.u32 r4, [r3]
+        ld.local.u32 r4, [r3]
         add r5, r0, r2
         st.global.u32 [r5], r4
     ";
@@ -618,13 +618,13 @@ fn barrier_semantics() {
     let out = g.read_u32s(d, 40);
     assert!((0..40).all(|i| out[i] == 39 - i as u32), "{out:?}");
     // A barrier in divergent code counts warps, not threads (classic SIMT
-    // semantics): the warp arrives when its first path reaches a `bar.sync`.
+    // semantics): the warp arrives when its first path reaches a `barrier.wait`.
     // if/else with a barrier on each side: two barrier phases, no deadlock.
     let both =
-        "mov r1, %tid.x\nand r2, r1, 1\nsetp.eq.u32 p0, r2, 0\n@p0 bra E\nbar.sync\nbra J\nE:\nbar.sync\nJ:\nexit\n";
+        "mov r1, %lid.x\nand r2, r1, 1\ncmp.eq.u32 p0, r2, 0\n@p0 bra E\nbarrier.wait\nbra J\nE:\nbarrier.wait\nJ:\nexit\n";
     assert_eq!(g.launch(&Gpu::assemble(both).unwrap(), [1, 1, 1], [64, 1, 1], &[]).unwrap().barriers, 2);
     // A whole warp skipping a barrier pairs it with that warp's next one.
-    let skip = "mov r1, %tid.x\nsetp.ge.u32 p0, r1, 32\n@p0 bra J\nbar.sync\nJ:\nbar.sync\n";
+    let skip = "mov r1, %lid.x\ncmp.ge.u32 p0, r1, 32\n@p0 bra J\nbarrier.wait\nJ:\nbarrier.wait\n";
     assert_eq!(g.launch(&Gpu::assemble(skip).unwrap(), [1, 1, 1], [64, 1, 1], &[]).unwrap().barriers, 2);
 }
 
@@ -633,13 +633,12 @@ fn coalescing_sector_counts() {
     let mut g = gpu("edu-small");
     let d = g.alloc(32 * 32 * 4 + 256);
     let mut tx = |ld: &str, block: u32| {
-        let src = format!("ld.param r0, [0]\nmov r1, %tid.x\n{ld}\n");
+        let src = format!("ld.arg r0, [0]\nmov r1, %lid.x\n{ld}\n");
         let s = g.launch(&Gpu::assemble(&src).unwrap(), [1, 1, 1], [block, 1, 1], &[d as u32]).unwrap();
         (s.global_load_transactions, s.global_requested_bytes)
     };
-    let strided = |stride: u32, off: u32| {
-        format!("mul.lo.u32 r2, r1, {}\nadd r2, r2, r0\nld.global.u32 r3, [r2+{off}]", stride * 4)
-    };
+    let strided =
+        |stride: u32, off: u32| format!("mul.u32 r2, r1, {}\nadd r2, r2, r0\nld.global.u32 r3, [r2+{off}]", stride * 4);
     // One warp of 32 lanes reading 4-byte words; sectors are 32 bytes.
     assert_eq!(tx(&strided(1, 0), 32), (4, 128));
     assert_eq!(tx(&strided(2, 0), 32), (8, 128));
@@ -688,7 +687,7 @@ fn atomics_match_scalar_reference() {
                 "f32" => "cvt.f32.u32 r5, r1\nmul.f32 r5, r5, 0.25",
                 "s32" => "sub r5, r1, 16",
                 _ if op == "cas" => "shr r5, r1, 2",
-                _ => "mad.lo.u32 r5, r1, 7, 3",
+                _ => "mad.u32 r5, r1, 7, 3",
             };
             let extra = if op == "cas" { ", r1" } else { "" }; // cas stores the lane id
                                                                // The shared variant copies the 4 words to shared memory first and back after.
@@ -696,14 +695,14 @@ fn atomics_match_scalar_reference() {
                 ("", "shl r3, r2, 2\nadd r3, r3, r0", "")
             } else {
                 (
-                    ".shared 16\nsetp.lt.u32 p0, r1, 4\nshl r8, r1, 2\nadd r9, r0, r8\n\
-                     @p0 ld.global.u32 r10, [r9]\n@p0 st.shared.u32 [r8], r10\nbar.sync\n",
+                    ".local 16\ncmp.lt.u32 p0, r1, 4\nshl r8, r1, 2\nadd r9, r0, r8\n\
+                     @p0 ld.global.u32 r10, [r9]\n@p0 st.local.u32 [r8], r10\nbarrier.wait\n",
                     "shl r3, r2, 2",
-                    "bar.sync\n@p0 ld.shared.u32 r10, [r8]\n@p0 st.global.u32 [r9], r10\n",
+                    "barrier.wait\n@p0 ld.local.u32 r10, [r8]\n@p0 st.global.u32 [r9], r10\n",
                 )
             };
             let src = format!(
-                "ld.param r0, [0]\nmov r1, %laneid\n{setup}and r2, r1, 3\n{addr}\n{v}\n\
+                "ld.arg r0, [0]\nmov r1, %lane\n{setup}and r2, r1, 3\n{addr}\n{v}\n\
                  atom.{space}.{op}.{ty} r6, [r3], r5{extra}\n{finish}shl r7, r1, 2\nadd r7, r7, r0\nst.global.u32 [r7+16], r6\n"
             );
             let mut g = gpu("edu-small");
@@ -766,8 +765,8 @@ fn occupancy_matches_analytic_minimum() {
             want = want.min(n);
         }
         let src = format!(
-            ".reg {regs}\n.shared {shared}\nld.param r0, [0]\nmov r1, %warpid\nmov r2, %smid\nshl r2, r2, 2\n\
-             add r2, r2, r0\nmov r3, 0\nL:\nadd r3, r3, 1\nsetp.lt.u32 p0, r3, 200\n@p0 bra L\n\
+            ".reg {regs}\n.local {shared}\nld.arg r0, [0]\nmov r1, %sgid\nmov r2, %cuid\nshl r2, r2, 2\n\
+             add r2, r2, r0\nmov r3, 0\nL:\nadd r3, r3, 1\ncmp.lt.u32 p0, r3, 200\n@p0 bra L\n\
              atom.global.max.u32 r4, [r2], r1\n"
         );
         let d = g.alloc(4 * c.num_sms as u64);
@@ -784,7 +783,7 @@ fn instruction_count_definitions() {
     // 40 threads = a full warp and an 8-lane warp; 7 instructions each, two
     // of them guarded so that half of the lanes execute them.
     let k = Gpu::assemble(
-        "mov r1, %laneid\nand r2, r1, 1\nsetp.eq.u32 p0, r2, 0\n@p0 add r3, r1, 1\n@!p0 add r3, r1, 2\nadd r4, r3, 1\n",
+        "mov r1, %lane\nand r2, r1, 1\ncmp.eq.u32 p0, r2, 0\n@p0 add r3, r1, 1\n@!p0 add r3, r1, 2\nadd r4, r3, 1\n",
     )
     .unwrap();
     let s = gpu("edu-small").launch(&k, [1, 1, 1], [40, 1, 1], &[]).unwrap();
@@ -858,7 +857,7 @@ fn memory_timing_uses_addresses_read_before_the_access() {
     // addresses, not from the values the access returned (memory is zero).
     let mut g = gpu("edu-small");
     let d = g.alloc(32 * 128);
-    let lanes = "ld.param r0, [0]\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nadd r2, r0, r1\n";
+    let lanes = "ld.arg r0, [0]\nmov r1, %lid.x\nmul.u32 r1, r1, 128\nadd r2, r0, r1\n";
     // 128-byte stride: one 32-byte sector per lane, 32 per warp access.
     let s = g.launch(
         &Gpu::assemble(&format!("{lanes}ld.global.u32 r2, [r2]\n")).unwrap(),
@@ -875,7 +874,7 @@ fn memory_timing_uses_addresses_read_before_the_access() {
     );
     assert_eq!(s.unwrap().global_atomic_transactions, 32);
     // 32-word stride in shared memory: every lane hits bank 0 (31 extra cycles).
-    let k = Gpu::assemble(".shared 4096\nmov r1, %tid.x\nmul.lo.u32 r1, r1, 128\nld.shared.u32 r1, [r1]\n").unwrap();
+    let k = Gpu::assemble(".local 4096\nmov r1, %lid.x\nmul.u32 r1, r1, 128\nld.local.u32 r1, [r1]\n").unwrap();
     assert_eq!(g.launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap().shared_bank_conflicts, 31);
 }
 
@@ -925,11 +924,11 @@ fn issue_order(pol: SchedPolicy, active: u32) -> Vec<(u32, u32)> {
     cfg.scheduler = pol;
     cfg.two_level_active = active;
     let mut g = Gpu::new(cfg).unwrap();
-    let mut s = String::from("ld.param r0, [0]\nadd r2, r0, 0\nmov r1, %clock\n");
+    let mut s = String::from("ld.arg r0, [0]\nadd r2, r0, 0\nmov r1, %clock\n");
     for i in 0..40 {
         s.push_str(&format!("add r{}, r0, {}\n", 3 + i % 20, i));
     }
-    s.push_str("mov r30, %clock\nmov r31, %tid.x\nshl r31, r31, 3\nadd r31, r31, r0\n");
+    s.push_str("mov r30, %clock\nmov r31, %lid.x\nshl r31, r31, 3\nadd r31, r31, r0\n");
     s.push_str("st.global.u32 [r31], r1\nst.global.u32 [r31+4], r30\n");
     let d = g.alloc(8 * 32);
     g.launch(&Gpu::assemble(&s).unwrap(), [1, 1, 1], [32, 1, 1], &[d as u32]).unwrap();
@@ -965,7 +964,7 @@ fn mad_f32_is_fused() {
     // (1 + eps) * (1 - eps) - 1 = -eps^2: an unfused mad rounds the product
     // to 1.0 and returns 0.
     let k = Gpu::assemble(
-        "ld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r5, [3]\n\
+        "ld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nld.arg r5, [3]\n\
          mad.rn.f32 r3, r0, r1, r2\nmad.f32 r4, r0, r1, r2\nst.global.f32 [r5], r3\nst.global.f32 [r5+4], r4\n",
     )
     .unwrap();
@@ -983,14 +982,14 @@ fn mad_f32_is_fused() {
 fn run_op(op: &str, nsrc: usize, inputs: &[[u32; 3]]) -> Vec<u32> {
     let n = inputs.len();
     let srcs = ["r1", "r2", "r3"][..nsrc].join(", ");
-    let body = if op.starts_with("setp") {
-        format!("{op} p0, {srcs}\nselp.u32 r5, 1, 0, p0")
+    let body = if op.starts_with("cmp") || op.starts_with("setp") {
+        format!("{op} p0, {srcs}\nsel.u32 r5, 1, 0, p0")
     } else {
         format!("{op} r5, {srcs}")
     };
     let src = format!(
-        "ld.param r0, [0]\nld.param r6, [1]\nmov r4, %tid.x\nmad.lo.u32 r4, %ctaid.x, %ntid.x, r4\n\
-         setp.ge.u32 p1, r4, r6\n@p1 exit\nmul.lo.u32 r4, r4, 16\nadd r4, r4, r0\n\
+        "ld.arg r0, [0]\nld.arg r6, [1]\nmov r4, %lid.x\nmad.u32 r4, %wgid.x, %wgsize.x, r4\n\
+         cmp.ge.u32 p1, r4, r6\n@p1 exit\nmul.u32 r4, r4, 16\nadd r4, r4, r0\n\
          ld.global.u32 r1, [r4]\nld.global.u32 r2, [r4+4]\nld.global.u32 r3, [r4+8]\n{body}\nst.global.u32 [r4+12], r5\n"
     );
     let k = Gpu::assemble(&src).unwrap_or_else(|e| panic!("{op}: {e}"));
@@ -1062,10 +1061,10 @@ fn isa_reference(op: &str, a: u32, b: u32, c: u32) -> u32 {
     match op {
         "add.u32" => a.wrapping_add(b),
         "sub.s32" => a.wrapping_sub(b),
-        "mul.lo.u32" => a.wrapping_mul(b),
+        "mul.u32" => a.wrapping_mul(b),
         "mul.hi.u32" => ((a as u64 * b as u64) >> 32) as u32,
         "mul.hi.s32" => ((sa as i64 * sb as i64) >> 32) as u32,
-        "mad.lo.s32" => a.wrapping_mul(b).wrapping_add(c),
+        "mad.s32" => a.wrapping_mul(b).wrapping_add(c),
         "div.u32" => a.checked_div(b).unwrap_or(u32::MAX),
         "div.s32" => {
             if b == 0 {
@@ -1114,27 +1113,27 @@ fn isa_reference(op: &str, a: u32, b: u32, c: u32) -> u32 {
         "sqrt.f32" => canon(fa.sqrt()),
         "rcp.f32" => canon(1.0 / fa),
         "rsqrt.f32" => canon(1.0 / fa.sqrt()),
-        "setp.eq.u32" => (a == b) as u32,
-        "setp.ne.s32" => (a != b) as u32,
-        "setp.lt.u32" => (a < b) as u32,
-        "setp.lt.s32" => (sa < sb) as u32,
-        "setp.ge.s32" => (sa >= sb) as u32,
-        "setp.le.u32" => (a <= b) as u32,
-        "setp.gt.s32" => (sa > sb) as u32,
-        "setp.eq.f32" => fcmp(fa == fb, false),
-        "setp.ne.f32" => fcmp(fa != fb, true),
-        "setp.lt.f32" => fcmp(fa < fb, false),
-        "setp.le.f32" => fcmp(fa <= fb, false),
-        "setp.gt.f32" => fcmp(fa > fb, false),
-        "setp.ge.f32" => fcmp(fa >= fb, false),
-        "setp.equ.f32" => fcmp(fa == fb, true),
-        "setp.neu.f32" => fcmp(fa != fb, true),
-        "setp.ltu.f32" => fcmp(fa < fb, true),
-        "setp.leu.f32" => fcmp(fa <= fb, true),
-        "setp.gtu.f32" => fcmp(fa > fb, true),
-        "setp.geu.f32" => fcmp(fa >= fb, true),
-        "setp.num.f32" => !unord as u32,
-        "setp.nan.f32" => unord as u32,
+        "cmp.eq.u32" => (a == b) as u32,
+        "cmp.ne.s32" => (a != b) as u32,
+        "cmp.lt.u32" => (a < b) as u32,
+        "cmp.lt.s32" => (sa < sb) as u32,
+        "cmp.ge.s32" => (sa >= sb) as u32,
+        "cmp.le.u32" => (a <= b) as u32,
+        "cmp.gt.s32" => (sa > sb) as u32,
+        "cmp.eq.f32" => fcmp(fa == fb, false),
+        "cmp.ne.f32" => fcmp(fa != fb, true),
+        "cmp.lt.f32" => fcmp(fa < fb, false),
+        "cmp.le.f32" => fcmp(fa <= fb, false),
+        "cmp.gt.f32" => fcmp(fa > fb, false),
+        "cmp.ge.f32" => fcmp(fa >= fb, false),
+        "cmp.equ.f32" => fcmp(fa == fb, true),
+        "cmp.neu.f32" => fcmp(fa != fb, true),
+        "cmp.ltu.f32" => fcmp(fa < fb, true),
+        "cmp.leu.f32" => fcmp(fa <= fb, true),
+        "cmp.gtu.f32" => fcmp(fa > fb, true),
+        "cmp.geu.f32" => fcmp(fa >= fb, true),
+        "cmp.num.f32" => !unord as u32,
+        "cmp.nan.f32" => unord as u32,
         // float -> int: truncate (or round), saturate, NaN -> 0
         "cvt.s32.f32" => fa as i32 as u32,
         "cvt.u32.f32" => fa as u32,
@@ -1199,10 +1198,10 @@ fn isa_semantics_match_reference() {
     let int_ops: &[(&str, usize)] = &[
         ("add.u32", 2),
         ("sub.s32", 2),
-        ("mul.lo.u32", 2),
+        ("mul.u32", 2),
         ("mul.hi.u32", 2),
         ("mul.hi.s32", 2),
-        ("mad.lo.s32", 3),
+        ("mad.s32", 3),
         ("div.u32", 2),
         ("div.s32", 2),
         ("rem.u32", 2),
@@ -1219,13 +1218,13 @@ fn isa_semantics_match_reference() {
         ("shl.b32", 2),
         ("shr.u32", 2),
         ("shr.s32", 2),
-        ("setp.eq.u32", 2),
-        ("setp.ne.s32", 2),
-        ("setp.lt.u32", 2),
-        ("setp.lt.s32", 2),
-        ("setp.ge.s32", 2),
-        ("setp.le.u32", 2),
-        ("setp.gt.s32", 2),
+        ("cmp.eq.u32", 2),
+        ("cmp.ne.s32", 2),
+        ("cmp.lt.u32", 2),
+        ("cmp.lt.s32", 2),
+        ("cmp.ge.s32", 2),
+        ("cmp.le.u32", 2),
+        ("cmp.gt.s32", 2),
         ("cvt.f32.s32", 1),
         ("cvt.f32.u32", 1),
         ("cvt.f32.s8", 1),
@@ -1245,20 +1244,20 @@ fn isa_semantics_match_reference() {
         ("sqrt.f32", 1),
         ("rcp.f32", 1),
         ("rsqrt.f32", 1),
-        ("setp.eq.f32", 2),
-        ("setp.ne.f32", 2),
-        ("setp.lt.f32", 2),
-        ("setp.le.f32", 2),
-        ("setp.gt.f32", 2),
-        ("setp.ge.f32", 2),
-        ("setp.equ.f32", 2),
-        ("setp.neu.f32", 2),
-        ("setp.ltu.f32", 2),
-        ("setp.leu.f32", 2),
-        ("setp.gtu.f32", 2),
-        ("setp.geu.f32", 2),
-        ("setp.num.f32", 2),
-        ("setp.nan.f32", 2),
+        ("cmp.eq.f32", 2),
+        ("cmp.ne.f32", 2),
+        ("cmp.lt.f32", 2),
+        ("cmp.le.f32", 2),
+        ("cmp.gt.f32", 2),
+        ("cmp.ge.f32", 2),
+        ("cmp.equ.f32", 2),
+        ("cmp.neu.f32", 2),
+        ("cmp.ltu.f32", 2),
+        ("cmp.leu.f32", 2),
+        ("cmp.gtu.f32", 2),
+        ("cmp.geu.f32", 2),
+        ("cmp.num.f32", 2),
+        ("cmp.nan.f32", 2),
         ("cvt.s32.f32", 1),
         ("cvt.u32.f32", 1),
         ("cvt.rni.s32.f32", 1),
@@ -1324,7 +1323,7 @@ impl CfGen {
         let k = self.rnd(mask + 1);
         let cmp = ["eq", "ne", "lt", "ge"][self.rnd(4) as usize];
         self.line(&format!("and r7, r{a}, {mask}"));
-        self.line(&format!("setp.{cmp}.u32 p{p}, r7, {k}"));
+        self.line(&format!("cmp.{cmp}.u32 p{p}, r7, {k}"));
         if self.rnd(2) == 0 {
             format!("@p{p} ")
         } else {
@@ -1343,7 +1342,7 @@ impl CfGen {
         };
         if op == "mad.lo" {
             let c = self.rnd(7);
-            self.line(&format!("{guard}mad.lo.u32 r{d}, r{a}, {b}, r{c}"));
+            self.line(&format!("{guard}mad.u32 r{d}, r{a}, {b}, r{c}"));
         } else {
             self.line(&format!("{guard}{op}.u32 r{d}, r{a}, {b}"));
         }
@@ -1385,7 +1384,7 @@ impl CfGen {
                 let a = self.rnd(7);
                 self.line(&format!("and r{ctr}, r{a}, 7"));
                 self.line(&format!("L{top}:"));
-                self.line(&format!("setp.eq.u32 p2, r{ctr}, 0"));
+                self.line(&format!("cmp.eq.u32 p2, r{ctr}, 0"));
                 self.line(&format!("@p2 bra L{end}"));
                 let mut inner = loops.to_vec();
                 inner.push((cont, end));
@@ -1418,7 +1417,7 @@ impl CfGen {
                     self.line(&format!("{g}exit"));
                 }
             }
-            16 => self.line("bar.sync"),
+            16 => self.line("barrier.wait"),
             _ => self.alu(""),
         }
     }
@@ -1426,9 +1425,9 @@ impl CfGen {
 
 fn gen_cf_kernel(seed: u64) -> String {
     let mut g = CfGen { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1, out: String::new(), labels: 0, sites: 0 };
-    g.line("ld.param r8, [0]\nld.param r7, [1]\nmov r6, %tid.x\nmad.lo.u32 r6, %ctaid.x, %ntid.x, r6");
+    g.line("ld.arg r8, [0]\nld.arg r7, [1]\nmov r6, %lid.x\nmad.u32 r6, %wgid.x, %wgsize.x, r6");
     g.line("shl r9, r6, 2\nadd r7, r7, r9\nld.global.u32 r0, [r7]\nshl r9, r6, 5\nadd r9, r9, r8");
-    g.line("mul.lo.u32 r1, r0, 2654435761\nxor r1, r1, r6\nshr.u32 r2, r0, 7\nadd r3, r6, 17\nmov r4, 0\nmov r5, 1");
+    g.line("mul.u32 r1, r0, 2654435761\nxor r1, r1, r6\nshr.u32 r2, r0, 7\nadd r3, r6, 17\nmov r4, 0\nmov r5, 1");
     let n = 4 + g.rnd(8);
     g.block(0, &[], n);
     g.store_state("");
@@ -1573,17 +1572,17 @@ fn simt_random_control_flow_matches_scalar_interpreter() {
 #[test]
 fn special_registers() {
     // A 3-D block whose size is not a multiple of the warp size, in a 3-D grid.
-    let src = "ld.param r0, [0]
-        mov r1, %tid.x\nmov r2, %tid.y\nmov r3, %tid.z
-        mov r4, %ntid.x\nmov r5, %ntid.y\nmov r6, %ntid.z
-        mov r7, %ctaid.x\nmov r8, %ctaid.y\nmov r9, %ctaid.z
-        mov r10, %nctaid.x\nmov r11, %nctaid.y\nmov r12, %nctaid.z
-        mov r13, %laneid\nmov r14, %warpsize\nmov r15, %warpid\nmov r16, %smid\nmov r17, %clock
+    let src = "ld.arg r0, [0]
+        mov r1, %lid.x\nmov r2, %lid.y\nmov r3, %lid.z
+        mov r4, %wgsize.x\nmov r5, %wgsize.y\nmov r6, %wgsize.z
+        mov r7, %wgid.x\nmov r8, %wgid.y\nmov r9, %wgid.z
+        mov r10, %nwg.x\nmov r11, %nwg.y\nmov r12, %nwg.z
+        mov r13, %lane\nmov r14, %sgsize\nmov r15, %sgid\nmov r16, %cuid\nmov r17, %clock
         // linear block and thread index -> output slot of 20 words
-        mad.lo.u32 r20, r9, r11, r8\nmad.lo.u32 r20, r20, r10, r7
-        mad.lo.u32 r21, r3, r5, r2\nmad.lo.u32 r21, r21, r4, r1
-        mul.lo.u32 r22, r4, r5\nmul.lo.u32 r22, r22, r6\nmad.lo.u32 r20, r20, r22, r21
-        mul.lo.u32 r20, r20, 80\nadd r20, r20, r0
+        mad.u32 r20, r9, r11, r8\nmad.u32 r20, r20, r10, r7
+        mad.u32 r21, r3, r5, r2\nmad.u32 r21, r21, r4, r1
+        mul.u32 r22, r4, r5\nmul.u32 r22, r22, r6\nmad.u32 r20, r20, r22, r21
+        mul.u32 r20, r20, 80\nadd r20, r20, r0
         st.global.u32 [r20], r1\nst.global.u32 [r20+4], r2\nst.global.u32 [r20+8], r3
         st.global.u32 [r20+12], r4\nst.global.u32 [r20+16], r5\nst.global.u32 [r20+20], r6
         st.global.u32 [r20+24], r7\nst.global.u32 [r20+28], r8\nst.global.u32 [r20+32], r9
@@ -1618,27 +1617,27 @@ fn shuffles_and_votes_with_inactive_lanes() {
     // `if`, only even lanes are active. Shuffles from an inactive or
     // out-of-range lane return the caller's own value; idx wraps modulo the
     // warp size; votes only see active lanes.
-    let src = "ld.param r0, [0]
-        mov r1, %laneid
-        mul.lo.u32 r2, r1, 10            // value = 10 * lane
+    let src = "ld.arg r0, [0]
+        mov r1, %lane
+        mul.u32 r2, r1, 10               // value = 10 * lane
         shl r3, r1, 5\nadd r3, r3, r0     // 8 words per lane
-        and r4, r1, 1\nsetp.eq.u32 p0, r4, 0
+        and r4, r1, 1\ncmp.eq.u32 p0, r4, 0
         @!p0 bra SKIP
-        shfl.idx.b32 r5, r2, 35          // lane 3 (inactive: odd) -> own
-        shfl.idx.b32 r6, r2, 34          // lane 2 (active)
-        shfl.down.b32 r7, r2, 2          // lane+2 (active unless out of range)
-        shfl.up.b32 r8, r2, 1            // lane-1: odd, inactive -> own
-        shfl.bfly.b32 r9, r2, 2          // lane^2 (active)
-        setp.lt.u32 p1, r1, 8
-        vote.ballot.b32 r10, p1
-        vote.all.pred p2, p0\nselp.u32 r11, 1, 0, p2
-        vote.any.pred p3, !p0\nselp.u32 r12, 1, 0, p3
+        sgshuffle.idx.b32 r5, r2, 35     // lane 3 (inactive: odd) -> own
+        sgshuffle.idx.b32 r6, r2, 34     // lane 2 (active)
+        sgshuffle.down.b32 r7, r2, 2     // lane+2 (active unless out of range)
+        sgshuffle.up.b32 r8, r2, 1       // lane-1: odd, inactive -> own
+        sgshuffle.xor.b32 r9, r2, 2      // lane^2 (active)
+        cmp.lt.u32 p1, r1, 8
+        sgvote.ballot.b32 r10, p1
+        sgvote.all p2, p0\nsel.u32 r11, 1, 0, p2
+        sgvote.any p3, !p0\nsel.u32 r12, 1, 0, p3
         st.global.u32 [r3], r5\nst.global.u32 [r3+4], r6\nst.global.u32 [r3+8], r7
         st.global.u32 [r3+12], r8\nst.global.u32 [r3+16], r9\nst.global.u32 [r3+20], r10
         st.global.u32 [r3+24], r11\nst.global.u32 [r3+28], r12
         SKIP:
-        vote.ballot.b32 r13, p0          // full warp again: 10 even lanes of 20
-        shfl.down.b32 r14, r2, 1         // lane 19 reads lane 20, which does not exist
+        sgvote.ballot.b32 r13, p0        // full warp again: 10 even lanes of 20
+        sgshuffle.down.b32 r14, r2, 1    // lane 19 reads lane 20, which does not exist
         @!p0 st.global.u32 [r3], r13\n@!p0 st.global.u32 [r3+4], r14";
     let mut g = gpu("edu-small");
     let d = g.alloc(32 * 20);
@@ -1665,13 +1664,13 @@ fn narrow_loads_and_stores_extend_and_preserve_neighbours() {
             ("", "mov r1, r0", "")
         } else {
             (
-                ".shared 16\nld.global.u32 r9, [r0]\nst.shared.u32 [0], r9\nld.global.u32 r9, [r0+4]\nst.shared.u32 [4], r9\n",
+                ".local 16\nld.global.u32 r9, [r0]\nst.local.u32 [0], r9\nld.global.u32 r9, [r0+4]\nst.local.u32 [4], r9\n",
                 "mov r1, 0",
-                "ld.shared.u32 r9, [0]\nst.global.u32 [r0], r9\nld.shared.u32 r9, [4]\nst.global.u32 [r0+4], r9\n",
+                "ld.local.u32 r9, [0]\nst.global.u32 [r0], r9\nld.local.u32 r9, [4]\nst.global.u32 [r0+4], r9\n",
             )
         };
         let src = format!(
-            "ld.param r0, [0]\n{setup}{base}
+            "ld.arg r0, [0]\n{setup}{base}
              ld.{space}.u8 r2, [r1+1]\nld.{space}.s8 r3, [r1+1]\nld.{space}.u16 r4, [r1+2]\nld.{space}.s16 r5, [r1+2]
              ld.{space}.s8 r6, [r1+0]\nld.{space}.u32 r7, [r1+4]
              st.{space}.u8 [r1+5], 0x1ab\nst.{space}.s16 [r1+6], -2
@@ -1686,16 +1685,16 @@ fn narrow_loads_and_stores_extend_and_preserve_neighbours() {
         assert_eq!(o[1], 0xfffe_ab11, "{space}: narrow stores must keep the other bytes");
         assert_eq!(o[2..], [0x80, 0xffff_ff80, 0xfffe, 0xffff_fffe, 0x7f, 0x4433_2211], "{space}");
     }
-    // Shared memory is bounded by `.shared`; a negative offset wraps around
+    // Shared memory is bounded by `.local`; a negative offset wraps around
     // the 32-bit address space and is out of bounds too.
     let mut g = gpu("edu-small");
     for (ld, ok) in [
-        ("ld.shared.u32 r1, [12]", true),
-        ("ld.shared.u32 r1, [16]", false),
-        ("ld.shared.u8 r1, [15]", true),
-        ("mov r2, 0\nld.shared.u8 r1, [r2-1]", false),
+        ("ld.local.u32 r1, [12]", true),
+        ("ld.local.u32 r1, [16]", false),
+        ("ld.local.u8 r1, [15]", true),
+        ("mov r2, 0\nld.local.u8 r1, [r2-1]", false),
     ] {
-        let k = Gpu::assemble(&format!(".shared 16\n{ld}")).unwrap();
+        let k = Gpu::assemble(&format!(".local 16\n{ld}")).unwrap();
         let r = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]);
         assert_eq!(r.is_ok(), ok, "{ld}: {r:?}");
         if !ok {
@@ -1709,8 +1708,8 @@ fn global_atomics_under_contention_across_sms() {
     // Every thread of 64 blocks takes a ticket from one counter and adds to
     // a second; the tickets are a permutation, and the result does not
     // depend on the number of host threads simulating the SMs.
-    let src = "ld.param r0, [0]\nld.param r1, [1]
-        mov r2, %tid.x\nmad.lo.u32 r2, %ctaid.x, %ntid.x, r2
+    let src = "ld.arg r0, [0]\nld.arg r1, [1]
+        mov r2, %lid.x\nmad.u32 r2, %wgid.x, %wgsize.x, r2
         atom.global.add.u32 r3, [r0], 1
         atom.global.add.u32 r4, [r0+4], r2
         atom.global.max.s32 r5, [r0+8], r2
@@ -1744,7 +1743,7 @@ fn overrunning_a_buffer_is_reported_even_when_the_next_one_follows() {
     let a = g.alloc(4 * 64);
     let b = g.alloc(4 * 64);
     assert!(b >= a + 4 * 64 + 4, "allocations are separated");
-    let k = Gpu::assemble("ld.param r0, [0]\nmov r1, %tid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
+    let k = Gpu::assemble("ld.arg r0, [0]\nmov r1, %lid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
         .unwrap();
     g.launch(&k, [1, 1, 1], [64, 1, 1], &[a as u32]).unwrap();
     let e = g.launch(&k, [1, 1, 1], [65, 1, 1], &[a as u32]).unwrap_err().to_string();
@@ -1789,7 +1788,7 @@ fn allocations_are_zeroed_without_a_buffer_of_their_size() {
 #[test]
 fn occupancy_rejects_invalid_blocks() {
     let g = gpu("edu-small");
-    let k = Gpu::assemble("mov r1, %tid.x\n").unwrap();
+    let k = Gpu::assemble("mov r1, %lid.x\n").unwrap();
     for block in [[0, 1, 1], [65536, 65536, 1], [4097, 1, 1], [1 << 31, 2, 2]] {
         assert!(g.occupancy(&k, block).is_err(), "{block:?}");
     }
@@ -1800,9 +1799,9 @@ fn occupancy_rejects_invalid_blocks() {
 fn atomics_without_active_lanes_are_not_counted() {
     // Lanes >= 40 are guarded off: the second warp of 64 has no active lane
     // for both atomics, the first one executes them.
-    let src = ".shared 4\nld.param r0, [0]\nmov r1, %tid.x\nsetp.lt.u32 p0, r1, 32
-        @p0 atom.global.add.u32 r2, [r0], 1\n@p0 atom.shared.add.u32 r3, [0], 1
-        @p0 ld.global.u32 r4, [r0]\n@p0 ld.shared.u32 r4, [0]";
+    let src = ".local 4\nld.arg r0, [0]\nmov r1, %lid.x\ncmp.lt.u32 p0, r1, 32
+        @p0 atom.global.add.u32 r2, [r0], 1\n@p0 atom.local.add.u32 r3, [0], 1
+        @p0 ld.global.u32 r4, [r0]\n@p0 ld.local.u32 r4, [0]";
     let k = Gpu::assemble(src).unwrap();
     for model in [ExecModel::Simt, ExecModel::Its] {
         let mut cfg = preset("edu-small").unwrap();
@@ -1853,10 +1852,10 @@ fn streaming_kernels_keep_dram_bookkeeping_bounded() {
 fn long_launches_keep_a_bounded_timeline() {
     use super::sm::MAX_TIMELINE_SAMPLES;
     let src = "
-        ld.param r0, [0]
+        ld.arg r0, [0]
         mov r2, 0
     LOOP:
-        setp.ge.u32 p0, r2, r0
+        cmp.ge.u32 p0, r2, r0
         @p0 bra END
         add r2, r2, 1
         bra LOOP

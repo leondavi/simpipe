@@ -3,8 +3,10 @@
 //! Game and MachSuite programs (`examples/third_party`). For each one, the
 //! small input passes the program's own self-check on both ISAs and prints
 //! the same checksum line on both (the line a native build prints too), and
-//! on RISC-V `sim.roi_only` times only the kernel between its
-//! region-of-interest markers while the program still runs to its end.
+//! on both ISAs `sim.roi_only` times only the kernel between its
+//! region-of-interest markers while the program still runs to its end. Every
+//! other bundled program with markers (Embench, Dhrystone) runs with
+//! `sim.roi_only` on both ISAs too.
 
 use simpipe_core::config::preset;
 use simpipe_core::sim::{Program, Simulation};
@@ -27,22 +29,23 @@ fn run(isa: &str, name: &str, args: &[&str], set: &[(&str, &str)]) -> (SimStats,
     (st, sim.output())
 }
 
-/// The full run on both ISAs and the region-of-interest run on RISC-V all
-/// exit with 0 and print exactly `line`; the region is a proper part of the
-/// program. Returns (full RISC-V run, RISC-V region of interest).
+/// The full runs and the region-of-interest runs on both ISAs all exit with
+/// 0 and print exactly `line`; the region is a proper part of the program.
+/// Returns (full RISC-V run, RISC-V region of interest).
 fn check(name: &str, line: &str) -> (SimStats, SimStats) {
     let want = format!("{line}\n");
-    let (rv, out) = run("riscv", name, &[], &[]);
-    assert_eq!(out, want, "riscv/{name} output");
-    assert_eq!(rv.exit_code, Some(0), "riscv/{name} failed its self-check");
-    let (x86, out) = run("x86", name, &[], &[]);
-    assert_eq!(out, want, "x86/{name} output");
-    assert_eq!(x86.exit_code, Some(0), "x86/{name} failed its self-check");
-    let (roi, out) = run("riscv", name, &[], &[("sim.roi_only", "true")]);
-    assert_eq!(out, want, "riscv/{name} output with sim.roi_only");
-    assert_eq!(roi.exit_code, Some(0), "riscv/{name} with sim.roi_only");
-    assert!(roi.insts > 0 && roi.insts < rv.insts, "riscv/{name}: {} timed of {}", roi.insts, rv.insts);
-    (rv, roi)
+    let mut rv_runs = None;
+    for isa in ["riscv", "x86"] {
+        let (full, out) = run(isa, name, &[], &[]);
+        assert_eq!(out, want, "{isa}/{name} output");
+        assert_eq!(full.exit_code, Some(0), "{isa}/{name} failed its self-check");
+        let (roi, out) = run(isa, name, &[], &[("sim.roi_only", "true")]);
+        assert_eq!(out, want, "{isa}/{name} output with sim.roi_only");
+        assert_eq!(roi.exit_code, Some(0), "{isa}/{name} with sim.roi_only");
+        assert!(roi.insts > 0 && roi.insts < full.insts, "{isa}/{name}: {} timed of {}", roi.insts, full.insts);
+        rv_runs.get_or_insert((full, roi));
+    }
+    rv_runs.unwrap()
 }
 
 #[test]
@@ -189,4 +192,61 @@ fn mach_radix() {
 #[test]
 fn mach_knn() {
     check("mach-knn", "mach-knn small atoms=2744 neighbours=16 checksum=3b10b41a6237d647");
+}
+
+// Every bundled program with region-of-interest markers.
+
+const EMBENCH: [&str; 17] = [
+    "aha-mont64",
+    "crc32",
+    "edn",
+    "huffbench",
+    "matmult-int",
+    "md5sum",
+    "nettle-aes",
+    "nettle-sha256",
+    "nsichneu",
+    "picojpeg",
+    "qrduino",
+    "sglib-combined",
+    "slre",
+    "statemate",
+    "tarfind",
+    "ud",
+    "wikisort",
+];
+
+/// The Embench programs and Dhrystone carry markers on both ISAs: with
+/// `sim.roi_only` each one reaches its region (a run that never does stops
+/// with an error) and passes its self-check. The `mem-*`, `loop-*`, `bg-*` and
+/// `mach-*` programs are checked the same way above, and every bundled
+/// executable is in one of these groups or among the programs without
+/// markers (CoreMark) or that run only multithreaded (`mt-*`, `par-*`,
+/// `hetero_demo`), so a new one must be placed here.
+#[test]
+fn every_marked_program_runs_roi_only_on_both_isas() {
+    let checked_above = |n: &str| ["mem-", "loop-", "bg-", "mach-"].iter().any(|p| n.starts_with(p));
+    let unmarked = |n: &str| n == "coremark" || n == "hetero_demo" || n.starts_with("mt-") || n.starts_with("par-");
+    let marked: Vec<String> =
+        EMBENCH.iter().map(|b| format!("embench-{b}")).chain(std::iter::once("dhrystone".into())).collect();
+    for isa in ["riscv", "x86"] {
+        let mut names: Vec<String> = std::fs::read_dir(format!("{BIN}/{isa}"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        for name in &names {
+            assert!(
+                marked.contains(name) || checked_above(name) || unmarked(name),
+                "{isa}/{name}: say whether it has region-of-interest markers"
+            );
+        }
+        for name in &marked {
+            assert!(names.contains(name), "{isa}/{name} is missing");
+            let (roi, out) = run(isa, name, &[], &[("sim.roi_only", "true")]);
+            assert_eq!(roi.exit_code, Some(0), "{isa}/{name} with sim.roi_only: {out}");
+            assert_eq!(roi.stop_reason, "program exited", "{isa}/{name}");
+            assert!(roi.insts > 0, "{isa}/{name}: nothing timed");
+        }
+    }
 }

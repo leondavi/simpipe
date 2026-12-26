@@ -55,12 +55,13 @@ stats = dev.launch(k, grid=16, block=256, args=[4096, 2.0, x, y])
 ```
 
 Kernel arguments are passed in order. Buffers map to `__global T*`
-parameters, and Python ints and floats map to scalar parameters;
-`k.bind([x, y], [4096, 2.0])` builds the same list from buffers and scalars
-given apart. `simpipe gpu` and the app bind `--buffer` and `--scalar` values
-by kind in the same way (the buffers to the pointer parameters, the scalars
-to the others), so every kernel here takes its buffers first on the command
-line, `saxpy.cl` included:
+parameters, and Python ints and floats map to scalar parameters. If you'd
+rather give the buffers and scalars separately, `k.bind([x, y], [4096, 2.0])`
+builds the same list. `simpipe gpu` and the app bind `--buffer` and
+`--scalar` values by kind in the same way: the buffers go to the pointer
+parameters and the scalars to the others, whatever order the kernel declares
+them in. So `saxpy.cl` (`int n, float a, x, y`) runs with its buffers given
+first, like `saxpy.simt`:
 
 ```bash
 simpipe gpu examples/gpu/opencl/saxpy.cl --grid 4 --block 256 \
@@ -124,7 +125,7 @@ OpenCL SDK), adapted to this subset, with launch plans and result checks.
 | Control flow | `if`/`else`, `for`/`while`/`do`, `break`, `continue`, early `return`, `switch` |
 | Memory | `__global` buffers (kernel arguments), `__local` arrays declared in the kernel, pointer arithmetic |
 | Work-groups | `work_group_reduce_*`, `work_group_scan_inclusive_*` and `work_group_scan_exclusive_*` (`add`, `min`, `max`), `work_group_broadcast` (1 to 3 ids), `work_group_any`, `work_group_all` on `int`, `uint` and `float`, for any WG size and shape (each one becomes a single `wgreduce`, `wgscan` or `wgbcast`) |
-| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `work_group_barrier(flags[, scope])`, `mem_fence`, `read_mem_fence`, `write_mem_fence`, `atomic_work_item_fence`; each keeps its memory scope (`barrier(CLK_GLOBAL_MEM_FENCE)` becomes `bar.sync.wg`, a device-scope `work_group_barrier` `bar.sync.dev`) |
+| Synchronization | `barrier(CLK_LOCAL_MEM_FENCE \| CLK_GLOBAL_MEM_FENCE)`, `work_group_barrier(flags[, scope])`, `mem_fence`, `read_mem_fence`, `write_mem_fence`, `atomic_work_item_fence`; each keeps its memory scope (`barrier(CLK_GLOBAL_MEM_FENCE)` becomes `barrier.wait.wg`, a device-scope `work_group_barrier` `barrier.wait.dev`) |
 | Atomics | `atomic_add`, `sub`, `inc`, `dec`, `min`, `max`, `xchg`, `cmpxchg`, `and`, `or`, `xor` on `int`/`uint` (global and local); SPIR-V atomics from other compilers keep their ordering and scope |
 
 ## Not supported (rejected with a clear message)
@@ -152,7 +153,7 @@ Approximations to keep in mind:
   operand and signed 64-bit loop counters are assumed to stay within 32
   bits, as `int` arithmetic does (so `(long)x - (long)y` of two `int` values
   is computed in 32 bits). See the guide's "64-bit integers" section.
-- Transcendental functions use the GPU's SFU operations (`ex2`, `lg2`,
+- Transcendental functions use the GPU's SFU operations (`exp2`, `log2`,
   `sin`, `cos`). `exp`, `exp10`, `pow`, `pown` and `powr` add argument
   reduction and extra-precision steps around them to stay within OpenCL
   1.2's accuracy (3 ulp for `exp` and `exp10`, 16 for the `pow` functions);

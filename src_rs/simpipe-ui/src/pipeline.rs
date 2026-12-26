@@ -1211,7 +1211,7 @@ fn step_readout_width(ui: &egui::Ui, c: Option<&StepChange>) -> f32 {
 /// toolbar keeps still.
 fn step_readout(ui: &mut egui::Ui, c: &StepChange, width: f32) {
     let age = c.at.elapsed().as_secs_f32();
-    let fresh = ui.ctx().animate_bool_with_time(ui.scope_id().with("step_fresh"), age < 0.6, 0.4);
+    let fresh = ui.ctx().animate_bool_with_time(ui.scope_id().with("step_fresh"), age < 0.6, theme::motion(0.4));
     if age < 0.7 {
         ui.ctx().request_repaint();
     }

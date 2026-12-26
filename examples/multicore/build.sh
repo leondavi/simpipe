@@ -5,14 +5,15 @@
 # suite). The OpenMP example and the glibc builds come from build_openmp.sh
 # (Docker).
 #
-#   ./build.sh                     uses `zig cc` (pip install ziglang)
+#   ./build.sh                     uses `zig cc`; zig 0.17.1, see ../requirements-build.txt
 #   CC="python -m ziglang cc" ./build.sh
 #
 # Run one on four cores as a single multithreaded process:
 #   simpipe run mt-psum -s cores=4 -s sim.multithreaded=true
 set -eu
 cd "$(dirname "$0")"
-CC="${CC:-zig cc}"
+# shellcheck source=../toolchain.sh
+. ../toolchain.sh
 OUT=../bin
 for isa in riscv x86; do
     case $isa in

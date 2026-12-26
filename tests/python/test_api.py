@@ -1,6 +1,8 @@
 """Tests of the simpipe Python API (requires the extension: `maturin develop`)."""
 
 import json
+import os
+import warnings
 from pathlib import Path
 
 import pytest
@@ -95,6 +97,22 @@ def test_functional_matches_timing():
     st = sp.run(LOOP, "inorder-dual")
     assert (code, out) == (7, "ok\n")
     assert st.insts == n
+
+
+def test_warm_up_past_the_program_exit_warns():
+    # The loop runs about 8000 instructions: a longer warm-up leaves nothing
+    # to time, which is a RuntimeWarning and an entry in meta.warnings.
+    with pytest.warns(RuntimeWarning, match="exited during the warm-up"):
+        st = sp.run(LOOP, "ooo-small", sim__warmup_insts=1_000_000)
+    assert st.insts == 0 and st.exit_code == 7
+    assert "sim.warmup_insts = 1000000" in st.meta.warnings[0]
+    with pytest.warns(RuntimeWarning, match="exited during the fast-forward"):
+        sp.run(LOOP, "ooo-small", sim__fast_forward_insts=1_000_000)
+    # A shorter warm-up warns of nothing.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        st = sp.run(LOOP, "ooo-small", sim__warmup_insts=1_000)
+    assert st.insts > 0 and "warnings" not in st.meta
 
 
 def test_step_and_inspection():
@@ -276,7 +294,7 @@ def test_gpu_barrier_timing():
     assert b20["release_latency_cycles"] == 80
     assert stats[20]["cycles"] == stats[0]["cycles"] + 80
     assert sum(b0["slots_by_sg"]) == stats[0]["stalls"]["barrier"]
-    assert "bar.sync" in stats[0].barrier_table()
+    assert "barrier.wait" in stats[0].barrier_table()
     # The SGs waiting at a barrier, during a stepped launch.
     dev = gpu.Device("edu-small", num_sms=1, barrier__release_latency=30)
     out = dev.zeros(256, "u32")
@@ -320,7 +338,7 @@ def test_gpu_out_of_memory_and_buffer_overrun():
         dev.alloc(2**31)
     a = dev.array([1.0] * 64)  # 256 bytes, the allocation alignment
     b = dev.array([2.0] * 64)
-    k = gpu.Kernel("ld.param r0, [0]\nmov r1, %tid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
+    k = gpu.Kernel("ld.arg r0, [0]\nmov r1, %lid.x\nshl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r1\n")
     dev.launch(k, grid=1, block=64, args=[a])
     # One element past the end of `a` is reported, not written into `b`.
     with pytest.raises(RuntimeError, match="out-of-bounds global access"):
@@ -339,7 +357,7 @@ def test_gpu_buffers_and_launch_arguments():
     with pytest.raises(ValueError):
         mixed.read(4)  # past the end of the buffer
     assert mixed.read(2, numpy=False) == [1.0, 2.5]
-    k = gpu.Kernel("ld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nst.global.u32 [r0], r1\nst.global.u32 [r0+4], r2\n")
+    k = gpu.Kernel("ld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nst.global.u32 [r0], r1\nst.global.u32 [r0+4], r2\n")
     out = dev.zeros(2, "u32")
     dev.launch(k, grid=1, block=1, args=[out, -1, True])
     assert out.read(numpy=False) == [0xFFFFFFFF, 1]
@@ -388,7 +406,7 @@ def test_gpu_parameters_bind_by_kind():
     k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "opencl" / "vector_add.spv"))
     assert k.param_kinds == ["buffer", "buffer", "buffer", "scalar"]
     sf = gpu.Kernel(
-        ".kernel sf\n.params scalar, buffer\nld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r1], r0\n"
+        ".kernel sf\n.params scalar, buffer\nld.arg r0, [0]\nld.arg r1, [1]\nst.global.u32 [r1], r0\n"
     )
     assert sf.param_kinds == ["scalar", "buffer"]
     dev = gpu.Device("edu-tiny")
@@ -406,12 +424,16 @@ def test_gpu_parameters_bind_by_kind():
     with pytest.raises(ValueError, match="takes 2 argument"):
         dev.launch(sf, grid=1, block=1, args=[42])
     # Without declared kinds: buffers first, any arguments.
-    plain = gpu.Kernel("ld.param r0, [0]\nld.param r1, [1]\nst.global.u32 [r0], r1\n")
+    plain = gpu.Kernel("ld.arg r0, [0]\nld.arg r1, [1]\nst.global.u32 [r0], r1\n")
     assert plain.param_kinds == [] and plain.bind([out], [7]) == [out, 7]
 
 
-@pytest.mark.skipif(not gpu.opencl_available(), reason="no SPIR-V capable clang (pip install ziglang)")
 def test_gpu_kernel_from_opencl():
+    if not gpu.opencl_available():
+        # CI sets SIMPIPE_REQUIRE_CLANG=1: a missing compiler fails the test.
+        if os.environ.get("SIMPIPE_REQUIRE_CLANG", "0") not in ("", "0"):
+            pytest.fail("SIMPIPE_REQUIRE_CLANG is set but no SPIR-V capable clang was found (SIMPIPE_CLANG)")
+        pytest.skip("no SPIR-V capable clang (pip install ziglang, or set SIMPIPE_CLANG)")
     src = """
     __kernel void scale(__global float *x, float s, int n) {
         int i = get_global_id(0);
@@ -811,6 +833,49 @@ def test_gpu_plan_file_and_sliced_l2():
     assert len(res.kernels) == 2
     assert res.downloads[0][:3] == [1.0, 2.0, 3.0]
     assert len(res.kernels[0]["l2_slices"]) == 4
+
+
+def test_gpu_bundled_kernels_and_plans_resolve_by_name(tmp_path, monkeypatch):
+    """Kernels and launch plans resolve from the bundled examples by short
+    name, from any folder, as ``simpipe gpu`` does."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SIMPIPE_EXAMPLES", str(ROOT))
+    k = gpu.Kernel.from_file("gpu/vector_add.simt")
+    assert k.name == "vector_add"
+    dev = gpu.Device("edu-small")
+    res = dev.run_plan_file("gpu/plans/tp-md.toml")
+    assert res.cycles > 0 and len(res.kernels) == 1
+    res = dev.run_plan_file("overlap.toml")
+    assert len(res.kernels) == 2
+
+
+def test_simulator_on_a_file_does_not_search_for_the_examples(monkeypatch):
+    """An existing program file is opened as given: no search for the bundled
+    examples per Simulator (it took about 50 ms on macOS, where /home is an
+    automount). The bound is generous; a search per call would exceed it."""
+    import time
+
+    monkeypatch.delenv("SIMPIPE_EXAMPLES", raising=False)
+    prog = str(ROOT / "examples" / "riscv" / "hello.s")
+    sp.Simulator(prog, "ooo-medium")
+    n = 20
+    t0 = time.perf_counter()
+    for _ in range(n):
+        sp.Simulator(prog, "ooo-medium")
+    each = (time.perf_counter() - t0) / n
+    assert each < 0.02, f"{each * 1000:.1f} ms per Simulator(path)"
+
+
+def test_gpu_kernels_of_plans_hint_at_their_plan():
+    """A kernel whose inputs only its plan holds names the plan when its
+    arguments do not match."""
+    k = gpu.Kernel.from_file(str(ROOT / "examples" / "gpu" / "thirdparty" / "parboil" / "spmv.simt"))
+    dev = gpu.Device("edu-small")
+    x = dev.zeros(512, "f32")
+    with pytest.raises(ValueError, match=r"gpu/plans/tp-spmv\.toml"):
+        dev.launch(k, grid=8, block=64, args=[x, 512])
+    with pytest.raises(ValueError, match=r"simpipe gpu --plan"):
+        k.bind([x], [512, 1])
 
 
 def test_energy_estimates_in_cpu_and_gpu_stats():

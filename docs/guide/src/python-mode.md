@@ -2,10 +2,14 @@
 title: Python mode
 badge: new
 description: Turn on Python mode to run architectures with Python hardware components from the simpipe command line and desktop app - from the app's Settings, with simpipe python enable, or with the install scripts' --with-python flag - what it installs and where, the trust rule for architecture files, delegated runs, updating, removing, and troubleshooting.
-lede: The simpipe command and the desktop app are self-contained programs with no Python inside. To run architectures whose hardware components are written in Python, they use a private Python environment that simpipe sets up for you, once, when you ask. That is Python mode. It is off by default, it changes nothing for anyone who doesn't turn it on, and it can be removed again in one step.
+lede: The simpipe command and the desktop app are self-contained programs with no Python inside. To run architectures whose hardware components are written in Python, they use a private Python environment that simpipe sets up for you, once, when you ask. That's Python mode. It's off by default, it changes nothing if you never turn it on, and you can remove it again in one step.
 ---
 
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-mode-dark.svg"><img src="../assets/figures/py-mode-dark.svg" loading="lazy" alt="Python mode off and on: off by default with no Python installed and Python-component architectures refused; turning it on asks, gets consent, installs a private environment with simpipe components, NumPy and optionally PyTorch, and verifies it; on, only trusted architectures run Python components and simulation is slower; turning it off disables components and can remove the environment"></a><a class="only-light" href="../assets/figures/py-mode-light.svg"><img src="../assets/figures/py-mode-light.svg" loading="lazy" alt="Python mode off and on: off by default with no Python installed and Python-component architectures refused; turning it on asks, gets consent, installs a private environment with simpipe components, NumPy and optionally PyTorch, and verifies it; on, only trusted architectures run Python components and simulation is slower; turning it off disables components and can remove the environment"></a><figcaption>Python mode off and on. Nothing is installed until you turn it on, and turning it off removes the environment cleanly.</figcaption></figure>
+
 ## Who needs it
+
+Whether you need Python mode depends on how you use simpipe:
 
 | You use simpipe from | To run Python components |
 |---|---|
@@ -16,12 +20,12 @@ lede: The simpipe command and the desktop app are self-contained programs with n
 Architectures built only from simpipe's Rust models, including the built-in custom units (`builtin:mac_array`, `builtin:tile_mma`, ...), never need Python mode.
 
 :::warning Slower simulation
-Components written in Python run inside the simulation. Expect runs 1.2 times to several times slower, depending on how often programs call them (the [cost table](python-components.html#when-to-use-them) has numbers). Only run architectures you trust: a component runs Python code.
+Components written in Python run inside the simulation, so expect runs to be anywhere from 1.2 times to several times slower, depending on how often programs call them. The [cost table](python-components.html#when-to-use-them) has the numbers. And only run architectures you trust: a component runs Python code.
 :::
 
 ## Turning it on
 
-**In the desktop app.** Open Settings and tick *Python components (development mode)*. A sheet explains the performance cost and shows what will be installed: the Python interpreter simpipe found and its version, the folder, the source and the estimated size. Tick *Also install PyTorch* if your components need it, then *Install*. The sheet shows the steps as they run (find Python, create the environment, install, verify) and the versions when it is done. If anything fails, nothing is left behind. Turning the box off disables components at once and offers to remove the environment. See the [GUI tour](gui.html#python-components).
+**In the desktop app.** Open **Settings &gt; Python components** (the gear in the top bar, or <kbd>Ctrl/Cmd</kbd>+<kbd>,</kbd>) and turn the switch on. A sheet shows what will be set up: the Python interpreter simpipe found and its version, the private environment's folder, and simpipe's components with NumPy and their size, with a box to add PyTorch and a reminder of the performance cost. *Install* then shows each step as it runs (find Python, create the environment, install, PyTorch if chosen, verify) with a progress bar and pip's output under *Show details*; *Cancel* stops it at any time and leaves nothing behind. When it is done, the sheet lists what is ready and offers *Try an example*; if it fails, it names the likely cause (no suitable Python, no network, a proxy, a full disk) with what to do, *Retry* and *Copy details*. Turning the switch off asks first and can remove the environment. See the [GUI tour](gui.html#python-components).
 
 **From the command line.**
 
@@ -31,7 +35,7 @@ simpipe python enable --torch    # also PyTorch (CPU build)
 simpipe python status            # on or off, versions, location, size
 ```
 
-**With the one-line installers**, add the flag (it is the consent, so nothing is asked):
+**With the one-line installers**, add the flag. Passing it counts as your consent, so the script doesn't ask:
 
 ```shell
 curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh -s -- --with-python
@@ -43,19 +47,21 @@ $env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases
 & ([scriptblock]::Create((irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1))) -WithPython
 ```
 
-Add `--torch` (`SIMPIPE_WITH_TORCH=1`, `-Torch`) for PyTorch. The script installs simpipe as usual and then runs `simpipe python enable --yes`. If that step fails (no suitable Python on the machine, no network), simpipe is still installed and works; the script says why and you can run `simpipe python enable` later.
+Add `--torch` (`SIMPIPE_WITH_TORCH=1`, `-Torch`) to include PyTorch. The script installs simpipe as usual and then runs `simpipe python enable --yes`. If that step fails, for example because there's no suitable Python on the machine or no network, simpipe is still installed and works. The script tells you why, and you can run `simpipe python enable` later.
 
 ## What it installs, and where
 
-`enable` finds a Python 3.9 or newer on your machine, creates a virtual environment that belongs to simpipe alone, and installs into it the simpipe Python package of exactly your simpipe version with NumPy (and PyTorch when asked):
+`enable` finds Python 3.9 or newer on your machine and creates a virtual environment (an isolated Python installation) that belongs to simpipe alone. Into it, it installs the simpipe Python package of exactly your simpipe version, with NumPy, and PyTorch if you asked for it:
 
 ```text
 <python> -m pip install --only-binary=:all: \
-    --find-links https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.7 \
-    "simpipe[components]==0.1.7"
+    --find-links https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8 \
+    "simpipe[components]==0.1.8"
 ```
 
-Wheels come from the GitHub release of your version; NumPy and PyTorch come from PyPI (PyTorch from its CPU index on Linux). pip uses your usual pip configuration, so proxies and mirrors work. Nothing is ever built from source.
+The simpipe wheels (prebuilt packages) come from the GitHub release of your version. NumPy and PyTorch come from PyPI, with PyTorch from its CPU index on Linux. pip uses your usual pip configuration, so proxies and mirrors work, and nothing is ever built from source.
+
+Here is roughly how much disk space to expect, and where everything goes:
 
 | | Size |
 |---|---|
@@ -68,11 +74,11 @@ Wheels come from the GitHub release of your version; NumPy and PyTorch come from
 | Linux | `~/.local/share/simpipe/python` (or under `$XDG_DATA_HOME`) | `~/.local/share/simpipe` |
 | Windows | `%LOCALAPPDATA%\simpipe-python` | `%APPDATA%\simpipe` |
 
-`SIMPIPE_HOME` moves both (and, in the app, saved programs; keep it out of a git checkout, and use `SIMPIPE_EXAMPLES` to point simpipe at a checkout's examples). `simpipe python status --json` prints the paths, for scripts. Each simpipe version gets its own environment (`env-0.1.7`), and older ones are deleted once a new one works.
+Set `SIMPIPE_HOME` to move both, along with the app's saved programs. Keep it out of a git checkout; to point simpipe at a checkout's examples, use `SIMPIPE_EXAMPLES` instead. For scripts, `simpipe python status --json` prints the paths. Each simpipe version gets its own environment (`env-0.1.7`), and older ones are deleted once a new one works.
 
 ### Which Python
 
-simpipe needs a 64-bit Python 3.9 or newer with `venv` and `ensurepip`, and not a free-threaded build. If you name one, with `--python PATH`, the `SIMPIPE_PYTHON` environment variable, or *Choose interpreter* in the app, simpipe uses exactly that one. Otherwise it tries, in order:
+simpipe needs a 64-bit Python 3.9 or newer with the `venv` and `ensurepip` modules, and it can't be a free-threaded build. If you name one, with `--python PATH`, the `SIMPIPE_PYTHON` environment variable, or *Choose interpreter* in the app, simpipe uses exactly that one. Otherwise it tries these, in order:
 
 | System | Candidates |
 |---|---|
@@ -80,7 +86,7 @@ simpipe needs a 64-bit Python 3.9 or newer with `venv` and `ensurepip`, and not 
 | Windows | the `py -3` launcher, then `python.exe` and `python3.exe` on `PATH`, skipping the Microsoft Store aliases |
 | Linux | `python3` on `PATH`, then `/usr/bin/python3` |
 
-When none works, the message lists every candidate and why it was rejected, with what to install: the python.org installer or `brew install python` on macOS, `sudo apt install python3-venv` when `ensurepip` is missing on Debian and Ubuntu, `winget install Python.Python.3.12` on Windows. Microsoft Store Python is not supported; install from python.org.
+If none of them works, the message lists every candidate, why it was rejected, and what to install: the python.org installer or `brew install python` on macOS, `sudo apt install python3-venv` when `ensurepip` is missing on Debian and Ubuntu, and `winget install Python.Python.3.12` on Windows. Microsoft Store Python isn't supported; install from python.org instead.
 
 ## Running architectures with Python components
 
@@ -91,15 +97,23 @@ simpipe run examples/accel/matmul_cx.s -c mac-soc-py
 simpipe gpu kernel.simt -c tile-mma-gpu-py --grid 4 --block 32 ...
 ```
 
-The command hands the run to the Python environment (`python -m simpipe delegate`), streams its progress and the program's output back, and prints the usual report, JSON and CSV, with one extra section of component measurements. The child process's own output goes to stderr, prefixed `python:`. Ctrl-C stops it cleanly.
+<figure class="shot"><a class="only-dark" href="../assets/figures/py-overview-dark.svg"><img src="../assets/figures/py-overview-dark.svg" loading="lazy" alt="How Python fits into the simulator: in the Rust engine, CPU cores and GPU compute units reach custom-unit slots with cx and xop instructions; a slot holds a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views, results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app use a delegate process in Python mode's environment"></a><a class="only-light" href="../assets/figures/py-overview-light.svg"><img src="../assets/figures/py-overview-light.svg" loading="lazy" alt="How Python fits into the simulator: in the Rust engine, CPU cores and GPU compute units reach custom-unit slots with cx and xop instructions; a slot holds a built-in Rust unit or a Python component written with NumPy and optionally PyTorch. Operands and ports cross to Python as NumPy views, results and ctx.latency and ctx.busy come back, and the timing model stays in the engine. From Python everything runs in one process; the CLI and the desktop app use a delegate process in Python mode's environment"></a><figcaption>Where the Python side runs: from Python in one process; from the command line and the app in a delegate process, <code>python -m simpipe delegate</code>, which streams progress, output and statistics back.</figcaption></figure>
 
-A few options need the live engine inside the command and are refused for these architectures with a message: `--pipeview`, `--kanata`, `--cores-report`, `checkpoint` and `simpoint`. Use the [Python API](python.html) (`Simulator.pipeview`, `cores`, `regs`, `read_mem`) for those.
+**What the environment holds.** Components are written with NumPy, which Python mode always installs. PyTorch is optional: add it with `--torch`, the installers' `--torch`, or *Also install PyTorch* in the app. You get the CPU build, and simpipe runs it single-threaded with deterministic algorithms. These are the `simpipe[components]` and `simpipe[torch]` extras of the Python package, whose base has no dependencies.
 
-In the **desktop app**, a machine with Python components shows a *Python environment* badge next to the transport. Run starts it at full speed and becomes Stop; Pause, Step and the speed picker are disabled. The Dashboard and the Architecture tab update live from the streamed statistics, and the console shows the program's output. Views that need the live engine (Pipeline, Cores, Registers, Memory) explain that they are not available, and Sweep and Compare point to `Arch.sweep` in Python. Component warnings and errors go to the log panel.
+Behind the scenes, the command hands the run to the Python environment (`python -m simpipe delegate`) and streams its progress and the program's output back. You get the usual report, JSON and CSV, plus one extra section of component measurements. The child process's own output goes to stderr, prefixed `python:`.
+
+Ctrl-C stops it cleanly. The child doesn't get the console's Ctrl-C itself: simpipe sends it the protocol's cancel, so it stops at its next step and ends, and simpipe stops it after a 2-second grace period if it hasn't. simpipe then says `simpipe: interrupted` and exits with 130. A second Ctrl-C ends simpipe at once, and the child then ends as its input closes.
+
+A few options need the live engine inside the command, so they're refused for these architectures, with a message saying so: `--pipeview`, `--kanata`, `--cores-report`, `checkpoint` and `simpoint`. For those, use the [Python API](python.html) (`Simulator.pipeview`, `cores`, `regs`, `read_mem`).
+
+In the **desktop app**, a machine with Python components shows a *Python environment* badge next to the transport controls. Run starts it at full speed and turns into Stop, while Pause, Step and the speed picker are disabled. The Dashboard and the Architecture tab update live from the streamed statistics. The Console shows the program's output, with anything the components print marked in place among its lines.
+
+Views that need the live engine (Pipeline, Cores, Registers, Memory) explain that they aren't available, and Sweep and Compare point you to `Arch.sweep` in Python. Component warnings, errors and tracebacks go to the Events tab.
 
 ## The trust rule {#trust}
 
-Turning on Python mode does not mean every architecture file may run code. From the command line and the app, every Python component of an architecture, wherever it is declared (`custom.units`, or the `custom_units` that the overrides of an attached GPU set in `gpu.set`), must pass one of these:
+Turning on Python mode doesn't mean every architecture file may run code. From the command line and the app, every Python component of an architecture must pass one of these checks, wherever it is declared (`custom.units`, or the `custom_units` that the overrides of an attached GPU set in `gpu.set`):
 
 1. its module is part of the `simpipe` package (the library's `mac-soc-py`, `tile-mma-gpu-py`, and `simpipe.hw.examples`);
 2. its architecture was **installed** into your architectures folder with `simpipe arch install FILE`, `Arch.install()` or the app's *Import architecture file*, each of which lists the modules and folders it will import and asks you first (`--yes` in scripts);
@@ -109,17 +123,17 @@ Turning on Python mode does not mean every architecture file may run code. From 
 simpipe: config error: this architecture would run Python code from: `mypkg.mac:MacArray` (/home/me/designs). Run it with `--allow-python`, or install it with `simpipe arch install FILE` (which asks once).
 ```
 
-A run in the environment imports only the components that passed this check. No environment variable grants trust. The Python API is not subject to this rule: there your own script imports the code. The environment runs Python with `-I`, so components are imported only from the folder their architecture names, the architectures folder and the environment itself, never from the current directory or `PYTHONPATH`.
+A run in the environment imports only the components that passed this check, and no environment variable can grant trust. The Python API isn't subject to this rule, because there your own script imports the code. The environment also runs Python in isolated mode (`-I`), so components are imported only from the folder their architecture names, the architectures folder and the environment itself, never from the current directory or `PYTHONPATH`.
 
 ## Updating simpipe
 
-The environment matches one simpipe version. After an update, the first run that needs it asks (in a terminal) or says how to update it:
+The environment matches one simpipe version. After you update simpipe, the first run that needs the environment either offers to update it (in a terminal) or tells you how:
 
 ```text
-Python mode was set up for simpipe 0.1.6; update it to 0.1.7 now? [Y/n]
+Python mode was set up for simpipe 0.1.7; update it to 0.1.8 now? [Y/n]
 ```
 
-`simpipe python enable --upgrade` does the same at any time, and the app shows its sheet in an *Update* form.
+`simpipe python enable --upgrade` does the same at any time, and the app shows its install sheet in an *Update* form.
 
 ## Turning it off and removing it
 
@@ -132,14 +146,14 @@ The uninstallers remove the environment too: `install.sh --uninstall` and the `u
 
 ## Offline machines and development builds
 
-`enable` installs from the release of your version. For a build of your own, or a machine without network access, give the files yourself:
+Normally `enable` installs from the release of your version. For a build of your own, or a machine without network access, you can give it the files yourself:
 
 ```shell
-simpipe python enable --wheel dist/simpipe-0.1.7-cp39-abi3-macosx_11_0_arm64.whl
+simpipe python enable --wheel dist/simpipe-0.1.8-cp39-abi3-macosx_11_0_arm64.whl
 simpipe python enable --find-links /media/usb/wheels --no-index    # a folder with the simpipe and NumPy wheels
 ```
 
-`SIMPIPE_RELEASES_URL` replaces the release URL (a mirror, or a `file://` folder).
+To install from a mirror or a `file://` folder instead, set `SIMPIPE_RELEASES_URL` to replace the release URL.
 
 ## The `simpipe python` command
 
@@ -158,7 +172,7 @@ simpipe python disable [--remove] [--yes]
 | `--upgrade` | rebuild the environment for this version |
 | `--wheel`, `--find-links`, `--no-index` | install from local files instead of the release |
 
-`enable` exits with 0 on success and 2 on failure; it is safe to run again, and only one `enable` or `disable` runs at a time. See the [CLI reference](cli.html#python-mode).
+`enable` exits with 0 on success and 2 on failure. It's safe to run again, and only one `enable` or `disable` runs at a time. See the [CLI reference](cli.html#python-mode).
 
 ## Troubleshooting
 

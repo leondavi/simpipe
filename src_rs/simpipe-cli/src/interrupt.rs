@@ -1,8 +1,9 @@
 //! Ctrl-C, SIGTERM and SIGHUP (Windows: Ctrl-C, Ctrl-Break and closing the
 //! console) during a step that owns child processes and half-made files,
-//! such as `simpipe python enable`: the first one sets [`CANCEL`], so the
-//! step stops its children and removes what it made; a second one ends the
-//! process at once. Simulations keep the default behaviour (they own neither).
+//! such as `simpipe python enable` or a run delegated to the Python
+//! environment: the first one sets [`CANCEL`], so the step stops its
+//! children and removes what it made; a second one ends the process at
+//! once. Local simulations keep the default behaviour (they own neither).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 

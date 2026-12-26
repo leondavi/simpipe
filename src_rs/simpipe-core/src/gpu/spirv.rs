@@ -996,7 +996,7 @@ enum Val {
     /// zero-extended). A right shift by a constant reads the high half
     /// (`mul.hi`); every other use takes the low half (`mul.lo`).
     Wide { a: Opnd, b: Opnd, signed: bool },
-    /// A comparison emitted at its single use (`setp` into p7); the flag
+    /// A comparison emitted at its single use (`cmp` into p7); the flag
     /// negates the result (ordered "not equal" is the negation of `equ`).
     Cmp(String, Opnd, Opnd, bool),
     /// A pointer into a program-scope constant array (such as the lookup
@@ -1207,6 +1207,11 @@ struct Tr<'m> {
     param_kinds: Vec<&'static str>,
     /// Classes of the 64-bit integer values (see `K`).
     k64: HashMap<u32, K>,
+    /// Work-item ids and sizes read as 64-bit values (size_t).
+    wi64: std::collections::HashSet<u32>,
+    /// 64-bit sums of a work-item id or size and a small constant: below
+    /// 2^32 for every work-item a GPU can run.
+    wi_bump: std::collections::HashSet<u32>,
     /// High halves (per component) of the 64-bit values of class `K::W`.
     hi64: HashMap<u32, Vec<Opnd>>,
     /// Ranges of exactly known extensions, when narrower than their class's.
@@ -1450,7 +1455,7 @@ impl<'m> Tr<'m> {
                 self.emit(ins(setp.clone(), vec![Arg::R(P7.into()), Arg::U(a.clone()), Arg::U(b.clone())]));
                 let (t, f) = if *neg { (0, 1) } else { (1, 0) };
                 self.emit(ins(
-                    "selp.u32",
+                    "sel.u32",
                     vec![Arg::D(d), Arg::U(Opnd::Imm(t)), Arg::U(Opnd::Imm(f)), Arg::R(P7.into())],
                 ));
                 Opnd::V(d)
@@ -1661,7 +1666,7 @@ impl<'m> Tr<'m> {
     fn space_str(sp: Space) -> &'static str {
         match sp {
             Space::Global => "global",
-            Space::Shared => "shared",
+            Space::Shared => "local",
         }
     }
 
@@ -1703,7 +1708,7 @@ impl<'m> Tr<'m> {
                 continue;
             }
             let d = self.nv();
-            self.entry_extra.push(ins("ld.param", vec![Arg::D(d), Arg::R(format!("[{k}]"))]));
+            self.entry_extra.push(ins("ld.arg", vec![Arg::D(d), Arg::R(format!("[{k}]"))]));
             let v = match ty {
                 Type::Pointer(..) => Val::Addr(Opnd::V(d), 0, Space::Global),
                 _ => Val::C(vec![Opnd::V(d)]),
@@ -2123,9 +2128,9 @@ impl<'m> Tr<'m> {
                 let mut out = vec![];
                 for c in cs {
                     let d = self.nv();
-                    self.emit(ins("setp.ne.f32", vec![Arg::R(P7.into()), Arg::U(c.clone()), Arg::U(c)]));
+                    self.emit(ins("cmp.ne.f32", vec![Arg::R(P7.into()), Arg::U(c.clone()), Arg::U(c)]));
                     self.emit(ins(
-                        "selp.u32",
+                        "sel.u32",
                         vec![Arg::D(d), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), Arg::R(P7.into())],
                     ));
                     out.push(Opnd::V(d));
@@ -2144,12 +2149,12 @@ impl<'m> Tr<'m> {
                     } else {
                         let m = self.bin("and.u32", c, Opnd::Imm(0x7fff_ffff));
                         match i.op {
-                            op::IS_INF => self.pick("setp.eq.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
-                            op::IS_FINITE => self.pick("setp.lt.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
+                            op::IS_INF => self.pick("cmp.eq.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
+                            op::IS_FINITE => self.pick("cmp.lt.u32", m, Opnd::Imm(0x7f80_0000), "u32", one, zero),
                             // 2^-126 <= |x| < infinity
                             _ => {
                                 let e = self.bin("sub.u32", m, Opnd::Imm(0x0080_0000));
-                                self.pick("setp.lt.u32", e, Opnd::Imm(0x7f00_0000), "u32", one, zero)
+                                self.pick("cmp.lt.u32", e, Opnd::Imm(0x7f00_0000), "u32", one, zero)
                             }
                         }
                     };
@@ -2221,6 +2226,7 @@ impl<'m> Tr<'m> {
                         // Work-item ids and sizes are 32-bit values, zero-extended.
                         self.ext64.insert(w[1], false);
                         self.k64.insert(w[1], K::N(Sg::U, true));
+                        self.wi64.insert(w[1]);
                         Val::C(vec![self.builtin(b, k)?])
                     }
                     Val::C(c) => {
@@ -2307,9 +2313,9 @@ impl<'m> Tr<'m> {
                     // least the work-group's; local memory needs none.
                     let global = sem.is_none_or(|m| m & SEM_CROSS_WORKGROUP_MEMORY != 0);
                     let mn = match scope_name(mem) {
-                        _ if !global => "bar.sync".to_string(),
-                        "sg" | "wg" => "bar.sync.wg".to_string(),
-                        sc => format!("bar.sync.{sc}"),
+                        _ if !global => "barrier.wait".to_string(),
+                        "sg" | "wg" => "barrier.wait.wg".to_string(),
+                        sc => format!("barrier.wait.{sc}"),
                     };
                     self.emit(ins(mn, vec![]));
                 }
@@ -2389,7 +2395,7 @@ impl<'m> Tr<'m> {
                     other => {
                         let o = self.mat(&other)?;
                         Term::Cond {
-                            pre: vec![ins("setp.ne.u32", vec![Arg::R(P7.into()), Arg::U(o), Arg::U(Opnd::Imm(0))])],
+                            pre: vec![ins("cmp.ne.u32", vec![Arg::R(P7.into()), Arg::U(o), Arg::U(Opnd::Imm(0))])],
                             t: w[1],
                             f: w[2],
                         }
@@ -2433,18 +2439,18 @@ impl<'m> Tr<'m> {
         let d = ["x", "y", "z"].get(dim as usize).copied().ok_or_else(|| self.e("built-in dimension out of range"))?;
         let sreg = |p: &str| -> &'static str {
             match (p, d) {
-                ("tid", "x") => "%tid.x",
-                ("tid", "y") => "%tid.y",
-                ("tid", "z") => "%tid.z",
-                ("ntid", "x") => "%ntid.x",
-                ("ntid", "y") => "%ntid.y",
-                ("ntid", "z") => "%ntid.z",
-                ("ctaid", "x") => "%ctaid.x",
-                ("ctaid", "y") => "%ctaid.y",
-                ("ctaid", "z") => "%ctaid.z",
-                ("nctaid", "x") => "%nctaid.x",
-                ("nctaid", "y") => "%nctaid.y",
-                _ => "%nctaid.z",
+                ("tid", "x") => "%lid.x",
+                ("tid", "y") => "%lid.y",
+                ("tid", "z") => "%lid.z",
+                ("ntid", "x") => "%wgsize.x",
+                ("ntid", "y") => "%wgsize.y",
+                ("ntid", "z") => "%wgsize.z",
+                ("ctaid", "x") => "%wgid.x",
+                ("ctaid", "y") => "%wgid.y",
+                ("ctaid", "z") => "%wgid.z",
+                ("nctaid", "x") => "%nwg.x",
+                ("nctaid", "y") => "%nwg.y",
+                _ => "%nwg.z",
             }
         };
         Ok(match b {
@@ -2453,7 +2459,7 @@ impl<'m> Tr<'m> {
             BI_WORKGROUP_SIZE | BI_ENQUEUED_WORKGROUP_SIZE => Opnd::S(sreg("ntid")),
             BI_NUM_WORKGROUPS => Opnd::S(sreg("nctaid")),
             BI_GLOBAL_OFFSET => Opnd::Imm(0),
-            BI_SUBGROUP_LOCAL_INVOCATION_ID => Opnd::S("%laneid"),
+            BI_SUBGROUP_LOCAL_INVOCATION_ID => Opnd::S("%lane"),
             BI_SUBGROUP_SIZE
             | BI_SUBGROUP_MAX_SIZE
             | BI_NUM_SUBGROUPS
@@ -2467,7 +2473,7 @@ impl<'m> Tr<'m> {
                 let v = self.nv();
                 let i = if b == BI_GLOBAL_INVOCATION_ID {
                     ins(
-                        "mad.lo.u32",
+                        "mad.u32",
                         vec![
                             Arg::D(v),
                             Arg::U(Opnd::S(sreg("ctaid"))),
@@ -2495,10 +2501,10 @@ impl<'m> Tr<'m> {
                 let p = Arg::R(P7.into());
                 let (t, r) = (self.nv(), self.nv());
                 let one = Opnd::Imm(1);
-                self.entry_extra.push(ins("setp.gt.u32", vec![p.clone(), Arg::U(gy), Arg::U(one.clone())]));
-                let sel = |d, a, b| ins("selp.u32", vec![Arg::D(d), Arg::U(a), Arg::U(b), p.clone()]);
+                self.entry_extra.push(ins("cmp.gt.u32", vec![p.clone(), Arg::U(gy), Arg::U(one.clone())]));
+                let sel = |d, a, b| ins("sel.u32", vec![Arg::D(d), Arg::U(a), Arg::U(b), p.clone()]);
                 self.entry_extra.push(sel(t, Opnd::Imm(2), one.clone()));
-                self.entry_extra.push(ins("setp.gt.u32", vec![p.clone(), Arg::U(gz), Arg::U(one)]));
+                self.entry_extra.push(ins("cmp.gt.u32", vec![p.clone(), Arg::U(gz), Arg::U(one)]));
                 self.entry_extra.push(sel(r, Opnd::Imm(3), Opnd::V(t)));
                 self.builtin_cache.insert((b, 0), r);
                 Opnd::V(r)
@@ -2531,16 +2537,16 @@ impl<'m> Tr<'m> {
         if let Some(v) = self.builtin_cache.get(&(b, 0)) {
             return Opnd::V(*v);
         }
-        let ws = Opnd::S("%warpsize");
+        let ws = Opnd::S("%sgsize");
         let r = match b {
             BI_LOCAL_INVOCATION_INDEX => {
-                // tid.x + ntid.x * (tid.y + ntid.y * tid.z)
-                let t = self.entry_op("mad.lo.u32", vec![Opnd::S("%ntid.y"), Opnd::S("%tid.z"), Opnd::S("%tid.y")]);
-                self.entry_op("mad.lo.u32", vec![Opnd::S("%ntid.x"), t, Opnd::S("%tid.x")])
+                // lid.x + wgsize.x * (lid.y + wgsize.y * lid.z)
+                let t = self.entry_op("mad.u32", vec![Opnd::S("%wgsize.y"), Opnd::S("%lid.z"), Opnd::S("%lid.y")]);
+                self.entry_op("mad.u32", vec![Opnd::S("%wgsize.x"), t, Opnd::S("%lid.x")])
             }
             BI_LOCAL_LINEAR_SIZE => {
-                let t = self.entry_op("mul.u32", vec![Opnd::S("%ntid.x"), Opnd::S("%ntid.y")]);
-                self.entry_op("mul.u32", vec![t, Opnd::S("%ntid.z")])
+                let t = self.entry_op("mul.u32", vec![Opnd::S("%wgsize.x"), Opnd::S("%wgsize.y")]);
+                self.entry_op("mul.u32", vec![t, Opnd::S("%wgsize.z")])
             }
             BI_SUBGROUP_ID => {
                 let lin = self.subgroup_value(BI_LOCAL_INVOCATION_INDEX);
@@ -2558,7 +2564,7 @@ impl<'m> Tr<'m> {
                 // the end of the work-group); the first is linear id - lane.
                 let lin = self.subgroup_value(BI_LOCAL_INVOCATION_INDEX);
                 let n = self.subgroup_value(BI_LOCAL_LINEAR_SIZE);
-                let first = self.entry_op("sub.u32", vec![lin, Opnd::S("%laneid")]);
+                let first = self.entry_op("sub.u32", vec![lin, Opnd::S("%lane")]);
                 let left = self.entry_op("sub.u32", vec![n, first]);
                 self.entry_op("min.u32", vec![left, ws])
             }
@@ -2601,7 +2607,7 @@ impl<'m> Tr<'m> {
                     (None, _) => {
                         let idx = self.get(idx_id)?;
                         let idx = self.mat(&idx)?;
-                        self.tri("mad.lo.u32", idx, Opnd::Imm(stride), o)
+                        self.tri("mad.u32", idx, Opnd::Imm(stride), o)
                     }
                 };
                 cur = next;
@@ -2649,7 +2655,7 @@ impl<'m> Tr<'m> {
                         self.emit(ins("add.u32", vec![Arg::D(nb), Arg::U(idx), Arg::U(b.clone())]));
                     } else {
                         self.emit(ins(
-                            "mad.lo.u32",
+                            "mad.u32",
                             vec![Arg::D(nb), Arg::U(idx), Arg::U(Opnd::Imm(stride)), Arg::U(b.clone())],
                         ));
                     }
@@ -2698,15 +2704,15 @@ impl<'m> Tr<'m> {
                     let r = self.frem(x, y.clone());
                     let ry = self.bin("xor.u32", r.clone(), y.clone());
                     let differ = self.bin("shr.u32", ry, Opnd::Imm(31));
-                    self.emit(ins("setp.ne.f32", vec![Arg::R(P7.into()), Arg::U(r.clone()), Arg::U(Opnd::Imm(0))]));
+                    self.emit(ins("cmp.ne.f32", vec![Arg::R(P7.into()), Arg::U(r.clone()), Arg::U(Opnd::Imm(0))]));
                     let fix = self.nv();
                     self.emit(ins(
-                        "selp.u32",
+                        "sel.u32",
                         vec![Arg::D(fix), Arg::U(differ), Arg::U(Opnd::Imm(0)), Arg::R(P7.into())],
                     ));
                     let r1 = self.bin("add.f32", r.clone(), y);
-                    self.emit(ins("setp.ne.u32", vec![Arg::R(P7.into()), Arg::U(Opnd::V(fix)), Arg::U(Opnd::Imm(0))]));
-                    self.emit(ins("selp.f32", vec![Arg::D(d), Arg::U(r1), Arg::U(r), Arg::R(P7.into())]));
+                    self.emit(ins("cmp.ne.u32", vec![Arg::R(P7.into()), Arg::U(Opnd::V(fix)), Arg::U(Opnd::Imm(0))]));
+                    self.emit(ins("sel.f32", vec![Arg::D(d), Arg::U(r1), Arg::U(r), Arg::R(P7.into())]));
                     out.push(Opnd::V(d));
                     continue;
                 }
@@ -2874,7 +2880,7 @@ impl<'m> Tr<'m> {
             (Opnd::Imm(_), c) => (c, b, a),
             _ => (cmp, a, b),
         };
-        self.pick(&format!("setp.{cmp}.{ty}"), a, b, "u32", Opnd::Imm(1), Opnd::Imm(0))
+        self.pick(&format!("cmp.{cmp}.{ty}"), a, b, "u32", Opnd::Imm(1), Opnd::Imm(0))
     }
 
     /// `x == y ? a : b` on 32-bit values.
@@ -2887,8 +2893,8 @@ impl<'m> Tr<'m> {
                     b
                 }
             }
-            (Opnd::Imm(_), _) => self.pick("setp.eq.u32", y, x, "u32", a, b),
-            _ => self.pick("setp.eq.u32", x, y, "u32", a, b),
+            (Opnd::Imm(_), _) => self.pick("cmp.eq.u32", y, x, "u32", a, b),
+            _ => self.pick("cmp.eq.u32", x, y, "u32", a, b),
         }
     }
 
@@ -3107,6 +3113,17 @@ impl<'m> Tr<'m> {
                     // may need 33 bits).
                     (Some(x), Some(y)) => {
                         let r = if o == op::I_ADD { (x.0 + y.0, x.1 + y.1) } else { (x.0 - y.1, x.1 - y.0) };
+                        // A small constant added to a work-item id or size
+                        // (`get_global_id(0) + 1` in size_t): a full 64-bit
+                        // value, which a division or remainder may take as
+                        // the 32-bit value it is (see `div_i64`).
+                        let small = |c: bool, v: (i128, i128)| c && v.0 >= 0 && v.1 <= 1 << 16;
+                        if o == op::I_ADD
+                            && ((small(cb, y) && self.wi64.contains(&w[2]))
+                                || (small(ca, x) && self.wi64.contains(&w[3])))
+                        {
+                            self.wi_bump.insert(id);
+                        }
                         match sg_of_range(r) {
                             Some(s) => {
                                 range = Some(r);
@@ -3166,8 +3183,8 @@ impl<'m> Tr<'m> {
                         }
                         _ => {
                             let mh = self.bin("mul.hi.u32", x.clone(), y.clone());
-                            let t = self.tri("mad.lo.u32", hx, y, mh);
-                            self.tri("mad.lo.u32", x, hy, t)
+                            let t = self.tri("mad.u32", hx, y, mh);
+                            self.tri("mad.u32", x, hy, t)
                         }
                     },
                     op::BITWISE_AND => self.bin("and.u32", hx, hy),
@@ -3470,6 +3487,10 @@ impl<'m> Tr<'m> {
     /// extensions of one signedness, rejected otherwise.
     fn div_i64(&mut self, i: &Inst, ka: &K, kb: &K) -> SimResult<()> {
         let w = &i.w;
+        // An id plus a small constant divides as the 32-bit value it is.
+        let bumped = K::N(Sg::U, false);
+        let ka = if self.wi_bump.contains(&w[2]) { &bumped } else { ka };
+        let kb = if self.wi_bump.contains(&w[3]) { &bumped } else { kb };
         let rem = matches!(i.op, op::U_MOD | op::S_REM);
         let signed = matches!(i.op, op::S_DIV | op::S_REM);
         let nonneg = |k: &K| matches!(k, K::N(Sg::U | Sg::Any, _));
@@ -3617,7 +3638,7 @@ impl<'m> Tr<'m> {
         let e = self.bin("sub.u32", Opnd::Imm(32 + 127), z);
         let sc = self.bin("shl.u32", e, Opnd::Imm(23));
         let fh = self.bin("mul.f32", fm, sc);
-        let r = self.pick("setp.eq.u32", hi, Opnd::Imm(0), "f32", fl, fh);
+        let r = self.pick("cmp.eq.u32", hi, Opnd::Imm(0), "f32", fl, fh);
         match sign {
             Some(s) => self.bin("or.u32", r, s),
             None => r,
@@ -3652,23 +3673,23 @@ impl<'m> Tr<'m> {
             let t = self.bin("sub.u32", Opnd::Imm(0), bh.clone());
             let nh = self.bin("sub.u32", t, borrow);
             self.dce_end(g);
-            self.emit(ins("setp.lt.f32", vec![p7(), Arg::U(x.clone()), Arg::U(Opnd::Imm(0))]));
+            self.emit(ins("cmp.lt.f32", vec![p7(), Arg::U(x.clone()), Arg::U(Opnd::Imm(0))]));
             let l = self.nv();
-            self.emit(ins("selp.u32", vec![Arg::D(l), Arg::U(nl), Arg::U(bl), p7()]));
+            self.emit(ins("sel.u32", vec![Arg::D(l), Arg::U(nl), Arg::U(bl), p7()]));
             let g = self.dce_begin();
             let h = self.nv();
-            self.emit(ins("selp.u32", vec![Arg::D(h), Arg::U(nh), Arg::U(bh), p7()]));
+            self.emit(ins("sel.u32", vec![Arg::D(h), Arg::U(nh), Arg::U(bh), p7()]));
             self.dce_end(g);
             (bl, bh) = (Opnd::V(l), Opnd::V(h));
         }
         let ax = self.un("abs.f32", x);
         let limit = if signed { 2_147_483_648.0f32 } else { 4_294_967_296.0f32 };
-        self.emit(ins("setp.lt.f32", vec![p7(), Arg::U(ax), Arg::U(Opnd::Imm(limit.to_bits()))]));
+        self.emit(ins("cmp.lt.f32", vec![p7(), Arg::U(ax), Arg::U(Opnd::Imm(limit.to_bits()))]));
         let l = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(l), Arg::U(small), Arg::U(bl), p7()]));
+        self.emit(ins("sel.u32", vec![Arg::D(l), Arg::U(small), Arg::U(bl), p7()]));
         let g = self.dce_begin();
         let h = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(h), Arg::U(small_h), Arg::U(bh), p7()]));
+        self.emit(ins("sel.u32", vec![Arg::D(h), Arg::U(small_h), Arg::U(bh), p7()]));
         self.dce_end(g);
         (Opnd::V(l), Opnd::V(h))
     }
@@ -3700,7 +3721,7 @@ impl<'m> Tr<'m> {
     }
 
     fn cmp_mnemonic(&self, o: u16, sk: Sk) -> SimResult<(String, bool, bool)> {
-        // (setp mnemonic, operands signed, negate the result). Ordered float
+        // (cmp mnemonic, operands signed, negate the result). Ordered float
         // comparisons are false when an operand is NaN, unordered ones true;
         // the SIMT `ne` is unordered, so ordered "not equal" is `!equ`.
         let (c, signed, f) = match o {
@@ -3741,7 +3762,7 @@ impl<'m> Tr<'m> {
         if f != (sk == Sk::F) && sk != Sk::B {
             return Err(self.e("comparison type mismatch"));
         }
-        Ok((format!("setp.{c}.{ty}"), signed, negate))
+        Ok((format!("cmp.{c}.{ty}"), signed, negate))
     }
 
     fn compare(&mut self, i: &Inst, block: u32) -> SimResult<()> {
@@ -3772,7 +3793,7 @@ impl<'m> Tr<'m> {
             let d = self.nv();
             self.emit(ins(mn.clone(), vec![Arg::R(P7.into()), Arg::U(x), Arg::U(y)]));
             let (t, f) = if neg { (0, 1) } else { (1, 0) };
-            self.emit(ins("selp.u32", vec![Arg::D(d), Arg::U(Opnd::Imm(t)), Arg::U(Opnd::Imm(f)), Arg::R(P7.into())]));
+            self.emit(ins("sel.u32", vec![Arg::D(d), Arg::U(Opnd::Imm(t)), Arg::U(Opnd::Imm(f)), Arg::R(P7.into())]));
             out.push(Opnd::V(d));
         }
         self.set(w[1], Val::C(out));
@@ -3815,7 +3836,7 @@ impl<'m> Tr<'m> {
                         let l = self.bin("xor.u32", xl, yl);
                         let h = self.bin("xor.u32", xh, yh);
                         let o = self.bin("or.u32", l, h);
-                        Val::Cmp(format!("setp.{cond}.u32"), o, Opnd::Imm(0), false)
+                        Val::Cmp(format!("cmp.{cond}.u32"), o, Opnd::Imm(0), false)
                     }
                     _ => {
                         // x < y: the high halves decide unless they are equal.
@@ -3829,7 +3850,7 @@ impl<'m> Tr<'m> {
                         let l = self.flag("lt", "u32", xl, yl);
                         let h = self.flag("lt", ty, xh.clone(), yh.clone());
                         let r = self.sel_eq(xh, yh, l, h);
-                        let t = if negate { "setp.eq.u32" } else { "setp.ne.u32" };
+                        let t = if negate { "cmp.eq.u32" } else { "cmp.ne.u32" };
                         Val::Cmp(t.into(), r, Opnd::Imm(0), false)
                     }
                 });
@@ -3897,13 +3918,13 @@ impl<'m> Tr<'m> {
                 pred = self.set_p7(Val::C(vec![conds[k].clone()]))?;
             }
             let d = self.nv();
-            self.emit(ins(format!("selp.{suf}"), vec![Arg::D(d), Arg::U(x), Arg::U(y), Arg::R(pred.into())]));
+            self.emit(ins(format!("sel.{suf}"), vec![Arg::D(d), Arg::U(x), Arg::U(y), Arg::R(pred.into())]));
             out.push(Opnd::V(d));
             if !ha.is_empty() {
                 let g = self.dce_begin();
                 let h = self.nv();
                 self.emit(ins(
-                    "selp.u32",
+                    "sel.u32",
                     vec![Arg::D(h), Arg::U(ha[k].clone()), Arg::U(hb[k].clone()), Arg::R(pred.into())],
                 ));
                 self.dce_end(g);
@@ -3931,7 +3952,7 @@ impl<'m> Tr<'m> {
             }
             other => {
                 let o = self.mat(&other)?;
-                self.emit(ins("setp.ne.u32", vec![Arg::R(P7.into()), Arg::U(o), Arg::U(Opnd::Imm(0))]));
+                self.emit(ins("cmp.ne.u32", vec![Arg::R(P7.into()), Arg::U(o), Arg::U(Opnd::Imm(0))]));
             }
         }
         Ok(P7)
@@ -3955,11 +3976,11 @@ impl<'m> Tr<'m> {
         Opnd::V(d)
     }
 
-    /// `setp` into p7, then `selp.ty d, a, b, p7`.
+    /// `cmp` into p7, then `sel.ty d, a, b, p7`.
     fn pick(&mut self, setp: &str, x: Opnd, y: Opnd, ty: &str, a: Opnd, b: Opnd) -> Opnd {
         self.emit(ins(setp, vec![Arg::R(P7.into()), Arg::U(x), Arg::U(y)]));
         let d = self.nv();
-        self.emit(ins(format!("selp.{ty}"), vec![Arg::D(d), Arg::U(a), Arg::U(b), Arg::R(P7.into())]));
+        self.emit(ins(format!("sel.{ty}"), vec![Arg::D(d), Arg::U(a), Arg::U(b), Arg::R(P7.into())]));
         Opnd::V(d)
     }
 
@@ -3978,16 +3999,16 @@ impl<'m> Tr<'m> {
         self.bin("mul.f32", q1, s2)
     }
 
-    /// `2^(t + e)` for a small `e` (a rounding residual): `ex2(t)` corrected
+    /// `2^(t + e)` for a small `e` (a rounding residual): `exp2(t)` corrected
     /// to first order, `p + p * e * ln 2`, with one rounding.
     fn ex2_corrected(&mut self, t: Opnd, e: Opnd) -> Opnd {
-        let p = self.un("ex2.f32", t);
+        let p = self.un("exp2.f32", t);
         let c = self.bin("mul.f32", e, Opnd::Imm(std::f32::consts::LN_2.to_bits()));
         self.tri("fma.f32", p.clone(), c, p)
     }
 
     /// Full-precision OpenCL `exp` and `exp10` (within 3 ulp, as OpenCL 1.2
-    /// requires; the bare SFU sequence `ex2(x * log2(b))` is off by tens of
+    /// requires; the bare SFU sequence `exp2(x * log2(b))` is off by tens of
     /// ulp for large x). Cody-Waite reduction `x = n * log_b(2) + r` with the
     /// constant split in two (the high part has 16 significant bits, so
     /// `n * hi` is exact for every n in range), then
@@ -4017,11 +4038,11 @@ impl<'m> Tr<'m> {
         let q = self.ex2_corrected(t, e);
         let res = self.scale2(q, nf);
         // NaN stays NaN (the clamp would turn it into 0 or infinity).
-        self.pick("setp.nan.f32", x.clone(), x.clone(), "f32", x, res)
+        self.pick("cmp.nan.f32", x.clone(), x.clone(), "f32", x, res)
     }
 
     /// Full-precision `b^y` for `b > 0` (OpenCL `powr`, and `pow` on |x|),
-    /// within a few ulp where OpenCL 1.2 allows 16. `ex2(y * lg2(b))` loses
+    /// within a few ulp where OpenCL 1.2 allows 16. `exp2(y * log2(b))` loses
     /// the low bits of `y * log2(b)` (up to 2^7 for a finite result), so
     /// log2(b) is computed in two floats: `b = m * 2^e` with m in
     /// [sqrt(1/2), sqrt(2)), `ln m = 2 atanh(s)` with `s = (m - 1) / (m + 1)`
@@ -4032,17 +4053,17 @@ impl<'m> Tr<'m> {
     fn pow_accurate(&mut self, b: Opnd, y: Opnd) -> Opnd {
         let f = |v: f32| Opnd::Imm(v.to_bits());
         let p7 = || Arg::R(P7.into());
-        let l = self.un("lg2.f32", b.clone());
+        let l = self.un("log2.f32", b.clone());
         let t = self.bin("mul.f32", l, y.clone());
-        let plain = self.un("ex2.f32", t);
+        let plain = self.un("exp2.f32", t);
         // A subnormal base is scaled by 2^24 into the normal range.
         let bs = self.bin("mul.f32", b.clone(), f(16_777_216.0));
-        self.emit(ins("setp.lt.u32", vec![p7(), Arg::U(b.clone()), Arg::U(Opnd::Imm(0x0080_0000))]));
+        self.emit(ins("cmp.lt.u32", vec![p7(), Arg::U(b.clone()), Arg::U(Opnd::Imm(0x0080_0000))]));
         let bx = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(bx), Arg::U(bs), Arg::U(b.clone()), p7()]));
+        self.emit(ins("sel.u32", vec![Arg::D(bx), Arg::U(bs), Arg::U(b.clone()), p7()]));
         let bias = self.nv();
         self.emit(ins(
-            "selp.u32",
+            "sel.u32",
             vec![Arg::D(bias), Arg::U(Opnd::Imm((-151i32) as u32)), Arg::U(Opnd::Imm((-127i32) as u32)), p7()],
         ));
         let bx = Opnd::V(bx);
@@ -4050,7 +4071,7 @@ impl<'m> Tr<'m> {
         let ex = self.bin("shr.u32", bx.clone(), Opnd::Imm(23));
         let mb = self.bin("and.u32", bx, Opnd::Imm(0x007f_ffff));
         let mb = self.bin("or.u32", mb, Opnd::Imm(0x3f80_0000));
-        let big = self.pick("setp.gt.u32", mb.clone(), Opnd::Imm(0x3fb5_04f3), "u32", Opnd::Imm(1), Opnd::Imm(0));
+        let big = self.pick("cmp.gt.u32", mb.clone(), Opnd::Imm(0x3fb5_04f3), "u32", Opnd::Imm(1), Opnd::Imm(0));
         let half = self.bin("shl.u32", big.clone(), Opnd::Imm(23));
         let m = self.bin("sub.u32", mb, half);
         let e = self.bin("add.u32", ex, big);
@@ -4099,14 +4120,14 @@ impl<'m> Tr<'m> {
         let nf = self.un("cvt.rni.f32.f32", mc.clone());
         let fr = self.bin("sub.f32", mc, nf.clone());
         let fr = self.bin("add.f32", fr, ml);
-        let q = self.un("ex2.f32", fr);
+        let q = self.un("exp2.f32", fr);
         let accurate = self.scale2(q, nf);
         // Positive finite base (bits - 1 below the largest float's) and a
         // finite product: the accurate result; otherwise the plain one.
         let bm1 = self.bin("sub.u32", b, Opnd::Imm(1));
         let amh = self.un("abs.f32", mh);
-        let v = self.pick("setp.lt.u32", bm1, Opnd::Imm(0x7f7f_ffff), "f32", amh, f(f32::INFINITY));
-        self.pick("setp.lt.f32", v, f(f32::INFINITY), "f32", accurate, plain)
+        let v = self.pick("cmp.lt.u32", bm1, Opnd::Imm(0x7f7f_ffff), "f32", amh, f(f32::INFINITY));
+        self.pick("cmp.lt.f32", v, f(f32::INFINITY), "f32", accurate, plain)
     }
 
     /// OpenCL `pow`: |x|^y (see [`Self::pow_accurate`]), with the sign and
@@ -4120,15 +4141,15 @@ impl<'m> Tr<'m> {
         let r = self.pow_accurate(ax, y.clone());
         // y is an integer (NaN counts as not)?
         let yi = self.un("cvt.rzi.f32.f32", y.clone());
-        self.emit(ins("setp.neu.f32", vec![p7(), Arg::U(yi), Arg::U(y.clone())]));
+        self.emit(ins("cmp.neu.f32", vec![p7(), Arg::U(yi), Arg::U(y.clone())]));
         let nonint = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(nonint), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), p7()]));
+        self.emit(ins("sel.u32", vec![Arg::D(nonint), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), p7()]));
         // ...and odd? (every float >= 2^24 is even)
         let yh = self.bin("mul.f32", y.clone(), f(0.5));
         let th = self.un("cvt.rzi.f32.f32", yh.clone());
-        self.emit(ins("setp.ne.f32", vec![p7(), Arg::U(th), Arg::U(yh)]));
+        self.emit(ins("cmp.ne.f32", vec![p7(), Arg::U(th), Arg::U(yh)]));
         let odd = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(odd), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), p7()]));
+        self.emit(ins("sel.u32", vec![Arg::D(odd), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), p7()]));
         // Odd integer exponent: the result takes the sign of x.
         let isint = self.bin("xor.u32", Opnd::V(nonint), Opnd::Imm(1));
         let oddint = self.bin("and.u32", Opnd::V(odd), isint);
@@ -4137,19 +4158,19 @@ impl<'m> Tr<'m> {
         let sbit = self.bin("and.u32", sx, mask);
         let r = self.bin("or.u32", r, sbit);
         // Negative base with a non-integer exponent: NaN.
-        self.emit(ins("setp.lt.f32", vec![p7(), Arg::U(x.clone()), Arg::U(f(0.0))]));
+        self.emit(ins("cmp.lt.f32", vec![p7(), Arg::U(x.clone()), Arg::U(f(0.0))]));
         let r1 = self.nv();
-        self.emit(ins("selp.u32", vec![Arg::D(r1), Arg::U(Opnd::V(nonint)), Arg::U(Opnd::Imm(0)), p7()]));
-        self.emit(ins("setp.ne.u32", vec![p7(), Arg::U(Opnd::V(r1)), Arg::U(Opnd::Imm(0))]));
+        self.emit(ins("sel.u32", vec![Arg::D(r1), Arg::U(Opnd::V(nonint)), Arg::U(Opnd::Imm(0)), p7()]));
+        self.emit(ins("cmp.ne.u32", vec![p7(), Arg::U(Opnd::V(r1)), Arg::U(Opnd::Imm(0))]));
         let r2 = self.nv();
-        self.emit(ins("selp.f32", vec![Arg::D(r2), Arg::U(f(f32::NAN)), Arg::U(r), p7()]));
+        self.emit(ins("sel.f32", vec![Arg::D(r2), Arg::U(f(f32::NAN)), Arg::U(r), p7()]));
         // pow(x, +-0) = 1 and pow(1, y) = 1, even for NaN.
-        self.emit(ins("setp.eq.f32", vec![p7(), Arg::U(y.clone()), Arg::U(f(0.0))]));
+        self.emit(ins("cmp.eq.f32", vec![p7(), Arg::U(y.clone()), Arg::U(f(0.0))]));
         let r3 = self.nv();
-        self.emit(ins("selp.f32", vec![Arg::D(r3), Arg::U(f(1.0)), Arg::U(Opnd::V(r2)), p7()]));
-        self.emit(ins("setp.eq.f32", vec![p7(), Arg::U(x.clone()), Arg::U(f(1.0))]));
+        self.emit(ins("sel.f32", vec![Arg::D(r3), Arg::U(f(1.0)), Arg::U(Opnd::V(r2)), p7()]));
+        self.emit(ins("cmp.eq.f32", vec![p7(), Arg::U(x.clone()), Arg::U(f(1.0))]));
         let r4 = self.nv();
-        self.emit(ins("selp.f32", vec![Arg::D(r4), Arg::U(f(1.0)), Arg::U(Opnd::V(r3)), p7()]));
+        self.emit(ins("sel.f32", vec![Arg::D(r4), Arg::U(f(1.0)), Arg::U(Opnd::V(r3)), p7()]));
         // pow(-1, +-inf) = 1.
         if matches!(y, Opnd::Imm(v) if f32::from_bits(v).is_finite()) {
             return Opnd::V(r4);
@@ -4158,7 +4179,7 @@ impl<'m> Tr<'m> {
         let m1 = self.flag("eq", "u32", x, f(-1.0));
         let inf = self.flag("eq", "u32", ay, f(f32::INFINITY));
         let both = self.bin("and.u32", m1, inf);
-        self.pick("setp.ne.u32", both, Opnd::Imm(0), "f32", f(1.0), Opnd::V(r4))
+        self.pick("cmp.ne.u32", both, Opnd::Imm(0), "f32", f(1.0), Opnd::V(r4))
     }
 
     /// A block that is not in the SPIR-V (for loops the translator adds).
@@ -4229,7 +4250,7 @@ impl<'m> Tr<'m> {
         self.blocks[b].term = Term::Br(hl);
         self.blocks[h].phis = vec![(rv, vec![(pre_label, r0), (bl, rn)]), (nv, vec![(pre_label, n0), (bl, nn)])];
         self.blocks[h].term = Term::Cond {
-            pre: vec![ins("setp.ne.u32", vec![Arg::R(P7.into()), Arg::U(Opnd::V(nv)), Arg::U(Opnd::Imm(0))])],
+            pre: vec![ins("cmp.ne.u32", vec![Arg::R(P7.into()), Arg::U(Opnd::V(nv)), Arg::U(Opnd::Imm(0))])],
             t: bl,
             f: cl,
         };
@@ -4253,8 +4274,8 @@ impl<'m> Tr<'m> {
         let g3 = self.bin("xor.u32", nz, Opnd::Imm(1));
         let nan = self.bin("or.u32", g1, g2);
         let nan = self.bin("or.u32", nan, g3);
-        let other = self.pick("setp.ne.u32", nan, Opnd::Imm(0), "u32", Opnd::Imm(0x7fc0_0000), x);
-        self.pick("setp.ne.u32", main, Opnd::Imm(0), "u32", res, other)
+        let other = self.pick("cmp.ne.u32", nan, Opnd::Imm(0), "u32", Opnd::Imm(0x7fc0_0000), x);
+        self.pick("cmp.ne.u32", main, Opnd::Imm(0), "u32", res, other)
     }
 
     /// 0 or 1: `x < y` on 64-bit values given as (low, high) halves, `ty`
@@ -4277,8 +4298,8 @@ impl<'m> Tr<'m> {
         if let Opnd::Imm(v) = c {
             return if v != 0 { a } else { b };
         }
-        let l = self.pick("setp.ne.u32", c.clone(), Opnd::Imm(0), "u32", a.0, b.0);
-        let h = self.pick("setp.ne.u32", c, Opnd::Imm(0), "u32", a.1, b.1);
+        let l = self.pick("cmp.ne.u32", c.clone(), Opnd::Imm(0), "u32", a.0, b.0);
+        let h = self.pick("cmp.ne.u32", c, Opnd::Imm(0), "u32", a.1, b.1);
         (l, h)
     }
 
@@ -4359,8 +4380,8 @@ impl<'m> Tr<'m> {
                     self.sel64(t, d1, d2)
                 }
                 166 => {
-                    let p = self.un("popc.b32", x.0);
-                    let q = self.un("popc.b32", x.1);
+                    let p = self.un("popcount.b32", x.0);
+                    let q = self.un("popcount.b32", x.1);
                     (self.bin("add.u32", p, q), Opnd::Imm(0))
                 }
                 151 => {
@@ -4370,9 +4391,9 @@ impl<'m> Tr<'m> {
                     (self.sel_eq(x.1, Opnd::Imm(0), zl, zh), Opnd::Imm(0))
                 }
                 152 => {
-                    let bl = self.un("brev.b32", x.0.clone());
+                    let bl = self.un("bitrev.b32", x.0.clone());
                     let tl = self.un("clz.b32", bl);
-                    let bh = self.un("brev.b32", x.1);
+                    let bh = self.un("bitrev.b32", x.1);
                     let th = self.un("clz.b32", bh);
                     let th = self.bin("add.u32", th, Opnd::Imm(32));
                     (self.sel_eq(x.0, Opnd::Imm(0), th, tl), Opnd::Imm(0))
@@ -4415,7 +4436,7 @@ impl<'m> Tr<'m> {
             Opnd::Imm(k) => (b, o.wrapping_add((k.wrapping_mul(n * es)) as i32)),
             k => {
                 let b = self.reg_or_imm(b);
-                (self.tri("mad.lo.u32", k, Opnd::Imm(n * es), b), o)
+                (self.tri("mad.u32", k, Opnd::Imm(n * es), b), o)
             }
         };
         let mut out = vec![];
@@ -4472,6 +4493,13 @@ impl<'m> Tr<'m> {
         let num = w[3];
         if num == 171 || num == 172 {
             return self.vload_store(i);
+        }
+        if (173..=181).contains(&num) {
+            return Err(self.e(format!(
+                "`{}` (half-precision loads and stores) is not supported: keep the data in a float buffer, \
+                 or load it as ushort and convert it yourself",
+                ocl_name(num)
+            )));
         }
         let n = self.ncomp(w[0])?;
         // Integer built-ins see narrow operands (char, short) normalized to
@@ -4581,24 +4609,24 @@ impl<'m> Tr<'m> {
                     let co = self.un("cos.f32", a(0));
                     self.bin("div.f32", s, co)
                 }
-                20 | 70 | 84 => self.un("ex2.f32", a(0)),
-                38 | 73 | 87 => self.un("lg2.f32", a(0)),
+                20 | 70 | 84 => self.un("exp2.f32", a(0)),
+                38 | 73 | 87 => self.un("log2.f32", a(0)),
                 19 => self.exp_accurate(a(0), false),
                 21 => self.exp_accurate(a(0), true),
                 69 | 83 => {
                     let t = self.bin("mul.f32", a(0), f(std::f32::consts::LOG2_E));
-                    self.un("ex2.f32", t)
+                    self.un("exp2.f32", t)
                 }
                 71 | 85 => {
                     let t = self.bin("mul.f32", a(0), f(std::f32::consts::LOG2_10));
-                    self.un("ex2.f32", t)
+                    self.un("exp2.f32", t)
                 }
                 37 | 72 | 86 => {
-                    let t = self.un("lg2.f32", a(0));
+                    let t = self.un("log2.f32", a(0));
                     self.bin("mul.f32", t, f(std::f32::consts::LN_2))
                 }
                 39 | 74 | 88 => {
-                    let t = self.un("lg2.f32", a(0));
+                    let t = self.un("log2.f32", a(0));
                     self.bin("mul.f32", t, f(std::f32::consts::LOG10_2))
                 }
                 48 => self.pow(a(0), a(1)),
@@ -4608,9 +4636,9 @@ impl<'m> Tr<'m> {
                 }
                 50 => self.pow_accurate(a(0), a(1)),
                 75 | 89 => {
-                    let l = self.un("lg2.f32", a(0));
+                    let l = self.un("log2.f32", a(0));
                     let t = self.bin("mul.f32", l, a(1));
-                    self.un("ex2.f32", t)
+                    self.un("exp2.f32", t)
                 }
                 26 | 42 => self.tri("fma.f32", a(0), a(1), a(2)),
                 25 => self.un("cvt.rmi.f32.f32", a(0)),
@@ -4629,9 +4657,9 @@ impl<'m> Tr<'m> {
                     let sx = self.bin("and.u32", x, Opnd::Imm(0x8000_0000));
                     let one = self.bin("or.u32", sx, f(1.0));
                     let up = self.bin("add.f32", t.clone(), one);
-                    self.emit(ins("setp.ge.f32", vec![Arg::R(P7.into()), Arg::U(ad), Arg::U(f(0.5))]));
+                    self.emit(ins("cmp.ge.f32", vec![Arg::R(P7.into()), Arg::U(ad), Arg::U(f(0.5))]));
                     let r = self.nv();
-                    self.emit(ins("selp.f32", vec![Arg::D(r), Arg::U(up), Arg::U(t), Arg::R(P7.into())]));
+                    self.emit(ins("sel.f32", vec![Arg::D(r), Arg::U(up), Arg::U(t), Arg::R(P7.into())]));
                     Opnd::V(r)
                 }
                 76 | 90 => self.un("rcp.f32", a(0)),
@@ -4664,7 +4692,7 @@ impl<'m> Tr<'m> {
                     let t = self.bin("max.u32", a(0), a(1));
                     self.bin("min.u32", t, a(2))
                 }
-                166 => self.un("popc.b32", a(0)),
+                166 => self.un("popcount.b32", a(0)),
                 151 => {
                     // On the zero-extended value: minus the bits the narrow
                     // type does not have.
@@ -4682,7 +4710,7 @@ impl<'m> Tr<'m> {
                     if iw < 32 {
                         x = self.bin("or.u32", x, Opnd::Imm(1 << iw));
                     }
-                    let r = self.un("brev.b32", x);
+                    let r = self.un("bitrev.b32", x);
                     self.un("clz.b32", r)
                 }
                 161 => {
@@ -4715,7 +4743,7 @@ impl<'m> Tr<'m> {
                 }
                 160 => self.bin("mul.hi.s32", a(0), a(1)),
                 203 => self.bin("mul.hi.u32", a(0), a(1)),
-                167 | 168 => self.tri("mad.lo.u32", a(0), a(1), a(2)),
+                167 | 168 => self.tri("mad.u32", a(0), a(1), a(2)),
                 169 | 170 => self.bin("mul.u32", a(0), a(1)),
                 142 | 202 => {
                     // max - min: |a - b| does not fit the signed type.
@@ -4754,23 +4782,23 @@ impl<'m> Tr<'m> {
                         u32::MAX
                     };
                     let t = if m == u32::MAX { a(2) } else { self.bin("and.u32", a(2), Opnd::Imm(m)) };
-                    self.pick("setp.ne.u32", t, Opnd::Imm(0), "u32", a(1), a(0))
+                    self.pick("cmp.ne.u32", t, Opnd::Imm(0), "u32", a(1), a(0))
                 }
                 // x > y ? x - y : +0, NaN if either is NaN (the ordered `le`
                 // is false then, and x - y is NaN).
                 24 => {
                     let d = self.bin("sub.f32", a(0), a(1));
-                    self.pick("setp.le.f32", a(0), a(1), "f32", f(0.0), d)
+                    self.pick("cmp.le.f32", a(0), a(1), "f32", f(0.0), d)
                 }
                 34 => self.ldexp(a(0), a(1)),
-                101 => self.pick("setp.lt.f32", a(1), a(0), "f32", f(0.0), f(1.0)),
+                101 => self.pick("cmp.lt.f32", a(1), a(0), "f32", f(0.0), f(1.0)),
                 // 1.0 or -1.0 by the sign; +-0 stays; NaN gives 0.0.
                 103 => {
                     let x = a(0);
                     let sx = self.bin("and.u32", x.clone(), Opnd::Imm(0x8000_0000));
                     let one = self.bin("or.u32", sx, f(1.0));
-                    let r = self.pick("setp.eq.f32", x.clone(), f(0.0), "f32", x.clone(), one);
-                    self.pick("setp.nan.f32", x.clone(), x, "f32", f(0.0), r)
+                    let r = self.pick("cmp.eq.f32", x.clone(), f(0.0), "f32", x.clone(), one);
+                    self.pick("cmp.nan.f32", x.clone(), x, "f32", f(0.0), r)
                 }
                 other => {
                     return Err(self.e(format!(
@@ -4813,7 +4841,7 @@ impl<'m> Tr<'m> {
         }
         if !signed {
             // A carry out: all ones.
-            return Ok(self.pick("setp.lt.u32", r.clone(), a, "u32", Opnd::Imm(u32::MAX), r));
+            return Ok(self.pick("cmp.lt.u32", r.clone(), a, "u32", Opnd::Imm(u32::MAX), r));
         }
         // Overflow when the result's sign differs from both operands' (sum)
         // or from a's where a and b differ in sign (difference); the
@@ -4828,14 +4856,14 @@ impl<'m> Tr<'m> {
         };
         let sa = self.bin("shr.s32", a, Opnd::Imm(31));
         let sat = self.bin("xor.u32", sa, Opnd::Imm(0x7fff_ffff));
-        Ok(self.pick("setp.lt.s32", o, Opnd::Imm(0), "u32", sat, r))
+        Ok(self.pick("cmp.lt.s32", o, Opnd::Imm(0), "u32", sat, r))
     }
 
     /// `mad_sat(a, b, c)` on operands normalized from `iw` bits.
     fn mad_sat(&mut self, signed: bool, a: Opnd, b: Opnd, c: Opnd, iw: u32) -> SimResult<Opnd> {
         if iw <= 16 {
             // a * b + c fits in 32 bits: clamp it to the type.
-            let r = self.tri("mad.lo.u32", a, b, c);
+            let r = self.tri("mad.u32", a, b, c);
             return Ok(if signed {
                 let lo = Opnd::Imm((-(1i64 << (iw - 1))) as u32);
                 let t = self.bin("max.s32", r, lo);
@@ -4857,9 +4885,9 @@ impl<'m> Tr<'m> {
             let sl = self.bin("shr.s32", l2.clone(), Opnd::Imm(31));
             let sh = self.bin("shr.s32", h2.clone(), Opnd::Imm(31));
             let sat = self.bin("xor.u32", sh, Opnd::Imm(0x7fff_ffff));
-            Ok(self.pick("setp.eq.u32", h2, sl, "u32", l2, sat))
+            Ok(self.pick("cmp.eq.u32", h2, sl, "u32", l2, sat))
         } else {
-            Ok(self.pick("setp.eq.u32", h1, Opnd::Imm(0), "u32", l2, Opnd::Imm(u32::MAX)))
+            Ok(self.pick("cmp.eq.u32", h1, Opnd::Imm(0), "u32", l2, Opnd::Imm(u32::MAX)))
         }
     }
 
@@ -4873,10 +4901,10 @@ impl<'m> Tr<'m> {
         for _ in 0..2 {
             let up = self.bin("mul.f32", y.clone(), f(2f32.powi(127)));
             let nu = self.bin("sub.u32", n.clone(), Opnd::Imm(127));
-            self.emit(ins("setp.gt.s32", vec![Arg::R(P7.into()), Arg::U(n.clone()), Arg::U(Opnd::Imm(127))]));
+            self.emit(ins("cmp.gt.s32", vec![Arg::R(P7.into()), Arg::U(n.clone()), Arg::U(Opnd::Imm(127))]));
             let (y2, n2) = (self.nv(), self.nv());
-            self.emit(ins("selp.f32", vec![Arg::D(y2), Arg::U(up), Arg::U(y), Arg::R(P7.into())]));
-            self.emit(ins("selp.u32", vec![Arg::D(n2), Arg::U(nu), Arg::U(n), Arg::R(P7.into())]));
+            self.emit(ins("sel.f32", vec![Arg::D(y2), Arg::U(up), Arg::U(y), Arg::R(P7.into())]));
+            self.emit(ins("sel.u32", vec![Arg::D(n2), Arg::U(nu), Arg::U(n), Arg::R(P7.into())]));
             (y, n) = (Opnd::V(y2), Opnd::V(n2));
         }
         n = self.bin("min.s32", n, Opnd::Imm(127));
@@ -4884,12 +4912,12 @@ impl<'m> Tr<'m> {
             let dn = self.bin("mul.f32", y.clone(), f(2f32.powi(-102)));
             let nd = self.bin("add.u32", n.clone(), Opnd::Imm(102));
             self.emit(ins(
-                "setp.lt.s32",
+                "cmp.lt.s32",
                 vec![Arg::R(P7.into()), Arg::U(n.clone()), Arg::U(Opnd::Imm((-126i32) as u32))],
             ));
             let (y2, n2) = (self.nv(), self.nv());
-            self.emit(ins("selp.f32", vec![Arg::D(y2), Arg::U(dn), Arg::U(y), Arg::R(P7.into())]));
-            self.emit(ins("selp.u32", vec![Arg::D(n2), Arg::U(nd), Arg::U(n), Arg::R(P7.into())]));
+            self.emit(ins("sel.f32", vec![Arg::D(y2), Arg::U(dn), Arg::U(y), Arg::R(P7.into())]));
+            self.emit(ins("sel.u32", vec![Arg::D(n2), Arg::U(nd), Arg::U(n), Arg::R(P7.into())]));
             (y, n) = (Opnd::V(y2), Opnd::V(n2));
         }
         n = self.bin("max.s32", n, Opnd::Imm((-126i32) as u32));
@@ -4950,7 +4978,7 @@ impl<'m> Tr<'m> {
     /// nothing to order).
     fn fence(&mut self, order: &str, scope: Option<&str>) {
         if let Some(sc) = scope {
-            self.emit(ins(format!("membar.{order}.{sc}"), vec![]));
+            self.emit(ins(format!("fence.{order}.{sc}"), vec![]));
         }
     }
 
@@ -5021,10 +5049,10 @@ impl<'m> Tr<'m> {
     /// is a sub-group collective (a vote whose result is unused): under MIMD
     /// a thread waits there for the other threads of its sub-group. Local
     /// memory needs no fence (a CU's sub-groups see its accesses in order);
-    /// a global fence adds `membar`.
+    /// a global fence adds `fence`.
     fn subgroup_barrier(&mut self, global: Option<&str>) {
         self.fence("acq_rel", global);
-        self.emit(ins("vote.any.pred", vec![Arg::R(P7.into()), Arg::R(P7.into())]));
+        self.emit(ins("sgvote.any", vec![Arg::R(P7.into()), Arg::R(P7.into())]));
     }
 
     /// The value type of a sub-group function: a scalar 32-bit int or float.
@@ -5054,11 +5082,11 @@ impl<'m> Tr<'m> {
             op::GROUP_ALL | op::GROUP_ANY => {
                 let c = self.get(w[3])?;
                 let p = self.set_p7(c)?;
-                let mode = if i.op == op::GROUP_ANY { "vote.any.pred" } else { "vote.all.pred" };
+                let mode = if i.op == op::GROUP_ANY { "sgvote.any" } else { "sgvote.all" };
                 self.emit(ins(mode, vec![Arg::R(P7.into()), Arg::R(p.into())]));
                 let d = self.nv();
                 self.emit(ins(
-                    "selp.u32",
+                    "sel.u32",
                     vec![Arg::D(d), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), Arg::R(P7.into())],
                 ));
                 Opnd::V(d)
@@ -5067,7 +5095,7 @@ impl<'m> Tr<'m> {
                 self.group_type(w[0])?;
                 let mode = match i.op {
                     op::GROUP_BROADCAST | op::GROUP_NON_UNIFORM_SHUFFLE => "idx",
-                    op::GROUP_NON_UNIFORM_SHUFFLE_XOR => "bfly",
+                    op::GROUP_NON_UNIFORM_SHUFFLE_XOR => "xor",
                     op::GROUP_NON_UNIFORM_SHUFFLE_UP => "up",
                     _ => "down",
                 };
@@ -5077,7 +5105,7 @@ impl<'m> Tr<'m> {
                 }
                 let v = self.opnd(w[3])?;
                 let v = self.in_reg(v);
-                self.bin(&format!("shfl.{mode}.b32"), v, lane[0].clone())
+                self.bin(&format!("sgshuffle.{mode}.b32"), v, lane[0].clone())
             }
             _ => {
                 let sk = self.group_type(w[0])?;
@@ -5120,7 +5148,7 @@ impl<'m> Tr<'m> {
                 let p = self.set_p7(c)?;
                 let d = self.nv();
                 self.emit(ins(
-                    "selp.u32",
+                    "sel.u32",
                     vec![Arg::D(d), Arg::U(Opnd::Imm(1)), Arg::U(Opnd::Imm(0)), Arg::R(p.into())],
                 ));
                 let mn = if i.op == op::GROUP_ANY { "wgreduce.max.u32" } else { "wgreduce.min.u32" };
@@ -5129,14 +5157,14 @@ impl<'m> Tr<'m> {
             op::GROUP_BROADCAST => {
                 self.group_type(w[0])?;
                 // The source work-item's linear local id:
-                // x + ntid.x * (y + ntid.y * z).
+                // x + wgsize.x * (y + wgsize.y * z).
                 let id = self.comps(w[4])?;
                 let lin = match id.len() {
                     1 => id[0].clone(),
-                    2 => self.tri("mad.lo.u32", Opnd::S("%ntid.x"), id[1].clone(), id[0].clone()),
+                    2 => self.tri("mad.u32", Opnd::S("%wgsize.x"), id[1].clone(), id[0].clone()),
                     3 => {
-                        let yz = self.tri("mad.lo.u32", Opnd::S("%ntid.y"), id[2].clone(), id[1].clone());
-                        self.tri("mad.lo.u32", Opnd::S("%ntid.x"), yz, id[0].clone())
+                        let yz = self.tri("mad.u32", Opnd::S("%wgsize.y"), id[2].clone(), id[1].clone());
+                        self.tri("mad.u32", Opnd::S("%wgsize.x"), yz, id[0].clone())
                     }
                     _ => return Err(self.e("work_group_broadcast takes 1 to 3 local ids")),
                 };
@@ -5864,7 +5892,7 @@ impl<'m> Tr<'m> {
                     let multi = succs.len() > 1;
                     for (lit, l) in cases {
                         let tl = target(*l, multi);
-                        let _ = writeln!(body, "    setp.eq.u32 p7, {}, {}", fmt_op(sel, false), *lit as i32);
+                        let _ = writeln!(body, "    cmp.eq.u32 p7, {}, {}", fmt_op(sel, false), *lit as i32);
                         let _ = writeln!(body, "    @p7 bra {tl}");
                     }
                     let dl = target(*default, multi);
@@ -5884,7 +5912,7 @@ impl<'m> Tr<'m> {
         }
         let mut out = String::new();
         let _ = writeln!(out, "// Generated by simpipe from SPIR-V (OpenCL C kernel `{name}`).");
-        let _ = writeln!(out, "// Parameters (ld.param index):");
+        let _ = writeln!(out, "// Parameters (ld.arg index):");
         for p in &self.params_desc {
             let _ = writeln!(out, "//   {p}");
         }
@@ -5896,7 +5924,7 @@ impl<'m> Tr<'m> {
             let _ = writeln!(out, ".params {}", self.param_kinds.join(", "));
         }
         if self.shared_size > 0 {
-            let _ = writeln!(out, ".shared {}", self.shared_size);
+            let _ = writeln!(out, ".local {}", self.shared_size);
         }
         out.push_str(&body);
         Ok(out)
@@ -5952,6 +5980,8 @@ fn translate(m: &Module, f: &Func, kname: &str) -> SimResult<String> {
             params_desc: vec![],
             param_kinds: vec![],
             k64: HashMap::new(),
+            wi64: Default::default(),
+            wi_bump: Default::default(),
             hi64: HashMap::new(),
             rng: HashMap::new(),
             hi_cache: HashMap::new(),

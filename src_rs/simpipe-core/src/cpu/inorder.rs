@@ -3,7 +3,8 @@
 //! * Fine-grained multithreading with selectable thread policies
 //!   (RR / EVENT / COARSE / ICOUNT).
 //! * Per-thread fetch queues fed by a shared fetch port with configurable
-//!   fetch width, extra fetch delay and real L1I accesses.
+//!   fetch width, extra fetch delay and L1I accesses (through a fetch line
+//!   buffer: a fetch group in the line fetched last does not read the L1I).
 //! * In-order issue (optionally superscalar) with a per-register scoreboard,
 //!   optional bypass network and functional-unit structural hazards.
 //! * Configurable execute depth; branches resolve at a configurable stage;
@@ -41,12 +42,16 @@ struct HwThread {
     sb_lvl: Vec<u8>,
     fetch_busy_until: Cycle,
     fetch_stall_until: Cycle,
+    /// End of the refill after a mispredicted branch: fetch restarts at
+    /// `fetch_stall_until` and its first instructions can issue one fetch
+    /// latency later. Until then lost slots are bad speculation, as in the
+    /// out-of-order core.
+    badspec_until: Cycle,
     waiting_branch: bool,
     /// PC of the last mispredicted branch (charged its recovery cycles in
     /// the per-PC profile).
     badspec_pc: Addr,
     last_commit: Cycle,
-    last_line: u64,
     /// Commit cycles of this thread's in-flight ops (monotonic per thread).
     commits: VecDeque<Cycle>,
     insts: u64,
@@ -67,6 +72,10 @@ pub struct InOrderCore {
     /// the hardware threads): completion cycle, address and size.
     store_buf: VecDeque<(Cycle, MemInfo)>,
     fetch_rr: usize,
+    /// The fetch line buffer: the 64-byte line (in its thread's address
+    /// space) the core fetched last. A fetch group in that line reads the
+    /// buffer instead of the L1I, as in the out-of-order core.
+    fetch_line: u64,
     cur: usize,
     /// COARSE: cycle at which `cur` became the issuing thread.
     cur_since: Cycle,
@@ -78,7 +87,6 @@ pub struct InOrderCore {
     op_mix: [u64; OpClass::COUNT],
     profile: Option<crate::mem::guest::FastMap<Addr, crate::cpu::PcAcc>>,
     load_lat_acc: u64,
-    ready_scratch: Vec<bool>,
     /// Structure activity counters (lane histograms, occupancies).
     act: CoreActivity,
     /// Fetch-queue entries of all threads at the end of the last ticked
@@ -86,6 +94,9 @@ pub struct InOrderCore {
     last_fq: u64,
     pub last_commit: Cycle,
     pub done: bool,
+    /// The earliest commit cycle at the front of any thread's `commits`
+    /// (`Cycle::MAX` if none): before it, no thread has one to retire.
+    commit_min: Cycle,
 }
 
 /// Address-space offset of hardware thread `t`: bits 56..63, above guest
@@ -129,10 +140,10 @@ impl InOrderCore {
                 sb_lvl: vec![0; MAX_ARCH_REGS],
                 fetch_busy_until: 0,
                 fetch_stall_until: 0,
+                badspec_until: 0,
                 waiting_branch: false,
                 badspec_pc: 0,
                 last_commit: 0,
-                last_line: u64::MAX,
                 commits: VecDeque::new(),
                 insts: 0,
                 uops: 0,
@@ -145,6 +156,7 @@ impl InOrderCore {
             store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
             threads: hw,
             fetch_rr: 0,
+            fetch_line: u64::MAX,
             cur: 0,
             cur_since: 0,
             switch_until: 0,
@@ -154,7 +166,6 @@ impl InOrderCore {
             op_mix: [0; OpClass::COUNT],
             profile: if profile { Some(Default::default()) } else { None },
             load_lat_acc: 0,
-            ready_scratch: Vec::new(),
             act: CoreActivity {
                 fetch_hist: CoreActivity::hist(cfg.fetch_width),
                 issue_hist: CoreActivity::hist(cfg.issue_width),
@@ -163,6 +174,7 @@ impl InOrderCore {
             last_fq: 0,
             last_commit: 0,
             done: false,
+            commit_min: Cycle::MAX,
             core_id,
             cfg,
             ports,
@@ -270,31 +282,22 @@ impl InOrderCore {
         }
     }
 
+    /// The thread that issues this cycle under the thread policy. Readiness
+    /// is checked only as far as the choice needs it (round robin, event and
+    /// coarse look at the current thread and the next ready one after it),
+    /// so the cost does not grow with threads that cannot issue.
     fn select_thread(&mut self, now: Cycle) -> Option<usize> {
         let n = self.threads.len();
-        let mut ready = std::mem::take(&mut self.ready_scratch);
-        ready.clear();
-        ready.extend((0..n).map(|t| self.head_ready(t, now)));
-        let pick = self.pick_thread(&ready, now);
-        self.ready_scratch = ready;
-        pick
-    }
-
-    fn pick_thread(&mut self, ready: &[bool], now: Cycle) -> Option<usize> {
-        let n = ready.len();
-        if !ready.iter().any(|&r| r) {
-            return None;
-        }
-        let rr_from = |start: usize| (1..=n).map(|k| (start + k) % n).find(|&t| ready[t]);
+        let cur = self.cur;
+        let rr_from = |me: &Self| (1..=n).map(|k| (cur + k) % n).find(|&t| me.head_ready(t, now));
         let pick = match self.cfg.thread_policy {
-            ThreadPolicy::Rr => rr_from(self.cur),
+            ThreadPolicy::Rr => rr_from(self),
             ThreadPolicy::Event => {
-                let keep =
-                    ready[self.cur] && self.threads[self.cur].fq.front().map(|f| is_event(&f.uop)).unwrap_or(false);
+                let keep = self.threads[cur].fq.front().is_some_and(|f| is_event(&f.uop)) && self.head_ready(cur, now);
                 if keep {
-                    Some(self.cur)
+                    Some(cur)
                 } else {
-                    rr_from(self.cur)
+                    rr_from(self)
                 }
             }
             ThreadPolicy::Coarse => {
@@ -302,9 +305,10 @@ impl InOrderCore {
                 // has expired and another thread is ready.
                 let q = self.cfg.switch_quantum as u64;
                 let expired = q > 0 && now >= self.cur_since + q;
-                match rr_from(self.cur) {
-                    Some(o) if !ready[self.cur] || (expired && o != self.cur) => Some(o),
-                    _ if ready[self.cur] => Some(self.cur),
+                let ready_cur = self.head_ready(cur, now);
+                match rr_from(self) {
+                    Some(o) if !ready_cur || (expired && o != cur) => Some(o),
+                    _ if ready_cur => Some(cur),
                     other => other,
                 }
             }
@@ -312,8 +316,8 @@ impl InOrderCore {
             // issued last, then the threads after it in order: with equal
             // counts ICOUNT keeps issuing from one thread, like COARSE.
             ThreadPolicy::Icount => (0..n)
-                .filter(|&t| ready[t])
-                .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - self.cur) % n)),
+                .filter(|&t| self.head_ready(t, now))
+                .min_by_key(|&t| (self.threads[t].commits.len() + self.threads[t].fq.len(), (t + n - cur) % n)),
         };
         if let Some(p) = pick {
             if p != self.cur && self.cfg.thread_policy == ThreadPolicy::Coarse {
@@ -382,7 +386,7 @@ impl InOrderCore {
                     }
                     if u.class == OpClass::Atomic {
                         // The read-modify-write also writes the line.
-                        self.ports.store(mem, m.addr, u.pc, complete);
+                        self.ports.store(mem, m.addr, m.size as u32, u.pc, complete);
                     }
                     mem_lat = (complete - now) as u32;
                     self.load_lat_acc += complete - now;
@@ -390,11 +394,12 @@ impl InOrderCore {
                 } else {
                     let done = match self.profile.as_mut() {
                         Some(p) => {
-                            let (done, depth) = self.ports.store_depth(mem, m.addr, u.pc, now + lat as u64);
+                            let (done, depth) =
+                                self.ports.store_depth(mem, m.addr, m.size as u32, u.pc, now + lat as u64);
                             p.entry(u.pc).or_default().miss(depth);
                             done
                         }
-                        None => self.ports.store(mem, m.addr, u.pc, now + lat as u64),
+                        None => self.ports.store(mem, m.addr, m.size as u32, u.pc, now + lat as u64),
                     };
                     self.store_buf.retain(|&(t, _)| t > now);
                     self.store_buf.push_back((done, m));
@@ -433,11 +438,15 @@ impl InOrderCore {
             if f.mispredicted {
                 let resolve = now + self.cfg.branch_resolve_stage as u64;
                 th.fetch_stall_until = resolve + self.cfg.mispredict_penalty as u64;
+                th.badspec_until = th.fetch_stall_until + self.ports.l1i_latency as u64 + self.cfg.fetch_delay as u64;
                 th.waiting_branch = false;
             }
             let commit = th.last_commit.max(complete).max(now + stages);
             th.last_commit = commit;
             th.commits.push_back(commit);
+            // (A thread's commit cycles never decrease, so only a new front
+            // can lower the minimum.)
+            self.commit_min = self.commit_min.min(commit);
             th.uops += 1;
             if u.last_uop {
                 th.insts += 1;
@@ -506,11 +515,18 @@ impl InOrderCore {
         let block_bytes = (fw * 4) as u64;
         let first_pc = self.threads[t].ctx.peek().unwrap().pc;
         let line = first_pc >> 6;
-        let t_line = self.ports.fetch(mem, first_pc.wrapping_add(self.threads[t].ctx.addr_space), now);
+        let addr = first_pc.wrapping_add(self.threads[t].ctx.addr_space);
+        let t_line = if addr >> 6 == self.fetch_line {
+            // Still in the line buffer (filled by the previous fetch, which
+            // held the port until a miss had returned the line).
+            now + self.ports.l1i_latency as u64
+        } else {
+            self.fetch_line = addr >> 6;
+            self.ports.fetch(mem, addr, now)
+        };
         let ready = t_line.max(now + self.ports.l1i_latency as u64) + self.cfg.fetch_delay as u64;
         let block = first_pc / block_bytes;
         let th = &mut self.threads[t];
-        th.last_line = line;
         let miss = t_line > now + self.ports.l1i_latency as u64;
         // The fetch pipeline accepts one request per cycle; an I-cache miss
         // (or the legacy blocking mode) holds the port until the data returns.
@@ -614,6 +630,7 @@ impl InOrderCore {
     /// Re-activate a core that drained because its streams hit a limit.
     pub fn resume(&mut self) {
         self.done = false;
+        self.fetch_line = u64::MAX;
         for th in self.threads.iter_mut() {
             th.done = false;
         }
@@ -623,15 +640,23 @@ impl InOrderCore {
         if self.done {
             return false;
         }
-        for th in self.threads.iter_mut() {
-            while th.commits.front().is_some_and(|&c| c <= now) {
-                th.commits.pop_front();
+        if now >= self.commit_min {
+            let mut first = Cycle::MAX;
+            for th in self.threads.iter_mut() {
+                while th.commits.front().is_some_and(|&c| c <= now) {
+                    th.commits.pop_front();
+                }
+                if let Some(&c) = th.commits.front() {
+                    first = first.min(c);
+                }
             }
+            self.commit_min = first;
         }
         let issued = self.issue(now, mem);
         let fetched = self.fetch(now, mem);
         self.account(now, issued, 1);
-        self.last_fq = self.threads.iter().map(|t| t.fq.len() as u64).sum();
+        // Issue popped `issued` entries, fetch pushed `fetched`.
+        self.last_fq = self.last_fq + fetched as u64 - issued as u64;
         let a = &mut self.act;
         a.fetched += fetched as u64;
         a.issued += issued as u64;
@@ -674,7 +699,7 @@ impl InOrderCore {
         let mut serialize = false;
         let mut badspec = false;
         for (t, th) in self.threads.iter().enumerate() {
-            if th.waiting_branch || (now < th.fetch_stall_until && th.fq.is_empty()) {
+            if th.waiting_branch || Self::refilling(th, now) {
                 badspec = true;
             }
             if let Some(f) = th.fq.front() {
@@ -729,6 +754,15 @@ impl InOrderCore {
         }
     }
 
+    /// Thread `th` is refilling after a mispredicted branch resolved: fetch
+    /// has not restarted yet, or what it fetched since cannot issue before
+    /// the fetch latency has passed (an I-cache miss beyond that is front
+    /// end).
+    #[inline]
+    fn refilling(th: &HwThread, now: Cycle) -> bool {
+        now < th.badspec_until && th.fq.front().is_none_or(|f| f.ready > now)
+    }
+
     /// Deepest top-down memory level among the in-flight loads `u` waits
     /// for at `now`: those producing its sources, and those whose pending
     /// write of one of its destinations holds it (see `waw_until`).
@@ -751,14 +785,14 @@ impl InOrderCore {
     /// is fetched but cannot issue (by cause: a load at the L1, L2, L3 or
     /// memory, the store buffer, or the core: operands, functional units,
     /// serialization), and the cycles a thread sits drained after a
-    /// mispredicted branch resolved, until fetch restarts, to that branch. A head that is ready but loses
+    /// mispredicted branch resolved, until its refill ends, to that branch. A head that is ready but loses
     /// the issue slot to another thread is not stalled, and neither is the
     /// thread that issued this cycle.
     fn profile_stalls(&mut self, now: Cycle, issued: usize, k: u64) {
         let mut charges: Vec<(Addr, usize, bool)> = Vec::new();
         for (t, th) in self.threads.iter().enumerate() {
-            // Drained behind a resolved misprediction, until fetch restarts.
-            if now < th.fetch_stall_until && th.fq.is_empty() {
+            // Drained behind a resolved misprediction, until the refill ends.
+            if Self::refilling(th, now) {
                 charges.push((th.badspec_pc, 0, true));
                 continue;
             }
@@ -793,7 +827,7 @@ impl InOrderCore {
             t = self.switch_until;
         }
         for (i, th) in self.threads.iter().enumerate() {
-            for c in [th.fetch_busy_until, th.fetch_stall_until] {
+            for c in [th.fetch_busy_until, th.fetch_stall_until, th.badspec_until] {
                 if c > now {
                     t = t.min(c);
                 }

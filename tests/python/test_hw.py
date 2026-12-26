@@ -38,9 +38,9 @@ def tile_kernel(op, regs):
     C, D buffers."""
     rd, ra, rb, rc = regs
     base = {"a": 16, "b": 16 + ra, "c": 16 + ra + rb, "d": 16 + ra + rb + rc}
-    s = ".kernel t\nld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r3, [3]\nmov r4, %laneid\n"
+    s = ".kernel t\nld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nld.arg r3, [3]\nmov r4, %lane\n"
     for p, (key, n) in enumerate((("a", ra), ("b", rb), ("c", rc))):
-        s += f"mul.lo.u32 r5, r4, {4 * n}\nadd r5, r5, r{p}\n"
+        s += f"mul.u32 r5, r4, {4 * n}\nadd r5, r5, r{p}\n"
         for j in range(n):
             s += f"ld.global.b32 r{base[key] + j}, [r5+{4 * j}]\n"
 
@@ -48,7 +48,7 @@ def tile_kernel(op, regs):
         return f"{{r{b}..r{b + n - 1}}}"
 
     s += f"{op} {v(base['d'], rd)}, {v(base['a'], ra)}, {v(base['b'], rb)}, {v(base['c'], rc)}\n"
-    s += f"mul.lo.u32 r5, r4, {4 * rd}\nadd r5, r5, r3\n"
+    s += f"mul.u32 r5, r4, {4 * rd}\nadd r5, r5, r3\n"
     for j in range(rd):
         s += f"st.global.b32 [r5+{4 * j}], r{base['d'] + j}\n"
     return s
@@ -87,7 +87,7 @@ def words(x):
 TILE_S8 = {"name": "mma", "impl": "builtin:tile_mma", "params": {"input": "s8"}}
 PY_TILE_S8 = {"name": "pymma", "impl": "python:simpipe.hw.examples:TileMma", "params": {"input": "i8"}}
 SIMPLE = (
-    ".kernel k\nld.param r0, [0]\nmov r1, %tid.x\nxop.u r2, r1\nshl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2"
+    ".kernel k\nld.arg r0, [0]\nmov r1, %lid.x\nxop.u r2, r1\nshl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2"
 )
 
 
@@ -230,12 +230,12 @@ def test_python_tile_mma_f16_is_close_to_tmac():
 
 def test_sg_dot_python_matches_builtin_with_a_partial_sg():
     kernel = """.kernel d
-        ld.param r0, [0]
-        mov r1, %laneid
+        ld.arg r0, [0]
+        mov r1, %lane
         cvt.f32.u32 r2, r1
         add.f32 r3, r2, 0.25
         mov r5, 7
-        setp.lt.u32 p0, r1, 20
+        cmp.lt.u32 p0, r1, 20
         @p0 xop.UNIT r5, r2, r3
         shl r6, r1, 2
         add r6, r6, r0

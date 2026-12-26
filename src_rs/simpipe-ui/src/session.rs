@@ -1,31 +1,27 @@
-//! Session persistence and the Settings window.
+//! Session persistence.
 //!
 //! The app remembers, between runs, the machine configuration, the last
-//! program, the interface scale and a list of recent files (eframe stores
-//! them in its app-data folder; it also keeps the window size and panel
-//! widths). Screenshot and video modes never read or write this state, so
-//! they always start from the same defaults.
+//! program, the settings (see `settings.rs`) and a list of recent files
+//! (eframe stores them in its app-data folder; it also keeps the window size
+//! and panel widths). Screenshot and video modes never read or write this
+//! state, so they always start from the same defaults.
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, vec2, Align2, Key, RichText};
+use eframe::egui::{self, Key, RichText};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use simpipe_core::config::{self, SimConfig};
 use simpipe_core::gpu;
 
 use crate::app::{ui_cpu_defaults, ui_gpu_defaults, App, Level, Mode, Tab};
+pub use crate::settings::{clamp_scale, Settings};
 use crate::theme;
-use crate::widgets::{self, Icon, Kind};
 
 /// Storage key of the session.
 const KEY: &str = "simpipe.session";
-/// Recent files kept.
-pub const RECENT_MAX: usize = 12;
-/// Interface scales offered (the zoom factor).
-pub const SCALES: [f32; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
-pub const SCALE_MIN: f32 = 0.75;
-pub const SCALE_MAX: f32 = 2.0;
+/// Recent files kept at most (the Files settings choose how many, up to this).
+pub const RECENT_MAX: usize = 30;
 
 /// What a recent file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,27 +85,6 @@ fn same_path(a: &str, b: &str, windows: bool) -> bool {
     }
 }
 
-/// Preferences set in the Settings window.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    /// Interface scale (egui zoom factor), [`SCALE_MIN`]..=[`SCALE_MAX`].
-    pub ui_scale: f32,
-    /// Load the last program again at start (paused).
-    pub reopen_last: bool,
-    /// Python components (development mode); mirrors the Python-mode state
-    /// file, which the CLI shares.
-    pub python_components: bool,
-    /// The system Python to set the environment up from (empty: search).
-    pub python_path: String,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings { ui_scale: 1.0, reopen_last: true, python_components: false, python_path: String::new() }
-    }
-}
-
 /// Everything saved between runs.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,15 +101,16 @@ pub struct Saved {
     /// The last program, trace or kernel opened from a file.
     pub last_program: Option<String>,
     pub speed_idx: Option<usize>,
+    /// The Console's and the Events tab's display options.
+    pub views: ViewPrefs,
 }
 
-/// Clamp a scale into the offered range (non-finite values reset to 100%).
-pub fn clamp_scale(s: f32) -> f32 {
-    if s.is_finite() {
-        s.clamp(SCALE_MIN, SCALE_MAX)
-    } else {
-        1.0
-    }
+/// Display options of the Console and Events tabs, kept between runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewPrefs {
+    pub console: crate::console::ConsolePrefs,
+    pub events: crate::events::EventPrefs,
 }
 
 /// Parse a saved session field by field: a field that no longer reads
@@ -148,12 +124,8 @@ pub fn parse(text: &str) -> Saved {
             *into = v;
         }
     }
-    if let Some(Value::Object(st)) = m.get("settings") {
-        field(st, "ui_scale", &mut s.settings.ui_scale);
-        field(st, "reopen_last", &mut s.settings.reopen_last);
-        field(st, "python_components", &mut s.settings.python_components);
-        field(st, "python_path", &mut s.settings.python_path);
-    }
+    // Versioned and migrated (see `settings.rs`).
+    s.settings = Settings::from_saved(m.get("settings"));
     if let Some(Value::Array(r)) = m.get("recent") {
         s.recent.0 = r.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
     }
@@ -164,7 +136,10 @@ pub fn parse(text: &str) -> Saved {
     field(&m, "gpu_cfg", &mut s.gpu_cfg);
     field(&m, "last_program", &mut s.last_program);
     field(&m, "speed_idx", &mut s.speed_idx);
-    s.settings.ui_scale = clamp_scale(s.settings.ui_scale);
+    if let Some(Value::Object(v)) = m.get("views") {
+        field(v, "console", &mut s.views.console);
+        field(v, "events", &mut s.views.events);
+    }
     s.recent.0.truncate(RECENT_MAX);
     s
 }
@@ -181,6 +156,8 @@ pub struct Session {
     /// Screenshot or video mode: nothing is read or written.
     pub capture: bool,
     pub settings_open: bool,
+    /// The Settings window's view state (section, search, confirmations).
+    pub ui: crate::settings_ui::SettingsUi,
     /// The scale applied to the context last.
     applied_scale: Option<f32>,
     /// The minimum window size sent last (points).
@@ -348,7 +325,8 @@ pub fn sc(key: &str) -> String {
 }
 
 impl App {
-    /// Restore the saved session (not in screenshot or video mode).
+    /// Restore the saved session (not in screenshot or video mode), then
+    /// put the settings into effect.
     pub(crate) fn restore_session(&mut self, storage: Option<&dyn eframe::Storage>, ctx: &egui::Context) {
         self.session.capture = self.shots.is_some() || self.video.is_some();
         if self.session.capture {
@@ -358,36 +336,51 @@ impl App {
                 self.session.settings.ui_scale = clamp_scale(z);
                 ctx.set_zoom_factor(self.session.settings.ui_scale);
             }
+            self.apply_settings(ctx);
             return;
         }
-        let Some(text) = storage.and_then(|s| s.get_string(KEY)) else { return };
-        let saved = parse(&text);
+        if let Some(text) = storage.and_then(|s| s.get_string(KEY)) {
+            self.restore_saved(parse(&text), ctx);
+        }
+        self.apply_settings(ctx);
+    }
+
+    /// Restore a parsed session.
+    pub(crate) fn restore_saved(&mut self, saved: Saved, ctx: &egui::Context) {
         self.session.settings = saved.settings.clone();
+        let st = &saved.settings;
+        self.console.prefs = saved.views.console;
+        self.events.prefs = saved.views.events;
         self.session.recent = saved.recent.clone();
-        ctx.set_zoom_factor(self.session.settings.ui_scale);
-        self.session.applied_scale = Some(self.session.settings.ui_scale);
-        if let (Some(c), true) = (config::preset(&saved.preset), !saved.preset.is_empty()) {
-            self.preset = saved.preset.clone();
+        self.session.recent.0.truncate(st.recent_max);
+        ctx.set_zoom_factor(st.ui_scale);
+        self.session.applied_scale = Some(st.ui_scale);
+        // The machines: the ones chosen in Settings, else the last ones
+        // (with their edits).
+        let cpu = if st.cpu_machine.is_empty() { saved.preset.clone() } else { st.cpu_machine.clone() };
+        if let (Some(c), true) = (config::preset(&cpu), !cpu.is_empty()) {
+            self.preset = cpu.clone();
             self.cfg_editor.defaults = serde_json::to_value(&c).unwrap_or_default();
             self.cfg_value = serde_json::to_value(ui_cpu_defaults(c)).unwrap_or_default();
-        } else if !saved.preset.is_empty() && !self.set_machine(&saved.preset) {
+        } else if !cpu.is_empty() && !self.set_machine(&cpu) {
             // An architecture that is gone: the default machine instead.
-            self.toast(Level::Warn, format!("architecture {} is no longer available; using ooo-medium", saved.preset));
+            self.toast(Level::Warn, format!("architecture {cpu} is no longer available; using ooo-medium"));
         }
         // A saved configuration that no longer parses (a newer or older
         // version) is dropped for the preset's.
-        if let Some(v) = saved.cfg {
+        if let (Some(v), true) = (saved.cfg, st.cpu_machine.is_empty()) {
             match restored_cpu(v) {
                 Ok(v) => self.cfg_value = v,
                 Err(e) => self.log(Level::Warn, format!("saved configuration not restored: {e}")),
             }
         }
-        if let (Some(c), true) = (gpu::preset(&saved.gpu_preset), !saved.gpu_preset.is_empty()) {
-            self.gpu_preset = saved.gpu_preset.clone();
+        let gpu = if st.gpu_machine.is_empty() { saved.gpu_preset.clone() } else { st.gpu_machine.clone() };
+        if let (Some(c), true) = (gpu::preset(&gpu), !gpu.is_empty()) {
+            self.gpu_preset = gpu.clone();
             self.gpu_editor.defaults = serde_json::to_value(&c).unwrap_or_default();
             self.gpu_cfg_value = serde_json::to_value(ui_gpu_defaults(c)).unwrap_or_default();
         }
-        if let Some(v) = saved.gpu_cfg.and_then(restored_gpu) {
+        if let (Some(v), true) = (saved.gpu_cfg.and_then(restored_gpu), st.gpu_machine.is_empty()) {
             self.gpu_cfg_value = v;
         }
         if let Some(i) = saved.speed_idx.filter(|i| *i < crate::app::SPEEDS.len()) {
@@ -397,7 +390,7 @@ impl App {
             self.mode = Mode::Gpu;
         }
         self.session.last_program = saved.last_program.clone();
-        if self.session.settings.reopen_last {
+        if st.reopen_last {
             self.session.pending_reopen = saved.last_program.map(PathBuf::from).filter(|p| p.exists());
         }
     }
@@ -414,6 +407,7 @@ impl App {
             gpu_cfg: Some(self.gpu_cfg_value.clone()),
             last_program: self.session.last_program.clone(),
             speed_idx: Some(self.speed_idx),
+            views: ViewPrefs { console: self.console.prefs, events: self.events.prefs },
         }
     }
 
@@ -429,6 +423,7 @@ impl App {
     /// Remember a file in the Recent list (and as the last program).
     pub(crate) fn note_recent(&mut self, path: &Path, kind: RecentKind) {
         self.session.recent.push(path, kind);
+        self.session.recent.0.truncate(self.session.settings.recent_max);
         if kind == RecentKind::Program {
             self.session.pending_reopen = None;
             self.session.last_program = self.session.recent.0.first().map(|r| r.path.clone());
@@ -446,6 +441,10 @@ impl App {
                 self.tab = Tab::Home;
                 self.mode = mode;
             }
+        }
+        // A setting changed (in Settings, or a reset): put it into effect.
+        if self.session.ui.applied.as_ref() != Some(&self.session.settings) {
+            self.apply_settings(ctx);
         }
         if self.session.capture {
             return;
@@ -555,107 +554,6 @@ impl App {
             self.session.recent.0.clear();
         }
     }
-
-    /// The Settings window: interface scale, session options and the
-    /// keyboard reference.
-    pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.session.settings_open {
-            // Read the Python-mode state again next time Settings opens.
-            self.py.refreshed = false;
-            return;
-        }
-        let mut open = true;
-        let mut reset = false;
-        let room = (ctx.content_rect().height() - 110.0).max(200.0);
-        egui::Window::new(RichText::new("Settings").family(theme::semibold()).size(15.0).color(theme::TEXT))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(600.0)
-            // Below the top bar; in short windows (or at a large scale) the
-            // content scrolls.
-            .max_height(room)
-            .min_height(room.min(780.0))
-            .vscroll(true)
-            .anchor(Align2::CENTER_TOP, vec2(0.0, 64.0))
-            .frame(crate::theme::dialog_frame())
-            .show(ctx, |ui| {
-                // Narrow windows (or a large scale): as wide as there is room.
-                ui.set_width(600.0f32.min(ctx.content_rect().width() - 80.0).max(280.0));
-                ui.label(theme::caption("Interface scale"));
-                let cur = self.session.settings.ui_scale;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for s in SCALES {
-                        let sel = (s - cur).abs() < 0.005;
-                        let label = format!("{:.0}%", s * 100.0);
-                        let r = ui.add(egui::Button::selectable(sel, RichText::new(label).family(theme::semibold())));
-                        if r.clicked() {
-                            self.session.settings.ui_scale = s;
-                        }
-                    }
-                });
-                let mut pct = cur * 100.0;
-                ui.spacing_mut().slider_width = 320.0;
-                let slider = egui::Slider::new(&mut pct, SCALE_MIN * 100.0..=SCALE_MAX * 100.0)
-                    .step_by(5.0)
-                    .fixed_decimals(0)
-                    .suffix("%")
-                    .text("scale");
-                // Apply on release, so the slider does not move under the pointer.
-                let r = ui.add(slider);
-                if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                    self.session.settings.ui_scale = clamp_scale(pct / 100.0);
-                }
-                ui.label(theme::hint(format!(
-                    "Everything scales, text included. Keyboard: {} / {} / {} (zoom in, out, reset).",
-                    sc("Plus"),
-                    sc("Minus"),
-                    sc("0")
-                )));
-                ui.add_space(10.0);
-                ui.label(theme::caption("Session"));
-                ui.checkbox(&mut self.session.settings.reopen_last, "Reopen the last program at start (paused)");
-                ui.label(theme::hint(
-                    "The configuration, the recent files, the window size and the panel widths are always kept.",
-                ));
-                ui.horizontal(|ui| {
-                    let n = self.session.recent.0.len();
-                    ui.add_enabled_ui(n > 0, |ui| {
-                        if widgets::button(ui, None, &format!("Clear recent files ({n})"), Kind::Secondary).clicked() {
-                            self.session.recent.0.clear();
-                        }
-                    });
-                    if widgets::button(ui, Some(Icon::Reset), "Restore default settings", Kind::Ghost)
-                        .on_hover_text("Interface scale 100% and the default session options")
-                        .clicked()
-                    {
-                        reset = true;
-                    }
-                });
-                ui.add_space(10.0);
-                self.python_settings_section(ui);
-                ui.add_space(10.0);
-                ui.label(theme::caption("Keyboard"));
-                egui::Grid::new("keys").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
-                    for (k, d) in shortcut_list() {
-                        ui.label(RichText::new(k).monospace().color(theme::TEXT));
-                        ui.label(theme::hint(d));
-                        ui.end_row();
-                    }
-                });
-            });
-        if reset {
-            // Python mode is not a display preference: it stays as it is.
-            let (py, path) = (self.session.settings.python_components, self.session.settings.python_path.clone());
-            self.session.settings = Settings { python_components: py, python_path: path, ..Settings::default() };
-        }
-        // Escape closes the window when no text field has focus.
-        if ctx.input(|i| i.key_pressed(Key::Escape)) && !ctx.egui_wants_keyboard_input() {
-            open = false;
-        }
-        self.session.settings_open = open;
-    }
 }
 
 impl App {
@@ -691,7 +589,7 @@ impl App {
             self.load_config();
         }
         if settings {
-            self.session.settings_open = !self.session.settings_open;
+            self.toggle_settings();
         }
         let tabs: &[Tab] = if self.mode == Mode::Cpu { &Tab::CPU } else { &Tab::GPU };
         let cur = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
@@ -730,7 +628,10 @@ pub fn shortcut_list() -> Vec<(String, String)> {
         (format!("{c}+E"), "Export the run's statistics (JSON)"),
         (format!("{c}+Shift+E"), "Export the window as an image (PNG)"),
         (format!("{c}+Enter"), "Launch the kernel (GPU mode)"),
-        (format!("{c}+F"), "Filter the pipeline diagram (Pipeline tab)"),
+        (format!("{c}+F"), "Filter the pipeline diagram; search the Console and the Events"),
+        ("Enter / Shift+Enter".into(), "Console search: next / previous match"),
+        ("End / Home".into(), "Console: follow the newest output / go to the oldest"),
+        (format!("{c}+A, {c}+C"), "Console: select every line, copy the selection"),
         (format!("{c}+1 .. {c}+8"), "Go to the first .. eighth tab"),
         (format!("{c}+9"), "Go to the last tab"),
         ("Ctrl+Tab".into(), "Next tab (Ctrl+Shift+Tab: previous)"),
@@ -751,6 +652,7 @@ pub fn shortcut_list() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::{SCALES, SCALE_MAX, SCALE_MIN};
 
     #[test]
     fn number_shortcuts_reach_the_last_tab() {
@@ -782,11 +684,11 @@ mod tests {
     #[test]
     fn recent_files_dedupe_and_cap() {
         let mut r = Recent::default();
-        for i in 0..20 {
+        for i in 0..RECENT_MAX + 8 {
             r.push(Path::new(&format!("/nonexistent/p{i}.elf")), RecentKind::Program);
         }
         assert_eq!(r.0.len(), RECENT_MAX);
-        assert_eq!(r.0[0].path, "/nonexistent/p19.elf", "newest first");
+        assert_eq!(r.0[0].path, format!("/nonexistent/p{}.elf", RECENT_MAX + 7), "newest first");
         r.push(Path::new("/nonexistent/p10.elf"), RecentKind::Program);
         assert_eq!(r.0[0].path, "/nonexistent/p10.elf", "re-opening moves it to the top");
         assert_eq!(r.0.iter().filter(|x| x.path == "/nonexistent/p10.elf").count(), 1);
@@ -824,8 +726,13 @@ mod tests {
         s.recent.push(Path::new("/nonexistent/a.json"), RecentKind::Results);
         s.last_program = Some("/nonexistent/prog".into());
         s.speed_idx = Some(3);
+        s.views.console = crate::console::ConsolePrefs { wrap: true, line_numbers: false };
+        s.views.events.levels = [false, true, true];
+        s.views.events.sources[2] = false;
         let back = parse(&serde_json::to_string(&s).unwrap());
         assert_eq!(back, s);
+        // Sessions of earlier versions have no view options: the defaults.
+        assert_eq!(parse("{\"mode\": \"cpu\"}").views, ViewPrefs::default());
         // Garbage, missing fields and out-of-range scales fall back to defaults.
         assert_eq!(parse("not json"), Saved::default());
         assert_eq!(parse("{}").settings, Settings::default());

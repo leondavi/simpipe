@@ -9,7 +9,6 @@
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
 
 use simpipe_core::config::SimConfig;
 use simpipe_core::gpu;
@@ -124,6 +123,39 @@ fn printer(echo: bool, to_stdout: bool) -> impl FnMut(DelegateEvent) {
     }
 }
 
+/// The outcome of [`delegate_interruptibly`].
+enum Delegated {
+    Done(Result<pymode::DelegateResult, SimError>),
+    /// Stopped by Ctrl-C (or SIGTERM, SIGHUP): the exit status to report.
+    Interrupted(ExitCode),
+}
+
+/// Run `req` in the Python environment. The child does not get the
+/// console's Ctrl-C: the first interrupt sends it the protocol's cancel
+/// (it stops at its next step and ends), and it is killed if it has not
+/// ended after a short grace period; a second interrupt ends simpipe at
+/// once (the child then sees the end of its standard input and exits).
+fn delegate_interruptibly(req: &pymode::DelegateRequest, on: &mut dyn FnMut(DelegateEvent)) -> Delegated {
+    let guard = crate::interrupt::Guard::install();
+    let res = pymode::delegate(req, on, &crate::interrupt::CANCEL);
+    match guard.exit_status() {
+        Some(code) => {
+            errln!("simpipe: interrupted");
+            Delegated::Interrupted(ExitCode::from(code))
+        }
+        None => Delegated::Done(res),
+    }
+}
+
+/// `v` (statistics from the Python environment) with `schema_version`,
+/// which an environment of the same simpipe version sends already.
+fn with_schema_version(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(m) = v.as_object_mut() {
+        m.entry("schema_version").or_insert(simpipe_core::stats::SCHEMA_VERSION.into());
+    }
+    v
+}
+
 /// The `python_components` section of the statistics, as text.
 fn components_report(v: &serde_json::Value) -> String {
     let Some(map) = v.get("python_components").and_then(|m| m.as_object()).filter(|m| !m.is_empty()) else {
@@ -186,7 +218,10 @@ pub fn run_cpu(c: SimConfig, r: CpuRun) -> Result<ExitCode, SimError> {
     if let Some(p) = &r.io.stdin {
         req.stdin_b64 = util::b64_encode(&crate::read_guest_input(Path::new(p))?);
     }
-    let res = pymode::delegate(&req, &mut printer(r.echo, to_stdout), &AtomicBool::new(false))?;
+    let res = match delegate_interruptibly(&req, &mut printer(r.echo, to_stdout)) {
+        Delegated::Done(res) => res?,
+        Delegated::Interrupted(code) => return Ok(code),
+    };
     if res.stats.is_null() {
         return Err(SimError::Other("the Python environment sent no statistics".into()));
     }
@@ -220,14 +255,14 @@ pub fn run_cpu(c: SimConfig, r: CpuRun) -> Result<ExitCode, SimError> {
     if r.energy {
         err!("{}", stats.energy.report());
     }
-    crate::warn_unknown_syscalls(&stats);
+    crate::warn_about_run(&stats);
     if let Some(path) = &r.json {
         // The statistics as sent (with `python_components`).
         let mut v = value;
         if let Some(m) = v.get_mut("meta") {
             m["command"] = serde_json::to_value(&stats.meta.command).unwrap();
         }
-        crate::write_output(path, &serde_json::to_string_pretty(&v).unwrap())?;
+        crate::write_output(path, &serde_json::to_string_pretty(&with_schema_version(v)).unwrap())?;
     }
     if let Some(dir) = &r.io.out_dir {
         if !r.quiet {
@@ -245,8 +280,9 @@ pub struct GpuRun<'a> {
     pub kernel_name: Option<String>,
     pub grid: [u32; 3],
     pub block: [u32; 3],
-    /// `(type, values)` of each `--buffer`, initialized here.
-    pub buffers: Vec<(String, Vec<u32>)>,
+    /// `(type, count, initial contents)` of each `--buffer`, initialized
+    /// here (empty contents: all zero).
+    pub buffers: Vec<(String, usize, Vec<u8>)>,
     pub scalars: Vec<u32>,
     /// The kernel's parameters, bound to the buffers and scalars (see
     /// `gpu::Kernel::bind`).
@@ -262,11 +298,10 @@ pub struct GpuRun<'a> {
 pub fn run_gpu(g: gpu::GpuConfig, r: GpuRun) -> Result<ExitCode, SimError> {
     let to_err = crate::is_stdout(&r.json);
     let mut plan = pymode::GpuPlan::default();
-    for (_, vals) in &r.buffers {
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    for (_, n, bytes) in &r.buffers {
         plan.buffers.push(pymode::PlanBuffer {
-            bytes: bytes.len() as u64,
-            init_b64: util::b64_encode(&bytes),
+            bytes: 4 * *n as u64,
+            init_b64: util::b64_encode(bytes),
             download: r.show > 0,
         });
     }
@@ -296,7 +331,10 @@ pub fn run_gpu(g: gpu::GpuConfig, r: GpuRun) -> Result<ExitCode, SimError> {
         }),
         ..Default::default()
     };
-    let res = pymode::delegate(&req, &mut printer(false, false), &AtomicBool::new(false))?;
+    let res = match delegate_interruptibly(&req, &mut printer(false, false)) {
+        Delegated::Done(res) => res?,
+        Delegated::Interrupted(code) => return Ok(code),
+    };
     if res.stats.is_null() {
         return Err(SimError::Other("the Python environment sent no statistics".into()));
     }
@@ -310,8 +348,8 @@ pub fn run_gpu(g: gpu::GpuConfig, r: GpuRun) -> Result<ExitCode, SimError> {
     if r.energy {
         crate::say(to_err, &st.energy.report());
     }
-    for (i, (ty, vals)) in r.buffers.iter().enumerate() {
-        let n = vals.len();
+    for (i, (ty, n, _)) in r.buffers.iter().enumerate() {
+        let n = *n;
         let m = r.show.min(n);
         if m == 0 {
             continue;
@@ -337,7 +375,7 @@ pub fn run_gpu(g: gpu::GpuConfig, r: GpuRun) -> Result<ExitCode, SimError> {
         err!("{comp}");
     }
     if let Some(p) = &r.json {
-        crate::write_output(p, &serde_json::to_string_pretty(&value).unwrap())?;
+        crate::write_output(p, &serde_json::to_string_pretty(&with_schema_version(value)).unwrap())?;
     }
     Ok(ExitCode::SUCCESS)
 }

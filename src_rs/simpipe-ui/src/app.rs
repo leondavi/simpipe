@@ -15,7 +15,7 @@ use simpipe_core::gpu::{self, GpuConfig, Kernel};
 use simpipe_core::sim::Program;
 
 use crate::catalog::{self, Entry, EntrySource, Group};
-use crate::config_editor::{flatten, ConfigEditor};
+use crate::config_editor::ConfigEditor;
 use crate::demos::{DemoKind, DEMOS};
 use crate::pipeline::PipelineView;
 use crate::sweep::SweepState;
@@ -39,6 +39,8 @@ pub enum Tab {
     Registers,
     Memory,
     Console,
+    /// The event log (after Console).
+    Events,
     Sweep,
     Kernel,
     Launch,
@@ -53,7 +55,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const CPU: [Tab; 11] = [
+    pub const CPU: [Tab; 12] = [
         Tab::Home,
         Tab::Dashboard,
         Tab::Architecture,
@@ -63,10 +65,11 @@ impl Tab {
         Tab::Registers,
         Tab::Memory,
         Tab::Console,
+        Tab::Events,
         Tab::Sweep,
         Tab::Compare,
     ];
-    pub const GPU: [Tab; 8] = [
+    pub const GPU: [Tab; 9] = [
         Tab::Home,
         Tab::Kernel,
         Tab::Launch,
@@ -75,6 +78,7 @@ impl Tab {
         Tab::GpuCores,
         Tab::Buffers,
         Tab::Console,
+        Tab::Events,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -85,6 +89,7 @@ impl Tab {
             Tab::Registers => "Registers",
             Tab::Memory => "Memory",
             Tab::Console => "Console",
+            Tab::Events => "Events",
             Tab::Sweep => "Sweep",
             Tab::Kernel => "Kernel",
             Tab::Launch => "Launch",
@@ -112,7 +117,7 @@ pub(crate) enum Start {
     GpuLaunch { run: bool },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
     Info,
     Warn,
@@ -123,6 +128,8 @@ pub struct Toast {
     pub text: String,
     pub level: Level,
     pub born: Instant,
+    /// The event it announces (a click opens it in the Events tab).
+    pub event: Option<u64>,
 }
 
 /// A simulation speed offered in the top bar.
@@ -186,8 +193,8 @@ pub struct App {
     pub(crate) cpu_gen: u64,
     /// The run epoch `snap` arrived in.
     pub(crate) snap_epoch: u64,
-    /// The program's output (the most recent part of it).
-    pub(crate) console: Console,
+    /// The program's output (the most recent part of it) and the Console's view.
+    pub(crate) console: crate::console::Console,
     /// The hardware thread of the Registers and Code tabs: (core, thread).
     pub(crate) ctx_sel: (usize, usize),
     pub(crate) prev_regs: HashMap<String, u64>,
@@ -199,8 +206,8 @@ pub struct App {
     pub(crate) step_insts: bool,
     pub(crate) wizard: Wizard,
     pub(crate) pipeline: PipelineView,
-    pub(crate) log: Vec<(String, String, Level)>,
-    pub(crate) log_filter: [bool; 3],
+    /// The event log (the Events tab).
+    pub(crate) events: crate::events::EventLog,
     pub(crate) toasts: Vec<Toast>,
     pub(crate) hex_regs: bool,
     pub(crate) code_focus: Option<u64>,
@@ -293,6 +300,15 @@ pub struct App {
     /// with them. They belong to that entry only: the next program picked
     /// gets the machine back, unless it was edited meanwhile.
     pub(crate) entry_overrides: Option<(Value, Value)>,
+    /// The launch plan the GPU program runs (a plan, or a kernel whose
+    /// inputs a plan holds): Launch runs the whole plan.
+    pub(crate) gpu_plan: Option<Box<crate::programs::PlanSetup>>,
+    /// The plan launch (command index) the GPU Dashboard shows.
+    pub(crate) gpu_plan_sel: Option<usize>,
+    /// The file of the kernel in the Kernel tab and the kernel picked in it.
+    pub(crate) gpu_kernel_file: Option<(std::path::PathBuf, Option<String>)>,
+    /// A launch problem being shown (see `launch_issue`).
+    pub(crate) launch_issue: Option<crate::launch_issue::Issue>,
 }
 
 /// Below this content width (points) the configuration panel starts hidden,
@@ -355,7 +371,7 @@ impl App {
             cpu_epoch: 0,
             cpu_gen: 0,
             snap_epoch: 0,
-            console: Console::default(),
+            console: Default::default(),
             ctx_sel: (0, 0),
             prev_regs: HashMap::new(),
             reg_changed: HashMap::new(),
@@ -365,8 +381,7 @@ impl App {
             step_insts: false,
             wizard: Wizard::default(),
             pipeline: PipelineView::default(),
-            log: Vec::new(),
-            log_filter: [true; 3],
+            events: Default::default(),
             toasts: Vec::new(),
             hex_regs: true,
             code_focus: None,
@@ -428,6 +443,10 @@ impl App {
             prog_hash: None,
             program_menu_shot: None,
             pending_start: None,
+            gpu_plan: None,
+            gpu_plan_sel: None,
+            gpu_kernel_file: None,
+            launch_issue: None,
             entry_overrides: None,
         };
         app.restore_session(storage, egui_ctx);
@@ -438,20 +457,53 @@ impl App {
     }
 
     // ------------------------------------------------------------ helpers
+    /// Add an event to the Events tab (warnings and errors also show a
+    /// toast). Its source comes from the calling file and the message (see
+    /// [`crate::events::classify`]); its cycle from the run or launch.
+    #[track_caller]
     pub(crate) fn log(&mut self, level: Level, msg: impl Into<String>) {
-        let t = self.start.elapsed().as_secs_f64();
-        let msg = msg.into();
+        let file = std::panic::Location::caller().file();
+        let mut msg = msg.into();
         if level != Level::Info {
-            self.toasts.push(Toast { text: msg.clone(), level, born: Instant::now() });
+            // The engine's error categories ("config error: ", ...) say
+            // nothing to the user: the message itself does (its details,
+            // the lines after the first, stay as they are).
+            msg = match msg.split_once('\n') {
+                Some((first, rest)) => format!("{}\n{rest}", crate::launch_issue::without_categories(first)),
+                None => crate::launch_issue::without_categories(&msg),
+            };
         }
-        self.log.push((format!("{:>8.2}s", t), msg, level));
-        if self.log.len() > 2000 {
-            self.log.drain(..500);
+        let source = crate::events::classify(file, &msg, self.mode);
+        self.log_from(level, source, msg);
+    }
+
+    /// [`App::log`] with the source given.
+    pub(crate) fn log_from(&mut self, level: Level, source: crate::events::EventSource, msg: String) -> u64 {
+        use crate::events::EventSource as S;
+        let t = self.start.elapsed().as_secs_f64();
+        let cycle = match source {
+            S::Cpu | S::Python => self.snap.as_ref().filter(|_| self.snap_epoch == self.cpu_epoch).map(|s| s.cycle),
+            // A plan's events carry the plan's cycle, not its shown launch's.
+            S::Gpu => self.gpu_result.as_ref().map(|r| r.plan.as_ref().map_or(r.stats.cycles, |p| p.cycle)),
+            _ => None,
+        };
+        let summary = msg.lines().next().unwrap_or("").to_string();
+        let id = self.events.push(level, source, msg, t, cycle);
+        if matches!(source, S::Cpu | S::Python) {
+            self.events.stamp_later(id);
         }
+        if level != Level::Info {
+            self.toasts.push(Toast { text: summary, level, born: Instant::now(), event: Some(id) });
+        }
+        // Settings > Console and Events: errors open the Events tab.
+        if level == Level::Error && self.session.settings.events_on_error && !self.session.capture {
+            self.open_event(id);
+        }
+        id
     }
 
     pub(crate) fn toast(&mut self, level: Level, msg: impl Into<String>) {
-        self.toasts.push(Toast { text: msg.into(), level, born: Instant::now() });
+        self.toasts.push(Toast { text: msg.into(), level, born: Instant::now(), event: None });
     }
 
     pub(crate) fn cpu_cfg(&self) -> Result<SimConfig, String> {
@@ -465,6 +517,17 @@ impl App {
         let c: GpuConfig = serde_json::from_value(self.gpu_cfg_value.clone())
             .map_err(|e| format!("invalid GPU configuration: {e}"))?;
         c.validate().map_err(|e| e.to_string())?;
+        Ok(c)
+    }
+
+    /// The GPU machine a launch or plan runs on: [`App::gpu_cfg`] with the
+    /// host threads of Settings > Simulation (the results do not depend on
+    /// them).
+    pub(crate) fn gpu_run_cfg(&self) -> Result<GpuConfig, String> {
+        let mut c = self.gpu_cfg()?;
+        if let Some(n) = self.session.settings.gpu_host_threads {
+            c.host_threads = n;
+        }
         Ok(c)
     }
 
@@ -500,8 +563,10 @@ impl App {
     }
 
     fn load_source(&mut self, source: Source) {
-        // Another program: a catalog entry's overrides do not carry over.
+        // Another program: a catalog entry's overrides do not carry over,
+        // and A/B runs of the previous one stop.
         self.drop_entry_overrides();
+        self.compare_stop(Some("another program was loaded"));
         match self.cpu_cfg() {
             Ok(cfg) => {
                 // The worker stops whatever ran before (see `Cmd::Load`).
@@ -542,6 +607,8 @@ impl App {
             }
             DemoKind::Simt => {
                 self.end_gpu_launch();
+                self.gpu_plan = None;
+                self.gpu_kernel_file = None;
                 self.kernel_src = d.source.into();
                 self.kernel_name = format!("{} (built-in)", d.name);
                 self.assemble();
@@ -571,16 +638,23 @@ impl App {
         }
         match &e.source {
             EntrySource::Demo(i) => self.load_demo(*i),
-            EntrySource::File(p) if e.gpu => match crate::programs::load_gpu_file(p, e.kernel.as_deref()) {
-                Ok(mut g) => {
-                    if e.launch.is_some() {
-                        g.launch = e.launch.clone();
+            EntrySource::File(p) if e.gpu => {
+                // A kernel whose inputs a launch plan holds runs from it.
+                let loaded = match &e.plan {
+                    Some(plan) => crate::programs::load_plan(plan, Some((p, e.kernel.as_deref()))),
+                    None => crate::programs::load_gpu_file(p, e.kernel.as_deref()),
+                };
+                match loaded {
+                    Ok(mut g) => {
+                        if e.launch.is_some() && g.plan.is_none() {
+                            g.launch = e.launch.clone();
+                        }
+                        g.name = e.title.clone();
+                        self.open_gpu_program(g);
                     }
-                    g.name = e.title.clone();
-                    self.open_gpu_program(g);
+                    Err(err) => self.report_issue(crate::launch_issue::explain(&err)),
                 }
-                Err(err) => self.log(Level::Error, err),
-            },
+            }
             EntrySource::File(p) if !e.args.is_empty() => match Program::from_file(&p.to_string_lossy()) {
                 Ok(prog) => {
                     let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -666,7 +740,7 @@ impl App {
                     self.open_gpu_program(g);
                     self.note_recent(path, crate::session::RecentKind::Program);
                 }
-                Err(e) => self.log(Level::Error, e),
+                Err(e) => self.report_issue(crate::launch_issue::explain(&e)),
             }
             return;
         }
@@ -717,15 +791,48 @@ impl App {
                 self.set_gpu_preset(pr);
             }
         }
+        let no_launch = g.launch.is_none() && g.plan.is_none();
         if let Some(l) = g.launch {
             self.grid = l.grid;
             self.block = l.block;
             self.buffers = l.buffers;
             self.scalars = l.scalars;
         }
+        // The Launch tab shows the plan's first launch of the kernel shown
+        // (the plan runs whole).
+        if let Some(p) = &g.plan {
+            if let Some(l) = p.launches.iter().find(|l| l.kernel == p.kernel_key).or(p.launches.first()) {
+                self.grid = l.grid;
+                self.block = l.block;
+            }
+        }
+        self.gpu_plan_sel =
+            g.plan.as_ref().and_then(|p| p.launches.iter().find(|l| l.kernel == p.kernel_key)).map(|l| l.command);
+        self.gpu_plan = g.plan;
+        self.gpu_kernel_file = g.file;
         self.kernel_src = g.simt;
         self.kernel_name = g.name;
         self.assemble();
+        // A kernel without a launch whose declared parameters the current
+        // arguments do not fit gets arguments of the right kinds.
+        if no_launch {
+            if let Ok(k) = &self.kernel {
+                let scalars = self.scalars.split([',', ' ']).filter(|s| !s.trim().is_empty()).count();
+                if k.bind(self.buffers.len(), scalars).is_err() {
+                    let threads = self.grid.iter().map(|&d| d as u64).product::<u64>()
+                        * self.block.iter().map(|&d| d as u64).product::<u64>();
+                    let (b, s) = crate::launch_issue::fill_arguments(k, threads);
+                    self.buffers = b;
+                    self.scalars = s;
+                    let msg = format!(
+                        "{}: arguments set from its parameters ({}); edit them in the Launch tab",
+                        k.name,
+                        crate::launch_issue::kinds_text(k)
+                    );
+                    self.log(Level::Info, msg);
+                }
+            }
+        }
         self.mode = Mode::Gpu;
         self.tab = Tab::Kernel;
         if let Some(n) = g.note {
@@ -881,26 +988,42 @@ impl App {
         if self.kernel.is_err() {
             return false;
         }
-        let cfg = match self.gpu_cfg() {
+        let cfg = match self.gpu_run_cfg() {
             Ok(c) => c,
             Err(e) => {
                 self.log(Level::Error, e);
                 return false;
             }
         };
+        if let Some(p) = &self.gpu_plan {
+            return self.gpu_plan_now(cfg, p.clone(), run);
+        }
         let mut scalars = Vec::new();
         for s in self.scalars.split([',', ' ']).filter(|s| !s.trim().is_empty()) {
             match worker::parse_scalar(s) {
                 Ok(v) => scalars.push(v),
                 Err(e) => {
-                    self.log(Level::Error, e);
+                    self.report_issue(crate::launch_issue::explain(&e));
                     return false;
                 }
             }
         }
-        for (i, b) in self.buffers.iter().enumerate() {
-            if let Err(e) = b.initial_words(i) {
-                self.log(Level::Error, e);
+        for b in &self.buffers {
+            if let Err(e) = b.initial_words(&mut Default::default()) {
+                self.report_issue(crate::launch_issue::explain(&e));
+                return false;
+            }
+        }
+        // Arguments that do not match the parameters the kernel declares
+        // are explained before anything runs.
+        if let Ok(k) = &self.kernel {
+            if let Err(e) = k.bind(self.buffers.len(), scalars.len()) {
+                let plan = self.gpu_kernel_file.as_ref().and_then(|(f, n)| {
+                    simpipe_core::gpu::plan::PlanFile::bundled_for_kernel(f, n.as_deref()).into_iter().next()
+                });
+                let issue =
+                    crate::launch_issue::argument_mismatch(k, self.buffers.len(), scalars.len(), plan, e.to_string());
+                self.report_issue(issue);
                 return false;
             }
         }
@@ -926,6 +1049,68 @@ impl App {
         });
         self.log(Level::Info, format!("launching grid {:?} x WG {:?}", self.grid, self.block));
         true
+    }
+
+    /// Start the whole launch plan (see [`App::gpu_launch_now`]): its
+    /// buffers, copies and launches on their streams, the Kernel tab's
+    /// source standing in for the kernel it shows.
+    fn gpu_plan_now(&mut self, cfg: GpuConfig, p: Box<crate::programs::PlanSetup>, run: bool) -> bool {
+        let file = match p.file_with(&self.kernel_src) {
+            Ok(f) => f,
+            Err(e) => {
+                self.report_issue(crate::launch_issue::explain(&e));
+                return false;
+            }
+        };
+        let cfg = if file.set.is_empty() {
+            cfg
+        } else {
+            match simpipe_core::hetero::apply_gpu_sets(cfg, &file.set) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.report_issue(crate::launch_issue::explain(&e.to_string()));
+                    return false;
+                }
+            }
+        };
+        self.gpu_busy = true;
+        self.gpu_running = run;
+        self.gpu_started = run;
+        self.gpu_epoch += 1;
+        let epoch = self.gpu_epoch;
+        self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
+        self.gpu_launch_started = Some(Instant::now());
+        self.gpu_launch_cfg = serde_json::to_value(&cfg).ok();
+        let name = p.name();
+        self.log(
+            Level::Info,
+            format!("running launch plan {name}: {} commands, {} launches", p.commands, p.launches.len()),
+        );
+        self.send(Cmd::GpuPlan {
+            cfg: Box::new(cfg),
+            plan: Box::new(file),
+            name,
+            chunk: self.gpu_chunk,
+            speed: self.gpu_speed,
+            run,
+            epoch,
+        });
+        true
+    }
+
+    /// A plan's result shows the statistics of the launch the GPU Dashboard
+    /// selected (the status bar, the top bar and the other GPU tabs read
+    /// them).
+    pub(crate) fn sync_plan_stats(&mut self) {
+        let sel = self.gpu_plan_sel;
+        if let Some(r) = self.gpu_result.as_mut() {
+            if let Some(p) = &r.plan {
+                let i = sel.and_then(|c| p.kernels.iter().position(|k| k.0 == c)).or_else(|| p.default_kernel());
+                if let Some(i) = i {
+                    r.stats = Arc::clone(&p.kernels[i].1);
+                }
+            }
+        }
     }
 
     /// Launch / pause / resume the GPU launch (the split button's action).
@@ -1174,6 +1359,7 @@ impl App {
                             self.ipc_history.remove(0);
                         }
                     }
+                    self.events.stamp_pending(s.cycle);
                     self.snap = Some(Arc::from(s));
                     self.snap_epoch = self.cpu_epoch;
                 }
@@ -1200,9 +1386,14 @@ impl App {
                         self.gpu_running = sn.running;
                         self.gpu_started |= sn.running;
                         let sn = *sn;
-                        self.gpu_result =
-                            Some(Box::new(GpuResult { stats: sn.stats, buffers: sn.buffers, cores: sn.cores }));
+                        self.gpu_result = Some(Box::new(GpuResult {
+                            stats: sn.stats,
+                            buffers: sn.buffers,
+                            cores: sn.cores,
+                            plan: sn.plan,
+                        }));
                         self.gpu_result_epoch = self.gpu_epoch;
+                        self.sync_plan_stats();
                     }
                 }
                 Event::GpuDone(epoch, _) | Event::GpuError(epoch, _)
@@ -1211,18 +1402,28 @@ impl App {
                     self.gpu_busy = false;
                     self.gpu_running = false;
                     let dt = self.gpu_launch_started.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-                    self.log(
-                        Level::Info,
-                        format!(
+                    let msg = match &r.plan {
+                        Some(p) => format!(
+                            "launch plan {} finished: {} cycles, {} commands, {} launches ({:.2}s host)",
+                            p.name,
+                            p.cycle,
+                            p.timings.len(),
+                            p.kernels.len(),
+                            dt
+                        ),
+                        None => format!(
                             "kernel {} finished: {} cycles, IPC {:.2} ({:.2}s host)",
                             r.stats.kernel, r.stats.cycles, r.stats.ipc, dt
                         ),
-                    );
+                    };
                     // The Cores tab keeps the last live view of the launch.
                     let prev = self.gpu_result.take().and_then(|g| g.cores);
                     self.gpu_cores.launch_done(self.gpu_epoch, prev);
                     self.gpu_result = Some(r);
                     self.gpu_result_epoch = self.gpu_epoch;
+                    self.sync_plan_stats();
+                    // After the result: the event carries the launch's last cycle.
+                    self.log(Level::Info, msg);
                     if self.tab == Tab::Launch && !self.gpu_launch_from_kernel {
                         self.tab = Tab::GpuDashboard;
                     }
@@ -1230,7 +1431,7 @@ impl App {
                 Event::GpuError(_, e) => {
                     self.gpu_busy = false;
                     self.gpu_running = false;
-                    self.log(Level::Error, format!("GPU launch failed: {e}"));
+                    self.report_issue(crate::launch_issue::explain(&e));
                 }
             }
         }
@@ -1360,7 +1561,12 @@ impl App {
                 Mode::Gpu => self.gpu_transport(ui),
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.more_menu(ui);
+                // Settings sits just left of More, as one group.
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    self.more_menu(ui);
+                    self.settings_button(ui);
+                });
                 ui.add_space(4.0);
                 match self.mode {
                     Mode::Cpu => {
@@ -1388,10 +1594,13 @@ impl App {
                         if let Some(r) = &self.gpu_result {
                             let room = ui.available_width();
                             let id = egui::Id::unique("pills_gpu");
-                            let mut slots = widgets::Slots::load(ui, id, r.stats.cycles);
+                            // A plan's cycles are the plan's total (its
+                            // IPC that of the launch the dashboard shows).
+                            let cycles = r.plan.as_ref().map_or(r.stats.cycles, |p| p.cycle);
+                            let mut slots = widgets::Slots::load(ui, id, cycles);
                             let pills = [
                                 ("IPC", format!("{:.2}", r.stats.ipc), T_GPU_IPC, theme::ACCENT_2, 120.0),
-                                ("Cycles", widgets::fmt_sep(r.stats.cycles), T_SEP, theme::TEXT, 260.0),
+                                ("Cycles", widgets::fmt_sep(cycles), T_SEP, theme::TEXT, 260.0),
                             ];
                             for (i, (cap, v, t, c, min_room)) in pills.into_iter().enumerate() {
                                 if room > min_room {
@@ -1418,13 +1627,14 @@ impl App {
         let mut chosen: Option<Entry> = None;
         let mut open = false;
         let gpu = self.mode == Mode::Gpu;
-        let all = self.catalog.clone();
         let shot_tip = self.program_menu_shot.clone();
         if shot_tip.is_some() && !egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(&resp)) {
             egui::Popup::open_id(&resp.ctx, egui::Popup::default_response_id(&resp));
         }
         let mut tip_shown = false;
         egui::Popup::menu(&resp).width(460.0).show(|ui| {
+            // Copied only while the menu is open (rows may change it).
+            let all = self.catalog.clone();
             ui.set_max_height(560.0);
             // The menu's outer edges: the description cards sit beside it.
             let m = ui.spacing().menu_margin;
@@ -1461,7 +1671,7 @@ impl App {
             });
         });
         if let Some(e) = chosen {
-            self.launch_entry(&e, true);
+            self.launch_entry(&e, self.session.settings.autorun);
         }
         if open {
             self.open_import();
@@ -1735,7 +1945,7 @@ impl App {
     fn more_menu(&mut self, ui: &mut egui::Ui) {
         let d = self.top_density(ui);
         let resp = widgets::button_sized(ui, Some(Icon::Chevron), if d >= 4 { "" } else { "More" }, Kind::Ghost, 32.0)
-            .on_hover_text("Files, exports, Compare, Settings and the keyboard reference");
+            .on_hover_text("Files, exports, Compare, About and the keyboard reference");
         self.marks.insert("more".into(), resp.rect);
         let mut action = 0;
         let mut speed = None;
@@ -1788,10 +1998,7 @@ impl App {
                 action = 10;
                 ui.close();
             }
-            if ui
-                .add(egui::Button::new("Settings and all shortcuts...").shortcut_text(crate::session::sc(",")))
-                .clicked()
-            {
+            if ui.button("All keyboard shortcuts...").clicked() {
                 action = 11;
                 ui.close();
             }
@@ -1839,7 +2046,7 @@ impl App {
                 self.mode = Mode::Cpu;
                 self.tab = Tab::Compare;
             }
-            11 => self.session.settings_open = true,
+            11 => self.open_settings(crate::settings::Section::Keyboard),
             _ => {}
         }
     }
@@ -1955,11 +2162,7 @@ impl App {
 
     /// CPU parameters changed from the preset (the `sim.` run controls aside).
     pub(crate) fn cfg_changed(&self) -> usize {
-        let mut flat_now = serde_json::Map::new();
-        let mut flat_def = serde_json::Map::new();
-        flatten(&self.cfg_value, "", &mut flat_now);
-        flatten(&self.cfg_editor.defaults, "", &mut flat_def);
-        flat_now.iter().filter(|(k, v)| !k.starts_with("sim.") && flat_def.get(*k) != Some(v)).count()
+        crate::config_editor::changed_params(&self.cfg_value, &self.cfg_editor.defaults)
     }
 
     fn side_hide_button(&mut self, ui: &mut egui::Ui) {
@@ -2113,6 +2316,7 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let mut open_error = None;
         ui.horizontal_centered(|ui| {
             let (c, state) = self.state();
             widgets::icon(ui, Icon::Dot, 10.0, c);
@@ -2146,7 +2350,15 @@ impl App {
                     }
                     if let Some(e) = &self.last_error {
                         sep(ui);
-                        ui.label(RichText::new(e).size(12.5).color(theme::ERROR)).on_hover_text(e);
+                        let r = ui
+                            .add(
+                                egui::Label::new(RichText::new(e).size(12.5).color(theme::ERROR)).sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("{e}\n\nClick to show it in the Events tab"));
+                        if r.clicked() {
+                            open_error = self.events.last_error();
+                        }
                     }
                 }
                 Mode::Gpu => {
@@ -2183,6 +2395,9 @@ impl App {
                 }
             });
         });
+        if let Some(id) = open_error {
+            self.open_event(id);
+        }
     }
 
     /// Always-visible live metrics for the current run (CPU) or launch (GPU).
@@ -2416,6 +2631,8 @@ impl App {
             return;
         }
         let mut dismiss = None;
+        let mut open = None;
+        let mut rects = Vec::new();
         egui::Area::new(egui::Id::unique("simpipe_toasts"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -40.0))
             .order(egui::Order::Foreground)
@@ -2426,7 +2643,8 @@ impl App {
                         Level::Warn => (theme::WARN, Icon::Warn),
                         Level::Error => (theme::ERROR, Icon::Warn),
                     };
-                    egui::Frame::new()
+                    let mut closed = false;
+                    let frame = egui::Frame::new()
                         .fill(theme::RAISED)
                         .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
                         .corner_radius(10)
@@ -2444,14 +2662,31 @@ impl App {
                                 ui.label(RichText::new(&t.text).color(theme::TEXT));
                                 if widgets::icon_button(ui, Icon::Close, "Dismiss").clicked() {
                                     dismiss = Some(i);
+                                    closed = true;
                                 }
                             });
                         });
+                    rects.push((i, frame.response.rect));
+                    // A toast of an event opens it in the Events tab.
+                    if let Some(id) = t.event {
+                        let r = ui.interact(frame.response.rect, ui.scope_id().with(("toast", i)), Sense::click());
+                        let r =
+                            r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show in the Events tab");
+                        if r.clicked() && !closed {
+                            open = Some((i, id));
+                        }
+                    }
                     ui.add_space(8.0);
                 }
             });
+        for (i, r) in rects {
+            self.marks.insert(format!("toast:{i}"), r);
+        }
         if let Some(i) = dismiss {
             self.toasts.remove(i);
+        } else if let Some((i, id)) = open {
+            self.toasts.remove(i);
+            self.open_event(id);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
@@ -2463,9 +2698,15 @@ impl App {
         };
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
         let font = FontId::new(13.5, theme::semibold());
+        // The Events tab carries a badge with the warnings and errors not seen yet.
+        let badge = self.events.badge().filter(|_| self.tab != Tab::Events);
+        let badge_w = badge.as_ref().map_or(0.0, |(t, _)| crate::events::badge_width(ui, t) + 6.0);
         let widths: Vec<f32> = tabs
             .iter()
-            .map(|t| ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT).size().x)
+            .map(|t| {
+                let w = ui.painter().layout_no_wrap(t.label().to_string(), font.clone(), theme::TEXT).size().x;
+                w + if *t == Tab::Events { badge_w } else { 0.0 }
+            })
             .collect();
         // Narrow windows (or a large interface scale): tighter tabs, and the
         // tabs that still do not fit go into a menu at the end of the row.
@@ -2479,7 +2720,22 @@ impl App {
             let resp = ui.interact(r, ui.scope_id().with(("tab", t.label())), Sense::click());
             let sel = self.tab == t;
             let c = if sel || resp.hovered() { theme::TEXT } else { theme::TEXT_3 };
-            ui.painter().text(r.center() - vec2(0.0, 2.0), Align2::CENTER_CENTER, t.label(), font.clone(), c);
+            match (&badge, t) {
+                (Some((text, bc)), Tab::Events) => {
+                    // The label and its badge, centred together.
+                    let lr = ui.painter().text(
+                        r.center() - vec2(badge_w / 2.0, 2.0),
+                        Align2::CENTER_CENTER,
+                        t.label(),
+                        font.clone(),
+                        c,
+                    );
+                    crate::events::paint_badge(ui.painter(), pos2(lr.right() + 6.0, lr.center().y), text, *bc);
+                }
+                _ => {
+                    ui.painter().text(r.center() - vec2(0.0, 2.0), Align2::CENTER_CENTER, t.label(), font.clone(), c);
+                }
+            }
             if sel {
                 sel_rect = Some(r);
             }
@@ -2527,6 +2783,11 @@ impl App {
             }
             self.marks.insert("tab:more".into(), r);
             let names: Vec<&str> = hidden.iter().map(|t| t.label()).collect();
+            // A badge of a tab in the menu shows on the menu's button.
+            if let (Some((_, bc)), true) = (&badge, hidden.contains(&Tab::Events)) {
+                let at = pill.right_top() + vec2(-3.0, 3.0);
+                ui.painter().circle(at, 3.5, *bc, Stroke::new(1.5, theme::BG));
+            }
             let resp = resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("More tabs: {}", names.join(", ")));
@@ -2543,8 +2804,8 @@ impl App {
         if let Some(r) = sel_rect {
             // Animated underline.
             let id = ui.scope_id().with("tab_underline");
-            let ax = ui.ctx().animate_value_with_time(id.with("x"), r.left(), 0.18);
-            let aw = ui.ctx().animate_value_with_time(id.with("w"), r.width(), 0.18);
+            let ax = ui.ctx().animate_value_with_time(id.with("x"), r.left(), theme::motion(0.18));
+            let aw = ui.ctx().animate_value_with_time(id.with("w"), r.width(), theme::motion(0.18));
             let u = Rect::from_min_size(pos2(ax + 8.0, bar.bottom() - 2.5), vec2(aw - 16.0, 2.5));
             ui.painter().rect_filled(u, CornerRadius::same(1), theme::ACCENT);
         }
@@ -2789,7 +3050,7 @@ impl App {
         });
         if let Some(e) = chosen {
             let to_pipeline = e.group == Group::Demo;
-            self.launch_entry(&e, true);
+            self.launch_entry(&e, self.session.settings.autorun);
             if !e.is_gpu() {
                 self.tab = if to_pipeline { Tab::Pipeline } else { Tab::Dashboard };
             }
@@ -3041,17 +3302,18 @@ fn imported_note(name: &str, saved: bool) -> String {
     }
 }
 
-const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
+pub(crate) const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96133/";
 
-const CITE_APA: &str = "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.7) [Computer software]. https://github.com/leondavi/simpipe";
+pub(crate) const CITE_APA: &str =
+    "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
+                        Simulator (Version 0.1.8) [Computer software]. https://github.com/leondavi/simpipe";
 
-const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
+pub(crate) const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.7},
+  version = {0.1.8},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
@@ -3231,10 +3493,10 @@ fn density_for(w: f32, mode: Mode) -> usize {
 
 /// The narrowest window (points) of top-bar densities 0 to 3: the widest
 /// transport of each density (Run again, the longest speed name) fits with
-/// the group spacing before the More menu
+/// the group spacing before the Settings button and the More menu
 /// (`the_more_menu_keeps_clear_of_the_transport`).
-const TOP_STEPS_CPU: [f32; 4] = [1324.0, 1248.0, 1056.0, 940.0];
-const TOP_STEPS_GPU: [f32; 4] = [1280.0, 1160.0, 1036.0, 892.0];
+const TOP_STEPS_CPU: [f32; 4] = [1356.0, 1280.0, 1092.0, 972.0];
+const TOP_STEPS_GPU: [f32; 4] = [1280.0, 1160.0, 1072.0, 924.0];
 
 /// The space between groups of the top bar (and the least between the
 /// transport and the More menu) at density `d`.
@@ -3474,6 +3736,7 @@ impl eframe::App for App {
                     Tab::Registers => self.registers_tab(ui),
                     Tab::Memory => self.memory_tab(ui),
                     Tab::Console => self.console_tab(ui),
+                    Tab::Events => self.events_tab(ui),
                     Tab::Sweep => self.sweep_tab(ui),
                     Tab::Kernel => self.kernel_tab(ui),
                     Tab::Launch => self.launch_tab(ui),
@@ -3491,6 +3754,7 @@ impl eframe::App for App {
         self.python_trust_sheet(&ctx);
         self.import_sheet(&ctx);
         self.programs_sheets(&ctx);
+        self.launch_issue_sheet(&ctx);
         let act = self.wizard.show(&ctx);
         self.wizard_action(act);
         self.toasts(&ctx);
@@ -3520,6 +3784,7 @@ impl App {
     /// at most a few seconds, and nothing when nothing runs.
     pub(crate) fn shutdown(&mut self) {
         self.sweep.cancel();
+        self.compare_stop(None);
         if let Some(h) = &self.prog_hash {
             h.cancel();
         }
@@ -3538,39 +3803,6 @@ impl App {
 /// Whether a GPU event of launch `epoch` belongs to the current launch.
 pub(crate) fn gpu_event_current(busy: bool, current: u64, epoch: u64) -> bool {
     busy && epoch == current
-}
-
-/// The program output shown in the Console: the most recent
-/// [`worker::CONSOLE_KEEP`] bytes, built from the snapshots' increments.
-#[derive(Default)]
-pub(crate) struct Console {
-    pub text: String,
-    /// Bytes of earlier output no longer kept.
-    pub skipped: u64,
-}
-
-impl Console {
-    pub fn clear(&mut self) {
-        self.text.clear();
-        self.skipped = 0;
-    }
-
-    /// Move a snapshot's new output into the console.
-    pub fn take(&mut self, s: &mut Snapshot) {
-        if s.output_reset {
-            self.clear();
-        }
-        if s.output_skipped > 0 {
-            // A gap (the middle of a long output, which the simulator does
-            // not keep): a mark where it is.
-            self.skipped += s.output_skipped;
-            if !self.text.is_empty() {
-                self.text.push_str(&worker::gap_note(s.output_skipped));
-            }
-        }
-        self.text.push_str(&std::mem::take(&mut s.output_new));
-        self.skipped += worker::keep_tail(&mut self.text, worker::CONSOLE_KEEP) as u64;
-    }
 }
 
 /// One item of the status banner: a number shown in a fixed-width slot, or plain text.
@@ -3876,6 +4108,9 @@ mod tests {
         app.mode = Mode::Gpu;
         app.kernel_src = include_str!("../../../examples/gpu/saxpy.simt").to_string();
         assert_ne!(app.kernel_src, app.gpu_assembled_src);
+        // saxpy takes x, y, n, a.
+        app.buffers.truncate(2);
+        app.scalars = "4096 2.0".into();
         app.launch_gpu_with(false);
         assert_eq!(app.kernel.as_ref().map(|k| k.name.as_str()), Ok("saxpy"));
         assert_eq!(app.kernel_src, app.gpu_assembled_src);
@@ -4060,7 +4295,7 @@ mod tests {
         }
         assert_eq!(density_for(1280.0, Mode::Cpu), 1);
         assert_eq!(density_for(1280.0, Mode::Gpu), 0);
-        assert_eq!(density_for(900.0, Mode::Gpu), 3);
+        assert_eq!(density_for(940.0, Mode::Gpu), 3);
     }
 
     /// The transport's last button (reset) and the More menu keep the bar's
@@ -4083,56 +4318,20 @@ mod tests {
                 let size = vec2(w as f32, 800.0);
                 frame(&mut a, &ctx, size, vec![]);
                 frame(&mut a, &ctx, size, vec![]);
-                let (reset, more) = (a.marks["reset"], a.marks["more"]);
+                // Settings is the leftmost control of the right-hand group.
+                let (reset, more, gear) = (a.marks["reset"], a.marks["more"], a.marks["settings"]);
                 let d = density_for(w as f32, mode);
-                let gap = more.left() - reset.right();
+                assert!(
+                    gear.right() <= more.left() + 0.01 && gear.right() > more.left() - 3.0,
+                    "Settings sits beside More: {mode:?} {w}: {gear:?} {more:?}"
+                );
+                assert!(more.right() <= w as f32 + 0.5, "More stays in the window at {w}");
+                let gap = gear.left() - reset.right();
                 if gap + 0.5 < top_group_gap(d) {
                     worst.push(format!("{mode:?} {w} d{d}: gap {gap:.1}"));
                 }
             }
         }
-        assert!(worst.is_empty(), "More menu crowds the transport:\n{}", worst.join("\n"));
-    }
-
-    #[test]
-    fn console_keeps_the_latest_output() {
-        let mut c = Console::default();
-        let snap = |c: &mut Console, out: &str, reset: bool, skipped: u64| {
-            let mut s = Snapshot {
-                gen: 0,
-                stats: Default::default(),
-                all_cores: Default::default(),
-                pipeview: vec![],
-                output_new: out.into(),
-                output_reset: reset,
-                output_skipped: skipped,
-                ctx: (0, 0),
-                regs: vec![],
-                pc: 0,
-                code: vec![],
-                hot: vec![],
-                running: false,
-                done: false,
-                cycle: 0,
-                committed: 0,
-                fine: false,
-                cores: Default::default(),
-                pipe_core: 0,
-                cores_disasm: Default::default(),
-            };
-            c.take(&mut s);
-        };
-        snap(&mut c, "hello ", true, 0);
-        snap(&mut c, "world", false, 0);
-        assert_eq!((c.text.as_str(), c.skipped), ("hello world", 0));
-        snap(&mut c, "again", true, 0);
-        assert_eq!(c.text, "again");
-        snap(&mut c, "tail", false, 10);
-        assert_eq!(c.text, format!("again{}tail", worker::gap_note(10)), "a gap is marked where it is");
-        assert_eq!(c.skipped, 10);
-        let big = "x".repeat(worker::CONSOLE_KEEP + 100);
-        snap(&mut c, &big, false, 0);
-        assert_eq!(c.text.len(), worker::CONSOLE_KEEP);
-        assert!(c.skipped > 10 + 100);
+        assert!(worst.is_empty(), "Settings and More crowd the transport:\n{}", worst.join("\n"));
     }
 }

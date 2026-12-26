@@ -458,6 +458,16 @@ impl ThreadTable {
         self.threads[t].tid as i64
     }
 
+    /// The thread id of the thread executing the current instruction, 0 for
+    /// the main thread (for attributing program output).
+    pub fn current_tid(&self) -> u32 {
+        if self.current == 0 {
+            0
+        } else {
+            self.threads.get(self.current).map_or(0, |t| t.tid)
+        }
+    }
+
     /// The thread a `pid` argument names: 0 is the caller, the process id
     /// is the main thread, else a live thread id.
     fn thread_of(&self, pid: u64) -> Option<usize> {
@@ -951,8 +961,9 @@ impl ThreadTable {
         self.timers_changed = true;
     }
 
-    /// Whether a queued thread may take context `c`.
-    #[inline]
+    /// Whether a queued thread may take context `c`. (Always inlined, as
+    /// `preempt`: both run at every step of a timed run.)
+    #[inline(always)]
     fn ready_for(&self, c: usize) -> bool {
         !self.ready.is_empty() && self.ready.iter().any(|&t| self.threads[t].affinity.contains(c))
     }
@@ -976,6 +987,7 @@ impl ThreadTable {
     /// Round robin: once the thread on `c` has used its quantum and another
     /// thread is ready for `c`, switch; a thread whose affinity no longer
     /// allows `c` moves. Returns the thread that left.
+    #[inline(always)]
     fn preempt(&mut self, c: usize) -> Option<usize> {
         let t = self.contexts[c].thread?;
         if self.threads[t].must_move {
@@ -1415,7 +1427,11 @@ impl Process {
     /// The frontend of hardware context `ctx` (see the module docs for the
     /// numbering).
     pub fn context(p: &SharedProcess, ctx: usize) -> Box<dyn Frontend> {
-        Box::new(HwContext {
+        Box::new(Self::hw_context(p, ctx))
+    }
+
+    fn hw_context(p: &SharedProcess, ctx: usize) -> HwContext {
+        HwContext {
             proc: p.clone(),
             ctx,
             seq: 0,
@@ -1424,7 +1440,7 @@ impl Process {
             no_mem: GuestMemory::new(),
             spec_thread: None,
             spec_stores: None,
-        })
+        }
     }
 
     fn table(&mut self) -> &mut ThreadTable {
@@ -1734,6 +1750,190 @@ impl Process {
         }
         Ok(StepResult::Executed)
     }
+
+    /// [`Process::step_context`] for an untimed step that may run up to
+    /// `budget` more plain instructions (see `step_inner_untimed`), counted
+    /// in `burst`. Kept out of line, away from the timed step code.
+    #[inline(never)]
+    fn step_context_untimed(
+        &mut self,
+        c: usize,
+        out: &mut Vec<MicroOp>,
+        budget: u64,
+        burst: &mut u64,
+    ) -> SimResult<StepResult> {
+        let ended = self.exit.is_some();
+        let r = self.step_inner_untimed(c, out, budget, burst);
+        let tt = self.env.threads.as_mut().expect("process thread table");
+        let mut woke: Vec<usize> =
+            if tt.dispatched.is_empty() { Vec::new() } else { tt.dispatched.drain(..).filter(|&k| k != c).collect() };
+        if !ended && self.exit.is_some() {
+            woke = (0..tt.contexts.len()).filter(|&k| k != c).collect();
+        }
+        if !woke.is_empty() {
+            self.wakeups.extend(woke);
+            self.events.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.env.clock.is_timed() {
+            if self.exit.is_some() {
+                self.timer.store(u64::MAX, Ordering::Relaxed);
+            } else if std::mem::take(&mut self.table().timers_changed) {
+                self.publish_timer();
+            }
+        }
+        r
+    }
+
+    #[inline(never)]
+    fn step_inner_untimed(
+        &mut self,
+        c: usize,
+        out: &mut Vec<MicroOp>,
+        budget: u64,
+        burst: &mut u64,
+    ) -> SimResult<StepResult> {
+        if self.exit.is_some() {
+            return Ok(StepResult::Ended);
+        }
+        // Every thread reads the one process clock (`crate::guest_time`).
+        self.sync_time();
+        // Timers due now (timing runs fire them before the cycle's ticks,
+        // so this matters to functional runs).
+        self.table().expire();
+        if self.table().os_busy(c) {
+            return Ok(StepResult::Idle);
+        }
+        if let Some(t) = self.table().preempt(c) {
+            self.switched_out(t);
+            if self.table().os_busy(c) {
+                return Ok(StepResult::Idle);
+            }
+        }
+        let Some(t) = self.table().contexts[c].thread else { return Ok(StepResult::Idle) };
+        let ret = {
+            let tt = self.table();
+            tt.current = t;
+            tt.take_woken();
+            tt.threads[t].ret.take()
+        };
+        let sys0 = self.env.syscall_count;
+        // Untimed steps skip the micro-ops unless another thread holds a
+        // reservation (its stores are then needed to break it).
+        let emit = self.resv_held > self.resv.get(t).is_some_and(|r| r.is_some()) as usize;
+        if !emit {
+            out.clear();
+        }
+        let start = out.len();
+        // Untimed, with no timer pending: up to `budget` more instructions of
+        // the thread run here while they are plain (no system call, no end),
+        // with the bookkeeping that the steps in between would do (they could
+        // not preempt, fire a timer or wake a thread).
+        let mut budget = if !emit && !self.env.clock.is_timed() && self.table().timers.is_empty() {
+            let tt = self.table();
+            let q = tt.params.quantum;
+            if q > 0 && tt.ready_for(c) {
+                budget.min(q.saturating_sub(tt.contexts[c].slice + 1))
+            } else {
+                budget
+            }
+        } else {
+            0
+        };
+        let mut first = true;
+        let (n0, n1, r) = loop {
+            // The thread's frontend stays in its slot (the other threads'
+            // frontends are not touched while it executes).
+            let Process { fes, mem, env, .. } = &mut *self;
+            let fe = fes[t].as_mut().expect("thread frontend");
+            if first {
+                if let Some(v) = ret {
+                    fe.set_syscall_return(v);
+                }
+                first = false;
+            }
+            let n0 = fe.instret();
+            let r = {
+                let parts = fe.thread_parts().expect("thread frontend");
+                std::mem::swap(parts.mem, mem);
+                std::mem::swap(parts.env, env);
+                let r = if emit { fe.step(out) } else { fe.step_untimed(out) };
+                let parts = fe.thread_parts().expect("thread frontend");
+                std::mem::swap(parts.mem, mem);
+                std::mem::swap(parts.env, env);
+                r
+            };
+            let n1 = fe.instret();
+            let plain = budget > 0 && matches!(r, Ok(true)) && env.syscall_count == sys0 && fe.exit_code().is_none();
+            let resv = if plain { fe.reservation() } else { None };
+            self.clock_insts += n1.saturating_sub(n0);
+            if !plain {
+                break (n0, n1, r);
+            }
+            self.set_resv(t, resv);
+            self.table().count(c, t);
+            budget -= 1;
+            *burst += 1;
+            self.sync_time();
+        };
+        let more = r?;
+        let fe = self.fes[t].as_mut().expect("thread frontend");
+        let exit = fe.exit_code();
+        if !more || exit.is_some() {
+            // exit_group, a fatal signal, ebreak or tohost: the process ends.
+            self.exit = Some(exit.unwrap_or(0));
+            if if emit { out.len() > start } else { n1 > n0 } {
+                self.table().count(c, t);
+                return Ok(StepResult::Executed);
+            }
+            return Ok(StepResult::Ended);
+        }
+        let (suppressed, resv) = (fe.store_suppressed(), fe.reservation());
+        // Stores break the other threads' reservations (a failed
+        // store-conditional writes nothing).
+        if !suppressed && emit {
+            for u in &out[start..] {
+                if let (true, Some(m)) = (u.is_store(), u.mem) {
+                    self.break_reservations(t, m.addr, m.size);
+                }
+            }
+        }
+        self.set_resv(t, resv);
+        if let Some(s) = self.table().spawn.take() {
+            let isa = self.isa;
+            let fe = self.fes[t].as_mut().expect("thread frontend");
+            let child = fe
+                .spawn_thread(s.stack, s.tls)
+                .ok_or_else(|| SimError::Other(format!("{} frontends cannot create threads", isa.name())))?;
+            if self.fes.len() <= s.thread {
+                self.fes.resize_with(s.thread + 1, || None);
+                self.resv.resize(s.thread + 1, None);
+            }
+            self.fes[s.thread] = Some(child);
+        }
+        // Operating-system time of the system call (timing runs).
+        if self.env.syscall_count != sys0 {
+            let tt = self.table();
+            let os = tt.params.os;
+            let woken = tt.take_woken();
+            let cost = os.syscall_cycles.saturating_add(os.futex_wake_cycles.saturating_mul(woken));
+            if cost > 0 && tt.now.timed {
+                tt.charge(c, t, cost);
+            }
+        }
+        if self.table().after_step(c, t) {
+            // Only a thread leaving its context can leave none runnable.
+            self.switched_out(t);
+            if self.table().threads[t].state == State::Exited {
+                // Its statistics stay in the table; its registers go.
+                self.fes[t] = None;
+            }
+            self.table().check_progress().map_err(SimError::Other)?;
+        }
+        if let Some(code) = self.table().exit_code {
+            self.exit = Some(code);
+        }
+        Ok(StepResult::Executed)
+    }
 }
 
 enum StepResult {
@@ -1789,6 +1989,30 @@ impl HwContext {
         p.swap(&mut fe);
         p.fes[t] = Some(fe);
         Some(r)
+    }
+}
+
+impl HwContext {
+    /// An untimed step (as [`Frontend::step_untimed`]) that may also run up
+    /// to `budget` more plain instructions of the same thread under one
+    /// lock. Returns whether the process goes on, and how many instructions
+    /// it ran after the first.
+    fn step_burst(&mut self, scratch: &mut Vec<MicroOp>, budget: u64) -> SimResult<(bool, u64)> {
+        let mut extra = 0;
+        let r = lock(&self.proc).step_context_untimed(self.ctx, scratch, budget, &mut extra)?;
+        self.waiting = matches!(r, StepResult::Idle);
+        self.seq += extra;
+        self.insts += extra;
+        let more = match r {
+            StepResult::Executed => {
+                self.seq += 1;
+                self.insts += 1;
+                true
+            }
+            StepResult::Idle => true,
+            StepResult::Ended => false,
+        };
+        Ok((more, extra))
     }
 }
 
@@ -2017,12 +2241,13 @@ impl Frontend for HwContext {
 /// process (output, exit code, statistics).
 pub fn run_functional(fe: Box<dyn Frontend>, max_insts: u64, quantum: u64) -> SimResult<(u64, SharedProcess)> {
     let p = Process::new(fe, 1, quantum)?;
-    let mut ctx = Process::context(&p, 0);
+    let mut ctx = Process::hw_context(&p, 0);
     let mut buf = Vec::with_capacity(8);
     let mut n = 0;
     while n < max_insts {
-        buf.clear();
-        if !ctx.step(&mut buf)? {
+        let (more, extra) = ctx.step_burst(&mut buf, max_insts - n - 1)?;
+        n += extra;
+        if !more {
             break;
         }
         if ctx.waiting() {
@@ -2603,5 +2828,54 @@ mod tests {
         let (mut t, mut m) = table(1, 3);
         assert_eq!(call(&mut t, &mut m, nr::SCHED_GETAFFINITY, &[0, 128, 0x900]), 8);
         assert_eq!(m.read_u64(0x900), 0b111);
+    }
+
+    /// Functional multithreaded runs (`exec --multithreaded`) run plain
+    /// instructions in bursts under one lock; they must behave exactly as one
+    /// scheduler step per instruction: the same instructions, output, exit code
+    /// and per-thread statistics, with preemption at every quantum and with an
+    /// instruction limit that ends inside a burst.
+    #[test]
+    fn functional_bursts_match_single_steps() {
+        use crate::sim::Program;
+        let bin = |isa: &str, name: &str| {
+            let p = format!("{}/../../examples/bin/{isa}/{name}", env!("CARGO_MANIFEST_DIR"));
+            Program::from_file(&p).unwrap_or_else(|e| panic!("{p}: {e}"))
+        };
+        let stepwise = |fe: Box<dyn Frontend>, max: u64, quantum: u64| {
+            let p = Process::new(fe, 1, quantum).unwrap();
+            let mut ctx = Process::context(&p, 0);
+            let (mut buf, mut n) = (Vec::new(), 0u64);
+            while n < max {
+                buf.clear();
+                if !ctx.step(&mut buf).unwrap() {
+                    break;
+                }
+                if ctx.waiting() {
+                    if !lock(&p).advance_idle() {
+                        break;
+                    }
+                    continue;
+                }
+                n += 1;
+            }
+            (n, p)
+        };
+        for isa in ["riscv", "x86"] {
+            for name in ["mt-counter", "mt-prodcons", "mt-pthreads", "par-locks"] {
+                for (max, quantum) in [(u64::MAX, 1_000), (u64::MAX, 37), (60_001, 0)] {
+                    let prog = bin(isa, name);
+                    let fe = || prog.frontend_io(&["prog".to_string()], &Default::default(), false).unwrap().0;
+                    let (na, pa) = run_functional(fe(), max, quantum).unwrap();
+                    let (nb, pb) = stepwise(fe(), max, quantum);
+                    let (mut a, mut b) = (lock(&pa), lock(&pb));
+                    let what = format!("{isa}/{name} max {max} quantum {quantum}");
+                    assert_eq!(na, nb, "{what}: instructions");
+                    assert_eq!(a.output(), b.output(), "{what}: output");
+                    assert_eq!(a.exit_code(), b.exit_code(), "{what}: exit code");
+                    assert_eq!(a.stats(), b.stats(), "{what}: statistics");
+                }
+            }
+        }
     }
 }

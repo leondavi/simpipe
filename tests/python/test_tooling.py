@@ -158,17 +158,17 @@ def test_cores_snapshot_of_a_stepped_launch():
     k = gpu.Kernel(
         """
 .kernel late
-    mov r1, %tid.x
+    mov r1, %lid.x
     shr r1, r1, 3
     mov r2, 0
-    setp.eq.u32 p0, r1, 0
+    cmp.eq.u32 p0, r1, 0
     @p0 bra SYNC
 SPIN:
     add r2, r2, 1
-    setp.lt.u32 p1, r2, 30
+    cmp.lt.u32 p1, r2, 30
     @p1 bra SPIN
 SYNC:
-    bar.sync 0
+    barrier.wait 0
     add r3, r2, 1
 """
     )
@@ -184,7 +184,7 @@ SYNC:
     sgs = [sg for sched in cu["schedulers"] for sg in sched["sgs"]]
     waiting = [sg for sg in sgs if sg["state"] == "barrier"]
     assert len(waiting) == 1 and waiting[0]["barrier"] == 0 and waiting[0]["stall"] == "barrier"
-    assert waiting[0]["instr"].startswith("bar.sync")
+    assert waiting[0]["instr"].startswith("barrier.wait")
     assert all(sg["active_lanes"] == 8 and sg["pc"] in snap["instrs"] for sg in sgs)
     assert waiting[0]["recent_pcs"][-1] == waiting[0]["pc"]
     # Run to the end: the final state has no resident WGs.
