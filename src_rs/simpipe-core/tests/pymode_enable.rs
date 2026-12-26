@@ -106,8 +106,10 @@ fn enable_status_disable_with_local_wheels() {
     assert!(env_dirs(&p).is_empty());
     assert!(!p.state_file().exists());
 
-    // Enable from the release-assets URL override (a file:// URL).
-    let url = format!("file://{}", wheels.display());
+    // Enable from the release-assets URL override, a file URL
+    // (`file:///C:/dir` on Windows, `file:///dir` elsewhere).
+    let path = wheels.display().to_string().replace('\\', "/");
+    let url = format!("file://{}{}", if path.starts_with('/') { "" } else { "/" }, path);
     std::env::set_var("SIMPIPE_RELEASES_URL", &url);
     assert_eq!(pymode::release_assets_url(pymode::VERSION), url);
     let mut steps = Vec::new();
