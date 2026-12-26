@@ -10,19 +10,12 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import __version__
-from .config import Config, _kind_first, gpu_presets, presets
+from .config import Config, _kind_first, _parse_setting, gpu_presets, presets
 from .gpu import Device, Kernel
 from .sim import Simulator, execute, run_trace
 from .stats import table
 from ._text import read_text, write_text
 from .sweep import sweep
-
-
-def _parse_value(v: str):
-    try:
-        return json.loads(v)
-    except json.JSONDecodeError:
-        return v
 
 
 def _config(args) -> Config:
@@ -42,7 +35,7 @@ def _config(args) -> Config:
     else:
         cfg = Config.preset(args.preset)
     sets = [kv.partition("=") for kv in args.set or []]
-    for k, v in _kind_first((k.strip(), _parse_value(v.strip())) for k, _, v in sets):
+    for k, v in _kind_first((k.strip(), _parse_setting(v.strip())) for k, _, v in sets):
         cfg.set(k, v)
     if getattr(args, "max_insts", None):
         cfg["sim.max_insts"] = args.max_insts
@@ -173,7 +166,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         params = {}
         for p in a.param:
             k, _, vs = p.partition("=")
-            params[k] = [_parse_value(v) for v in vs.split(",")]
+            params[k] = [_parse_setting(v) for v in vs.split(",")]
         rows = sweep(a.program, _config(a), params, jobs=a.jobs)
         print(table(rows, list(params) + ["ipc", "cycles", "branch_mpki", "l1d_miss_rate", "error"]))
         return 0
@@ -181,7 +174,7 @@ def _main(argv: Optional[List[str]] = None) -> int:
         dev = Device(a.preset)
         k = Kernel.from_file(a.kernel)
         bufs = [dev.array([float(i) for i in range(a.n)], "f32") for _ in range(a.buffers)]
-        scalars = [_parse_value(s) for s in a.scalar]
+        scalars = [_parse_setting(s) for s in a.scalar]
         gst = dev.launch(k, a.grid, a.block, [*bufs, *scalars])
         print(json.dumps({k: gst[k] for k in ("cycles", "ipc") if k in gst}, indent=2))
         for i, b in enumerate(bufs):

@@ -1070,12 +1070,11 @@ impl SimConfig {
     }
 
     /// Set a value by dotted path, e.g. `ooo.rob_size` = `256`,
-    /// `mem.l2` = `null`, `bpred.kind` = `gshare`. The value is parsed as JSON
-    /// and falls back to a string. Setting `mem.dram.preset` loads that DRAM
+    /// `mem.l2` = `null`, `bpred.kind` = `gshare`. The value is parsed as
+    /// with [`parse_setting`]. Setting `mem.dram.preset` loads that DRAM
     /// technology into the DRAM keys.
     pub fn set(&mut self, path: &str, value: &str) -> SimResult<()> {
-        let parsed: Value = serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()));
-        self.set_value(path, parsed)
+        self.set_value(path, parse_setting(value))
     }
 
     /// Apply a list of `(path, value)` overrides with [`SimConfig::set`]:
@@ -1396,6 +1395,27 @@ impl SimConfig {
             Err(SimError::Config(errs.join("; ")))
         }
     }
+}
+
+/// The value of a `KEY=VALUE` override: JSON where it parses (`256`,
+/// `null`, `[...]`), else the text as a string (`gshare`).
+///
+/// A list or object that is not valid JSON only because of single
+/// backslashes (a Windows path written as is, `"path":"C:\Users\me"`) is
+/// read with every backslash taken literally. Text that is valid JSON is
+/// read as JSON, so `"C:\new"` holds a newline: forward slashes
+/// (`C:/Users/me`) or doubled backslashes are the unambiguous spellings of
+/// a Windows path.
+pub fn parse_setting(text: &str) -> Value {
+    if let Ok(v) = serde_json::from_str(text) {
+        return v;
+    }
+    if text.starts_with(['[', '{']) && text.contains('\\') {
+        if let Ok(v) = serde_json::from_str(&text.replace('\\', "\\\\")) {
+            return v;
+        }
+    }
+    Value::String(text.to_string())
 }
 
 /// Most units of one custom unit (`custom.units[i].count`).
@@ -1875,6 +1895,25 @@ fn merge(dst: &mut Value, src: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_json_or_text_and_windows_paths_need_no_doubling() {
+        assert_eq!(parse_setting("256"), Value::from(256));
+        assert_eq!(parse_setting("null"), Value::Null);
+        assert_eq!(parse_setting("gshare"), Value::from("gshare"));
+        assert_eq!(parse_setting(""), Value::from(""));
+        // JSON escapes, a doubled backslash included, read as JSON.
+        assert_eq!(parse_setting(r#"[{"path":"C:\\Users\\me","impl":"pyth\u006fn:m:X"}]"#)[0]["path"], "C:\\Users\\me");
+        assert_eq!(parse_setting(r#"[{"impl":"pyth\u006fn:m:X"}]"#)[0]["impl"], "python:m:X");
+        // Single backslashes that are not all escapes: taken literally.
+        let raw = r#"[{"name":"x","path":"C:\Users\runner\AppData\Local\Temp\test_x"}]"#;
+        assert_eq!(parse_setting(raw)[0]["path"], r"C:\Users\runner\AppData\Local\Temp\test_x");
+        assert_eq!(parse_setting(r#"{"p":"\\server\share"}"#)["p"], r"\\server\share");
+        // Still not JSON, or not a list or object: the text itself.
+        assert_eq!(parse_setting(r#"[{"p":"C:\x"#), Value::from(r#"[{"p":"C:\x"#));
+        assert_eq!(parse_setting(r"C:\Users\me"), Value::from(r"C:\Users\me"));
+    }
+
     #[test]
     fn presets_roundtrip_and_set() {
         for (p, _) in PRESETS {

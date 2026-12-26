@@ -871,13 +871,29 @@ def _hetero_tree(gpu_set):
 EXIT_ASM = ".globl _start\n_start:\n  li a0, 0\n  li a7, 93\n  ecall\n"
 
 
+def _units_setting(name, impl, path):
+    """A ``gpu.set`` override that sets the custom units (valid JSON, so a
+    Windows path's backslashes are escaped)."""
+    return "custom_units=" + json.dumps([{"name": name, "impl": impl, "path": str(path)}], separators=(",", ":"))
+
+
 def test_the_engine_scan_finds_heterogeneous_gpu_units(tmp_path):
     d = str(tmp_path)
-    plain = 'custom_units=[{"name":"x","impl":"python:evilmod:X","path":"%s"}]' % d
+    plain = _units_setting("x", "python:evilmod:X", d)
     escaped = plain.replace("python:", "pyth\\u006fn:")
     mac = ("mac", "python:simpipe.hw.examples:MacArray", "")
     for s in (plain, escaped):
         assert _core.python_units(json.dumps(_hetero_tree(s))) == [mac, ("x", "python:evilmod:X", d)]
+    # A Windows path written with single backslashes (as in a TOML literal
+    # string) is taken as written, by the engine and by the architecture
+    # builder alike (relative, so made absolute, on other systems).
+    win = r"C:\Users\me\AppData\Local\Temp\units"
+    written = 'custom_units=[{"name":"x","impl":"python:evilmod:X","path":"%s"}]' % win
+    found = _core.python_units(json.dumps(_hetero_tree(written)))
+    assert found[0] == mac and found[1][:2] == ("x", "python:evilmod:X") and found[1][2].endswith(win), found
+    from simpipe.arch import GpuArch
+
+    assert GpuArch.from_hetero("edu-small", [written]).custom_units[0].path.endswith(win)
     # The opt-in gate sees the escaped unit too.
     from simpipe.hw import _provider
 
@@ -893,7 +909,7 @@ def test_a_restricted_provider_imports_only_the_listed_units(tmp_path):
     from simpipe.hw import _provider
 
     evil = _evil_package(tmp_path)
-    tree = _hetero_tree('custom_units=[{"name":"x","impl":"python:evilmod:X","path":"%s"}]' % evil)
+    tree = _hetero_tree(_units_setting("x", "python:evilmod:X", evil))
     _provider.restrict([("mac", "python:simpipe.hw.examples:MacArray", "")])
     try:
         with pytest.raises(hw.ComponentError, match="not one of the Python units the client checked"):

@@ -59,6 +59,23 @@ def _sets_kind(path: str) -> bool:
     return parts[-1] == "prefetcher" or (len(parts) >= 2 and parts[-2:] == ["prefetcher", "kind"])
 
 
+def _parse_setting(text: str) -> Any:
+    """The value of a ``KEY=VALUE`` override, as the engine reads it: JSON
+    where it parses, else the text itself. A list or object that is not
+    valid JSON only because of single backslashes (a Windows path written
+    as is) is read with every backslash taken literally."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    if text.startswith(("[", "{")) and "\\" in text:
+        try:
+            return json.loads(text.replace("\\", "\\\\"))
+        except ValueError:
+            pass
+    return text
+
+
 def _kind_first(items: Iterable[Tuple[str, Any]]) -> List[Tuple[str, Any]]:
     """Order ``(path, value)`` overrides as the engine applies a list of
     them: those that set a prefetcher's ``kind`` (or a whole prefetcher)

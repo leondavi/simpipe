@@ -108,7 +108,7 @@ pub fn map_setting_unit_paths(kv: &str, f: &mut dyn FnMut(&str) -> Option<String
     if k != "custom_units" {
         return None;
     }
-    let mut v: serde_json::Value = serde_json::from_str(val).ok()?;
+    let mut v = crate::config::parse_setting(val);
     let mut changed = false;
     for u in v.as_array_mut()? {
         let Some(p) = u.get("path").and_then(serde_json::Value::as_str).filter(|p| !p.is_empty()) else { continue };
@@ -148,7 +148,7 @@ pub fn apply_gpu_sets(gcfg: GpuConfig, set: &[String]) -> SimResult<GpuConfig> {
     crate::mem::prefetch::kind_first(&mut pairs, |kv| kv.0);
     let mut v = serde_json::to_value(&gcfg).expect("GPU configuration serializes");
     for (k, val) in pairs {
-        let parsed: serde_json::Value = serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
+        let parsed = crate::config::parse_setting(val);
         let kind_of = crate::mem::prefetch::kind_target(k);
         let old_kind = kind_of
             .as_ref()
@@ -758,6 +758,39 @@ mod tests {
         assert_eq!(map_setting_unit_paths("custom_units.0.path=rel", &mut f), None);
         assert_eq!(map_setting_unit_paths("num_sms=4", &mut f), None);
         assert_eq!(map_setting_unit_paths("no equals sign", &mut f), None);
+        // A Windows path written with single backslashes, as in a TOML
+        // literal string.
+        let mut g = |p: &str| (p == r"units\mac").then(|| r"C:\arch\units\mac".to_string());
+        assert_eq!(
+            map_setting_unit_paths(r#"custom_units=[{"name":"a","path":"units\mac"}]"#, &mut g).as_deref(),
+            Some(r#"custom_units=[{"name":"a","path":"C:\\arch\\units\\mac"}]"#)
+        );
+    }
+
+    #[test]
+    fn gpu_settings_take_windows_paths_as_written() {
+        let units = |set: &str| {
+            let c = super::apply_gpu_sets(crate::gpu::preset("edu-small").unwrap(), &[set.to_string()]).unwrap();
+            c.custom_units.iter().map(|u| (u.name.clone(), u.impl_.clone(), u.path.clone())).collect::<Vec<_>>()
+        };
+        let want = vec![("x".to_string(), "python:m:X".to_string(), r"C:\Users\me\AppData\Local\Temp\t0".to_string())];
+        // As written, JSON-escaped, and with an escaped `impl` too.
+        assert_eq!(
+            units(r#"custom_units=[{"name":"x","impl":"python:m:X","path":"C:\Users\me\AppData\Local\Temp\t0"}]"#),
+            want
+        );
+        assert_eq!(
+            units(
+                r#"custom_units=[{"name":"x","impl":"python:m:X","path":"C:\\Users\\me\\AppData\\Local\\Temp\\t0"}]"#
+            ),
+            want
+        );
+        assert_eq!(
+            units(
+                r#"custom_units=[{"name":"x","impl":"pyth\u006fn:m:X","path":"C:\\Users\\me\\AppData\\Local\\Temp\\t0"}]"#
+            ),
+            want
+        );
     }
 
     use super::*;

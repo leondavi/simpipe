@@ -327,7 +327,7 @@ class GpuArch(Arch):
         if preset not in _engine.gpu_presets():
             raise ArchError(f"unknown GPU preset `{preset}` (available: {', '.join(_engine.gpu_presets())})", ["gpu.preset"])
         from .. import _core
-        from ..config import _kind_first
+        from ..config import _kind_first, _parse_setting
 
         tree = _engine.gpu_tree(preset)
         pairs: List[Tuple[str, Any]] = []
@@ -335,12 +335,7 @@ class GpuArch(Arch):
             k, sep, val = kv.partition("=")
             if not sep:
                 raise ArchError(f"GPU setting expects KEY=VALUE, got `{kv}`", ["gpu.set"])
-            k, val = k.strip(), val.strip()
-            try:
-                parsed = json.loads(val)
-            except ValueError:
-                parsed = val
-            pairs.append((k, parsed))
+            pairs.append((k.strip(), _parse_setting(val.strip())))
         # As the engine applies the list: the overrides that set a
         # prefetcher's kind (or a whole prefetcher) first, and a kind change
         # resets that prefetcher to the new kind's defaults.
