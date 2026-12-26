@@ -367,7 +367,18 @@ jobs:
           python -m pip install ziglang
           echo "SIMPIPE_CLANG=python -m ziglang clang" >> "$GITHUB_ENV"
       - name: Run the tests with coverage
-        run: cargo llvm-cov --release -p simpipe-core -p simpipe-cli --lcov --output-path lcov.info
+        run: cargo llvm-cov --release -p simpipe-core -p simpipe-cli --no-report
+      # Tests that interrupt or kill a simpipe process on purpose (Ctrl-C,
+      # cancel, a child that outlives its run) can leave a profile the
+      # process never finished writing; drop those before merging the rest.
+      - name: Drop unfinished profiles
+        run: |
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          for f in target/llvm-cov-target/*.profraw; do
+            "$profdata" show "$f" >/dev/null 2>&1 || { echo "dropping unfinished profile $f"; rm -f "$f"; }
+          done
+      - name: Coverage report
+        run: cargo llvm-cov report --release --lcov --output-path lcov.info
       - name: Summary
         run: |
           cargo llvm-cov report --release --summary-only | tee coverage.txt
