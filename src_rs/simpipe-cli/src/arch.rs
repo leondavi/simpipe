@@ -57,13 +57,14 @@ pub enum ArchCmd {
         /// --gpu-preset, else ooo-medium].
         arch: Option<String>,
         /// Configuration or architecture file (or name).
-        #[arg(short, long, conflicts_with = "arch")]
+        #[arg(short, long, value_name = "FILE|NAME", conflicts_with = "arch")]
         config: Option<String>,
-        /// CPU preset.
-        #[arg(short, long)]
+        /// CPU preset (for a CPU architecture: the preset it applies over).
+        #[arg(short, long, value_name = "PRESET")]
         preset: Option<String>,
-        /// GPU preset (draws the GPU alone).
-        #[arg(long, conflicts_with = "preset")]
+        /// GPU preset (draws the GPU alone; for a GPU architecture: the
+        /// preset it applies over).
+        #[arg(long, value_name = "PRESET", conflicts_with = "preset")]
         gpu_preset: Option<String>,
         /// Override a value by dotted path, e.g. `cores=4`.
         #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
@@ -75,30 +76,18 @@ pub enum ArchCmd {
         #[arg(long, default_value = "auto", value_parser = ["auto", "chip", "core"])]
         detail: String,
         /// Width in pixels.
-        #[arg(long, default_value_t = 1200, value_parser = clap::value_parser!(u32).range(200..=10000))]
+        #[arg(long, value_name = "PX", default_value_t = 1200, value_parser = clap::value_parser!(u32).range(200..=10000))]
         width: u32,
-        /// Write the SVG to this file instead of standard output.
-        #[arg(short, long)]
+        /// Write the SVG to this file instead of standard output (`-`).
+        #[arg(short, long, value_name = "FILE")]
         output: Option<String>,
     },
 }
 
 // ----------------------------------------------------------- -c resolution
 
-fn wrong_kind(arg: &str, kind: ArchKind) -> SimError {
-    SimError::Config(match kind {
-        ArchKind::Gpu => format!(
-            "`{arg}` is a GPU architecture: run kernels on it with `simpipe gpu KERNEL -c {arg}` \
-             (`simpipe config --gpu -c {arg}` prints it)"
-        ),
-        ArchKind::Cpu => {
-            format!("`{arg}` is a CPU architecture: run programs on it with `simpipe run PROGRAM -c {arg}`")
-        }
-    })
-}
-
 fn is_file_arg(arg: &str) -> bool {
-    Path::new(arg).exists() || archlib::is_path_like(arg)
+    archlib::is_file_arg(arg)
 }
 
 /// The file behind `-c ARG` (the trust rule of Python components): ARG
@@ -115,28 +104,13 @@ pub fn arch_file(arg: Option<&str>) -> Option<std::path::PathBuf> {
 /// The CPU configuration of `-c ARG`: a file (merged over `base` unless it
 /// names a preset), else a library or user architecture by name.
 pub fn cpu_config(arg: &str, base: &str) -> Result<SimConfig, SimError> {
-    if is_file_arg(arg) {
-        return SimConfig::from_file_over(arg, base);
-    }
-    let r = archlib::resolve(arg).map_err(SimError::Config)?;
-    if r.kind != ArchKind::Cpu {
-        return Err(wrong_kind(arg, r.kind));
-    }
-    archlib::cpu_config(&r, base)
+    archlib::cpu_config_arg(arg, base)
 }
 
-/// The GPU configuration of `-c ARG` when ARG names an architecture (not a
-/// file); `None` for a file, which the GPU file loader reads.
-pub fn gpu_named(arg: Option<&str>, base: &str) -> Result<Option<GpuConfig>, SimError> {
-    let Some(arg) = arg else { return Ok(None) };
-    if is_file_arg(arg) {
-        return Ok(None);
-    }
-    let r = archlib::resolve(arg).map_err(SimError::Config)?;
-    if r.kind != ArchKind::Gpu {
-        return Err(wrong_kind(arg, r.kind));
-    }
-    archlib::gpu_config(&r, base).map(Some)
+/// The GPU configuration of `-c ARG`: a file, or a GPU architecture by
+/// name (see [`archlib::gpu_config_arg`]).
+pub fn gpu_config(arg: &str, base: &str) -> Result<GpuConfig, SimError> {
+    archlib::gpu_config_arg(arg, base)
 }
 
 // ------------------------------------------------------------------ commands
@@ -404,22 +378,33 @@ fn figure(
         width,
         title: None,
     };
+    let output = output.filter(|p| *p != "-");
+    if let Some(path) = output {
+        crate::outputs::check_file("--output", path)?;
+    }
     let gpu_kind = match (&arch, &gpu_preset) {
         (_, Some(_)) => true,
         (Some(a), None) => archlib::resolve(a).map_err(SimError::Config)?.kind == ArchKind::Gpu,
         (None, None) => false,
     };
+    if gpu_kind && preset.is_some() {
+        return Err(SimError::Config(format!(
+            "-p selects a CPU preset, and `{}` is a GPU architecture: choose the GPU preset it applies over with \
+             --gpu-preset",
+            arch.as_deref().unwrap_or_default()
+        )));
+    }
     let svg = if gpu_kind {
         let base = gpu_preset.as_deref().unwrap_or("edu-small");
         if gpu::preset(base).is_none() {
-            return Err(SimError::Config(format!("unknown GPU preset `{base}` (see `simpipe presets`)")));
+            return Err(crate::unknown_gpu_preset(base));
         }
         let g = super::gpu_config_from(base, arch.as_deref(), set)?;
         simpipe_core::figure::gpu_figure(&g, &o)
     } else {
         let base = preset.as_deref().unwrap_or("ooo-medium");
         if config::preset(base).is_none() {
-            return Err(SimError::Config(format!("unknown preset `{base}` (see `simpipe presets`)")));
+            return Err(crate::unknown_cpu_preset(base));
         }
         let mut c = match &arch {
             Some(a) => cpu_config(a, base)?,

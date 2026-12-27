@@ -52,6 +52,7 @@ curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.
 | `SIMPIPE_NO_MODIFY_PATH` | Windows | Set to 1 to leave your user PATH alone |
 | `SIMPIPE_WITH_PYTHON` | all | Set to 1 to set up [Python mode](python-mode.html) after installing (the same as `--with-python`, or `-WithPython` in PowerShell) |
 | `SIMPIPE_WITH_TORCH` | all | Set to 1 to add PyTorch to Python mode (`--torch`, `-Torch`) |
+| `SIMPIPE_WITH_OPENCL` | all | Set to 1 to set up [OpenCL support](opencl.html#setup) after installing, the compiler for OpenCL C kernels (`--with-opencl`, `-WithOpenCL`) |
 | `SIMPIPE_USE_SETUP` | Windows | Set to 1 to install with the setup program, so that simpipe is listed in Settings › Apps. Once simpipe is installed with the setup program, the script keeps using it |
 
 In PowerShell, set them before the command, for example `$env:SIMPIPE_USE_SETUP=1; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex`.
@@ -224,11 +225,11 @@ pip install ziglang
 python3 -m ziglang cc -target riscv64-linux-musl -static -O2 -o prog prog.c
 ```
 
-For OpenCL kernels simpipe uses `python3 -m ziglang clang` automatically. See [OpenCL setup](opencl.html#setup).
+For OpenCL kernels simpipe uses `python3 -m ziglang clang` automatically, or sets up its own with `simpipe opencl enable`. See [OpenCL setup](opencl.html#setup).
 
 ### "no compiler for OpenCL C to SPIR-V was found"
 
-Install one with `pip install ziglang`, or point `SIMPIPE_CLANG` at a clang that has the SPIR-V target: `export SIMPIPE_CLANG=/path/to/clang`. Precompiled `.spv` files need no compiler.
+Run `simpipe opencl enable` (or, in the app, choose **Install OpenCL support** on the sheet, or turn on **Settings > OpenCL support**): simpipe sets up the open-source `ziglang` compiler in a private environment after asking. To do it yourself, install `ziglang==0.17.1` in a virtual environment and run `simpipe opencl enable --use` with its folder, or point `SIMPIPE_CLANG` at a clang that has the SPIR-V target: `export SIMPIPE_CLANG=/path/to/clang`. Precompiled `.spv` files need no compiler. [OpenCL setup](opencl.html#setup) has the details.
 
 ## Building simpipe
 
@@ -441,7 +442,7 @@ Each release has packages for macOS (`.dmg`, `.pkg`), Debian and Ubuntu (`.deb`)
 
 ### Which version am I running?
 
-`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.8` is the release, `simpipe 0.1.8 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
+`simpipe --version` prints the version, followed by the source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.9` is the release, `simpipe 0.1.9 (414d517)` a later revision, and `-dirty` marks uncommitted changes. Results record the full revision in `meta.git_hash`. In Python, `simpipe.__version__` is the package version.
 
 ### How do I cite simpipe?
 

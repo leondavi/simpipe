@@ -74,8 +74,14 @@ pub struct InOrderCore {
     fetch_rr: usize,
     /// The fetch line buffer: the 64-byte line (in its thread's address
     /// space) the core fetched last. A fetch group in that line reads the
-    /// buffer instead of the L1I, as in the out-of-order core.
+    /// buffer instead of the L1I, as in the out-of-order core. The buffer
+    /// is shared by the hardware threads; lines carry their thread's address
+    /// space, so a line of another process never matches.
     fetch_line: u64,
+    /// The cycle `fetch_line` arrives in the buffer. Under `--multithreaded`
+    /// another hardware thread may fetch the same line while the miss that
+    /// fills it is still outstanding: it waits for the fill.
+    fetch_line_ready: Cycle,
     cur: usize,
     /// COARSE: cycle at which `cur` became the issuing thread.
     cur_since: Cycle,
@@ -157,6 +163,7 @@ impl InOrderCore {
             threads: hw,
             fetch_rr: 0,
             fetch_line: u64::MAX,
+            fetch_line_ready: 0,
             cur: 0,
             cur_since: 0,
             switch_until: 0,
@@ -517,12 +524,13 @@ impl InOrderCore {
         let line = first_pc >> 6;
         let addr = first_pc.wrapping_add(self.threads[t].ctx.addr_space);
         let t_line = if addr >> 6 == self.fetch_line {
-            // Still in the line buffer (filled by the previous fetch, which
-            // held the port until a miss had returned the line).
-            now + self.ports.l1i_latency as u64
+            // In the line buffer, or on its way there: another hardware
+            // thread's fetch may still be waiting for the miss that fills it.
+            (now + self.ports.l1i_latency as u64).max(self.fetch_line_ready)
         } else {
             self.fetch_line = addr >> 6;
-            self.ports.fetch(mem, addr, now)
+            self.fetch_line_ready = self.ports.fetch(mem, addr, now);
+            self.fetch_line_ready
         };
         let ready = t_line.max(now + self.ports.l1i_latency as u64) + self.cfg.fetch_delay as u64;
         let block = first_pc / block_bytes;

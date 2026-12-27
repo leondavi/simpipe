@@ -19,7 +19,7 @@ In Jupyter, from a simpipe checkout with the package installed
 (`maturin develop`, or the wheel of the release):
 
 ```shell
-pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8 jupyterlab
+pip install "simpipe[components]==0.1.9" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9 jupyterlab
 jupyter lab docs/notebooks
 ```
 

@@ -166,6 +166,96 @@ pub fn cpu_config(r: &Resolved, base: &str) -> crate::SimResult<SimConfig> {
     }
 }
 
+/// Why `arg`, an architecture or configuration file of kind `kind`, does
+/// not fit a command for the other kind, with the command that runs it.
+pub fn wrong_kind_message(arg: &str, kind: ArchKind) -> String {
+    let what = if is_file_arg(arg) { "configuration file" } else { "architecture" };
+    match kind {
+        ArchKind::Gpu => format!(
+            "`{arg}` is a GPU {what}: run kernels on it with `simpipe gpu KERNEL -c {arg}` \
+             (`simpipe config --gpu -c {arg}` prints it)"
+        ),
+        ArchKind::Cpu => format!(
+            "`{arg}` is a CPU {what}: run programs on it with `simpipe run PROGRAM -c {arg}` \
+             (`simpipe config -c {arg}` prints it)"
+        ),
+    }
+}
+
+/// Whether `-c ARG` names a file (an existing path, or one written like a
+/// path) rather than an architecture.
+pub fn is_file_arg(arg: &str) -> bool {
+    Path::new(arg).exists() || is_path_like(arg)
+}
+
+/// The kind of the configuration file `path` when it is plainly one: its
+/// `[arch].kind`, the kind of the preset it names, or keys only that kind
+/// has. `None` when it does not say (most files that change a few values),
+/// or does not read; the loader then reports what is wrong with it.
+fn file_kind(path: &str) -> Option<ArchKind> {
+    const CPU_ONLY: &[&str] = &["ooo", "inorder", "mem", "bpred", "cores", "model", "freq_ghz", "vector", "custom"];
+    let p = Path::new(path);
+    if !p.is_file() {
+        return None;
+    }
+    let v = read_tree(p).ok()?;
+    let declared = v.get("arch").and_then(|a| a.get("kind")).and_then(Value::as_str);
+    match declared {
+        Some("gpu") => return Some(ArchKind::Gpu),
+        Some("cpu") => return Some(ArchKind::Cpu),
+        _ => {}
+    }
+    if let Some(preset) = v.get("preset").and_then(Value::as_str) {
+        if crate::gpu::preset(preset).is_some() {
+            return Some(ArchKind::Gpu);
+        }
+        if config::preset(preset).is_some() {
+            return Some(ArchKind::Cpu);
+        }
+    }
+    let o = v.as_object()?;
+    if looks_gpu(&v) {
+        Some(ArchKind::Gpu)
+    } else if CPU_ONLY.iter().any(|k| o.contains_key(*k)) {
+        Some(ArchKind::Cpu)
+    } else {
+        None
+    }
+}
+
+/// The CPU configuration of `-c ARG`, as every front end reads it: a file
+/// (merged over `base` unless it names a preset), else a library or user
+/// architecture by name. A GPU file or architecture is refused with the
+/// command that runs it.
+pub fn cpu_config_arg(arg: &str, base: &str) -> crate::SimResult<SimConfig> {
+    if is_file_arg(arg) {
+        if file_kind(arg) == Some(ArchKind::Gpu) {
+            return Err(crate::SimError::Config(wrong_kind_message(arg, ArchKind::Gpu)));
+        }
+        return SimConfig::from_file_over(arg, base);
+    }
+    let r = resolve(arg).map_err(crate::SimError::Config)?;
+    if r.kind != ArchKind::Cpu {
+        return Err(crate::SimError::Config(wrong_kind_message(arg, r.kind)));
+    }
+    cpu_config(&r, base)
+}
+
+/// The GPU configuration of `-c ARG` (see [`cpu_config_arg`]).
+pub fn gpu_config_arg(arg: &str, base: &str) -> crate::SimResult<GpuConfig> {
+    if is_file_arg(arg) {
+        if file_kind(arg) == Some(ArchKind::Cpu) {
+            return Err(crate::SimError::Config(wrong_kind_message(arg, ArchKind::Cpu)));
+        }
+        return GpuConfig::from_file_over(arg, base);
+    }
+    let r = resolve(arg).map_err(crate::SimError::Config)?;
+    if r.kind != ArchKind::Gpu {
+        return Err(crate::SimError::Config(wrong_kind_message(arg, r.kind)));
+    }
+    gpu_config(&r, base)
+}
+
 /// Load a GPU architecture (see [`cpu_config`]).
 pub fn gpu_config(r: &Resolved, base: &str) -> crate::SimResult<GpuConfig> {
     match &r.file {

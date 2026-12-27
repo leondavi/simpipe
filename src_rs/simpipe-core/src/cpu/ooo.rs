@@ -1454,6 +1454,11 @@ impl OooCore {
                 if pending_valid & (1 << t) != 0 {
                     if let Some(i) = h.pending_stores.iter().position(|&(s, _)| s == id) {
                         h.pending_stores.remove(i);
+                        // Conservative keeps only the oldest unissued store:
+                        // once it issues, the next load gathers again.
+                        if h.pending_stores.is_empty() && h.unissued_stores > 0 {
+                            pending_valid &= !(1 << t);
+                        }
                     }
                 }
             }
@@ -1475,7 +1480,10 @@ impl OooCore {
         issued
     }
 
-    /// Gather thread `t`'s unissued stores into `Hart::pending_stores`.
+    /// Gather thread `t`'s unissued stores into `Hart::pending_stores`: all
+    /// of them under store sets, only the oldest under the conservative
+    /// policy (a load waits for any older unissued store, so the oldest
+    /// decides).
     #[inline(never)]
     fn gather_pending_stores<const S: bool>(&mut self, t: usize) {
         let sets = self.cfg.mem_dep == MemDepPolicy::StoreSets;
@@ -1484,7 +1492,11 @@ impl OooCore {
         for &s in &hr!(self, t).sq {
             let e = self.entry::<S>(s);
             if !e.issued {
-                out.push((s, if sets { self.store_sets.set_of(e.uop.pc) } else { 0 }));
+                if !sets {
+                    out.push((s, 0));
+                    break;
+                }
+                out.push((s, self.store_sets.set_of(e.uop.pc)));
             }
         }
         hw!(self, t).pending_stores = out;

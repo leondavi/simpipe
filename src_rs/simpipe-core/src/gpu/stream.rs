@@ -42,6 +42,7 @@
 use super::asm::Kernel;
 use super::config::{GpuConfig, HostLinkConfig};
 use super::sm;
+use super::snapshot::GpuCoresSnapshot;
 use super::stats::LaunchStats;
 use crate::mem::{CacheStats, Dram, DramStats, GuestMemory, MemSystem, XbarStats};
 use crate::types::{SimError, SimResult};
@@ -96,6 +97,19 @@ pub struct CommandTiming {
     pub end: u64,
     /// Bytes copied (copies).
     pub bytes: u64,
+}
+
+/// Where a command of a plan in progress stands (see
+/// [`PlanRun::command_states`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandState {
+    /// Not started: its stream has not reached it, or it waits for an event.
+    #[default]
+    Queued,
+    /// A copy in flight or a launch running.
+    Running,
+    Done,
 }
 
 /// Host-link counters.
@@ -280,6 +294,17 @@ pub(crate) struct Runtime<'a> {
     pub failed: Vec<(usize, usize, String)>,
     /// The device's custom-unit instances (see `set_units`).
     units: Option<Arc<sm::DeviceUnits>>,
+    /// Keep the final compute-unit state of every launch that finishes,
+    /// with the WGs and SGs of these CUs (all when the inner value is
+    /// `None`); see `PlanRun::keep_final_cores`.
+    keep_cores: Option<Option<Vec<u32>>>,
+    /// Final compute-unit states kept: (command id, snapshot), in
+    /// completion order.
+    final_cores: Vec<(usize, GpuCoresSnapshot)>,
+    /// End a bounded advance where a launch that started during it first
+    /// issues (see `PlanRun::stop_at_first_issue`), and that cycle.
+    stop_at_issue: bool,
+    stop_at: Option<u64>,
 }
 
 impl<'a> Runtime<'a> {
@@ -323,6 +348,10 @@ impl<'a> Runtime<'a> {
             contain: false,
             failed: Vec::new(),
             units: None,
+            keep_cores: None,
+            final_cores: Vec::new(),
+            stop_at_issue: false,
+            stop_at: None,
         }
     }
 
@@ -558,6 +587,11 @@ impl<'a> Runtime<'a> {
                     c.restart_mshr_peak();
                 }
                 let peaks = vec![0; self.ms.caches.len()];
+                if self.stop_at_issue {
+                    // Its first WGs are resident and issue from here on.
+                    let first = now + self.cfg.kernel_launch_latency as u64 + self.cfg.block_launch_latency as u64 + 1;
+                    self.stop_at = Some(self.stop_at.map_or(first, |s| s.min(first)));
+                }
                 self.busy[s] = Some(q.id);
                 self.kernels.push(Running { id: q.id, stream: s, run: eng.start(), snap, peaks });
             }
@@ -583,9 +617,19 @@ impl<'a> Runtime<'a> {
     }
 
     fn advance_inner(&mut self, target: u64) -> SimResult<()> {
+        let mut target = target;
         loop {
             self.complete_copies();
             self.start_ready()?;
+            // A bounded advance ends where a launch that started first
+            // issues (the run to the end does not stop).
+            if let Some(s) = self.stop_at {
+                if s <= self.now {
+                    self.stop_at = None;
+                } else if target != u64::MAX {
+                    target = target.min(s);
+                }
+            }
             if self.now >= target {
                 return Ok(());
             }
@@ -703,6 +747,10 @@ impl<'a> Runtime<'a> {
         }
         own.restore(&mut self.ms);
         std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+        if let Some(detail) = &self.keep_cores {
+            // The memory system holds this launch's own counters now.
+            self.final_cores.push((k.id, k.run.cores_snapshot(detail.as_deref(), None)));
+        }
         let (st, ms, scratch) = k.run.finish_parts()?;
         self.ms = ms;
         totals.restore(&mut self.ms);
@@ -710,6 +758,34 @@ impl<'a> Runtime<'a> {
         self.finished.push((k.id, st));
         self.complete(k.id, k.stream, end);
         Ok(())
+    }
+
+    /// The compute units of every launch running: (command id, snapshot),
+    /// oldest first. Taking them does not change the run.
+    fn running_cores(&mut self, detail: Option<&[u32]>) -> Vec<(usize, GpuCoresSnapshot)> {
+        let mut out = Vec::with_capacity(self.kernels.len());
+        for k in self.kernels.iter_mut() {
+            // The shared memory system holds the L1 counters; those of the
+            // launch are the counts since it started.
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+            out.push((k.id, k.run.cores_snapshot(detail, Some(&k.snap.caches))));
+            std::mem::swap(k.run.mem_system_mut(), &mut self.ms);
+        }
+        out
+    }
+
+    /// Where every command stands.
+    fn command_states(&self) -> Vec<CommandState> {
+        let mut st: Vec<CommandState> =
+            self.done.iter().map(|&d| if d { CommandState::Done } else { CommandState::Queued }).collect();
+        for id in self.busy.iter().flatten() {
+            if let Some(s) = st.get_mut(*id) {
+                if *s == CommandState::Queued {
+                    *s = CommandState::Running;
+                }
+            }
+        }
+        st
     }
 
     /// The earliest cycle at which a launch that has not finished started
@@ -1157,6 +1233,49 @@ impl<'a> PlanRun<'a> {
             std::mem::swap(k.run.mem_system_mut(), &mut rt.ms);
         }
         out
+    }
+
+    /// Where every command stands, in command order.
+    pub fn command_states(&self) -> Vec<CommandState> {
+        self.rt().command_states()
+    }
+
+    /// The compute units of the launches running (see
+    /// [`super::LaunchRun::cores_snapshot`]): (command index, snapshot),
+    /// oldest first, with the WGs and SGs of the CUs in `detail` (all when
+    /// `None`). The L1 counters are each launch's own. Taking them does not
+    /// change the plan.
+    pub fn cores_snapshots(&mut self, detail: Option<&[u32]>) -> Vec<(usize, GpuCoresSnapshot)> {
+        self.rt.as_mut().expect("a plan in progress").running_cores(detail)
+    }
+
+    /// From now on, keep the final compute-unit state of each launch that
+    /// finishes (with the WGs and SGs of the CUs in `detail`, all when
+    /// `None`), for [`PlanRun::take_final_cores`]. Off by default: a plan
+    /// run without it takes no snapshot.
+    pub fn keep_final_cores(&mut self, detail: Option<Vec<u32>>) {
+        self.rt.as_mut().expect("a plan in progress").keep_cores = Some(detail);
+    }
+
+    /// From now on (`on`), a step during which a launch starts ends where
+    /// that launch's first WGs issue (`kernel_launch_latency +
+    /// block_launch_latency + 1` cycles after its start) when that comes
+    /// before the step's end, so that a viewer stepping the plan sees every
+    /// launch with resident WGs, however short. The results do not depend
+    /// on it, as on any steps.
+    pub fn stop_at_first_issue(&mut self, on: bool) {
+        let rt = self.rt.as_mut().expect("a plan in progress");
+        rt.stop_at_issue = on;
+        if !on {
+            rt.stop_at = None;
+        }
+    }
+
+    /// The final compute-unit states kept since the last call: (command
+    /// index, snapshot), in completion order (see
+    /// [`PlanRun::keep_final_cores`]).
+    pub fn take_final_cores(&mut self) -> Vec<(usize, GpuCoresSnapshot)> {
+        std::mem::take(&mut self.rt.as_mut().expect("a plan in progress").final_cores)
     }
 
     /// Device memory as the plan has written it so far.

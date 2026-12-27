@@ -22,7 +22,7 @@ includes an open SIMT GPU for research and teaching.
 [Website and demo video](https://leondavi.github.io/simpipe) ·
 [Install](#install) ·
 [Quick start](#quick-start) ·
-[What's new](#whats-new-in-018) ·
+[What's new](#whats-new-in-019) ·
 [Documentation](#documentation) ·
 [Cite simpipe](#citing-simpipe)
 
@@ -118,14 +118,14 @@ The Python package wraps the same engine (Python 3.9+, Linux x86-64/ARM64,
 macOS and Windows x86-64):
 
 ```bash
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9
 ```
 
 For hardware components written in Python, add NumPy with the `components`
 extra (or `torch` for PyTorch as well):
 
 ```bash
-pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
+pip install "simpipe[components]==0.1.9" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9
 ```
 
 ### Download an installer yourself
@@ -296,6 +296,40 @@ GPU matrix unit in Python, and PyTorch components. The guide chapters
 [Python hardware components](https://leondavi.github.io/simpipe/guide/python-components.html)
 and [Python mode](https://leondavi.github.io/simpipe/guide/python-mode.html)
 have every detail.
+
+## What's new in 0.1.9
+
+This release makes the GPU views follow launch plans, sets up OpenCL
+support on demand and corrects the memory system.
+
+- **The Cores tab during launch plans.** The GPU Cores tab shows the CUs,
+  WGs and SGs of the launch a plan is running, live, with a strip of the
+  plan's launches and the final state of each finished one. The Dashboard,
+  the top bar and the Architecture tab follow the plan too, and a launch
+  shorter than a step shows its work instead of empty CUs.
+- **OpenCL support, set up on demand.** Opening an OpenCL C kernel without
+  a compiler offers to install one (the open-source `ziglang`, in a private
+  environment) or shows the commands to do it yourself. Settings has an
+  OpenCL support switch, the command line has `simpipe opencl enable`,
+  `status` and `disable`, and the installers take `--with-opencl`.
+- **A more accurate memory system.** Stores that merge into a miss whose
+  line was replaced are written back, DRAM write recovery counts from the
+  end of the write data, column slots always settle, row hits stay hits
+  behind far bookings, and GPU CUs take turns at the crossbar and the L2.
+  A DRAM timing checker in the tests checks every command against the
+  device rules.
+- **A steadier command line.** Output paths are checked before a run
+  starts, `simpipe disasm` streams its listing and stops at the end of the
+  code, `simpipe-py` reads configurations as `simpipe` does, and options
+  that were ignored are refused with a hint.
+- **Exact sampling.** Each sampled unit measures exactly its instructions,
+  and a unit or interval raised to its minimum is reported.
+- **Faster conservative ordering.** With `ooo.mem_dep = "conservative"`,
+  RISC-V mach-radix on `ooo-large` takes 15% fewer host instructions.
+
+Some results differ from 0.1.8 on purpose (write-backs of merged stores,
+DRAM timing, GPU crossbar order, the in-order line buffer under
+`--multithreaded`, sampled estimates): see [CHANGELOG.md](CHANGELOG.md).
 
 ## What's new in 0.1.8
 
@@ -999,7 +1033,7 @@ repository" button uses [`CITATION.cff`](CITATION.cff) and produces APA and
 BibTeX.
 
 > Leon, D., & Eni, Y. (2026). *simpipe: A Fast, Flexible and Accurate CPU/GPU
-> Micro-architecture Simulator* (Version 0.1.8) [Computer software].
+> Micro-architecture Simulator* (Version 0.1.9) [Computer software].
 > https://github.com/leondavi/simpipe
 
 ```bibtex
@@ -1007,7 +1041,7 @@ BibTeX.
   author    = {Leon, David and Eni, Yossi},
   title     = {simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator},
   year      = {2026},
-  version   = {0.1.8},
+  version   = {0.1.9},
   url       = {https://github.com/leondavi/simpipe},
   license   = {GPL-3.0-or-later}
 }

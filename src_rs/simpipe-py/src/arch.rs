@@ -45,6 +45,15 @@ fn arch_resolve(py: Python<'_>, arg: &str) -> PyResult<String> {
     serde_json::to_string(&resolved(&r)).map_err(json_err)
 }
 
+/// The complete CPU configuration (JSON) of `-c ARG`, read as the `simpipe`
+/// command line reads it: a JSON or TOML file merged over `base` (unless it
+/// names its own preset), else a library or user architecture by name.
+#[pyfunction]
+fn cpu_config_arg(py: Python<'_>, arg: &str, base: &str) -> PyResult<String> {
+    let c = py.detach(|| archlib::cpu_config_arg(arg, base)).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(c.to_json())
+}
+
 /// A TOML document as JSON (a removed CPU cache level written `false`
 /// becomes null).
 #[pyfunction]
@@ -78,6 +87,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(arch_library, m)?)?;
     m.add_function(wrap_pyfunction!(arch_discover, m)?)?;
     m.add_function(wrap_pyfunction!(arch_resolve, m)?)?;
+    m.add_function(wrap_pyfunction!(cpu_config_arg, m)?)?;
     m.add_function(wrap_pyfunction!(toml_to_json, m)?)?;
     m.add_function(wrap_pyfunction!(arch_user_dirs, m)?)?;
     m.add_function(wrap_pyfunction!(arch_install, m)?)?;

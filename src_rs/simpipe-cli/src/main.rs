@@ -91,6 +91,8 @@ mod arch;
 mod delegate;
 mod interrupt;
 mod legacy;
+mod opencl;
+mod outputs;
 mod python;
 
 #[derive(Parser)]
@@ -104,27 +106,27 @@ struct Cli {
 struct CfgArgs {
     /// Configuration preset (see `simpipe presets`) [default: ooo-medium;
     /// simpipe-mt for `trace`].
-    #[arg(short, long)]
+    #[arg(short, long, value_name = "PRESET")]
     preset: Option<String>,
     /// JSON/TOML configuration file overriding parts of a preset: the one it
     /// names with `preset = ...`, else --preset, else the default. Also the
     /// name of an architecture (`simpipe arch list`).
-    #[arg(short, long)]
+    #[arg(short, long, value_name = "FILE|NAME")]
     config: Option<String>,
     /// Override a configuration value by dotted path, e.g. `ooo.rob_size=256`.
     #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
     set: Vec<String>,
     /// Stop after N committed instructions (per thread).
-    #[arg(long)]
+    #[arg(long, value_name = "N")]
     max_insts: Option<u64>,
     /// Stop after N cycles.
-    #[arg(long)]
+    #[arg(long, value_name = "N")]
     max_cycles: Option<u64>,
     /// Functionally warm caches and predictors for N instructions first.
-    #[arg(long)]
+    #[arg(long, value_name = "N")]
     warmup: Option<u64>,
     /// Fast-forward N instructions functionally (no warming).
-    #[arg(long)]
+    #[arg(long, value_name = "N")]
     fast_forward: Option<u64>,
     /// Run the program as one multithreaded process whose threads share its
     /// memory and run on every core (sets sim.multithreaded=true).
@@ -240,7 +242,7 @@ impl CfgArgs {
     fn build_with(&self, default: &str, extra: &[(String, String)]) -> Result<SimConfig, SimError> {
         let base = self.preset.as_deref().unwrap_or(default);
         if config::preset(base).is_none() {
-            return Err(SimError::Config(format!("unknown preset `{base}` (see `simpipe presets`)")));
+            return Err(unknown_cpu_preset(base));
         }
         let mut c = match &self.config {
             Some(path) => arch::cpu_config(path, base)?,
@@ -305,11 +307,11 @@ enum Cmd {
         /// to standard output with `-` (open with Konata).
         #[arg(long, value_name = "FILE")]
         kanata: Option<String>,
-        /// Pipeline window size for --kanata.
-        #[arg(long, default_value_t = 20000)]
+        /// Pipeline window size for --kanata, in instructions.
+        #[arg(long, value_name = "N", default_value_t = 20000)]
         pipeview: u32,
-        /// Print the top-N hottest PCs (cycle attribution).
-        #[arg(long)]
+        /// Print the N hottest PCs (cycle attribution; 0 = all).
+        #[arg(long, value_name = "N")]
         profile: Option<usize>,
         /// Sort the --profile table by a column: cycles (executions + stall
         /// cycles), count, stall, misses (L1D), l2_misses, l3_misses,
@@ -410,7 +412,7 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         json: Option<String>,
         /// Parallel jobs (default: number of CPUs). Results do not depend on it.
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "N", value_parser = crate::jobs_arg)]
         jobs: Option<usize>,
         #[command(flatten)]
         io: IoArgs,
@@ -471,11 +473,12 @@ enum Cmd {
         dir: String,
         #[command(flatten)]
         cfg: CfgArgs,
-        /// Write the results as JSON to FILE.
+        /// Write the results as JSON to FILE (`-`: standard output; the
+        /// report then goes to standard error).
         #[arg(long, value_name = "FILE")]
         json: Option<String>,
         /// Parallel jobs (default: number of CPUs). Results do not depend on it.
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "N", value_parser = crate::jobs_arg)]
         jobs: Option<usize>,
     },
     /// Assemble RISC-V source and print a listing.
@@ -484,10 +487,11 @@ enum Cmd {
     Disasm {
         program: String,
         /// Start address: hex (0x10030), a symbol name, or decimal [default: the entry point].
-        #[arg(long)]
+        #[arg(long, value_name = "ADDR|SYMBOL")]
         addr: Option<String>,
-        /// Number of instructions.
-        #[arg(short, long, default_value_t = 40)]
+        /// Number of instructions; the listing ends earlier at the end of the
+        /// code (at most 1048576).
+        #[arg(short, long, value_name = "N", default_value_t = 40)]
         n: usize,
     },
     /// Run a GPU kernel: SIMT assembly (.simt), OpenCL C (.cl) or SPIR-V (.spv),
@@ -499,30 +503,32 @@ enum Cmd {
         #[arg(long = "kernel", value_name = "NAME")]
         kernel_name: Option<String>,
         /// GPU preset [default: edu-small, or the plan's `preset`].
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "PRESET")]
         preset: Option<String>,
         /// JSON/TOML GPU configuration file overriding parts of a preset: the
         /// one it names with `preset = ...`, else --preset. Also the name of
         /// a GPU architecture (`simpipe arch list --kind gpu`).
-        #[arg(short, long, value_name = "FILE")]
+        #[arg(short, long, value_name = "FILE|NAME")]
         config: Option<String>,
         /// Override a GPU configuration value by dotted path, e.g. `num_sms=8`.
         #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
         set: Vec<String>,
         /// Grid size X[,Y[,Z]], in work-groups (WGs).
-        #[arg(long, default_value = "1")]
+        #[arg(long, value_name = "X[,Y[,Z]]", default_value = "1")]
         grid: String,
         /// Work-group (WG) size X[,Y[,Z]]: threads per WG.
-        #[arg(long, visible_alias = "wg", default_value = "32")]
+        #[arg(long, visible_alias = "wg", value_name = "X[,Y[,Z]]", default_value = "32")]
         block: String,
         /// Buffer parameter TYPE:COUNT:INIT, TYPE in f32|u32|i32, INIT in zero|iota|rand|ones|<value>.
-        #[arg(long = "buffer")]
+        #[arg(long = "buffer", value_name = "TYPE:COUNT:INIT")]
         buffers: Vec<String>,
-        /// Scalar parameter (u32, or f32 with a decimal point), appended after buffers.
-        #[arg(long = "scalar")]
+        /// Scalar parameter, bound to the kernel's next scalar parameter
+        /// (buffers and scalars bind by kind): an integer (`7`, `-1`,
+        /// `0x10`) or an f32 (`2.5`, `1e-3`, `2.0f`). Repeatable.
+        #[arg(long = "scalar", value_name = "VALUE")]
         scalars: Vec<String>,
         /// Print the first N elements of each buffer after the launch.
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, value_name = "N", default_value_t = 8)]
         show: usize,
         /// Print the kernel listing with reconvergence points.
         #[arg(long)]
@@ -534,7 +540,7 @@ enum Cmd {
         json: Option<String>,
         /// Host threads simulating the compute units (0 = automatic, 1 = sequential).
         /// Results do not depend on it.
-        #[arg(short = 't', long)]
+        #[arg(short = 't', long, value_name = "N")]
         threads: Option<u32>,
         /// Execution model: simt, its or mimd (default: the preset's, simt;
         /// with --plan, of every launch of the plan). `all` runs the kernel
@@ -547,7 +553,12 @@ enum Cmd {
         copy_timing: bool,
         /// Run a launch plan (TOML: buffers, kernels, and upload / launch /
         /// download / record / wait commands on streams) instead of one kernel.
-        #[arg(long, value_name = "FILE", conflicts_with_all = ["kernel", "buffers", "scalars", "profile", "energy"])]
+        /// The plan gives its own kernels, grids, WGs and buffers.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with_all = ["kernel", "kernel_name", "buffers", "scalars", "grid", "block", "listing", "profile", "energy"]
+        )]
         plan: Option<String>,
         /// Print the kernel profile: operations by precision, bytes per
         /// memory level, the roofline, and the N instructions that took the
@@ -567,15 +578,25 @@ enum Cmd {
         #[arg(long)]
         allow_python: bool,
     },
-    /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly.
+    /// Compile an OpenCL C kernel (or translate SPIR-V) to SIMT assembly, or
+    /// set up OpenCL support (`enable`, `status`, `disable`).
+    ///
+    /// OpenCL C needs a clang with the SPIR-V backend: `simpipe opencl
+    /// enable` installs one (the open-source ziglang package) in a private
+    /// environment after asking, and `simpipe opencl enable --use PATH`
+    /// records one you already have.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Opencl {
+        #[command(subcommand)]
+        cmd: Option<opencl::OpenclCmd>,
         /// OpenCL C source (.cl) or SPIR-V binary (.spv).
-        file: String,
+        #[arg(required = true)]
+        file: Option<String>,
         /// Kernel to translate (default: the first).
         #[arg(long = "kernel", value_name = "NAME")]
         kernel_name: Option<String>,
         /// Write the SIMT assembly to this file instead of standard output (`-`).
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "FILE")]
         output: Option<String>,
         /// Print the assembled listing with reconvergence points instead.
         #[arg(long)]
@@ -587,6 +608,7 @@ enum Cmd {
     /// result of a --config file and --set overrides.
     Config {
         /// Preset to print [default: ooo-medium, or edu-small with --gpu].
+        #[arg(value_name = "PRESET")]
         preset: Option<String>,
         /// Same as the positional PRESET (as in `simpipe run -p`).
         #[arg(short = 'p', long = "preset", value_name = "PRESET", conflicts_with = "preset")]
@@ -594,7 +616,7 @@ enum Cmd {
         /// JSON/TOML configuration file to resolve (merged over its `preset`,
         /// else the positional preset, else ooo-medium; with --gpu, edu-small),
         /// or the name of an architecture (`simpipe arch list`).
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "FILE|NAME")]
         config: Option<String>,
         /// Override a value by dotted path, e.g. `ooo.rob_size=256`.
         #[arg(short = 's', long = "set", value_name = "KEY=VALUE")]
@@ -607,7 +629,7 @@ enum Cmd {
         gpu: bool,
         /// Print the energy model's parameter table (per-event energies and
         /// static powers, after `energy.*` overrides) instead.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "toml")]
         energy_table: bool,
     },
     /// Architectures: list the built-in library and your own, show one,
@@ -795,6 +817,15 @@ fn split_values(list: &str) -> Result<Vec<String>, SimError> {
     Ok(vals)
 }
 
+/// A `--jobs` value: a number of parallel jobs, at least 1.
+fn jobs_arg(s: &str) -> Result<usize, String> {
+    match s.parse::<usize>() {
+        Ok(0) => Err("at least 1 job is needed".into()),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("`{s}` is not a number of jobs")),
+    }
+}
+
 /// A CSV field, quoted when it contains a separator, quote or line break.
 fn csv_field(s: &str) -> String {
     if s.contains([',', '"', '\n', '\r']) {
@@ -826,7 +857,8 @@ fn write_output(path: &str, text: &str) -> Result<(), SimError> {
 fn one_stdout(outputs: &[(&str, &Option<String>)]) -> Result<bool, SimError> {
     let flags: Vec<&str> = outputs.iter().filter(|o| is_stdout(o.1)).map(|o| o.0).collect();
     if flags.len() > 1 {
-        return Err(SimError::Config(format!("{} cannot all write to standard output (`-`)", flags.join(" and "))));
+        let both = if flags.len() == 2 { "both" } else { "all" };
+        return Err(SimError::Config(format!("{} cannot {both} write to standard output (`-`)", flags.join(" and "))));
     }
     Ok(!flags.is_empty())
 }
@@ -863,7 +895,7 @@ fn manpage() -> Result<String, SimError> {
     let mut page = String::from_utf8_lossy(&buf).into_owned();
     // Commands with subcommands (`legacy`) get a section per subcommand too.
     let mut subs: Vec<(String, clap::Command)> = Vec::new();
-    for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+    for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set() && s.get_name() != "help") {
         subs.push((sub.get_name().to_string(), sub.clone()));
         for inner in sub.get_subcommands().filter(|s| !s.is_hide_set() && s.get_name() != "help") {
             subs.push((format!("{} {}", sub.get_name(), inner.get_name()), inner.clone()));
@@ -905,19 +937,54 @@ fn completions(shell: clap_complete::Shell) -> String {
 /// rejected, custom-unit paths made absolute), with the file's values and
 /// then the `KEY=VALUE` overrides applied.
 fn gpu_config_from(preset: &str, config: Option<&str>, set: &[String]) -> Result<gpu::GpuConfig, SimError> {
-    if let Some(g) = arch::gpu_named(config, preset)? {
-        return apply_gpu_sets(g, set);
+    match config {
+        Some(arg) => apply_gpu_sets(arch::gpu_config(arg, preset)?, set),
+        None => gpu_config(preset, set),
     }
-    let Some(path) = config else {
-        return gpu_config(preset, set);
-    };
-    apply_gpu_sets(gpu::GpuConfig::from_file_over(path, preset)?, set)
 }
 
 /// A GPU preset with `KEY=VALUE` overrides by dotted path.
 fn gpu_config(preset: &str, set: &[String]) -> Result<gpu::GpuConfig, SimError> {
-    let gcfg = gpu::preset(preset).ok_or_else(|| SimError::Config(format!("unknown GPU preset `{preset}`")))?;
+    let gcfg = gpu::preset(preset).ok_or_else(|| unknown_gpu_preset(preset))?;
     apply_gpu_sets(gcfg, set)
+}
+
+/// Whether `name` is the name of an architecture (`simpipe arch list`).
+fn is_arch_name(name: &str) -> bool {
+    !simpipe_core::archlib::is_file_arg(name) && simpipe_core::archlib::resolve(name).is_ok()
+}
+
+/// The error for an unknown CPU preset, with a hint when `name` is a GPU
+/// preset or an architecture.
+pub(crate) fn unknown_cpu_preset(name: &str) -> SimError {
+    let hint = if gpu::preset(name).is_some() {
+        format!(
+            ": `{name}` is a GPU preset (`simpipe gpu KERNEL -p {name}` runs kernels on it, \
+             `--gpu-preset {name}` attaches it to a CPU, `simpipe config --gpu {name}` prints it)"
+        )
+    } else if is_arch_name(name) {
+        format!(": `{name}` is an architecture, selected with `-c {name}`")
+    } else {
+        let names: Vec<&str> = config::PRESETS.iter().map(|p| p.0).collect();
+        format!(" (CPU presets: {}; see `simpipe presets`)", names.join(", "))
+    };
+    SimError::Config(format!("unknown preset `{name}`{hint}"))
+}
+
+/// The error for an unknown GPU preset, with a hint when `name` is a CPU
+/// preset or an architecture.
+pub(crate) fn unknown_gpu_preset(name: &str) -> SimError {
+    let hint = if config::preset(name).is_some() {
+        format!(
+            ": `{name}` is a CPU preset (`simpipe run PROGRAM -p {name}` runs programs on it, \
+             `simpipe config {name}` prints it)"
+        )
+    } else if is_arch_name(name) {
+        format!(": `{name}` is an architecture, selected with `-c {name}`")
+    } else {
+        format!(" (GPU presets: {}; see `simpipe presets`)", gpu::PRESETS.join(", "))
+    };
+    SimError::Config(format!("unknown GPU preset `{name}`{hint}"))
 }
 
 /// `KEY=VALUE` overrides by dotted path over a GPU configuration.
@@ -1251,6 +1318,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                         .into(),
                 ));
             }
+            outputs::check_opt("--json", &json)?;
+            outputs::check_opt("--kanata", &kanata)?;
+            outputs::check_dir_opt("--out-dir", &io.out_dir)?;
             let mut c = cfg.build()?;
             // Architectures with Python components run in the Python environment.
             let py_units = delegate::cpu_python_units(&c)?;
@@ -1315,7 +1385,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                             st.total_insts
                         ),
                     );
-                    if let Some(w) = st.warning() {
+                    for w in st.adjustment().into_iter().chain(st.warning()) {
                         errln!("warning: {w}");
                     }
                 } else {
@@ -1326,15 +1396,18 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     err!("{}", st.detailed.energy.report());
                 }
                 warn_about_run(&st.detailed);
+                let mut w = outputs::Writes::default();
                 if let Some(path) = json {
-                    write_output(&path, &st.to_json())?;
+                    w.file(&path, &st.to_json());
                 }
                 if let Some(dir) = &io.out_dir {
-                    let n = write_out_dir(dir, &sim.written_files())?;
-                    if !quiet {
-                        errln!("{n} guest files written to {dir}");
+                    if let Some(n) = w.keep(write_out_dir(dir, &sim.written_files())) {
+                        if !quiet {
+                            errln!("{n} guest files written to {dir}");
+                        }
                     }
                 }
+                w.finish()?;
                 return Ok(exit_code(st.detailed.exit_code));
             }
             let stats = match sim.run() {
@@ -1408,7 +1481,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     "ld-lat",
                     "function"
                 );
-                for p in prof.iter().take(n) {
+                for p in prof.iter().take(if n == 0 { usize::MAX } else { n }) {
                     let name = sim
                         .symbols
                         .range(..=p.pc)
@@ -1433,25 +1506,31 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     );
                 }
             }
+            let mut w = outputs::Writes::default();
             if let Some(path) = json {
-                write_output(&path, &stats.to_json())?;
+                w.file(&path, &stats.to_json());
             }
             if let Some(path) = kanata {
-                write_output(&path, &sim.kanata(0))?;
-                if path != "-" {
+                if w.file(&path, &sim.kanata(0)) && path != "-" {
                     errln!("pipeline log written to {path} (open with Konata)");
                 }
             }
             if let Some(dir) = &io.out_dir {
-                let n = write_out_dir(dir, &sim.written_files())?;
-                if !quiet {
-                    errln!("{n} guest files written to {dir}");
+                if let Some(n) = w.keep(write_out_dir(dir, &sim.written_files())) {
+                    if !quiet {
+                        errln!("{n} guest files written to {dir}");
+                    }
                 }
             }
+            w.finish()?;
             Ok(exit_code(stats.exit_code))
         }
         Cmd::Trace { path, cfg, json } => {
+            outputs::check_opt("--json", &json)?;
             let c = cfg.build_over("simpipe-mt")?;
+            if !delegate::cpu_python_units(&c)?.is_empty() {
+                return Err(delegate::no_python_command("trace"));
+            }
             // A trace has no program to share memory with or to drive a GPU.
             if c.sim.multithreaded {
                 return Err(SimError::Config(
@@ -1478,6 +1557,10 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
         }
         Cmd::Legacy { cmd } => legacy::run(cmd),
         Cmd::Exec { program, max_insts, bbv, bbv_interval, multithreaded, io, args } => {
+            if bbv.as_deref() != Some("-") {
+                outputs::check_opt("--bbv", &bbv)?;
+            }
+            outputs::check_dir_opt("--out-dir", &io.out_dir)?;
             let prog = load_program(&program)?;
             let mut argv = vec![file_name(&program)];
             argv.extend(args);
@@ -1546,7 +1629,13 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
         }
         Cmd::Sweep { programs, cfg, params, csv, json, jobs, io, args } => {
             let json_stdout = one_stdout(&[("--csv", &csv), ("--json", &json)])? && is_stdout(&json);
+            outputs::check_opt("--csv", &csv)?;
+            outputs::check_opt("--json", &json)?;
+            outputs::check_dir_opt("--out-dir", &io.out_dir)?;
             let base = cfg.build()?;
+            if !delegate::cpu_python_units(&base)?.is_empty() {
+                return Err(delegate::no_python_command("sweep"));
+            }
             let progs = programs.iter().map(|p| load_program(p)).collect::<Result<Vec<_>, _>>()?;
             let out_dir = io.out_dir.clone();
             let io = io.build()?;
@@ -1592,7 +1681,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             // One run per (program, point), program-major.
             let runs: Vec<(usize, usize)> =
                 (0..progs.len()).flat_map(|pi| (0..points.len()).map(move |i| (pi, i))).collect();
-            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads).max(1);
+            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads);
             errln!("simulating {} runs on {} threads", runs.len(), jobs.min(runs.len()));
             let results = simpipe_core::par::map_indexed(runs.len(), jobs, |r| {
                 let (pi, i) = runs[r];
@@ -1650,10 +1739,12 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     Err(e) => out.push_str(&format!(",,,,,,,{}\n", csv_field(&e.to_string()))),
                 }
             }
+            let mut w = outputs::Writes::default();
             match csv.as_deref() {
                 Some(path) if path != "-" => {
-                    write_output(path, &out)?;
-                    errln!("results written to {path}");
+                    if w.file(path, &out) {
+                        errln!("results written to {path}");
+                    }
                 }
                 _ if json_stdout => {}
                 _ => out!("{out}"),
@@ -1661,13 +1752,18 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if let Some(path) = json {
                 let entries: Vec<serde_json::Value> =
                     runs.iter().zip(&results).map(|(&(pi, i), r)| sweep_entry(&programs[pi], &points[i], r)).collect();
-                write_output(&path, &serde_json::to_string_pretty(&entries).unwrap())?;
-                if path != "-" {
+                if w.file(&path, &serde_json::to_string_pretty(&entries).unwrap()) && path != "-" {
                     errln!("results written to {path}");
                 }
             }
             // Every row is written; a failed run still fails the command.
             let failed = results.iter().filter(|r| r.is_err()).count();
+            if let Some(e) = w.error() {
+                if failed > 0 {
+                    errln!("simpipe: {failed} of {} runs failed (see the error column)", results.len());
+                }
+                return Err(e);
+            }
             if failed > 0 {
                 return Err(SimError::Other(format!(
                     "{failed} of {} runs failed (see the error column)",
@@ -1719,6 +1815,13 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     positions.len()
                 )));
             }
+            if plan.is_some() {
+                outputs::check_dir("--output", &output)?;
+            } else {
+                for a in &positions {
+                    outputs::check_file("--output", &output.replace("{at}", &ckpt_tag(a)))?;
+                }
+            }
             match &plan {
                 Some(plan) => {
                     let dir = std::path::Path::new(&output);
@@ -1730,23 +1833,26 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 None => {
                     let ckpts = take_checkpoints(fe.as_mut(), &syms, &meta, &argv, &positions)?;
+                    let mut w = outputs::Writes::default();
                     for (c, a) in ckpts.iter().zip(&positions) {
-                        let tag = match a {
-                            CkptAt::Insts(n) => n.to_string(),
-                            CkptAt::Roi => "roi".into(),
-                        };
-                        let path = output.replace("{at}", &tag);
-                        c.write(&path)?;
-                        errln!("checkpoint at instruction {} written to {path}", c.meta.instret);
+                        let path = output.replace("{at}", &ckpt_tag(a));
+                        if w.keep(c.write(&path)).is_some() {
+                            errln!("checkpoint at instruction {} written to {path}", c.meta.instret);
+                        }
                     }
+                    w.finish()?;
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Simpoint { dir, cfg, json, jobs } => {
-            let c = cfg.build()?;
-            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads).max(1);
             let to_stdout = one_stdout(&[("--json", &json)])?;
+            outputs::check_opt("--json", &json)?;
+            let c = cfg.build()?;
+            if !delegate::cpu_python_units(&c)?.is_empty() {
+                return Err(delegate::no_python_command("simpoint"));
+            }
+            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads);
             let r = simpipe_core::simpoint::run_plan(std::path::Path::new(&dir), &c, jobs)?;
             say(to_stdout, &r.report());
             if let Some(path) = json {
@@ -1792,11 +1898,31 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 }
                 None => sim.pc(0, 0),
             };
-            for (pc, s) in sim.disasm(start, n) {
-                if let Some(name) = sim.symbols.get(&pc) {
+            // The listing stops at the end of the code section it starts in.
+            let ranges = prog.text_ranges();
+            let end = ranges.as_ref().and_then(|r| r.iter().find(|(lo, hi)| (*lo..*hi).contains(&start)).map(|r| r.1));
+            if ranges.is_some_and(|r| !r.is_empty()) && end.is_none() {
+                errln!("note: {start:#x} is outside the program's executable code");
+            }
+            let (mut listed, mut at_end) = (0usize, None);
+            let symbols = std::mem::take(&mut sim.symbols);
+            sim.disasm_each(start, n.min(DISASM_MAX), |pc, s| {
+                if end.is_some_and(|e| pc >= e) {
+                    at_end = Some(pc);
+                    return false;
+                }
+                if let Some(name) = symbols.get(&pc) {
                     outln!("\n{name}:");
                 }
                 outln!("  {pc:#010x}:  {s}");
+                listed += 1;
+                // Nobody reads any more (`| head`): stop.
+                !STDOUT_CLOSED.load(Ordering::Relaxed)
+            });
+            if let Some(pc) = at_end {
+                errln!("note: the code ends at {pc:#x}, after {listed} instructions");
+            } else if listed == DISASM_MAX && n > DISASM_MAX {
+                errln!("note: the listing stops at {DISASM_MAX} instructions (the most -n lists)");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1823,6 +1949,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             allow_python,
         } => {
             let to_err = is_stdout(&json);
+            outputs::check_opt("--json", &json)?;
             let parse_model = |m: &str| -> Result<gpu::ExecModel, SimError> {
                 serde_json::from_value(serde_json::Value::String(m.into()))
                     .map_err(|_| SimError::Config(format!("unknown execution model `{m}` (simt, its, mimd or all)")))
@@ -2011,12 +2138,16 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Opencl { file, kernel_name, output, listing } => {
+        Cmd::Opencl { cmd: Some(cmd), .. } => opencl::run(cmd),
+        Cmd::Opencl { cmd: None, file, kernel_name, output, listing } => {
+            let file = file.unwrap_or_default();
+            // The output is checked before the kernel is compiled.
+            outputs::check_opt("--output", &output)?;
             let (k, text) = gpu::Kernel::from_file(&file, kernel_name.as_deref())?;
             let out = if listing { k.disasm() } else { text };
             match output.filter(|p| p != "-") {
                 Some(p) => {
-                    std::fs::write(&p, out).map_err(|e| SimError::Other(format!("{p}: {e}")))?;
+                    write_output(&p, &out)?;
                     errln!(
                         "wrote {p}: kernel `{}`, {} instructions, {} registers, {} B local memory",
                         k.name,
@@ -2100,6 +2231,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
     }
 }
 
+/// The `{at}` of a checkpoint's output path: its instruction count or `roi`.
+fn ckpt_tag(a: &simpipe_core::checkpoint::CkptAt) -> String {
+    match a {
+        simpipe_core::checkpoint::CkptAt::Insts(n) => n.to_string(),
+        simpipe_core::checkpoint::CkptAt::Roi => "roi".into(),
+    }
+}
+
 /// One run of a sweep as JSON: the program, the parameter values (parsed as
 /// JSON where they are, else strings) and the statistics or the error.
 fn sweep_entry(
@@ -2122,6 +2261,11 @@ fn sweep_entry(
     }
     e
 }
+
+/// Most instructions `simpipe disasm` lists (`-n`): far more than the code
+/// of any program, so it only bounds a listing that starts outside the code
+/// or in an image without section information (a checkpoint).
+const DISASM_MAX: usize = 1 << 20;
 
 /// The energy parameter table as aligned text.
 fn energy_table_text(t: &[simpipe_core::energy::Param]) -> String {

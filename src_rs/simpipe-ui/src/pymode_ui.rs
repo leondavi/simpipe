@@ -1514,7 +1514,7 @@ fn plan_row(ui: &mut egui::Ui, icon: Icon, title: &str, sub: &str) {
 }
 
 /// A round tile with a status icon.
-fn status_disc(ui: &mut egui::Ui, icon: Icon, c: egui::Color32) {
+pub(crate) fn status_disc(ui: &mut egui::Ui, icon: Icon, c: egui::Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
     let p = ui.painter();
     p.circle_filled(r.center(), 21.0, theme::mix(theme::CARD, c, 0.16));
@@ -1523,7 +1523,7 @@ fn status_disc(ui: &mut egui::Ui, icon: Icon, c: egui::Color32) {
 }
 
 /// One step of the install: its state icon, label and a detail at the right.
-fn step_row(ui: &mut egui::Ui, label: &str, state: StepState, detail: &str) {
+pub(crate) fn step_row(ui: &mut egui::Ui, label: &str, state: StepState, detail: &str) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (r, _) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::hover());
@@ -1571,7 +1571,7 @@ fn step_row(ui: &mut egui::Ui, label: &str, state: StepState, detail: &str) {
 
 /// The install's progress: a filled track with a soft moving sheen while
 /// it works.
-fn progress_bar(ui: &mut egui::Ui, frac: f32) {
+pub(crate) fn progress_bar(ui: &mut egui::Ui, frac: f32) {
     let w = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
     let p = ui.painter();

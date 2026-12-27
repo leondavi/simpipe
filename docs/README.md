@@ -160,18 +160,22 @@ the live GPU views come from runs with a kernel of their own:
 SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PRESET=research-medium SIMPIPE_UI_GPU_PAUSE_AT=3000 \
 SIMPIPE_UI_GPU_KERNEL=examples/gpu/matmul_tiled.simt \
 SIMPIPE_UI_GPU_LAUNCH='grid=8,8,1;block=16,16,1;scalars=128;buffers=f32:16384:rand,f32:16384:rand,f32:16384:zero'
-# gpu-cores-barrier.png: reduce_shared on edu-small, paused at cycle 1300
-SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PAUSE_AT=1300 SIMPIPE_UI_GPU_KERNEL=examples/gpu/reduce_shared.simt \
+# gpu-cores-barrier.png: reduce_shared on edu-small, paused at cycle 1220
+SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PAUSE_AT=1220 SIMPIPE_UI_GPU_KERNEL=examples/gpu/reduce_shared.simt \
 SIMPIPE_UI_GPU_LAUNCH='grid=8,1,1;block=256,1,1;scalars=2048;buffers=u32:2048:ones,u32:1:zero'
 # 26-gpu-ipc-per-cu.png: the IPC per CU card of an uneven tiled matrix multiply
 SIMPIPE_UI_SHOTS_ONLY=gpudashboard SIMPIPE_UI_GPU_PRESET=research-medium SIMPIPE_UI_GPU_DASH_SCROLL=ipc \
 SIMPIPE_UI_GPU_KERNEL=examples/gpu/matmul_tiled.simt \
 SIMPIPE_UI_GPU_LAUNCH='grid=5,5,1;block=16,16,1;scalars=80;buffers=f32:6400:rand,f32:6400:rand,f32:6400:zero'
+# 31-gpu-plan-cores.png: the Cores tab during the SHOC scan plan, paused at plan cycle 30000
+SIMPIPE_UI_SHOTS_ONLY=cores-live SIMPIPE_UI_GPU_PAUSE_AT=30000 SIMPIPE_UI_GPU_KERNEL=examples/gpu/plans/tp-scan.toml
 ```
 
 `27-cpu-architecture-custom-units.png` is `39-settings-python-arch.png` of a
 `SIMPIPE_UI_SHOTS_ONLY=python` run, and `28-program-menu-hover.png` is
-`43-files-menu-cpu.png` of a `SIMPIPE_UI_SHOTS_ONLY=files` run. Point
+`43-files-menu-cpu.png` of a `SIMPIPE_UI_SHOTS_ONLY=files` run;
+`32-opencl-needed.png` and `33-settings-opencl.png` are `63-opencl-needed.png`
+and `71-opencl-on.png` of a `SIMPIPE_UI_SHOTS_ONLY=opencl` run. Point
 `SIMPIPE_HOME` and `SIMPIPE_EXAMPLES` at a neutral folder (no user name in the
 path), since some views show them, and look at every image before committing.
 Then run:

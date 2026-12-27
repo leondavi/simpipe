@@ -1990,8 +1990,13 @@ impl<'a> Engine<'a> {
                         }
                         // The write half of the read-modify-write: the sector
                         // now holds data DRAM does not have, so it is written
-                        // back on eviction or at the end of the launch.
-                        self.ms.mark_dirty(first, a + base);
+                        // back on eviction or at the end of the launch. A
+                        // line a later fill replaced while the atomic's data
+                        // was in flight is gone: the sector is written to
+                        // the next level once the atomic is done.
+                        if !self.ms.mark_dirty(first, a + base) {
+                            self.ms.write_back_bytes(first, a + base, sector as u32, c);
+                        }
                         let in_sector = lanes.iter().filter(|l| l.addr / sector == a / sector).map(|l| l.addr);
                         match cfg.atomic_unit {
                             AtomicUnit::Sector => {
@@ -2366,7 +2371,13 @@ impl<'a> Engine<'a> {
                 }
                 let mut progress = false;
                 let mut next_event = u64::MAX;
-                for (i, slot) in per_sm.iter_mut().enumerate() {
+                // The CUs' memory requests of a cycle are made in CU order,
+                // and the first to ask gets a contended port or MSHR:
+                // the order starts at a CU that rotates every cycle, so no
+                // CU is always first (deterministic, whatever the threads).
+                let first = (t % nsm as u64) as usize;
+                for i in (first..nsm).chain(0..first) {
+                    let slot = &mut per_sm[i];
                     visited[i] = live[i] || visit_all;
                     asleep[i] = can_lazy && live[i] && t < wake[i] && (!more_blocks || full[i]);
                     if asleep[i] {

@@ -1548,6 +1548,49 @@ fn inorder_fetch_reads_the_l1i_once_per_line() {
     }
 }
 
+/// The in-order line buffer is shared by the hardware threads. Under
+/// `--multithreaded` they share one address space, so a thread can fetch the
+/// line another thread's miss is still bringing in: it waits for that miss
+/// (as it would merging into the L1I's MSHR) and never gets the line before
+/// it arrives. So among fetches of one line, a later fetch never leaves the
+/// fetch stage before an earlier one.
+#[test]
+fn inorder_line_buffer_waits_for_the_line_it_is_filling() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/bin/riscv/mt-pthreads");
+    let prog = Program::from_file(path).unwrap();
+    let mut cfg = preset("inorder-dual").unwrap();
+    cfg.inorder.threads = 2;
+    cfg.sim.multithreaded = true;
+    cfg.sim.max_insts = 300_000;
+    cfg.sim.pipeview_capacity = 1 << 20;
+    let mut sim = Simulation::new(cfg, &prog, &["mt-pthreads".to_string()]).unwrap();
+    let st = sim.run().unwrap();
+    let mut recs = sim.pipeview(0);
+    assert!(recs.iter().any(|r| r.tid != recs[0].tid), "both hardware threads fetch");
+    recs.sort_by_key(|r| (r.pc >> 6, r.stages[0], r.stages[1]));
+    let mut shared = 0;
+    for w in recs.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.pc >> 6 != b.pc >> 6 || a.stages[0] == b.stages[0] {
+            continue;
+        }
+        shared += (a.tid != b.tid) as u64;
+        assert!(
+            b.stages[1] >= a.stages[1],
+            "line {:#x}: thread {} fetched at {} and decoded at {}, before thread {} fetched at {} and decoded at {} ({} cycles)",
+            b.pc >> 6 << 6,
+            b.tid,
+            b.stages[0],
+            b.stages[1],
+            a.tid,
+            a.stages[0],
+            a.stages[1],
+            st.cycles
+        );
+    }
+    assert!(shared > 0, "the threads fetch common lines");
+}
+
 /// Top-down after a misprediction: until the first instruction fetched
 /// after the redirect can issue, lost slots are bad speculation on both
 /// core models, never front-end latency. Every iteration of `addi` + `bnez`

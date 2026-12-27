@@ -876,3 +876,148 @@ fn warm_up_past_the_program_exit_warns() {
     assert!(out.status.success());
     assert!(!String::from_utf8_lossy(&out.stderr).contains("warning"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// `disasm` streams its listing and stops at the end of the code: a huge
+/// `-n` lists the code once, in constant memory, instead of buffering
+/// millions of lines past it.
+#[test]
+fn disasm_stops_at_the_end_of_the_code() {
+    let dep = repo("examples/riscv/dep_chain.s");
+    let out = simpipe(&["disasm", &dep, "-n", "100000000"]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lines = text.lines().filter(|l| l.trim_start().starts_with("0x")).count();
+    assert!(err.contains(&format!("the code ends at 0x10064, after {lines} instructions")), "{err}");
+    assert!(text.trim_end().ends_with("ecall"), "{text}");
+    // Within the code nothing changes.
+    let out = simpipe(&["disasm", &dep, "--addr", "indep", "-n", "4"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains("addi")).count(), 4);
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    #[cfg(unix)]
+    {
+        let coremark = repo("examples/bin/riscv/coremark");
+        if Path::new(&coremark).exists() {
+            if let Some(rss) = peak_rss(&["disasm", &coremark, "-n", "100000000"]) {
+                assert!(rss < 64 << 20, "peak RSS {rss} bytes for a listing of the whole code");
+            }
+        }
+    }
+}
+
+/// Presets and architectures of the other kind, and configuration files of
+/// the other kind, are named as such, with the command that takes them.
+#[test]
+fn names_and_files_of_the_other_kind_say_what_they_are() {
+    let dep = repo("examples/riscv/dep_chain.s");
+    let kernel = repo("examples/gpu/vector_add.simt");
+    let dir = scratch("other-kind");
+    let gpu_toml = String::from_utf8(simpipe(&["config", "--gpu", "-c", "tile-mma-gpu", "--toml"]).stdout).unwrap();
+    let cpu_toml = String::from_utf8(simpipe(&["config", "inorder-scalar", "--toml"]).stdout).unwrap();
+    let g = write(&dir, "g.toml", &gpu_toml);
+    let c = write(&dir, "c.toml", &cpu_toml);
+    let only_model = write(&dir, "its.toml", "exec_model = \"its\"\n");
+    for (args, needle) in [
+        (vec!["run", &dep, "-c", &g], "is a GPU configuration file: run kernels on it with `simpipe gpu KERNEL -c"),
+        (
+            vec!["gpu", &kernel, "-c", &c],
+            "is a CPU configuration file: run programs on it with `simpipe run PROGRAM -c",
+        ),
+        (vec!["config", "edu-small"], "`edu-small` is a GPU preset (`simpipe gpu KERNEL -p edu-small`"),
+        (vec!["run", &dep, "-p", "edge-dual"], "`edge-dual` is an architecture, selected with `-c edge-dual`"),
+        (vec!["config", "--gpu", "ooo-medium"], "`ooo-medium` is a CPU preset"),
+        (vec!["gpu", &kernel, "-p", "nope"], "GPU presets: edu-tiny, edu-small"),
+        (vec!["run", &dep, "-p", "nope"], "CPU presets: inorder-scalar"),
+    ] {
+        let out = simpipe(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(err.contains(needle), "{args:?}: {err}");
+        assert!(err.len() < 600, "a short message: {err}");
+    }
+    // A GPU file that only changes values still runs kernels.
+    let out = simpipe(&[
+        "gpu",
+        &kernel,
+        "-c",
+        &only_model,
+        "--buffer",
+        "f32:32:iota",
+        "--buffer",
+        "f32:32:ones",
+        "--buffer",
+        "f32:32:zero",
+        "--scalar",
+        "32",
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Options a command would otherwise ignore are refused.
+#[test]
+fn conflicting_options_are_refused() {
+    let plan = repo("examples/gpu/plans/tp-md.toml");
+    let kernel = repo("examples/gpu/vector_add.simt");
+    let dep = repo("examples/riscv/dep_chain.s");
+    for args in [
+        vec!["gpu", "--plan", &plan, "--grid", "4"],
+        vec!["gpu", "--plan", &plan, "--block", "64"],
+        vec!["gpu", "--plan", &plan, "--listing"],
+        vec!["gpu", "--plan", &plan, "--kernel", "k"],
+        vec!["gpu", "--plan", &plan, &kernel],
+        vec!["config", "--energy-table", "--toml"],
+        vec!["sweep", &dep, "-j", "0"],
+        vec!["arch", "figure", "tile-mma-gpu", "-p", "ooo-small"],
+    ] {
+        let out = simpipe(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(!out.stderr.is_empty(), "{args:?}");
+    }
+}
+
+/// Commands that simulate in simpipe's own process say that they do not run
+/// Python components, and what does.
+#[test]
+fn commands_without_python_components_say_so() {
+    let dep = repo("examples/riscv/dep_chain.s");
+    let trace = repo("examples/legacy/traces/histtab_tid_0_ctr_0.csv");
+    let dir = scratch("no-python");
+    let d = dir.to_string_lossy().into_owned();
+    for (cmd, args) in [
+        ("sweep", vec!["sweep", &dep, "-c", "mac-soc-py"]),
+        ("trace", vec!["trace", &trace, "-c", "mac-soc-py"]),
+        ("simpoint", vec!["simpoint", &d, "-c", "mac-soc-py"]),
+    ] {
+        let out = simpipe(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(
+            err.contains(&format!("`simpipe {cmd}` does not support architectures with Python components")),
+            "{err}"
+        );
+        assert!(err.contains("simpipe run") && !err.contains("python enable"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_manual_page_has_no_empty_help_sections() {
+    let man = String::from_utf8(simpipe(&["manpage"]).stdout).unwrap();
+    assert!(!man.contains("COMMAND: help"), "help sections in the manual page");
+    assert!(man.contains("COMMAND: legacy regression") && man.contains("COMMAND: disasm"));
+}
+
+#[test]
+fn run_profile_zero_lists_every_pc() {
+    let dep = repo("examples/riscv/dep_chain.s");
+    let rows = |n: &str| {
+        let out = simpipe(&["run", &dep, "-q", "--max-insts", "2000", "--profile", n]);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.trim_start().starts_with("0x")).count()
+    };
+    let all = rows("0");
+    assert!(all > 3, "{all}");
+    assert_eq!(rows("3"), 3);
+    assert_eq!(rows("100000"), all);
+}

@@ -75,7 +75,7 @@ pub fn confirm(question: &str, default: bool) -> bool {
     }
 }
 
-fn interactive() -> bool {
+pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 

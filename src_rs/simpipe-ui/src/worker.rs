@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use simpipe_core::config::SimConfig;
 use simpipe_core::gpu::plan::{PlanBuffer, PlanFile};
-use simpipe_core::gpu::stream::{CommandTiming, LinkStats, PlanRun, PlanScratch};
+use simpipe_core::gpu::stream::{CommandState, CommandTiming, LinkStats, PlanRun, PlanScratch};
 use simpipe_core::gpu::{Gpu, GpuConfig, GpuCoresSnapshot, LaunchRun, LaunchStats};
 use simpipe_core::isa::RegValue;
 use simpipe_core::pipeview::PipeRecord;
@@ -298,8 +298,9 @@ pub struct GpuSnap {
     pub stats: Arc<LaunchStats>,
     pub buffers: Vec<(BufSpec, Vec<u32>)>,
     pub running: bool,
-    /// The compute units (the Cores tab).
-    pub cores: Option<Box<GpuCoresSnapshot>>,
+    /// The compute units (the Cores tab); `None` for a plan, whose
+    /// [`PlanView`] holds those of each launch.
+    pub cores: Option<Arc<GpuCoresSnapshot>>,
     /// The plan's progress, for a plan session.
     pub plan: Option<Arc<PlanView>>,
 }
@@ -322,16 +323,176 @@ pub struct PlanView {
     pub buffer_names: Vec<String>,
     /// The host link's totals (at the end).
     pub link: Option<LinkStats>,
+    /// Where every command stands.
+    pub states: Vec<CommandState>,
+    /// What every command names in the plan file (its buffer, kernel or
+    /// event); empty when unknown.
+    pub names: Arc<Vec<String>>,
+    /// The compute units of the launches running: (command index,
+    /// snapshot), oldest first.
+    pub live_cores: Vec<(usize, Arc<GpuCoresSnapshot>)>,
+    /// The final compute units of the launches that finished, the last
+    /// [`PLAN_FINAL_CORES_KEPT`] of them: (command index, snapshot), in
+    /// completion order.
+    pub final_cores: Vec<(usize, Arc<GpuCoresSnapshot>)>,
+    /// The last live view of each of those launches (see
+    /// `gpu_cores::is_live_view`), when one was taken.
+    pub last_live_cores: Vec<(usize, Arc<GpuCoresSnapshot>)>,
+}
+
+/// The most finished launches of a plan whose final compute units the app
+/// keeps (the oldest go first).
+pub const PLAN_FINAL_CORES_KEPT: usize = 64;
+
+/// What a plan is doing while no launch runs (see [`PlanView::activity`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanActivity {
+    /// `upload` (copies to the device in flight), `download` (only copies
+    /// to the host) or `wait` (no copy: a stream waits for an event).
+    pub kind: &'static str,
+    /// "Copying buffers (stream 0)".
+    pub title: String,
+    /// The copies in flight and the next launch.
+    pub detail: String,
 }
 
 impl PlanView {
-    /// The launch the dashboard shows by default: the one running (the
-    /// oldest), else the longest.
+    /// The launch the GPU tabs show by default (see [`PlanView::focus`]),
+    /// as a position in `kernels`.
     pub fn default_kernel(&self) -> Option<usize> {
-        self.kernels
+        let c = self.focus(None)?;
+        self.kernels.iter().position(|k| k.0 == c)
+    }
+
+    /// The command index of every launch, in command order.
+    pub fn launch_cmds(&self) -> impl Iterator<Item = usize> + '_ {
+        self.timings.iter().enumerate().filter(|t| t.1.kind == "launch").map(|t| t.0)
+    }
+
+    /// Where command `cmd` stands.
+    pub fn state(&self, cmd: usize) -> CommandState {
+        match self.states.get(cmd) {
+            Some(s) => *s,
+            None if self.done => CommandState::Done,
+            None => CommandState::Queued,
+        }
+    }
+
+    /// What command `cmd` names: its buffer or event as the plan file
+    /// names it, or its kernel's name.
+    pub fn name(&self, cmd: usize) -> &str {
+        match (self.names.get(cmd), self.timings.get(cmd)) {
+            (_, Some(t)) if t.kind == "launch" => &t.label,
+            (Some(n), _) if !n.is_empty() => n,
+            (_, Some(t)) => &t.label,
+            _ => "",
+        }
+    }
+
+    /// Launch `cmd`'s position among the plan's launches (from 1) and the
+    /// number of launches.
+    pub fn launch_pos(&self, cmd: usize) -> Option<(usize, usize)> {
+        let all: Vec<usize> = self.launch_cmds().collect();
+        all.iter().position(|&c| c == cmd).map(|i| (i + 1, all.len()))
+    }
+
+    /// "Launch 3 of 10: lud_internal".
+    pub fn launch_title(&self, cmd: usize) -> String {
+        match self.launch_pos(cmd) {
+            Some((i, n)) => format!("Launch {i} of {n}: {}", self.name(cmd)),
+            None => self.name(cmd).to_string(),
+        }
+    }
+
+    /// The launches running, oldest first.
+    pub fn running_launches(&self) -> Vec<usize> {
+        let mut r: Vec<usize> = self.launch_cmds().filter(|&c| self.state(c) == CommandState::Running).collect();
+        r.sort_by_key(|&c| (self.timings[c].start, c));
+        r
+    }
+
+    /// The launch the GPU tabs show: `pinned` once it has started, else the
+    /// launch running (the oldest), else the one that started last (the
+    /// last to finish between launches and at the end); `None` before the
+    /// first launch starts.
+    pub fn focus(&self, pinned: Option<usize>) -> Option<usize> {
+        if let Some(p) = pinned.filter(|&p| {
+            self.timings.get(p).is_some_and(|t| t.kind == "launch") && self.state(p) != CommandState::Queued
+        }) {
+            return Some(p);
+        }
+        if let Some(&c) = self.running_launches().first() {
+            return Some(c);
+        }
+        self.launch_cmds().filter(|&c| self.state(c) == CommandState::Done).max_by_key(|&c| (self.timings[c].start, c))
+    }
+
+    /// The compute units of launch `cmd`: live while it runs, its final
+    /// state once it finished (when kept).
+    pub fn cores_of(&self, cmd: usize) -> Option<&Arc<GpuCoresSnapshot>> {
+        self.live_cores.iter().chain(self.final_cores.iter().rev()).find(|c| c.0 == cmd).map(|c| &c.1)
+    }
+
+    /// The last live view of launch `cmd`, once it finished.
+    pub fn last_live_of(&self, cmd: usize) -> Option<&Arc<GpuCoresSnapshot>> {
+        if self.state(cmd) != CommandState::Done {
+            return None;
+        }
+        self.last_live_cores.iter().rev().find(|c| c.0 == cmd).map(|c| &c.1)
+    }
+
+    /// The first launch that has not started.
+    pub fn next_launch(&self) -> Option<usize> {
+        self.launch_cmds().find(|&c| self.state(c) == CommandState::Queued)
+    }
+
+    /// What the plan is doing while it runs and no launch does: the copies
+    /// in flight (or the wait), and the launch that comes next.
+    pub fn activity(&self) -> Option<PlanActivity> {
+        if self.done || !self.running_launches().is_empty() {
+            return None;
+        }
+        let copies: Vec<usize> = (0..self.timings.len())
+            .filter(|&c| {
+                matches!(self.timings[c].kind.as_str(), "upload" | "download") && self.state(c) == CommandState::Running
+            })
+            .collect();
+        let mut streams: Vec<u32> = copies.iter().map(|&c| self.timings[c].stream).collect();
+        streams.dedup();
+        let on = match streams.as_slice() {
+            [] => String::new(),
+            [s] => format!(" (stream {s})"),
+            _ => format!(" (streams {})", streams.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")),
+        };
+        let (kind, title) = if copies.is_empty() {
+            ("wait", "Waiting for an event".to_string())
+        } else if copies.iter().all(|&c| self.timings[c].kind == "download") {
+            ("download", format!("Copying results to the host{on}"))
+        } else {
+            ("upload", format!("Copying buffers{on}"))
+        };
+        let what: Vec<String> = copies
             .iter()
-            .position(|k| k.2)
-            .or_else(|| self.kernels.iter().enumerate().max_by_key(|(_, k)| k.1.cycles).map(|(i, _)| i))
+            .map(|&c| {
+                let t = &self.timings[c];
+                let verb = if t.kind == "upload" { "Uploading" } else { "Downloading" };
+                format!("{verb} {} ({})", self.name(c), crate::wizard::fmt_bytes(t.bytes))
+            })
+            .collect();
+        let next = match self.next_launch() {
+            Some(c) => {
+                let (i, n) = self.launch_pos(c).unwrap_or((1, 1));
+                format!("next up: launch {i} of {n}, {}", self.name(c))
+            }
+            None => "every launch has finished".to_string(),
+        };
+        let detail = if what.is_empty() {
+            let mut c = next.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        } else {
+            format!("{}  ·  {next}", what.join(", "))
+        };
+        Some(PlanActivity { kind, title, detail })
     }
 }
 
@@ -507,7 +668,13 @@ pub struct GpuResult {
     pub stats: Arc<LaunchStats>,
     pub buffers: Vec<(BufSpec, Vec<u32>)>,
     /// The compute units: live between steps, the final state at the end.
-    pub cores: Option<Box<GpuCoresSnapshot>>,
+    /// For a plan, those of the launch the GPU tabs show (see
+    /// `App::sync_plan_stats`).
+    pub cores: Option<Arc<GpuCoresSnapshot>>,
+    /// The last live view of a single launch that ended (see
+    /// `gpu_cores::is_live_view`): the worker's latest, which a step that
+    /// ran the launch whole took where it first issued.
+    pub last_live: Option<Arc<GpuCoresSnapshot>>,
     /// A plan's progress and per-launch results (a plan session).
     pub plan: Option<Arc<PlanView>>,
 }
@@ -516,18 +683,23 @@ pub struct GpuResult {
 /// SGs in their snapshots; larger ones only those of the selected CU.
 pub const CORES_DETAIL_ALL_SLOTS: u64 = 2048;
 
-/// The Cores tab's snapshot of a running launch: every CU's summary, and
-/// the WGs and SGs of all CUs on small GPUs or of CU `detail` otherwise.
-pub fn cores_snapshot(run: &LaunchRun, cfg: &GpuConfig, detail: u32) -> GpuCoresSnapshot {
+/// The CUs whose WGs and SGs the Cores tab's snapshots carry: all of them
+/// (`None`) on small GPUs, CU `detail` otherwise.
+pub fn cores_detail(cfg: &GpuConfig, detail: u32) -> Option<Vec<u32>> {
     // Under MIMD every thread is a slot.
     let per_cu = match cfg.exec_model {
         simpipe_core::gpu::ExecModel::Mimd => cfg.max_warps_per_sm as u64 * cfg.warp_size as u64,
         _ => cfg.max_warps_per_sm as u64,
     };
-    if cfg.num_sms as u64 * per_cu <= CORES_DETAIL_ALL_SLOTS {
-        run.cores_snapshot()
-    } else {
-        run.cores_snapshot_for(&[detail])
+    (cfg.num_sms as u64 * per_cu > CORES_DETAIL_ALL_SLOTS).then(|| vec![detail])
+}
+
+/// The Cores tab's snapshot of a running launch: every CU's summary, and
+/// the WGs and SGs of all CUs on small GPUs or of CU `detail` otherwise.
+pub fn cores_snapshot(run: &LaunchRun, cfg: &GpuConfig, detail: u32) -> GpuCoresSnapshot {
+    match cores_detail(cfg, detail) {
+        None => run.cores_snapshot(),
+        Some(d) => run.cores_snapshot_for(&d),
     }
 }
 
@@ -1219,15 +1391,48 @@ struct LiveLaunch<'a, 'b> {
     buffers: &'b [BufSpec],
     addrs: &'b [u64],
     cfg: &'b GpuConfig,
+    /// See `GpuCmd::Detail` (as of the last snapshot).
+    detail: u32,
+    /// The latest live view (see `GpuResult::last_live`).
+    last_live: Option<Arc<GpuCoresSnapshot>>,
+}
+
+/// The cycle a launch's first WGs issue at (from its start): the kernel
+/// launch latency, then the WG launch latency.
+fn first_issue(cfg: &GpuConfig) -> u64 {
+    cfg.kernel_launch_latency as u64 + cfg.block_launch_latency as u64 + 1
+}
+
+impl LiveLaunch<'_, '_> {
+    fn keep_live(&mut self, s: &Arc<GpuCoresSnapshot>) {
+        if crate::gpu_cores::is_live_view(s) {
+            self.last_live = Some(Arc::clone(s));
+        }
+    }
 }
 
 impl LiveRun for LiveLaunch<'_, '_> {
     fn step(&mut self, n: u64) -> bool {
-        // An error ends the launch; `finish` reports it.
+        // A step across the cycle the first WGs issue at takes a view
+        // there: a launch shorter than a step still leaves a live view.
+        let (now, first) = (self.run.cycle(), first_issue(self.cfg));
+        let mut n = n;
+        if now < first && now.saturating_add(n) > first {
+            // An error ends the launch; `finish` reports it.
+            if !self.run.step(first - now).unwrap_or_default() {
+                return false;
+            }
+            let s = Arc::new(cores_snapshot(&self.run, self.cfg, self.detail));
+            self.keep_live(&s);
+            n -= first - now;
+        }
         self.run.step(n).unwrap_or_default()
     }
 
     fn snap(&mut self, epoch: u64, running: bool, detail: u32) -> GpuSnap {
+        self.detail = detail;
+        let cores = Arc::new(cores_snapshot(&self.run, self.cfg, detail));
+        self.keep_live(&cores);
         GpuSnap {
             epoch,
             stats: Arc::new(self.run.stats()),
@@ -1238,7 +1443,7 @@ impl LiveRun for LiveLaunch<'_, '_> {
                 .map(|(b, &a)| (b.clone(), self.run.read_u32s(a, b.count.min(1 << 16))))
                 .collect(),
             running,
-            cores: Some(Box::new(cores_snapshot(&self.run, self.cfg, detail))),
+            cores: Some(cores),
             plan: None,
         }
     }
@@ -1250,15 +1455,72 @@ struct LivePlan<'a, 'b> {
     bufs: &'b [PlanBuffer],
     specs: &'b [BufSpec],
     name: &'b str,
+    cfg: &'b GpuConfig,
+    /// See `PlanView::names`.
+    names: Arc<Vec<String>>,
+    /// The final compute units of the launches that finished (see
+    /// `PlanView::final_cores`).
+    finals: Vec<(usize, Arc<GpuCoresSnapshot>)>,
+    /// The CUs whose WGs and SGs the kept final states carry (see
+    /// `cores_detail`).
+    final_detail: Option<Option<Vec<u32>>>,
+    /// See `GpuCmd::Detail` (as of the last snapshot).
+    detail: u32,
+    /// The latest live view of each launch (see `PlanView::last_live_cores`).
+    lives: Vec<(usize, Arc<GpuCoresSnapshot>)>,
 }
 
 impl LivePlan<'_, '_> {
-    /// The plan's view: the launches that finished, those running.
-    fn view(&mut self, done: bool) -> PlanView {
+    /// Keep the final states of the launches that finish with the WGs and
+    /// SGs of the CUs the Cores tab shows (`detail`: see `GpuCmd::Detail`).
+    fn keep_finals(&mut self, detail: u32) {
+        let d = cores_detail(self.cfg, detail);
+        if self.final_detail.as_ref() != Some(&d) {
+            self.run.keep_final_cores(d.clone());
+            self.final_detail = Some(d);
+        }
+    }
+
+    /// Keep `s` as launch `cmd`'s latest live view (the last
+    /// [`PLAN_FINAL_CORES_KEPT`] launches keep theirs).
+    fn keep_live(&mut self, cmd: usize, s: &Arc<GpuCoresSnapshot>) {
+        if !crate::gpu_cores::is_live_view(s) {
+            return;
+        }
+        match self.lives.iter_mut().find(|l| l.0 == cmd) {
+            Some(l) => l.1 = Arc::clone(s),
+            None => self.lives.push((cmd, Arc::clone(s))),
+        }
+        if self.lives.len() > PLAN_FINAL_CORES_KEPT {
+            self.lives.remove(0);
+        }
+    }
+
+    /// The plan's view: the launches that finished, those running, and
+    /// their compute units (`detail`: see `GpuCmd::Detail`).
+    fn view(&mut self, done: bool, detail: u32) -> PlanView {
+        self.detail = detail;
         let mut kernels: Vec<(usize, Arc<LaunchStats>, bool)> =
             self.run.finished().iter().map(|(i, st)| (*i, Arc::new(st.clone()), false)).collect();
         kernels.extend(self.run.running().into_iter().map(|(i, st)| (i, Arc::new(st), true)));
         kernels.sort_by_key(|k| k.0);
+        self.finals.extend(self.run.take_final_cores().into_iter().map(|(i, s)| (i, Arc::new(s))));
+        if self.finals.len() > PLAN_FINAL_CORES_KEPT {
+            self.finals.drain(..self.finals.len() - PLAN_FINAL_CORES_KEPT);
+        }
+        let d = cores_detail(self.cfg, detail);
+        let live_cores: Vec<(usize, Arc<GpuCoresSnapshot>)> = if done {
+            Vec::new()
+        } else {
+            self.run.cores_snapshots(d.as_deref()).into_iter().map(|(i, s)| (i, Arc::new(s))).collect()
+        };
+        for (i, s) in &live_cores {
+            self.keep_live(*i, s);
+        }
+        self.keep_finals(detail);
+        let states = self.run.command_states();
+        let last_live_cores =
+            self.lives.iter().filter(|l| states.get(l.0) == Some(&CommandState::Done)).cloned().collect();
         PlanView {
             name: self.name.to_string(),
             cycle: self.run.cycle(),
@@ -1268,17 +1530,38 @@ impl LivePlan<'_, '_> {
             kernels,
             buffer_names: self.bufs.iter().map(|b| b.name.clone()).collect(),
             link: None,
+            states,
+            names: Arc::clone(&self.names),
+            live_cores,
+            final_cores: self.finals.clone(),
+            last_live_cores,
         }
     }
 }
 
 impl LiveRun for LivePlan<'_, '_> {
     fn step(&mut self, n: u64) -> bool {
-        self.run.step(n).unwrap_or_default()
+        // A step ends early where a launch that started during it first
+        // issues (`PlanRun::stop_at_first_issue`): a view there, then the
+        // rest of the step. Every launch leaves a live view, however short.
+        let target = self.run.cycle().saturating_add(n.max(1));
+        loop {
+            // An error ends the plan; `finish` reports it.
+            if !self.run.step(target.saturating_sub(self.run.cycle()).max(1)).unwrap_or_default() {
+                return false;
+            }
+            if self.run.cycle() >= target {
+                return true;
+            }
+            let d = cores_detail(self.cfg, self.detail);
+            for (i, s) in self.run.cores_snapshots(d.as_deref()) {
+                self.keep_live(i, &Arc::new(s));
+            }
+        }
     }
 
-    fn snap(&mut self, epoch: u64, running: bool, _detail: u32) -> GpuSnap {
-        let view = self.view(false);
+    fn snap(&mut self, epoch: u64, running: bool, detail: u32) -> GpuSnap {
+        let view = self.view(false, detail);
         let stats = view.default_kernel().map(|i| Arc::clone(&view.kernels[i].1)).unwrap_or_default();
         GpuSnap {
             epoch,
@@ -1362,20 +1645,22 @@ impl GpuSession<'_> {
             Ok(r) => r,
             Err(e) => return Some(Err(e.to_string())),
         };
-        let mut live = LiveLaunch { run, buffers, addrs: &addrs, cfg: &snap_cfg };
+        let mut live = LiveLaunch { run, buffers, addrs: &addrs, cfg: &snap_cfg, detail: self.detail, last_live: None };
         if !self.drive(&mut live, &rx) {
             return None;
         }
         // Finished (or failed): the final statistics, compute units and
         // buffers.
+        let last_live = live.last_live.take();
         let run = live.run;
-        let cores = run.is_done().then(|| Box::new(run.cores_snapshot()));
+        let cores = run.is_done().then(|| Arc::new(run.cores_snapshot()));
         let r = run.finish().map_err(|e| e.to_string());
         Some(r.map(|stats| GpuResult {
             stats: Arc::new(stats),
             buffers:
                 buffers.iter().zip(&addrs).map(|(b, &a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect(),
             cores,
+            last_live,
             plan: None,
         }))
     }
@@ -1389,6 +1674,7 @@ impl GpuSession<'_> {
         name: &str,
         rx: Receiver<GpuCmd>,
     ) -> Option<Result<GpuResult, String>> {
+        let snap_cfg = cfg.clone();
         let setup = || -> Result<(Gpu, simpipe_core::gpu::stream::Plan, Vec<PlanBuffer>), String> {
             let mut gpu = Gpu::new(cfg).map_err(|e| e.to_string())?;
             let (plan, bufs) = pf.build(&mut gpu).map_err(|e| e.to_string())?;
@@ -1404,12 +1690,30 @@ impl GpuSession<'_> {
             Ok(r) => r,
             Err(e) => return Some(Err(e.to_string())),
         };
+        let names = {
+            let steps = pf.steps();
+            // The names apply when the file's commands are the plan's.
+            Arc::new(if steps.len() == plan.len() { steps.into_iter().map(|s| s.2).collect() } else { Vec::new() })
+        };
         let (mut view, r) = {
-            let mut live = LivePlan { run, bufs: &bufs, specs: &specs, name };
+            let mut live = LivePlan {
+                run,
+                bufs: &bufs,
+                specs: &specs,
+                name,
+                cfg: &snap_cfg,
+                names,
+                finals: Vec::new(),
+                final_detail: None,
+                detail: self.detail,
+                lives: Vec::new(),
+            };
+            live.keep_finals(self.detail);
+            live.run.stop_at_first_issue(true);
             if !self.drive(&mut live, &rx) {
                 return None;
             }
-            let view = live.view(true);
+            let view = live.view(true, self.detail);
             (view, live.run.finish().map_err(|e| e.to_string()))
         };
         Some(r.map(|res| {
@@ -1419,12 +1723,14 @@ impl GpuSession<'_> {
             view.cycle = res.cycles;
             view.timings = res.commands.clone();
             view.commands_done = res.commands.len();
+            view.states = vec![CommandState::Done; res.commands.len()];
             view.link = Some(res.link.clone());
             let stats = view.default_kernel().map(|i| Arc::clone(&view.kernels[i].1)).unwrap_or_default();
             GpuResult {
                 stats,
                 buffers: plan_buffers(&bufs, &specs, |a, n| gpu.read_u32s(a, n)),
                 cores: None,
+                last_live: None,
                 plan: Some(Arc::new(view)),
             }
         }))
@@ -1549,7 +1855,7 @@ pub(crate) fn gpu_launch(
     }
     .map_err(|e| e.to_string())?;
     let out = buffers.iter().zip(addrs).map(|(b, a)| (b.clone(), gpu.read_u32s(a, b.count.min(1 << 16)))).collect();
-    Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None, plan: None })
+    Ok(GpuResult { stats: Arc::new(stats), buffers: out, cores: None, last_live: None, plan: None })
 }
 
 #[cfg(test)]

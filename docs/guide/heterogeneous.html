@@ -135,8 +135,8 @@ simpipe run prog --gpu-preset edu-small</code></pre></div>
 <p>The GPU's L2 misses go to the CPU's DRAM, which the CPU's <code>mem.dram</code> configures; the GPU preset's own <code>dram</code> section is not used. Device memory is a separate region of the same channels, so CPU and GPU requests compete for the same banks, row buffers and buses. The demo's second mode shows this contention:</p>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe run hetero_demo --gpu-preset edu-small -- contend</code></pre></div>
 <p>It times a memory-bound CPU loop (one load per 64-byte line of a 4 MiB array), first alone and then while a GPU kernel streams through 4 MiB of device memory eight times:</p>
-<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cpu loop alone: 226412 cycles
-cpu loop with gpu: 236167 cycles
+<div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>cpu loop alone: 227543 cycles
+cpu loop with gpu: 236413 cycles
 gpu still running after the loop: yes
 gpu result ok, checksum 51538821120</code></pre></div>
 <p>The loop runs about 4% slower the second time, because the GPU's traffic now takes turns with it at the shared DRAM. The third line confirms that the two really overlapped. This mode simulates almost 14 million cycles, so give it several seconds.</p>

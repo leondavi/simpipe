@@ -142,9 +142,12 @@ struct Rd<'r> {
 
 impl Rd<'_> {
     /// The state of live SG `wi` of `sm` entering cycle `t`: the issue check
-    /// the scheduler would make (it is pure for SIMT and MIMD threads; ITS
-    /// lane groups are checked one by one on a scratch copy of the
-    /// scoreboard).
+    /// the scheduler would make (ITS lane groups are checked one by one on
+    /// a scratch copy of the scoreboard). A check that finds a free unit
+    /// caches its scan for the cycle as if the SG issued (`Pipes::scan`), so
+    /// every check here starts from no cached scan: each SG is judged on
+    /// the units as the cycle starts, not on those an earlier SG of the
+    /// snapshot would have taken.
     fn look(&mut self, sm: &Sm, wi: usize) -> Look {
         let w = &sm.warps[wi];
         let s = wi % self.nsched;
@@ -188,6 +191,7 @@ impl Rd<'_> {
                 if mimd_wait {
                     Check::Stall(Reason::Barrier, u64::MAX)
                 } else {
+                    sm.units.forget_scans();
                     Engine::check(self.cfg, self.deps, w, &sm.units, &sm.ldst_held, s, t)
                 }
             }
@@ -293,6 +297,7 @@ impl Rd<'_> {
         for &g in &groups {
             sw.stack.clear();
             sw.stack.push(Entry { pc: g.0, rpc: NO_PC, mask: g.1 });
+            sm.units.forget_scans();
             match Engine::check(self.cfg, self.deps, sw, &sm.units, &sm.ldst_held, s, self.t) {
                 Check::Ready(u) => {
                     look.pc = Some(g.0);
@@ -319,8 +324,15 @@ const PIPES: [&str; 4] = ["alu", "sfu", "ldst", "matrix"];
 
 impl Stepper<'_> {
     /// See `LaunchRun::cores_snapshot`: every CU, with the WGs and SGs of
-    /// those in `detail` (all when `None`).
-    pub(crate) fn cores_snapshot(&self, detail: Option<&[u32]>) -> GpuCoresSnapshot {
+    /// those in `detail` (all when `None`). `l1_base`: the statistics of
+    /// every cache when the launch started, for a launch whose memory
+    /// system is shared with the launches before it (a stream): the L1
+    /// counters are this launch's own.
+    pub(crate) fn cores_snapshot(
+        &self,
+        detail: Option<&[u32]>,
+        l1_base: Option<&[crate::mem::CacheStats]>,
+    ) -> GpuCoresSnapshot {
         let (eng, p) = (&self.eng, &self.prog);
         let cfg = &*eng.cfg;
         let t = p.t;
@@ -467,10 +479,11 @@ impl Stepper<'_> {
                 }
             }));
             let c = &eng.ms.caches[sm.l1].stats;
+            let (a0, h0, m0) = l1_base.and_then(|b| b.get(sm.l1)).map_or((0, 0, 0), |b| (b.accesses, b.hits, b.misses));
             let l1 = CuL1 {
-                accesses: c.accesses,
-                hits: c.hits,
-                misses: c.misses,
+                accesses: c.accesses.saturating_sub(a0),
+                hits: c.hits.saturating_sub(h0),
+                misses: c.misses.saturating_sub(m0),
                 mshrs_busy: sm.miss_q.iter().filter(|r| r.0 > t).count() as u32,
                 mshrs: cfg.l1.mshrs,
             };

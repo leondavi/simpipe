@@ -444,7 +444,7 @@ run_sampled(
 
 SMARTS-style statistical sampling. Configure via arguments or `sim.sampling.*` &#42;before&#42; construction; arguments here must be given at construction time too, so they are applied by rebuilding.
 
-Returns a record with `ipc_estimate`, `cpi_mean`, `cpi_ci95`, `rel_error_95`, `cycles_estimate`, `units` and `detailed` stats. With fewer than two measured units there is no estimate: those fields are `None` and a `RuntimeWarning` says how to get more units (a smaller interval or detailed warm-up, or more instructions).
+Returns a record with `ipc_estimate`, `cpi_mean`, `cpi_ci95`, `rel_error_95`, `cycles_estimate`, `units` and `detailed` stats. With fewer than two measured units there is no estimate: those fields are `None` and a `RuntimeWarning` says how to get more units (a smaller interval or detailed warm-up, or more instructions). A unit below 100 instructions, or an interval shorter than the unit plus the detailed warm-up, is raised to that minimum with a `RuntimeWarning`; `requested_unit_insts` and `requested_interval_insts` keep the values asked for.
 
 #### `Simulator.step()` {#simpipe-sim-simulator-step}
 
@@ -1461,7 +1461,7 @@ A GPU kernel.
 Kernels can be written in three ways:
 
 - SIMT assembly: `Kernel(source)` or `Kernel.from_file("k.simt")` (see `examples/gpu/README.md` for the ISA);
-- OpenCL C: `Kernel.from_opencl(source)` or `Kernel.from_file("k.cl")`. The kernel is compiled to SPIR-V with an open-source clang (`pip install ziglang`, or set `SIMPIPE_CLANG`) and translated to SIMT;
+- OpenCL C: `Kernel.from_opencl(source)` or `Kernel.from_file("k.cl")`. The kernel is compiled to SPIR-V with an open-source clang and translated to SIMT. `simpipe opencl enable` sets the compiler up (the ziglang package, in a private environment); `pip install ziglang` in this environment, or `SIMPIPE_CLANG`, work too. Without one, the error says why it is needed and how to get it;
 - SPIR-V: `Kernel.from_spirv(data)` or `Kernel.from_file("k.spv")`.
 
 `simt_source` returns the SIMT assembly that actually runs, and `disasm()` the listing with automatically computed reconvergence points.
@@ -1563,6 +1563,8 @@ opencl_available() -> bool
 ```
 
 Whether an OpenCL C compiler (clang with SPIR-V support) was found.
+
+`simpipe opencl enable` (or the app's Settings > OpenCL support) sets one up; `simpipe opencl status` shows which one is used.
 
 ### `Buffer` {#simpipe-gpu-buffer}
 

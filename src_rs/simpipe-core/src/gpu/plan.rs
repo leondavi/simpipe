@@ -517,12 +517,26 @@ fn check_kinds(k: &super::Kernel, args: &[toml::Value]) -> Result<(), String> {
     Ok(())
 }
 
-/// A kernel file: relative to the plan, as given, or a bundled example.
+/// A kernel file: relative to the plan, in the examples tree that holds the
+/// plan, as given, or a bundled example.
 fn resolve_kernel(f: &str, dir: Option<&Path>) -> Option<String> {
     if let Some(d) = dir {
         let p = d.join(f);
         if p.is_file() {
             return Some(p.to_string_lossy().into_owned());
+        }
+        // A bundled plan (`examples/gpu/plans/overlap.toml`) names kernels of
+        // `examples/gpu`: take them from the plan's own examples tree, before
+        // the current directory and the examples root, which may hold
+        // another version's kernel of that name with other parameters.
+        let d = if d.as_os_str().is_empty() { Path::new(".") } else { d };
+        let d = crate::hostpath::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+        if let Some(root) = crate::examples::find_root(&[d]) {
+            if let Some(p) = crate::examples::resolve_in(&root, f)
+                .or_else(|| crate::examples::resolve_in(&root, &format!("gpu/{f}")))
+            {
+                return Some(p.to_string_lossy().into_owned());
+            }
         }
     }
     if Path::new(f).is_file() {
@@ -693,6 +707,26 @@ mod tests {
         assert!(two.cycles < one.cycles, "{} vs {}", two.cycles, one.cycles);
         let x: Vec<f32> = one.download_f32s(3);
         assert!(x.iter().enumerate().all(|(i, &v)| v == i as f32 + 1.0));
+    }
+
+    #[test]
+    fn a_bundled_plan_takes_its_kernels_from_its_own_examples_tree() {
+        // Another examples tree (here an older version's, whose saxpy.simt
+        // takes its parameters in another order): its plans use its kernels,
+        // not those of the examples root or the current directory.
+        let tmp = std::env::temp_dir().join(format!("simpipe-plan-kernels-{}", std::process::id()));
+        let gpu = tmp.join("tree").join("examples").join("gpu");
+        std::fs::create_dir_all(gpu.join("plans")).unwrap();
+        std::fs::create_dir_all(tmp.join("tree").join("examples").join("bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("out")).unwrap();
+        std::fs::write(gpu.join("saxpy.simt"), ".kernel saxpy\n    exit\n").unwrap();
+        let got = resolve_kernel("saxpy.simt", Some(&gpu.join("plans")));
+        let want = std::fs::canonicalize(gpu.join("saxpy.simt")).unwrap();
+        assert_eq!(got.map(|g| std::fs::canonicalize(g).unwrap()), Some(want));
+        // A plan outside any examples tree still finds the bundled kernel.
+        let got = resolve_kernel("saxpy.simt", Some(&tmp.join("out")));
+        assert!(got.is_some_and(|g| g.ends_with("saxpy.simt") && !g.starts_with(tmp.to_str().unwrap())));
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]

@@ -64,7 +64,7 @@ fn bad_parameters_fail_with_a_suggestion() {
     let e = fails(&["legacy", "regression", &t, "-P", "NUM_THREADS=1,500"]);
     assert!(e.contains("NUM_THREADS=500: legacy parameter NUM_THREADS: expected an integer 1..256"), "{e}");
     let e = fails(&["legacy", "regression", &t, "--csv", "-", "--json", "-"]);
-    assert!(e.contains("cannot all write to standard output"), "{e}");
+    assert!(e.contains("cannot both write to standard output"), "{e}");
     let e = fails(&["legacy", "run", "/nonexistent/trace.csv"]);
     assert!(e.contains("/nonexistent/trace.csv"), "{e}");
 }
@@ -101,7 +101,11 @@ fn regression_outputs_and_job_counts() {
     assert_eq!(one, legacy::rows_csv(&axes, &rows));
     // --json -: only JSON on standard output, the same rows.
     let (json, _) = ok(&[&args[..], &["--json", "-"]].concat());
-    let v: Value = serde_json::from_str(&json).unwrap();
+    let mut v: Value = serde_json::from_str(&json).unwrap();
+    // Every row carries the schema version of simpipe's JSON results.
+    for r in v.as_array_mut().unwrap() {
+        assert_eq!(r.as_object_mut().unwrap().remove("schema_version"), Some(Value::from(1)));
+    }
     assert_eq!(v, serde_json::to_value(&rows).unwrap());
     assert_eq!(v[3]["NUM_THREADS"], 2);
     assert_eq!(v[3]["ISSUE_POLICY"], "RR");

@@ -41,6 +41,25 @@ pub fn live_only(flag: &str) -> SimError {
     ))
 }
 
+/// The refusal of a command that never runs Python components: it
+/// simulates in this process, so Python mode cannot help.
+pub fn no_python_command(cmd: &str) -> SimError {
+    let alt = match cmd {
+        "sweep" => {
+            "run each configuration with `simpipe run PROGRAM -c ARCH` in Python mode, or sweep it with \
+                    the Python API (`simpipe.sweep`)"
+        }
+        _ => {
+            "run the program with `simpipe run PROGRAM -c ARCH` (kernels with `simpipe gpu`) in Python mode, or \
+              use the Python API"
+        }
+    };
+    SimError::Config(format!(
+        "`simpipe {cmd}` does not support architectures with Python components (it simulates in this process, \
+         without the Python environment): {alt}"
+    ))
+}
+
 /// The gate (§4.5): Python mode on, its environment current, and the
 /// units trusted (`--allow-python`, the simpipe package, or an installed
 /// architecture file).

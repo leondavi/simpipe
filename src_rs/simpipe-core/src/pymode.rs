@@ -109,7 +109,7 @@ fn user_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn os_home() -> PathBuf {
+pub(crate) fn os_home() -> PathBuf {
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA")
@@ -249,12 +249,18 @@ pub fn release_assets_url(version: &str) -> String {
 /// `python_root()/.lock`, holding the PID of the `enable`/`disable` that
 /// owns it. A lock whose process is gone is stale and taken over.
 #[derive(Debug)]
-struct Lock(PathBuf);
+pub(crate) struct Lock(PathBuf);
 
 impl Lock {
     fn acquire(p: &Paths) -> Result<Lock, String> {
-        std::fs::create_dir_all(&p.python_root).map_err(|e| format!("{}: {e}", p.python_root.display()))?;
-        let path = p.lock_file();
+        Lock::acquire_at(&p.python_root, &p.lock_file(), "Python mode")
+    }
+
+    /// Take the lock file `path` (in `dir`, created first) for changing
+    /// `what` ("Python mode", "OpenCL support").
+    pub(crate) fn acquire_at(dir: &Path, path: &Path, what: &str) -> Result<Lock, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let path = path.to_path_buf();
         for _ in 0..2 {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut f) => {
@@ -267,8 +273,8 @@ impl Lock {
                     match pid {
                         Some(pid) if util::pid_alive(pid) => {
                             return Err(format!(
-                            "another simpipe is changing Python mode (process {pid}); try again when it has finished"
-                        ))
+                                "another simpipe is changing {what} (process {pid}); try again when it has finished"
+                            ))
                         }
                         // Stale (its process is gone) or unreadable: take it over.
                         _ => {
@@ -383,7 +389,7 @@ pub fn enable_in(
     }
 }
 
-fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         Err(CANCELLED.into())
     } else {
@@ -392,7 +398,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 /// Run a step's child; a cancel or timeout becomes an error.
-fn run_step(
+pub(crate) fn run_step(
     cmd: &mut std::process::Command,
     timeout: Duration,
     cancel: &AtomicBool,
@@ -417,7 +423,7 @@ fn run_step(
     }
 }
 
-fn pip_env(cmd: &mut std::process::Command) {
+pub(crate) fn pip_env(cmd: &mut std::process::Command) {
     cmd.env("PIP_NO_INPUT", "1")
         .env("PYTHONUTF8", "1")
         .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")

@@ -1892,3 +1892,36 @@ fn long_launches_keep_a_bounded_timeline() {
     let issued: u64 = fine.timeline.iter().map(|t| t.issued).sum();
     assert_eq!(issued, fine.warp_insts);
 }
+
+/// The DRAM commands of kernels on every preset keep every timing rule
+/// (see `mem::dram::check`): a streaming kernel, a tiled matrix product
+/// and global atomics.
+#[test]
+fn dram_commands_of_kernels_keep_the_timing_rules() {
+    let vadd = Gpu::assemble(example!("vector_add.simt")).unwrap();
+    let mm = Gpu::assemble(example!("matmul_tiled.simt")).unwrap();
+    let hist = Gpu::assemble(example!("histogram_atomic.simt")).unwrap();
+    let n = if cfg!(debug_assertions) { 1u32 << 14 } else { 1 << 18 };
+    for p in PRESETS {
+        let mut g = gpu(p);
+        g.cfg.warm_caches = true;
+        let (a, b, c) = (g.alloc(4 * n as u64), g.alloc(4 * n as u64), g.alloc(4 * n as u64));
+        let bins = g.alloc(4 * 256);
+        // A first launch builds the memory system kept for the next ones.
+        g.launch(&vadd, [1, 1, 1], [32, 1, 1], &[a as u32, b as u32, c as u32, 32]).unwrap();
+        type Launch<'k> = (&'k Kernel, [u32; 3], [u32; 3], Vec<u32>);
+        let launches: [Launch; 3] = [
+            (&vadd, [n / 256, 1, 1], [256, 1, 1], vec![a as u32, b as u32, c as u32, n]),
+            (&mm, [8, 8, 1], [16, 16, 1], vec![a as u32, b as u32, c as u32, 128]),
+            (&hist, [n / 256, 1, 1], [256, 1, 1], vec![a as u32, bins as u32, n, 64]),
+        ];
+        for (k, grid, block, args) in launches {
+            g.warm.as_mut().expect("memory kept").1.dram.log = Some(Vec::new());
+            g.launch(k, grid, block, &args).unwrap();
+            let ms = &g.warm.as_ref().expect("memory kept").1;
+            let rep = crate::mem::dram::check::check(&ms.dram);
+            assert!(rep.columns > 0, "{p}: no DRAM traffic");
+            assert!(rep.hard.is_empty(), "{p}:\n{}", rep.hard_summary());
+        }
+    }
+}

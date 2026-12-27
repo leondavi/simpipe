@@ -127,6 +127,20 @@ impl Program {
         ProgramMeta { name: String::new(), kind: kind.into(), sha256 }
     }
 
+    /// The executable address ranges `(start, end)` of the program's image,
+    /// so a listing can stop at the end of the code; `None` where the image
+    /// does not say (checkpoints, traces).
+    pub fn text_ranges(&self) -> Option<Vec<(Addr, Addr)>> {
+        match self {
+            Program::Elf(data) => load_elf(data, &mut GuestMemory::new()).ok().map(|img| img.text_ranges),
+            Program::RiscvAsm(src) => crate::isa::riscv::asm::assemble(src)
+                .ok()
+                .map(|p| p.sections.iter().filter(|s| s.2).map(|s| (s.0, s.0 + s.1.len() as u64)).collect()),
+            Program::X86Code(code) => Some(vec![(X86_CODE_BASE, X86_CODE_BASE + code.len() as u64)]),
+            Program::Gem5Csv(_) | Program::Checkpoint(_) => None,
+        }
+    }
+
     pub fn isa(&self) -> SimResult<Isa> {
         Ok(match self {
             Program::Elf(d) => elf_isa(d)?,
@@ -175,7 +189,7 @@ impl Program {
                 Ok((Box::new(fe), syms))
             }
             Program::X86Code(code) => {
-                let mut fe = X86Frontend::from_code(code, 0x40_0000);
+                let mut fe = X86Frontend::from_code(code, X86_CODE_BASE);
                 fe.set_echo(echo);
                 fe.set_stdin(&io.stdin);
                 add_files(&mut fe.env, io)?;
@@ -205,6 +219,9 @@ impl Program {
         }
     }
 }
+
+/// Where an x86-64 object's code is placed.
+const X86_CODE_BASE: Addr = 0x40_0000;
 
 /// Give the guest the run's input files.
 fn add_files(env: &mut crate::syscall::LinuxEnv, io: &RunIo) -> SimResult<()> {
@@ -330,6 +347,16 @@ impl Core {
             Core::Ooo(c) => c.bpred.stats.mispredicts,
             Core::InOrder(c) => c.bpred.stats.mispredicts,
         }
+    }
+    /// An upper bound on the instructions this core commits in one cycle:
+    /// twice its commit (or issue) width per hardware thread, which also
+    /// covers fused pairs.
+    fn max_commits_per_cycle(&mut self) -> u64 {
+        let width = match self {
+            Core::Ooo(c) => c.cfg.commit_width,
+            Core::InOrder(c) => c.cfg.issue_width,
+        };
+        2 * u64::from(width.max(1)) * self.threads().count() as u64
     }
 }
 
@@ -1118,7 +1145,7 @@ impl Simulation {
             return Err(SimError::Config("sampled simulation is not supported with sim.multithreaded".into()));
         }
         let sc = self.cfg.sim.sampling.clone();
-        let unit = sc.unit_insts.max(100);
+        let unit = sc.unit_insts.max(crate::stats::MIN_SAMPLE_UNIT);
         let wu = sc.detail_warmup_insts;
         let detail = unit + wu;
         let interval = sc.interval_insts.max(detail);
@@ -1132,6 +1159,12 @@ impl Simulation {
             .map(|c| c.threads().map(|t| if max > 0 { t.pulled().saturating_add(max) } else { u64::MAX }).collect())
             .collect();
         let mut windows: Vec<(u64, u64)> = Vec::new();
+        // The detailed warm-up and the unit end at the first cycle their
+        // instructions have all been counted: stepping at most
+        // `remaining / max_commits` cycles at a time cannot overshoot it, so
+        // the unit is measured whole even when it is shorter than one
+        // 64-cycle step.
+        let max_commits: u64 = self.cores.iter_mut().map(Core::max_commits_per_cycle).sum::<u64>().max(1);
         loop {
             // Threads still running: sampling continues until all have ended
             // or reached `max_insts`.
@@ -1145,32 +1178,55 @@ impl Simulation {
                 break;
             }
             // ---- detailed window
+            let mut window = 0;
             for (c, cap) in self.cores.iter_mut().zip(&caps) {
                 for (th, &m) in c.threads().zip(cap) {
                     let p = th.pulled();
-                    th.set_limit((p + detail).min(m));
+                    let limit = (p + detail).min(m);
+                    window += limit - p;
+                    th.set_limit(limit);
                 }
                 c.resume();
             }
             self.rewake();
             let start_commit = self.committed_insts();
             let target = start_commit + wu * nthreads;
+            let end = start_commit + window;
+            // The unit runs from the cycle the warm-up's last instruction is
+            // counted to the cycle its own last one is, both found exactly;
+            // the pipeline drain after it is not measured.
             let mut measuring: Option<(Cycle, u64)> = if wu == 0 { Some((self.now, start_commit)) } else { None };
+            let mut measured: Option<(Cycle, u64)> = None;
             while !self.cores.iter().all(|c| c.done()) {
-                self.step(64)?;
+                let next = match (measuring, measured) {
+                    (None, _) => target,
+                    (Some(_), None) => end,
+                    _ => u64::MAX,
+                };
+                let cycles = match next {
+                    u64::MAX => 64,
+                    n => (n.saturating_sub(self.committed_insts()) / max_commits).clamp(1, 64),
+                };
+                self.step(cycles)?;
                 if self.stop_reason.as_deref() == Some("program exited") {
                     self.stop_reason = None;
                 }
                 if self.stop_reason.is_some() {
                     break;
                 }
-                if measuring.is_none() && self.committed_insts() >= target {
-                    measuring = Some((self.now, self.committed_insts()));
+                let done = self.committed_insts();
+                if measuring.is_none() && done >= target {
+                    measuring = Some((self.now, done));
+                }
+                if measuring.is_some() && measured.is_none() && done >= end {
+                    measured = Some((self.now, done));
                 }
             }
             if let Some((c0, i0)) = measuring {
-                let insts = self.committed_insts() - i0;
-                let cycles = self.now - c0;
+                // A program that exits within the unit ends it.
+                let (c1, i1) = measured.unwrap_or((self.now, self.committed_insts()));
+                let insts = i1 - i0;
+                let cycles = c1 - c0;
                 if insts * 2 >= unit * nthreads && cycles > 0 {
                     windows.push((insts, cycles));
                 }
@@ -1233,6 +1289,8 @@ impl Simulation {
             unit_insts: unit,
             detail_warmup_insts: wu,
             interval_insts: interval,
+            requested_unit_insts: sc.unit_insts,
+            requested_interval_insts: sc.interval_insts,
             total_insts,
             measured_insts: windows.iter().map(|w| w.0).sum(),
             measured_cycles: windows.iter().map(|w| w.1).sum(),
@@ -1462,20 +1520,32 @@ impl Simulation {
 
     /// Disassemble `n` instructions starting at `pc` (using core 0 / thread 0 memory).
     pub fn disasm(&mut self, pc: Addr, n: usize) -> Vec<(Addr, String)> {
-        let Some(core) = self.cores.first_mut() else { return vec![] };
-        let Some(th) = core.threads().next() else { return vec![] };
         let mut out = Vec::with_capacity(n.min(1 << 16));
+        self.disasm_each(pc, n, |a, s| {
+            out.push((a, s));
+            true
+        });
+        out
+    }
+
+    /// Disassemble up to `n` instructions from `pc`, handing each `(address,
+    /// text)` to `f` as it is decoded, until `f` returns false; nothing is
+    /// buffered, so a listing of any length takes constant memory.
+    pub fn disasm_each(&mut self, pc: Addr, n: usize, mut f: impl FnMut(Addr, String) -> bool) {
+        let Some(core) = self.cores.first_mut() else { return };
+        let Some(th) = core.threads().next() else { return };
         let mut a = pc;
         for _ in 0..n {
             let (s, len) = th.fe.disasm(a);
-            out.push((a, s));
+            if !f(a, s) {
+                return;
+            }
             // The listing ends at the top of the address space.
             match a.checked_add(len.max(1) as u64) {
                 Some(next) => a = next,
-                None => break,
+                None => return,
             }
         }
-        out
     }
 
     /// Recent pipeline records (with disassembly) of a core, in fetch order

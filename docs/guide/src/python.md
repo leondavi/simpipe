@@ -10,7 +10,7 @@ Every release carries prebuilt wheels for Python 3.9 or newer on Linux (x86-64, 
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9
 pip install pandas matplotlib numpy    # optional, for tables, plots and arrays
 python -c "import simpipe; print(simpipe.__version__)"
 ```
@@ -438,7 +438,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 ```
 
 ```output
-1.290011552218045 0.7751868564902389 0.12096805834029964 0.15605019270837298 177
+1.2907522740883381 0.7747420012924654 0.12094177562949544 0.1561058719260528 177
 ```
 
 | Field | Meaning |
@@ -452,7 +452,7 @@ print(s.ipc_estimate, s.cpi_mean, s.cpi_ci95, s.rel_error_95, s.units)
 | `unit_samples` | `(instructions, cycles)` of every unit |
 | `detailed` | Full statistics of the measured units |
 
-The confidence interval describes the *statistical* uncertainty: here CPI 0.775 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2911, 0.08% away from the estimate of 1.2900. More units (a smaller `interval`) narrow the interval. With fewer than two units there is no estimate: the estimate fields are `None` and a `RuntimeWarning` says so (see [sampled runs](results.html#sampled-runs)).
+The confidence interval describes the *statistical* uncertainty: here CPI 0.775 plus or minus 15.6%, because this program has strongly different phases. The actual estimate is far closer: the full detailed run of the same program has IPC 1.2911, 0.03% away from the estimate of 1.2908. More units (a smaller `interval`) narrow the interval. With fewer than two units there is no estimate: the estimate fields are `None` and a `RuntimeWarning` says so (see [sampled runs](results.html#sampled-runs)).
 
 ## Checkpoints and SimPoint
 
@@ -500,7 +500,7 @@ print(st.simd_efficiency, st.achieved_occupancy, st.occupancy_limiter, st.coales
 ```output
 Kernel(name="vector_add", instructions=19, regs=15) (4, 'SGs', 1.0)
 GpuStats(cycles=998, ipc=0.6092184368737475) [1. 2. 3. 4. 5.]
-1.0 0.2238818424566088 SGs 1.0
+1.0 0.22392739273927392 SGs 1.0
 ```
 
 Arguments are passed in the order the kernel reads them with `ld.arg`: buffers become their device address, Python `int` a 32-bit integer, Python `float` the bits of an `f32`. Unlike the CLI, you can mix them in any order.
@@ -584,17 +584,17 @@ print(st.barrier_table())
 ```output
 0 []
 4 []
-8 [{'kind': 'barrier', 'id': 0, 'arrived': 1, 'expected': 8, 'waiting': 1}]
-12 [{'kind': 'barrier', 'id': 0, 'arrived': 6, 'expected': 8, 'waiting': 6}]
-56 {'cu': 0, 'sg_slot': 19, 'wg_slot': 2, 'sg_in_wg': 3, 'id': 0, 'pc': 40, 'since': 1298, 'release_at': None, 'arrived': 1, 'need': 8}
+8 [{'kind': 'barrier', 'id': 0, 'arrived': 7, 'expected': 8, 'waiting': 7}]
+12 [{'kind': 'barrier', 'id': 0, 'arrived': 5, 'expected': 8, 'waiting': 5}]
+64 {'cu': 0, 'sg_slot': 16, 'wg_slot': 2, 'sg_in_wg': 0, 'id': 0, 'pc': 40, 'since': 1295, 'release_at': None, 'arrived': 7, 'need': 8}
 [4096]
 line  text          execs  slots  sg_wait
 ----  ------------  -----  -----  -------
-44    barrier.wait  128    64     11620
-69    barrier.wait  1024   908    43937
+44    barrier.wait  128    0      8407
+69    barrier.wait  1024   890    50536
 ```
 
-On CU 0, WGs 8 and 12 are gathering at barrier 0, with one and six of their eight SGs already there; WGs 0 and 4 have no barrier pending. Across the device 56 SGs are waiting. `release_at` stays `None` until the last SG of the WG arrives; then it gives the cycle the waiting SGs resume.
+On CU 0, WGs 8 and 12 are gathering at barrier 0, with seven and five of their eight SGs already there; WGs 0 and 4 have no barrier pending. Across the device 64 SGs are waiting. `release_at` stays `None` until the last SG of the WG arrives; then it gives the cycle the waiting SGs resume.
 
 Each WG in `cores()` has its `id`, grid position (`pos`), `sgs`, `live_sgs`, `resident_cycles`, `issued` and `barriers`; each SG (under `schedulers`) its `slot`, `wg`, `state`, `stall`, `pc`, `instr` (the instruction text), `active_mask`, recent PCs and divergence. A barrier id of 16 in `barrier_waits()` stands for a WG collective and 17 for the grid barrier.
 
@@ -637,7 +637,7 @@ for policy in ["lrr", "gto", "two_level"]:
 
 ```output
 lrr 1167 0.717 128 [40, 24, 40, 24]
-gto 1197 0.717 128 [40, 24, 40, 24]
+gto 1199 0.717 128 [40, 24, 40, 24]
 two_level 1171 0.717 128 [40, 24, 40, 24]
 ```
 

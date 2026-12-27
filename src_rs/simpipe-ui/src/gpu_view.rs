@@ -251,12 +251,16 @@ impl App {
                 ui.set_width(pane_w);
                 let pc = self.gpu_cores.listing_pc;
                 let mut clear = false;
+                let plan_now = self.plan_listing_note();
                 pane_caption(ui, pane_w, cap_h, "Assembled listing with automatic reconvergence points", |ui| {
                     if let Some(pc) = pc {
                         if widgets::icon_button(ui, Icon::Close, "Clear the highlight").clicked() {
                             clear = true;
                         }
                         ui.label(RichText::new(format!("PC {pc} from the Cores tab")).size(11.5).color(theme::ACCENT));
+                    } else if let Some((text, live, tip)) = plan_now {
+                        let c = if live { theme::SUCCESS } else { theme::TEXT_3 };
+                        ui.label(RichText::new(text).size(11.5).color(c)).on_hover_text(tip);
                     }
                 });
                 if clear {
@@ -280,6 +284,26 @@ impl App {
                 });
             });
         });
+    }
+
+    /// What a running plan does, for the Kernel tab's listing: (note,
+    /// whether it runs the kernel shown, tooltip).
+    fn plan_listing_note(&self) -> Option<(String, bool, String)> {
+        if !self.gpu_busy {
+            return None;
+        }
+        let view = self.gpu_result.as_ref()?.plan.as_ref()?;
+        let name = self.kernel.as_ref().ok()?.name.as_str();
+        let running = view.running_launches();
+        if let Some(&c) = running.iter().find(|&&c| view.name(c) == name) {
+            let (i, n) = view.launch_pos(c)?;
+            let tip = "The badges count the SGs of the selected CU at each instruction".to_string();
+            return Some((format!("Live: launch {i} of {n}"), true, tip));
+        }
+        let &c = running.first()?;
+        let (i, n) = view.launch_pos(c)?;
+        let tip = format!("The plan is running launch {i} of {n}, {}; this listing is {name}", view.name(c));
+        Some((format!("Running: {}", view.name(c)), false, tip))
     }
 
     pub(crate) fn launch_tab(&mut self, ui: &mut egui::Ui) {

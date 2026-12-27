@@ -98,8 +98,8 @@ simpipe run hetero_demo --gpu-preset edu-small -- contend
 It times a memory-bound CPU loop (one load per 64-byte line of a 4 MiB array), first alone and then while a GPU kernel streams through 4 MiB of device memory eight times:
 
 ```output
-cpu loop alone: 226412 cycles
-cpu loop with gpu: 236167 cycles
+cpu loop alone: 227543 cycles
+cpu loop with gpu: 236413 cycles
 gpu still running after the loop: yes
 gpu result ok, checksum 51538821120
 ```

@@ -227,6 +227,10 @@ struct MshrEntry {
     /// below this level): a request merging into the entry missed them too,
     /// since its data comes from where the fetch found it.
     depth: u8,
+    /// A store merged into the entry after a later fill had replaced its
+    /// line: the line, filled and written, is written back when the data
+    /// arrives (once, whatever the stores that merge).
+    written_back: bool,
 }
 
 /// Allocations inside a new entry's cycles that [`Cache::fits_in_place`]
@@ -245,6 +249,10 @@ impl MshrLine {
     #[inline]
     fn iter(&self) -> impl Iterator<Item = &MshrEntry> {
         std::iter::once(&self.first).chain(self.rest.iter())
+    }
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut MshrEntry> {
+        std::iter::once(&mut self.first).chain(self.rest.iter_mut())
     }
 }
 
@@ -1591,8 +1599,9 @@ impl MemSystem {
     /// `node`, as [`MemSystem::access`] with a write: a level that does not
     /// fetch on a write miss knows which bytes of the line it holds.
     pub fn store(&mut self, node: usize, addr: Addr, bytes: u32, pc: Addr, now: Cycle) -> Cycle {
-        if (1..128).contains(&bytes) {
-            self.store_bytes = Some((self.phys_addr(addr), (1u128 << bytes) - 1));
+        // (A mask covers up to 128 bytes: a longer store writes whole lines.)
+        if (1..=128).contains(&bytes) {
+            self.store_bytes = Some((self.phys_addr(addr), u128::MAX >> (128 - bytes)));
         }
         let t = self.access(node, addr, AccessKind::Write, pc, now);
         self.store_bytes = None;
@@ -1658,11 +1667,15 @@ impl MemSystem {
             inflight.and_then(|v| v.iter().find(|e| e.ready > start)).map(|e| (e.ready, e.depth as u64))
         {
             let mut trigger = false;
+            // A store merging into a miss whose line is gone (see below).
+            let mut lost = false;
             if demand {
                 c.stats.misses += 1;
                 c.stats.mshr_merges += 1;
                 self.demand_misses += 1 + below;
-                if let Some(i) = c.find(line) {
+                let found = c.find(line);
+                lost = write && found.is_none();
+                if let Some(i) = found {
                     if c.lines[i].prefetched {
                         c.stats.useful_prefetches += 1;
                         c.stats.late_prefetches += 1;
@@ -1678,11 +1691,21 @@ impl MemSystem {
                 c.upper_prefetch_hit(line);
                 self.prefetch_misses += 1 + below;
             }
+            let done = ready.max(start + hit_lat);
+            // A miss installs its line at once, so a later fill of the set
+            // may already have replaced it while its data is in flight: a
+            // store merging then finds no line to mark dirty. The line, as
+            // the fill brings it and the stores that merge write it, is
+            // written back to the next level when the data arrives: once
+            // per miss, unless the next level no longer holds it dirty.
+            if lost {
+                self.moved_dirty = false;
+                return self.write_back_merged(node, line, start, done);
+            }
             // The line moves up; its dirty bit travels with the reply (kept
             // apart from this level's own prefetches, which use the same
             // channel).
             let handed = moves_up && self.caches[node].invalidate(line).unwrap_or(false);
-            let done = ready.max(start + hit_lat);
             if trigger {
                 self.maybe_prefetch(node, addr, pc, now, true);
             }
@@ -1856,7 +1879,7 @@ impl MemSystem {
         if demand {
             c.stats.mshr_stall_cycles += slot - start;
         }
-        c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: !demand, depth });
+        c.mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: !demand, depth, written_back: false });
         if let Some(pf) = c.prefetcher.as_mut() {
             pf.on_fill(line, ready, is_prefetch);
         }
@@ -1876,6 +1899,30 @@ impl MemSystem {
             self.maybe_prefetch(node, addr, pc, now, true);
         }
         ready
+    }
+
+    /// A store at `start` merged into the miss of `line` in cache `node`,
+    /// whose line a later fill had replaced: write the line back to the
+    /// next level when the data arrives at `done`, unless that was booked
+    /// for the miss already and the next level still holds it dirty.
+    /// Returns when the store completes.
+    #[cold]
+    #[inline(never)]
+    fn write_back_merged(&mut self, node: usize, line: u64, start: Cycle, done: Cycle) -> Cycle {
+        let c = &self.caches[node];
+        let (next, lb, base) = (c.next, c.line_bytes(), line << c.line_shift);
+        let held = next.is_some_and(|n| self.caches[n].is_dirty(base) == Some(true));
+        let c = &mut self.caches[node];
+        let e = c.mshr.get_mut(&line).and_then(|v| v.iter_mut().find(|e| e.ready > start)).expect("merged entry");
+        if std::mem::replace(&mut e.written_back, true) && held {
+            return done;
+        }
+        c.stats.writebacks += 1;
+        let outer = std::mem::take(&mut self.wb_accept);
+        self.writeback_to(node, next, base, lb, done);
+        let accept = std::mem::replace(&mut self.wb_accept, outer);
+        self.wb_accept = self.wb_accept.max(accept);
+        done.max(accept)
     }
 
     /// Cache `node` replaced line `victim` (`dirty` if modified) at `now`:
@@ -2028,7 +2075,14 @@ impl MemSystem {
         if let Some(v) = v {
             self.evicted(node, v, slot + hit);
         }
-        self.caches[node].mshr_push(MshrEntry { line, alloc: slot, ready, prefetch: false, depth });
+        self.caches[node].mshr_push(MshrEntry {
+            line,
+            alloc: slot,
+            ready,
+            prefetch: false,
+            depth,
+            written_back: false,
+        });
     }
 
     /// Train the prefetcher of `node` on a demand access and issue prefetches.
@@ -2103,6 +2157,25 @@ impl MemSystem {
             }
             None => false,
         }
+    }
+
+    /// Write `bytes` bytes at `addr` from cache `node` to its next level
+    /// (or DRAM) at `now`, as a write-back of part of the line: the write
+    /// half of a read-modify-write whose line [`MemSystem::mark_dirty`] no
+    /// longer found (a later fill replaced it while its data was in flight).
+    pub fn write_back_bytes(&mut self, node: usize, addr: Addr, bytes: u32, now: Cycle) {
+        let addr = self.phys_addr(addr);
+        let c = &mut self.caches[node];
+        let (next, lb) = (c.next, c.line_bytes());
+        let base = c.line_addr(addr) << c.line_shift;
+        c.stats.writebacks += 1;
+        let bytes = bytes.clamp(1, 128);
+        if bytes < lb {
+            let mask = if bytes == 128 { u128::MAX } else { (1u128 << bytes) - 1 };
+            self.wb_bytes = Some((addr, mask));
+        }
+        self.writeback_to(node, next, base, lb, now);
+        self.wb_bytes = None;
     }
 
     /// Invalidate every line of cache `node` (its contents only: misses in
@@ -2385,7 +2458,7 @@ mod tests {
             let before = live_peak(&all, alloc, ready);
             assert!(before < n, "{mshrs} MSHRs, request {i}: {before} live");
             peak = peak.max(before + 1);
-            c.mshr_push(MshrEntry { line: rnd(64), alloc, ready, prefetch: false, depth: 1 });
+            c.mshr_push(MshrEntry { line: rnd(64), alloc, ready, prefetch: false, depth: 1, written_back: false });
             c.settle_mshr_stats();
             all.push((alloc, ready));
             indexed |= c.mshr_many;
@@ -2755,7 +2828,7 @@ mod tests {
         let push = |c: &mut Cache, line: u64, at: Cycle, lat: Cycle| {
             let s = c.mshr_slot(at, 0);
             let (s, r) = c.mshr_fit(s, s + lat);
-            c.mshr_push(MshrEntry { line, alloc: s, ready: r, prefetch: false, depth: 1 });
+            c.mshr_push(MshrEntry { line, alloc: s, ready: r, prefetch: false, depth: 1, written_back: false });
             c.settle_mshr_stats();
             s
         };
@@ -3699,3 +3772,7 @@ mod tests {
         assert!(same < 16, "{same} of 1024 pages share a colour across cores");
     }
 }
+
+#[cfg(test)]
+#[path = "cache_dirty_tests.rs"]
+mod dirty_tests;

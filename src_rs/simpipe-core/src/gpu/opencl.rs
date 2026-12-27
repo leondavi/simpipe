@@ -5,9 +5,13 @@
 //! Compiler discovery, first match wins:
 //! 1. `SIMPIPE_CLANG`: a clang executable, or a command such as
 //!    `python3 -m ziglang clang`;
-//! 2. `clang` on `PATH`, if it can target `spirv64` (Apple's clang cannot);
-//! 3. `zig clang` (zig on `PATH`);
-//! 4. `python3 -m ziglang clang` (`pip install ziglang`).
+//! 2. OpenCL support set up by simpipe ([`crate::opencl_env`]: `simpipe
+//!    opencl enable`, or the app's Settings): its private ziglang, or the
+//!    compiler chosen with `simpipe opencl enable --use`;
+//! 3. `clang` on `PATH`, if it can target `spirv64` (Apple's clang cannot);
+//! 4. `zig clang` (zig on `PATH`);
+//! 5. `<running interpreter> -m ziglang clang`, then `python3 -m ziglang
+//!    clang` (`pip install ziglang`).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -106,34 +110,114 @@ fn candidates() -> Vec<Vec<String>> {
     c
 }
 
-/// Find a clang able to emit SPIR-V. The result is cached for the process.
+/// The test kernel every candidate compiler must build.
+const PROBE: &str = "__kernel void k(__global int *p) { p[get_global_id(0)] = 1; }";
+
+/// Whether `cmd` compiles OpenCL C to SPIR-V (one small test compile).
+pub fn probe(cmd: &[String]) -> Result<(), String> {
+    if cmd.is_empty() {
+        return Err("empty compiler command".into());
+    }
+    run(cmd, PROBE, "probe.cl").map(|_| ())
+}
+
+/// The start of the error when no compiler is found (the app matches it).
+pub const NO_COMPILER: &str = "no compiler for OpenCL C to SPIR-V was found";
+
+/// Where the compiler in use came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilerSource {
+    /// The `SIMPIPE_CLANG` environment variable.
+    EnvVar,
+    /// The private environment of OpenCL support ([`crate::opencl_env`]).
+    Managed,
+    /// A compiler chosen with `simpipe opencl enable --use` (or the app).
+    Chosen,
+    /// Found on this computer (PATH, or a Python with ziglang).
+    Found,
+}
+
+/// A working compiler: its command (program and leading arguments) and
+/// where it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compiler {
+    pub command: Vec<String>,
+    pub source: CompilerSource,
+}
+
+/// What the cached search depends on: `SIMPIPE_CLANG` and OpenCL support's
+/// state file (its modification time and size), so a compiler set up while
+/// the process runs (the app, a notebook) is found without a restart.
+fn search_key() -> (Option<String>, Option<(std::time::SystemTime, u64)>) {
+    (std::env::var("SIMPIPE_CLANG").ok(), crate::opencl_env::state_stamp())
+}
+
+type Found = ((Option<String>, Option<(std::time::SystemTime, u64)>), Result<Compiler, String>);
+
+fn cache() -> &'static std::sync::Mutex<Option<Found>> {
+    static CACHE: std::sync::Mutex<Option<Found>> = std::sync::Mutex::new(None);
+    &CACHE
+}
+
+/// Forget the cached search: the next compile looks again.
+pub fn forget_compiler() {
+    *cache().lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Find a clang able to emit SPIR-V, and where it came from. The result is
+/// cached until `SIMPIPE_CLANG` or OpenCL support's state changes (see
+/// [`forget_compiler`]).
+pub fn locate() -> Result<Compiler, String> {
+    let key = search_key();
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, r)) = c.as_ref() {
+        if *k == key {
+            return r.clone();
+        }
+    }
+    let r = search();
+    *c = Some((key, r.clone()));
+    r
+}
+
+fn search() -> Result<Compiler, String> {
+    if let Ok(c) = std::env::var("SIMPIPE_CLANG") {
+        let parts: Vec<String> = c.split_whitespace().map(str::to_string).collect();
+        if !parts.is_empty() {
+            // An explicit choice is used as is (errors are reported).
+            return match probe(&parts) {
+                Ok(()) => Ok(Compiler { command: parts, source: CompilerSource::EnvVar }),
+                Err(e) => Err(format!("SIMPIPE_CLANG=`{c}` cannot compile OpenCL C to SPIR-V: {e}")),
+            };
+        }
+    }
+    // OpenCL support set up by simpipe; if it no longer works, the other
+    // places are tried, and the error says why it was passed over.
+    let mut managed_error = None;
+    if let Some((cmd, chosen)) = crate::opencl_env::configured_compiler() {
+        match probe(&cmd) {
+            Ok(()) => {
+                let source = if chosen { CompilerSource::Chosen } else { CompilerSource::Managed };
+                return Ok(Compiler { command: cmd, source });
+            }
+            Err(e) => managed_error = Some(format!("`{}` (OpenCL support) does not work: {e}", cmd.join(" "))),
+        }
+    }
+    for c in candidates() {
+        if probe(&c).is_ok() {
+            return Ok(Compiler { command: c, source: CompilerSource::Found });
+        }
+    }
+    let mut msg = crate::opencl_env::missing_message();
+    if let Some(e) = managed_error {
+        msg.push_str(&format!("\n({e}; `simpipe opencl enable --upgrade` repairs it)"));
+    }
+    Err(msg)
+}
+
+/// Find a clang able to emit SPIR-V (see [`locate`]).
 pub fn find_compiler() -> SimResult<Vec<String>> {
-    static FOUND: OnceLock<Result<Vec<String>, String>> = OnceLock::new();
-    FOUND
-        .get_or_init(|| {
-            let probe = "__kernel void k(__global int *p) { p[get_global_id(0)] = 1; }";
-            if let Ok(c) = std::env::var("SIMPIPE_CLANG") {
-                let parts: Vec<String> = c.split_whitespace().map(str::to_string).collect();
-                if !parts.is_empty() {
-                    // An explicit choice is used as is (errors are reported).
-                    return match run(&parts, probe, "probe.cl") {
-                        Ok(_) => Ok(parts),
-                        Err(e) => Err(format!("SIMPIPE_CLANG=`{c}` cannot compile OpenCL C to SPIR-V: {e}")),
-                    };
-                }
-            }
-            for c in candidates() {
-                if run(&c, probe, "probe.cl").is_ok() {
-                    return Ok(c);
-                }
-            }
-            Err("no compiler for OpenCL C to SPIR-V was found. Install one with `pip install ziglang` \
-                 (provides an open-source clang with the SPIR-V backend), or set SIMPIPE_CLANG to a \
-                 clang that supports `-target spirv64`. Precompiled .spv files need no compiler."
-                .to_string())
-        })
-        .clone()
-        .map_err(err)
+    locate().map(|c| c.command).map_err(err)
 }
 
 /// Compile OpenCL C source to SPIR-V bytes.
@@ -159,7 +243,7 @@ pub fn compiler_available() -> bool {
 pub fn test_compiler_gate() -> bool {
     match find_compiler() {
         Ok(_) => true,
-        Err(e) => test_skip(&e.to_string()),
+        Err(e) => test_skip(e.to_string().lines().next().unwrap_or("")),
     }
 }
 

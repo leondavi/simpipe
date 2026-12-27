@@ -1389,7 +1389,12 @@ impl SimConfig {
             }
         }
         if let Err(e) = self.gpu.gpu_config() {
-            errs.push(format!("gpu: {e}"));
+            // The message without its own `config error: ` (this one has it).
+            let m = match e {
+                SimError::Config(m) => m,
+                e => e.to_string(),
+            };
+            errs.push(format!("gpu: {m}"));
         }
         check_custom(self, &mut errs);
         if errs.is_empty() {
@@ -1640,6 +1645,15 @@ pub fn check_cache(path: &str, c: &CacheConfig, errs: &mut Vec<String>) {
     }
     if c.line_bytes > MAX_LINE_BYTES {
         errs.push(format!("{path}.line_bytes must be <= {MAX_LINE_BYTES} (got {})", c.line_bytes));
+    }
+    // A write-validate level keeps the valid bytes of a partly written line
+    // in a 128-bit mask, which a write-back carries down byte by byte.
+    if c.write_miss == crate::mem::WriteMiss::Validate && c.line_bytes > 128 {
+        errs.push(format!(
+            "{path}.line_bytes must be <= 128 with write_miss = \"validate\", which tracks the valid bytes of each \
+             line (got {}; use write_miss = \"fetch\" or \"no_allocate\" for longer lines)",
+            c.line_bytes
+        ));
     }
     for (k, v, max) in
         [("assoc", c.assoc, MAX_CACHE_WAYS), ("mshrs", c.mshrs, MAX_CACHE_MSHRS), ("ports", c.ports, MAX_CACHE_MSHRS)]

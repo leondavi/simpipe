@@ -8,7 +8,7 @@ use simpipe_core::legacy::{self, Axis, Params};
 use simpipe_core::sim::Simulation;
 use simpipe_core::SimError;
 
-use super::{describe, is_stdout, one_stdout, say, write_output};
+use super::{describe, is_stdout, one_stdout, say};
 
 #[derive(Subcommand)]
 pub(crate) enum LegacyCmd {
@@ -51,11 +51,11 @@ pub(crate) enum LegacyCmd {
         #[arg(long, value_name = "FILE")]
         csv: Option<String>,
         /// Also write the rows as JSON to FILE (`-`: standard output): a list
-        /// of objects with the same columns as the CSV.
+        /// of objects with the same columns as the CSV, and `schema_version`.
         #[arg(long, value_name = "FILE")]
         json: Option<String>,
         /// Parallel jobs (default: number of CPUs). Results do not depend on it.
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "N", value_parser = crate::jobs_arg)]
         jobs: Option<usize>,
     },
     /// Print the engine configuration that v1 parameters translate to (JSON
@@ -103,6 +103,20 @@ fn axes_from(specs: &[String], rgr: bool) -> Result<Vec<Axis>, SimError> {
     Ok(axes)
 }
 
+/// The rows of `legacy regression --json`: the CSV columns of each point and
+/// the `schema_version` every JSON result of simpipe carries.
+fn rows_json(rows: &[legacy::Row]) -> Vec<serde_json::Value> {
+    rows.iter()
+        .map(|r| {
+            let mut v = serde_json::to_value(r).unwrap_or_default();
+            if let Some(o) = v.as_object_mut() {
+                o.insert("schema_version".into(), simpipe_core::stats::SCHEMA_VERSION.into());
+            }
+            v
+        })
+        .collect()
+}
+
 /// The parameter table of `simpipe legacy params`.
 fn params_text() -> String {
     let mut s =
@@ -130,38 +144,43 @@ fn params_text() -> String {
 pub(crate) fn run(cmd: LegacyCmd) -> Result<ExitCode, SimError> {
     match cmd {
         LegacyCmd::Run { trace, params, max_insts, json } => {
+            crate::outputs::check_opt("--json", &json)?;
             let cfg = params_from(&params)?.to_config()?;
             let mut sim = Simulation::from_trace_path(cfg, &trace, max_insts.unwrap_or(0) as usize)?;
             describe(&mut sim, &[]);
             let stats = sim.run()?;
             say(is_stdout(&json), &stats.report());
             if let Some(p) = json {
-                write_output(&p, &stats.to_json())?;
+                crate::write_output(&p, &stats.to_json())?;
             }
             Ok(ExitCode::SUCCESS)
         }
         LegacyCmd::Regression { trace, params, rgr, max_insts, csv, json, jobs } => {
             let json_stdout = one_stdout(&[("--csv", &csv), ("--json", &json)])? && is_stdout(&json);
+            crate::outputs::check_opt("--csv", &csv)?;
+            crate::outputs::check_opt("--json", &json)?;
             let axes = axes_from(&params, rgr)?;
             let points = legacy::grid(&axes).len();
-            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads).max(1);
+            let jobs = jobs.unwrap_or_else(simpipe_core::par::available_threads);
             say(true, &format!("simulating {points} points on {} threads\n", jobs.min(points.max(1))));
             let rows = legacy::regression(&trace, &Params::default(), &axes, max_insts.unwrap_or(0) as usize, jobs)?;
             let text = legacy::rows_csv(&axes, &rows);
+            let mut w = crate::outputs::Writes::default();
             match csv.as_deref() {
                 Some(path) if path != "-" => {
-                    write_output(path, &text)?;
-                    say(true, &format!("results written to {path}\n"));
+                    if w.file(path, &text) {
+                        say(true, &format!("results written to {path}\n"));
+                    }
                 }
                 _ if json_stdout => {}
                 _ => say(false, &text),
             }
             if let Some(path) = json {
-                write_output(&path, &serde_json::to_string_pretty(&rows).unwrap())?;
-                if path != "-" {
+                if w.file(&path, &serde_json::to_string_pretty(&rows_json(&rows)).unwrap()) && path != "-" {
                     say(true, &format!("results written to {path}\n"));
                 }
             }
+            w.finish()?;
             Ok(ExitCode::SUCCESS)
         }
         LegacyCmd::Config { params, toml } => {

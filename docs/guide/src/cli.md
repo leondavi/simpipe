@@ -38,9 +38,11 @@ Options:
   -V, --version  Print version
 ```
 
-`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.8` for the release, `simpipe 0.1.8 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
+`simpipe --version` prints the version, followed by the short source revision when simpipe was built from a git checkout other than a release tag: `simpipe 0.1.9` for the release, `simpipe 0.1.9 (414d517)` for a later revision, with `-dirty` for uncommitted changes.
 
-**Output files.** Every option that names an output file (`--json`, `--kanata`, `--csv`, `opencl -o`) also accepts `-`, meaning standard output. The result then has standard output to itself: program output, `--quiet` summaries and GPU summaries move to standard error, so `simpipe run prog --json - | jq .ipc` works. At most one output can be `-`.
+**Output files.** Every option that names a text output file (`--json`, `--kanata`, `--csv`, `opencl -o`, `arch figure -o`) also accepts `-`, meaning standard output. The result then has standard output to itself: program output, `--quiet` summaries and GPU summaries move to standard error, so `simpipe run prog --json - | jq .ipc` works. At most one output can be `-`.
+
+simpipe checks every output file and directory before it simulates anything: a folder that does not exist, a folder you cannot write to or a directory given as a file stops the command at once (exit code 2), so a typo cannot throw away a long run or sweep. If a write still fails after the run (a full disk, say), simpipe writes every other output first, then names each output it could not write and exits with code 2.
 
 **Exit codes.** When simpipe itself fails (a bad option, a missing file, an invalid configuration, a simulation error) it prints `simpipe: <error>` on stderr and exits with code **2**. Otherwise, `run` and `exec` exit with the simulated program's exit status, truncated to 0-255 as on Linux (a program calling `exit(-1)` makes simpipe exit with 255), and the other commands with 0. Output piped into a command that stops reading early (`| head`) is simply cut short, for every command. Any other failure to write standard output (a full disk, a file size limit) leaves the output incomplete: simpipe says `simpipe: error writing standard output: ...` once, finishes the run (its files are still written) and exits with code 2.
 
@@ -53,7 +55,6 @@ Options:
 | `-p, --preset NAME` | `ooo-medium` (`simpipe-mt` for `trace`) | Start from a preset (see `simpipe presets`) |
 | `-c, --config FILE\|NAME` | | Load a TOML or JSON file that overrides any subset of fields. It applies over the `preset` it names, else over `--preset`, else over the default. A name instead of a path selects an [architecture](#simpipe-arch) from the library or your architectures folder (an existing file always wins) |
 | `-s, --set KEY=VALUE` | | Override one value by dotted path. Repeatable |
-| `--allow-python` | off | Allow this run's architecture to run its Python components (`run`, `exec` and `gpu`; see [Python mode](#python-mode)) |
 | `--max-insts N` | 0 (no limit) | Stop after N committed instructions per thread |
 | `--max-cycles N` | 0 (no limit) | Stop after N cycles |
 | `--warmup N` | 0 | Functionally warm caches and predictors for N instructions before timing |
@@ -98,7 +99,7 @@ simpipe run [OPTIONS] --restore <CHECKPOINT>
 | `--json FILE` | Write the full statistics as JSON, with a [`meta` block](results.html#reproducing-a-result) describing the run. With `--sample`, the sampled estimate instead, its detailed statistics under `detailed`. `-` writes to standard output (not with `--echo`) |
 | `--kanata FILE` | Record the last micro-ops and write a Kanata pipeline log (open it with Konata); `-` for standard output |
 | `--pipeview N` | Window size for `--kanata`, in micro-ops (default 20000) |
-| `--profile N` | Print the N hottest PCs: commit count, cycles spent stalling retirement and their main cause, cache misses, mispredictions and load latency (see [per-instruction profile](results.html#per-instruction-profile)) |
+| `--profile N` | Print the N hottest PCs (0 = all): commit count, cycles spent stalling retirement and their main cause, cache misses, mispredictions and load latency (see [per-instruction profile](results.html#per-instruction-profile)) |
 | `--profile-sort COLUMN` | Order of the `--profile` table: `cycles` (commits + stall cycles, the default), `count`, `stall`, `misses` (L1D), `l2_misses`, `l3_misses`, `mispredicts`, `load_latency` (total) or `bad_spec` |
 | `--restore FILE` | Continue a program from a checkpoint (instead of `PROGRAM`). The program keeps its saved arguments, environment, standard input and files, so `--stdin`, `--env`, `--file` and `--mount` cannot be given; `--echo` streams only the output produced after the restore, and the printed output includes everything the program wrote |
 | `--echo` | Stream the program's output while simulating |
@@ -111,6 +112,7 @@ simpipe run [OPTIONS] --restore <CHECKPOINT>
 | `--file GUEST=HOST` | Let the program open the host file `HOST` at the path `GUEST`. Repeatable. The contents are read once, before the run; the program may change them in memory, never on the host (see [guest files](running-programs.html#guest-files)) |
 | `--mount GUEST=HOST` | Let the program open every file under the host directory `HOST`, recursively, under the guest directory `GUEST`. Repeatable |
 | `--out-dir DIR` | After the run, write the files the program created or changed under `DIR`, at their guest paths (thread 0 of core 0, or the multithreaded process; see [writing files](running-programs.html#writing-files)) |
+| `--allow-python` | Let this run's architecture run its Python components without installing it first (see [Python mode](#python-mode)) |
 | `-- ARGS...` | Arguments passed to the program |
 
 The program sees its file name, without directories, as `argv[0]`, so results do not depend on where the program lives or which directory simpipe runs from.
@@ -152,12 +154,12 @@ simpipe run examples/riscv/pointer_chase.s --profile 3 --profile-sort misses -q
 ```
 
 ```output
-ooo-medium: cycles=2374910 insts=100972 ipc=0.0425 kips=3627
+ooo-medium: cycles=2376590 insts=100972 ipc=0.0425 kips=3627
 --- hottest PCs by misses (stall = head-of-window stall cycles, top cause in brackets)
           pc      count      stall L1D-miss  L2-miss  L3-miss  mispred  ld-lat  function                     instruction
-     0x10038      20000    2139802    19980    19980    19980        0   108.0  walk+0x0                     ld a0, 0(a0)  [DRAM 100%]
-     0x10018       8192     199496     8189     8188     8188        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
-     0x10028          1        269        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]
+     0x10038      20000    2142431    19980    19980    19980        0   108.2  walk+0x0                     ld a0, 0(a0)  [DRAM 100%]
+     0x10018       8192     198976     8189     8187     8187        0       -  build+0x4                    sd t2, 0(t0)  [store buffer 100%]
+     0x10028          1          7        1        1        1        0       -  build+0x14                   sd s0, 0(t0)  [store buffer 100%]
 ```
 
 The [per-instruction profile](results.html#per-instruction-profile) section explains every column.
@@ -183,10 +185,12 @@ For long programs, simulating every instruction in detail takes a while. `--samp
 
 Each unit is preceded by a detailed, unmeasured warm-up that refills the pipeline and the speculative state that functional warming does not cover, set with `-s sim.sampling.detail_warmup_insts=N` (default 5000).
 
+There is one unit per interval. The warm-up and the unit each end at the exact cycle their last instruction is counted (it commits on out-of-order cores and issues on in-order cores), so every unit measures `UNIT` instructions (less at most one cycle's), however short, and the pipeline drain after it is not measured. The last interval, cut short by the program's end or by `--max-insts`, counts only if it gets through the warm-up and at least half a unit: `--sample 100:5100 --max-insts 200000` reports 39 units, one for each whole interval, and the last 1,100 instructions measure nothing. A unit is at least 100 instructions and an interval at least the unit plus the warm-up: a shorter one is raised to that minimum with a warning (`--sample 100:1000` runs as `100:5100`), and the JSON keeps the values asked for as `requested_unit_insts` and `requested_interval_insts` (see [sampled runs](results.html#sampled-runs)).
+
 :::note Detailed warm-up and bias
 The confidence interval covers the variation between units, not systematic bias. Without detailed warm-up, every unit starts with an empty pipeline and the estimate is biased low. On CoreMark and five Embench programs, IPC came out 1-2% low on the in-order presets and 5% low on `ooo-medium` with `detail_warmup_insts=0`, while the reported interval looked tight.
 
-With the default 5000 the bias is smaller but not gone. With `--sample 5000:50000` on `ooo-medium`, CoreMark came out 4.7% high, viterbi 2.0% and picojpeg 1.5% low and crc32 0.2% high (mean 2.1%), all but crc32 inside the reported interval (its units vary so little that the interval, plus or minus 0.03%, is narrower than the bias). Longer runs with more units do better: 0.08% on the kernel suite below.
+With the default 5000 the bias is smaller but not gone. With `--sample 5000:50000` on `ooo-medium`, CoreMark came out 4.7% high, viterbi 1.8% and picojpeg 1.4% low and crc32 0.3% high (mean 2.0%), all but crc32 inside the reported interval (its units vary so little that the interval, plus or minus 0.03%, is narrower than the bias). Longer runs with more units do better: 0.03% on the kernel suite below.
 
 simpipe prints a warning when the detailed warm-up is below 2000 instructions.
 :::
@@ -197,11 +201,11 @@ simpipe run examples/riscv/build/kernels --sample 10000:200000
 
 ```output title="report (stderr)"
 sampled simulation: 177 units of 10000 insts (after 5000 detailed warm-up insts) every 200000 insts
-  estimated IPC 1.2900 (CPI 0.7752 ± 0.1210 at 95%, ±15.61%)
-  estimated cycles 27343271 for 35273135 instructions (1759258 measured), host 1.38s
+  estimated IPC 1.2908 (CPI 0.7747 ± 0.1209 at 95%, ±15.61%)
+  estimated cycles 27327579 for 35273135 instructions (1769815 measured), host 1.38s
 ```
 
-On the kernel suite (35 million instructions), sampling estimates an IPC of 1.2900 against 1.2911 for the full detailed run (0.08% low; the test allows 0.2%), in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
+On the kernel suite (35 million instructions), sampling estimates an IPC of 1.2908 against 1.2911 for the full detailed run (0.03% low; the test allows 0.2%), in about a third of the host time; the gain grows with program length. The [Python guide](python.html#statistical-sampling) shows how to read every field.
 
 ## simpipe sweep
 
@@ -399,7 +403,7 @@ simpipe legacy params
 | `--rgr` | Start from the original permutations: an axis replaces the values of the same parameter, other axes are added after them |
 | `--max-insts N` | Stop each thread after `N` instructions |
 | `--csv FILE` | Write the CSV to a file (standard output if omitted or `-`, unless `--json -` takes it) |
-| `--json FILE` | Also write the rows as JSON (`-`: standard output): a list of objects with the CSV's columns |
+| `--json FILE` | Also write the rows as JSON (`-`: standard output): a list of objects with the CSV's columns and `schema_version` |
 | `-j, --jobs N` | Parallel jobs (default: number of CPUs). Results do not depend on it |
 
 ```shell
@@ -423,7 +427,8 @@ The first command prints `simulating 9 points on 9 threads` and `results written
   "IPC": 0.97,
   "TICKS": 202,
   "COMMITTED_INSTS": 196,
-  "MISPREDICTS": 16
+  "MISPREDICTS": 16,
+  "schema_version": 1
 }
 ```
 
@@ -454,7 +459,9 @@ simpipe disasm [--addr ADDR] [-n N] <PROGRAM>
 | Option | Default | Meaning |
 |---|---|---|
 | `--addr ADDR` | entry point | Start address or symbol |
-| `-n, --n N` | 40 | Number of instructions |
+| `-n, --n N` | 40 | Number of instructions (at most 1048576) |
+
+The listing streams as it is decoded and stops at the end of the code section it starts in, with a note on standard error (`note: the code ends at 0x10064, after 25 instructions`), so a large `-n` lists the whole code and nothing past it.
 
 ```shell
 simpipe disasm examples/riscv/dep_chain.s --addr indep -n 4
@@ -494,9 +501,10 @@ simpipe gpu [OPTIONS] --plan <FILE>
 | `-m, --model MODEL` | the preset's (`simt`) | Execution model: `simt`, `its` or `mimd`. `all` runs the kernel under each model and prints a side-by-side comparison table |
 | `--copy-timing` | | Also time the host-device copies: upload every buffer over the host link, launch, download every buffer, on one stream |
 | `--cooperative` | | Launch cooperatively: every WG of the grid is resident at once, so the kernel may synchronize the whole grid with `grid.sync`. A grid larger than the device holds at once is rejected |
-| `--plan FILE` | | Run a launch plan instead of one kernel: buffers, kernels and upload, launch, download, record and wait commands on streams (see [streams and launch plans](gpu-simt.html#streams-timed-copies-and-launch-plans)). The plan's `preset` applies unless `-p` is given. A bundled plan can be named from any folder (`--plan gpu/plans/tp-md.toml`, `--plan overlap.toml`), as kernels can (`simpipe gpu gpu/saxpy.simt`) |
+| `--plan FILE` | | Run a launch plan instead of one kernel: buffers, kernels and upload, launch, download, record and wait commands on streams (see [streams and launch plans](gpu-simt.html#streams-timed-copies-and-launch-plans)). The plan's `preset` applies unless `-p` is given. The plan names its own kernels, grids, WGs and buffers, so `KERNEL`, `--kernel`, `--grid`, `--block`, `--buffer`, `--scalar`, `--listing`, `--profile` and `--energy` cannot be combined with it. A bundled plan can be named from any folder (`--plan gpu/plans/tp-md.toml`, `--plan overlap.toml`), as kernels can (`simpipe gpu gpu/saxpy.simt`) |
 | `--energy` | | Print the launch's energy and power estimate with its breakdown. Not with `--model all` |
 | `--profile [N]` | 20 | Print the kernel profile: operations by precision, bytes per memory level, the roofline, and the N instructions that took the most issue slots (0 = all). Not with `--model all` |
+| `--allow-python` | | Let this launch's GPU architecture run its Python components without installing it first (see [Python mode](#python-mode)) |
 
 :::note Parameter order
 `--buffer` and `--scalar` values bind by kind: the buffers go to the kernel's buffer (pointer) parameters and the scalars to its other parameters, each in the order given, whatever order the kernel declares them in. A SIMT kernel without a `.params` list of kinds takes its buffers first, then its scalars. The [Python API](python.html#gpu-device-kernel-and-buffer) passes arguments in the kernel's own order.
@@ -514,7 +522,7 @@ occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
 L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
-issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
+issue slots: issued 7.6% scoreboard 2.6% memory 61.0% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -546,6 +554,21 @@ simpipe opencl [OPTIONS] <FILE>
 ```shell
 simpipe opencl examples/gpu/opencl/vector_add.cl -o vector_add.simt
 ```
+
+### Setting up the compiler {#opencl-setup}
+
+OpenCL C needs a clang with the SPIR-V backend. `simpipe opencl` also sets one up (the open-source `ziglang` package, in a private environment), shows which one simpipe uses, and removes it:
+
+```text
+simpipe opencl enable  [--python PATH] [--yes] [--upgrade] [--find-links DIR|URL]... [--no-index]
+simpipe opencl enable  --use PATH
+simpipe opencl status  [--json]
+simpipe opencl disable [--remove] [--yes]
+```
+
+`enable` says which Python, folder and size it will use (about 100 MB to download, 400 MB on disk) and asks first (`--yes` skips the question and is required without a terminal). It installs `ziglang` 0.17.1, compiles a test kernel, and exits with 0 on success and 2 on failure, leaving nothing half-installed; Ctrl-C cancels cleanly. `--upgrade` rebuilds the environment (a repair). `enable --use PATH` installs nothing: it records a compiler you already have, a virtual environment folder with `ziglang`, a Python with `ziglang`, or a clang, once it compiles a test kernel. `status` names the compiler in use and where it came from (`SIMPIPE_CLANG`, OpenCL support, or found automatically). `disable` turns it off; `--remove` also deletes the environment.
+
+A `.cl` kernel given to `simpipe gpu` or `simpipe opencl` without a compiler stops with a message that explains why a compiler is needed and gives both ways to get one: `simpipe opencl enable`, or the commands to install `ziglang` yourself and point simpipe at it.
 
 ## simpipe presets
 
@@ -642,7 +665,7 @@ simpipe python disable [--remove] [--yes]
 
 `enable` says which interpreter, folder, source and size it will use and asks first (`--yes` skips the question and is required without a terminal). It exits with 0 on success and 2 on failure, leaving nothing half-installed. `disable` turns the mode off; `--remove` also deletes the environment.
 
-With Python mode on, `run`, `exec` and `gpu` hand architectures with Python components to that environment and print the usual results. Files from elsewhere need `--allow-python` or installing first ([the trust rule](python-mode.html#trust)). `--pipeview`, `--kanata`, `--cores-report`, `checkpoint` and `simpoint` need the live engine and are not available for them.
+With Python mode on, `run` and `gpu` hand architectures with Python components to that environment and print the usual results. Files from elsewhere need `--allow-python` or installing first ([the trust rule](python-mode.html#trust)). `--pipeview`, `--kanata`, `--cores-report`, `--profile` and `--sample` of `run`, and `--plan`, `--model all` and `--copy-timing` of `gpu`, need the live engine and are not available for them. `sweep`, `trace` and `simpoint` simulate in simpipe's own process and do not support Python components at all: run each configuration with `simpipe run` instead, or use the Python API.
 
 ## Shell completions and the manual page
 
@@ -666,4 +689,4 @@ On macOS with Homebrew, zsh also reads completions from `$(brew --prefix)/share/
 
 ## The Python command line
 
-The Python package also installs a second, smaller front end, `simpipe-py` (also `python -m simpipe`), with `run`, `exec` and related subcommands that accept the same `-p`, `-c` and `-s` options. It is convenient where only the Python package is installed; the Rust `simpipe` binary has every feature described on this page.
+The Python package also installs a second, smaller front end, `simpipe-py` (also `python -m simpipe`), with `run`, `exec` and related subcommands that accept the same `-p`, `-c` and `-s` options: `-c` reads the same JSON and TOML files and the same architecture names as `simpipe -c`, `sweep --param` splits values as `simpipe sweep` does, and `run --json -` writes the statistics to standard output. It is convenient where only the Python package is installed; the Rust `simpipe` binary has every feature described on this page.

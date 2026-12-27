@@ -755,6 +755,10 @@ pub fn inspect_checkpoint(name: &str, data: &[u8]) -> Inspection {
     ins
 }
 
+/// The title of the check for an OpenCL C kernel without a compiler (it
+/// offers to set up OpenCL support).
+pub const OPENCL_NEEDED: &str = "This kernel needs OpenCL support";
+
 /// Analyse an OpenCL C or SPIR-V kernel, or a launch plan: translated to
 /// SIMT, then inspected as a SIMT kernel.
 pub fn inspect_gpu_file(path: &Path, name: &str, size: u64) -> Inspection {
@@ -783,11 +787,15 @@ pub fn inspect_gpu_file(path: &Path, name: &str, size: u64) -> Inspection {
         }
         Err(e) => {
             let mut ins = Inspection::new(kind, name, size);
-            let fix =
-                (kind == ImportKind::OpenCl && e.contains("pip install ziglang")).then_some("pip install ziglang");
-            match fix {
-                Some(f) => ins.checks.push(chk_fix(Lv::Err, "No OpenCL C compiler", e, f)),
-                None => ins.checks.push(chk(Lv::Err, "The kernel does not translate", e)),
+            if e.contains(simpipe_core::gpu::opencl::NO_COMPILER) {
+                ins.checks.push(chk(
+                    Lv::Err,
+                    OPENCL_NEEDED,
+                    "OpenCL C is compiled to SPIR-V by clang, and there is none on this computer yet. simpipe can \
+                     set one up for you, or show you how to install it yourself.",
+                ));
+            } else {
+                ins.checks.push(chk(Lv::Err, "The kernel does not translate", e));
             }
             ins
         }
@@ -1148,6 +1156,8 @@ pub struct Wizard {
     forward: bool,
     pub source: Option<ImportSource>,
     pub inspection: Option<Inspection>,
+    /// The inspection's "Set up OpenCL support" was clicked.
+    pub opencl_setup: bool,
     pub paste_mode: bool,
     pub paste: String,
     pub dry: Option<DryRun>,
@@ -1196,6 +1206,7 @@ impl Default for Wizard {
             forward: true,
             source: None,
             inspection: None,
+            opencl_setup: false,
             paste_mode: false,
             paste: String::new(),
             dry: None,
@@ -1977,6 +1988,14 @@ impl Wizard {
                         if let Some(fix) = &c.fix {
                             ui.add_space(2.0);
                             self.code_block(ui, id, fix);
+                        }
+                        if c.title == OPENCL_NEEDED {
+                            ui.add_space(4.0);
+                            if widgets::button(ui, Some(Icon::Upload), "Set up OpenCL support...", Kind::Primary)
+                                .clicked()
+                            {
+                                self.opencl_setup = true;
+                            }
                         }
                     });
                 });
