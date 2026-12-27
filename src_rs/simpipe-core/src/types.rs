@@ -401,6 +401,11 @@ impl fmt::Display for SimError {
                 write!(f, "illegal instruction 0x{raw:x} at pc 0x{pc:x}")
             }
             SimError::Unsupported { pc, what } => write!(f, "unsupported {what} at pc 0x{pc:x}"),
+            SimError::MemoryFault { pc, addr } if crate::syscall::below_stack_limit(*addr) => write!(
+                f,
+                "memory fault: stack overflow: access to 0x{addr:x} at pc 0x{pc:x}, below the {} MiB stack limit (RLIMIT_STACK)",
+                crate::syscall::STACK_SIZE >> 20
+            ),
             SimError::MemoryFault { pc, addr } => {
                 write!(f, "memory fault: access to unmapped address 0x{addr:x} at pc 0x{pc:x}")
             }

@@ -3,12 +3,15 @@
 #
 # One [[program]] table per program. Required: key, title, about, stresses,
 # origin. Optional: tags, size, inputs, modes, args, config, speed, group,
-# launch, kernel. The key is the file's path relative to examples/
+# launch, kernel, plan. The key is the file's path relative to examples/
 # ("bin/<name>" for the prebuilt binaries of every ISA, "demo/<name>" for a
 # built-in demo). Sizes are measured at the default args, never guessed.
 # To add a program: put its file under examples/ and append one table here.
 # GPU launch: { grid, block, buffers = ["f32:4096:iota", ...], scalars = "4096" },
 # buffers are passed first, then the scalars.
+# GPU plan: "gpu/plans/<file>.toml" for a kernel whose inputs are structured
+# data (a graph, a sparse matrix): picking it runs that whole launch plan,
+# with the kernel shown in the Kernel tab.
 
 # ---------------------------------------------------------------------------
 # Built-in demos
@@ -37,10 +40,10 @@ tags = ["Branch prediction"]
 [[program]]
 key = "demo/Pointer chase: memory latency"
 title = "Pointer chase: memory latency"
-about = "Builds a 4 MiB ring of nodes 4160 bytes apart, then follows it. Every load waits for the one before, so DRAM latency dominates."
+about = "Links 2048 nodes, one every 16 KiB (a 32 MiB span, more than any preset's L3), in a scrambled order the prefetchers cannot follow, then walks the ring twice. Every load waits for the one before and misses every cache, so DRAM latency dominates: about 150 to 200 cycles per load."
 stresses = ["memory latency", "cache misses"]
-size = "about 65K instructions (RISC-V)"
-speed = 20000
+size = "about 35K instructions (RISC-V)"
+speed = 100000
 origin = "written for simpipe"
 tags = ["Memory", "Latency"]
 
@@ -344,7 +347,7 @@ modes = "multithreaded"
 inputs = "threads, increments per thread (defaults 4 2000)"
 args = ["4", "2000"]
 config = ["sim.multithreaded=true", "cores=4"]
-size = "about 1.8M instructions with 4 threads (RISC-V)"
+size = "about 1.6M instructions with 4 threads on ooo-medium (RISC-V); 0.7M to 2.0M on the other presets, as waiting threads spin"
 origin = "written for simpipe"
 tags = ["Threads", "Locks"]
 
@@ -396,7 +399,7 @@ modes = "multithreaded"
 inputs = "round trips (default 1000); always two threads"
 args = ["1000"]
 config = ["sim.multithreaded=true", "cores=2"]
-size = "about 140K instructions with 2 threads (RISC-V)"
+size = "about 170K instructions with 2 threads on ooo-medium (RISC-V); 30K to 430K on the other presets, as the waiting thread spins"
 origin = "written for simpipe"
 tags = ["Threads", "Coherence"]
 
@@ -409,7 +412,7 @@ modes = "multithreaded"
 inputs = "threads (default 4)"
 args = ["4"]
 config = ["sim.multithreaded=true", "cores=4"]
-size = "about 420K instructions with 4 threads (RISC-V)"
+size = "about 370K instructions with 4 threads on ooo-medium (RISC-V); 300K to 460K on the other presets, as the locks spin before they wait"
 origin = "written for simpipe"
 tags = ["Threads", "Basics"]
 
@@ -650,7 +653,8 @@ key = "gpu/grid_reduce.simt"
 title = "Grid reduction"
 about = "A whole sum in one launch: each WG reduces its values with a WG collective, a grid-wide barrier waits for all partials, and WG 0 adds them up."
 stresses = ["WG collectives", "grid-wide barrier"]
-inputs = "in (u32 buffer), partial (one u32 per WG), out (one u32), n, warm (0 or 1). Needs a cooperative launch with a grid the device holds at once (simpipe gpu --cooperative)"
+inputs = "in (u32 buffer), partial (one u32 per WG), out (one u32), n, warm (0 or 1). A cooperative launch with a grid the device holds at once (the app launches it so; simpipe gpu --cooperative). The menu sums 1024 ones, so out is 1024"
+launch = { grid = [4, 1, 1], block = [256, 1, 1], buffers = ["u32:1024:ones", "u32:4:zero", "u32:1:zero"], scalars = "1024 0" }
 origin = "written for simpipe"
 tags = ["GPU", "Collectives"]
 
@@ -819,10 +823,11 @@ tags = ["OpenCL", "Divergence"]
 
 [[program]]
 key = "gpu/opencl/suite/bfs.cl"
+plan = "gpu/plans/suite-bfs.toml"
 title = "BFS (OpenCL suite)"
 about = "Breadth-first search on a CSR graph, one level per launch; the host repeats the launch until no vertex changes."
 stresses = ["irregular gathers", "SIMD divergence", "launch overhead"]
-inputs = "row_ptr, col_idx, level, changed (int buffers holding a CSR graph), n, depth. Needs a real graph, so it is run from the suite's host programs (run_suite.py)"
+inputs = "row_ptr, col_idx, level, changed (int buffers holding a CSR graph), n, depth. The graph and one launch per level: gpu/plans/suite-bfs.toml. Needs a SPIR-V capable clang"
 origin = "written for simpipe"
 tags = ["OpenCL", "Graph"]
 
@@ -873,10 +878,11 @@ tags = ["OpenCL", "Scan"]
 
 [[program]]
 key = "gpu/opencl/suite/spmv_csr.cl"
+plan = "gpu/plans/suite-spmv_csr.toml"
 title = "Sparse matrix-vector (OpenCL suite)"
 about = "y = A x with A in CSR form, two ways: one work-item per row, or 8 work-items per row combined by a tree in __local memory."
 stresses = ["uncoalesced access", "SIMD divergence", "local memory"]
-inputs = "row_ptr, col_idx (ints), val, x, y (floats), n_rows. Needs a real CSR matrix, so it is run from the suite's host programs (run_suite.py)"
+inputs = "row_ptr, col_idx (ints), val, x, y (floats), n_rows. The matrix and both kernels: gpu/plans/suite-spmv_csr.toml. Needs a SPIR-V capable clang"
 origin = "written for simpipe"
 tags = ["OpenCL", "Sparse"]
 
@@ -905,10 +911,11 @@ tags = ["OpenCL", "Neural network"]
 
 [[program]]
 key = "gpu/opencl/suite/nw.cl"
+plan = "gpu/plans/suite-nw.toml"
 title = "Needleman-Wunsch (OpenCL suite)"
 about = "Sequence-alignment scores in 16 x 16 tiles: one launch per tile anti-diagonal, with a wavefront inside each tile in __local memory."
 stresses = ["dependency wavefront", "low occupancy"]
-inputs = "seq_a, seq_b (n ints), H ((n + 1)^2 ints with its border set), n, tile_diag, match, mismatch, gap; one launch per anti-diagonal, so it is run from the suite's host programs (run_suite.py)"
+inputs = "seq_a, seq_b (n ints), H ((n + 1)^2 ints with its border set), n, tile_diag, match, mismatch, gap; one launch per anti-diagonal: gpu/plans/suite-nw.toml. Needs a SPIR-V capable clang"
 origin = "written for simpipe"
 tags = ["OpenCL", "Dynamic programming"]
 
@@ -933,6 +940,36 @@ stresses = ["copy/compute overlap", "streams"]
 size = "8 commands, about 12K cycles (edu-small)"
 origin = "written for simpipe"
 tags = ["Plan", "Streams"]
+
+[[program]]
+key = "gpu/plans/suite-bfs.toml"
+title = "BFS: full run (OpenCL suite)"
+about = "Breadth-first search from vertex 0 of a 512-vertex random graph, one launch per level until no vertex changes, as the suite's host program runs it. level ends with every vertex's depth."
+stresses = ["irregular gathers", "SIMD divergence", "launch overhead"]
+size = "12 commands, 8 launches"
+inputs = "Needs a SPIR-V capable clang (pip install ziglang)"
+origin = "written for simpipe"
+tags = ["Plan", "OpenCL", "Graph"]
+
+[[program]]
+key = "gpu/plans/suite-spmv_csr.toml"
+title = "SpMV CSR: full run (OpenCL suite)"
+about = "y = A x for a random 256 x 256 CSR matrix with the scalar kernel (one work-item per row) and the vector kernel (eight per row), so the two mappings can be compared on the same matrix."
+stresses = ["irregular gathers", "load imbalance", "local-memory reduction"]
+size = "8 commands, 2 launches"
+inputs = "Needs a SPIR-V capable clang (pip install ziglang)"
+origin = "written for simpipe"
+tags = ["Plan", "OpenCL", "Sparse"]
+
+[[program]]
+key = "gpu/plans/suite-nw.toml"
+title = "Needleman-Wunsch: full run (OpenCL suite)"
+about = "Global alignment of two random 64-base sequences in 16 x 16 tiles, one launch per anti-diagonal of tiles; H ends with the full scoring matrix."
+stresses = ["wavefront parallelism", "local memory", "launch overhead"]
+size = "11 commands, 7 launches"
+inputs = "Needs a SPIR-V capable clang (pip install ziglang)"
+origin = "written for simpipe"
+tags = ["Plan", "OpenCL", "Dynamic programming"]
 
 # ---------------------------------------------------------------------------
 # Legacy gem5 traces
@@ -1070,6 +1107,7 @@ tags = ["Floating Point", "Irregular"]
 
 [[program]]
 key = "gpu/thirdparty/rodinia/hotspot.simt"
+plan = "gpu/plans/tp-hotspot.toml"
 title = "HotSpot (Rodinia)"
 about = "Simulates how heat spreads across a chip, advancing a grid of temperatures two time steps per launch with a five-point stencil."
 stresses = ["local memory reuse", "barriers in a loop", "2-D work-groups"]
@@ -1078,10 +1116,10 @@ inputs = "power, temperature in, temperature out (64 x 64 floats); steps per lau
 modes = "SIMT, ITS and MIMD"
 origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
 tags = ["OpenCL", "Stencil"]
-launch = { grid = [6, 6, 1], block = [16, 16, 1], buffers = ["f32:4096:rand", "f32:4096:rand", "f32:4096:zero"], scalars = "2 64 64 2 2 2.734375e-05 10.0 10.0 80.0 1.4583333e-07" }
 
 [[program]]
 key = "gpu/thirdparty/rodinia/bfs.simt"
+plan = "gpu/plans/tp-bfs.toml"
 title = "BFS (Rodinia)"
 about = "Breadth-first search on a random graph: each launch pair expands the current frontier by one level and labels the new nodes with their distance."
 stresses = ["SIMD divergence", "irregular memory access", "many short launches"]
@@ -1093,6 +1131,7 @@ tags = ["OpenCL", "Graph"]
 
 [[program]]
 key = "gpu/thirdparty/rodinia/pathfinder.simt"
+plan = "gpu/plans/tp-pathfinder.toml"
 title = "PathFinder (Rodinia)"
 about = "Dynamic programming over a grid of weights: for every column, the cheapest path down from the top row, 16 rows per launch."
 stresses = ["local memory reuse", "barriers in a loop", "shrinking active work-items"]
@@ -1101,10 +1140,10 @@ inputs = "wall weights (64 x 1024 ints), costs in, costs out; rows this launch, 
 modes = "SIMT, ITS and MIMD"
 origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
 tags = ["OpenCL", "Dynamic Programming"]
-launch = { grid = [5, 1, 1], block = [256, 1, 1], buffers = ["i32:65536:rand", "i32:1024:rand", "i32:1024:zero"], scalars = "16 1024 65 0 16" }
 
 [[program]]
 key = "gpu/thirdparty/rodinia/lud.simt"
+plan = "gpu/plans/tp-lud.toml"
 title = "LU decomposition (Rodinia)"
 about = "Blocked LU decomposition of a dense matrix in place; this kernel factors one 16 x 16 diagonal block in local memory."
 stresses = ["local memory reuse", "SIMD divergence", "low occupancy"]
@@ -1114,10 +1153,10 @@ modes = "SIMT, ITS and MIMD"
 origin = "Rodinia 3.1 · Rodinia license (BSD-style)"
 tags = ["OpenCL", "Dense Algebra"]
 kernel = "lud_diagonal"
-launch = { grid = [1, 1, 1], block = [16, 1, 1], buffers = ["f32:4096:rand"], scalars = "64 0" }
 
 [[program]]
 key = "gpu/thirdparty/shoc/reduction.simt"
+plan = "gpu/plans/tp-reduction.toml"
 title = "Reduction (SHOC)"
 about = "Sums 32768 floats: each work-group adds its share, then halves it in local memory with a barrier per step and writes one partial sum."
 stresses = ["local memory", "barriers", "memory bandwidth"]
@@ -1126,10 +1165,10 @@ inputs = "data (32768 floats), partial sums (one per WG); element count"
 modes = "SIMT, ITS and MIMD"
 origin = "SHOC · BSD-3-Clause"
 tags = ["OpenCL", "Reduction"]
-launch = { grid = [64, 1, 1], block = [256, 1, 1], buffers = ["f32:32768:rand", "f32:64:zero"], scalars = "32768" }
 
 [[program]]
 key = "gpu/thirdparty/shoc/scan.simt"
+plan = "gpu/plans/tp-scan.toml"
 title = "Prefix sum (SHOC)"
 about = "Running totals of 65536 floats in three kernels: per-group sums, a scan of those sums, then each group's scan seeded with its offset."
 stresses = ["local memory", "barriers", "vector loads"]
@@ -1139,10 +1178,10 @@ modes = "SIMT, ITS and MIMD"
 origin = "SHOC · BSD-3-Clause"
 tags = ["OpenCL", "Scan"]
 kernel = "reduce"
-launch = { grid = [64, 1, 1], block = [256, 1, 1], buffers = ["f32:65536:rand", "f32:64:zero"], scalars = "65536" }
 
 [[program]]
 key = "gpu/thirdparty/shoc/md.simt"
+plan = "gpu/plans/tp-md.toml"
 title = "Molecular dynamics (SHOC)"
 about = "Lennard-Jones forces on 512 atoms: each work-item reads its atom's 16 nearest neighbours and adds the force of those inside the cutoff."
 stresses = ["irregular memory access", "SIMD divergence", "floating point"]
@@ -1154,6 +1193,7 @@ tags = ["OpenCL", "Gather"]
 
 [[program]]
 key = "gpu/thirdparty/parboil/spmv.simt"
+plan = "gpu/plans/tp-spmv.toml"
 title = "Sparse matrix-vector (Parboil)"
 about = "Multiplies a 512 x 512 sparse matrix stored as jagged diagonals by a vector, one work-item per row."
 stresses = ["irregular memory access", "uneven work per work-item"]
@@ -1165,6 +1205,7 @@ tags = ["OpenCL", "Sparse"]
 
 [[program]]
 key = "gpu/thirdparty/parboil/tpacf.simt"
+plan = "gpu/plans/tp-tpacf.toml"
 title = "Angular correlation (Parboil)"
 about = "Counts pairs of points by the angle between them: every work-group compares two point sets, finds each pair's bin by binary search and counts it with atomics in local memory."
 stresses = ["atomics in local memory", "SIMD divergence", "compute"]
@@ -1176,6 +1217,7 @@ tags = ["OpenCL", "Atomics"]
 
 [[program]]
 key = "gpu/thirdparty/parboil/mri_q.simt"
+plan = "gpu/plans/tp-mri_q.toml"
 title = "MRI-Q (Parboil)"
 about = "A step of MRI image reconstruction: for each of 2048 voxels, a weighted sum of sines and cosines over 256 k-space samples, four voxels per work-item."
 stresses = ["compute bound", "special-function unit"]
@@ -1185,10 +1227,10 @@ modes = "SIMT, ITS and MIMD"
 origin = "Parboil 2.5 · NCSA Open Source License"
 tags = ["OpenCL", "FP32"]
 kernel = "ComputeQ_GPU"
-launch = { grid = [8, 1, 1], block = [64, 1, 1], buffers = ["f32:2048:rand", "f32:2048:rand", "f32:2048:rand", "f32:2048:zero", "f32:2048:zero", "f32:1024:rand"], scalars = "256 0" }
 
 [[program]]
 key = "gpu/thirdparty/khronos/convolution.simt"
+plan = "gpu/plans/tp-convolution.toml"
 title = "3 x 3 convolution (Khronos)"
 about = "Filters a 128 x 96 image held in a buffer with a 3 x 3 mask, one work-item per output pixel."
 stresses = ["memory coalescing", "neighbourhood reuse in the cache", "2-D work-groups"]
@@ -1197,7 +1239,6 @@ inputs = "image (130 x 98 floats, with a one-pixel border), output (128 x 96), m
 modes = "SIMT, ITS and MIMD"
 origin = "Khronos OpenCL SDK · Apache-2.0"
 tags = ["OpenCL", "Image"]
-launch = { grid = [8, 6, 1], block = [16, 16, 1], buffers = ["f32:12740:rand", "f32:12288:zero", "f32:9:ones"], scalars = "128 96" }
 
 # Plans of the third-party GPU benchmarks: each runs the whole benchmark
 # with its exact inputs and every launch.

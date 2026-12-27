@@ -645,9 +645,12 @@ pub fn cpu_report(cfg: &SimConfig, st: &SimStats) -> EnergyReport {
         s.events(&n("fetch"), a.fetched as f64, "fetch_pj");
         s.events(&n("decode"), a.fetched as f64, "decode_pj");
         if ooo {
+            // Rename works per slot (a macro-fused pair takes one); the ROB
+            // and the issue queue per entry (a fused branch keeps its own).
+            let dispatched = a.renamed + a.fused;
             s.events(&n("rename"), a.renamed as f64, "rename_pj");
-            s.events(&n("rob"), (a.renamed + c.uops) as f64, "rob_pj");
-            s.events(&n("iq"), (a.renamed + a.issued) as f64, "iq_pj");
+            s.events(&n("rob"), (dispatched + c.uops) as f64, "rob_pj");
+            s.events(&n("iq"), (dispatched + a.issued) as f64, "iq_pj");
         } else {
             s.events(&n("iq"), a.issued as f64, "iq_pj");
         }

@@ -345,7 +345,8 @@ fn delegate_inner(
     cancel: &AtomicBool,
     exit_grace: Duration,
 ) -> SimResult<DelegateResult> {
-    let mut cmd = util::command(python);
+    // Ctrl-C reaches the caller only, which sends the cancel below.
+    let mut cmd = util::command_without_ctrl_c(python);
     cmd.args(["-I", "-m", "simpipe", "delegate"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     for v in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"] {
         if std::env::var_os(v).is_none() {

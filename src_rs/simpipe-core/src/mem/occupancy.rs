@@ -96,8 +96,18 @@ impl Occupancy {
             l >>= 1;
             h >>= 1;
         }
-        self.rebuild(l0);
-        self.rebuild(h0);
+        // Recompute the ancestors of both ends once, up to the root.
+        let (mut x, mut y) = (l0 >> 1, h0 >> 1);
+        while x != y {
+            self.pull(x);
+            self.pull(y);
+            x >>= 1;
+            y >>= 1;
+        }
+        while x >= 1 {
+            self.pull(x);
+            x >>= 1;
+        }
     }
 
     /// The most entries live at a cycle of `[a, r)` (0 beyond the window).
@@ -106,6 +116,30 @@ impl Occupancy {
             Some((l, h)) => self.max_rec(1, 0, self.w, l, h, 0),
             None => 0,
         }
+    }
+
+    /// The most entries live at a cycle of `[a, end)` (0 beyond the window),
+    /// by one descent towards `a`.
+    pub fn suffix_max(&self, a: Cycle) -> i32 {
+        let l = (a.max(self.base) - self.base) as usize;
+        if l >= self.w {
+            return 0;
+        }
+        let (mut i, mut lo, mut hi, mut acc, mut res) = (1usize, 0usize, self.w, 0i32, i32::MIN);
+        while hi - lo > 1 && l > lo {
+            acc += self.t[i].d;
+            let mid = (lo + hi) / 2;
+            if l < mid {
+                // The right half is all in the range.
+                res = res.max(self.t[2 * i + 1].mx + acc);
+                i *= 2;
+                hi = mid;
+            } else {
+                i = 2 * i + 1;
+                lo = mid;
+            }
+        }
+        res.max(self.t[i].mx + acc)
     }
 
     /// The most entries live at any cycle.
@@ -147,15 +181,6 @@ impl Occupancy {
         let n = &mut self.t[i];
         n.mx = l.mx.max(r.mx) + n.d;
         n.mn = l.mn.min(r.mn) + n.d;
-    }
-
-    /// Recompute the ancestors of leaf node `i`.
-    #[inline]
-    fn rebuild(&mut self, mut i: usize) {
-        while i > 1 {
-            i >>= 1;
-            self.pull(i);
-        }
     }
 
     /// `acc`: the adds of the ancestors of node `i`.
@@ -251,6 +276,9 @@ mod tests {
                 }
                 assert_eq!(o.peak(), naive.0.iter().copied().max().unwrap());
                 assert!(o.peak() <= n);
+                let a = rnd(w as u64 + 8) as usize;
+                let want = naive.0.get(a..).and_then(|s| s.iter().copied().max()).unwrap_or(0);
+                assert_eq!(o.suffix_max(base + a as Cycle), want, "w {w} step {step}: suffix max from {a}");
             }
             // A rebuild from the held entries gives the same answers.
             let mut b =

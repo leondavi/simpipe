@@ -83,25 +83,36 @@ skip:
     },
     Demo {
         name: "Pointer chase: memory latency",
-        about: "Builds a 4 MiB linked ring with a large stride, then chases it: dominated by DRAM latency.",
+        about: "Links 2048 nodes spread over 32 MiB in a scrambled order, then chases them: every load waits for DRAM.",
         kind: DemoKind::RiscvAsm,
         tags: &["Memory", "Latency"],
-        source: r#"# Build a ring of 64 KiB nodes spaced 4160 bytes apart, then chase it.
+        source: r#"# Build a ring of 2048 nodes, one every 16 KiB: a 32 MiB span, larger
+# than the L3 of every preset. The nodes share their offset in the page,
+# so they compete for a few sets of each cache and do not fit in any
+# level. The ring is linked in a scrambled order (an LCG that visits
+# every index once), so the stride prefetchers find no pattern. Then
+# chase it for two laps: each load needs the address the previous one
+# returned, so the misses cannot overlap.
 .text
 _start:
-    li s0, 0x40000000      # base of a large region
-    li s1, 1000            # nodes
-    li s2, 4160            # stride (defeats spatial locality)
-    mv t0, s0
-    li t1, 0
+    li s0, 0x40000000      # base of the ring
+    li s1, 2047            # index mask (2048 nodes)
+    li s2, 1029            # next = (1029 * i + 1) mod 2048: a full cycle
+    li t0, 0               # i = 0
+    li t3, 2048
 build:
-    add t2, t0, s2
-    sd t2, 0(t0)
-    mv t0, t2
+    mul t1, t0, s2
     addi t1, t1, 1
-    blt t1, s1, build
-    sd s0, 0(t0)           # close the ring
-    li t6, 20000
+    and t1, t1, s1         # next index
+    slli t2, t0, 14
+    add t2, t2, s0         # node i
+    slli t4, t1, 14
+    add t4, t4, s0         # node next
+    sd t4, 0(t2)
+    mv t0, t1
+    addi t3, t3, -1
+    bnez t3, build         # back at i = 0: the ring is closed
+    li t6, 4096            # two laps
     mv a0, s0
 chase:
     ld a0, 0(a0)
@@ -143,15 +154,15 @@ loop:
         tags: &["GPU", "SIMT"],
         source: r#"// c[i] = a[i] + b[i]; params: a, b, c, n
 .kernel vector_add
-    ld.param r0, [0]        // a
-    ld.param r1, [1]        // b
-    ld.param r2, [2]        // c
-    ld.param r3, [3]        // n
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6  // global thread index
-    setp.ge.u32 p0, r7, r3
+    ld.arg r0, [0]          // a
+    ld.arg r1, [1]          // b
+    ld.arg r2, [2]          // c
+    ld.arg r3, [3]          // n
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6     // global thread index
+    cmp.ge.u32 p0, r7, r3
     @p0 exit
     shl r8, r7, 2
     add r9, r0, r8

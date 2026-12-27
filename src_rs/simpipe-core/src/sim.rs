@@ -450,6 +450,8 @@ impl Simulation {
         let mut symbols = BTreeMap::new();
         let mut l1d_nodes = Vec::new();
         let mut cache_core = vec![None; mem.caches.len()];
+        // Every thread exited during the fast-forward (see `warn_untimed_exit`).
+        let mut exited_in_ff = true;
         let mut prog_idx = 0;
         let clock = SimClock::new();
         let process = match cfg.sim.multithreaded {
@@ -522,6 +524,7 @@ impl Simulation {
                 }
                 if cfg.sim.fast_forward_insts > 0 {
                     run_functional(fe.as_mut(), cfg.sim.fast_forward_insts)?;
+                    exited_in_ff &= fe.exit_code().is_some();
                 }
                 if cfg.sim.roi_only {
                     // Fast-forward to the first ROI-begin marker.
@@ -616,6 +619,7 @@ impl Simulation {
         if sim.cfg.sim.warmup_insts > 0 {
             sim.warmup(sim.cfg.sim.warmup_insts)?;
         }
+        sim.warn_untimed_exit(exited_in_ff);
         // The units' statistics count the timed part of the run.
         for p in &sim.custom {
             p.lock().reset_stats();
@@ -649,6 +653,8 @@ impl Simulation {
             )));
         }
         sim.meta.programs = vec![program];
+        // Warnings about the placeholder program do not apply to the traces.
+        sim.meta.warnings.clear();
         let mut k = 0;
         for core in sim.cores.iter_mut() {
             for th in core.threads() {
@@ -677,6 +683,36 @@ impl Simulation {
                 }
             }
         }
+    }
+
+    /// When the fast-forward or the warm-up (after a checkpoint restore too)
+    /// ran the program to its exit, nothing is left to time: the results
+    /// would show no instructions. Say so in the run's warnings
+    /// (`meta.warnings`, printed by the CLI and raised by the Python API).
+    fn warn_untimed_exit(&mut self, exited_in_ff: bool) {
+        let (ff, wu) = (self.cfg.sim.fast_forward_insts, self.cfg.sim.warmup_insts);
+        if ff == 0 && wu == 0 {
+            return;
+        }
+        let (mut all_exited, mut insts) = (true, 0);
+        for core in self.cores.iter_mut() {
+            for th in core.threads() {
+                all_exited &= th.fe.exit_code().is_some();
+                insts = insts.max(th.fe.instret());
+            }
+        }
+        if !all_exited {
+            return;
+        }
+        let (phase, key, flag, n) = if ff > 0 && exited_in_ff {
+            ("fast-forward", "sim.fast_forward_insts", "--fast-forward", ff)
+        } else {
+            ("warm-up", "sim.warmup_insts", "--warmup", wu)
+        };
+        self.meta.warnings.push(format!(
+            "the program exited during the {phase} after {insts} instructions ({key} = {n}), so nothing was \
+             timed: lower {flag} below the program's length"
+        ));
     }
 
     /// Functional warm-up of caches and branch predictors.
@@ -729,6 +765,13 @@ impl Simulation {
     /// of stepping through them, and a long sleep costs no host time.
     pub fn run_step(&mut self) -> SimResult<bool> {
         self.step_inner(RUN_STEP, true)
+    }
+
+    /// [`Simulation::run_step`] with steps of `max_cycles` cycles instead
+    /// of [`RUN_STEP`] (see [`crate::pace::Pacer`]): running to the end in
+    /// steps of any sizes gives the results of [`Simulation::run`].
+    pub fn run_step_for(&mut self, max_cycles: u64) -> SimResult<bool> {
+        self.step_inner(max_cycles, true)
     }
 
     fn step_inner(&mut self, max_cycles: u64, past_limit: bool) -> SimResult<bool> {
@@ -1080,19 +1123,32 @@ impl Simulation {
         let detail = unit + wu;
         let interval = sc.interval_insts.max(detail);
         let t0 = Instant::now();
+        // `sim.max_insts` bounds each thread's instructions, detailed and
+        // warmed alike, from where its stream stands now.
+        let max = self.cfg.sim.max_insts;
+        let caps: Vec<Vec<u64>> = self
+            .cores
+            .iter_mut()
+            .map(|c| c.threads().map(|t| if max > 0 { t.pulled().saturating_add(max) } else { u64::MAX }).collect())
+            .collect();
         let mut windows: Vec<(u64, u64)> = Vec::new();
         loop {
-            // Threads still running: sampling continues until all have ended.
-            let nthreads =
-                self.cores.iter_mut().map(|c| c.threads().filter(|t| !t.program_ended()).count()).sum::<usize>() as u64;
+            // Threads still running: sampling continues until all have ended
+            // or reached `max_insts`.
+            let nthreads = self
+                .cores
+                .iter_mut()
+                .zip(&caps)
+                .map(|(c, cap)| c.threads().zip(cap).filter(|(t, &m)| !t.program_ended() && t.pulled() < m).count())
+                .sum::<usize>() as u64;
             if nthreads == 0 {
                 break;
             }
             // ---- detailed window
-            for c in self.cores.iter_mut() {
-                for th in c.threads() {
+            for (c, cap) in self.cores.iter_mut().zip(&caps) {
+                for (th, &m) in c.threads().zip(cap) {
                     let p = th.pulled();
-                    th.set_limit(p + detail);
+                    th.set_limit((p + detail).min(m));
                 }
                 c.resume();
             }
@@ -1119,7 +1175,7 @@ impl Simulation {
                     windows.push((insts, cycles));
                 }
             }
-            let ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
+            let ended = self.sampling_ended(&caps);
             if ended || self.stop_reason.is_some() {
                 break;
             }
@@ -1131,16 +1187,17 @@ impl Simulation {
             self.mem.settle_mshr_stats();
             let cache_stats: Vec<_> = self.mem.caches.iter().map(|c| c.stats.clone()).collect();
             let dram_stats = self.mem.dram.stats.clone();
-            for core in self.cores.iter_mut() {
+            for (core, cap) in self.cores.iter_mut().zip(&caps) {
                 let (bp, threads, ports): (&mut BranchUnit, Vec<&mut ThreadCtx>, CoreMemPorts) = match core {
                     Core::Ooo(c) => c.warm_parts(),
                     Core::InOrder(c) => c.warm_parts(),
                 };
                 let bp_stats = bp.stats.clone();
-                for (i, th) in threads.into_iter().enumerate() {
+                for ((i, th), &m) in threads.into_iter().enumerate().zip(cap) {
                     let p = th.pulled();
-                    th.set_limit(p + warm);
-                    warm_thread(th, i, bp, ports, &mut self.mem, warm, &mut clock)?;
+                    let n = warm.min(m.saturating_sub(p));
+                    th.set_limit(p + n);
+                    warm_thread(th, i, bp, ports, &mut self.mem, n, &mut clock)?;
                 }
                 bp.stats = bp_stats;
             }
@@ -1150,22 +1207,25 @@ impl Simulation {
                 c.set_stats(st);
             }
             self.mem.dram.stats = dram_stats;
-            let ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
-            if ended {
+            if self.sampling_ended(&caps) {
                 break;
             }
         }
         if self.stop_reason.is_none() {
-            self.stop_reason = Some("program exited".into());
+            let all_ended = self.cores.iter_mut().all(|c| c.threads().all(|t| t.program_ended()));
+            self.stop_reason = Some(if all_ended { "program exited" } else { "max_insts reached" }.into());
         }
         let total_insts: u64 = self.cores.iter_mut().map(|c| c.threads().map(|t| t.pulled()).sum::<u64>()).sum();
         let n = windows.len() as f64;
         let cpis: Vec<f64> = windows.iter().map(|&(i, c)| c as f64 / i as f64).collect();
-        let mean = if n > 0.0 { cpis.iter().sum::<f64>() / n } else { 0.0 };
-        let var = if n > 1.0 { cpis.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0) } else { 0.0 };
-        let sd = var.sqrt();
-        let ci = if n > 0.0 { 1.96 * sd / n.sqrt() } else { 0.0 };
+        // No estimate (and no confidence interval) from fewer than
+        // `MIN_SAMPLE_UNITS` units: a mean of one unit has no variance.
+        let enough = windows.len() as u64 >= crate::stats::MIN_SAMPLE_UNITS;
+        let mean = cpis.iter().sum::<f64>() / n;
+        let sd = (cpis.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
+        let ci = 1.96 * sd / n.sqrt();
         let detailed = self.stats();
+        let some = |v: f64| enough.then_some(v);
         // CPI is per thread-instruction; total throughput scales with threads.
         let ipc = if mean > 0.0 { 1.0 / mean } else { 0.0 };
         Ok(crate::stats::SampledStats {
@@ -1176,16 +1236,25 @@ impl Simulation {
             total_insts,
             measured_insts: windows.iter().map(|w| w.0).sum(),
             measured_cycles: windows.iter().map(|w| w.1).sum(),
-            cpi_mean: mean,
-            cpi_stddev: sd,
-            cpi_ci95: ci,
-            rel_error_95: if mean > 0.0 { ci / mean } else { 0.0 },
-            ipc_estimate: ipc,
-            cycles_estimate: mean * total_insts as f64,
+            cpi_mean: some(mean),
+            cpi_stddev: some(sd),
+            cpi_ci95: some(ci),
+            rel_error_95: some(if mean > 0.0 { ci / mean } else { 0.0 }),
+            ipc_estimate: some(ipc),
+            cycles_estimate: some(mean * total_insts as f64),
             unit_samples: windows,
             host_seconds: t0.elapsed().as_secs_f64(),
             detailed,
         })
+    }
+
+    /// Every thread of a sampled run has ended or pulled its `max_insts`
+    /// (`caps`, per core and thread).
+    fn sampling_ended(&mut self, caps: &[Vec<u64>]) -> bool {
+        self.cores
+            .iter_mut()
+            .zip(caps)
+            .all(|(c, cap)| c.threads().zip(cap).all(|(t, &m)| t.program_ended() || t.pulled() >= m))
     }
 
     /// Run to completion (or until a stop condition) and return statistics.
@@ -1334,6 +1403,14 @@ impl Simulation {
             let cut = bytes.len().saturating_sub(max);
             (skip + cut as u64, bytes[cut..].to_vec())
         })
+    }
+
+    /// The streams and threads of the output at positions `from..to` (as in
+    /// [`Simulation::output_since`]): where standard error or another guest
+    /// thread's output starts. Empty while it is all standard output of the
+    /// main thread.
+    pub fn output_segs_between(&mut self, from: u64, to: u64) -> Vec<crate::syscall::capture::OutputSeg> {
+        self.with_capture(|c, _| c.map_or_else(Vec::new, |c| c.segs_between(from, to)))
     }
 
     /// Run `f` on the output's capture (when it can be truncated) and its kept bytes.
@@ -1697,7 +1774,7 @@ fn warm_thread(
             *clock += 200;
             let addr = m.addr.wrapping_add(th.addr_space);
             if u.is_store() {
-                ports.store(mem, addr, u.pc, *clock);
+                ports.store(mem, addr, m.size as u32, u.pc, *clock);
             } else {
                 ports.load(mem, addr, u.pc, *clock);
             }

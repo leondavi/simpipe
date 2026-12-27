@@ -45,10 +45,35 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev dpkg-dev
-      - run: packaging/linux/build-deb.sh
-      - run: packaging/linux/build-tarball.sh
+      # Profile-guided optimization (scripts/pgo.sh): an instrumented CLI
+      # runs the fixed training set of scripts/pgo-train.sh, and the release
+      # build applies the merged profile (3 to 11% fewer host instructions,
+      # identical results). If any part fails, the packages are built
+      # without it and the run shows a warning: a release never depends on
+      # PGO.
+      - name: PGO profile
+        id: pgo
+        continue-on-error: true
+        run: |
+          scripts/pgo.sh profile
+          echo "RUSTFLAGS=$(scripts/pgo.sh flags)" >> "$GITHUB_ENV"
+      - name: PGO unavailable
+        if: steps.pgo.outcome == 'failure'
+        run: echo "::warning::the PGO profile could not be made; the packages are built without it"
+      - name: Build the packages
+        run: |
+          if ! packaging/linux/build-deb.sh; then
+            [ -n "${RUSTFLAGS:-}" ] || exit 1
+            echo "::warning::the PGO build failed; building without the profile"
+            export RUSTFLAGS=""
+            echo "RUSTFLAGS=" >> "$GITHUB_ENV"
+            packaging/linux/build-deb.sh
+          fi
+          packaging/linux/build-tarball.sh
       - name: Smoke test the package
         run: |
           sudo apt-get install -y ./dist/simpipe_*.deb
@@ -85,8 +110,33 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
-      - run: packaging/macos/build.sh
+      # Profile-guided optimization (scripts/pgo.sh): an instrumented CLI
+      # runs the fixed training set of scripts/pgo-train.sh, and the release
+      # build applies the merged profile (3 to 11% fewer host instructions,
+      # identical results). If any part fails, the packages are built
+      # without it and the run shows a warning: a release never depends on
+      # PGO.
+      # The runner is Apple silicon: the profile is made and applied for the
+      # arm64 slice of the universal binaries.
+      - name: PGO profile
+        id: pgo
+        continue-on-error: true
+        run: |
+          scripts/pgo.sh profile --target aarch64-apple-darwin
+          echo "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=$(scripts/pgo.sh flags)" >> "$GITHUB_ENV"
+      - name: PGO unavailable
+        if: steps.pgo.outcome == 'failure'
+        run: echo "::warning::the PGO profile could not be made; the packages are built without it"
+      - name: Build the packages
+        run: |
+          if ! packaging/macos/build.sh; then
+            [ -n "${CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS:-}" ] || exit 1
+            echo "::warning::the PGO build failed; building without the profile"
+            export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS=""
+            packaging/macos/build.sh
+          fi
       - name: Smoke test the tarball
         run: |
           mkdir -p "$RUNNER_TEMP/prefix"
@@ -113,9 +163,39 @@ jobs:
         with:
           ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools
       - uses: Swatinem/rust-cache@v2
+      # Profile-guided optimization (scripts/pgo.sh): an instrumented CLI
+      # runs the fixed training set of scripts/pgo-train.sh, and the release
+      # build applies the merged profile (3 to 11% fewer host instructions,
+      # identical results). If any part fails, the packages are built
+      # without it and the run shows a warning: a release never depends on
+      # PGO.
+      - name: PGO profile
+        id: pgo
+        continue-on-error: true
+        shell: bash
+        run: |
+          scripts/pgo.sh profile
+          echo "RUSTFLAGS=$(scripts/pgo.sh flags)" >> "$GITHUB_ENV"
+      - name: PGO unavailable
+        if: steps.pgo.outcome == 'failure'
+        shell: bash
+        run: echo "::warning::the PGO profile could not be made; the packages are built without it"
       # Builds the zip and runs the CLI from it once.
-      - run: pwsh -NoProfile -File packaging/windows/build-zip.ps1
+      - name: Build the zip
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File packaging/windows/build-zip.ps1
+          if ($LASTEXITCODE -ne 0) {
+            if (-not $env:RUSTFLAGS) { exit 1 }
+            Write-Output "::warning::the PGO build failed; building without the profile"
+            $env:RUSTFLAGS = ""
+            "RUSTFLAGS=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            pwsh -NoProfile -File packaging/windows/build-zip.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       # The setup program, from the same folder, with Inno Setup (preinstalled
       # on the runner; build-setup.ps1 installs it when it is missing).
       - name: Build the setup program

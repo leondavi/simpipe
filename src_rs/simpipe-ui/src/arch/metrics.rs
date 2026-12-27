@@ -431,6 +431,7 @@ impl CpuCtr {
                     fetched: sub(a.fetched, b.fetched),
                     fetch_hist: subv(&a.fetch_hist, &b.fetch_hist),
                     renamed: sub(a.renamed, b.renamed),
+                    fused: sub(a.fused, b.fused),
                     rename_hist: subv(&a.rename_hist, &b.rename_hist),
                     issued: sub(a.issued, b.issued),
                     squashed_issued: sub(a.squashed_issued, b.squashed_issued),
@@ -1823,7 +1824,7 @@ pub(crate) mod tests {
             ..Default::default()
         }];
         let k = Gpu::assemble(
-            ".kernel k\nld.param r0, [0]\nmov r1, %tid.x\nxop.dot r2, r1, r1\nxop.dot r2, r2, r1\n\
+            ".kernel k\nld.arg r0, [0]\nmov r1, %lid.x\nxop.dot r2, r1, r1\nxop.dot r2, r2, r1\n\
              shl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2",
         )
         .unwrap();

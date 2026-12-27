@@ -87,6 +87,35 @@ fn strict_memory_follows_mmap_munmap_and_brk() {
     assert!(e.contains("unmapped address 0x200000001000"), "only the load after munmap faults: {e}");
 }
 
+/// Stores just inside the 8 MiB stack limit (`getrlimit(RLIMIT_STACK)`),
+/// then 9 MiB below the stack pointer, past it.
+const DEEP_STACK: &str = "
+.text
+_start:
+  li t0, 0x7ff000
+  sub t1, sp, t0
+  sd zero, 0(t1)
+  li t0, 0x900000
+  sub t1, sp, t0
+  sd zero, 0(t1)
+  li a0, 0
+  li a7, 93
+  ecall
+";
+
+#[test]
+fn strict_memory_holds_the_stack_to_its_reported_limit() {
+    let prog = Program::RiscvAsm(DEEP_STACK.into());
+    // Without strict memory the stack grows past the limit.
+    assert_eq!(run(&prog, &[]).unwrap().0.exit_code, Some(0));
+    let e = run(&prog, &[("sim.strict_memory", "true")]).unwrap_err().to_string();
+    assert!(e.contains("stack overflow") && e.contains("8 MiB stack limit (RLIMIT_STACK)"), "{e}");
+    assert!(
+        e.contains("at pc 0x10014") && e.contains("after 5 instructions"),
+        "only the store past the limit faults: {e}"
+    );
+}
+
 /// Grows the heap by 1 MiB at a time with brk and writes every new page,
 /// forever.
 const RUNAWAY: &str = "

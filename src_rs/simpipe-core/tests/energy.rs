@@ -150,7 +150,7 @@ fn energy_settings_are_validated() {
 #[test]
 fn gpu_launch_energy() {
     let k = Gpu::assemble(
-        ".kernel spin\n    mov r1, 0\nLOOP:\n    add r1, r1, 1\n    mad.lo.u32 r2, r1, r1, r1\n    setp.lt.u32 p0, r1, 200\n    @p0 bra LOOP\n    exit\n",
+        ".kernel spin\n    mov r1, 0\nLOOP:\n    add r1, r1, 1\n    mad.u32 r2, r1, r1, r1\n    cmp.lt.u32 p0, r1, 200\n    @p0 bra LOOP\n    exit\n",
     )
     .unwrap();
     let run = |grid: u32| {

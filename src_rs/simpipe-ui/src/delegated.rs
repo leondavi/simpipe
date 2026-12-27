@@ -16,6 +16,7 @@ use simpipe_core::sim::Program;
 use simpipe_core::stats::{CoreStats, SimStats};
 use simpipe_core::SimError;
 
+use crate::console::{OutKind, OutSeg};
 use crate::worker::{Event, Mailbox, Snapshot, Source};
 
 /// The Python units `(name, impl, path)` of a configuration (see
@@ -94,15 +95,23 @@ impl Drop for Delegated {
 
 /// A snapshot of a delegated run: statistics, progress and new output; the
 /// live-engine fields (pipeline, registers, code, cores) stay empty.
-fn snapshot(gen: u64, stats: &SimStats, all: &CoreStats, p: &Progress, output_new: String, running: bool) -> Snapshot {
+fn snapshot(
+    gen: u64,
+    stats: &SimStats,
+    all: &CoreStats,
+    p: &Progress,
+    out: (String, Vec<OutSeg>),
+    running: bool,
+) -> Snapshot {
     Snapshot {
         gen,
         stats: stats.clone(),
         all_cores: all.clone(),
         pipeview: Vec::new(),
-        output_new,
+        output_new: out.0,
         output_reset: p.reset,
         output_skipped: 0,
+        output_segs: out.1,
         ctx: (0, 0),
         regs: Vec::new(),
         pc: 0,
@@ -116,6 +125,38 @@ fn snapshot(gen: u64, stats: &SimStats, all: &CoreStats, p: &Progress, output_ne
         cores: Arc::new(Default::default()),
         pipe_core: 0,
         cores_disasm: Default::default(),
+    }
+}
+
+/// Output gathered between snapshots: the program's standard output and
+/// the Python components' own output (their prints and warnings), told apart.
+#[derive(Default)]
+struct OutAcc {
+    text: String,
+    segs: Vec<OutSeg>,
+    kind: OutKind,
+}
+
+impl OutAcc {
+    fn push(&mut self, s: &str, kind: OutKind) {
+        if s.is_empty() {
+            return;
+        }
+        let cur = if self.text.is_empty() { OutKind::Out } else { self.kind };
+        if kind != cur {
+            self.segs.push(OutSeg { at: self.text.len(), kind, tid: 0 });
+        }
+        self.kind = kind;
+        self.text.push_str(s);
+    }
+
+    fn take(&mut self) -> (String, Vec<OutSeg>) {
+        self.kind = OutKind::Out;
+        (std::mem::take(&mut self.text), std::mem::take(&mut self.segs))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
     }
 }
 
@@ -145,7 +186,7 @@ pub fn start(
             let mut stats = SimStats::default();
             let mut all = CoreStats::default();
             let mut p = Progress { reset: true, ..Default::default() };
-            let mut out = String::new();
+            let mut out = OutAcc::default();
             let put = |s: Snapshot| {
                 if silent.load(Ordering::Relaxed) {
                     return;
@@ -155,7 +196,7 @@ pub fn start(
                 }
                 repaint();
             };
-            put(snapshot(gen, &stats, &all, &p, String::new(), true));
+            put(snapshot(gen, &stats, &all, &p, Default::default(), true));
             p.reset = false;
             // A panic ends the run with an error (and the final snapshot
             // below), never with the app waiting for it.
@@ -171,10 +212,11 @@ pub fn start(
                         DelegateEvent::Progress { cycle, insts } => {
                             p.cycle = cycle;
                             p.insts = insts;
-                            put(snapshot(gen, &stats, &all, &p, std::mem::take(&mut out), true));
+                            put(snapshot(gen, &stats, &all, &p, out.take(), true));
                         }
                         DelegateEvent::Stdout { b64 } => {
-                            out.push_str(&String::from_utf8_lossy(&util::b64_decode(&b64).unwrap_or_default()));
+                            let bytes = util::b64_decode(&b64).unwrap_or_default();
+                            out.push(&String::from_utf8_lossy(&bytes), OutKind::Out);
                         }
                         DelegateEvent::Stats { stats: v } => {
                             if let Ok(s) = serde_json::from_value::<SimStats>(v) {
@@ -186,12 +228,14 @@ pub fn start(
                             let _ = tx.send(Event::Warn(format!("{category}: {message}")));
                         }
                         DelegateEvent::Error { traceback, .. } if !traceback.is_empty() => {
-                            for line in traceback.lines() {
-                                let _ = tx.send(Event::Log(format!("python: {line}")));
-                            }
+                            // One event; its lines are the details.
+                            let _ =
+                                tx.send(Event::Log(format!("python: component traceback\n{}", traceback.trim_end())));
                         }
                         DelegateEvent::Log { line } => {
-                            let _ = tx.send(Event::Log(format!("python: {line}")));
+                            // What the components print goes to the Console.
+                            out.push(&line, OutKind::Component);
+                            out.push("\n", OutKind::Component);
                         }
                         _ => {}
                     },
@@ -202,7 +246,7 @@ pub fn start(
             match r {
                 Ok(res) => {
                     if !res.stdout.is_empty() && out.is_empty() && p.insts == 0 {
-                        out = String::from_utf8_lossy(&res.stdout).into_owned();
+                        out.push(&String::from_utf8_lossy(&res.stdout), OutKind::Out);
                     }
                     if res.cancelled {
                         let _ = tx.send(Event::Log("the run in the Python environment was stopped".into()));
@@ -215,7 +259,7 @@ pub fn start(
             }
             p.cycle = p.cycle.max(stats.cycles);
             p.insts = p.insts.max(stats.insts);
-            put(snapshot(gen, &stats, &all, &p, out, false));
+            put(snapshot(gen, &stats, &all, &p, out.take(), false));
             done.store(true, Ordering::Relaxed);
             repaint();
         })
@@ -226,6 +270,27 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_output_is_told_apart() {
+        let mut a = OutAcc::default();
+        a.push("guest\n", OutKind::Out);
+        a.push("print from a unit", OutKind::Component);
+        a.push("\n", OutKind::Component);
+        a.push("more guest\n", OutKind::Out);
+        let (text, segs) = a.take();
+        let mut b = crate::console::OutputBuffer::default();
+        b.push_segmented(&text, &segs);
+        let rows: Vec<(&str, OutKind)> = (0..b.len()).map(|i| (b.row(i).text, b.row(i).kind)).collect();
+        assert_eq!(
+            rows,
+            vec![("guest", OutKind::Out), ("print from a unit", OutKind::Component), ("more guest", OutKind::Out)]
+        );
+        // After a snapshot, a component line still starts as one.
+        a.push("again", OutKind::Component);
+        let (_, segs) = a.take();
+        assert_eq!(segs, vec![OutSeg { at: 0, kind: OutKind::Component, tid: 0 }]);
+    }
 
     #[test]
     fn requests_carry_the_program_and_the_streaming_rates() {

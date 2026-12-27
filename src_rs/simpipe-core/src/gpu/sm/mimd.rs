@@ -45,33 +45,47 @@ pub(super) fn check(sm: &mut Sm, c: &Ctx, wi: usize, s: usize, t: u64) -> Check 
 fn fire(sm: &mut Sm, c: &Ctx, wi: usize, t: u64) {
     let lws = c.lws as usize;
     let (b, wib) = (sm.warps[wi].block, sm.warps[wi].wib as usize);
-    let bw = &sm.blocks[b].warps;
-    let first = wib / lws * lws;
-    let members: Vec<usize> = bw[first..(first + lws).min(bw.len())].to_vec();
-    let member = |m: usize| {
-        let mw = &sm.warps[m];
+    let member = |warps: &[Warp], m: usize| {
+        let mw = &warps[m];
         mw.live && mw.block == b
     };
+    // A thread of the logical warp that can still run: the collective
+    // cannot be evaluated yet.
+    let running = |warps: &[Warp], m: usize| {
+        let mw = &warps[m];
+        // Issued this cycle (its results may still be in flight to the
+        // register file) or about to issue.
+        member(warps, m)
+            && (mw.next_issue > t
+                || mw.x.coll.is_some()
+                || (!mw.at_barrier
+                    && !is_collective(&c.k.instrs[mw.stack.last().expect("live thread has a PC").pc as usize])))
+    };
+    // The thread that held up the last attempt usually still does: then
+    // there is no need to look at the others.
+    let blocker = sm.warps[wi].x.coll_wait as usize;
+    if blocker < sm.warps.len() && sm.warps[blocker].wib as usize / lws == wib / lws && running(&sm.warps, blocker) {
+        return;
+    }
+    let bw = &sm.blocks[b].warps;
+    let first = wib / lws * lws;
+    let mut members = [0usize; 64];
+    let n = (first + lws).min(bw.len()) - first;
+    members[..n].copy_from_slice(&bw[first..first + n]);
+    let members = &members[..n];
     let mut pc = u32::MAX;
-    for &m in &members {
-        if !member(m) {
-            continue;
+    for &m in members {
+        if running(&sm.warps, m) {
+            sm.warps[wi].x.coll_wait = m as u32;
+            return;
         }
         let mw = &sm.warps[m];
-        if mw.next_issue > t || mw.x.coll.is_some() {
-            // Issued this cycle (its results may still be in flight to the
-            // register file) or about to issue: still running.
-            return;
-        }
-        if mw.at_barrier {
+        if !member(&sm.warps, m) || mw.at_barrier {
             continue;
         }
-        let p = mw.stack.last().expect("live thread has a PC").pc;
-        if !is_collective(&c.k.instrs[p as usize]) {
-            return;
-        }
-        pc = pc.min(p);
+        pc = pc.min(mw.stack.last().expect("live thread has a PC").pc);
     }
+    sm.warps[wi].x.coll_wait = u32::MAX;
     if pc == u32::MAX {
         return;
     }
@@ -87,7 +101,7 @@ fn fire(sm: &mut Sm, c: &Ctx, wi: usize, t: u64) {
     let mut pred = 0u64;
     for (l, &m) in members.iter().enumerate() {
         let mw = &sm.warps[m];
-        if !member(m) || mw.at_barrier || mw.stack.last().unwrap().pc != pc {
+        if !member(&sm.warps, m) || mw.at_barrier || mw.stack.last().unwrap().pc != pc {
             continue;
         }
         at |= 1 << l;

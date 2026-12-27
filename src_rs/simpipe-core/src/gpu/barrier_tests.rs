@@ -1,6 +1,6 @@
 //! Timing of work-group barriers, checked against closed-form expectations:
 //! arrival skew and SG wait, the release latency (once per instance), the
-//! drain of a fence-carrying barrier, `bar.arrive` producer/consumer
+//! drain of a fence-carrying barrier, `barrier.arrive` producer/consumer
 //! timing, the issue-slot attribution of SGs at barriers, the execution
 //! models, and determinism under host threads and event skipping.
 //!
@@ -37,22 +37,22 @@ fn per_sg_config(n: u32, latency: u32) -> GpuConfig {
 /// and d to words 2i and 2i+1 of buffer [0].
 const SKEW: &str = "
 .kernel skew
-    ld.param r0, [0]
-    mov r1, %tid.x
+    ld.arg r0, [0]
+    mov r1, %lid.x
     shr r2, r1, 5
-    mul.lo.u32 r3, r2, 3
+    mul.u32 r3, r2, 3
     mov r4, 0
 LOOP:
-    setp.ge.u32 p0, r4, r3
+    cmp.ge.u32 p0, r4, r3
     @p0 bra DONE
     add r4, r4, 1
     bra LOOP
 DONE:
     mov r5, %clock
-    bar.sync 0
+    barrier.wait 0
     mov r6, %clock
     and r7, r1, 31
-    setp.ne.u32 p1, r7, 0
+    cmp.ne.u32 p1, r7, 0
     @p1 exit
     shl r8, r2, 3
     add r8, r8, r0
@@ -107,7 +107,7 @@ fn arrival_skew_gives_the_expected_wait() {
             b.by_id,
             vec![BarrierIdStats { id: 0, executed: 1, wait_total: last - first, wait_max: last - first }]
         );
-        let bar = s.pc_profile.iter().find(|p| p.text.starts_with("bar.sync")).unwrap();
+        let bar = s.pc_profile.iter().find(|p| p.text.starts_with("barrier.wait")).unwrap();
         assert_eq!(bar.barrier_wait, b.sg_wait_cycles);
         assert_eq!(bar.execs, n as u64);
         // Barrier slots: per SG and at the barrier PC they sum to the
@@ -140,7 +140,7 @@ fn arrival_skew_gives_the_expected_wait() {
 fn release_latency_is_added_once_per_instance() {
     let m = 6;
     let src = format!(
-        ".kernel bars\nLOOP:\n    bar.sync 0\n    add r1, r1, 1\n    setp.lt.u32 p0, r1, {m}\n    @p0 bra LOOP\n"
+        ".kernel bars\nLOOP:\n    barrier.wait 0\n    add r1, r1, 1\n    cmp.lt.u32 p0, r1, {m}\n    @p0 bra LOOP\n"
     );
     let k = Gpu::assemble(&src).unwrap();
     let run = |latency: u32, sms: u32, wgs: u32| {
@@ -166,14 +166,14 @@ fn release_latency_is_added_once_per_instance() {
 }
 
 /// A barrier with a fence waits for an outstanding store to be
-/// acknowledged: an SG resumes the cycle after a `membar` after the same
+/// acknowledged: an SG resumes the cycle after a `fence` after the same
 /// store would have issued, and the drain is reported.
 #[test]
 fn fenced_barrier_waits_for_the_store_acknowledgement() {
-    // Store, then the fence (membar or fenced barrier), then read the clock.
+    // Store, then the fence (fence or fenced barrier), then read the clock.
     let kernel = |sync: &str| {
         format!(
-            ".kernel f\n    ld.param r0, [0]\n    mov r1, 7\n    st.global.u32 [r0+64], r1\n    {sync}\n    mov r2, %clock\n    st.global.u32 [r0], r2\n"
+            ".kernel f\n    ld.arg r0, [0]\n    mov r1, 7\n    st.global.u32 [r0+64], r1\n    {sync}\n    mov r2, %clock\n    st.global.u32 [r0], r2\n"
         )
     };
     for model in [MemoryModel::Coherent, MemoryModel::Relaxed] {
@@ -184,10 +184,10 @@ fn fenced_barrier_waits_for_the_store_acknowledgement() {
                 let (s, out) = run_one_wg(cfg.clone(), &kernel(sync), 1, 1);
                 (s, out[0] as u64)
             };
-            let (_, m) = clock("membar.gl");
-            let (plain, p) = clock("bar.sync 0");
-            let (fenced, f) = clock("bar.sync.gl 0");
-            // membar issues at the acknowledgement `ack` (an L2 round trip
+            let (_, m) = clock("fence.dev");
+            let (plain, p) = clock("barrier.wait 0");
+            let (fenced, f) = clock("barrier.wait.dev 0");
+            // fence issues at the acknowledgement `ack` (an L2 round trip
             // after the store) and the clock one cycle later; the fenced
             // barrier completes at `ack` and resumes at `ack` + 1 + L, as
             // if each SG had fenced before arriving. Without the fence the
@@ -208,23 +208,23 @@ fn fenced_barrier_waits_for_the_store_acknowledgement() {
     // and resumes only when SG 1's store, issued before SG 1 arrived, is
     // acknowledged.
     let src = ".kernel g
-        ld.param r0, [0]
-        mov r1, %tid.x
+        ld.arg r0, [0]
+        mov r1, %lid.x
         shr r2, r1, 5
-        setp.eq.u32 p0, r2, 0
+        cmp.eq.u32 p0, r2, 0
         @p0 bra WAIT
         mov r3, 5
         st.global.u32 [r0+256], r3
         mov r4, %clock
-        bar.sync.gl 0
+        barrier.wait.dev 0
         bra AFTER
     WAIT:
         mov r4, %clock
-        bar.sync.gl 0
+        barrier.wait.dev 0
     AFTER:
         mov r5, %clock
         and r6, r1, 31
-        setp.ne.u32 p1, r6, 0
+        cmp.ne.u32 p1, r6, 0
         @p1 exit
         shl r7, r2, 3
         add r7, r7, r0
@@ -241,32 +241,32 @@ fn fenced_barrier_waits_for_the_store_acknowledgement() {
     assert_eq!(s.barrier.fence_drain_cycles, d0 - (last + 1));
 }
 
-/// `bar.arrive`: the producer does not wait; the consumer resumes at the
+/// `barrier.arrive`: the producer does not wait; the consumer resumes at the
 /// producer's arrival + 1 + the release latency.
 #[test]
 fn bar_arrive_producer_consumer_timing() {
     let src = ".kernel pc
-        ld.param r0, [0]
-        mov r1, %tid.x
+        ld.arg r0, [0]
+        mov r1, %lid.x
         shr r2, r1, 5
-        setp.ne.u32 p0, r2, 0
+        cmp.ne.u32 p0, r2, 0
         @p0 bra CONSUMER
         mov r3, 0
     SPIN:
         add r3, r3, 1
-        setp.lt.u32 p1, r3, 20
+        cmp.lt.u32 p1, r3, 20
         @p1 bra SPIN
         mov r4, %clock
-        bar.arrive 1, 64
+        barrier.arrive 1, 64
         mov r5, %clock
         bra OUT
     CONSUMER:
         mov r4, %clock
-        bar.sync 1, 64
+        barrier.wait 1, 64
         mov r5, %clock
     OUT:
         and r6, r1, 31
-        setp.ne.u32 p2, r6, 0
+        cmp.ne.u32 p2, r6, 0
         @p2 exit
         shl r7, r2, 3
         add r7, r7, r0
@@ -303,25 +303,25 @@ fn bar_arrive_producer_consumer_timing() {
     assert_eq!(b.wait_by_sg.len(), 64);
 }
 
-/// Under ITS an SG whose lanes pass `bar.arrive` on different paths
+/// Under ITS an SG whose lanes pass `barrier.arrive` on different paths
 /// arrives once, when its last lane does; under SIMT each path arrives.
 #[test]
 fn its_counts_a_divergent_bar_arrive_once() {
     let src = ".kernel d
-        mov r1, %tid.x
+        mov r1, %lid.x
         shr r2, r1, 5
-        setp.ne.u32 p0, r2, 0
+        cmp.ne.u32 p0, r2, 0
         @p0 bra CONSUMER
         and r3, r1, 31
-        setp.lt.u32 p1, r3, 16
+        cmp.lt.u32 p1, r3, 16
         @p1 bra LOW
-        bar.arrive 1, 64
+        barrier.arrive 1, 64
         exit
     LOW:
-        bar.arrive 1, 64
+        barrier.arrive 1, 64
         exit
     CONSUMER:
-        bar.sync 1, 64
+        barrier.wait 1, 64
     ";
     let mut cfg = per_sg_config(2, 0);
     cfg.exec_model = ExecModel::Its;
@@ -338,17 +338,17 @@ fn its_counts_a_divergent_bar_arrive_once() {
 #[test]
 fn sgs_at_a_barrier_leave_the_ready_pool() {
     let src = ".kernel r
-        ld.param r0, [0]
-        mov r1, %tid.x
+        ld.arg r0, [0]
+        mov r1, %lid.x
         shr r2, r1, 5
-        setp.eq.u32 p0, r2, 0
+        cmp.eq.u32 p0, r2, 0
         @p0 bra SYNC
         ld.global.u32 r3, [r0]
         add r3, r3, 1
         ld.global.u32 r4, [r0+128]
         add r4, r4, r3
     SYNC:
-        bar.sync 0
+        barrier.wait 0
     ";
     for sched in [SchedPolicy::Gto, SchedPolicy::Lrr, SchedPolicy::TwoLevel] {
         let mut cfg = per_sg_config(1, 0);
@@ -449,7 +449,7 @@ fn launch_with(cfg: &GpuConfig, k: &Kernel, grid: u32, params: &[u32], no_skip: 
 /// host threads, under every execution model.
 #[test]
 fn barrier_timing_is_deterministic() {
-    let fenced = example!("reduce_shared.simt").replace("bar.sync", "bar.sync.gl");
+    let fenced = example!("reduce_shared.simt").replace("barrier.wait", "barrier.wait.dev");
     for (src, latency) in [(example!("reduce_shared.simt").to_string(), 4u32), (fenced, 11)] {
         let k = Gpu::assemble(&src).unwrap();
         for exec in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
@@ -472,10 +472,16 @@ fn barrier_timing_is_deterministic() {
 /// barrier); the release latency is validated.
 #[test]
 fn fence_modifier_and_configuration() {
-    let k = Gpu::assemble(".kernel x\nbar.sync.gl 0\nbar.arrive.gl 1, 32\nbar.sync.wg 3\nbar.sync 2\n").unwrap();
+    let k =
+        Gpu::assemble(".kernel x\nbarrier.wait.dev 0\nbarrier.arrive.dev 1, 32\nbarrier.wait.wg 3\nbarrier.wait 2\n")
+            .unwrap();
     let fence = |i: usize| super::sm::barrier_carries_fence(&k.instrs[i]);
     assert!(fence(0) && fence(1) && fence(2) && !fence(3));
-    assert!(k.disasm().contains("bar.sync.gl 0") && k.disasm().contains("bar.arrive.gl 1, 32"), "{}", k.disasm());
+    assert!(
+        k.disasm().contains("barrier.wait.dev 0") && k.disasm().contains("barrier.arrive.dev 1, 32"),
+        "{}",
+        k.disasm()
+    );
     let mut cfg = preset("edu-small").unwrap();
     cfg.barrier.release_latency = 2_000_000;
     let e = cfg.validate().unwrap_err().to_string();
@@ -537,7 +543,7 @@ fn barrier_imbalance_example_matches_the_lab() {
 fn collectives_and_the_grid_barrier_pay_the_release_latency() {
     // A collective with known arrivals: SG i spins i * 3 iterations, reads
     // the clock (c), joins wgreduce, and reads the clock again (d).
-    let coll = SKEW.replace("bar.sync 0", "wgreduce.add.u32 r9, r1");
+    let coll = SKEW.replace("barrier.wait 0", "wgreduce.add.u32 r9, r1");
     for latency in [0u32, 9] {
         let (s, out) = run_one_wg(per_sg_config(4, latency), &coll, 4, 8);
         let last = (0..4).map(|i| out[2 * i] as u64).max().unwrap() + 1;
@@ -579,4 +585,32 @@ fn collectives_and_the_grid_barrier_pay_the_release_latency() {
     }
     assert_eq!(s7.barrier.release_latency_cycles, 7 * (s7.barrier.executed + s7.barrier.sync_releases));
     assert!(s7.cycles > s0.cycles && s7.barrier.sg_wait_cycles > s0.barrier.sg_wait_cycles);
+}
+
+/// A barrier thread count that is not a multiple of the SG size is rejected
+/// with the same message under every execution model (under MIMD, where
+/// every thread arrives on its own, it would otherwise deadlock).
+#[test]
+fn barrier_thread_count_is_validated_under_every_model() {
+    let src = "
+.kernel k
+    ld.param r0, [0]
+    mov r1, %tid.x
+    bar.sync 1, 33
+    shl r2, r1, 2
+    add r2, r2, r0
+    st.global.u32 [r2], r1
+";
+    for model in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
+        let mut c = preset("edu-small").unwrap();
+        c.exec_model = model;
+        let mut g = Gpu::new(c).unwrap();
+        let k = Gpu::assemble(src).unwrap();
+        let o = g.alloc(4 * 64);
+        let e = g.launch(&k, [1, 1, 1], [64, 1, 1], &[o as u32]).unwrap_err().to_string();
+        assert!(
+            e.contains("barrier thread count 33 must be a multiple of the SG size (32) and at most the WG size (64)"),
+            "{model:?}: {e}"
+        );
+    }
 }

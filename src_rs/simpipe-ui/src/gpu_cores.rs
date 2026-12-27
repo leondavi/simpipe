@@ -72,7 +72,7 @@ fn state_help(s: SgState, mimd: bool) -> &'static str {
         (SgState::Issued, _) => "Issued an instruction in the last simulated cycle.",
         (SgState::Stalled, _) => "Cannot issue in the next cycle (the stall reason says why).",
         (SgState::Barrier, _) => {
-            "Waits at a synchronization point: a work-group barrier (bar.sync), a WG collective or the grid \
+            "Waits at a synchronization point: a work-group barrier (barrier.wait), a WG collective or the grid \
              barrier."
         }
         (SgState::Done, false) => "Exited; its WG still has running SGs.",
@@ -99,7 +99,7 @@ fn stall_help(s: SgStall) -> &'static str {
         SgStall::Memory => "A register waits for a memory result (or outstanding accesses must finish first).",
         SgStall::Pipeline => "Its pipeline is busy, or it issued in the last cycle.",
         SgStall::Throttle => "The load/store unit is held by a request waiting for an L1 MSHR or port.",
-        SgStall::Barrier => "Waits at a named work-group barrier (bar.sync) for the rest of its WG.",
+        SgStall::Barrier => "Waits at a named work-group barrier (barrier.wait) for the rest of its WG.",
         SgStall::WgCollective => "Waits at a WG collective (wgreduce, wgscan, wgbcast) for the rest of its WG.",
         SgStall::Grid => "Waits at the grid barrier (grid.sync) for every WG of the cooperative launch.",
         SgStall::Collective => "Waits for the other threads of its logical SG to reach the collective.",

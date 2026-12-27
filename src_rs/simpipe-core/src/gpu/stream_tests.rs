@@ -8,15 +8,15 @@ use super::*;
 fn work_kernel() -> Kernel {
     Gpu::assemble(
         ".kernel work
-        ld.param r0, [0]   // in
-        ld.param r1, [1]   // out
-        ld.param r2, [2]   // n
-        ld.param r3, [3]   // iterations
-        mov r4, %ctaid.x
-        mov r5, %ntid.x
-        mov r6, %tid.x
-        mad.lo.u32 r7, r4, r5, r6
-        setp.ge.u32 p0, r7, r2
+        ld.arg r0, [0]     // in
+        ld.arg r1, [1]     // out
+        ld.arg r2, [2]     // n
+        ld.arg r3, [3]     // iterations
+        mov r4, %wgid.x
+        mov r5, %wgsize.x
+        mov r6, %lid.x
+        mad.u32 r7, r4, r5, r6
+        cmp.ge.u32 p0, r7, r2
         @p0 exit
         shl r8, r7, 2
         add r9, r0, r8
@@ -25,9 +25,9 @@ fn work_kernel() -> Kernel {
         mov r13, 3
         mov r14, 1
     loop:
-        mad.lo.u32 r10, r10, r13, r14
+        mad.u32 r10, r10, r13, r14
         add r11, r11, 1
-        setp.lt.u32 p1, r11, r3
+        cmp.lt.u32 p1, r11, r3
         @p1 bra loop
         add r12, r1, r8
         st.global.u32 [r12], r10
@@ -362,8 +362,8 @@ fn plan_errors() {
 #[test]
 fn plans_with_launches_that_can_never_run_are_refused_up_front() {
     for (src, want) in [
-        (".kernel gs\nld.param r0, [0]\ngrid.sync\nst.global.u32 [r0], r0\n", "grid.sync"),
-        (".kernel big\n.shared 1000000\nld.param r0, [0]\nst.global.u32 [r0], r0\n", "does not fit on a CU"),
+        (".kernel gs\nld.arg r0, [0]\ngrid.sync\nst.global.u32 [r0], r0\n", "grid.sync"),
+        (".kernel big\n.local 1000000\nld.arg r0, [0]\nst.global.u32 [r0], r0\n", "does not fit on a CU"),
     ] {
         let mut g = Gpu::from_preset("edu-small").unwrap();
         let k = Gpu::assemble(src).unwrap();
@@ -385,18 +385,18 @@ fn plans_with_launches_that_can_never_run_are_refused_up_front() {
 #[test]
 fn a_younger_kernel_fills_the_cus_older_kernels_leave_free() {
     let src = ".kernel work
-        ld.param r0, [0]
-        ld.param r1, [1]
-        mov r2, %ctaid.x
-        mov r3, %ntid.x
-        mov r4, %tid.x
-        mad.lo.u32 r5, r2, r3, r4
+        ld.arg r0, [0]
+        ld.arg r1, [1]
+        mov r2, %wgid.x
+        mov r3, %wgsize.x
+        mov r4, %lid.x
+        mad.u32 r5, r2, r3, r4
         mov r6, 0
         mov r7, r5
     L:
-        setp.ge.u32 p0, r6, r1
+        cmp.ge.u32 p0, r6, r1
         @p0 bra D
-        mad.lo.u32 r7, r7, 3, 1
+        mad.u32 r7, r7, 3, 1
         add r6, r6, 1
         bra L
     D:
@@ -449,4 +449,72 @@ fn later_kernels_report_their_mshr_peaks() {
     assert!(b.l1.mshr_peak_live <= g.cfg.l1.mshrs as u64);
     // The same work: the same peaks.
     assert_eq!((a.l1.mshr_peak_live, a.l1.mshr_overruns), (b.l1.mshr_peak_live, b.l1.mshr_overruns));
+}
+
+/// A plan with copies, events and kernels that overlap on three streams.
+fn busy_plan(g: &mut Gpu) -> (Plan, Vec<u64>) {
+    let k = work_kernel();
+    let n = 512u32;
+    let bufs: Vec<u64> = (0..6).map(|_| g.alloc(4 * n as u64)).collect();
+    let input: Vec<u32> = (0..n).map(|i| i * 5 + 1).collect();
+    let mut plan = Plan::new();
+    plan.upload(0, bufs[0], &bytes(&input));
+    plan.upload(1, bufs[2], &bytes(&input));
+    plan.launch(0, &k, [4, 1, 1], [128, 1, 1], &[bufs[0] as u32, bufs[1] as u32, n, 60]);
+    plan.record(0, "a");
+    plan.launch(1, &k, [3, 1, 1], [128, 1, 1], &[bufs[2] as u32, bufs[3] as u32, n, 90]);
+    plan.wait(2, "a");
+    plan.launch(2, &k, [4, 1, 1], [128, 1, 1], &[bufs[1] as u32, bufs[4] as u32, n, 30]);
+    plan.upload(2, bufs[5], &vec![9u8; 4 * n as usize]);
+    plan.download(1, bufs[3], 4 * n as u64);
+    plan.download(2, bufs[4], 4 * n as u64);
+    (plan, bufs)
+}
+
+#[test]
+fn a_plan_run_in_steps_matches_a_plan_run_whole() {
+    let run = |steps: Option<crate::pace::Pacer>| {
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let (plan, bufs) = busy_plan(&mut g);
+        let r = match steps {
+            None => g.run_plan(&plan).unwrap(),
+            Some(mut p) => g.run_plan_paced(&plan, &mut p, &mut || false).unwrap().expect("not stopped"),
+        };
+        let mem: Vec<Vec<u32>> = bufs.iter().map(|&b| g.read_u32s(b, 512)).collect();
+        (r.to_json(), mem, g.last_stats.as_ref().map(|s| s.to_json()))
+    };
+    let whole = run(None);
+    for p in [
+        crate::pace::Pacer::fixed(1),
+        crate::pace::Pacer::fixed(97),
+        crate::pace::Pacer::fixed(256),
+        crate::pace::Pacer::gpu(),
+    ] {
+        assert_eq!(run(Some(p.clone())), whole, "steps {p:?}");
+    }
+}
+
+#[test]
+fn a_plan_run_in_steps_stops_when_asked() {
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let (plan, _) = busy_plan(&mut g);
+    let mut calls = 0;
+    let r = g.run_plan_paced(&plan, &mut crate::pace::Pacer::fixed(256), &mut || {
+        calls += 1;
+        calls == 3
+    });
+    assert!(r.unwrap().is_none());
+    assert_eq!(calls, 3);
+    assert!(g.last_stats.is_none(), "no launch of the stopped plan counts as finished");
+    // The device is usable, and a whole run gives its usual results.
+    let mut fresh = Gpu::from_preset("edu-small").unwrap();
+    let (plan2, _) = busy_plan(&mut fresh);
+    let want = fresh.run_plan(&plan2).unwrap();
+    let got = g.run_plan(&plan).unwrap();
+    assert_eq!(got.cycles, want.cycles);
+    assert_eq!(got.downloads, want.downloads);
+    // A plan that can never finish still fails in steps.
+    let mut blocked = Plan::new();
+    blocked.wait(0, "never");
+    assert!(g.run_plan_paced(&blocked, &mut crate::pace::Pacer::fixed(64), &mut || false).is_err());
 }

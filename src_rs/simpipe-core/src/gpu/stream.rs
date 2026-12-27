@@ -118,6 +118,8 @@ pub fn copy_cycles(link: &HostLinkConfig, clock_ghz: f64, bytes: u64) -> u64 {
 }
 
 fn transfer_cycles(link: &HostLinkConfig, clock_ghz: f64, bytes: u64) -> u64 {
+    // Saturates (float to integer casts do) for links slower than the
+    // configuration accepts.
     (bytes as f64 / link.bytes_per_cycle(clock_ghz)).ceil() as u64
 }
 
@@ -514,22 +516,22 @@ impl<'a> Runtime<'a> {
                 let n = transfer_cycles(&self.link, self.cfg.clock_ghz, data.len() as u64);
                 let free = if self.link.full_duplex { &mut self.up_free } else { &mut self.down_free };
                 let begin = now.max(*free);
-                *free = begin + n;
+                *free = begin.saturating_add(n);
                 self.link_stats.uploads += 1;
                 self.link_stats.upload_bytes += data.len() as u64;
-                self.link_stats.upload_busy_cycles += n;
-                let end = begin + n + self.link.latency as u64;
+                self.link_stats.upload_busy_cycles = self.link_stats.upload_busy_cycles.saturating_add(n);
+                let end = begin.saturating_add(n).saturating_add(self.link.latency as u64);
                 self.busy[s] = Some(q.id);
                 self.copies.push(Copy { id: q.id, stream: s, end, upload: Some((addr, data)), download: None });
             }
             Command::Download { addr, len } => {
                 let n = transfer_cycles(&self.link, self.cfg.clock_ghz, len);
                 let begin = now.max(self.down_free);
-                self.down_free = begin + n;
+                self.down_free = begin.saturating_add(n);
                 self.link_stats.downloads += 1;
                 self.link_stats.download_bytes += len;
-                self.link_stats.download_busy_cycles += n;
-                let end = begin + n + self.link.latency as u64;
+                self.link_stats.download_busy_cycles = self.link_stats.download_busy_cycles.saturating_add(n);
+                let end = begin.saturating_add(n).saturating_add(self.link.latency as u64);
                 self.busy[s] = Some(q.id);
                 self.copies.push(Copy { id: q.id, stream: s, end, upload: None, download: Some((addr, len)) });
             }
@@ -729,8 +731,8 @@ impl<'a> Runtime<'a> {
 /// let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
 /// let k = Gpu::assemble("
 ///     .kernel twice
-///     ld.param r0, [0]
-///     mov r1, %tid.x
+///     ld.arg r0, [0]
+///     mov r1, %lid.x
 ///     shl r2, r1, 2
 ///     add r2, r2, r0
 ///     ld.global.u32 r3, [r2]
@@ -866,8 +868,10 @@ impl PlanResult {
         Some(self.events.get(to)?.saturating_sub(*self.events.get(from)?))
     }
 
+    /// Pretty JSON, with `schema_version` ([`crate::stats::SCHEMA_VERSION`])
+    /// first.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
+        crate::stats::versioned_json(self)
     }
 
     /// Short human-readable report: one line per command.
@@ -903,11 +907,73 @@ impl super::Gpu {
     /// the plan wrote; `last_stats` becomes the statistics of the last
     /// launch to finish.
     pub fn run_plan(&mut self, plan: &Plan) -> SimResult<PlanResult> {
+        let mut scratch = PlanScratch::new(plan);
+        let run = self.begin_plan(plan, &mut scratch)?;
+        run.finish()
+    }
+
+    /// [`super::Gpu::run_plan`] in steps sized by `pace`, calling `stop`
+    /// between them (to check for an interrupt). Returns the results of
+    /// `run_plan` (whatever the steps), or `Ok(None)` once `stop` returned
+    /// true: the plan is then abandoned, and device memory keeps what it
+    /// wrote so far.
+    pub fn run_plan_paced(
+        &mut self,
+        plan: &Plan,
+        pace: &mut crate::pace::Pacer,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> SimResult<Option<PlanResult>> {
+        let mut scratch = PlanScratch::new(plan);
+        let mut run = self.begin_plan(plan, &mut scratch)?;
+        loop {
+            let t0 = std::time::Instant::now();
+            if !run.step(pace.cycles())? {
+                break;
+            }
+            pace.took(t0.elapsed());
+            if stop() {
+                return Ok(None);
+            }
+        }
+        run.finish().map(Some)
+    }
+
+    /// Start `plan` so that it can be advanced step by step (see
+    /// [`PlanRun`]), for example to watch it while it runs. `scratch`
+    /// holds the per-stream working memory of the launches (make it with
+    /// [`PlanScratch::new`]). Running it to the end, in steps of any size,
+    /// gives exactly the results of [`Gpu::run_plan`].
+    ///
+    /// ```
+    /// use simpipe_core::gpu::{Gpu, preset, stream::{Plan, PlanScratch}};
+    /// let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
+    /// let k = Gpu::assemble("
+    ///     .kernel inc
+    ///     ld.arg r0, [0]
+    ///     mov r1, %lid.x
+    ///     shl r2, r1, 2
+    ///     add r2, r2, r0
+    ///     ld.global.u32 r3, [r2]
+    ///     add r3, r3, 1
+    ///     st.global.u32 [r2], r3
+    /// ").unwrap();
+    /// let buf = gpu.alloc(4 * 8);
+    /// let mut plan = Plan::new();
+    /// plan.upload(0, buf, &[0u8; 32]);
+    /// plan.launch(0, &k, [1, 1, 1], [8, 1, 1], &[buf as u32]);
+    /// let d = plan.download(0, buf, 32);
+    /// let mut scratch = PlanScratch::new(&plan);
+    /// let mut run = gpu.begin_plan(&plan, &mut scratch).unwrap();
+    /// while run.step(50).unwrap() {
+    ///     assert!(run.commands_done() <= run.commands());
+    /// }
+    /// let res = run.finish().unwrap();
+    /// assert_eq!(res.download_u32s(d), [1; 8]);
+    /// ```
+    pub fn begin_plan<'a>(&'a mut self, plan: &Plan, scratch: &'a mut PlanScratch) -> SimResult<PlanRun<'a>> {
         let units = self.custom_units()?;
         let eff = self.cfg.effective().into_owned();
         let lws = self.cfg.warp_size;
-        let nstreams = plan.streams();
-        let mut placeholders: Vec<GuestMemory> = (0..nstreams).map(|_| GuestMemory::new()).collect();
         let ms = self.take_warm_memory(&eff).unwrap_or_else(|| super::noc::build(&eff).ms);
         let mem = std::mem::take(&mut self.mem);
         let mut rt = Runtime::new(
@@ -917,7 +983,7 @@ impl super::Gpu {
             mem,
             self.allocations().to_vec(),
             ms,
-            placeholders.iter_mut().collect(),
+            scratch.0.iter_mut().collect(),
         );
         rt.set_units(units);
         let label = |c: &PlanCmd| -> String {
@@ -948,32 +1014,193 @@ impl super::Gpu {
                 break;
             }
         }
-        let run = submitted.and_then(|_| rt.run_to_end());
+        let kinds = plan
+            .cmds
+            .iter()
+            .map(|(_, c)| match c {
+                PlanCmd::Launch { .. } => CmdKind::Launch,
+                PlanCmd::Download { .. } => CmdKind::Download,
+                _ => CmdKind::Other,
+            })
+            .collect();
+        let run = PlanRun { gpu: self, rt: Some(rt), eff: Some(eff), kinds, error: None };
+        // On an error the memory goes back to the device (see `Drop`).
+        submitted?;
+        Ok(run)
+    }
+
+    /// The time a copy of `bytes` takes on this device's idle host link.
+    pub fn copy_cycles(&self, bytes: u64) -> u64 {
+        copy_cycles(&self.cfg.host_link, self.cfg.clock_ghz, bytes)
+    }
+}
+
+/// The working memory of a [`PlanRun`]: one placeholder per stream for the
+/// global memory lent to its running launch.
+pub struct PlanScratch(Vec<GuestMemory>);
+
+impl PlanScratch {
+    /// Room for `plan`'s streams.
+    pub fn new(plan: &Plan) -> Self {
+        PlanScratch((0..plan.streams()).map(|_| GuestMemory::new()).collect())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmdKind {
+    Launch,
+    Download,
+    Other,
+}
+
+/// A plan in progress, started by [`super::Gpu::begin_plan`]. It borrows
+/// the device until it is finished or dropped (dropping it abandons the
+/// plan; device memory keeps what the plan wrote so far).
+///
+/// The plan can be advanced in steps of any number of cycles and its
+/// progress inspected between steps; the final results do not depend on
+/// the steps taken.
+pub struct PlanRun<'a> {
+    gpu: &'a mut super::Gpu,
+    /// None once finished or abandoned.
+    rt: Option<Runtime<'a>>,
+    /// The simulated configuration.
+    eff: Option<GpuConfig>,
+    kinds: Vec<CmdKind>,
+    /// The error that ended the plan.
+    error: Option<SimError>,
+}
+
+impl<'a> PlanRun<'a> {
+    fn rt(&self) -> &Runtime<'a> {
+        self.rt.as_ref().expect("a plan in progress")
+    }
+
+    /// Advance by at most `cycles` simulated cycles. Returns `Ok(true)`
+    /// while the plan is unfinished. After an error the plan is over, later
+    /// steps return `Ok(false)` and [`PlanRun::finish`] returns the error
+    /// again.
+    pub fn step(&mut self, cycles: u64) -> SimResult<bool> {
+        if self.is_done() {
+            return Ok(false);
+        }
+        let rt = self.rt.as_mut().expect("a plan in progress");
+        let r = if rt.next_event().is_none() {
+            // Blocked for ever (a wait whose record never comes): the run
+            // to the end reports it.
+            rt.run_to_end()
+        } else {
+            let target = rt.now.saturating_add(cycles.max(1));
+            rt.advance_to(target, None)
+        };
+        match r {
+            Ok(()) => Ok(!self.rt().idle()),
+            Err(e) => {
+                self.error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// The plan ended, successfully or with an error.
+    pub fn is_done(&self) -> bool {
+        self.error.is_some() || self.rt().idle()
+    }
+
+    /// The error that ended the plan, if any.
+    pub fn error(&self) -> Option<&SimError> {
+        self.error.as_ref()
+    }
+
+    /// Cycles simulated so far (the end of the last command once the plan
+    /// finished).
+    pub fn cycle(&self) -> u64 {
+        let rt = self.rt();
+        let end = rt.timings.iter().map(|t| t.end).max().unwrap_or(0);
+        if rt.idle() {
+            end
+        } else {
+            rt.now
+        }
+    }
+
+    /// Commands in the plan.
+    pub fn commands(&self) -> usize {
+        self.kinds.len()
+    }
+
+    /// Commands completed so far.
+    pub fn commands_done(&self) -> usize {
+        self.rt().done.iter().filter(|d| **d).count()
+    }
+
+    /// Timing of every command so far (`end` is 0 for those not completed).
+    pub fn timings(&self) -> &[CommandTiming] {
+        &self.rt().timings
+    }
+
+    /// The launches that finished: (command index, statistics), in
+    /// completion order.
+    pub fn finished(&self) -> &[(usize, LaunchStats)] {
+        &self.rt().finished
+    }
+
+    /// Statistics so far of the launches still running: (command index,
+    /// statistics), oldest first.
+    pub fn running(&mut self) -> Vec<(usize, LaunchStats)> {
+        let rt = self.rt.as_mut().expect("a plan in progress");
+        let mut out = Vec::with_capacity(rt.kernels.len());
+        for k in rt.kernels.iter_mut() {
+            // The shared memory system holds the launch's memory counters.
+            std::mem::swap(k.run.mem_system_mut(), &mut rt.ms);
+            out.push((k.id, k.run.stats()));
+            std::mem::swap(k.run.mem_system_mut(), &mut rt.ms);
+        }
+        out
+    }
+
+    /// Device memory as the plan has written it so far.
+    pub fn read_u32s(&self, addr: u64, n: usize) -> Vec<u32> {
+        let mut b = vec![0u8; n * 4];
+        self.rt().mem.peek_bytes(addr, &mut b);
+        b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    }
+
+    /// Run the plan to its end and return its results, exactly those of
+    /// [`super::Gpu::run_plan`].
+    pub fn finish(mut self) -> SimResult<PlanResult> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        let mut rt = self.rt.take().expect("a plan in progress");
+        let run = rt.run_to_end();
         let Runtime { mem, ms, timings, finished, downloaded, events, link_stats, .. } = rt;
-        self.mem = mem;
+        self.gpu.mem = mem;
         run?;
-        let mut index = vec![0; plan.cmds.len()];
+        let mut index = vec![0; self.kinds.len()];
         let mut kernels = Vec::new();
         let mut downloads = Vec::new();
         let mut fin: HashMap<usize, LaunchStats> = finished.iter().cloned().collect();
         let mut dl: HashMap<usize, Vec<u8>> = downloaded.into_iter().collect();
-        for (i, (_, c)) in plan.cmds.iter().enumerate() {
-            match c {
-                PlanCmd::Launch { .. } => {
+        for (i, k) in self.kinds.iter().enumerate() {
+            match k {
+                CmdKind::Launch => {
                     index[i] = kernels.len();
                     kernels.push(fin.remove(&i).expect("every launch finished"));
                 }
-                PlanCmd::Download { .. } => {
+                CmdKind::Download => {
                     index[i] = downloads.len();
                     downloads.push(dl.remove(&i).expect("every download finished"));
                 }
-                _ => {}
+                CmdKind::Other => {}
             }
         }
         if let Some((_, st)) = finished.last() {
-            self.last_stats = Some(st.clone());
+            self.gpu.last_stats = Some(st.clone());
         }
-        self.keep_warm_memory(&eff, ms);
+        if let Some(eff) = self.eff.take() {
+            self.gpu.keep_warm_memory(&eff, ms);
+        }
         Ok(PlanResult {
             cycles: timings.iter().map(|t| t.end).max().unwrap_or(0),
             commands: timings,
@@ -984,9 +1211,13 @@ impl super::Gpu {
             index,
         })
     }
+}
 
-    /// The time a copy of `bytes` takes on this device's idle host link.
-    pub fn copy_cycles(&self, bytes: u64) -> u64 {
-        copy_cycles(&self.cfg.host_link, self.cfg.clock_ghz, bytes)
+impl Drop for PlanRun<'_> {
+    fn drop(&mut self) {
+        // Abandoned: the device keeps its memory as written so far.
+        if let Some(rt) = self.rt.take() {
+            self.gpu.mem = rt.mem;
+        }
     }
 }

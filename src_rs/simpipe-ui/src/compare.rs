@@ -7,7 +7,9 @@
 //! the relative change and whether it is an improvement.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 use std::thread;
 
 use simpipe_core::config::{self, SimConfig};
@@ -60,13 +62,14 @@ fn m(
     Metric { key: key.into(), group, label: label.into(), value, unit, better }
 }
 
-/// Summary of a sampled run (its estimates replace the detailed totals).
+/// Summary of a sampled run (its estimates replace the detailed totals;
+/// None when it measured too few units for an estimate).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sampled {
-    pub ipc_estimate: f64,
-    pub cycles_estimate: f64,
+    pub ipc_estimate: Option<f64>,
+    pub cycles_estimate: Option<f64>,
     pub total_insts: u64,
-    pub rel_error_95: f64,
+    pub rel_error_95: Option<f64>,
 }
 
 /// One side of a comparison.
@@ -89,11 +92,11 @@ impl Run {
         let mut v = metrics(&self.stats);
         if let Some(s) = &self.sampled {
             for x in v.iter_mut() {
-                match x.key.as_str() {
-                    "ipc" => x.value = s.ipc_estimate,
-                    "cpi" if s.ipc_estimate > 0.0 => x.value = 1.0 / s.ipc_estimate,
-                    "cycles" => x.value = s.cycles_estimate,
-                    "insts" => x.value = s.total_insts as f64,
+                match (x.key.as_str(), s.ipc_estimate, s.cycles_estimate) {
+                    ("ipc", Some(ipc), _) => x.value = ipc,
+                    ("cpi", Some(ipc), _) if ipc > 0.0 => x.value = 1.0 / ipc,
+                    ("cycles", _, Some(c)) => x.value = c,
+                    ("insts", _, _) => x.value = s.total_insts as f64,
                     _ => {}
                 }
             }
@@ -541,39 +544,63 @@ pub fn build_config(base: &Base, overrides: &str, current: &SimConfig, max_insts
     Ok(cfg)
 }
 
-/// Run a program to the end (or its instruction limit).
-pub fn run_once(source: &Source, cfg: SimConfig) -> Result<SimStats, String> {
-    source.build(cfg)?.run().map_err(|e| e.to_string())
-}
-
-/// Background runs of A and B.
+/// Background runs of A and B. They run in steps through the sweep's
+/// cancellable path ([`crate::sweep::run_cancellable`]): [`Runner::cancel`],
+/// or dropping the runner, stops both within a step.
 pub struct Runner {
     rx: Receiver<(usize, Result<SimStats, String>)>,
     pub pending: [bool; 2],
     pub labels: [String; 2],
+    cancel: Arc<AtomicBool>,
 }
 
 impl Runner {
     pub fn start(source: Source, cfgs: [SimConfig; 2], labels: [String; 2]) -> Runner {
         let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Each thread holds a sender: the channel disconnects when both end.
         for (i, cfg) in cfgs.into_iter().enumerate() {
-            let (tx, source) = (tx.clone(), source.clone());
+            let (tx, source, cancel) = (tx.clone(), source.clone(), cancel.clone());
             thread::spawn(move || {
-                let _ = tx.send((i, run_once(&source, cfg)));
+                if let Some(r) = crate::sweep::run_cancellable(&cancel, || source.build(cfg)) {
+                    let _ = tx.send((i, r));
+                }
             });
         }
-        Runner { rx, pending: [true, true], labels }
+        Runner { rx, pending: [true, true], labels, cancel }
+    }
+
+    /// Stop both runs; what has not finished is abandoned. Returns the sides
+    /// that were still running.
+    pub fn cancel(&mut self) -> Vec<usize> {
+        // Results that arrived in the meantime still count.
+        let _ = self.drain();
+        self.cancel.store(true, Ordering::Relaxed);
+        let left = (0..2).filter(|&i| self.pending[i]).collect();
+        self.pending = [false, false];
+        left
+    }
+
+    /// Both run threads have ended (a cancelled run ends within a step).
+    #[cfg(test)]
+    fn threads_ended(&self) -> bool {
+        matches!(self.rx.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+    }
+
+    fn drain(&mut self) -> Vec<(usize, Result<SimStats, String>)> {
+        let mut out = Vec::new();
+        while let Ok((i, r)) = self.rx.try_recv() {
+            if i < 2 && self.pending[i] {
+                self.pending[i] = false;
+                out.push((i, r));
+            }
+        }
+        out
     }
 
     /// Results that arrived since the last poll.
     pub fn poll(&mut self) -> Vec<(usize, Result<SimStats, String>)> {
-        let mut out = Vec::new();
-        while let Ok((i, r)) = self.rx.try_recv() {
-            if i < 2 {
-                self.pending[i] = false;
-            }
-            out.push((i, r));
-        }
+        let mut out = self.drain();
         // A thread that died without sending (a panic) ends its side too.
         if out.is_empty() && self.pending.iter().any(|p| *p) {
             if let Err(mpsc::TryRecvError::Disconnected) = self.rx.try_recv() {
@@ -590,6 +617,12 @@ impl Runner {
 
     pub fn busy(&self) -> bool {
         self.pending.iter().any(|p| *p)
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
 }
 
@@ -755,8 +788,8 @@ mod tests {
         assert!(run.sampled.is_none());
         // A sampled run: its estimates replace the detailed totals.
         let sm = SampledStats {
-            ipc_estimate: 1.6,
-            cycles_estimate: 12_500.0,
+            ipc_estimate: Some(1.6),
+            cycles_estimate: Some(12_500.0),
             total_insts: 20_000,
             detailed: st.clone(),
             ..Default::default()
@@ -827,7 +860,8 @@ mod tests {
         let cur = config::preset("ooo-medium").unwrap();
         let ca = build_config(&Base::Current, "", &cur, 0).unwrap();
         let cb = build_config(&Base::Preset("inorder-scalar".into()), "", &cur, 0).unwrap();
-        let direct = [run_once(&src, ca.clone()).unwrap(), run_once(&src, cb.clone()).unwrap()];
+        let run_once = |cfg: SimConfig| src.build(cfg).unwrap().run().unwrap();
+        let direct = [run_once(ca.clone()), run_once(cb.clone())];
         let mut r = Runner::start(src, [ca, cb], ["A".into(), "B".into()]);
         let mut got: [Option<SimStats>; 2] = [None, None];
         let t0 = std::time::Instant::now();
@@ -847,5 +881,42 @@ mod tests {
         assert!(a.samples.len() >= 2, "time series are recorded");
         let s = summary(&metrics(&a), &metrics(&b)).unwrap();
         assert!(s.speedup < 1.0);
+    }
+
+    /// A program that never ends, run with no instruction limit.
+    fn endless() -> Source {
+        Source::Program {
+            prog: simpipe_core::sim::Program::RiscvAsm(".text\n_start:\n1:\n  addi t0, t0, 1\n  j 1b\n".into()),
+            name: "endless.s".into(),
+            args: vec![],
+            io: Default::default(),
+        }
+    }
+
+    /// Cancel stops both runs of an endless program within moments, and
+    /// they report nothing; dropping a runner cancels it too.
+    #[test]
+    fn cancelled_runs_of_an_endless_program_stop() {
+        let cur = config::preset("ooo-small").unwrap();
+        let cfg = |b: &str| build_config(&Base::Preset(b.into()), "", &cur, 0).unwrap();
+        assert_eq!(cfg("ooo-small").sim.max_insts, 0, "no instruction limit");
+        let mut r = Runner::start(endless(), [cfg("ooo-small"), cfg("inorder-scalar")], ["A".into(), "B".into()]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(r.busy() && r.poll().is_empty());
+        assert!(!r.threads_ended());
+        assert_eq!(r.cancel(), vec![0, 1], "both were still running");
+        assert!(!r.busy());
+        let t0 = std::time::Instant::now();
+        while !r.threads_ended() && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(r.threads_ended(), "threads still running {:?} after the cancel", t0.elapsed());
+        assert!(t0.elapsed().as_secs() < 5);
+        assert!(r.poll().is_empty(), "a cancelled run reports nothing");
+        // Dropping the runner (a new comparison, the app closing) cancels it.
+        let r = Runner::start(endless(), [cfg("ooo-small"), cfg("ooo-small")], ["A".into(), "B".into()]);
+        let flag = r.cancel.clone();
+        drop(r);
+        assert!(flag.load(Ordering::Relaxed), "a dropped runner's runs are cancelled");
     }
 }

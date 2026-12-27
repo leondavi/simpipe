@@ -40,6 +40,7 @@ __all__ = [
     "legacy_run",
     "normalize_config",
     "opencl_available",
+    "plan_hint",
     "prefetcher_default",
     "preset_config",
     "presets",
@@ -78,9 +79,12 @@ class Simulation:
         entries extending the default environment. ``files`` maps guest paths
         to the initial contents of the guest's in-memory file system."""
     def step(self, cycles: int) -> bool:
-        """Advance at most ``cycles`` cycles; ``True`` while not finished."""
+        """Advance at most ``cycles`` cycles; ``True`` while not finished.
+        Ctrl-C between its pieces (about 50 ms of host time each) raises
+        ``KeyboardInterrupt`` and leaves the simulation where it stopped."""
     def run(self) -> str:
-        """Run to completion; statistics as JSON. Ctrl-C raises
+        """Run to completion; statistics as JSON. Steps of about 50 ms of
+        host time, each holding the lock; Ctrl-C between them raises
         ``KeyboardInterrupt`` and leaves the simulation where it stopped."""
     def interrupt(self) -> None:
         """Make the ``run()`` in progress (or the next one) raise
@@ -209,7 +213,8 @@ class Gpu:
         self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int], cooperative: bool = False
     ) -> str:
         """Launch a kernel (cooperatively: every WG resident at once, so it
-        may use ``grid.sync``); statistics as JSON."""
+        may use ``grid.sync``); statistics as JSON. Ctrl-C raises
+        ``KeyboardInterrupt`` within about 50 ms and abandons the launch."""
     def begin_launch(self, kernel: Kernel, grid: _Dim3, block: _Dim3, params: Sequence[int]) -> "GpuLaunch":
         """Start a launch that advances in steps; the device belongs to it
         until it is finished or abandoned."""
@@ -223,9 +228,11 @@ class Gpu:
     def copy_cycles(self, bytes: int) -> int:
         """Cycles of a copy of ``bytes`` on the idle host link."""
     def run_plan(self, commands: str, blobs: Sequence[bytes], kernels: Sequence[Kernel]) -> Tuple[str, List[bytes]]:
-        """Run a plan (JSON commands); result JSON and downloads."""
+        """Run a plan (JSON commands); result JSON and downloads. Ctrl-C
+        raises ``KeyboardInterrupt`` and abandons the plan."""
     def run_plan_file(self, path: str) -> Tuple[str, List[bytes], str]:
-        """Run a TOML plan file; result JSON, downloads and buffers JSON."""
+        """Run a TOML plan file; result JSON, downloads and buffers JSON.
+        Ctrl-C raises ``KeyboardInterrupt`` and abandons the plan."""
 
 @final
 class GpuLaunch:
@@ -233,7 +240,9 @@ class GpuLaunch:
     gives exactly the results of ``Gpu.launch``."""
 
     def step(self, cycles: int) -> bool:
-        """Advance at most ``cycles`` cycles; ``True`` while unfinished."""
+        """Advance at most ``cycles`` cycles; ``True`` while unfinished.
+        Ctrl-C raises ``KeyboardInterrupt`` and leaves the launch where it
+        stopped."""
     @property
     def cycle(self) -> int:
         """Cycles simulated so far."""
@@ -242,6 +251,9 @@ class GpuLaunch:
         """The launch ended, or is over (finished or abandoned)."""
     def stats(self) -> str:
         """Statistics of the cycles simulated so far (JSON)."""
+    def read(self, addr: int, n: int) -> bytes:
+        """``n`` bytes of global memory at ``addr``, as written so far (at
+        most 1 GiB per call)."""
     def read_u32(self, addr: int, n: int) -> List[int]:
         """``n`` 32-bit words of global memory at ``addr``, as written so far."""
     def barrier_waits(self) -> str:
@@ -251,7 +263,9 @@ class GpuLaunch:
         """The compute units at this point (JSON): every CU, with the WGs and
         SGs of the CUs in ``cus`` (all when ``None``)."""
     def finish(self) -> str:
-        """Run to the end; the final statistics (JSON). Gives the device back."""
+        """Run to the end; the final statistics (JSON). Gives the device back.
+        Ctrl-C raises ``KeyboardInterrupt`` and leaves the launch where it
+        stopped (call ``finish`` again to go on)."""
     def abandon(self) -> None:
         """Stop here and give the device back (no-op once over)."""
 
@@ -355,6 +369,7 @@ def gpu_preset_config(name: str) -> str:
     """The complete configuration of a GPU preset (JSON)."""
 def version() -> str:
     """The simpipe version."""
+def plan_hint(path: str, name: Optional[str] = None) -> Optional[str]: ...
 def opencl_available() -> bool:
     """Whether a SPIR-V capable clang for OpenCL C was found."""
 

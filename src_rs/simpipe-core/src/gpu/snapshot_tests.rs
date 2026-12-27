@@ -40,7 +40,7 @@ fn occupancy_registers_and_local_memory_of_resident_wgs() {
     let cfg = tiny(ExecModel::Simt);
     let mut gpu = Gpu::new(cfg.clone()).unwrap();
     let k =
-        assemble(".kernel k\n.shared 512\nmov r0, 0\nL: add r0, r0, 1\nsetp.lt.u32 p0, r0, 200\n@p0 bra L\n").unwrap();
+        assemble(".kernel k\n.local 512\nmov r0, 0\nL: add r0, r0, 1\ncmp.lt.u32 p0, r0, 200\n@p0 bra L\n").unwrap();
     let mut run = gpu.begin_launch(&k, [3, 1, 1], [16, 1, 1], &[]).unwrap();
     let s0 = run.cores_snapshot();
     assert_eq!((s0.cycle, s0.wgs_dispatched, s0.cus[0].resident_wgs), (0, 0, 0));
@@ -109,17 +109,17 @@ fn pc_trail_follows_the_issued_instructions() {
 /// SG 1 of the WG spins for a while before the barrier, SG 0 arrives at once.
 const LATE_BARRIER: &str = "
 .kernel late
-    mov r1, %tid.x
+    mov r1, %lid.x
     shr r1, r1, 3           // SG index (8 lanes)
     mov r2, 0
-    setp.eq.u32 p0, r1, 0
+    cmp.eq.u32 p0, r1, 0
     @p0 bra SYNC
 SPIN:
     add r2, r2, 1
-    setp.lt.u32 p1, r2, 30
+    cmp.lt.u32 p1, r2, 30
     @p1 bra SPIN
 SYNC:
-    bar.sync 0
+    barrier.wait 0
     add r3, r2, 1
 ";
 
@@ -151,13 +151,13 @@ fn barrier_arrival_is_reported_per_wg_and_sg() {
 fn done_sgs_of_a_running_wg_are_counted() {
     let src = "
 .kernel early_exit
-    mov r1, %tid.x
+    mov r1, %lid.x
     shr r1, r1, 3
-    setp.eq.u32 p0, r1, 0
+    cmp.eq.u32 p0, r1, 0
     @p0 exit
     mov r2, 0
 L:  add r2, r2, 1
-    setp.lt.u32 p1, r2, 50
+    cmp.lt.u32 p1, r2, 50
     @p1 bra L
 ";
     let k = assemble(src).unwrap();
@@ -175,9 +175,9 @@ L:  add r2, r2, 1
 
 const EVEN_ODD: &str = "
 .kernel even_odd
-    mov r1, %laneid
+    mov r1, %lane
     and r2, r1, 1
-    setp.eq.u32 p0, r2, 0
+    cmp.eq.u32 p0, r2, 0
     mov r3, 0
     @p0 bra EVEN
     add r3, r3, 1
@@ -264,15 +264,15 @@ fn mimd_collective_waits_are_reported() {
     // Thread 0 is late; the others wait at the shuffle for it.
     let src = "
 .kernel late_shfl
-    mov r1, %tid.x
+    mov r1, %lid.x
     mov r2, 0
-    setp.ne.u32 p0, r1, 0
+    cmp.ne.u32 p0, r1, 0
     @p0 bra SH
 L:  add r2, r2, 1
-    setp.lt.u32 p1, r2, 40
+    cmp.lt.u32 p1, r2, 40
     @p1 bra L
 SH:
-    shfl.idx.b32 r3, r1, 0
+    sgshuffle.idx.b32 r3, r1, 0
 ";
     let k = assemble(src).unwrap();
     let mut gpu = Gpu::new(tiny(ExecModel::Mimd)).unwrap();
@@ -286,7 +286,7 @@ SH:
 fn detail_is_limited_to_the_selected_cus() {
     let mut cfg = config::preset("edu-small").unwrap();
     cfg.num_sms = 4;
-    let k = assemble(".kernel k\nmov r0, 0\nL: add r0, r0, 1\nsetp.lt.u32 p0, r0, 100\n@p0 bra L\n").unwrap();
+    let k = assemble(".kernel k\nmov r0, 0\nL: add r0, r0, 1\ncmp.lt.u32 p0, r0, 100\n@p0 bra L\n").unwrap();
     let mut gpu = Gpu::new(cfg).unwrap();
     let mut run = gpu.begin_launch(&k, [8, 1, 1], [64, 1, 1], &[]).unwrap();
     run.step(400).unwrap();
@@ -434,7 +434,7 @@ fn bench_snapshot_polling() {
 /// SG 1 of the WG spins before the synchronization point `sync`; SG 0
 /// arrives at once and waits there.
 fn late_at(sync: &str) -> Kernel {
-    assemble(&LATE_BARRIER.replace("bar.sync 0", sync)).unwrap()
+    assemble(&LATE_BARRIER.replace("barrier.wait 0", sync)).unwrap()
 }
 
 #[test]
@@ -461,11 +461,42 @@ fn wg_collective_and_grid_waits_are_told_apart() {
         assert!(run.finish().is_ok());
     }
     // A named barrier carries its id.
-    let k = late_at("bar.sync 3");
+    let k = late_at("barrier.wait 3");
     let mut gpu = Gpu::new(tiny(ExecModel::Simt)).unwrap();
     let mut run = gpu.begin_launch(&k, [1, 1, 1], [16, 1, 1], &[]).unwrap();
     let s = step_until(&mut run, |s| s.cus[0].states.barrier == 1);
     let sg = all_sgs(&s).into_iter().find(|g| g.state == SgState::Barrier).unwrap().clone();
     assert_eq!((sg.barrier, sg.wait.map(|w| (w.kind, w.id))), (Some(3), Some((SyncKind::Barrier, Some(3)))));
     assert_eq!(s.cus[0].wgs[0].barriers[0].id, 3);
+}
+
+/// Snapshots change nothing when cores share scalar units (MIMD on
+/// edu-small: 8 scalar SFU units for 32 cores), whose issue checks cache
+/// the scan of the units per cycle.
+#[test]
+fn snapshots_do_not_change_a_launch_on_shared_units() {
+    let mut src = String::from(".kernel k\nld.param r0, [0]\nmov r1, %tid.x\ncvt.f32.u32 r2, r1\n");
+    for i in 0..24 {
+        src.push_str(&format!("sin.f32 r{}, r2\nadd.f32 r2, r2, r{}\n", 3 + i % 4, 3 + i % 4));
+    }
+    src.push_str("shl r1, r1, 2\nadd r1, r1, r0\nst.global.u32 [r1], r2\n");
+    let k = assemble(&src).unwrap();
+    let mut cfg = config::preset("edu-small").unwrap();
+    cfg.exec_model = ExecModel::Mimd;
+    let mut g1 = Gpu::new(cfg.clone()).unwrap();
+    let o1 = g1.alloc(4 * 512);
+    let want = g1.launch(&k, [2, 1, 1], [256, 1, 1], &[o1 as u32]).unwrap();
+    let mut g2 = Gpu::new(cfg).unwrap();
+    let o2 = g2.alloc(4 * 512);
+    let params = [o2 as u32];
+    let mut run = g2.begin_launch(&k, [2, 1, 1], [256, 1, 1], &params).unwrap();
+    loop {
+        let _ = run.cores_snapshot();
+        if !run.step(3).unwrap() {
+            break;
+        }
+    }
+    let got = run.finish().unwrap();
+    assert_eq!(got.to_json(), want.to_json());
+    assert_eq!(g1.read_u32s(o1, 512), g2.read_u32s(o2, 512));
 }

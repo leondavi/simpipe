@@ -80,7 +80,6 @@ fn normal_architectures_never_touch_python_mode() {
 
 #[cfg(unix)]
 fn fake_env(home: &Path, stats: &str, version: &str) {
-    use std::os::unix::fs::PermissionsExt;
     let env = home.join("python").join("env-test");
     std::fs::create_dir_all(env.join("bin")).unwrap();
     std::fs::write(env.join("stats.json"), stats).unwrap();
@@ -95,7 +94,16 @@ fn fake_env(home: &Path, stats: &str, version: &str) {
         stats = env.join("stats.json").display(),
         reqf = env.join("req.json").display()
     );
+    install_fake(home, &env, &script, version);
+}
+
+/// Install `script` as the managed environment `env`'s interpreter, with
+/// Python mode on for `version`.
+#[cfg(unix)]
+fn install_fake(home: &Path, env: &Path, script: &str, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
     let py = env.join("bin").join("python");
+    std::fs::create_dir_all(env.join("bin")).unwrap();
     std::fs::write(&py, script).unwrap();
     std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
     let state = serde_json::json!({
@@ -353,4 +361,61 @@ fn an_interrupted_enable_leaves_nothing_behind() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["enabled"], false);
     let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Ctrl-C during a delegated run reaches simpipe only: it sends the
+/// protocol's cancel, the child stops (or is killed after the grace period
+/// when it ignores the cancel), nothing is left running, and the status is
+/// 130.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_cancels_a_delegated_run() {
+    use std::time::{Duration, Instant};
+    for honours_cancel in [true, false] {
+        let home = tmp(&format!("cancel-{honours_cancel}"));
+        let dir = tmp(&format!("cancel-files-{honours_cancel}"));
+        let prog = dir.join("p.s");
+        std::fs::write(&prog, PROG).unwrap();
+        let arch = arch_file(&dir);
+        let env = home.join("python").join("env-test");
+        let (started, cancelled) = (env.join("started"), env.join("cancelled"));
+        let on_cancel = if honours_cancel {
+            format!("echo yes > '{}'; echo '{{\"t\":\"done\",\"exit_code\":null}}'; exit 130", cancelled.display())
+        } else {
+            ":".into()
+        };
+        let script = format!(
+            "#!/bin/sh\nread -r req\necho '{{\"t\":\"hello\",\"protocol\":1,\"simpipe\":\"{v}\",\"python\":\"3.12.0\",\"numpy\":\"\"}}'\n\
+             echo go > '{s}'\nwhile read -r line; do case \"$line\" in *cancel*) {on_cancel};; esac; done\n",
+            v = env!("CARGO_PKG_VERSION"),
+            s = started.display(),
+        );
+        install_fake(&home, &env, &script, env!("CARGO_PKG_VERSION"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_simpipe"))
+            .args(["run", prog.to_str().unwrap(), "-c", arch.to_str().unwrap(), "--allow-python"])
+            .env("SIMPIPE_HOME", &home)
+            .env_remove("SIMPIPE_PYTHON")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let t0 = Instant::now();
+        while !started.exists() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "the stand-in environment did not start");
+            assert!(child.try_wait().unwrap().is_none(), "simpipe ended early");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+        let t1 = Instant::now();
+        let o = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(130), "{err}");
+        assert!(err.contains("simpipe: interrupted"), "{err}");
+        assert_eq!(cancelled.exists(), honours_cancel, "the child got the cancel: {err}");
+        let limit = if honours_cancel { Duration::from_secs(2) } else { Duration::from_secs(6) };
+        assert!(t1.elapsed() < limit, "took {:?}", t1.elapsed());
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

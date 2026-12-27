@@ -37,23 +37,22 @@ fn tile_kernel(op: &str, tile: isa::Tile, input: &str, ws: usize) -> String {
     let r = |f| matrix::regs_per_lane(tile, f, ity, ws);
     let (ra, rb, rc) = (r(Frag::A), r(Frag::B), r(Frag::Acc));
     let (ba, bb, bc) = (10, 10 + ra, 10 + ra + rb);
-    let mut s = String::from(
-        ".kernel t\nld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r3, [3]\nmov r4, %laneid\n",
-    );
+    let mut s =
+        String::from(".kernel t\nld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nld.arg r3, [3]\nmov r4, %lane\n");
     for (base, n, p) in [(ba, ra, 0), (bb, rb, 1), (bc, rc, 2)] {
         let words = matrix::words(tile, [Frag::A, Frag::B, Frag::Acc][p], ity);
-        s.push_str(&format!("mul.lo.u32 r5, r4, {}\nadd r5, r5, r{p}\n", 4 * n));
+        s.push_str(&format!("mul.u32 r5, r4, {}\nadd r5, r5, r{p}\n", 4 * n));
         for j in 0..n {
-            s.push_str(&format!("mul.lo.u32 r6, r4, {n}\nadd r6, r6, {j}\nsetp.lt.u32 p0, r6, {words}\n"));
+            s.push_str(&format!("mul.u32 r6, r4, {n}\nadd r6, r6, {j}\ncmp.lt.u32 p0, r6, {words}\n"));
             s.push_str(&format!("@p0 ld.global.b32 r{}, [r5+{}]\n", base + j, 4 * j));
         }
     }
     let v = |b: usize, n: usize| format!("{{r{}..r{}}}", b, b + n - 1);
     s.push_str(&format!("{op} {}, {}, {}, {}\n", v(bc, rc), v(ba, ra), v(bb, rb), v(bc, rc)));
     let words = matrix::words(tile, Frag::Acc, ity);
-    s.push_str(&format!("mul.lo.u32 r5, r4, {}\nadd r5, r5, r3\n", 4 * rc));
+    s.push_str(&format!("mul.u32 r5, r4, {}\nadd r5, r5, r3\n", 4 * rc));
     for j in 0..rc {
-        s.push_str(&format!("mul.lo.u32 r6, r4, {rc}\nadd r6, r6, {j}\nsetp.lt.u32 p0, r6, {words}\n"));
+        s.push_str(&format!("mul.u32 r6, r4, {rc}\nadd r6, r6, {j}\ncmp.lt.u32 p0, r6, {words}\n"));
         s.push_str(&format!("@p0 st.global.b32 [r5+{}], r{}\n", 4 * j, bc + j));
     }
     s
@@ -184,12 +183,12 @@ fn sg_dot_matches_a_scalar_reference() {
     let mut g = Gpu::new(cfg).unwrap();
     let k = Gpu::assemble(
         ".kernel d
-        ld.param r0, [0]
-        mov r1, %laneid
+        ld.arg r0, [0]
+        mov r1, %lane
         cvt.f32.u32 r2, r1          // a = lane
         add.f32 r3, r2, 0.5         // b = lane + 0.5
         mov r5, 7
-        setp.lt.u32 p0, r1, 20
+        cmp.lt.u32 p0, r1, 20
         @p0 xop.dot r5, r2, r3      // lanes 0..19
         shl r6, r1, 2
         add r6, r6, r0
@@ -305,10 +304,10 @@ impl UnitProvider for TestProvider {
 }
 
 const ADD_KERNEL: &str = ".kernel a
-    ld.param r0, [0]
-    mov r1, %tid.x
-    mov r2, %ctaid.x
-    mad.lo.u32 r3, r2, %ntid.x, r1
+    ld.arg r0, [0]
+    mov r1, %lid.x
+    mov r2, %wgid.x
+    mad.u32 r3, r2, %wgsize.x, r1
     add r4, r3, 1000
     xop.add r5, r3, r4
     xop.add r6, r5, r5
@@ -354,10 +353,10 @@ fn python_units_force_one_host_thread() {
 fn builtin_units_are_identical_on_one_and_four_host_threads() {
     let k = Gpu::assemble(
         ".kernel s
-        ld.param r0, [0]
-        mov r1, %tid.x
-        mov r2, %ctaid.x
-        mad.lo.u32 r3, r2, %ntid.x, r1
+        ld.arg r0, [0]
+        mov r1, %lid.x
+        mov r2, %wgid.x
+        mad.u32 r3, r2, %wgsize.x, r1
         cvt.f32.u32 r4, r3
         xop.dot r5, r4, r4
         xop.dot r6, r5, r4

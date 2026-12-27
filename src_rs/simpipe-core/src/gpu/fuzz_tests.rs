@@ -22,7 +22,7 @@ struct G {
     /// the paths one after the other and the collectives of the paths see
     /// different lanes than under ITS or MIMD.
     coll: bool,
-    /// Emit `bar.sync` (with collectives, only at the top level: a barrier
+    /// Emit `barrier.wait` (with collectives, only at the top level: a barrier
     /// that only some threads reach waits for the others to exit, which
     /// splits warps differently under each model).
     bars: bool,
@@ -58,7 +58,7 @@ impl G {
         let k = self.rnd(mask + 1);
         let cmp = ["eq", "ne", "lt", "ge"][self.rnd(4) as usize];
         self.line(&format!("and r7, r{a}, {mask}"));
-        self.line(&format!("setp.{cmp}.u32 p{p}, r7, {k}"));
+        self.line(&format!("cmp.{cmp}.u32 p{p}, r7, {k}"));
         if self.rnd(2) == 0 {
             format!("@p{p} ")
         } else {
@@ -77,7 +77,7 @@ impl G {
         };
         if op == "mad.lo" {
             let c = self.rnd(7);
-            self.line(&format!("{guard}mad.lo.u32 r{d}, r{a}, {b}, r{c}"));
+            self.line(&format!("{guard}mad.u32 r{d}, r{a}, {b}, r{c}"));
         } else {
             self.line(&format!("{guard}{op}.u32 r{d}, r{a}, {b}"));
         }
@@ -98,7 +98,7 @@ impl G {
                         "r7".to_string()
                     }
                     _ => {
-                        self.line("mov r7, %laneid");
+                        self.line("mov r7, %lane");
                         let k = self.rnd(5);
                         self.line(&format!("add r7, r7, {k}"));
                         "r7".to_string()
@@ -108,13 +108,13 @@ impl G {
             }
             4 => {
                 self.cond(6);
-                self.line(&format!("{g}vote.ballot.b32 r{d}, p6"));
+                self.line(&format!("{g}sgvote.ballot.b32 r{d}, p6"));
             }
             _ => {
                 self.cond(6);
                 let mode = ["any", "all"][self.rnd(2) as usize];
                 self.line(&format!("{g}vote.{mode}.pred p7, p6"));
-                self.line(&format!("selp.u32 r{d}, 7, r{d}, p7"));
+                self.line(&format!("sel.u32 r{d}, 7, r{d}, p7"));
             }
         }
     }
@@ -153,7 +153,7 @@ impl G {
                 let a = self.rnd(7);
                 self.line(&format!("and r{ctr}, r{a}, 7"));
                 self.line(&format!("L{top}:"));
-                self.line(&format!("setp.eq.u32 p2, r{ctr}, 0"));
+                self.line(&format!("cmp.eq.u32 p2, r{ctr}, 0"));
                 self.line(&format!("@p2 bra L{end}"));
                 let mut inner = loops.to_vec();
                 inner.push((cont, end));
@@ -184,7 +184,7 @@ impl G {
                     self.line(&format!("{g}exit"));
                 }
             }
-            16 if self.bars && (!self.coll || (depth == 0 && loops.is_empty())) => self.line("bar.sync"),
+            16 if self.bars && (!self.coll || (depth == 0 && loops.is_empty())) => self.line("barrier.wait"),
             17 | 18 if self.coll && (self.coll_loops || loops.is_empty()) => self.collective(),
             _ => self.alu(""),
         }
@@ -201,9 +201,9 @@ fn gen_kernel(seed: u64, coll: bool, bars: bool, coll_loops: bool) -> String {
         bars,
         coll_loops,
     };
-    g.line("ld.param r8, [0]\nld.param r7, [1]\nmov r6, %tid.x\nmad.lo.u32 r6, %ctaid.x, %ntid.x, r6");
+    g.line("ld.arg r8, [0]\nld.arg r7, [1]\nmov r6, %lid.x\nmad.u32 r6, %wgid.x, %wgsize.x, r6");
     g.line("shl r9, r6, 2\nadd r7, r7, r9\nld.global.u32 r0, [r7]\nshl r9, r6, 5\nadd r9, r9, r8");
-    g.line("mul.lo.u32 r1, r0, 2654435761\nxor r1, r1, r6\nshr.u32 r2, r0, 7\nadd r3, r6, 17\nmov r4, 0\nmov r5, 1");
+    g.line("mul.u32 r1, r0, 2654435761\nxor r1, r1, r6\nshr.u32 r2, r0, 7\nadd r3, r6, 17\nmov r4, 0\nmov r5, 1");
     let n = 4 + g.rnd(8);
     g.block(0, &[], n);
     g.store_state("");
@@ -523,7 +523,7 @@ fn extreme_configurations_do_not_overflow() {
         let desc = format!("{i}: {}", serde_json::to_string(&c).unwrap());
         let res = std::panic::catch_unwind(|| {
             let g = Gpu::new(c.clone())?;
-            let k = Gpu::assemble("mov r1, %tid.x\nadd r2, r1, 1\n").unwrap();
+            let k = Gpu::assemble("mov r1, %lid.x\nadd r2, r1, 1\n").unwrap();
             let _ = g.occupancy(&k, [64, 1, 1]);
             Ok::<_, SimError>(())
         });

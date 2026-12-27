@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use eframe::egui::RichText;
 use serde_json::Value;
 use simpipe_core::gpu;
+use simpipe_core::gpu::plan::{PlanBuffer, PlanFile, PlanLaunch};
 
 use crate::theme;
 
-use crate::worker::{BufSpec, BufType};
+use crate::worker::BufSpec;
 
 /// A grid, block, buffers and scalars for the Launch tab.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,8 +34,49 @@ pub struct GpuProgram {
     pub launch: Option<LaunchSetup>,
     /// The GPU preset a plan names.
     pub preset: Option<String>,
-    /// What the user should know (a plan opened as one kernel).
+    /// What the user should know.
     pub note: Option<String>,
+    /// The launch plan the program runs (a plan file, or a kernel whose
+    /// inputs come from a plan).
+    pub plan: Option<Box<PlanSetup>>,
+    /// The kernel file and the kernel picked in it.
+    pub file: Option<(PathBuf, Option<String>)>,
+}
+
+/// A launch plan opened in the app. It runs whole: every copy, launch and
+/// event on its streams, with the buffers, scalars and grids it gives.
+#[derive(Clone, Debug)]
+pub struct PlanSetup {
+    pub path: PathBuf,
+    /// The plan as the engine reads it.
+    pub file: PlanFile,
+    /// The buffers with their host data (not allocated: `addr` is 0).
+    pub buffers: Vec<PlanBuffer>,
+    pub launches: Vec<PlanLaunch>,
+    /// Every command: (stream, kind, the buffer, kernel or event it names).
+    pub steps: Vec<(u32, &'static str, String)>,
+    pub commands: usize,
+    pub streams: usize,
+    /// The kernel the Kernel tab shows (its key in `[kernels]`), and its
+    /// SIMT as loaded: an edit of it runs in the plan in its place.
+    pub kernel_key: String,
+    pub kernel_simt: String,
+}
+
+impl PlanSetup {
+    /// The plan's file name.
+    pub fn name(&self) -> String {
+        file_name(&self.path)
+    }
+
+    /// The plan to run with the Kernel tab's `simt` (edited or not).
+    pub fn file_with(&self, simt: &str) -> Result<PlanFile, String> {
+        let mut f = self.file.clone();
+        if simt != self.kernel_simt {
+            f.set_kernel_source(&self.kernel_key, simt).map_err(|e| clean(&e.to_string()))?;
+        }
+        Ok(f)
+    }
 }
 
 /// Whether a file name is a GPU kernel or plan the app opens in GPU mode.
@@ -61,13 +103,14 @@ fn file_name(path: &Path) -> String {
 pub fn load_gpu_file(path: &Path, kernel: Option<&str>) -> Result<GpuProgram, String> {
     let shown = path.display().to_string();
     if simpipe_core::hostpath::has_extension(path, "toml") {
-        return load_plan(path);
+        return load_plan(path, None);
     }
     let name = file_name(path);
     if simpipe_core::hostpath::has_extension(path, "simt") {
         let simt = simpipe_core::hostpath::read_input_string(path, simpipe_core::hostpath::MAX_TEXT_BYTES)
             .map_err(|e| format!("{shown}: {e}"))?;
-        return Ok(GpuProgram { name, simt, launch: None, preset: None, note: None });
+        let file = Some((path.to_path_buf(), kernel.map(String::from)));
+        return Ok(GpuProgram { name, simt, launch: None, preset: None, note: None, plan: None, file });
     }
     let s = path.to_str().ok_or_else(|| format!("{shown}: the path is not valid UTF-8"))?;
     let (_, simt) = gpu::Kernel::from_file(s, kernel).map_err(|e| {
@@ -78,7 +121,8 @@ pub fn load_gpu_file(path: &Path, kernel: Option<&str>) -> Result<GpuProgram, St
             format!("{shown}: {e}")
         }
     })?;
-    Ok(GpuProgram { name, simt, launch: None, preset: None, note: None })
+    let file = Some((path.to_path_buf(), kernel.map(String::from)));
+    Ok(GpuProgram { name, simt, launch: None, preset: None, note: None, plan: None, file })
 }
 
 fn clean(e: &str) -> String {
@@ -90,103 +134,70 @@ fn clean(e: &str) -> String {
     e.to_string()
 }
 
-/// A plan's first launch: its kernel, grid and block, and its buffers and
-/// scalars when its arguments list the buffers first (the Launch tab's
-/// order).
-fn load_plan(path: &Path) -> Result<GpuProgram, String> {
+/// A launch plan, read by the engine's plan parser (every buffer
+/// initializer it accepts: lists, `iota`, `rand`, numbers, typed buffers).
+/// The Kernel tab shows the kernel of `focus` (a kernel file and the kernel
+/// picked in it), else the first kernel the plan launches.
+pub fn load_plan(path: &Path, focus: Option<(&Path, Option<&str>)>) -> Result<GpuProgram, String> {
     let shown = path.display().to_string();
-    let text = simpipe_core::hostpath::read_input_string(path, simpipe_core::hostpath::MAX_TEXT_BYTES)
-        .map_err(|e| format!("{shown}: {e}"))?;
-    let doc = simpipe_core::archlib::parse_text(&text, true).map_err(|e| format!("{shown}: {e}"))?;
-    let err = |m: &str| format!("{shown}: {m}");
-    let kernels = doc.get("kernels").and_then(Value::as_object).ok_or_else(|| err("the plan has no [kernels]"))?;
-    let cmds = doc.get("command").and_then(Value::as_array).cloned().unwrap_or_default();
-    let launches: Vec<&Value> = cmds.iter().filter(|c| c.get("launch").is_some()).collect();
+    let err = |m: &str| format!("{shown}: {}", clean(m).trim_start_matches("plan: "));
+    let file = PlanFile::load(&path.to_string_lossy()).map_err(|e| err(&e.to_string()))?;
+    let buffers = file.buffers().map_err(|e| err(&e.to_string()))?;
+    let launches = file.launches();
+    let kernels = file.kernels();
     let first = launches.first().ok_or_else(|| err("the plan launches no kernel"))?;
-    let kname = first["launch"].as_str().ok_or_else(|| err("`launch` must name a kernel"))?;
-    let spec = kernels.get(kname).ok_or_else(|| err(&format!("unknown kernel `{kname}`")))?;
-    let sub = spec.get("name").and_then(Value::as_str);
-    let dir = path.parent().unwrap_or(Path::new(""));
-    let simt = match (spec.get("file").and_then(Value::as_str), spec.get("source").and_then(Value::as_str)) {
-        (Some(f), _) => {
-            let p = resolve_kernel(f, dir).ok_or_else(|| err(&format!("kernel file `{f}` not found")))?;
-            load_gpu_file(&p, sub)?.simt
-        }
-        (None, Some(src)) => src.to_string(),
-        _ => return Err(err(&format!("kernel `{kname}` needs `file` or `source`"))),
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     };
-    let dims = |v: Option<&Value>| -> [u32; 3] {
-        match v {
-            Some(Value::Number(n)) => [n.as_u64().unwrap_or(1) as u32, 1, 1],
-            Some(Value::Array(a)) => {
-                let g = |i: usize| a.get(i).and_then(Value::as_u64).unwrap_or(1) as u32;
-                [g(0), g(1), g(2)]
-            }
-            _ => [1, 1, 1],
-        }
-    };
-    let bufs = doc.get("buffers").and_then(Value::as_object);
-    let args = first.get("args").and_then(Value::as_array).cloned().unwrap_or_default();
-    // Buffers first, then scalars: the only order the Launch tab passes.
-    let n_buf = args.iter().take_while(|a| a.is_string()).count();
-    let in_order = args[n_buf..].iter().all(|a| !a.is_string());
-    let mut buffers = Vec::new();
-    for a in &args[..n_buf] {
-        let b = bufs.and_then(|t| t.get(a.as_str().unwrap_or_default()));
-        let ty = match b.and_then(|b| b.get("type")).and_then(Value::as_str).unwrap_or("u32") {
-            "f32" => BufType::F32,
-            "i32" => BufType::I32,
-            _ => BufType::U32,
-        };
-        let count = b.and_then(|b| b.get("count")).and_then(Value::as_u64).unwrap_or(1) as usize;
-        let init = b.and_then(|b| b.get("init")).map(|v| v.as_str().map(String::from).unwrap_or(v.to_string()));
-        buffers.push(BufSpec { ty, count, init: init.unwrap_or_else(|| "zero".into()) });
-    }
-    let scalars: Vec<String> = args[n_buf..]
-        .iter()
-        .map(|a| match a {
-            Value::Number(n) if n.is_f64() => {
-                let f = n.as_f64().unwrap_or(0.0);
-                if f.fract() == 0.0 {
-                    format!("{f:.1}")
-                } else {
-                    f.to_string()
-                }
-            }
-            other => other.to_string(),
+    let focused = focus.and_then(|(f, name)| {
+        kernels.iter().find(|k| {
+            k.file.as_deref().is_some_and(|kf| same(kf, f))
+                && (name.is_none() || k.name.is_none() || k.name.as_deref() == name)
         })
-        .collect();
-    let launch = in_order.then(|| LaunchSetup {
-        grid: dims(first.get("grid")),
-        block: dims(first.get("block")),
-        buffers,
-        scalars: scalars.join(" "),
     });
+    let spec = match focused {
+        Some(k) => k,
+        None => kernels
+            .iter()
+            .find(|k| k.key == first.kernel)
+            .ok_or_else(|| err(&format!("unknown kernel `{}`", first.kernel)))?,
+    };
+    let simt = match (&spec.file, &spec.source) {
+        (Some(f), _) => load_gpu_file(f, spec.name.as_deref())?.simt,
+        (None, Some(src)) => src.clone(),
+        (None, None) => return Err(err(&format!("kernel `{}`: its file was not found", spec.key))),
+    };
+    let n = launches.len();
     let note = format!(
-        "{} is a launch plan ({} launch{} on streams); the app opened its first kernel, {kname}. \
-         Run the whole plan with: simpipe gpu --plan {}",
+        "{} runs as a whole launch plan: {} command{}, {n} launch{} on {} stream{}.",
         file_name(path),
-        launches.len(),
-        if launches.len() == 1 { "" } else { "es" },
-        path.display()
+        file.commands(),
+        if file.commands() == 1 { "" } else { "s" },
+        if n == 1 { "" } else { "es" },
+        file.streams().max(1),
+        if file.streams() > 1 { "s" } else { "" },
     );
+    let setup = PlanSetup {
+        path: path.to_path_buf(),
+        commands: file.commands(),
+        streams: file.streams().max(1),
+        steps: file.steps(),
+        buffers,
+        launches,
+        kernel_key: spec.key.clone(),
+        kernel_simt: simt.clone(),
+        file,
+    };
     Ok(GpuProgram {
-        name: format!("{} ({kname})", file_name(path)),
+        name: file_name(path),
         simt,
-        launch,
-        preset: doc.get("preset").and_then(Value::as_str).map(String::from),
+        launch: None,
+        preset: setup.file.preset.clone(),
         note: Some(note),
+        file: spec.file.clone().map(|f| (f, spec.name.clone())),
+        plan: Some(Box::new(setup)),
     })
-}
-
-/// A plan's kernel file: relative to the plan, as given, or a bundled
-/// GPU example.
-fn resolve_kernel(f: &str, dir: &Path) -> Option<PathBuf> {
-    let cands = [dir.join(f), PathBuf::from(f)];
-    if let Some(p) = cands.into_iter().find(|p| p.is_file()) {
-        return Some(p);
-    }
-    simpipe_core::examples::resolve(&format!("gpu/{f}")).or_else(|| simpipe_core::examples::resolve(f))
 }
 
 // ========================================================= saved programs
@@ -371,6 +382,7 @@ impl SavedProgram {
             config: vec![],
             launch: None,
             kernel: None,
+            plan: None,
             saved: Some(meta.to_path_buf()),
             gpu: self.is_gpu(),
         }
@@ -1260,17 +1272,28 @@ mod tests {
     }
 
     #[test]
-    fn plans_open_their_first_launch() {
+    fn plans_open_as_whole_plans() {
         let k = load_gpu_file(&ex("gpu/plans/serial.toml"), None).unwrap();
-        assert_eq!(k.name, "serial.toml (vadd)");
+        assert_eq!(k.name, "serial.toml");
         assert_eq!(k.preset.as_deref(), Some("edu-small"));
-        let l = k.launch.expect("vadd takes its buffers first");
-        assert_eq!((l.grid, l.block), ([16, 1, 1], [256, 1, 1]));
-        assert_eq!(l.buffers.len(), 3);
-        assert_eq!((l.buffers[0].ty, l.buffers[0].count, l.buffers[0].init.as_str()), (BufType::F32, 4096, "iota"));
-        assert_eq!(l.buffers[2].init, "zero");
-        assert_eq!(l.scalars, "4096");
-        assert!(k.note.unwrap().contains("simpipe gpu --plan"));
+        assert!(k.launch.is_none(), "a plan runs whole, not as one launch");
+        let p = k.plan.expect("the plan");
+        assert_eq!((p.commands, p.launches.len(), p.kernel_key.as_str()), (8, 2, "vadd"));
+        assert_eq!((p.launches[0].grid, p.launches[0].block), ([16, 1, 1], [256, 1, 1]));
+        let a = p.buffers.iter().find(|b| b.name == "a").unwrap();
+        assert_eq!((a.count, f32::from_bits(a.host[3])), (4096, 3.0));
+        assert!(k.note.unwrap().contains("runs as a whole launch plan"));
+        // Inline lists of values (the SHOC MD positions) read through the
+        // engine's parser.
+        let md = load_gpu_file(&ex("gpu/plans/tp-md.toml"), None).unwrap().plan.unwrap();
+        let pos = md.buffers.iter().find(|b| b.name == "position").unwrap();
+        assert_eq!((pos.count, f32::from_bits(pos.host[0])), (2048, 1.46875));
+        assert_eq!(pos.init.describe(pos.elem, pos.count), "2048 values");
+        // A kernel of a plan, focused: lud's second kernel.
+        let lud = ex("gpu/thirdparty/rodinia/lud.simt");
+        let k = load_plan(&ex("gpu/plans/tp-lud.toml"), Some((&lud, Some("lud_perimeter")))).unwrap();
+        assert!(k.simt.contains("lud_perimeter"), "{}", &k.simt[..80.min(k.simt.len())]);
+        assert_eq!(k.plan.unwrap().kernel_key, "perimeter");
     }
 
     #[test]

@@ -48,7 +48,15 @@
 //!   Dashboard card wider than its column is reported on standard error
 //!   (`overflow: ...`), for layout checks, and so is every widget a shot
 //!   shows cut at the right edge of its panel or container
-//!   (`widgets::horizontal_overflows`).
+//!   (`widgets::horizontal_overflows`), as is every pair of texts painted
+//!   over each other (`overlap: ...`, `widgets::text_overlaps`).
+//! * `SIMPIPE_UI_BUFFER_SHOW=<n>`: the Buffers tab shows the first `n`
+//!   elements of each buffer; `SIMPIPE_UI_MEMORY_OPEN=<level>[,<level>]`
+//!   opens these levels of the Memory tab's caches table (`l1d`, `l2`) and
+//!   scrolls the table into view (an empty list only scrolls).
+//! * `SIMPIPE_UI_COMPARE=running|stopped`: the Compare shot runs the whole
+//!   program on both machines and captures the runs in progress, or stops
+//!   them at once and captures the stopped state.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -75,6 +83,21 @@ fn save_png(path: &std::path::Path, img: &egui::ColorImage) {
 }
 
 // ------------------------------------------------------------- screenshots
+/// The Compare shot's runs (`SIMPIPE_UI_COMPARE`): in progress, or stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompareState {
+    Running,
+    Stopped,
+}
+
+fn compare_state() -> Option<CompareState> {
+    match std::env::var("SIMPIPE_UI_COMPARE").ok()?.as_str() {
+        "running" => Some(CompareState::Running),
+        "stopped" => Some(CompareState::Stopped),
+        _ => None,
+    }
+}
+
 enum Phase {
     Start,
     Warm(u32),
@@ -92,8 +115,11 @@ enum Shot {
     Step,
     /// The Compare tab after running the showcase program on two machines.
     Compare,
-    /// The Settings window.
-    Settings,
+    /// The Settings window at a section (0: Appearance; see
+    /// [`SETTINGS_SHOTS`]).
+    Settings(usize),
+    /// Extra Python components states (see [`PY_EXTRA_SHOTS`]).
+    PyExtra(usize),
     /// The Cores tab with a pthreads program on this many cores
     /// (`sim.multithreaded`).
     CoresMt(u32),
@@ -122,6 +148,15 @@ pub const FILE_SHOTS: [&str; 12] = [
     "load-error",
     "export",
 ];
+
+/// The Settings views captured by [`Shot::Settings`]: each section, a
+/// search, and a reset waiting for its confirmation.
+pub const SETTINGS_SHOTS: [&str; 10] =
+    ["appearance", "simulation", "console", "files", "python", "keyboard", "data", "about", "search", "confirm"];
+
+/// More Python components states (`SIMPIPE_UI_SHOTS_ONLY=python`), named
+/// after the others so their numbers stay.
+pub const PY_EXTRA_SHOTS: [&str; 7] = ["details", "turnoff", "cancelled", "network", "proxy", "disk", "status-update"];
 
 /// The Python components states captured by [`Shot::Python`].
 pub const PY_SHOTS: [&str; 14] = [
@@ -171,13 +206,11 @@ impl Shots {
                 .filter(|t| !matches!(t, Tab::Home | Tab::Compare | Tab::Cores))
                 .map(|&t| Shot::Tab(Mode::Cpu, t)),
         );
-        plan.extend(
-            Tab::GPU.iter().filter(|t| !matches!(t, Tab::Console | Tab::Home)).map(|&t| Shot::Tab(Mode::Gpu, t)),
-        );
+        plan.extend(Tab::GPU.iter().filter(|t| !matches!(t, Tab::Home)).map(|&t| Shot::Tab(Mode::Gpu, t)));
         plan.extend((0..4).map(Shot::Wizard));
         plan.push(Shot::Step);
         plan.push(Shot::Compare);
-        plan.push(Shot::Settings);
+        plan.extend((0..SETTINGS_SHOTS.len()).map(Shot::Settings));
         // The Cores shots run last: they pause, reload and reconfigure.
         plan.push(Shot::Tab(Mode::Cpu, Tab::Cores));
         // SIMPIPE_UI_CORES_MT="2,4" picks the core counts of these shots.
@@ -194,15 +227,18 @@ impl Shots {
         plan.extend((0..PY_SHOTS.len()).map(Shot::Python));
         plan.push(Shot::DashLive);
         plan.extend((0..FILE_SHOTS.len()).map(Shot::Files));
+        plan.extend((0..PY_EXTRA_SHOTS.len()).map(Shot::PyExtra));
         // File numbers follow the full plan, with the shots added later (the
         // Architecture tab, Compare, Settings) numbered after everything
         // else, so that adding them kept the names of the other screenshots.
         let late = |s: &Shot| {
             matches!(
                 s,
-                Shot::Tab(_, Tab::Architecture | Tab::Cores | Tab::GpuCores)
+                Shot::Tab(_, Tab::Architecture | Tab::Cores | Tab::GpuCores | Tab::Events)
+                    | Shot::Tab(Mode::Gpu, Tab::Console)
                     | Shot::Compare
-                    | Shot::Settings
+                    | Shot::Settings(_)
+                    | Shot::PyExtra(_)
                     | Shot::CoresMt(_)
                     | Shot::CoresLive
                     | Shot::Python(_)
@@ -218,7 +254,7 @@ impl Shots {
                 Shot::Tab(Mode::Cpu, Tab::Architecture) => regular,
                 Shot::Tab(Mode::Gpu, Tab::Architecture) => regular + 1,
                 Shot::Compare => regular + 2,
-                Shot::Settings => regular + 3,
+                Shot::Settings(_) => regular + 3,
                 Shot::Tab(Mode::Cpu, Tab::Cores) => regular + 4,
                 Shot::CoresMt(n) if *n <= 4 => regular + 5,
                 Shot::CoresMt(_) => regular + 6,
@@ -227,6 +263,10 @@ impl Shots {
                 Shot::Python(k) => regular + 9 + k,
                 Shot::DashLive => regular + 9 + PY_SHOTS.len(),
                 Shot::Files(k) => regular + 10 + PY_SHOTS.len() + k,
+                Shot::Tab(Mode::Cpu, Tab::Events) => regular + 10 + PY_SHOTS.len() + FILE_SHOTS.len(),
+                Shot::Tab(Mode::Gpu, Tab::Events) => regular + 11 + PY_SHOTS.len() + FILE_SHOTS.len(),
+                Shot::Tab(Mode::Gpu, Tab::Console) => regular + 12 + PY_SHOTS.len() + FILE_SHOTS.len(),
+                Shot::PyExtra(k) => regular + 13 + PY_SHOTS.len() + FILE_SHOTS.len() + k,
                 _ => {
                     k += 1;
                     k - 1
@@ -244,7 +284,8 @@ impl Shots {
                 Shot::Wizard(_) => keep.iter().any(|k| k == "wizard"),
                 Shot::Step => keep.iter().any(|k| k == "step"),
                 Shot::Compare => keep.iter().any(|k| k == "compare"),
-                Shot::Settings => keep.iter().any(|k| k == "settings"),
+                Shot::Settings(_) => keep.iter().any(|k| k == "settings"),
+                Shot::PyExtra(_) => keep.iter().any(|k| k == "python"),
                 Shot::CoresMt(_) => keep.iter().any(|k| k == "cores"),
                 Shot::CoresLive => keep.iter().any(|k| k == "cores-live"),
                 Shot::DashLive => keep.iter().any(|k| k == "dashboard-live"),
@@ -281,7 +322,9 @@ fn shot_name(i: usize, shot: Shot) -> String {
         Shot::Wizard(k) => format!("{:02}-wizard-{}.png", i, crate::wizard::STEPS[k].to_lowercase()),
         Shot::Step => format!("{i:02}-cpu-pipeline-step.png"),
         Shot::Compare => format!("{i:02}-cpu-compare.png"),
-        Shot::Settings => format!("{i:02}-settings.png"),
+        Shot::Settings(0) => format!("{i:02}-settings.png"),
+        Shot::Settings(k) => format!("{i:02}-settings-{}.png", SETTINGS_SHOTS[k]),
+        Shot::PyExtra(k) => format!("{i:02}-settings-python-{}.png", PY_EXTRA_SHOTS[k]),
         Shot::CoresMt(n) => format!("{i:02}-cpu-cores-{n}core.png"),
         Shot::CoresLive => format!("{i:02}-gpu-cores-live.png"),
         Shot::DashLive => format!("{i:02}-gpu-dashboard-live.png"),
@@ -305,27 +348,27 @@ fn sample_gpu_unit(i: usize) -> serde_json::Value {
     serde_json::json!({ "name": name, "impl": imp, "units": units, "latency": 4 + 2 * i as u64, "interval": 1 })
 }
 
+/// A file of the bundled examples (`examples/...`), found as the app finds
+/// them (`SIMPIPE_EXAMPLES`, next to the executable, such as the macOS
+/// bundle's `Contents/Resources`, the current directory, then the installed
+/// locations), so screenshot mode works in an installed app too. The
+/// checkout the app was built from is the last resort.
+fn bundled(rel: &str) -> PathBuf {
+    simpipe_core::examples::resolve(rel)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel))
+}
+
 /// A bundled example program by name.
 fn example_bin(name: &str) -> PathBuf {
-    let rel = format!("examples/bin/riscv/{name}");
-    let here = PathBuf::from(&rel);
-    if here.exists() {
-        return here;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
+    bundled(&format!("examples/bin/riscv/{name}"))
 }
 
 /// The program the wizard screenshots import (`SIMPIPE_UI_WIZARD_FILE` overrides it).
 fn wizard_file() -> PathBuf {
-    if let Some(p) = std::env::var_os("SIMPIPE_UI_WIZARD_FILE") {
-        return PathBuf::from(p);
+    match std::env::var_os("SIMPIPE_UI_WIZARD_FILE") {
+        Some(p) => PathBuf::from(p),
+        None => bundled("examples/bin/riscv/coremark"),
     }
-    let rel = "examples/bin/riscv/coremark";
-    let here = PathBuf::from(rel);
-    if here.exists() {
-        return here;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel)
 }
 
 impl App {
@@ -554,6 +597,18 @@ impl App {
         let mut done = false;
         match s.phase {
             Phase::Start => {
+                // Texts painted over each other are reported with the overflows.
+                ctx.add_plugin(crate::widgets::TextOverlapCheck);
+                // SIMPIPE_UI_BUFFER_SHOW=<n>: the Buffers tab shows n elements.
+                if let Some(n) = std::env::var("SIMPIPE_UI_BUFFER_SHOW").ok().and_then(|v| v.parse().ok()) {
+                    self.buffer_show = n;
+                }
+                // SIMPIPE_UI_MEMORY_OPEN=l1d[,l2]: these cache levels start open.
+                if let Ok(levels) = std::env::var("SIMPIPE_UI_MEMORY_OPEN") {
+                    for l in levels.split(',').filter(|l| !l.trim().is_empty()) {
+                        ctx.data_mut(|d| d.insert_temp(crate::views::cache_level_open_id(l.trim()), true));
+                    }
+                }
                 // Saved programs of the captures live with them, never in the user's folder.
                 self.programs_dir = s.dir.join("programs");
                 let _ = std::fs::remove_dir_all(&self.programs_dir);
@@ -597,7 +652,8 @@ impl App {
                     self.pick_cores_sg();
                 }
                 let gpu_settled = if live { self.gpu_paused_past(pause_at()) } else { !self.gpu_busy };
-                if n == 0 && settled && gpu_settled && !dry_busy && !wizard_moving && !self.compare.busy() {
+                let compare_settled = !self.compare.busy() || compare_state() == Some(CompareState::Running);
+                if n == 0 && settled && gpu_settled && !dry_busy && !wizard_moving && compare_settled {
                     // Layout check: anything the shot shows cut at a right edge.
                     let name = shot_name(s.numbers[s.idx], s.plan[s.idx]);
                     for o in crate::widgets::horizontal_overflows(ctx) {
@@ -608,6 +664,17 @@ impl App {
                             o.rect.top(),
                             o.rect.bottom(),
                             o.visible.right()
+                        );
+                    }
+                    for o in crate::widgets::last_text_overlaps(ctx) {
+                        eprintln!(
+                            "overlap: {name}: texts {:?} and {:?} overlap at x {:.0}..{:.0}, y {:.0}..{:.0}",
+                            o.a,
+                            o.b,
+                            o.rect.left(),
+                            o.rect.right(),
+                            o.rect.top(),
+                            o.rect.bottom()
                         );
                     }
                     let slot = s.slot.clone();
@@ -650,10 +717,8 @@ impl App {
                 );
             }
             // Surface warnings and errors from the session (toasts are not captured).
-            for (t, m, l) in &self.log {
-                if *l != crate::app::Level::Info {
-                    eprintln!("{t} {m}");
-                }
+            for e in self.events.iter().filter(|e| e.level != crate::app::Level::Info) {
+                eprintln!("{}", e.to_text());
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
@@ -665,6 +730,8 @@ impl App {
         s.entered = std::time::Instant::now();
         // Shots after the Settings window close it.
         self.session.settings_open = false;
+        self.session.ui.confirm = None;
+        self.session.ui.query.clear();
         self.py.sheet = None;
         self.py.untrusted = None;
         let (mode, tab) = match s.plan[s.idx] {
@@ -741,14 +808,39 @@ impl App {
                 self.tab = Tab::Compare;
                 self.compare.base = [crate::compare::Base::Current, crate::compare::Base::Preset("ooo-small".into())];
                 self.compare.max_insts = 2_000_000;
+                // SIMPIPE_UI_COMPARE=running captures the runs in progress
+                // (the whole program), =stopped right after a Stop.
+                let state = compare_state();
+                if state.is_some() {
+                    self.compare.max_insts = 0;
+                }
                 self.compare_start();
+                if state == Some(CompareState::Stopped) {
+                    self.compare_stop(None);
+                }
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
-            Shot::Settings => {
+            Shot::Settings(k) => {
+                self.mode = Mode::Cpu;
+                self.tab = Tab::Dashboard;
+                self.settings_shot_state(SETTINGS_SHOTS[k]);
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
+            Shot::PyExtra(k) => {
+                if self.running {
+                    self.toggle_run();
+                }
                 self.mode = Mode::Cpu;
                 self.tab = Tab::Dashboard;
                 self.session.settings_open = true;
+                // The machine of the showcase again (the Python machine
+                // shots changed it).
+                if let Some(c) = simpipe_core::config::preset(&self.preset) {
+                    self.cfg_value = serde_json::to_value(crate::app::ui_cpu_defaults(c)).unwrap_or_default();
+                }
+                self.py_shot_named(PY_EXTRA_SHOTS[k]);
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
@@ -775,8 +867,10 @@ impl App {
             Shot::CoresMt(n) if s.cores_loaded != n => {
                 // A pthreads program on `n` cores: four cores show the
                 // overview and the threads table, sixteen the compact grid
-                // beside a core's details.
+                // beside a core's details. An import wizard left open by
+                // the shots before must not cover them.
                 self.session.settings_open = false;
+                self.wizard.close();
                 if self.running {
                     self.toggle_run();
                 }
@@ -843,13 +937,28 @@ impl App {
         if mode == Mode::Gpu && self.mode != Mode::Gpu {
             self.enter_gpu_showcase(true);
         }
+        if tab == Tab::Events && self.events.counts()[1] + self.events.counts()[2] == 0 {
+            self.shot_warnings();
+        }
         self.mode = mode;
         self.tab = tab;
+        self.toasts.clear();
         Phase::Settle(if tab == Tab::Pipeline { 40 } else { 24 })
     }
 }
 
 impl App {
+    /// A warning and an error for the Events shots, from the app's own
+    /// paths: a kernel that does not assemble (then the original again) and
+    /// a program file that does not exist.
+    fn shot_warnings(&mut self) {
+        let src = std::mem::replace(&mut self.kernel_src, "kernel scale\n  ld.global r1, [r0]\n  fmul r2, r1\n".into());
+        self.assemble();
+        self.kernel_src = src;
+        self.assemble();
+        self.open_path(std::path::Path::new("inputs/matrix-512.bin"));
+    }
+
     /// GPU mode with the showcase kernel (`SIMPIPE_UI_GPU_KERNEL` or the
     /// built-in vector add), launched when `launch`.
     fn enter_gpu_showcase(&mut self, launch: bool) {
@@ -1490,11 +1599,12 @@ pub(crate) fn finale_tiles() -> crate::arch::finale::Finale {
             let mut g = simpipe_core::gpu::Gpu::new(cfg.clone()).map_err(|e| e.to_string())?;
             let words = (n * n) as usize;
             let mut params = Vec::new();
-            for (i, init) in ["rand", "rand", "zero"].iter().enumerate() {
+            let mut stream = simpipe_core::gpu::init::Stream::default();
+            for init in ["rand", "rand", "zero"] {
                 let spec =
                     crate::worker::BufSpec { ty: crate::worker::BufType::F32, count: words, init: init.to_string() };
                 let a = g.try_alloc(4 * words as u64).map_err(|e| e.to_string())?;
-                g.write_u32s(a, &spec.initial_words(i)?);
+                g.write_u32s(a, &spec.initial_words(&mut stream)?);
                 params.push(a as u32);
             }
             params.push(n);

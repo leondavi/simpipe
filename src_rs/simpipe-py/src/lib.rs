@@ -6,8 +6,9 @@
 //! sweeps parallelize across threads.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use pyo3::exceptions::{PyKeyboardInterrupt, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -17,6 +18,7 @@ use simpipe_core::config::{self, SimConfig};
 use simpipe_core::gpu;
 use simpipe_core::isa::run_functional;
 use simpipe_core::meta::file_name;
+use simpipe_core::pace::Pacer;
 use simpipe_core::sim::{Program, RunIo, Simulation};
 use simpipe_core::SimError;
 
@@ -84,6 +86,24 @@ fn elems(what: &str, addr: u64, n: usize, size: u64, space: Space, read: bool) -
     range(what, addr, bytes, space, read)
 }
 
+/// A `stop` callback for paced runs (`run_plan_paced`): checks for
+/// signals (Ctrl-C), taking the GIL briefly, and keeps the error it raised
+/// in `pending`.
+fn signal_check(pending: &mut Option<PyErr>) -> impl FnMut() -> bool + '_ {
+    move || match Python::attach(|py| py.check_signals()) {
+        Ok(()) => false,
+        Err(e) => {
+            *pending = Some(e);
+            true
+        }
+    }
+}
+
+/// The error of a paced run that `signal_check` stopped.
+fn stopped(pending: Option<PyErr>) -> PyErr {
+    pending.unwrap_or_else(|| PyKeyboardInterrupt::new_err("the run was interrupted"))
+}
+
 /// A lock whose holder panicked leaves the object unusable.
 fn poisoned() -> PyErr {
     PyRuntimeError::new_err("this object is unusable after an internal error in an earlier call")
@@ -131,7 +151,10 @@ fn make_program(
     Ok(if let Some(p) = path {
         // A bundled program by name (`coremark`, `dep_chain.s`) when no such
         // file exists here.
-        match simpipe_core::examples::resolve(p).filter(|_| !std::path::Path::new(p).exists()) {
+        // An existing file is taken as given, without looking for the
+        // examples.
+        let bundled = if std::path::Path::new(p).exists() { None } else { simpipe_core::examples::resolve(p) };
+        match bundled {
             Some(b) => Program::from_file(&b.to_string_lossy()).map_err(err)?,
             None => Program::from_file(p).map_err(err)?,
         }
@@ -162,6 +185,9 @@ struct Simulation_ {
     /// Set by `interrupt()` (from any thread, without the lock); `run()`
     /// checks it between steps.
     interrupt: AtomicBool,
+    /// Calls waiting for the lock: a long run or step lets them through
+    /// between its steps (the lock alone would let it take itself back).
+    waiters: AtomicUsize,
 }
 
 #[pymethods]
@@ -217,29 +243,52 @@ impl Simulation_ {
             }
             sim
         };
-        Ok(Simulation_ { inner: Mutex::new(sim), interrupt: AtomicBool::new(false) })
+        Ok(Simulation_ { inner: Mutex::new(sim), interrupt: AtomicBool::new(false), waiters: AtomicUsize::new(0) })
     }
 
     /// Advance at most `cycles` cycles; returns True while not finished.
+    /// A long step runs in pieces of about 50 ms of host time, each under
+    /// the lock with the GIL released; Ctrl-C between them raises
+    /// `KeyboardInterrupt`, leaving the simulation where it stopped (the
+    /// results do not depend on the pieces).
     fn step(&self, py: Python<'_>, cycles: u64) -> PyResult<bool> {
-        self.with(py, |s| s.step(cycles).map_err(err))?
+        let mut left = cycles;
+        let mut pace = Pacer::cpu();
+        loop {
+            let n = left.min(pace.cycles());
+            let t0 = Instant::now();
+            let more = self.with_step(py, |s| s.step(n))?.map_err(err)?;
+            pace.took(t0.elapsed());
+            left -= n;
+            if !more || left == 0 {
+                return Ok(more);
+            }
+            py.check_signals()?;
+        }
     }
 
-    /// Run to completion; returns statistics as JSON. Ctrl-C (SIGINT)
-    /// interrupts it with `KeyboardInterrupt`, leaving the simulation where
-    /// it stopped; the results do not depend on whether it was checked.
+    /// Run to completion; returns statistics as JSON. The run goes in steps
+    /// of about 50 ms of host time, each under the lock with the GIL
+    /// released (so other threads can look at the simulation in between).
+    /// Ctrl-C (SIGINT) or `interrupt()` between steps raises
+    /// `KeyboardInterrupt`, leaving the simulation where it stopped; the
+    /// results do not depend on the steps.
     fn run(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |s| {
-            // The steps of `Simulation::run`, with a check for signals
-            // between them (which takes the GIL briefly).
-            while s.run_step().map_err(err)? {
-                if self.interrupt.swap(false, Ordering::Relaxed) {
-                    return Err(PyKeyboardInterrupt::new_err("the run was interrupted"));
-                }
-                Python::attach(|py| py.check_signals())?;
+        let mut pace = Pacer::cpu();
+        loop {
+            let n = pace.cycles();
+            let t0 = Instant::now();
+            let more = self.with_step(py, |s| s.run_step_for(n))?.map_err(err)?;
+            pace.took(t0.elapsed());
+            if !more {
+                break;
             }
-            Ok(s.stats().to_json())
-        })?
+            if self.interrupt.swap(false, Ordering::Relaxed) {
+                return Err(PyKeyboardInterrupt::new_err("the run was interrupted"));
+            }
+            py.check_signals()?;
+        }
+        self.with(py, |s| s.stats().to_json())
     }
 
     /// Make the `run()` in progress (or the next one) stop with
@@ -252,7 +301,7 @@ impl Simulation_ {
 
     /// SMARTS-style sampled run (uses `sim.sampling`); returns JSON.
     fn run_sampled(&self, py: Python<'_>) -> PyResult<String> {
-        self.with(py, |s| s.run_sampled().map(|s| serde_json::to_string(&s).unwrap()).map_err(err))?
+        self.with(py, |s| s.run_sampled().map(|s| s.to_json()).map_err(err))?
     }
 
     /// Statistics snapshot as JSON.
@@ -455,7 +504,26 @@ impl Simulation_ {
     /// Run `f` on the simulation. The GIL is released while waiting for the
     /// lock and while `f` runs, so other Python threads keep running.
     fn with<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Simulation) -> R + Send) -> PyResult<R> {
-        py.detach(|| lock(&self.inner).map(|mut s| f(&mut s)))
+        py.detach(|| {
+            self.waiters.fetch_add(1, Ordering::SeqCst);
+            let guard = lock(&self.inner);
+            self.waiters.fetch_sub(1, Ordering::SeqCst);
+            guard.map(|mut s| f(&mut s))
+        })
+    }
+
+    /// [`Simulation_::with`] for one step of a long run or step: calls
+    /// waiting for the lock go first (for at most a few milliseconds), so a
+    /// thread that reads the simulation while it runs waits for one step at
+    /// most.
+    fn with_step<R: Send>(&self, py: Python<'_>, f: impl FnOnce(&mut Simulation) -> R + Send) -> PyResult<R> {
+        py.detach(|| {
+            let t0 = Instant::now();
+            while self.waiters.load(Ordering::SeqCst) > 0 && t0.elapsed() < std::time::Duration::from_millis(20) {
+                std::thread::yield_now();
+            }
+            lock(&self.inner).map(|mut s| f(&mut s))
+        })
     }
 }
 
@@ -945,12 +1013,28 @@ impl Gpu_ {
         cooperative: bool,
     ) -> PyResult<String> {
         let k = &kernel.k;
+        let (gr, bl) = ([grid.0, grid.1, grid.2], [block.0, block.1, block.2]);
         self.with(py, |g| {
-            let (gr, bl) = ([grid.0, grid.1, grid.2], [block.0, block.1, block.2]);
-            let st = if cooperative { g.launch_cooperative(k, gr, bl, &params) } else { g.launch(k, gr, bl, &params) };
-            st.map(|s| s.to_json())
+            // `Gpu::launch` in steps of about 50 ms of host time (the same
+            // results), with a check for Ctrl-C between them. An interrupt
+            // abandons the launch: memory keeps what it wrote so far.
+            let mut run = if cooperative {
+                g.begin_launch_cooperative(k, gr, bl, &params)
+            } else {
+                g.begin_launch(k, gr, bl, &params)
+            }
+            .map_err(err)?;
+            let mut pace = Pacer::gpu();
+            loop {
+                let t0 = Instant::now();
+                if !run.step(pace.cycles()).map_err(err)? {
+                    break;
+                }
+                pace.took(t0.elapsed());
+                Python::attach(|py| py.check_signals())?;
+            }
+            run.finish().map(|s| s.to_json()).map_err(err)
         })?
-        .map_err(err)
     }
     /// Start a launch that advances in steps (see `GpuLaunch`). The device
     /// belongs to the launch until it is finished or abandoned.
@@ -1061,7 +1145,11 @@ impl Gpu_ {
                 o => return Err(bad(&format!("unknown op `{o}`"))),
             }
         }
-        let r = self.with(py, |g| g.run_plan(&plan))?.map_err(err)?;
+        let r = self.with(py, |g| {
+            let mut pending = None;
+            let r = g.run_plan_paced(&plan, &mut Pacer::gpu(), &mut signal_check(&mut pending)).map_err(err)?;
+            r.ok_or_else(|| stopped(pending))
+        })??;
         let data = r.downloads.iter().map(|d| PyBytes::new(py, d)).collect();
         Ok((r.to_json(), data))
     }
@@ -1069,7 +1157,11 @@ impl Gpu_ {
     /// plan order, buffers as JSON: name, type, count, addr).
     fn run_plan_file<'py>(&self, py: Python<'py>, path: &str) -> PyResult<(String, Vec<Bound<'py, PyBytes>>, String)> {
         let pf = gpu::plan::PlanFile::load(path).map_err(err)?;
-        let (r, bufs) = self.with(py, |g| pf.run(g))?.map_err(err)?;
+        let (r, bufs) = self.with(py, |g| {
+            let mut pending = None;
+            let r = pf.run_paced(g, &mut Pacer::gpu(), &mut signal_check(&mut pending)).map_err(err)?;
+            r.ok_or_else(|| stopped(pending))
+        })??;
         let data = r.downloads.iter().map(|d| PyBytes::new(py, d)).collect();
         let b: Vec<serde_json::Value> = bufs
             .iter()
@@ -1113,9 +1205,26 @@ fn over() -> PyErr {
 
 #[pymethods]
 impl GpuLaunch_ {
-    /// Advance at most `cycles` cycles; returns True while unfinished.
+    /// Advance at most `cycles` cycles; returns True while unfinished. A
+    /// long step runs in pieces of about 50 ms of host time, with a check
+    /// for Ctrl-C between them (`KeyboardInterrupt` leaves the launch where
+    /// it stopped, to step or finish later).
     fn step(&self, py: Python<'_>, cycles: u64) -> PyResult<bool> {
-        self.with(py, |l| l.run().step(cycles))?.map_err(err)
+        self.with(py, |l| {
+            let mut left = cycles;
+            let mut pace = Pacer::gpu();
+            loop {
+                let n = left.min(pace.cycles());
+                let t0 = Instant::now();
+                let more = l.run().step(n).map_err(err)?;
+                pace.took(t0.elapsed());
+                left -= n;
+                if !more || left == 0 {
+                    return Ok(more);
+                }
+                Python::attach(|py| py.check_signals())?;
+            }
+        })?
     }
     /// Cycles simulated so far.
     #[getter]
@@ -1130,6 +1239,13 @@ impl GpuLaunch_ {
     /// Statistics of the cycles simulated so far (JSON).
     fn stats(&self, py: Python<'_>) -> PyResult<String> {
         self.with(py, |l| l.run().stats().to_json())
+    }
+    /// `n` bytes of global memory at `addr`, as written so far (at most 1
+    /// GiB per call).
+    fn read<'py>(&self, py: Python<'py>, addr: u64, n: usize) -> PyResult<Bound<'py, PyBytes>> {
+        let len = range("read", addr, n as u64, Space::Device, true)?;
+        let buf = self.with(py, |l| l.run().read_bytes(addr, len))?;
+        Ok(PyBytes::new(py, &buf))
     }
     /// `n` 32-bit words of global memory at `addr`, as written so far.
     fn read_u32(&self, py: Python<'_>, addr: u64, n: usize) -> PyResult<Vec<u32>> {
@@ -1153,10 +1269,25 @@ impl GpuLaunch_ {
         })
     }
     /// Run to the end; returns the final statistics (JSON), exactly those of
-    /// `Gpu.launch`, and gives the device back.
+    /// `Gpu.launch`, and gives the device back. Ctrl-C raises
+    /// `KeyboardInterrupt` and leaves the launch where it stopped (call
+    /// `finish` again to go on, or `abandon`).
     fn finish(&self, py: Python<'_>) -> PyResult<String> {
         py.detach(|| {
-            let l = lock(&self.launch)?.take().ok_or_else(over)?;
+            let mut slot = lock(&self.launch)?;
+            let mut pace = Pacer::gpu();
+            loop {
+                let l = slot.as_mut().ok_or_else(over)?;
+                let t0 = Instant::now();
+                // An error ends the launch; `finish` below reports it.
+                if !l.run().step(pace.cycles()).unwrap_or(false) {
+                    break;
+                }
+                pace.took(t0.elapsed());
+                Python::attach(|py| py.check_signals())?;
+            }
+            let l = slot.take().ok_or_else(over)?;
+            drop(slot);
             let (dev, res) = l.finish();
             *lock(&self.home)? = Some(dev);
             res.map(|s| s.to_json()).map_err(err)
@@ -1206,6 +1337,15 @@ fn opencl_available() -> bool {
     gpu::opencl::compiler_available()
 }
 
+/// The hint for a launch of kernel `name` of `path` whose arguments do not
+/// match: the bundled launch plan that holds its inputs, if any.
+#[pyfunction]
+#[pyo3(signature = (path, name=None))]
+fn plan_hint(path: &str, name: Option<&str>) -> Option<String> {
+    let file = simpipe_core::examples::resolve_gpu(path).unwrap_or_else(|| path.into());
+    gpu::plan::PlanFile::kernel_hint(&file, name)
+}
+
 /// The simpipe version.
 #[pyfunction]
 fn version() -> &'static str {
@@ -1214,6 +1354,11 @@ fn version() -> &'static str {
 
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // The OpenCL compiler search tries this interpreter's ziglang first (a
+    // virtual environment need not be activated).
+    if let Ok(exe) = m.py().import("sys").and_then(|s| s.getattr("executable")).and_then(|e| e.extract::<String>()) {
+        gpu::opencl::set_python_interpreter(&exe);
+    }
     m.add_class::<Simulation_>()?;
     m.add_class::<Kernel_>()?;
     m.add_class::<Gpu_>()?;
@@ -1237,6 +1382,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(gpu_preset_config, m)?)?;
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(opencl_available, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_hint, m)?)?;
     m.add_function(wrap_pyfunction!(gpu_normalize_config, m)?)?;
     m.add_function(wrap_pyfunction!(python_units, m)?)?;
     legacy::register(m)?;

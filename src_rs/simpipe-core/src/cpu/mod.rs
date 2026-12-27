@@ -1,5 +1,6 @@
 //! CPU timing models and their shared building blocks.
 
+pub(crate) mod events;
 pub mod inorder;
 pub mod ooo;
 
@@ -378,6 +379,21 @@ impl FuTable {
         None
     }
 
+    /// A bit identifying the pool that serves `c` (0 past the 64th pool):
+    /// callers that issue several operations in one cycle mark the pools
+    /// [`FuTable::try_issue`] found exhausted, and skip their other
+    /// operations that cycle. (A failed `try_issue` stays failed for the
+    /// rest of the cycle: issuing only makes units busier, and a unit
+    /// shortened by [`FuTable::occupy`] belongs to an operation this pool
+    /// had just accepted.)
+    #[inline]
+    pub fn pool_bit(&self, c: OpClass) -> u64 {
+        match self.map[c.idx()] {
+            Some(m) if m.pool < 64 => 1 << m.pool,
+            _ => 0,
+        }
+    }
+
     /// Extend (or shorten) the occupancy of unit `unit` (as returned by
     /// [`FuTable::try_issue`]), which an operation of class `c` took at
     /// `now` with the static occupancy, to end at `until`: the dynamic
@@ -454,7 +470,7 @@ pub(crate) fn custom_complete(
     }
     let complete = start + t.latency.max(1) as u64;
     for &l in lines.iter().filter(|&&l| l & 1 == 1) {
-        ports.store(mem, (l & !1).wrapping_add(space), pc, complete);
+        ports.store(mem, (l & !1).wrapping_add(space), 0, pc, complete);
     }
     let from = if t.blocking { start } else { now };
     fus.occupy(class, unit, now, from + t.busy.max(1) as u64);
@@ -482,12 +498,13 @@ impl CoreMemPorts {
             mem.access(self.l1d, addr.wrapping_add(self.addr_offset), AccessKind::Read, pc, now)
         }
     }
+    /// A store of `bytes` bytes (0: a whole line).
     #[inline]
-    pub fn store(&self, mem: &mut MemSystem, addr: Addr, pc: Addr, now: Cycle) -> Cycle {
+    pub fn store(&self, mem: &mut MemSystem, addr: Addr, bytes: u32, pc: Addr, now: Cycle) -> Cycle {
         if self.perfect {
             now + 1
         } else {
-            mem.access(self.l1d, addr.wrapping_add(self.addr_offset), AccessKind::Write, pc, now)
+            mem.store(self.l1d, addr.wrapping_add(self.addr_offset), bytes, pc, now)
         }
     }
     /// [`CoreMemPorts::load`] that also returns how many cache levels the
@@ -523,12 +540,12 @@ impl CoreMemPorts {
     /// [`CoreMemPorts::store`] that also returns how many cache levels the
     /// write missed.
     #[inline]
-    pub(crate) fn store_depth(&self, mem: &mut MemSystem, addr: Addr, pc: Addr, now: Cycle) -> (Cycle, u8) {
+    pub(crate) fn store_depth(&self, mem: &mut MemSystem, addr: Addr, bytes: u32, pc: Addr, now: Cycle) -> (Cycle, u8) {
         if self.perfect {
             return (now + 1, 0);
         }
         let probe = MissProbe::new(mem, self.l1d);
-        let t = self.store(mem, addr, pc, now);
+        let t = self.store(mem, addr, bytes, pc, now);
         (t, probe.depth(mem))
     }
 

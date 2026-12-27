@@ -1,35 +1,38 @@
-//! Runs externally compiled programs when available.
-//! Set SIMPIPE_TEST_BIN_DIR to a directory containing `<name>.rv64` ELF files.
+//! Runs the examples' C programs (`examples/riscv/hello.c`, `bench_mix.c`)
+//! built as static musl ELF files, committed under `tests/data` (rebuild them
+//! with `tests/data/build_elf.sh`). `SIMPIPE_TEST_BIN_DIR` may name another
+//! directory holding `<name>.rv64` builds to run instead.
 use simpipe_core::isa::riscv::RiscvFrontend;
 use simpipe_core::isa::{run_functional, Frontend};
 use simpipe_core::loader::load_elf;
 use simpipe_core::mem::GuestMemory;
 
-fn run(name: &str) -> Option<(i64, String, u64)> {
-    let dir = std::env::var("SIMPIPE_TEST_BIN_DIR").ok()?;
-    let data = std::fs::read(format!("{dir}/{name}.rv64")).ok()?;
+fn run(name: &str) -> (i64, String, u64) {
+    let path = match std::env::var("SIMPIPE_TEST_BIN_DIR") {
+        Ok(dir) => format!("{dir}/{name}.rv64"),
+        Err(_) => format!("{}/tests/data/{name}.riscv64", env!("CARGO_MANIFEST_DIR")),
+    };
+    let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let mut mem = GuestMemory::new();
     let img = load_elf(&data, &mut mem).unwrap();
     let mut fe = RiscvFrontend::new(mem, &img, &[name.to_string()], &[]).unwrap();
     let n = run_functional(&mut fe, 2_000_000_000).unwrap_or_else(|e| panic!("{name}: {e} at pc {:x}", fe.pc));
-    Some((fe.exit_code().expect("program did not exit"), String::from_utf8_lossy(fe.output()).into_owned(), n))
+    (fe.exit_code().expect("program did not exit"), String::from_utf8_lossy(fe.output()).into_owned(), n)
 }
 
 #[test]
 fn hello() {
-    if let Some((code, out, _)) = run("hello") {
-        assert_eq!(code, 0);
-        assert_eq!(out, "Hello from simpipe! argc=1 argv[0]=hello\n");
-    }
+    let (code, out, _) = run("hello");
+    assert_eq!(code, 0);
+    assert_eq!(out, "Hello from simpipe! argc=1 argv[0]=hello\n");
 }
 
 #[test]
 fn bench_mix() {
-    if let Some((code, out, n)) = run("bench_mix") {
-        eprintln!("bench_mix: {n} instructions");
-        assert_eq!(out, "isum=134377602887 dsum=4759.670020 chase=22176209 hash=93aeaac2\n");
-        assert_eq!(code, 66);
-    }
+    let (code, out, n) = run("bench_mix");
+    eprintln!("bench_mix: {n} instructions");
+    assert_eq!(out, "isum=134377602887 dsum=4759.670020 chase=22176209 hash=93aeaac2\n");
+    assert_eq!(code, 66);
 }
 
 /// Every bundled benchmark (both ISAs) must pass its own self-check: exit

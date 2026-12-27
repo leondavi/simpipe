@@ -1,5 +1,5 @@
 //! Tests of the compute extensions: bit manipulation, 16-bit floats,
-//! `dot4`, vector loads and stores, shuffle segments, `red`, named
+//! `dot4`, vector loads and stores, shuffle segments, `atom.noret`, named
 //! barriers, the matrix unit, the per-instruction profile and roofline, and
 //! the relaxed memory model. Results are compared with independent scalar
 //! references; timing with closed-form expectations.
@@ -47,10 +47,10 @@ fn per_thread(g: &mut Gpu, src: &str, inputs: &[Vec<u32>], outs: usize) -> (Vec<
 /// point r9 at its `outs` output words (buffer [3]).
 fn prologue(outs: u32) -> String {
     format!(
-        "ld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r3, [3]\n\
-         mov r4, %ctaid.x\nmov r5, %ntid.x\nmov r10, %tid.x\nmad.lo.u32 r4, r4, r5, r10\n\
+        "ld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nld.arg r3, [3]\n\
+         mov r4, %wgid.x\nmov r5, %wgsize.x\nmov r10, %lid.x\nmad.u32 r4, r4, r5, r10\n\
          shl r5, r4, 2\nadd r10, r0, r5\nld.global.u32 r6, [r10]\nadd r10, r1, r5\nld.global.u32 r7, [r10]\n\
-         add r10, r2, r5\nld.global.u32 r8, [r10]\nmul.lo.u32 r9, r4, {}\nadd r9, r9, r3\n",
+         add r10, r2, r5\nld.global.u32 r8, [r10]\nmul.u32 r9, r4, {}\nadd r9, r9, r3\n",
         4 * outs
     )
 }
@@ -113,9 +113,9 @@ fn perm_ref(a: u32, b: u32, sel: u32) -> u32 {
 fn bit_operations_and_dot4_match_references() {
     let src = format!(
         ".kernel bits\n{}\
-         popc.b32 r11, r6\nst.global.u32 [r9], r11\n\
+         popcount.b32 r11, r6\nst.global.u32 [r9], r11\n\
          clz.b32 r11, r6\nst.global.u32 [r9+4], r11\n\
-         brev.b32 r11, r6\nst.global.u32 [r9+8], r11\n\
+         bitrev.b32 r11, r6\nst.global.u32 [r9+8], r11\n\
          and r12, r7, 0xff\nshr r13, r7, 8\nand r13, r13, 0xff\n\
          bfe.u32 r11, r6, r12, r13\nst.global.u32 [r9+12], r11\n\
          bfe.s32 r11, r6, r12, r13\nst.global.u32 [r9+16], r11\n\
@@ -249,7 +249,7 @@ fn packed_half_operations_match_the_software_reference() {
 #[test]
 fn half_loads_stores_and_immediates() {
     let k = Gpu::assemble(
-        ".kernel h\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %tid.x\nshl r3, r2, 1\nadd r4, r0, r3\n\
+        ".kernel h\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %lid.x\nshl r3, r2, 1\nadd r4, r0, r3\n\
          ld.global.f16 r5, [r4]\ncvt.f32.f16 r6, r5\nadd.f32 r6, r6, 1.0\ncvt.rn.f16.f32 r7, r6\nadd r8, r1, r3\n\
          st.global.f16 [r8], r7\nmov.f16x2 r9, 1.5\nmov.bf16x2 r10, -2.0\n",
     )
@@ -281,11 +281,11 @@ fn half_loads_stores_and_immediates() {
 /// the instructions; its coalescing accounts for 16 bytes per lane.
 #[test]
 fn vector_loads_and_stores_copy_and_coalesce() {
-    let v4 = ".kernel copy4\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %ctaid.x\nmov r3, %ntid.x\nmov r4, %tid.x\n\
-              mad.lo.u32 r5, r2, r3, r4\nshl r5, r5, 4\nadd r6, r0, r5\nadd r7, r1, r5\n\
+    let v4 = ".kernel copy4\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %wgid.x\nmov r3, %wgsize.x\nmov r4, %lid.x\n\
+              mad.u32 r5, r2, r3, r4\nshl r5, r5, 4\nadd r6, r0, r5\nadd r7, r1, r5\n\
               ld.global.v4.u32 {r8, r9, r10, r11}, [r6]\nst.global.v4.u32 [r7], {r8..r11}\n";
-    let v2 = ".kernel copy2\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %ctaid.x\nmov r3, %ntid.x\nmov r4, %tid.x\n\
-              mad.lo.u32 r5, r2, r3, r4\nshl r5, r5, 3\nadd r6, r0, r5\nadd r7, r1, r5\n\
+    let v2 = ".kernel copy2\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %wgid.x\nmov r3, %wgsize.x\nmov r4, %lid.x\n\
+              mad.u32 r5, r2, r3, r4\nshl r5, r5, 3\nadd r6, r0, r5\nadd r7, r1, r5\n\
               ld.global.v2.f32 {r8, r9}, [r6]\nst.global.v2.f32 [r7], {r8, r9}\n";
     let n = 4096u32;
     let data: Vec<u32> = (0..n).map(|i| i.wrapping_mul(2654435761)).collect();
@@ -316,8 +316,8 @@ fn vector_loads_and_stores_copy_and_coalesce() {
 #[test]
 fn vector_local_memory_bank_rounds() {
     let k = Gpu::assemble(
-        ".kernel lv\n.shared 2048\nmov r0, %tid.x\nshl r1, r0, 4\nmov r2, %tid.x\nadd r3, r2, 1\nadd r4, r2, 2\nadd r5, r2, 3\n\
-         st.shared.v4.u32 [r1], {r2..r5}\nld.shared.v4.u32 {r6..r9}, [r1]\nadd r10, r6, r9\nld.param r11, [0]\n\
+        ".kernel lv\n.local 2048\nmov r0, %lid.x\nshl r1, r0, 4\nmov r2, %lid.x\nadd r3, r2, 1\nadd r4, r2, 2\nadd r5, r2, 3\n\
+         st.local.v4.u32 [r1], {r2..r5}\nld.local.v4.u32 {r6..r9}, [r1]\nadd r10, r6, r9\nld.arg r11, [0]\n\
          shl r12, r0, 2\nadd r12, r12, r11\nst.global.u32 [r12], r10\n",
     )
     .unwrap();
@@ -334,8 +334,8 @@ fn vector_local_memory_bank_rounds() {
     // accesses with one word per lane cost (it used to charge a vector
     // access as one).
     let scalar = Gpu::assemble(
-        ".kernel ls\n.shared 2048\nmov r0, %tid.x\nshl r1, r0, 2\nst.shared.u32 [r1], r0\nld.shared.u32 r6, [r1]\n\
-         ld.param r11, [0]\nadd r12, r1, r11\nst.global.u32 [r12], r6\n",
+        ".kernel ls\n.local 2048\nmov r0, %lid.x\nshl r1, r0, 2\nst.local.u32 [r1], r0\nld.local.u32 r6, [r1]\n\
+         ld.arg r11, [0]\nadd r12, r1, r11\nst.global.u32 [r12], r6\n",
     )
     .unwrap();
     let s1 = g.launch(&scalar, [1, 1, 1], [32, 1, 1], &[o as u32]).unwrap();
@@ -343,7 +343,7 @@ fn vector_local_memory_bank_rounds() {
     let local = |s: &LaunchStats| s.energy.components.iter().find(|c| c.name == "cu.local").unwrap().dynamic_j;
     assert!((local(&s) / local(&s1) - 4.0).abs() < 1e-9, "{} vs {}", local(&s), local(&s1));
     // Misaligned vector accesses fault.
-    let k = Gpu::assemble(".kernel bad\n.shared 64\nmov r1, 8\nld.shared.v4.u32 {r2..r5}, [r1]\n").unwrap();
+    let k = Gpu::assemble(".kernel bad\n.local 64\nmov r1, 8\nld.local.v4.u32 {r2..r5}, [r1]\n").unwrap();
     let e = g.launch(&k, [1, 1, 1], [1, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("misaligned 16-byte access"), "{e}");
 }
@@ -356,9 +356,9 @@ fn vector_local_memory_bank_rounds() {
 fn shuffle_segments_stay_within_their_segment() {
     // Each lane's value is its lane id; shuffles over segments of 8 lanes.
     let k = Gpu::assemble(
-        ".kernel seg\nld.param r0, [0]\nmov r1, %laneid\nmov r2, %tid.x\nshl r3, r2, 4\nadd r3, r3, r0\n\
-         shfl.down.b32 r4, r1, 3, 8\nst.global.u32 [r3], r4\nshfl.up.b32 r4, r1, 2, 8\nst.global.u32 [r3+4], r4\n\
-         shfl.idx.b32 r4, r1, 13, 8\nst.global.u32 [r3+8], r4\nshfl.bfly.b32 r4, r1, 9, 8\nst.global.u32 [r3+12], r4\n",
+        ".kernel seg\nld.arg r0, [0]\nmov r1, %lane\nmov r2, %lid.x\nshl r3, r2, 4\nadd r3, r3, r0\n\
+         sgshuffle.down.b32 r4, r1, 3, 8\nst.global.u32 [r3], r4\nsgshuffle.up.b32 r4, r1, 2, 8\nst.global.u32 [r3+4], r4\n\
+         sgshuffle.idx.b32 r4, r1, 13, 8\nst.global.u32 [r3+8], r4\nsgshuffle.bfly.b32 r4, r1, 9, 8\nst.global.u32 [r3+12], r4\n",
     )
     .unwrap();
     for exec in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
@@ -380,19 +380,19 @@ fn shuffle_segments_stay_within_their_segment() {
             assert_eq!(o, [down, up, idx, bfly], "{exec:?} thread {t}");
         }
     }
-    let e = Gpu::assemble("shfl.down.b32 r1, r2, 1, 6").unwrap_err().to_string();
+    let e = Gpu::assemble("sgshuffle.down.b32 r1, r2, 1, 6").unwrap_err().to_string();
     assert!(e.contains("power of two"), "{e}");
 }
 
-/// `red` performs the atomic without a result, so the SG does not wait for
+/// `atom.noret` performs the atomic without a result, so the SG does not wait for
 /// it; the histogram is the same as with `atom`.
 #[test]
 fn red_reduces_without_a_result() {
     let mk = |op: &str| {
         format!(
-            ".kernel h\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %ctaid.x\nmov r3, %ntid.x\nmov r4, %tid.x\n\
-             mad.lo.u32 r5, r2, r3, r4\nshl r6, r5, 2\nadd r6, r6, r0\nld.global.u32 r7, [r6]\nand r7, r7, 63\n\
-             shl r7, r7, 2\nadd r7, r7, r1\n{op}\nred.shared.add.u32 [r8], 1\n"
+            ".kernel h\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %wgid.x\nmov r3, %wgsize.x\nmov r4, %lid.x\n\
+             mad.u32 r5, r2, r3, r4\nshl r6, r5, 2\nadd r6, r6, r0\nld.global.u32 r7, [r6]\nand r7, r7, 63\n\
+             shl r7, r7, 2\nadd r7, r7, r1\n{op}\natom.noret.local.add.u32 [r8], 1\n"
         )
     };
     let n = 2048u32;
@@ -403,8 +403,8 @@ fn red_reduces_without_a_result() {
         want[(d & 63) as usize] += 1;
     }
     let mut results = Vec::new();
-    for op in ["atom.global.add.u32 r9, [r7], 1\nmov r8, 0", "red.global.add.u32 [r7], 1\nmov r8, 0"] {
-        let src = mk(op).replace(".kernel h\n", ".kernel h\n.shared 4\n");
+    for op in ["atom.global.add.u32 r9, [r7], 1\nmov r8, 0", "atom.noret.global.add.u32 [r7], 1\nmov r8, 0"] {
+        let src = mk(op).replace(".kernel h\n", ".kernel h\n.local 4\n");
         let k = Gpu::assemble(&src).unwrap();
         let mut g = small();
         let (a, h) = (g.alloc(4 * n as u64), g.alloc(4 * 64));
@@ -414,12 +414,12 @@ fn red_reduces_without_a_result() {
         results.push(s);
     }
     assert_eq!(results[0].atomic_insts, results[1].atomic_insts);
-    let red = k_find(&results[1], "red.global");
+    let red = k_find(&results[1], "atom.noret.global");
     assert_eq!(red.execs, (n / 32) as u64);
     // The atomic's result is never waited for.
     assert_eq!(red.stalls.memory, 0);
-    let e = Gpu::assemble("red.global.exch.u32 [r1], r2").unwrap_err().to_string();
-    assert!(e.contains("red needs an operation"), "{e}");
+    let e = Gpu::assemble("atom.noret.global.exch.u32 [r1], r2").unwrap_err().to_string();
+    assert!(e.contains("atom.noret needs an operation"), "{e}");
 }
 
 fn k_find<'a>(s: &'a LaunchStats, prefix: &str) -> &'a PcProfile {
@@ -427,16 +427,16 @@ fn k_find<'a>(s: &'a LaunchStats, prefix: &str) -> &'a PcProfile {
 }
 
 /// Named barriers: in each WG, SG 0 produces a value in local memory and
-/// arrives at barrier 1 (`bar.arrive`) while SG 1 waits there
-/// (`bar.sync 1, 64`); barrier 0 is not involved, so the producer runs on.
+/// arrives at barrier 1 (`barrier.arrive`) while SG 1 waits there
+/// (`barrier.wait 1, 64`); barrier 0 is not involved, so the producer runs on.
 #[test]
 fn named_barriers_order_a_producer_and_a_consumer() {
     let k = Gpu::assemble(
-        ".kernel pc\n.shared 256\nld.param r0, [0]\nmov r1, %tid.x\nshr r2, r1, 5\nand r3, r1, 31\nshl r4, r3, 2\n\
-         setp.ne.u32 p0, r2, 0\n@p0 bra CONSUMER\n\
-         mov r5, 0\nWAIT:\nadd r5, r5, 1\nsetp.lt.u32 p1, r5, 50\n@p1 bra WAIT\n\
-         mov r6, %ctaid.x\nmad.lo.u32 r6, r6, 1000, r3\nst.shared.u32 [r4], r6\nbar.arrive 1, 64\nexit\n\
-         CONSUMER:\nbar.sync 1, 64\nld.shared.u32 r7, [r4]\nmov r8, %ctaid.x\nshl r8, r8, 5\nadd r8, r8, r3\n\
+        ".kernel pc\n.local 256\nld.arg r0, [0]\nmov r1, %lid.x\nshr r2, r1, 5\nand r3, r1, 31\nshl r4, r3, 2\n\
+         cmp.ne.u32 p0, r2, 0\n@p0 bra CONSUMER\n\
+         mov r5, 0\nWAIT:\nadd r5, r5, 1\ncmp.lt.u32 p1, r5, 50\n@p1 bra WAIT\n\
+         mov r6, %wgid.x\nmad.u32 r6, r6, 1000, r3\nst.local.u32 [r4], r6\nbarrier.arrive 1, 64\nexit\n\
+         CONSUMER:\nbarrier.wait 1, 64\nld.local.u32 r7, [r4]\nmov r8, %wgid.x\nshl r8, r8, 5\nadd r8, r8, r3\n\
          shl r8, r8, 2\nadd r8, r8, r0\nst.global.u32 [r8], r7\n",
     )
     .unwrap();
@@ -451,10 +451,10 @@ fn named_barriers_order_a_producer_and_a_consumer() {
         assert!(s.barriers >= 8, "{exec:?}: {}", s.barriers);
     }
     // The count must be a multiple of the SG size and fit the WG.
-    let k = Gpu::assemble(".kernel b\nbar.sync 2, 48\n").unwrap();
+    let k = Gpu::assemble(".kernel b\nbarrier.wait 2, 48\n").unwrap();
     let e = small().launch(&k, [1, 1, 1], [64, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("multiple of the SG size"), "{e}");
-    let e = Gpu::assemble("bar.sync 16").unwrap_err().to_string();
+    let e = Gpu::assemble("barrier.wait 16").unwrap_err().to_string();
     assert!(e.contains("out of range 0..15"), "{e}");
 }
 
@@ -471,15 +471,14 @@ fn tmac_kernel(tile: isa::Tile, acc: &str, input: &str, ws: usize) -> String {
     let r = |f| matrix::regs_per_lane(tile, f, ity, ws);
     let (ra, rb, rc) = (r(Frag::A), r(Frag::B), r(Frag::Acc));
     let (ba, bb, bc) = (10, 10 + ra, 10 + ra + rb);
-    let mut s = String::from(
-        ".kernel t\nld.param r0, [0]\nld.param r1, [1]\nld.param r2, [2]\nld.param r3, [3]\nmov r4, %laneid\n",
-    );
+    let mut s =
+        String::from(".kernel t\nld.arg r0, [0]\nld.arg r1, [1]\nld.arg r2, [2]\nld.arg r3, [3]\nmov r4, %lane\n");
     for (base, n, p) in [(ba, ra, 0), (bb, rb, 1), (bc, rc, 2)] {
         let words = matrix::words(tile, [Frag::A, Frag::B, Frag::Acc][p], ity);
-        s.push_str(&format!("mul.lo.u32 r5, r4, {}\nadd r5, r5, r{p}\n", 4 * n));
+        s.push_str(&format!("mul.u32 r5, r4, {}\nadd r5, r5, r{p}\n", 4 * n));
         for j in 0..n {
             // Lanes past the tile's last word hold nothing.
-            s.push_str(&format!("mul.lo.u32 r6, r4, {n}\nadd r6, r6, {j}\nsetp.lt.u32 p0, r6, {words}\n"));
+            s.push_str(&format!("mul.u32 r6, r4, {n}\nadd r6, r6, {j}\ncmp.lt.u32 p0, r6, {words}\n"));
             s.push_str(&format!("@p0 ld.global.b32 r{}, [r5+{}]\n", base + j, 4 * j));
         }
     }
@@ -493,9 +492,9 @@ fn tmac_kernel(tile: isa::Tile, acc: &str, input: &str, ws: usize) -> String {
         v(bc, rc)
     ));
     let words = matrix::words(tile, Frag::Acc, ity);
-    s.push_str(&format!("mul.lo.u32 r5, r4, {}\nadd r5, r5, r3\n", 4 * rc));
+    s.push_str(&format!("mul.u32 r5, r4, {}\nadd r5, r5, r3\n", 4 * rc));
     for j in 0..rc {
-        s.push_str(&format!("mul.lo.u32 r6, r4, {rc}\nadd r6, r6, {j}\nsetp.lt.u32 p0, r6, {words}\n"));
+        s.push_str(&format!("mul.u32 r6, r4, {rc}\nadd r6, r6, {j}\ncmp.lt.u32 p0, r6, {words}\n"));
         s.push_str(&format!("@p0 st.global.b32 [r5+{}], r{}\n", 4 * j, bc + j));
     }
     s
@@ -697,14 +696,14 @@ fn tmac_configuration_errors() {
     assert!(e.contains("full, converged SG") && e.contains("only 16 of 32 lanes") && e.contains("partial"), "{e}");
     assert!(e.contains("SG 1") && !e.contains("thread 48"), "{e}");
     // A diverged full SG.
-    let k = Gpu::assemble("mov r4, %laneid\nsetp.lt.u32 p0, r4, 8\n@p0 tmac.m8n8k8.f32.f16 {r0, r1}, r2, r3, {r0, r1}")
+    let k = Gpu::assemble("mov r4, %lane\ncmp.lt.u32 p0, r4, 8\n@p0 tmac.m8n8k8.f32.f16 {r0, r1}, r2, r3, {r0, r1}")
         .unwrap();
     let e = small().launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("only 8 of 32 lanes") && e.contains("diverged"), "{e}");
     // Diverged by a branch (the SG's stack holds part of its lanes): not
     // called a partial SG.
     let k = Gpu::assemble(
-        "mov r4, %laneid\nsetp.lt.u32 p0, r4, 8\n@p0 bra SKIP\ntmac.m8n8k8.f32.f16 {r0, r1}, r2, r3, {r0, r1}\nSKIP:\n",
+        "mov r4, %lane\ncmp.lt.u32 p0, r4, 8\n@p0 bra SKIP\ntmac.m8n8k8.f32.f16 {r0, r1}, r2, r3, {r0, r1}\nSKIP:\n",
     )
     .unwrap();
     let e = small().launch(&k, [1, 1, 1], [32, 1, 1], &[]).unwrap_err().to_string();
@@ -714,13 +713,13 @@ fn tmac_configuration_errors() {
         ("tmac.f32.f16 r0, r1, r2, r0", "tile shape"),
         ("tmac.m8n8k8.f32.f16 {r0, r2}, r1, r2, r0", "consecutive"),
         ("dot4.s32.u8 r0, r1, r2, r3", "types must be"),
-        ("add.f16 r1, r2, r3", "only supported by global/shared ld/st and cvt"),
+        ("add.f16 r1, r2, r3", "only supported by global/local ld/st and cvt"),
         ("shl.f16x2 r1, r2, 1", "does not support `.f16x2`"),
         ("cvt.s32.f16 r1, r2", "convert to and from .f32 only"),
         ("ld.global.v4.u16 {r0..r3}, [r4]", "32-bit type"),
         ("ld.global.v4.u32 {r0..r2}, [r4]", "needs 4 consecutive registers"),
-        ("ld.param.v2.u32 {r0, r1}, [0]", ".v2 and .v4"),
-        ("ld.shared.acquire.u32 r1, [r2]", ".acquire is for ld.global"),
+        ("ld.arg.v2.u32 {r0, r1}, [0]", ".v2 and .v4"),
+        ("ld.local.acquire.u32 r1, [r2]", ".acquire is for ld.global"),
     ] {
         let e = Gpu::assemble(src).unwrap_err().to_string();
         assert!(e.contains(want), "{src}: {e}");
@@ -791,7 +790,7 @@ fn per_instruction_profile_adds_up_to_the_totals() {
         let (d, o) = (g.alloc(4 * 4096), g.alloc(4 * 16));
         let s = g.launch(&k, [16, 1, 1], [256, 1, 1], &[d as u32, o as u32, 4096]).unwrap();
         let at_bars: u64 =
-            s.pc_profile.iter().filter(|p| p.text.starts_with("bar.sync")).map(|p| p.stalls.barrier).sum();
+            s.pc_profile.iter().filter(|p| p.text.starts_with("barrier.wait")).map(|p| p.stalls.barrier).sum();
         assert!(s.stalls.barrier > 0 && at_bars == s.stalls.barrier, "{exec:?}: {at_bars} of {}", s.stalls.barrier);
     }
 }
@@ -914,7 +913,7 @@ fn relaxed_model_message_passing_needs_a_fence() {
 #[test]
 fn relaxed_model_keeps_single_cu_order() {
     let k = Gpu::assemble(
-        ".kernel own\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %tid.x\nshl r3, r2, 2\nadd r4, r0, r3\n\
+        ".kernel own\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %lid.x\nshl r3, r2, 2\nadd r4, r0, r3\n\
          ld.global.u32 r5, [r4]\nadd r5, r5, 7\nst.global.u32 [r4], r5\nld.global.u32 r6, [r4]\n\
          atom.global.add.u32 r7, [r4], 1\nld.global.acquire.u32 r8, [r4]\nadd r9, r1, r3\n\
          st.global.u32 [r9], r6\nst.release.global.u32 [r9+256], r7\nst.global.u32 [r9+512], r8\n",
@@ -951,11 +950,11 @@ fn sg_reductions_and_scans_match_references() {
         "sgreduce.add.f32",
         "sgscan.excl.max.f32",
     ];
-    let mut src = String::from(".kernel sg\nld.param r0, [0]\nld.param r1, [1]\nmov r2, %tid.x\nshl r3, r2, 2\nadd r4, r0, r3\nld.global.u32 r5, [r4]\ncvt.rn.f32.s32 r6, r5\n");
+    let mut src = String::from(".kernel sg\nld.arg r0, [0]\nld.arg r1, [1]\nmov r2, %lid.x\nshl r3, r2, 2\nadd r4, r0, r3\nld.global.u32 r5, [r4]\ncvt.rn.f32.s32 r6, r5\n");
     for (i, op) in ops.iter().enumerate() {
         let a = if op.ends_with("f32") { "r6" } else { "r5" };
         src.push_str(&format!(
-            "{op} r7, {a}\nmul.lo.u32 r8, r2, {}\nadd r8, r8, r1\nst.global.u32 [r8+{}], r7\n",
+            "{op} r7, {a}\nmul.u32 r8, r2, {}\nadd r8, r8, r1\nst.global.u32 [r8+{}], r7\n",
             4 * ops.len(),
             4 * i
         ));
@@ -997,13 +996,13 @@ fn sg_reductions_and_scans_match_references() {
 fn new_instructions_round_trip_through_the_listing() {
     let src = ".kernel all
         ld.global.v4.f32 {r0..r3}, [r8+16]
-        st.shared.v2.b32 [r9], {r4, r5}
+        st.local.v2.b32 [r9], {r4, r5}
         ld.global.cg.u32 r6, [r8]
         ld.global.acquire.u32 r6, [r8]
         st.global.release.u32 [r8], r6
         ld.global.f16 r7, [r8]
-        red.global.add.f32 [r8], r7
-        popc.b32 r10, r11
+        atom.noret.global.add.f32 [r8], r7
+        popcount.b32 r10, r11
         bfe.s32 r10, r11, 4, r12
         bfi.b32 r10, r11, r12, 8, 4
         perm.b32 r10, r11, r12, 0x3210
@@ -1012,14 +1011,14 @@ fn new_instructions_round_trip_through_the_listing() {
         mov.bf16x2 r14, 0x3f803f80
         cvt.rz.bf16x2.f32 r10, r11, r12
         cvt.f32.f16 r10, r11
-        shfl.down.b32 r10, r11, 1, 16
+        sgshuffle.down.b32 r10, r11, 1, 16
         sgscan.excl.max.s32 r10, r11
         sgreduce.add.f32 r10, r11
         tmac.m16n16k16.f32.f16 {r16..r23}, {r24..r27}, {r28..r31}, {r16..r23}
-        bar.sync 3, 64
-        bar.arrive 3, 64
-        bar.sync
-        membar.gl
+        barrier.wait 3, 64
+        barrier.arrive 3, 64
+        barrier.wait
+        fence.dev
     ";
     let k = Gpu::assemble(src).unwrap();
     let d = k.disasm();
@@ -1121,16 +1120,16 @@ fn fast_paths_do_not_change_the_new_features() {
 
 /// Under the relaxed model an L1 fill made while the CU's own store to the
 /// line is still in flight includes that store: a later L1 hit (the same
-/// thread, or another SG of the WG after `bar.sync`) reads the stored
+/// thread, or another SG of the WG after `barrier.wait`) reads the stored
 /// value, as under the coherent model.
 #[test]
 fn relaxed_model_fill_sees_own_pending_stores() {
     let own = Gpu::assemble(
         ".kernel own_store
-    ld.param r0, [0]
-    ld.param r1, [1]
-    mov r2, %tid.x
-    setp.ne.u32 p0, r2, 0
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    mov r2, %lid.x
+    cmp.ne.u32 p0, r2, 0
     @p0 exit
     st.global.u32 [r0], 5
     ld.global.u32 r3, [r0]
@@ -1138,7 +1137,7 @@ fn relaxed_model_fill_sees_own_pending_stores() {
     mov r6, 0
 SPIN:
     add r6, r6, 1
-    setp.lt.u32 p1, r6, 300
+    cmp.lt.u32 p1, r6, 300
     @p1 bra SPIN
     ld.global.u32 r4, [r0]
     st.global.u32 [r1+4], r4
@@ -1147,20 +1146,20 @@ SPIN:
     .unwrap();
     let wg = Gpu::assemble(
         ".kernel wg_stale
-    ld.param r0, [0]
-    ld.param r1, [1]
-    mov r2, %tid.x
-    setp.eq.u32 p0, r2, 0
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    mov r2, %lid.x
+    cmp.eq.u32 p0, r2, 0
     @p0 st.global.u32 [r0], 7
-    bar.sync
-    setp.ne.u32 p1, r2, 32
+    barrier.wait
+    cmp.ne.u32 p1, r2, 32
     @p1 exit
     ld.global.u32 r3, [r0]
     st.global.u32 [r1], r3
     mov r6, 0
 SPIN:
     add r6, r6, 1
-    setp.lt.u32 p2, r6, 300
+    cmp.lt.u32 p2, r6, 300
     @p2 bra SPIN
     ld.global.u32 r4, [r0]
     st.global.u32 [r1+4], r4
@@ -1176,6 +1175,66 @@ SPIN:
             let s = g.launch(k, [1, 1, 1], [threads, 1, 1], &[x as u32, out as u32]).unwrap();
             assert_eq!(g.read_u32s(out, 2), want, "{model:?} {}", k.name);
             assert_eq!(s.stale_loads, 0);
+        }
+    }
+}
+
+/// `%gid.{x,y,z}` is `%wgid * %wgsize + %lid` in each dimension, under every
+/// execution model, and a kernel using it computes what the usual idiom does.
+#[test]
+fn global_index_special_register() {
+    let src = "ld.arg r0, [0]\n\
+               mov r1, %gid.x\nmov r2, %gid.y\nmov r3, %gid.z\n\
+               mov r4, %wgid.y\nmov r5, %wgsize.y\nmov r6, %lid.y\nmad.u32 r7, r4, r5, r6\n\
+               mov r4, %wgid.x\nmov r5, %wgsize.x\nmov r6, %lid.x\nmad.u32 r8, r4, r5, r6\n\
+               mov r4, %wgid.z\nmov r5, %wgsize.z\nmov r6, %lid.z\nmad.u32 r9, r4, r5, r6\n\
+               mul.u32 r10, r3, 16\nadd r10, r10, r2\nmul.u32 r10, r10, 16\nadd r10, r10, r1\n\
+               mul.u32 r10, r10, 24\nadd r10, r10, r0\n\
+               st.global.u32 [r10], r1\nst.global.u32 [r10+4], r2\nst.global.u32 [r10+8], r3\n\
+               st.global.u32 [r10+12], r8\nst.global.u32 [r10+16], r7\nst.global.u32 [r10+20], r9\n";
+    let k = Gpu::assemble(src).unwrap();
+    assert!(k.disasm().contains("mov r1, %gid.x"), "{}", k.disasm());
+    for model in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
+        let mut cfg = preset("edu-small").unwrap();
+        cfg.exec_model = model;
+        let mut g = Gpu::new(cfg).unwrap();
+        let o = g.alloc(16 * 16 * 2 * 24);
+        g.launch(&k, [2, 4, 2], [8, 4, 1], &[o as u32]).unwrap();
+        let v = g.read_u32s(o, 16 * 16 * 2 * 6);
+        for t in v.chunks(6) {
+            assert_eq!(&t[..3], &t[3..], "{model:?}");
+        }
+        assert_eq!(v[6 * (16 * 16 + 3 * 16 + 5)..][..3], [5, 3, 1], "{model:?}");
+    }
+}
+
+/// The reduction examples give the exact sum for any SG size (powers of two
+/// or not) and any WG size (partial SGs, WGs that are not a power of two),
+/// under every execution model.
+#[test]
+fn example_reductions_any_sg_and_wg_size() {
+    let n = 1000u32;
+    let data: Vec<u32> = (1..=n).collect();
+    let want: u32 = data.iter().sum();
+    for (name, src, max_wg) in [
+        ("sg_shuffle_reduce", example!("sg_shuffle_reduce.simt"), 255),
+        ("reduce_shared", example!("reduce_shared.simt"), 255),
+    ] {
+        let k = Gpu::assemble(src).unwrap();
+        for ws in [8, 24, 32, 48, 64] {
+            for model in [ExecModel::Simt, ExecModel::Its, ExecModel::Mimd] {
+                for wg in [256, 100, 33, 96, 1, max_wg] {
+                    let mut cfg = preset("edu-small").unwrap();
+                    cfg.warp_size = ws;
+                    cfg.exec_model = model;
+                    let mut g = Gpu::new(cfg).unwrap();
+                    let (a, out) = (g.alloc(4 * n as u64), g.alloc(4));
+                    g.write_u32s(a, &data);
+                    g.write_u32s(out, &[0]);
+                    g.launch(&k, [n.div_ceil(wg), 1, 1], [wg, 1, 1], &[a as u32, out as u32, n]).unwrap();
+                    assert_eq!(g.read_u32s(out, 1)[0], want, "{name}: SG {ws}, WG {wg}, {model:?}");
+                }
+            }
         }
     }
 }

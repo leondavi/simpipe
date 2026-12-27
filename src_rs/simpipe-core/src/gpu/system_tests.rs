@@ -8,20 +8,20 @@ use super::*;
 fn store_kernel() -> Kernel {
     Gpu::assemble(
         ".kernel store_stride
-        ld.param r0, [0]           // base
-        ld.param r1, [1]           // stride between warps (bytes)
-        ld.param r2, [2]           // iterations
-        mov r4, %ctaid.x
-        mov r5, %ntid.x
-        mov r6, %tid.x
-        mad.lo.u32 r7, r4, r5, r6  // global thread id
+        ld.arg r0, [0]             // base
+        ld.arg r1, [1]             // stride between warps (bytes)
+        ld.arg r2, [2]             // iterations
+        mov r4, %wgid.x
+        mov r5, %wgsize.x
+        mov r6, %lid.x
+        mad.u32 r7, r4, r5, r6     // global thread id
         shr.u32 r8, r7, 5          // global warp id
         and.b32 r9, r7, 31         // lane
-        mov r10, %nctaid.x
-        mul.lo.u32 r10, r10, r5
+        mov r10, %nwg.x
+        mul.u32 r10, r10, r5
         shr.u32 r10, r10, 5        // total warps
-        mul.lo.u32 r11, r10, r1    // bytes per iteration
-        mul.lo.u32 r12, r8, r1
+        mul.u32 r11, r10, r1       // bytes per iteration
+        mul.u32 r12, r8, r1
         shl r13, r9, 2
         add r12, r12, r13
         add r12, r12, r0           // this lane's first address
@@ -30,7 +30,7 @@ fn store_kernel() -> Kernel {
         st.global.u32 [r12], r7
         add r12, r12, r11
         add r14, r14, 1
-        setp.lt.u32 p0, r14, r2
+        cmp.lt.u32 p0, r14, r2
         @p0 bra loop
         exit",
     )
@@ -163,8 +163,8 @@ fn crossbar_port_bandwidth_limits_a_cu() {
 fn crossbar_latency_on_a_load() {
     let k = Gpu::assemble(
         ".kernel two_loads
-        ld.param r0, [0]
-        ld.param r1, [1]
+        ld.arg r0, [0]
+        ld.arg r1, [1]
         ld.global.u32 r2, [r0]      // r2 = 0
         add r3, r1, r2              // the second load depends on the first
         ld.global.u32 r4, [r3]

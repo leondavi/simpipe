@@ -2,10 +2,12 @@
 title: Architecture figures
 badge: new
 description: Generate a figure of any simpipe CPU or GPU architecture from its configuration - cores, functional units, custom units, caches, interconnect and DRAM, sized by compute and capacity - as SVG from Python, the simpipe arch figure command or the desktop app, in light and dark themes.
-lede: Every simpipe machine can draw itself. The figure is computed from the configuration, not drawn by hand, so it always shows the design you actually simulate - how many cores and units, how they connect, and where the compute and the capacity are. Use it in notebooks, papers, slides and lab handouts.
+lede: Every simpipe machine can draw itself. The figure is computed from the configuration, not drawn by hand, so it always shows the design you actually simulate: how many cores and units it has, how they connect, and where the compute and the capacity sit. Drop it into notebooks, papers, slides and lab handouts.
 ---
 
 ## Getting a figure
+
+You can get a figure in three ways: from Python, from the command line, or from the desktop app. All three draw the same picture.
 
 <figure class="shot"><a href="../assets/figures/arch-edge-quad-light.svg"><img src="../assets/figures/arch-edge-quad-light.svg" loading="lazy" alt="Architecture figure of a quad-core edge chip: four out-of-order cores with their pipelines and functional-unit pools, private L1 caches and 512 KiB L2s, a ring interconnect to a shared 2 MiB L3 and two LPDDR5 channels"></a><figcaption>edge-quad from the <a href="custom-architectures.html">builder chapter</a>: four small out-of-order cores with private L2s, a ring to a shared L3 and two LPDDR5 channels.</figcaption></figure>
 
@@ -33,7 +35,7 @@ simpipe arch figure -p ooo-large -s cores=8 -s mem.noc.topology=ring -o big8.svg
 simpipe arch figure --gpu-preset research-medium --detail chip -o gpu.svg
 ```
 
-In the **desktop app**, the Architecture tab has an *Export figure* button that saves the figure of the current machine (light theme). The tab itself is the interactive view of the same machine, with live activity while a program runs.
+In the **desktop app**, the Architecture tab has an *Export figure* button that saves the figure of the current machine in the light theme. The tab itself is an interactive view of the same machine, and it shows live activity while a program runs.
 
 ## Options
 
@@ -44,7 +46,7 @@ In the **desktop app**, the Architecture tab has an *Export figure* button that 
 | `width` | `--width` | pixels (default 1200) | the width of the SVG; the height follows from the layout |
 | | `-o FILE` | | write to a file instead of standard output |
 
-The output is deterministic: the same configuration gives the same bytes, so figures can live in version control next to the architecture files that produced them. There is no PNG export; to get one, convert the SVG, for example with `cairosvg`:
+The output is deterministic: the same configuration always gives the same bytes. That means your figures can live in version control, right next to the architecture files that produced them. There's no built-in PNG export, but you can convert the SVG, for example with `cairosvg`:
 
 ```python
 import cairosvg
@@ -53,16 +55,16 @@ cairosvg.svg2png(bytestring=arch.figure().svg.encode(), write_to="server.png", o
 
 ## What the figure shows
 
-The figure is a stack of bands, from compute at the top to memory at the bottom. Block sizes follow the amount of compute or capacity they hold (widths grow with the square root, so a large block doesn't crowd out the rest), and connections run between the bands, drawn thicker for wider links.
+The figure is a stack of bands, with compute at the top and memory at the bottom. Each block is sized by the amount of compute or capacity it holds. Widths grow with the square root, so one large block doesn't crowd out the rest. Connections run between the bands, and wider links are drawn thicker.
 
 **CPU**
 
-1. **Cores.** Up to four cores are drawn in full. Between 5 and 16 they become compact tiles, with one exemplar in full detail; beyond 16, one tile says "N x core". A mesh interconnect replaces this band by the grid of tiles.
+1. **Cores.** Up to four cores are drawn in full. Between 5 and 16 they become compact tiles, with one exemplar in full detail; beyond 16, one tile says "N x core". With a mesh interconnect, this band is replaced by the grid of tiles.
 2. **Inside a core:** the front end (fetch width and predictor), rename and the instruction window (ROB, issue queue, load and store queues drawn as bars that grow with capacity), the execute stage with one column per functional-unit pool (`ALU x4`), custom units, then the L1 caches and a private L2.
 3. **Interconnect:** a bus, a ring drawn as a loop with stops, or a mesh of routers.
 4. **L3**, whole or in slices.
 5. **Memory controllers and DRAM channels**, one box per channel, labelled with the technology and its peak bandwidth.
-6. A GPU attached to the CPU (heterogeneous mode) stands in a side column, with the host link.
+6. A GPU attached to the CPU (heterogeneous mode) sits in a side column, together with its host link.
 
 **GPU**
 
@@ -70,7 +72,7 @@ The figure is a stack of bands, from compute at the top to memory at the bottom.
 - Inside a CU: its SG schedulers, the ALU, SFU, load/store and matrix pipes drawn as lane bars (units x lanes), custom units, local memory and registers, then the L1.
 - Below the grid: the crossbar, the L2 slices and the DRAM channels.
 
-**Annotations.** The peak operations per cycle of each core or CU and of the whole chip, and a footer with the clock, the configuration name and the simpipe version. The legend lists only the kinds of block that appear:
+**Annotations.** Each core or CU is labelled with its peak operations per cycle, and so is the whole chip. A footer gives the clock, the configuration name and the simpipe version. The legend lists only the kinds of block that appear in the figure:
 
 | Colour | Block |
 |---|---|
@@ -81,7 +83,7 @@ The figure is a stack of bands, from compute at the top to memory at the bottom.
 | amber, badge "RS" | a custom unit implemented in Rust (`builtin:...`) |
 | rose, badge "PY" | a hardware component written in Python |
 
-GPU figures use the terms of this guide: CU, SG, WG and local memory.
+GPU figures use the same terms as the rest of this guide: CU (compute unit), SG (sub-group), WG (work-group) and local memory.
 
 ## Examples
 
@@ -91,4 +93,4 @@ GPU figures use the terms of this guide: CU, SG, WG and local memory.
 
 <figure class="shot"><a href="../assets/figures/arch-wide-cu-gpu-light.svg"><img src="../assets/figures/arch-wide-cu-gpu-light.svg" loading="lazy" alt="Architecture figure of a GPU with wide compute units: a grid of CUs, each with four SG schedulers, 64-lane ALU bars, matrix units, local memory and an L1, above a crossbar, L2 slices and DRAM channels"></a><figcaption>wide-cu-gpu: CUs with four SG schedulers and 64-lane ALUs.</figcaption></figure>
 
-Each figure here was made with `simpipe arch figure <name> -o ...`; the dark variants sit next to them with `-dark` in the name.
+Each figure here was made with `simpipe arch figure <name> -o ...`, and clicking one opens the full SVG. The dark variants sit next to them, with `-dark` in the file name.

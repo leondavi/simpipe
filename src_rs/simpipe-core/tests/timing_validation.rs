@@ -106,11 +106,12 @@ fn ooo_load_to_use_latency() {
     let mut cfg = preset("ooo-medium").unwrap();
     cfg.mem.l1d.prefetcher = simpipe_core::mem::Prefetcher::None;
     let st = run(cfg.clone(), &src);
-    // AGU (1) + L1 hit latency (4) = 5 cycles per load.
+    // AGU (1) + L1 hit latency cycles per load; every load of the chain
+    // hits, so the measured average is that latency exactly.
     let lat = 1.0 + cfg.mem.l1d.hit_latency as f64;
     let expect = 18.0 / (16.0 * lat);
     assert!((st.ipc - expect).abs() / expect < 0.06, "ipc {} expected ~{expect}", st.ipc);
-    assert!((st.cores[0].avg_load_latency - lat).abs() < 0.1, "avg load latency {}", st.cores[0].avg_load_latency);
+    assert!((st.cores[0].avg_load_latency - lat).abs() < 1e-9, "avg load latency {}", st.cores[0].avg_load_latency);
 }
 
 #[test]
@@ -191,6 +192,32 @@ fn memory_order_violations_and_store_sets() {
     let sc = run(cons, &src);
     assert_eq!(sc.cores[0].stalls.memory_order_violations, 0);
     assert_eq!(sc.insts, st.insts);
+}
+
+/// Two loads that conflict with the same store: `ld a2` always reads A,
+/// written by the late-address store `sd t6`; `ld a3` alternates between A
+/// and B, written by the early store `sd a1`. Training must merge the sets
+/// (both take the smaller id) and converge, so the violations stay a small
+/// constant instead of one per iteration, and the run is about as fast as
+/// with the conservative policy.
+#[test]
+fn store_sets_converge_when_two_loads_share_a_store() {
+    let body = "  andi t4, t6, 1\n  sub t4, zero, t4\n  xor t5, s0, s1\n  and t5, t5, t4\n  xor t5, t5, s1\n\
+                \x20 mul t0, s3, a1\n  mul t0, t0, a1\n  mul t0, t0, a1\n  mul t0, t0, a1\n  add t1, s0, t0\n\
+                \x20 mul t2, s3, a1\n  add t3, s1, t2\n  sd t6, 0(t1)\n  sd a1, 0(t3)\n  ld a2, 0(s0)\n  ld a3, 0(t5)\n";
+    let setup = "  addi sp, sp, -256\n  mv s0, sp\n  addi s1, sp, 128\n  li a1, 1\n  li s3, 0";
+    for name in ["ooo-small", "ooo-medium", "ooo-large"] {
+        let mut ss = perfect(name);
+        ss.ooo.mem_dep = MemDepPolicy::StoreSets;
+        let mut cons = ss.clone();
+        cons.ooo.mem_dep = MemDepPolicy::Conservative;
+        let (a, b) = (run(ss.clone(), &looped(body, 1000, setup)), run(ss, &looped(body, 2000, setup)));
+        let (va, vb) = (a.cores[0].stalls.memory_order_violations, b.cores[0].stalls.memory_order_violations);
+        assert!(vb <= 8 && vb <= va + 1, "{name}: {va} violations at 1000 iterations, {vb} at 2000");
+        let c = run(cons, &looped(body, 2000, setup));
+        let ratio = b.cycles as f64 / c.cycles as f64;
+        assert!(ratio < 1.05, "{name}: store sets take {} cycles, conservative {}", b.cycles, c.cycles);
+    }
 }
 
 #[test]
@@ -394,9 +421,40 @@ memory:
     let s = sim.run_sampled().unwrap();
     assert_eq!(s.total_insts, full.insts, "sampling must execute the whole program");
     assert!(s.units >= 20, "units {}", s.units);
-    let err = (s.ipc_estimate - full.ipc).abs() / full.ipc;
-    assert!(err < 0.06, "sampled IPC {} vs full {} (err {:.1}%)", s.ipc_estimate, full.ipc, err * 100.0);
-    assert!(s.rel_error_95 > 0.0);
+    let ipc = s.ipc_estimate.expect("enough units for an estimate");
+    let err = (ipc - full.ipc).abs() / full.ipc;
+    assert!(err < 0.06, "sampled IPC {ipc} vs full {} (err {:.1}%)", full.ipc, err * 100.0);
+    assert!(s.rel_error_95.unwrap() > 0.0);
+    assert!(s.warning().is_none());
+}
+
+#[test]
+fn smarts_sampling_stops_at_max_insts() {
+    // A loop far longer than the limit: sampling stops at `max_insts`
+    // (detailed and warmed instructions together), as a detailed run does.
+    let src = r#"
+.text
+_start:
+    li t6, 1000000
+loop:
+    addi a3, a3, 1
+    xor a5, a5, a3
+    addi t6, t6, -1
+    bnez t6, loop
+    li a0, 0
+    li a7, 93
+    ecall
+"#;
+    let mut cfg = preset("inorder-scalar").unwrap();
+    cfg.sim.max_insts = 100_000;
+    cfg.sim.sampling.unit_insts = 1000;
+    cfg.sim.sampling.detail_warmup_insts = 500;
+    cfg.sim.sampling.interval_insts = 7_000;
+    let mut sim = Simulation::new(cfg, &Program::RiscvAsm(src.into()), &[]).unwrap();
+    let s = sim.run_sampled().unwrap();
+    assert_eq!(s.total_insts, 100_000);
+    assert_eq!(s.detailed.stop_reason, "max_insts reached");
+    assert!(s.units >= 10, "units {}", s.units);
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +659,22 @@ const X86_ADD6: &str = "b9d00700004883c0014883c2014883c3014883c6014883c7014883c5
 
 fn run_x86(cfg: SimConfig, code: &str) -> SimStats {
     Simulation::new(cfg, &Program::X86Code(hex(code)), &[]).unwrap().run().unwrap()
+}
+
+/// x86 `int3` ends a timed run as SIGTRAP (exit status 133), as RISC-V
+/// `ebreak` does, on both core models.
+#[test]
+fn x86_int3_ends_a_timed_run_with_sigtrap() {
+    // mov eax, 7; int3; mov eax, 9; ret
+    let code = "b807000000ccb809000000c3";
+    for name in ["ooo-medium", "inorder-scalar"] {
+        let st = run_x86(preset(name).unwrap(), code);
+        assert_eq!(st.exit_code, Some(133), "{name}: {}", st.stop_reason);
+        assert_eq!(st.insts, 2, "{name}");
+    }
+    let src = ".text\n_start:\n  li a0, 1\n  ebreak\n".to_string();
+    let st = Simulation::new(preset("ooo-medium").unwrap(), &Program::RiscvAsm(src), &[]).unwrap().run().unwrap();
+    assert_eq!(st.exit_code, Some(133));
 }
 
 #[test]
@@ -907,12 +981,12 @@ fn gpu_streaming_copy_scales_with_size() {
     let k = Gpu::assemble(
         "
 .kernel copy
-    ld.param r0, [0]
-    ld.param r1, [1]
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6
     shl r8, r7, 2
     add r9, r0, r8
     add r11, r1, r8
@@ -931,12 +1005,12 @@ fn gpu_streaming_copy_scales_with_size() {
         let s = g.launch(&k, [(n / 256) as u32, 1, 1], [256, 1, 1], &[a as u32, b as u32]).unwrap();
         let bound = (8 * n) as f64 / peak;
         assert!(s.cycles as f64 >= bound, "N={n}: faster than the DRAM bound");
-        // Within 2x (1.75x before write-backs had backpressure): the L2's
-        // dirty lines now go to DRAM through a bounded write queue, a fill
-        // waiting for the write-back it causes, so reads and writes share
-        // the bus with their turnarounds, as on real memory controllers,
-        // instead of the writes booking it without limit.
-        assert!((s.cycles as f64) < 2.0 * bound + 2000.0, "N={n}: {} cycles vs bound {bound}", s.cycles);
+        // Within 1.8x (the claim in the accuracy guide; up to 1.76x
+        // measured): the L2's dirty lines go to DRAM through a bounded write
+        // queue, a fill waiting for the write-back it causes, so reads and
+        // writes share the bus with their turnarounds, as on real memory
+        // controllers.
+        assert!((s.cycles as f64) < 1.8 * bound + 2000.0, "N={n}: {} cycles vs bound {bound}", s.cycles);
         assert!(s.cycles as f64 >= 0.85 * prev as f64, "N={n}: {} cycles after {prev}", s.cycles);
         prev = s.cycles;
     }
@@ -1458,6 +1532,42 @@ fn mispredict_cost_matches_core_class() {
     }
 }
 
+/// The in-order fetch reads the L1I through a line buffer: a fetch group in
+/// the line fetched last does not access the cache again, so a loop of 32
+/// instructions (128 bytes, two or three lines) costs two or three L1I
+/// accesses per iteration, not one per fetch group.
+#[test]
+fn inorder_fetch_reads_the_l1i_once_per_line() {
+    let body = repeat("addi a0, a0, 1", 30);
+    let iters = 1000u64;
+    for name in ["inorder-scalar", "inorder-dual"] {
+        let st = run(preset(name).unwrap(), &looped(&body, iters as u32, ""));
+        let l1i = &st.caches.iter().find(|c| c.name == "l1i").unwrap().stats;
+        assert!((2 * iters..=3 * iters + 20).contains(&l1i.accesses), "{name}: {} L1I accesses", l1i.accesses);
+        assert!(l1i.misses <= 8, "{name}: {} L1I misses", l1i.misses);
+    }
+}
+
+/// Top-down after a misprediction: until the first instruction fetched
+/// after the redirect can issue, lost slots are bad speculation on both
+/// core models, never front-end latency. Every iteration of `addi` + `bnez`
+/// mispredicts with a static not-taken predictor, so with a perfect memory
+/// nearly all lost slots are the misprediction and its refill.
+#[test]
+fn refill_after_a_misprediction_is_bad_speculation() {
+    let src = looped("", 4000, "");
+    for name in ["ooo-small", "ooo-medium", "inorder-scalar", "inorder-dual"] {
+        let mut cfg = perfect(name);
+        cfg.bpred.kind = DirKind::StaticNotTaken;
+        let st = run(cfg, &src);
+        let td = &st.cores[0].topdown;
+        let lost = td.slots - td.retiring;
+        // (The rest is the `bnez` waiting for the `addi`: back-end core.)
+        assert!(td.bad_speculation * 10 >= lost * 9, "{name}: {td:?}");
+        assert!(td.frontend_bound * 100 <= lost, "{name}: {td:?}");
+    }
+}
+
 /// One iterative divider per core, separate from the multiplier: a loop of
 /// one independent divide and eight multiplies runs at the divider's issue
 /// interval (18 cycles on ooo-medium, 10 on ooo-large's modern big-core
@@ -1661,12 +1771,12 @@ fn dram_presets_and_gpu_clock_change_memory_bound_runs() {
     let k = Gpu::assemble(
         "
 .kernel copy
-    ld.param r0, [0]
-    ld.param r1, [1]
-    mov r4, %ctaid.x
-    mov r5, %ntid.x
-    mov r6, %tid.x
-    mad.lo.u32 r7, r4, r5, r6
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    mov r4, %wgid.x
+    mov r5, %wgsize.x
+    mov r6, %lid.x
+    mad.u32 r7, r4, r5, r6
     shl r8, r7, 2
     add r9, r0, r8
     add r11, r1, r8

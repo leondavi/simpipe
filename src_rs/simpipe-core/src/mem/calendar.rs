@@ -15,7 +15,8 @@
 //!
 //! The owner advances a *floor* (no query will ever ask for an earlier
 //! cycle); the window follows it and forgets the past. Without a floor,
-//! bookings older than `PRUNE_AGE` cycles behind the newest one are dropped.
+//! bookings older than `PRUNE_AGE` cycles behind the newest one are dropped;
+//! with one, bookings far ahead of it never hide the free cycles at it.
 
 use std::collections::BTreeMap;
 
@@ -106,9 +107,12 @@ impl Calendar {
         self.base + CAL_WINDOW
     }
 
-    /// Move the window up to the oldest cycle that can still be observed.
+    /// Move the window up to the oldest cycle that can still be observed:
+    /// the floor once the owner sets one (bookings far ahead of it never
+    /// move the window past it: cycles from the floor on stay free unless
+    /// booked), else `PRUNE_AGE` behind the newest booking.
     fn follow(&mut self) {
-        let dead = self.floor.max(self.newest.saturating_sub(PRUNE_AGE)) & !63;
+        let dead = if self.floor > 0 { self.floor } else { self.newest.saturating_sub(PRUNE_AGE) } & !63;
         if dead > self.base {
             self.slide(dead);
         }
@@ -586,6 +590,35 @@ mod tests {
         }
         assert!(last > 1 << 32);
         assert_eq!(cal.first_free(5), cal.next_free(last));
+    }
+
+    #[test]
+    fn far_bookings_never_move_the_window_past_the_floor() {
+        for cap in [1u32, 4] {
+            let mut cal = Calendar::new(cap);
+            cal.set_floor(1000);
+            // A booking more than `PRUNE_AGE` cycles ahead of the floor.
+            let far = 1000 + PRUNE_AGE + 5 * CAL_WINDOW;
+            assert_eq!(cal.reserve_one(far), far);
+            cal.reserve_span(far + 10, 100);
+            cal.set_floor(1001);
+            // The cycles at the floor are still free.
+            assert_eq!(cal.first_free(1001), 1001);
+            assert_eq!(cal.reserve_one(1001), 1001);
+            assert_eq!(cal.reserve_span(1002, 4), 1002);
+            // And the far bookings are still there.
+            assert_eq!(cal.first_free(far + 10), far + 110);
+            assert_eq!(cal.booked_from(far), 1 + 100 * cap as u64);
+        }
+    }
+
+    #[test]
+    fn without_a_floor_old_bookings_are_pruned() {
+        let mut cal = Calendar::new(1);
+        cal.reserve_span(0, 10);
+        cal.reserve_one(PRUNE_AGE + CAL_WINDOW * 2);
+        // Bookings `PRUNE_AGE` behind the newest one are forgotten.
+        assert_eq!(cal.booked_from(0), 1);
     }
 
     #[test]

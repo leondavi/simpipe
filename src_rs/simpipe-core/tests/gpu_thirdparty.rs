@@ -9,7 +9,8 @@
 //! single precision and may fuse multiplies and adds; the references use
 //! f64). With a SPIR-V capable clang (`SIMPIPE_CLANG`, or `pip install
 //! ziglang`), `opencl_sources_match` also compiles the `.cl` sources and
-//! checks their results the same way; without one it is skipped.
+//! checks their results the same way; without one it is skipped (or fails
+//! when `SIMPIPE_REQUIRE_CLANG=1`, as in CI).
 //! `examples/gpu/thirdparty/check.py` has the same checks with NumPy.
 
 use simpipe_core::gpu::config::ExecModel;
@@ -399,8 +400,7 @@ fn its_and_mimd_models() {
 /// The OpenCL C sources give correct results too (with a compiler).
 #[test]
 fn opencl_sources_match() {
-    if !opencl::compiler_available() {
-        eprintln!("skipping: no SPIR-V capable clang (pip install ziglang or set SIMPIPE_CLANG)");
+    if !opencl::test_compiler_gate() {
         return;
     }
     for name in ALL {

@@ -898,6 +898,9 @@ impl MemSystem {
         let t_req = self.send(me, hep, CTRL_BYTES, t);
         if u.protocol == Protocol::None {
             let r = self.read_home(u, home, line_base, bytes, pc, t_req, prefetch);
+            if self.pf_dropped {
+                return r;
+            }
             return self.send(hep, me, data, r);
         }
         let rfo = req.is_some_and(|r| r.rfo);
@@ -909,6 +912,13 @@ impl MemSystem {
         };
         self.dir_alloc(u, line, t_req + dir_lat);
         let mut e = u.dir.remove(&line).unwrap_or_default();
+        if prefetch && e.busy > t_req + super::cache::PREFETCH_HORIZON {
+            // A prefetch would wait for a transaction far ahead: dropped, as
+            // a full request queue refuses it (see `PREFETCH_HORIZON`).
+            u.put(line, e);
+            self.pf_dropped = true;
+            return t;
+        }
         // A request waits for the line's transaction in progress.
         let t_req = t_req.max(e.busy.saturating_sub(dir_lat));
         let t_dir = t_req + dir_lat;
@@ -963,6 +973,12 @@ impl MemSystem {
             }
             None => {
                 let r = self.read_home(u, home, line_base, bytes, pc, t_req, prefetch);
+                if self.pf_dropped {
+                    // The home slice dropped the prefetch: the core gets no
+                    // copy, so the directory keeps the line as it was.
+                    u.put(line, e);
+                    return r;
+                }
                 self.send(hep, me, data, r)
             }
         };

@@ -11,13 +11,13 @@
 // divergent_branches counts one divergent branch per warp.
 
 .kernel divergence_demo
-    ld.param r0, [0]
-    mov r1, %tid.x
-    mov r2, %ctaid.x
-    mov r3, %ntid.x
-    mad.lo.u32 r4, r2, r3, r1   // global index
+    ld.arg r0, [0]
+    mov r1, %lid.x
+    mov r2, %wgid.x
+    mov r3, %wgsize.x
+    mad.u32 r4, r2, r3, r1      // global index
     and r5, r1, 1
-    setp.eq.u32 p0, r5, 0       // even lane?
+    cmp.eq.u32 p0, r5, 0        // even lane?
     mov r6, 0
     @p0 bra EVEN
     // odd path: 8 x (+3)

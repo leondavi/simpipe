@@ -7,9 +7,10 @@ wavefront. They are written for simpipe from the textbook algorithms and
 stay inside the [supported OpenCL C subset](../README.md#supported-opencl-c-subset).
 
 Every kernel comes with a host program that builds its input with a
-fixed-seed xorshift (no data files), runs it, and checks the result against
-a CPU reference: in Rust (`src_rs/simpipe-core/tests/gpu_suite.rs`) and in
-Python (`run_suite.py`).
+fixed-seed xorshift random generator (no data files), runs the kernel, and
+checks the result against a CPU reference. There are two host programs, one
+in Rust (`src_rs/simpipe-core/tests/gpu_suite.rs`) and one in Python
+(`run_suite.py`).
 
 ## The kernels
 
@@ -64,7 +65,7 @@ seeds.
 
 ## Running
 
-Both need a SPIR-V capable clang: `pip install ziglang`, or set
+Both need a SPIR-V-capable clang: `pip install ziglang`, or set
 `SIMPIPE_CLANG` (see [`../README.md`](../README.md#choosing-the-compiler)).
 
 Rust: one test per kernel on `edu-small`, and one test that runs all nine on
@@ -88,6 +89,18 @@ python3 examples/gpu/opencl/suite/run_suite.py edu-tiny --only bfs scan
 `--size medium` uses larger ones (the Python references then take a while,
 most of all for nbody and dense_layer). The script prints one row per kernel
 and preset; it exits with status 1 if any result does not match.
+
+BFS, SpMV and Needleman-Wunsch need structured inputs (a graph, a sparse
+matrix, a scoring matrix with its border) and several launches, so a single
+launch with generated buffers can't run them. Instead, `make_plans.py`
+writes a launch plan for each, with the inputs and every launch the host
+program makes (at smaller sizes). When you pick one of these kernels in the
+desktop app, it runs its plan:
+
+```bash
+python3 examples/gpu/opencl/suite/make_plans.py   # writes examples/gpu/plans/suite-*.toml
+simpipe gpu --plan gpu/plans/suite-bfs.toml
+```
 
 ## Problem sizes (`--size small`)
 

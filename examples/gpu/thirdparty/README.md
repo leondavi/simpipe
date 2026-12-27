@@ -39,7 +39,8 @@ simpipe gpu --plan examples/gpu/plans/tp-hotspot.toml
 simpipe gpu --plan examples/gpu/plans/tp-tpacf.toml -p research-medium -m mimd
 ```
 
-Run a single kernel with your own buffers (buffers first, then scalars):
+Run a single kernel with your own buffers (they bind to its buffer parameters
+and the scalars to the others, each in the order given):
 
 ```bash
 simpipe gpu examples/gpu/thirdparty/shoc/reduction.simt --grid 64 --block 256 \
@@ -49,7 +50,7 @@ simpipe gpu examples/gpu/thirdparty/parboil/mri_q.simt --kernel ComputeQ_GPU --g
     --buffer f32:2048:zero --buffer f32:2048:zero --buffer f32:1024:rand --scalar 256 --scalar 0
 ```
 
-The `.cl` sources run the same way with a SPIR-V capable clang
+The `.cl` sources run the same way with a SPIR-V-capable clang
 (`pip install ziglang`, or set `SIMPIPE_CLANG`).
 
 Verify the results (needs the simpipe Python package and NumPy):
@@ -62,15 +63,15 @@ cargo test --release -p simpipe-core --test gpu_thirdparty
 
 Integer results (bfs, pathfinder, spmv, tpacf) must match exactly; spmv's
 inputs are integer-valued, so its float sums are exact too. Float results
-are compared with double-precision references within a relative tolerance of
-1e-6 (hotspot, phi_mag, convolution) or 1e-5 (lud, reduction, scan), an
-absolute 2e-5 of the summed term magnitudes (md) and 2e-6 of the summed
-weights (mri_q's Q, which goes through the GPU's single-precision sine and
-cosine).
+are compared with double-precision references. The tolerances are a
+relative 1e-6 (hotspot, phi_mag, convolution) or 1e-5 (lud, reduction,
+scan), an absolute 2e-5 of the summed term magnitudes (md), and 2e-6 of the
+summed weights (mri_q's Q, which goes through the GPU's single-precision
+sine and cosine).
 
-`make.py` regenerates the derived files: `make.py simt` the `.simt` files
-from the sources, `make.py plans` the plans (their inputs come from a
-fixed-seed generator).
+`make.py` regenerates the derived files: `make.py simt` rebuilds the `.simt`
+files from the sources, and `make.py plans` rebuilds the plans (their inputs
+come from a fixed-seed generator).
 
 ## Results
 
@@ -79,17 +80,17 @@ Kernel cycles (all launches of a plan, without the copies), measured with
 
 | Benchmark | Launches | edu-small SIMT | edu-small ITS | edu-small MIMD | research-medium SIMT | research-medium ITS | research-medium MIMD |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| hotspot | 2 | 25572 | 25831 | 68439 | 6038 | 6035 | 20502 |
-| bfs | 20 | 32904 | 32890 | 30740 | 39202 | 39150 | 35229 |
-| pathfinder | 4 | 48644 | 48644 | 149089 | 45430 | 45430 | 117586 |
-| lud | 10 | 149934 | 133334 | 165272 | 166159 | 143843 | 163976 |
-| reduction | 1 | 10750 | 10750 | 26995 | 2684 | 2684 | 6749 |
-| scan | 3 | 34139 | 34139 | 160877 | 8195 | 8195 | 47058 |
-| md | 1 | 10370 | 10450 | 8291 | 12101 | 12101 | 9084 |
-| spmv | 1 | 8663 | 8663 | 8251 | 11799 | 11799 | 9891 |
-| tpacf | 1 | 478805 | 478805 | 480109 | 183876 | 183876 | 181941 |
-| mri_q | 2 | 112943 | 112943 | 127833 | 121136 | 121136 | 114954 |
-| convolution | 1 | 6496 | 6496 | 16140 | 2779 | 2779 | 4550 |
+| hotspot | 2 | 25572 | 25831 | 68223 | 6038 | 6035 | 18384 |
+| bfs | 20 | 32904 | 32890 | 30740 | 39202 | 39150 | 35231 |
+| pathfinder | 4 | 48644 | 48644 | 149089 | 45430 | 45430 | 117370 |
+| lud | 10 | 149934 | 133334 | 165257 | 166159 | 143843 | 154338 |
+| reduction | 1 | 10750 | 10750 | 26995 | 2684 | 2684 | 6894 |
+| scan | 3 | 34139 | 34139 | 161647 | 8195 | 8195 | 46028 |
+| md | 1 | 10370 | 10450 | 8284 | 12101 | 12101 | 9107 |
+| spmv | 1 | 8663 | 8663 | 8251 | 11799 | 11799 | 9893 |
+| tpacf | 1 | 478805 | 478805 | 480109 | 183876 | 183876 | 177544 |
+| mri_q | 2 | 112943 | 112943 | 118861 | 121136 | 121136 | 117583 |
+| convolution | 1 | 6496 | 6496 | 16140 | 2779 | 2779 | 4347 |
 
 What the table shows:
 

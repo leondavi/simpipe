@@ -298,7 +298,7 @@ pub fn meta(path: &str) -> Option<(&'static str, &'static str, &'static str)> {
             "Memory model",
             "",
             "coherent: every access takes effect at once; relaxed: stores reach other CUs via the L2 and L1 hits \
-             can be stale until a fence (membar) or acquire.",
+             can be stale until a fence or an acquire.",
         ),
         "mimd.coalesce_window" => (
             "Coalescing window",
@@ -1183,6 +1183,19 @@ fn changed_count(v: &Value, def: Option<&Value>) -> usize {
     }
 }
 
+/// The panel's "changed" count: parameters of the configuration `v` that
+/// differ from `def` (or that `def` lacks), the `sim.` run controls aside.
+/// The same count as comparing the two trees flattened, without building
+/// them (it runs every frame).
+pub fn changed_params(v: &Value, def: &Value) -> usize {
+    match v {
+        Value::Object(m) => {
+            m.iter().filter(|(k, _)| k.as_str() != "sim").map(|(k, x)| changed_count(x, def.get(k))).sum()
+        }
+        other => changed_count(other, Some(def)),
+    }
+}
+
 /// Human label, unit and explanation of the parameter at `path`.
 fn describe(path: &[String], key: &str) -> (String, &'static str, &'static str) {
     let prefetch = path.len() >= 2 && path[path.len() - 2] == "prefetcher";
@@ -1686,11 +1699,17 @@ fn param_tip(ui: &mut egui::Ui, label: &str, tip: &str, key: &str, def: Option<&
 /// its control at the control edge. `why`: the current choices do not use
 /// it (shown dimmed). Returns true if it changed.
 fn param(ui: &mut egui::Ui, cx: &Ctx, p: &[String], v: &mut Value, why: Option<&'static str>) -> bool {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
+    // A row scrolled out of view keeps its place without being laid out
+    // (the panel has a hundred rows or more), unless a widget has keyboard
+    // focus: then every row is laid out, so Tab moves through all of them.
+    if !ui.is_rect_visible(row) && ui.memory(|m| m.focused().is_none()) {
+        return false;
+    }
     let key = p.join(".");
     let (label, unit, tip) = describe(p, &key);
     let def = cx.defaults.pointer(&pointer(p));
     let differs = def.is_some_and(|d| d != v) && !key.starts_with("sim.");
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let cols = Cols::new(row.left(), row.right(), cx.unit_w);
     if differs {
         ui.painter().circle_filled(pos2(row.left() + 5.0, row.center().y), 3.0, theme::WARN);
@@ -2659,6 +2678,18 @@ mod tests {
         flatten(&def, "", &mut was);
         let panel = now.iter().filter(|(k, x)| !k.starts_with("sim.") && was.get(*k) != Some(x)).count();
         assert_eq!(panel, 4);
+        assert_eq!(changed_params(&v, &def), panel);
+        // Against every preset, run controls and a missing section included.
+        set_path(&mut v, "sim.max_insts", json!(5));
+        set_path(&mut v, "extra", json!({"a": 1, "b": {"c": 2}}));
+        for (name, _) in simpipe_core::config::PRESETS {
+            let other = serde_json::to_value(preset(name).unwrap()).unwrap();
+            let (mut now, mut was) = (Map::new(), Map::new());
+            flatten(&v, "", &mut now);
+            flatten(&other, "", &mut was);
+            let flat = now.iter().filter(|(k, x)| !k.starts_with("sim.") && was.get(*k) != Some(x)).count();
+            assert_eq!(changed_params(&v, &other), flat, "{name}");
+        }
     }
 
     /// Drawing the panel for every preset, with and without "Show all" and a

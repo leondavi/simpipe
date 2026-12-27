@@ -233,7 +233,7 @@ GPU: dict[str, tuple[str, str, str]] = {
     "regs_per_sm": ("int", "32-bit registers per CU, divided among resident threads (occupancy limit).", "16384 to 65536"),
     "reg_alloc_granularity": ("int", "Registers are allocated per thread in multiples of this.", "1 to 8"),
     "max_regs_per_thread": ("int", "Largest register count a kernel may use.", "63 to 255"),
-    "shared_mem_per_sm": ("int", "Local memory per CU in bytes (occupancy limit); OpenCL `__local` and `.shared` data live here.", "16384 to 229376"),
+    "shared_mem_per_sm": ("int", "Local memory per CU in bytes (occupancy limit); OpenCL `__local` and `.local` data live here.", "16384 to 229376"),
     "schedulers_per_sm": ("int", "SG schedulers (CU partitions). SG slot w belongs to scheduler w mod N.", "1 to 4"),
     "issue_width": ("int", "Instructions each scheduler can issue per cycle, from different SGs.", "1 to 2"),
     "scheduler": ("enum", "SG scheduling policy: `lrr` loose round-robin, `gto` greedy-then-oldest, `two_level`.", "`lrr`, `gto`, `two_level`"),
@@ -269,7 +269,7 @@ GPU: dict[str, tuple[str, str, str]] = {
     "matrix": ("table", "Matrix unit (`tmac`): `units` per CU split among the schedulers (0 = none), `macs_per_cycle` (f16/bf16 multiply-accumulates per cycle per unit), `int8_macs_per_cycle` (8-bit), `latency` (cycles from the end of a tile's occupancy of `ceil(M*N*K / rate)` cycles to its result).", "units 1 to 4, 64 to 1024 MAC/cycle"),
     "memory_model": ("enum", "Global memory model: `coherent` (every access takes effect at issue) or `relaxed` (stores reach other CUs via the L2, L1 hits can be stale until a fence or acquire).", "`coherent`, `relaxed`"),
     "energy": ("table", "Energy model: the same `vdd`, `dynamic_scale`, `static_scale`, `overrides` and `table` as the CPU `energy` keys; `simpipe config --gpu --energy-table` lists the parameters. Seconds come from the GPU `clock_ghz`.", "see the Energy page"),
-    "barrier": ("table", "Work-group barrier timing: `release_latency` = cycles from the completion of a barrier instance (its last arrival, and for `bar.sync.gl` the completion of the arriving SGs' global memory operations) until its waiting SGs can issue again; added once per instance. 0 = they resume the cycle after the last arrival.", "`release_latency` 0 to 40"),
+    "barrier": ("table", "Work-group barrier timing: `release_latency` = cycles from the completion of a barrier instance (its last arrival, and for `barrier.wait.dev` the completion of the arriving SGs' global memory operations) until its waiting SGs can issue again; added once per instance. 0 = they resume the cycle after the last arrival.", "`release_latency` 0 to 40"),
     "custom_units": ("list", "Custom units reached by `xop.<name>[.<func>] D, A[, B[, C]]`, one table per unit: `name` (lowercase, unique), `impl` (`builtin:tile_mma`, `builtin:sg_dot`, or `python:<module>:<class>` for a Python component, which must be enabled), `params` (for the implementation; `tile_mma`: `m`, `n`, `k` 8 or 16, `input` `f16`/`bf16`/`s8`/`i8`/`u8`, `macs_per_cycle`: with a rate, busy `ceil(m*n*k / macs_per_cycle)` cycles and D ready `latency` cycles after that, as `tmac`), `path` (Python: directory put on `sys.path`, relative to the file), `units` (per CU, split among the schedulers), `latency` (result latency from issue, at least the occupancy), `interval` (cycles a unit is busy per SG instruction), `energy_pj` (per SG instruction; 0 = 50 pJ). Empty = none.", "0 to 4 units"),
 }
 

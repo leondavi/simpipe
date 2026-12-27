@@ -334,6 +334,12 @@ const NONE: Cycle = Cycle::MAX;
 /// a byte, so a fractional `bytes_per_cycle` (a DRAM clock that is not a
 /// multiple of the core clock) keeps its bandwidth to 1/16 byte per cycle.
 const BUS_SCALE: u32 = 16;
+/// How far ahead of an access's arrival its bank may be booked (for
+/// accesses that arrived after it) before the access is served in an idle
+/// stretch between those bookings instead of after them. Requests are not
+/// booked in time order; a bank booked this far ahead only comes from a
+/// backlog far larger than any queue of the controller.
+const GAP_WAIT: Cycle = 4096;
 /// Row epochs remembered per bank (older ones can no longer be joined).
 const MAX_EPOCHS: usize = 16;
 /// Refresh intervals an activate may be pushed across before the
@@ -900,9 +906,16 @@ impl Dram {
                 ep.pop_front();
             }
         }
-        let c = match self.join(ch, b, row, write, t, len, xfer) {
+        // A bank booked far ahead for later arrivals serves this one in an
+        // idle stretch before them, if one fits.
+        let far = self.banks[b].epochs.back().is_some_and(|e| e.act > t.saturating_add(GAP_WAIT));
+        let gap = if far { self.open_in_gap(ch, b, row, write, t, len, xfer) } else { None };
+        let c = match gap {
             Some(c) => c,
-            None => self.open_row(ch, b, row, write, t, len, xfer),
+            None => match self.join(ch, b, row, write, t, len, xfer) {
+                Some(c) => c,
+                None => self.open_row(ch, b, row, write, t, len, xfer),
+            },
         };
         let done = self.bus[ch].reserve_amount(c + tm.data_lat(write), bytes.max(1).saturating_mul(BUS_SCALE));
         let s = &mut self.chans[ch];
@@ -1080,6 +1093,66 @@ impl Dram {
         self.stats.turnarounds += turned as u64;
         self.stats.refresh_delays += refreshed as u64;
         c
+    }
+
+    /// Serve an access arriving at `t` while its bank is booked far ahead
+    /// for accesses that arrived later: in an idle stretch between two of
+    /// the bank's epochs, as a controller that saw it first would, instead
+    /// of after all of them. Returns the column cycle, or None if no
+    /// stretch before the bookings ahead fits a row cycle.
+    #[allow(clippy::too_many_arguments)]
+    fn open_in_gap(
+        &mut self,
+        ch: usize,
+        b: usize,
+        row: u64,
+        write: bool,
+        t: Cycle,
+        len: Cycle,
+        xfer: Cycle,
+    ) -> Option<Cycle> {
+        let tm = self.tm;
+        let g = self.group(b);
+        for k in 1..self.banks[b].epochs.len() {
+            let (prev, next) = (self.banks[b].epochs[k - 1], self.banks[b].epochs[k]);
+            if next.act <= t {
+                continue;
+            }
+            // The previous row closes for this access as for any conflict
+            // (only the newest epoch has no precharge booked yet).
+            let pre = if t >= prev.close {
+                prev.close
+            } else {
+                t.max(prev.act + tm.ras).max(prev.last_col + len).max(prev.pre_ok)
+            };
+            let from = (pre + tm.rp).max(t);
+            if from + tm.ras + tm.rp > next.act {
+                continue;
+            }
+            let (act, refreshed) = self.act_slot(ch, g, from);
+            let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, len, xfer);
+            debug_assert!(c > t);
+            let pre_ok = tm.pre_after(c, write, xfer);
+            let close = (act + tm.ras).max(c + len).max(pre_ok);
+            let limit = self.refresh_limit(ch, act);
+            if close + tm.rp > next.act || close > limit {
+                continue;
+            }
+            self.book_act(ch, g, act);
+            let e = Epoch { row, opened_at: t, act, last_col: c, close, limit, pre_ok, served: 1 };
+            let bank = &mut self.banks[b];
+            bank.epochs[k - 1].close = pre;
+            bank.epochs.insert(k, e);
+            if bank.epochs.len() > MAX_EPOCHS {
+                bank.epochs.pop_front();
+            }
+            self.reserve_col(ch, b, c, len);
+            self.stats.row_conflicts += 1;
+            self.stats.turnarounds += turned as u64;
+            self.stats.refresh_delays += refreshed as u64;
+            return Some(c);
+        }
+        None
     }
 
     /// Book the column slot `c` of bank `b` (and of its bank group).
@@ -1566,6 +1639,32 @@ mod tests {
     fn same_bank(d: &Dram, n: usize) -> Vec<u64> {
         let (row, b0) = (d.cfg.row_bytes as u64, d.map(0).1);
         (0..).map(|k: u64| k * row).filter(|&a| d.map(a).1 == b0).take(n).collect()
+    }
+
+    /// A read that arrives while its bank is booked far ahead (for reads
+    /// that arrived later, but were simulated first) is served in the idle
+    /// time before those bookings, not after them; one booked only a little
+    /// ahead still waits its turn, as before.
+    #[test]
+    fn reads_are_not_queued_behind_bookings_far_ahead() {
+        let cfg = DramConfig { t_refi: 0, page_policy: PagePolicy::Open, ..DramConfig::default() };
+        let mut d = Dram::new(cfg.clone());
+        let rows = same_bank(&d, 4);
+        let far = 100_000;
+        let alone = Dram::new(cfg.clone()).access(rows[2], 64, false, 1000) - 1000;
+        d.access(rows[0], 64, false, 0);
+        d.access(rows[1], 64, false, far);
+        d.access(rows[3], 64, false, far + 10);
+        // Arrives at 1000: the bank is idle until `far`.
+        let lat = d.access(rows[2], 64, false, 1000) - 1000;
+        assert!(lat < 2 * alone, "latency {lat} (alone {alone})");
+        assert!(d.access(rows[1], 64, false, far + 20) < far + 2000, "the bookings ahead are kept");
+        // Bookings only a little ahead: served after them.
+        let mut d = Dram::new(cfg);
+        d.access(rows[0], 64, false, 0);
+        let near = 1000 + GAP_WAIT / 2;
+        let first = d.access(rows[1], 64, false, near);
+        assert!(d.access(rows[2], 64, false, 1000) > first);
     }
 
     /// A conflict after a write waits for the write data (CWL + burst) and

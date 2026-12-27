@@ -184,6 +184,10 @@ struct Sm {
     /// conflict-serialized round of bank accesses, whichever LD/ST unit
     /// issued it.
     smem_free: u64,
+    /// MIMD: the core (scheduler) visited first in a cycle, the one after
+    /// the last core granted a unit that the cores share, so shared units
+    /// go round robin.
+    rr_first: usize,
     sched: Vec<Sched>,
     active_cycles: u64,
     warp_cycles: u64,
@@ -204,6 +208,13 @@ struct Sm {
     outcome: Option<SimResult<(u32, u64, StallBreakdown)>>,
     /// Execution-model statistics and state.
     mx: models::ModelState,
+    /// One bit per warp slot, set when the warp caches a `pipeline` stall:
+    /// a superset of the warps whose `wreason` is `pipeline` (see
+    /// `apply_mem_ops`).
+    pipe_wait: Vec<u64>,
+    /// Per local-memory bank: the word an access in progress touches in it
+    /// (word + 1; 0: none). Zero between accesses.
+    bank_word: Vec<u64>,
     /// Busy unit-cycles of each pipeline unit ([alu, sfu, ldst, matrix])
     /// and their per-kind totals.
     pipe_busy: [Vec<u64>; 4],
@@ -294,6 +305,7 @@ impl Sm {
             ldst_held: Vec::new(),
             miss_q: BinaryHeap::new(),
             smem_free: self.smem_free,
+            rr_first: self.rr_first,
             sched: Vec::new(),
             active_cycles: self.active_cycles,
             warp_cycles: self.warp_cycles,
@@ -307,6 +319,8 @@ impl Sm {
             op_lines: Vec::new(),
             outcome: None,
             mx: self.mx.clone(),
+            pipe_wait: Vec::new(),
+            bank_word: Vec::new(),
             pipe_busy: self.pipe_busy.clone(),
             pipe_total: self.pipe_total,
             mem_req: self.mem_req,
@@ -417,9 +431,107 @@ struct MemOp {
     lines: std::ops::Range<usize>,
 }
 
+/// `Engine::atom_free` is first pruned at this many entries.
+const ATOM_PRUNE_MIN: usize = 4096;
+
+/// Drop the atomic serialization points that are free by cycle `floor`.
+/// Every later atomic completes its memory access at `floor` or after, so
+/// it waits for such a point exactly as for a point never used.
+fn prune_atomic_points(points: &mut crate::mem::guest::FastMap<u64, u64>, floor: u64) {
+    points.retain(|_, free| *free > floor);
+}
+
 /// With `host_threads = 0`, launches on GPUs with at least this many SMs
 /// simulate the SMs in parallel.
 const AUTO_PARALLEL_MIN_SMS: usize = 16;
+
+/// Evaluated cycles per measurement window of `AutoPar`.
+const AUTO_WINDOW: u32 = 1024;
+/// Parallel cycles must be this much faster (wall time) to be used: they
+/// cost a core per host thread.
+const AUTO_MIN_SPEEDUP: f64 = 1.2;
+/// Windows `AutoPar` keeps a decision for before measuring again (doubled,
+/// up to the maximum, while the decision does not change).
+const AUTO_HOLD: (u32, u32) = (64, 2048);
+
+/// With `host_threads = 0`, whether the SMs of a cycle are simulated on the
+/// host threads or on the calling thread: parallel cycles help kernels with
+/// much work per SM and cycle, but on memory-bound ones the sequential
+/// memory system dominates and the extra threads only cost CPU time. Every
+/// so often the launch alternates windows of parallel and serial cycles
+/// (two of each) and compares their wall time per SM evaluated, then keeps
+/// serial cycles unless parallel ones are `AUTO_MIN_SPEEDUP` times faster.
+/// Results never depend on it: a cycle gives the same outcome either way.
+struct AutoPar {
+    /// Simulate the current window's cycles in parallel.
+    parallel: bool,
+    /// Measurement windows done in the current probe (0..4), or 4 when
+    /// holding a decision.
+    probe: u8,
+    /// Wall seconds per SM evaluated, summed over the probe's parallel and
+    /// serial windows.
+    rate: [f64; 2],
+    /// Windows left to hold the decision, and the length of the next hold.
+    hold: u32,
+    hold_len: u32,
+    /// The previous decision.
+    last: Option<bool>,
+    /// Evaluated cycles and SMs evaluated in the current window.
+    cycles: u32,
+    work: u64,
+    start: Option<std::time::Instant>,
+}
+
+impl AutoPar {
+    fn new() -> Self {
+        AutoPar {
+            parallel: true,
+            probe: 0,
+            rate: [0.0; 2],
+            hold: 0,
+            hold_len: AUTO_HOLD.0,
+            last: None,
+            cycles: 0,
+            work: 0,
+            start: None,
+        }
+    }
+
+    /// Account an evaluated cycle with `due` SMs to simulate.
+    fn tick(&mut self, due: usize) {
+        let start = *self.start.get_or_insert_with(std::time::Instant::now);
+        self.cycles += 1;
+        self.work += due as u64;
+        if self.cycles < AUTO_WINDOW {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let rate = now.duration_since(start).as_secs_f64() / self.work.max(1) as f64;
+        (self.cycles, self.work, self.start) = (0, 0, Some(now));
+        if self.probe < 4 {
+            // Windows parallel, serial, parallel, serial.
+            self.rate[self.parallel as usize] += rate;
+            self.probe += 1;
+            if self.probe < 4 {
+                self.parallel = !self.parallel;
+                return;
+            }
+            let parallel = self.rate[0] >= AUTO_MIN_SPEEDUP * self.rate[1];
+            self.hold_len =
+                if self.last == Some(parallel) { (2 * self.hold_len).min(AUTO_HOLD.1) } else { AUTO_HOLD.0 };
+            self.last = Some(parallel);
+            self.parallel = parallel;
+            self.hold = self.hold_len;
+            return;
+        }
+        self.hold -= 1;
+        if self.hold == 0 {
+            self.probe = 0;
+            self.rate = [0.0; 2];
+            self.parallel = true;
+        }
+    }
+}
 
 /// A cycle is simulated in parallel only when at least this many SMs per
 /// host thread have work in it; otherwise synchronizing the threads costs
@@ -484,6 +596,21 @@ fn unit_kind(u: Unit) -> Option<usize> {
 struct Pipes {
     fixed: [Vec<u64>; 4],
     custom: Vec<Vec<u64>>,
+    /// Shared fixed pipes (fewer units than schedulers): per kind, the
+    /// cycle of the last scan, the unit to start the next scan of that
+    /// cycle from (every earlier unit is busy then), and, when every unit
+    /// was busy, the earliest free cycle and whether that unit is held.
+    scan: [std::cell::Cell<(u64, u32, u64, bool)>; 4],
+}
+
+impl Pipes {
+    /// Drop the scans cached for the current cycle (after issue checks that
+    /// did not issue, such as a snapshot's).
+    fn forget_scans(&self) {
+        for c in &self.scan {
+            c.set((u64::MAX, 0, 0, false));
+        }
+    }
 }
 
 impl std::ops::Index<usize> for Pipes {
@@ -594,6 +721,8 @@ pub(crate) struct Engine<'a> {
     /// Serialization points of global atomics at the L2 (keyed by sector
     /// index or by address, see `AtomicUnit`): free from this cycle on.
     atom_free: crate::mem::guest::FastMap<u64, u64>,
+    /// `atom_free` is pruned when it grows past this many entries.
+    atom_prune_at: usize,
     sms: Vec<Sm>,
     next_block: u32,
     total_blocks: u32,
@@ -608,6 +737,9 @@ pub(crate) struct Engine<'a> {
     /// Disable event skipping (every SM and warp is evaluated every cycle).
     /// Results must be identical either way; used to validate the fast path.
     pub(crate) no_skip: bool,
+    /// `host_threads = 0`: whether parallel cycles currently pay off (see
+    /// `AutoPar`).
+    auto_par: AutoPar,
     /// Next timeline boundary at which the L2 and DRAM counters are sampled.
     mem_next: u64,
     /// Cycle the launch starts at (0, or its start on a shared clock: see
@@ -823,8 +955,11 @@ pub(crate) fn occupancy(cfg: &GpuConfig, k: &Kernel, threads_per_block: u32) -> 
     let regs = (k.regs_used as u64).div_ceil(g) * g;
     if k.regs_used > cfg.max_regs_per_thread {
         return Err(SimError::Config(format!(
-            "kernel uses {} registers per thread, the GPU allows {}",
-            k.regs_used, cfg.max_regs_per_thread
+            "kernel uses {} registers per thread (r0..r{}), the GPU allows {} (max_regs_per_thread; registers r0..r{})",
+            k.regs_used,
+            k.regs_used.saturating_sub(1),
+            cfg.max_regs_per_thread,
+            cfg.max_regs_per_thread.saturating_sub(1)
         )));
     }
     // Under MIMD (an effective configuration, see `GpuConfig::effective`)
@@ -916,6 +1051,9 @@ impl Specials {
             Sreg::SmId => self.sm,
             Sreg::Clock => self.clock,
             Sreg::WarpSize => self.lws,
+            Sreg::Gid(d) => {
+                self.ctaid[d as usize].wrapping_mul(self.block[d as usize]).wrapping_add(self.get(Sreg::Tid(d), lane))
+            }
         }
     }
 }
@@ -1301,10 +1439,12 @@ impl<'a> Engine<'a> {
                             vec![0; cfg.matrix.units as usize],
                         ],
                         custom: cfg.custom_units.iter().map(|u| vec![0; u.units as usize]).collect(),
+                        scan: Default::default(),
                     },
                     ldst_held: vec![false; cfg.ldst.units as usize],
                     miss_q: BinaryHeap::new(),
                     smem_free: 0,
+                    rr_first: 0,
                     sched: vec![Sched::default(); nsched],
                     active_cycles: 0,
                     warp_cycles: 0,
@@ -1318,6 +1458,8 @@ impl<'a> Engine<'a> {
                     op_lines: Vec::new(),
                     outcome: None,
                     mx: models::ModelState::new(nsched, ws),
+                    pipe_wait: vec![0; (cfg.max_warps_per_sm as usize).div_ceil(64)],
+                    bank_word: vec![0; cfg.shared_banks as usize],
                     pipe_busy: [
                         vec![0; cfg.alu.units as usize],
                         vec![0; cfg.sfu.units as usize],
@@ -1380,6 +1522,7 @@ impl<'a> Engine<'a> {
             allocs: allocs.to_vec(),
             ms,
             atom_free: Default::default(),
+            atom_prune_at: ATOM_PRUNE_MIN,
             l2,
             l2s,
             sms,
@@ -1394,6 +1537,7 @@ impl<'a> Engine<'a> {
             stats,
             lws,
             no_skip: false,
+            auto_par: AutoPar::new(),
             mem_next,
             t0: 0,
             cu_mask: Vec::new(),
@@ -1699,7 +1843,36 @@ impl<'a> Engine<'a> {
         let (first, step) = if us.len() >= nsched { (s, nsched) } else { (0, 1) };
         let mut earliest = u64::MAX;
         let mut throttled = false;
-        for u in (first..us.len()).step_by(step) {
+        let mut u = first;
+        let k = d.unit as usize;
+        if step == 1 && k < 4 {
+            // Units only get busier within a cycle: resume the scan of
+            // this cycle, or repeat its outcome when none was free.
+            let (ct, from, until, held_u) = units.scan[k].get();
+            if ct == t {
+                if until != 0 {
+                    return Check::Stall(if held_u { Reason::MemThrottle } else { Reason::Pipeline }, until);
+                }
+                u = from as usize;
+            }
+            while u < us.len() {
+                if us[u] <= t {
+                    units.scan[k].set((t, u as u32 + 1, 0, false));
+                    return Check::Ready(Some(u));
+                }
+                u += 1;
+            }
+            // None is free: the earliest, in unit order (once per cycle).
+            for (v, &busy) in us.iter().enumerate() {
+                if busy < earliest {
+                    earliest = busy;
+                    throttled = d.unit == 2 && held[v];
+                }
+            }
+            units.scan[k].set((t, us.len() as u32, earliest, throttled));
+            return Check::Stall(if throttled { Reason::MemThrottle } else { Reason::Pipeline }, earliest);
+        }
+        while u < us.len() {
             let busy = us[u];
             if busy <= t {
                 return Check::Ready(Some(u));
@@ -1708,6 +1881,7 @@ impl<'a> Engine<'a> {
                 earliest = busy;
                 throttled = d.unit == 2 && held[u];
             }
+            u += step;
         }
         Check::Stall(if throttled { Reason::MemThrottle } else { Reason::Pipeline }, earliest)
     }
@@ -1809,6 +1983,11 @@ impl<'a> Engine<'a> {
                         let nops = if matches!(ins.op, Opcode::Atom(_, AtomOp::Cas)) { 2 } else { 1 };
                         let ret = if matches!(ins.op, Opcode::Red(..)) { 0 } else { n * size };
                         let c = self.ms.atomic_from(l1, l2, a + base, n * size * nops, ret, op.pc as u64, send);
+                        debug_assert!(c >= op.t, "an atomic completes before it was issued");
+                        if self.atom_free.len() >= self.atom_prune_at {
+                            prune_atomic_points(&mut self.atom_free, op.t);
+                            self.atom_prune_at = (2 * self.atom_free.len()).max(ATOM_PRUNE_MIN);
+                        }
                         // The write half of the read-modify-write: the sector
                         // now holds data DRAM does not have, so it is written
                         // back on eviction or at the end of the launch.
@@ -1937,8 +2116,18 @@ impl<'a> Engine<'a> {
         if held {
             // Warps that cached a `pipeline` stall on a unit that is now held
             // would see `mem_throttle`: have them re-examined.
-            for w in sm.warps.iter_mut().filter(|w| w.wreason == Some(Reason::Pipeline)) {
-                w.wake = 0;
+            for (i, word) in sm.pipe_wait.iter_mut().enumerate() {
+                let mut m = *word;
+                while m != 0 {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    let w = &mut sm.warps[i * 64 + b];
+                    if w.wreason == Some(Reason::Pipeline) {
+                        w.wake = 0;
+                    } else {
+                        *word &= !(1 << b);
+                    }
+                }
             }
             sm.sched_epoch += 1;
         }
@@ -2103,6 +2292,8 @@ impl<'a> Engine<'a> {
         let visit_all = self.cfg.timeline_interval > 0;
         let slots = self.cfg.schedulers_per_sm as u64 * self.cfg.issue_width as u64;
         let par_min = par.map_or(usize::MAX, |_| self.host_threads(nsm) * PAR_MIN_SMS_PER_THREAD);
+        // Automatic host threads: use them only while they pay off.
+        let auto = self.cfg.host_threads == 0;
         let nsched = self.cfg.schedulers_per_sm as u64;
         // `empty_cycles` counts the cycles each unvisited empty SM spent
         // idle / drained (its per scheduler statistics are brought up to
@@ -2160,8 +2351,11 @@ impl<'a> Engine<'a> {
                 }
                 if let Some(rounds) = par {
                     let due = (0..nsm).filter(|&i| live[i] && (t >= wake[i] || self.no_skip)).count();
-                    if due >= par_min {
+                    if due >= par_min && (!auto || self.auto_par.parallel) {
                         rounds.run((t << 1) | more_blocks as u64);
+                    }
+                    if auto && due >= par_min {
+                        self.auto_par.tick(due);
                     }
                 }
                 let mut idle = StallBreakdown::default();
@@ -2546,6 +2740,11 @@ pub(crate) struct Stepper<'a> {
 }
 
 impl<'a> Stepper<'a> {
+    #[cfg(test)]
+    pub(crate) fn atomic_points(&self) -> usize {
+        self.eng.atom_free.len()
+    }
+
     /// Cycles simulated so far.
     pub(crate) fn cycle(&self) -> u64 {
         self.prog.t
@@ -2720,7 +2919,11 @@ impl Sm {
         // one of their SGs can change (SIMT; ITS and MIMD examine lane
         // groups and threads of other SGs).
         let memo_ok = c.cfg.exec_model == ExecModel::Simt && !c.no_skip && !c.coop;
-        for s in 0..nsched {
+        // MIMD cores share the units they have fewer of than cores: start
+        // after the core granted one last (round robin; 0 otherwise).
+        let first_sched = self.rr_first;
+        for i in 0..nsched {
+            let s = if first_sched == 0 { i } else { (i + first_sched) % nsched };
             let before = reasons;
             if memo_ok {
                 if let Some(m) = self.sched[s].memo {
@@ -2751,17 +2954,20 @@ impl Sm {
                 match c.cfg.scheduler {
                     SchedPolicy::Gto => {
                         let warps = &self.warps;
+                        order.extend_from_slice(&sc.warps);
                         if let Some(l) = sc.last.filter(|&l| warps[l].live && l % nsched == s) {
-                            order.push(l);
+                            match order.iter().position(|&w| w == l) {
+                                Some(p) => order[..=p].rotate_right(1),
+                                None => order.insert(0, l),
+                            }
                         }
-                        order.extend(sc.warps.iter().copied().filter(|&w| Some(w) != sc.last));
                     }
                     SchedPolicy::Lrr => {
                         let start =
                             sc.last.and_then(|l| sc.warps.iter().position(|&w| w == l)).map(|p| p + 1).unwrap_or(0);
-                        for i in 0..n {
-                            order.push(sc.warps[(start + i) % n]);
-                        }
+                        let start = start.min(n);
+                        order.extend_from_slice(&sc.warps[start..]);
+                        order.extend_from_slice(&sc.warps[..start]);
                     }
                     SchedPolicy::TwoLevel => {
                         // The active set is the first `two_level_active` *live*
@@ -2826,6 +3032,12 @@ impl Sm {
                         next_event = next_event.min(e);
                         let w = &mut self.warps[wi];
                         w.wake = e;
+                        // A warp whose reason is `pipeline` has its bit set
+                        // already.
+                        if r == Reason::Pipeline && w.wreason != Some(r) {
+                            self.pipe_wait[wi / 64] |= 1 << (wi % 64);
+                        }
+                        let w = &mut self.warps[wi];
                         w.wreason = Some(r);
                         // Two-level: warps waiting on long-latency events (memory,
                         // barriers) leave the active set so pending warps can run.
@@ -2938,6 +3150,10 @@ impl Sm {
             } as u64;
             let occ = ws.div_ceil(lanes).max(ex.busy).max(1);
             sm.units[kind][u] = t + occ;
+            let nsched = cfg.schedulers_per_sm as usize;
+            if cfg.exec_model == ExecModel::Mimd && sm.units[kind].len() < nsched {
+                sm.rr_first = (wi % nsched + 1) % nsched;
+            }
             sm.pipe_busy[kind][u] += occ;
             sm.pipe_total[kind] += occ;
             if kind == 2 {
@@ -3004,6 +3220,7 @@ impl Sm {
         let shared = &mut blocks[bslot].shared;
         let (ops, op_lanes, op_lines) = (&mut sm.ops, &mut sm.op_lanes, &mut sm.op_lines);
         let smem_free = &mut sm.smem_free;
+        let bank_word = &mut sm.bank_word;
         let top = *w.stack.last().unwrap();
         let pc = top.pc as usize;
         let ins = &k.instrs[pc];
@@ -3102,11 +3319,15 @@ impl Sm {
                 let mut va = [0u32; 64];
                 let mut vb = [0u32; 64];
                 let mut vc = [0u32; 64];
-                let mut vd = [0u32; 64];
                 gather(w, &ins.srcs[0], gmask, ws, &sp, &mut va);
                 gather(w, &ins.srcs[1], gmask, ws, &sp, &mut vb);
                 gather(w, &ins.srcs[2], gmask, ws, &sp, &mut vc);
-                gather(w, &ins.srcs[3], gmask, ws, &sp, &mut vd);
+                // Only `bfi` has a fourth source.
+                let vd = (ins.op == O::Bfi).then(|| {
+                    let mut vd = [0u32; 64];
+                    gather(w, &ins.srcs[3], gmask, ws, &sp, &mut vd);
+                    vd
+                });
                 let dst = &mut w.regs[d * ws..d * ws + ws];
                 let full = gmask == lane_mask(ws);
                 let (op, ty) = (ins.op, ins.ty);
@@ -3143,6 +3364,7 @@ impl Sm {
                 match op {
                     O::Bfi => {
                         // Four sources: the field length comes from `vd`.
+                        let vd = vd.expect("bfi gathers its fourth source");
                         let mut m = gmask;
                         while m != 0 {
                             let lane = m.trailing_zeros() as usize;
@@ -3158,6 +3380,23 @@ impl Sm {
                     O::Add => apply!(|a, bv, _| b(f(a) + f(bv))),
                     O::Fma => apply!(|a, bv, c| b(libm::fmaf(f(a), f(bv), f(c)))),
                     O::Shl => apply!(|a, bv, _| if bv >= 32 { 0 } else { a << bv }),
+                    // The common operations of `alu`, with the operation and
+                    // type resolved once per instruction instead of per lane.
+                    O::Sub if ty.is_float() => apply!(|a, bv, _| b(f(a) - f(bv))),
+                    O::Sub => apply!(|a, bv, _| a.wrapping_sub(bv)),
+                    O::Mul if ty.is_float() => apply!(|a, bv, _| b(f(a) * f(bv))),
+                    O::Mul => apply!(|a, bv, _| a.wrapping_mul(bv)),
+                    O::Mad if ty.is_float() => apply!(|a, bv, c| b(libm::fmaf(f(a), f(bv), f(c)))),
+                    O::Mad => apply!(|a, bv, c| a.wrapping_mul(bv).wrapping_add(c)),
+                    O::And => apply!(|a, bv, _| a & bv),
+                    O::Or => apply!(|a, bv, _| a | bv),
+                    O::Xor => apply!(|a, bv, _| a ^ bv),
+                    O::Shr if ty.is_signed() => apply!(|a, bv, _| ((a as i32) >> bv.min(31)) as u32),
+                    O::Shr => apply!(|a, bv, _| if bv >= 32 { 0 } else { a >> bv }),
+                    O::Min if !ty.is_float() && ty.is_signed() => apply!(|a, bv, _| (a as i32).min(bv as i32) as u32),
+                    O::Min if !ty.is_float() => apply!(|a, bv, _| a.min(bv)),
+                    O::Max if !ty.is_float() && ty.is_signed() => apply!(|a, bv, _| (a as i32).max(bv as i32) as u32),
+                    O::Max if !ty.is_float() => apply!(|a, bv, _| a.max(bv)),
                     _ => apply!(|a, bv, c| alu(op, ty, a, bv, c)),
                 }
                 w.reg_ready[d] = t + lat.max(passes);
@@ -3169,15 +3408,35 @@ impl Sm {
                 let mut vb = [0u32; 64];
                 gather(w, &ins.srcs[0], gmask, ws, &sp, &mut va);
                 gather(w, &ins.srcs[1], gmask, ws, &sp, &mut vb);
-                let mut bits = 0u64;
-                let mut m = gmask;
-                while m != 0 {
-                    let lane = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if cmp(c, ins.ty, va[lane], vb[lane]) {
-                        bits |= 1 << lane;
+                // Integer comparisons with the condition and signedness
+                // resolved once per instruction; the rest through `cmp`.
+                #[inline(always)]
+                fn setp_lanes<F: Fn(u32, u32) -> bool>(va: &[u32; 64], vb: &[u32; 64], gmask: u64, fun: F) -> u64 {
+                    let mut bits = 0u64;
+                    let mut m = gmask;
+                    while m != 0 {
+                        let lane = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if fun(va[lane], vb[lane]) {
+                            bits |= 1 << lane;
+                        }
                     }
+                    bits
                 }
+                let (va, vb) = (&va, &vb);
+                let ty = ins.ty;
+                let bits = match c {
+                    _ if ty.is_float() => setp_lanes(va, vb, gmask, |a, bv| cmp(c, ty, a, bv)),
+                    Cmp::Eq | Cmp::Equ => setp_lanes(va, vb, gmask, |a, bv| a == bv),
+                    Cmp::Ne | Cmp::Neu => setp_lanes(va, vb, gmask, |a, bv| a != bv),
+                    Cmp::Lt | Cmp::Ltu if ty.is_signed() => setp_lanes(va, vb, gmask, |a, bv| (a as i32) < (bv as i32)),
+                    Cmp::Lt | Cmp::Ltu => setp_lanes(va, vb, gmask, |a, bv| a < bv),
+                    Cmp::Ge | Cmp::Geu if ty.is_signed() => {
+                        setp_lanes(va, vb, gmask, |a, bv| (a as i32) >= (bv as i32))
+                    }
+                    Cmp::Ge | Cmp::Geu => setp_lanes(va, vb, gmask, |a, bv| a >= bv),
+                    _ => setp_lanes(va, vb, gmask, |a, bv| cmp(c, ty, a, bv)),
+                };
                 w.preds[d] = (w.preds[d] & !gmask) | bits;
                 w.pred_ready[d] = t + lat.max(passes);
             }
@@ -3346,17 +3605,7 @@ impl Sm {
                     let mut maxsame = 1u64;
                     if is_atom {
                         st.atomic_insts += 1;
-                        let mut addrs: Vec<u64> = op_lanes[first_lane..].iter().map(|l| l.addr).collect();
-                        addrs.sort_unstable();
-                        let mut run = 1u64;
-                        for i in 1..addrs.len() {
-                            if addrs[i] == addrs[i - 1] {
-                                run += 1;
-                                maxsame = maxsame.max(run);
-                            } else {
-                                run = 1;
-                            }
-                        }
+                        maxsame = max_same(op_lanes[first_lane..].iter().map(|l| l.addr));
                     }
                     // Coalescing groups lanes by 128-byte segment; caches and
                     // DRAM then move only the touched 32-byte sectors. An
@@ -3493,49 +3742,80 @@ impl Sm {
                         st.local_bytes += nact * bytes;
                         let bank_bytes = cfg.shared_bank_bytes as u64;
                         let banks = cfg.shared_banks as u64;
-                        // The distinct bank words the lanes touch, and how
-                        // many fall in each bank: in stack buffers when they
-                        // fit (no allocation per access).
-                        let mut wbuf = [0u64; 256];
-                        let mut wvec: Vec<u64> = Vec::new();
-                        let small = nact * (bytes / bank_bytes + 2) <= wbuf.len() as u64;
-                        let mut nw = 0usize;
+                        // Common case first: no bank holds two distinct
+                        // words (conflict-free, or broadcasts), so one round.
+                        let mut conflict = false;
+                        let mut m = gmask;
+                        'lanes: while m != 0 {
+                            let lane = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let (lo, hi) = (lane_addr[lane], lane_addr[lane] + bytes);
+                            for wd in lo / bank_bytes..hi.div_ceil(bank_bytes) {
+                                let slot = &mut bank_word[(wd % banks) as usize];
+                                if *slot == 0 {
+                                    *slot = wd + 1;
+                                } else if *slot != wd + 1 {
+                                    conflict = true;
+                                    break 'lanes;
+                                }
+                            }
+                        }
                         let mut m = gmask;
                         while m != 0 {
                             let lane = m.trailing_zeros() as usize;
                             m &= m - 1;
-                            // Every bank word the lane's bytes touch.
                             let (lo, hi) = (lane_addr[lane], lane_addr[lane] + bytes);
                             for wd in lo / bank_bytes..hi.div_ceil(bank_bytes) {
-                                if small {
-                                    wbuf[nw] = wd;
-                                    nw += 1;
-                                } else {
-                                    wvec.push(wd);
+                                bank_word[(wd % banks) as usize] = 0;
+                            }
+                        }
+                        let degree = if !conflict {
+                            1
+                        } else {
+                            // The distinct bank words the lanes touch, and how
+                            // many fall in each bank: in stack buffers when they
+                            // fit (no allocation per access).
+                            let mut wbuf = [0u64; 256];
+                            let mut wvec: Vec<u64> = Vec::new();
+                            let small = nact * (bytes / bank_bytes + 2) <= wbuf.len() as u64;
+                            let mut nw = 0usize;
+                            let mut m = gmask;
+                            while m != 0 {
+                                let lane = m.trailing_zeros() as usize;
+                                m &= m - 1;
+                                // Every bank word the lane's bytes touch.
+                                let (lo, hi) = (lane_addr[lane], lane_addr[lane] + bytes);
+                                for wd in lo / bank_bytes..hi.div_ceil(bank_bytes) {
+                                    if small {
+                                        wbuf[nw] = wd;
+                                        nw += 1;
+                                    } else {
+                                        wvec.push(wd);
+                                    }
                                 }
                             }
-                        }
-                        let words: &mut [u64] = if small { &mut wbuf[..nw] } else { &mut wvec[..] };
-                        words.sort_unstable();
-                        let mut nd = 0usize;
-                        for i in 0..words.len() {
-                            if nd == 0 || words[i] != words[nd - 1] {
-                                words[nd] = words[i];
-                                nd += 1;
+                            let words: &mut [u64] = if small { &mut wbuf[..nw] } else { &mut wvec[..] };
+                            words.sort_unstable();
+                            let mut nd = 0usize;
+                            for i in 0..words.len() {
+                                if nd == 0 || words[i] != words[nd - 1] {
+                                    words[nd] = words[i];
+                                    nd += 1;
+                                }
                             }
-                        }
-                        let mut pbuf = [0u32; 128];
-                        let mut pvec: Vec<u32>;
-                        let per_bank: &mut [u32] = if banks as usize <= pbuf.len() {
-                            &mut pbuf[..banks as usize]
-                        } else {
-                            pvec = vec![0u32; banks as usize];
-                            &mut pvec[..]
+                            let mut pbuf = [0u32; 128];
+                            let mut pvec: Vec<u32>;
+                            let per_bank: &mut [u32] = if banks as usize <= pbuf.len() {
+                                &mut pbuf[..banks as usize]
+                            } else {
+                                pvec = vec![0u32; banks as usize];
+                                &mut pvec[..]
+                            };
+                            for &wd in &words[..nd] {
+                                per_bank[(wd % banks) as usize] += 1;
+                            }
+                            per_bank.iter().copied().max().unwrap_or(1).max(1) as u64
                         };
-                        for &wd in &words[..nd] {
-                            per_bank[(wd % banks) as usize] += 1;
-                        }
-                        let degree = per_bank.iter().copied().max().unwrap_or(1).max(1) as u64;
                         // A vector access needs `bytes / bank_bytes` bank
                         // rounds even without conflicts; only the rest count
                         // as conflicts.
@@ -3645,10 +3925,13 @@ impl Sm {
             O::Bar | O::BarArrive => {
                 let (id, count) = ext::barrier_operands(ins);
                 let tpb = c.block[0] * c.block[1] * c.block[2];
-                if count > 0 && (count % ws as u32 != 0 || count > tpb) {
+                // The logical SG size: under MIMD every thread arrives on its
+                // own, but the count obeys the same rule as under SIMT and ITS.
+                let lws = c.lws;
+                if count > 0 && (count % lws != 0 || count > tpb) {
                     return Err(thread_err(
                         gmask.trailing_zeros() as usize,
-                        format!("barrier thread count {count} must be a multiple of the SG size ({ws}) and at most the WG size ({tpb})"),
+                        format!("barrier thread count {count} must be a multiple of the SG size ({lws}) and at most the WG size ({tpb})"),
                     ));
                 }
                 let need = count / ws as u32;
@@ -3758,7 +4041,14 @@ fn note_stall(first: &mut Option<(Reason, u32, u32)>, first_bar: &mut Option<(u3
 
 /// Largest number of equal values (lanes on one address).
 fn max_same(addrs: impl Iterator<Item = u64>) -> u64 {
-    let mut v: Vec<u64> = addrs.collect();
+    // At most one address per lane (64): no allocation.
+    let mut buf = [0u64; 64];
+    let mut n = 0;
+    for a in addrs {
+        buf[n] = a;
+        n += 1;
+    }
+    let v = &mut buf[..n];
     v.sort_unstable();
     let (mut best, mut run) = (0u64, 0u64);
     for i in 0..v.len() {

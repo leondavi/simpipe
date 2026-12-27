@@ -12,7 +12,8 @@ docs/guide/search-index.json. Standard library only: no Markdown package,
 no network, no external assets.
 
 Markdown dialect (small on purpose):
-  ---  front matter: title, description, badge  ---
+  ---  front matter: title, description, lede, badge (YAML scalars,
+       plain, 'single-quoted' or "double-quoted")  ---
   ## Heading {#optional-id}      h2 / h3 / h4, ids are generated otherwise
   ```lang title="file.ext"       fenced code with copy button and highlighting
   :::tip Title ... :::           callouts: tip, note, warning, new
@@ -22,6 +23,9 @@ Markdown dialect (small on purpose):
   {{config-tables}}              generated content (see GENERATED below)
   <raw html ...>                 a block starting with "<" is copied verbatim
                                  up to the next blank line
+  <!-- tab: Label -->            with "tabs: true" in the front matter, starts a
+                                 sub-tab: the sections up to the next marker form
+                                 one panel (see TABS below); ignored otherwise
 Inline: `code`, **bold**, *italic*, [text](url), and inline HTML tags.
 """
 
@@ -152,7 +156,7 @@ C_KW = r"\b(?:__kernel|kernel|__global|global|__local|local|__constant|constant|
 LANGS: dict[str, list[tuple[str, str]]] = {
     "shell": [("c", r"(?:(?<=\s)|^)#[^\n]*"), ("s", r"'[^'\n]*'|\"[^\"\n]*\"")],
     "python": [("c", r"#[^\n]*"), ("s", r"[rbf]?\"\"\"[\s\S]*?\"\"\"|[rbf]?'[^'\n]*'|[rbf]?\"[^\"\n]*\""), ("k", PY_KW), ("f", r"\b(?:print|range|len|zip|dict|list|sorted|sum|open|float|int|str|enumerate|max|min)\b(?=\()")],
-    "simt": [("c", r"//[^\n]*|#[^\n]*"), ("k", r"^\s*\.(?:kernel|shared|reg)\b"), ("lbl", r"^[A-Za-z_][\w]*:"), ("f", r"%[a-z]+(?:\.[xyz])?"), ("s", r"@!?p\d")],
+    "simt": [("c", r"//[^\n]*|#[^\n]*"), ("k", r"^\s*\.(?:kernel|local|shared|regs?|params?)\b"), ("lbl", r"^[A-Za-z_][\w]*:"), ("f", r"%[a-z]+(?:\.[xyz])?"), ("s", r"@!?p\d")],
     "c": [("c", r"//[^\n]*|/\*[\s\S]*?\*/"), ("k", r"^\s*#\s*\w+"), ("s", r"\"[^\"\n]*\"|'[^'\n]'"), ("k", C_KW), ("f", r"\b(?:get_global_id|get_local_id|get_group_id|get_local_size|get_num_groups|get_global_size|barrier|atomic_\w+|atomic_add|fabs|fmin|fmax|sqrt|rsqrt|sin|cos|exp|log|mad|fma|printf|simpipe_roi)\b")],
     "toml": [("c", r"#[^\n]*"), ("k", r"^\s*\[\[?[^\]\n]+\]\]?"), ("s", r"\"[^\"\n]*\"")],
     "json": [("k", r"\"[^\"\n]*\"(?=\s*:)"), ("s", r"\"[^\"\n]*\"")],
@@ -237,6 +241,8 @@ class Page:
         self.headings: list[tuple[int, str, str]] = []  # level, id, text(html)
         self.sections: list[dict] = []  # for search
         self.body = ""
+        self.tabs: list[tuple[str, str]] = []  # (panel id, label) of a tabbed page
+        self.heading_tab: dict[str, str] = {}  # heading id -> panel id
 
     @property
     def url(self) -> str:
@@ -428,14 +434,174 @@ def render_list(buf: list[str], page: Page, cls: str = "") -> str:
     return f"<{tag}{c}>{''.join(lis)}</{tag}>"
 
 
+_DQ_ESCAPES = {"\\": "\\", '"': '"', "/": "/", "n": "\n", "t": "\t", "r": "\r", "0": "\0", " ": " "}
+
+
+def yaml_scalar(v: str) -> str:
+    """Value of a one-line YAML scalar from the front matter.
+
+    Plain scalars are returned stripped. A single-quoted scalar ('...') loses
+    its quotes and '' becomes '; a double-quoted scalar ("...") loses its
+    quotes and its backslash escapes are decoded. A quote that opens without
+    a matching close is an error, so a typo cannot leak quotes onto a page.
+    """
+    v = v.strip()
+    if not v or v[0] not in "'\"":
+        return v
+    q = v[0]
+    if len(v) < 2 or v[-1] != q:
+        raise ValueError(f"unterminated {q}-quoted value: {v}")
+    body = v[1:-1]
+    if q == "'":
+        if "'" in body.replace("''", ""):
+            raise ValueError(f"single quote inside a single-quoted value must be doubled (''): {v}")
+        return body.replace("''", "'")
+    out, i = [], 0
+    while i < len(body):
+        c = body[i]
+        if c == '"':
+            raise ValueError(f'unescaped " inside a double-quoted value: {v}')
+        if c == "\\":
+            if i + 1 >= len(body):
+                raise ValueError(f"dangling backslash in a double-quoted value: {v}")
+            n = body[i + 1]
+            if n in _DQ_ESCAPES:
+                out.append(_DQ_ESCAPES[n])
+                i += 2
+                continue
+            if n in "xuU":
+                width = {"x": 2, "u": 4, "U": 8}[n]
+                hexd = body[i + 2 : i + 2 + width]
+                if len(hexd) != width or not all(h in "0123456789abcdefABCDEF" for h in hexd):
+                    raise ValueError(f"bad \\{n} escape in a double-quoted value: {v}")
+                out.append(chr(int(hexd, 16)))
+                i += 2 + width
+                continue
+            raise ValueError(f"unknown escape \\{n} in a double-quoted value: {v}")
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def parse_front_matter(fm: str, where: str = "") -> dict[str, str]:
+    """Parse the `key: value` lines of a page's front matter."""
+    meta: dict[str, str] = {}
+    for ln in fm.strip().splitlines():
+        if not ln.strip() or ln.lstrip().startswith("#"):
+            continue
+        k, sep, v = ln.partition(":")
+        if not sep:
+            raise ValueError(f"{where}: front matter line without a colon: {ln}")
+        try:
+            meta[k.strip()] = yaml_scalar(v)
+        except ValueError as e:
+            raise ValueError(f"{where}: front matter key {k.strip()!r}: {e}") from None
+    return meta
+
+
 def parse_page(page: Page) -> None:
     text = (SRC / f"{page.slug}.md").read_text()
     if text.startswith("---"):
         _, fm, text = text.split("---", 2)
-        for ln in fm.strip().splitlines():
-            k, _, v = ln.partition(":")
-            page.meta[k.strip()] = v.strip()
+        page.meta.update(parse_front_matter(fm, f"{page.slug}.md"))
     page.body = render_blocks(text.strip("\n").splitlines(), page)
+
+
+# ----------------------------------------------------------------- tabs
+# A long page can be split into sub-tabs. It opts in with "tabs: true" in its
+# front matter and marks where each tab starts with a line
+#     <!-- tab: Short label -->
+# placed before a group of h2 sections. Content before the first marker stays
+# above the tabs. The builder renders a tab bar (links to #tab-<label>), one
+# <section class="subtab-panel"> per tab ending with previous/next links, and tags
+# every heading and table-of-contents entry with its panel; docs.js turns this
+# into an accessible tab widget. Without JavaScript, and in print, every section
+# shows in order.
+TAB_MARK = re.compile(r"^<!--\s*tab:\s*(.+?)\s*-->$")
+INLINE_TOC = "<!--inline-toc-->"
+
+
+def tabs_enabled(page: Page) -> bool:
+    return page.meta.get("tabs", "").lower() in ("true", "yes", "1")
+
+
+def split_tabs(lines: list[str]) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Split page lines at tab markers (outside fenced code): (preface, [(label, lines)])."""
+    preface: list[str] = []
+    groups: list[tuple[str, list[str]]] = []
+    fence = False
+    for ln in lines:
+        s = ln.strip()
+        if s.startswith("```"):
+            fence = not fence
+        m = None if fence else TAB_MARK.match(s)
+        if m:
+            groups.append((m.group(1), []))
+        else:
+            (groups[-1][1] if groups else preface).append(ln)
+    return preface, groups
+
+
+def render_tabs(preface: list[str], groups: list[tuple[str, list[str]]], page: Page) -> str:
+    out = [render_blocks(preface, page)] if any(ln.strip() for ln in preface) else []
+    panels: list[tuple[str, str, str]] = []
+    for label, lines in groups:
+        if not any(ln.strip() for ln in lines):
+            sys.exit(f"{page.slug}.md: tab '{label}' is empty")
+        tid = "tab-" + slugify(label)
+        if any(tid == p[0] for p in panels):
+            sys.exit(f"{page.slug}.md: two tabs are labelled '{label}'")
+        start = len(page.headings)
+        body = render_blocks(lines, page)
+        for h in page.headings[start:]:
+            page.heading_tab[h[1]] = tid
+        panels.append((tid, label, body))
+    clash = {p[0] for p in panels} & {h[1] for h in page.headings}
+    if clash:
+        sys.exit(f"{page.slug}.md: tab id clashes with a heading id: {', '.join(sorted(clash))}")
+    page.tabs = [(tid, label) for tid, label, _ in panels]
+    n = len(panels)
+    bar = ['<div class="subtabs__bar"><div class="subtabs__track">'
+           '<button class="subtabs__scroll subtabs__scroll--prev" type="button" tabindex="-1" aria-hidden="true">'
+           '<svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>'
+           '<div class="subtabs__list">']
+    for k, (tid, label, _) in enumerate(panels):
+        bar.append(f'<a class="subtabs__tab" href="#{tid}"><span class="subtabs__num" aria-hidden="true">{k + 1}</span>'
+                   f'<span class="subtabs__label">{esc(label)}</span></a>')
+    bar.append('</div><button class="subtabs__scroll subtabs__scroll--next" type="button" tabindex="-1" aria-hidden="true">'
+               '<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button></div></div>')
+    out.append('<div class="subtabs" data-subtabs>')
+    out.append("".join(bar))
+    out.append(INLINE_TOC)
+    for k, (tid, label, body) in enumerate(panels):
+        pn = ['<nav class="pager subtab-pager" aria-label="Previous and next part">']
+        if k > 0:
+            ptid, plabel, _ = panels[k - 1]
+            pn.append(f'<a class="pager__link pager__prev" href="#{ptid}" data-tab-step="-1"><small>Previous part</small>'
+                      f'<span><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg>{esc(plabel)}</span></a>')
+        else:
+            pn.append("<span></span>")
+        if k + 1 < n:
+            ntid, nlabel, _ = panels[k + 1]
+            pn.append(f'<a class="pager__link pager__next" href="#{ntid}" data-tab-step="1"><small>Next part, {k + 2} of {n}</small>'
+                      f'<span>{esc(nlabel)}<svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></span></a>')
+        pn.append("</nav>")
+        out.append(f'<section class="subtab-panel" id="{tid}" data-tab-label="{esc(label)}">\n{body}\n{"".join(pn)}</section>')
+    out.append("</div>")
+    return "\n".join(out)
+
+
+def apply_tabs(page: Page) -> None:
+    """Render a page that opts in to sub-tabs again, split into panels (after parse_page read its front matter)."""
+    if not tabs_enabled(page):
+        return
+    text = (SRC / f"{page.slug}.md").read_text()
+    if text.startswith("---"):
+        text = text.split("---", 2)[2]
+    preface, groups = split_tabs(text.strip("\n").splitlines())
+    if groups:
+        page.headings = []
+        page.body = render_tabs(preface, groups, page)
 
 
 # ----------------------------------------------------------------- layout
@@ -470,7 +636,8 @@ def toc(page: Page) -> str:
     out = ['<nav class="toc" aria-labelledby="toc-title"><p class="toc__title" id="toc-title">On this page</p><ul>']
     for level, hid, text in hs:
         plain = re.sub(r"<a class=\"anchor\".*$", "", text)
-        out.append(f'<li class="toc__l{level}"><a href="#{hid}">{plain}</a></li>')
+        tab = f' data-tab="{page.heading_tab[hid]}"' if hid in page.heading_tab else ""
+        out.append(f'<li class="toc__l{level}"{tab}><a href="#{hid}">{plain}</a></li>')
     out.append("</ul></nav>")
     return "".join(out)
 
@@ -499,6 +666,8 @@ def layout(page: Page, pages: dict[str, Page], order: list[str]) -> str:
     pn.append("</nav>")
     badge_html = f' <span class="badge badge--lg">{esc(badge)}</span>' if badge else ""
     t = toc(page)
+    inline_toc = (t.replace('class="toc"', 'class="toc toc--inline"').replace('id="toc-title"', 'id="toc-title-inline"')
+                  .replace('aria-labelledby="toc-title"', 'aria-labelledby="toc-title-inline"')) if t else ""
     return f"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
@@ -591,8 +760,8 @@ def layout(page: Page, pages: dict[str, Page], order: list[str]) -> str:
         <h1>{esc(title)}{badge_html}</h1>
         {f'<p class="lede">{inline(lede)}</p>' if lede else ''}
       </header>
-      {t.replace('class="toc"', 'class="toc toc--inline"').replace('id="toc-title"', 'id="toc-title-inline"').replace('aria-labelledby="toc-title"', 'aria-labelledby="toc-title-inline"') if t else ''}
-{page.body}
+      {'' if page.tabs else inline_toc}
+{page.body.replace(INLINE_TOC, inline_toc, 1)}
       <footer class="prose__foot">
         <a class="edit-link" href="{EDIT}{page.slug}.md"><svg class="icon" aria-hidden="true"><use href="#i-edit"/></svg>Edit this page on GitHub</a>
         <a class="edit-link" href="{REPO}/issues/new?title={esc('Docs: ' + page.nav_title)}"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>Report a problem</a>
@@ -628,7 +797,9 @@ def text_of(html_s: str) -> str:
 def search_entries(page: Page) -> list[dict]:
     """One entry for the page intro and one per h2/h3 section (text capped to keep the index small)."""
     title = page.meta.get("title", page.nav_title)
-    chunks = re.split(r'(<h[23] id="[^"]+">[\s\S]*?</h[23]>)', page.body)
+    src = re.sub(r'<div class="subtabs__bar">[\s\S]*?</div></div>|<nav class="pager subtab-pager"[\s\S]*?</nav>', " ", page.body)
+    tab_label = dict(page.tabs)
+    chunks = re.split(r'(<h[23] id="[^"]+">[\s\S]*?</h[23]>)', src)
     entries = [{"p": title, "s": page.section, "h": "", "u": page.url,
                 "x": text_of(page.meta.get("lede", "") + " " + chunks[0])[:400]}]
     parent = ""
@@ -641,6 +812,8 @@ def search_entries(page: Page) -> list[dict]:
         e = {"p": title, "s": page.section, "h": head, "u": f"{page.url}#{hid}", "x": body[:400]}
         if level == "3" and parent:
             e["k"] = parent
+        if hid in page.heading_tab:
+            e["t"] = tab_label[page.heading_tab[hid]]
         entries.append(e)
     return entries
 
@@ -678,6 +851,7 @@ def main() -> None:
             order.append(slug)
     for p in pages.values():
         parse_page(p)
+        apply_tabs(p)
     index = []
     for p in pages.values():
         (GUIDE / p.url).write_text(layout(p, pages, order))

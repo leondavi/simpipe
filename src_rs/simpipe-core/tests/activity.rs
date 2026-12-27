@@ -56,7 +56,7 @@ fn check_invariants(cfg: &SimConfig, st: &SimStats) {
             // Weighted by lane count, the histograms give the totals.
             assert_eq!(weighted(&a.issue_hist), a.issued);
             assert_eq!(weighted(&a.commit_hist), c.uops);
-            assert!(a.renamed >= c.uops && a.issued >= c.uops && a.fetched >= c.uops);
+            assert!(a.renamed + a.fused >= c.uops && a.issued >= c.uops && a.fetched >= c.uops);
             // The existing mean occupancies are the same sums over cycles.
             let mean = a.rob_occ as f64 / c.cycles as f64;
             assert!((mean - c.avg_rob_occupancy).abs() < 1e-9);
@@ -265,5 +265,42 @@ fn fetch_buffer_occupancy_stays_within_capacity() {
         // Rename is blocked most of the time, so the buffer is mostly full.
         assert!(mean > 0.6 * cap, "{name} latency {latency:?}: mean occupancy {mean:.1} of {cap}");
         check_invariants(&cfg, &st);
+    }
+}
+
+/// x86 macro-fusion: a fused `dec` + `jnz` pair takes one rename slot
+/// (`renamed`), and its branch keeps its own ROB and issue-queue entry
+/// (`fused`). Every micro-op that entered the window is counted once, and
+/// the energy model charges the ROB and the issue queue per entry.
+#[test]
+fn macro_fused_branches_count_as_window_entries() {
+    // 12 `inc` over 6 registers, then `dec ecx; jnz` (fused), 2000 times.
+    let code = "b9d007000048ffc048ffc248ffc348ffc648ffc748ffc548ffc048ffc248ffc348ffc648ffc748ffc5ffc975d831c0c3";
+    let code: Vec<u8> = (0..code.len()).step_by(2).map(|i| u8::from_str_radix(&code[i..i + 2], 16).unwrap()).collect();
+    for fusion in [true, false] {
+        // Rename-bound, so every `jnz` is in the fetch buffer when its
+        // `dec` renames and fuses with it.
+        let mut cfg = preset("ooo-large").unwrap();
+        cfg.mem.perfect = true;
+        cfg.ooo.rename_width = 4;
+        cfg.ooo.fus[0].count = 8;
+        cfg.ooo.macro_fusion = fusion;
+        let st = Simulation::new(cfg.clone(), &Program::X86Code(code.clone()), &[]).unwrap().run().unwrap();
+        check_invariants(&cfg, &st);
+        let c = &st.cores[0];
+        let a = &c.activity;
+        if fusion {
+            assert!((1998..=2001).contains(&a.fused), "fused branches {}", a.fused);
+        } else {
+            assert_eq!(a.fused, 0);
+        }
+        assert_eq!(a.renamed + a.fused, c.uops + c.squashed_uops + c.wrong_path.renamed, "fusion {fusion}");
+        // Energy: rename per slot, the ROB per entry written and read.
+        let t: std::collections::BTreeMap<String, f64> =
+            simpipe_core::energy::cpu_table(&cfg).into_iter().map(|p| (p.name, p.value)).collect();
+        let dynamic = |n: &str| st.energy.components.iter().find(|c| c.name == n).unwrap().dynamic_j;
+        let ratio = (dynamic("rob") / t["rob_pj"]) / (dynamic("rename") / t["rename_pj"]);
+        let want = (a.renamed + a.fused + c.uops) as f64 / a.renamed as f64;
+        assert!((ratio / want - 1.0).abs() < 1e-9, "fusion {fusion}: ROB/rename events {ratio}, expected {want}");
     }
 }

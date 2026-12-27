@@ -1,0 +1,6 @@
+# The compiler that builds the executables committed in examples/bin. The
+# build scripts check this version, so a rebuild reproduces the committed
+# files byte for byte:
+#   python3 -m pip install -r examples/requirements-build.txt
+#   CC="python3 -m ziglang cc" examples/third_party/build.sh
+ziglang==0.17.1

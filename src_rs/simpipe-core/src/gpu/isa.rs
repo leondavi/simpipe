@@ -1,7 +1,10 @@
-//! The Simpipe SIMT ISA: an open, PTX-flavoured instruction set for a
+//! The Simpipe SIMT ISA: simpipe's own open instruction set for a
 //! research/teaching GPU. Every thread owns 32-bit general registers
-//! `r0..r255` and 1-bit predicates `p0..p7`; a warp executes one
-//! instruction for all of its active lanes at a time.
+//! `r0..r255` (as many as `max_regs_per_thread` allows: 255, `r0..r254`,
+//! on every preset) and 1-bit predicates `p0..p7`; an SG executes one
+//! instruction for all of its active lanes at a time. The assembler's
+//! names, and the older spellings it still accepts, are listed in
+//! [`super::asm::MNEMONIC_ALIASES`] and [`Sreg::LEGACY_NAMES`].
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -125,7 +128,7 @@ impl Tile {
     }
 }
 
-/// `setp` comparison. With `.f32`, the plain comparisons are ordered (false
+/// `cmp` comparison. With `.f32`, the plain comparisons are ordered (false
 /// when an operand is NaN) except `ne`, which is true for NaN as C's `!=`.
 /// The `u` forms are unordered (true when an operand is NaN), `num` is true
 /// when neither operand is NaN and `nan` when either is. The `u` forms,
@@ -224,21 +227,53 @@ pub enum Rnd {
     Up,
 }
 
-/// Special (read-only) registers.
+/// Special (read-only) registers. The variants keep their historical names;
+/// the assembler names (`%lid`, `%wgsize`, `%wgid`, `%nwg`, `%gid`, `%lane`,
+/// `%sgid`, `%sgsize`, `%cuid`, `%clock`) are in [`Sreg::NAMES`], and the
+/// older spellings (`%tid`, `%ntid`, `%ctaid`, `%nctaid`, `%laneid`,
+/// `%warpid`, `%warpsize`, `%smid`) in [`Sreg::LEGACY_NAMES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sreg {
+    /// `%lid.{x,y,z}`: the thread's index within its WG.
     Tid(u8),
+    /// `%wgsize.{x,y,z}`: the WG size.
     Ntid(u8),
+    /// `%wgid.{x,y,z}`: the WG's index within the grid.
     Ctaid(u8),
+    /// `%nwg.{x,y,z}`: the grid size, in WGs.
     Nctaid(u8),
+    /// `%lane`: the lane within the SG.
     LaneId,
+    /// `%sgid`: the SG slot.
     WarpId,
+    /// `%cuid`: the CU index.
     SmId,
+    /// `%clock`: the current cycle (low 32 bits).
     Clock,
+    /// `%sgsize`: the SG size.
     WarpSize,
+    /// `%gid.{x,y,z}`: the global index, `%wgid * %wgsize + %lid` (wrapping
+    /// at 32 bits). Read like any special register: one `mov`.
+    Gid(u8),
 }
 
 impl Sreg {
+    /// The primary names of the per-dimension special registers (written
+    /// with `.x`, `.y` or `.z`) and of the others.
+    pub const NAMES: [&'static str; 10] =
+        ["lid", "wgsize", "wgid", "nwg", "gid", "lane", "sgid", "sgsize", "cuid", "clock"];
+    /// Older spellings, accepted as aliases: (legacy, primary).
+    pub const LEGACY_NAMES: [(&'static str, &'static str); 8] = [
+        ("tid", "lid"),
+        ("ntid", "wgsize"),
+        ("ctaid", "wgid"),
+        ("nctaid", "nwg"),
+        ("laneid", "lane"),
+        ("warpid", "sgid"),
+        ("warpsize", "sgsize"),
+        ("smid", "cuid"),
+    ];
+
     pub fn parse(s: &str) -> Option<Sreg> {
         let dim = |c: &str| match c {
             "x" => Some(0u8),
@@ -247,22 +282,24 @@ impl Sreg {
             _ => None,
         };
         let s = s.strip_prefix('%')?;
+        let primary = |n: &str| Sreg::LEGACY_NAMES.iter().find(|(l, _)| *l == n).map_or(n, |(_, p)| *p).to_string();
         if let Some((base, d)) = s.split_once('.') {
             let d = dim(d)?;
-            return Some(match base {
-                "tid" => Sreg::Tid(d),
-                "ntid" => Sreg::Ntid(d),
-                "ctaid" => Sreg::Ctaid(d),
-                "nctaid" => Sreg::Nctaid(d),
+            return Some(match primary(base).as_str() {
+                "lid" => Sreg::Tid(d),
+                "wgsize" => Sreg::Ntid(d),
+                "wgid" => Sreg::Ctaid(d),
+                "nwg" => Sreg::Nctaid(d),
+                "gid" => Sreg::Gid(d),
                 _ => return None,
             });
         }
-        Some(match s {
-            "laneid" => Sreg::LaneId,
-            "warpid" => Sreg::WarpId,
-            "smid" => Sreg::SmId,
+        Some(match primary(s).as_str() {
+            "lane" => Sreg::LaneId,
+            "sgid" => Sreg::WarpId,
+            "cuid" => Sreg::SmId,
             "clock" => Sreg::Clock,
-            "warpsize" => Sreg::WarpSize,
+            "sgsize" => Sreg::WarpSize,
             _ => return None,
         })
     }
@@ -272,15 +309,16 @@ impl fmt::Display for Sreg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         const D: [&str; 3] = ["x", "y", "z"];
         match self {
-            Sreg::Tid(d) => write!(f, "%tid.{}", D[*d as usize]),
-            Sreg::Ntid(d) => write!(f, "%ntid.{}", D[*d as usize]),
-            Sreg::Ctaid(d) => write!(f, "%ctaid.{}", D[*d as usize]),
-            Sreg::Nctaid(d) => write!(f, "%nctaid.{}", D[*d as usize]),
-            Sreg::LaneId => f.write_str("%laneid"),
-            Sreg::WarpId => f.write_str("%warpid"),
-            Sreg::SmId => f.write_str("%smid"),
+            Sreg::Tid(d) => write!(f, "%lid.{}", D[*d as usize]),
+            Sreg::Ntid(d) => write!(f, "%wgsize.{}", D[*d as usize]),
+            Sreg::Ctaid(d) => write!(f, "%wgid.{}", D[*d as usize]),
+            Sreg::Nctaid(d) => write!(f, "%nwg.{}", D[*d as usize]),
+            Sreg::Gid(d) => write!(f, "%gid.{}", D[*d as usize]),
+            Sreg::LaneId => f.write_str("%lane"),
+            Sreg::WarpId => f.write_str("%sgid"),
+            Sreg::SmId => f.write_str("%cuid"),
             Sreg::Clock => f.write_str("%clock"),
-            Sreg::WarpSize => f.write_str("%warpsize"),
+            Sreg::WarpSize => f.write_str("%sgsize"),
         }
     }
 }
@@ -355,7 +393,7 @@ pub enum Opcode {
     SgScan(AtomOp, bool),
     /// WG-wide reduction (add, min or max) over the active lanes of every
     /// SG of the WG; every contributing lane receives the result. The SG
-    /// waits until every live SG of its WG has arrived (as at `bar.sync`).
+    /// waits until every live SG of its WG has arrived (as at `barrier.wait`).
     WgReduce(AtomOp),
     /// WG-wide prefix scan in work-item order; `true` for the exclusive form.
     WgScan(AtomOp, bool),
@@ -484,7 +522,7 @@ pub const MEM_SCOPE_MASK: u8 = 3 << MEM_SCOPE_SHIFT;
 /// `MEM_ACQUIRE | MEM_RELEASE`).
 pub const MEM_SC: u8 = 32;
 /// `Instr::flags`: a barrier that is also a memory fence at its scope
-/// (`bar.sync.wg`, `bar.sync.dev`, ...).
+/// (`barrier.wait.wg`, `barrier.wait.dev`, ...).
 pub const MEM_FENCE: u8 = 64;
 
 /// The set of threads an ordering, fence or atomic makes memory accesses
@@ -555,7 +593,8 @@ pub const NO_PC: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Instr {
     pub op: Opcode,
-    /// Full mnemonic as written, including modifiers (e.g. `setp.lt.s32`).
+    /// Full mnemonic, including modifiers, in its primary spelling (e.g.
+    /// `cmp.lt.s32`, also for a kernel written `setp.lt.s32`).
     pub mnemonic: String,
     pub ty: Ty,
     /// Source type for `cvt`.

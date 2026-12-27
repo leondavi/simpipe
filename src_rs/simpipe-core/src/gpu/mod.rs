@@ -17,8 +17,8 @@
 //! let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
 //! let k = Gpu::assemble("
 //!     .kernel fill
-//!     ld.param r0, [0]          // output pointer
-//!     mov r1, %tid.x
+//!     ld.arg r0, [0]            // output pointer
+//!     mov r1, %lid.x
 //!     shl r2, r1, 2
 //!     add r2, r2, r0
 //!     st.global.u32 [r2], r1
@@ -32,6 +32,7 @@
 pub mod asm;
 pub mod config;
 pub mod f16;
+pub mod init;
 pub mod isa;
 pub mod matrix;
 pub mod noc;
@@ -56,6 +57,8 @@ mod exec_model_tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod opencl_tests;
+#[cfg(test)]
+mod slot_reuse_tests;
 #[cfg(test)]
 mod snapshot_tests;
 #[cfg(test)]
@@ -116,6 +119,10 @@ impl Kernel {
     /// Load a kernel from a file: `.simt` (assembly), `.cl` (OpenCL C) or
     /// `.spv` (SPIR-V). Returns the kernel and its SIMT source text.
     pub fn from_file(path: &str, name: Option<&str>) -> SimResult<(Kernel, String)> {
+        // A bundled kernel by name (`gpu/saxpy.simt`, `opencl/saxpy.cl`)
+        // when no such file exists here.
+        let found = crate::examples::resolve_gpu(path);
+        let path = found.as_deref().and_then(|p| p.to_str()).unwrap_or(path);
         let lower = path.to_ascii_lowercase();
         let rd = |p: &str| {
             crate::hostpath::read_input(p, crate::hostpath::MAX_TEXT_BYTES)
@@ -325,7 +332,7 @@ impl Gpu {
     }
 
     /// Launch `k` on a `grid` of `block`-sized thread blocks. `params` are
-    /// the kernel's 32-bit parameters (read with `ld.param rN, [index]`);
+    /// the kernel's 32-bit parameters (read with `ld.arg rN, [index]`);
     /// pass device addresses as `addr as u32`. Caches start cold unless
     /// `cfg.warm_caches` is set.
     pub fn launch(&mut self, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[u32]) -> SimResult<LaunchStats> {
@@ -369,8 +376,8 @@ impl Gpu {
     /// let mut gpu = Gpu::new(preset("edu-tiny").unwrap()).unwrap();
     /// let k = Gpu::assemble("
     ///     .kernel fill
-    ///     ld.param r0, [0]
-    ///     mov r1, %tid.x
+    ///     ld.arg r0, [0]
+    ///     mov r1, %lid.x
     ///     shl r2, r1, 2
     ///     add r2, r2, r0
     ///     st.global.u32 [r2], r1
@@ -484,6 +491,12 @@ pub struct LaunchRun<'a> {
 const PARALLEL_MIN_STEP: u64 = 256;
 
 impl LaunchRun<'_> {
+    /// Atomic serialization points the launch keeps (bounded-memory tests).
+    #[cfg(test)]
+    pub(crate) fn atomic_points(&self) -> usize {
+        self.run.atomic_points()
+    }
+
     /// Advance by at most `cycles` simulated cycles, stopping exactly at the
     /// limit (also inside a stretch of idle cycles). Returns `Ok(true)`
     /// while the launch is unfinished. Errors (deadlock, `max_cycles`, a
@@ -532,6 +545,14 @@ impl LaunchRun<'_> {
     /// in SG-slot order. Taking it does not change the launch.
     pub fn barrier_waits(&self) -> Vec<BarrierWait> {
         self.run.barrier_waits()
+    }
+
+    /// `n` bytes of global memory at `addr`, as the launch has written it
+    /// so far.
+    pub fn read_bytes(&self, addr: u64, n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; n];
+        self.run.memory().peek_bytes(addr, &mut b);
+        b
     }
 
     /// Global memory as the launch has written it so far.

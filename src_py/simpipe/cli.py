@@ -165,7 +165,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
             write_text(a.json, json.dumps(st, indent=2))
         return int(st.get("exit_code") or 0) & 0xFF
     if a.cmd == "exec":
-        n, code, out = execute(a.program)
+        # argv[0] is the file name only, as in the `simpipe` CLI.
+        n, code, out = execute(a.program, args=[Path(a.program).name, *prog_args])
         sys.stdout.write(out)
         sys.stdout.flush()
         print(f"[{n} instructions, exit code {'none' if code is None else code}]", file=sys.stderr)
@@ -179,8 +180,13 @@ def _main(argv: Optional[List[str]] = None) -> int:
         for p in a.param:
             k, _, vs = p.partition("=")
             params[k] = [_parse_setting(v) for v in vs.split(",")]
-        rows = sweep(a.program, _config(a), params, jobs=a.jobs)
+        rows = sweep(a.program, _config(a), params, jobs=a.jobs, args=[Path(a.program).name, *prog_args])
         print(table(rows, list(params) + ["ipc", "cycles", "branch_mpki", "l1d_miss_rate", "error"]))
+        failed = sum(1 for r in rows if r.get("error"))
+        if failed:
+            # As `simpipe sweep`: a point that failed makes the status 2.
+            print(f"simpipe-py: {failed} of {len(rows)} runs failed (see the error column)", file=sys.stderr)
+            return 2
         return 0
     if a.cmd == "gpu":
         dev = Device(a.preset)

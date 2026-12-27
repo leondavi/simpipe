@@ -200,6 +200,27 @@ impl Drop for LiveThread {
     }
 }
 
+/// Build a simulation with `build` and run it to the end, in steps so that
+/// setting `cancel` stops it within one; `None` once cancelled. A panic in
+/// the simulator fails the run with an error instead of ending the thread
+/// (which would leave its caller waiting forever).
+pub(crate) fn run_cancellable(
+    cancel: &AtomicBool,
+    build: impl FnOnce() -> Result<simpipe_core::sim::Simulation, String>,
+) -> Option<Result<simpipe_core::stats::SimStats, String>> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut sim = build()?;
+        while sim.run_step().map_err(|e| e.to_string())? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(String::new());
+            }
+        }
+        Ok(sim.stats())
+    }))
+    .unwrap_or_else(|p| Err(format!("internal error: {}", crate::worker::panic_text(&*p))));
+    (!cancel.load(Ordering::Relaxed)).then_some(r)
+}
+
 /// Run one point of the sweep; `None` if it was cancelled.
 fn run_point(
     base: &SimConfig,
@@ -229,27 +250,14 @@ fn run_point(
     if max_insts > 0 {
         cfg.sim.max_insts = max_insts;
     }
-    // A panic in the simulator fails this point instead of ending its
-    // thread (which would leave the sweep running forever).
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let r = run_cancellable(cancel, || {
         #[cfg(test)]
         if value == tests::PANIC_VALUE {
             panic!("a test panic");
         }
-        cfg.set(path, value).map_err(|e| e.to_string()).and_then(|_| source.build(cfg)).and_then(|mut sim| {
-            // In steps, so that a cancel stops the run soon.
-            while sim.run_step().map_err(|e| e.to_string())? {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(String::new());
-                }
-            }
-            Ok(sim.stats())
-        })
-    }))
-    .unwrap_or_else(|p| Err(format!("internal error: {}", crate::worker::panic_text(&*p))));
-    if cancel.load(Ordering::Relaxed) {
-        return None;
-    }
+        cfg.set(path, value).map_err(|e| e.to_string())?;
+        source.build(cfg)
+    })?;
     match r {
         Ok(st) => {
             // Over all cores, like `simpipe sweep`.

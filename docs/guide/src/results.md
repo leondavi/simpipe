@@ -1,12 +1,14 @@
 ---
 title: Understanding results
 description: How to read a simpipe report - IPC and CPI, top-down analysis, branch MPKI, cache miss rates and MPKI, MSHR merges, prefetch accuracy, DRAM row hits, and GPU SIMD efficiency, occupancy and coalescing.
-lede: A simulation produces a lot of numbers. This page explains what each one means, how simpipe computes it, and which few to look at first when you want to know why a program runs the way it does, whether it runs on one core, on sixteen, or on a GPU.
+lede: A simulation produces a lot of numbers. This page walks you through what each one means and how simpipe computes it, and shows which few to look at first when you want to know why a program runs the way it does, whether it runs on one core, on sixteen, or on a GPU.
 ---
 
 ## The report, line by line
 
-Start with the text report that `simpipe run` prints when a program finishes. This one is CoreMark on `ooo-medium`, from the [quick start](quick-start.html); every line is explained below.
+In a hurry? [A short checklist](#a-short-checklist) at the end of the page tells you what to look at, in order.
+
+Start with the text report that `simpipe run` prints when a program finishes. This one is CoreMark on `ooo-medium`, from the [quick start](quick-start.html), and every line is explained below.
 
 ```output
 config        : ooo-medium (riscv)
@@ -54,12 +56,14 @@ energy 0.6313 mJ  avg power 1.300 W  0.177 nJ/inst  (first-order model; --energy
 **IPC** (instructions per cycle) is committed instructions divided by cycles; **CPI** (cycles per instruction) is its inverse. Higher IPC is better. The ceiling is the narrowest width of the machine: a 4-wide core cannot sustain more than 4.
 
 - Compare IPC only between runs of **the same binary**. A different compiler flag or ISA changes the instruction count, and then cycles (or time) is the fair comparison.
-- With several cores or hardware threads, `instructions` sums all of them and `cycles` is the cycle the last core finished, so IPC is the aggregate throughput. Each `--- core` line, and `cores[i]` in the JSON, gives that core's own IPC over its own cycles; `cores[i].threads` splits a multithreaded core's instructions per hardware thread. An SMT core (`ooo.threads` > 1) also prints a `thread k:` line per hardware thread under its `--- core` line (IPC, instructions, its share of the fetch cycles, ROB and issue-queue shares, and its own top-down breakdown), from `cores[i].smt_threads` in the JSON; see [simultaneous multithreading](multicore.html#simultaneous-multithreading). The GUI dashboard shows all cores combined (CPI as the inverse of the aggregate IPC) and the per-core split in its *Cores and hardware threads* table; the [Cores tab](gui.html#cores-and-threads) shows each core live.
+- With several cores or hardware threads, `instructions` sums all of them and `cycles` is the cycle the last core finished, so IPC is the aggregate throughput. Each `--- core` line, and `cores[i]` in the JSON, gives that core's own IPC over its own cycles; `cores[i].threads` splits a multithreaded core's instructions per hardware thread.
+- An SMT (simultaneous multithreading) core (`ooo.threads` > 1) also prints a `thread k:` line per hardware thread under its `--- core` line, from `cores[i].smt_threads` in the JSON. It shows the thread's IPC, instructions, share of the fetch cycles, ROB and issue-queue shares, and its own top-down breakdown; see [simultaneous multithreading](multicore.html#simultaneous-multithreading).
+- The GUI dashboard shows all cores combined (CPI as the inverse of the aggregate IPC) and the per-core split in its *Cores and hardware threads* table. The [Cores tab](gui.html#cores-and-threads) shows each core live.
 - simpipe also counts **micro-ops**. On RISC-V they usually equal instructions; on x86-64 an instruction with a memory operand becomes several micro-ops, so the uop rate can exceed the instruction rate.
 
 ## Top-down analysis
 
-Top-down analysis answers *"what limited this program?"* Every cycle, the core has a fixed number of **dispatch slots**: the rename width (4 on `ooo-medium`). Each slot is either filled with a micro-op that will retire, or lost for one reason. simpipe classifies every slot of every cycle:
+Top-down analysis answers *"what limited this program?"* Every cycle, the core has a fixed number of **dispatch slots**: the rename width (4 on `ooo-medium`). Each slot is either filled with a micro-op that will retire, or lost for exactly one reason. simpipe classifies every slot of every cycle:
 
 <figure class="diagram">
 <svg viewBox="0 0 760 270" role="img" aria-labelledby="td-t td-d">
@@ -95,7 +99,7 @@ Top-down analysis answers *"what limited this program?"* Every cycle, the core h
 | Category | Counted when | Typical causes | What helps |
 |---|---|---|---|
 | **Retiring** | The slot carried a micro-op that later retired | Useful work | Nothing to fix; a higher share means better utilization |
-| **Bad speculation** | Fetch is blocked waiting for a mispredicted branch to resolve, or during the redirect penalty; squashed micro-ops are moved here too | Hard-to-predict branches, memory-order violations | A better predictor (`bpred.kind`), branch-free code, `ooo.mem_dep` |
+| **Bad speculation** | Fetch is blocked waiting for a mispredicted branch to resolve, during the redirect penalty, or refilling the front end after it (until the first instructions fetched after the redirect can issue, on both core models); squashed micro-ops are moved here too | Hard-to-predict branches, memory-order violations | A better predictor (`bpred.kind`), branch-free code, `ooo.mem_dep` |
 | **Frontend bound** | The back end could accept work but no micro-ops arrived | I-cache misses, taken branches limiting fetch, BTB misses, a deep front end | `ooo.fetch_width`, `ooo.max_taken_per_cycle`, `ooo.fetch_block_bytes`, a larger L1I |
 | **Backend memory** | Dispatch was blocked and the oldest instruction is a memory operation still waiting, or the store buffer is full | Cache misses, DRAM latency, too few MSHRs | Larger caches, prefetchers, `mem.l1d.mshrs`, a larger ROB and load queue to overlap misses |
 | **Backend core** | Dispatch was blocked for any other reason | Long dependency chains, busy functional units, a full issue queue | More functional units (`ooo.fus`), a larger `ooo.iq_size`, more ILP in the code |
@@ -120,7 +124,7 @@ Two of the categories are split further (`cores[i].topdown` in the JSON):
 | `frontend_latency` | Frontend bound | The front end delivered nothing in the cycle (I-cache misses, redirects) |
 | `frontend_bandwidth` | Frontend bound | It delivered some micro-ops, but fewer than the rename width |
 
-The five memory fields add up to `backend_memory`, and the two front-end fields to `frontend_bound`. The level of a load is the deepest cache level its own access missed. On in-order cores, the instruction waited for is the next one to issue, waiting for a load's result (or for the store buffer).
+The five memory fields add up to `backend_memory`, and the two front-end fields to `frontend_bound`. The level of a load is the deepest cache level its own access missed. On in-order cores, the instruction that counts is the next one to issue, waiting for a load's result (or for the store buffer).
 
 ### Dispatch stalls
 
@@ -141,13 +145,13 @@ branches 751728  mispredicts 5259  MPKI 1.48  accuracy 99.30%
 By default a misprediction blocks fetch until the branch resolves: the wrong path costs time but executes nothing. With `-s ooo.wrong_path=true`, the out-of-order core instead follows the predicted path, as hardware does:
 
 - Fetch continues at the predicted target (or the fall-through) and keeps following the predictor's direction, return-stack and indirect-target predictions along the wrong path.
-- The functional frontend executes the wrong-path instructions speculatively. It saves its registers at the branch, and wrong-path stores go to a store overlay instead of memory: wrong-path loads see them, nothing else does. In a multithreaded process (`sim.multithreaded`) the overlay belongs to the thread on the wrong path, so other threads never observe its stores, and they never break another thread's LR reservation.
+- The functional frontend executes the wrong-path instructions speculatively. It saves its registers at the branch, and wrong-path stores go to a store overlay instead of memory: wrong-path loads see them, nothing else does. In a multithreaded process (`sim.multithreaded`) the overlay belongs to the thread on the wrong path, so other threads never observe its stores, and those stores never break another thread's LR (load-reserved) reservation.
 - The wrong-path micro-ops occupy the ROB, issue queue, load and store queues, physical registers and functional units like any other, and their loads and instruction fetches access the caches: they pollute them, and they prefetch lines the correct path may use.
 - When the branch resolves, the wrong path is squashed, the frontend's registers and memory are restored exactly, the predictor's histories and return stack are repaired, and fetch resumes on the correct path after `ooo.mispredict_penalty`.
 
-The wrong path stops early, and waits for the branch, at an instruction it must not execute: a system call, a fence or other serializing instruction, an illegal instruction, a memory fault, or a store to a page the program never allocated. The predictor tables and the BTB are only read on the wrong path: wrong-path branches neither train them nor reach the commit-time training queue. Stores never leave the store queue, so they never write the caches.
+The wrong path stops early, and waits for the branch, when it reaches an instruction it must not execute: a system call, a fence or other serializing instruction, an illegal instruction, a memory fault, or a store to a page the program never allocated. The predictor tables and the BTB are only read on the wrong path: wrong-path branches neither train them nor reach the commit-time training queue. Stores never leave the store queue, so they never write the caches.
 
-The program's results and the committed instruction and micro-op counts are identical with and without it; only the timing changes. On the bundled benchmarks the cycle counts change by 0 to 3% (mostly fewer cycles, from wrong-path instruction and data prefetching). It stays off by default so that validated results do not change.
+The program's results and the committed instruction and micro-op counts are identical with and without it; only the timing changes. On the bundled benchmarks the cycle counts change by 0 to 3%, mostly downwards, thanks to wrong-path instruction and data prefetching. It stays off by default so that validated results don't change.
 
 The report then adds a line per core (CoreMark on `ooo-medium`):
 
@@ -180,7 +184,7 @@ l1d   accesses     800422  miss rate   0.08%  MPKI    0.18  mshr-merge 528  pref
 - Miss rate describes the cache: how well it holds the accesses it sees.
 - MPKI describes the cost to the program: how often an instruction has to wait for the next level.
 
-With several cores each core has private `l1i.N`, `l1d.N` and `l2.N` caches and shares the `l3`. A private cache's MPKI is per instruction of its own core; the shared L3's is per instruction of all cores. The `l1d_miss_rate` and `l2_miss_rate` columns of `simpipe sweep` (and of the Python and GUI sweeps) cover every core's caches of that level.
+With several cores, each core has private `l1i.N`, `l1d.N` and `l2.N` caches and shares the `l3`. A private cache's MPKI is per instruction of its own core; the shared L3's is per instruction of all cores. The `l1d_miss_rate` and `l2_miss_rate` columns of `simpipe sweep` (and of the Python and GUI sweeps) cover every core's caches of that level.
 
 Lower levels only see the misses of the levels above, so their miss rates are often high and harmless. In the report above, the L2 misses 86% and the L3 misses 100% of their accesses, but there are only about a hundred accesses each: the MPKI is below 0.05, and CoreMark's data lives in the L1. Look at MPKI first, then at miss rates.
 
@@ -190,7 +194,9 @@ An MSHR (miss-status holding register) tracks one outstanding miss. When another
 
 The number of MSHRs (`mem.l1d.mshrs`) limits how many *different* lines can be in flight: the memory-level parallelism. The [MLP lab](teaching.html#lab-5-memory-level-parallelism) shows a 7.8 times speedup from 1 to 16 MSHRs with a 256-entry ROB.
 
-A miss takes its MSHR at the first cycle, from the cycle it reaches the cache on, at which fewer than `mshrs` entries are live. An entry is live from its allocation until its data arrives. When every MSHR is held, the miss waits until enough of them free (`mshr_stall_cycles` counts the wait of demand misses), however many misses are queued ahead of it. The timing models do not simulate requests in time order, so an entry can be booked ahead of the cycle being simulated. A miss that reaches the cache earlier but is simulated after such bookings waits, once its latency is known, for a stretch with a free MSHR as long as that latency, and its data arrives as much later. At most `mshrs` entries are ever live. Two statistics in the JSON cache statistics show it:
+Here is how the MSHRs are booked, in detail. A miss takes its MSHR at the first cycle at which fewer than `mshrs` entries are live, starting from the cycle it reaches the cache. An entry is live from its allocation until its data arrives. When every MSHR is held, the miss waits until enough of them are free, however many misses are queued ahead of it (`mshr_stall_cycles` counts the wait of demand misses).
+
+The timing models don't simulate requests in time order, so an entry can be booked ahead of the cycle being simulated. Take a miss that reaches the cache earlier but is simulated after such bookings: once its latency is known, it waits for a stretch with a free MSHR as long as that latency, and its data arrives that much later. Either way, at most `mshrs` entries are ever live. Two fields of the JSON cache statistics show it:
 
 - `mshr_peak_live` is the most entries live at once, at most `mshrs`.
 - `mshr_overruns` counts the misses that made more than `mshrs` entries live at some cycle: always 0 since v0.1.7, kept as a consistency check.
@@ -201,7 +207,7 @@ A miss takes its MSHR at the first cycle, from the cycle it reaches the cache on
 prefetch 51/38 useful
 ```
 
-The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (38/51 = 75% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free).
+The first number is the prefetches issued, the second how many were later used by a demand access. **Prefetch accuracy** is useful divided by issued (38/51 = 75% here). Inaccurate prefetches waste bandwidth and can evict useful lines. The JSON adds `late_prefetches` (a demand access arrived while the prefetch was still in flight: useful, but it did not hide all the latency) and `dropped_prefetches` (no MSHR was free and the prefetch queue was full, or the prefetch would have waited too long: at this level or at a level below, which also serves the prefetches of the levels above from its own prefetch queue).
 
 ## DRAM
 
@@ -209,13 +215,22 @@ The first number is the prefetches issued, the second how many were later used b
 dram  reads 579  writes 0  row-hit 78.9%  avg latency 108.9
 ```
 
-DRAM is organized in banks, each with one open **row** (page). An access to the open row is a **row hit** and costs only the column access time (`t_cas`). An access to a different row must close the current one (`t_rp`) and open the new one (`t_rcd`) first. Sequential access patterns give high row-hit rates; random patterns and bank conflicts give low ones. **avg latency** is the mean read latency in core cycles, including queuing and the controller overhead. The JSON separates `row_misses` (bank idle or row closed by the page policy or a refresh) from `row_conflicts` (another row open) and reports bus-busy cycles, which show how close the channel is to saturation, `reordered_hits` (row hits the FR-FCFS scheduler served ahead of an older request to another row), `turnarounds` (accesses delayed by a read/write bus turnaround) and `refresh_delays` (activates delayed by a refresh). With the default `timeout` page policy a row is closed after `page_timeout` idle cycles, so programs with little DRAM traffic show more row misses and fewer row hits than with an open-page policy.
+DRAM is organized in banks, each with one open **row** (page). An access to the open row is a **row hit** and costs only the column access time (`t_cas`). An access to a different row must first close the current one (`t_rp`) and open the new one (`t_rcd`). Sequential access patterns give high row-hit rates; random patterns and bank conflicts give low ones. **avg latency** is the mean read latency in core cycles, including queuing and the controller overhead.
+
+The JSON goes further:
+
+- It separates `row_misses` (bank idle, or row closed by the page policy or a refresh) from `row_conflicts` (another row open).
+- Bus-busy cycles show how close the channel is to saturation.
+- `reordered_hits` are row hits the FR-FCFS (first-ready, first-come-first-served) scheduler served ahead of an older request to another row.
+- `turnarounds` are accesses delayed by a read/write bus turnaround, and `refresh_delays` are activates delayed by a refresh.
+
+With the default `timeout` page policy, a row is closed after `page_timeout` idle cycles. Programs with little DRAM traffic therefore show more row misses and fewer row hits than they would with an open-page policy.
 
 ## Multithreaded runs
 
 When a pthreads or OpenMP program runs as one process on several cores (`--multithreaded`, see [Multithreaded programs](multicore.html)), the report gains a multicore section. It answers the questions you usually have about a parallel program: how long did the parallel part take, did every core get its share of the work, and where did each thread spend its time?
 
-This is the private-histogram run of the parallel suite on four cores. `--cores-report` with `-q` prints the section after the summary line (followed by the table of the cores' and threads' final state, left out here):
+Here is the private-histogram run of the parallel suite on four cores. With `-q`, `--cores-report` prints the section after the summary line, followed by the table of the cores' and threads' final state, which is left out here:
 
 ```shell
 simpipe run par-histogram -s cores=4 --multithreaded -s mem.noc.topology=mesh -q --cores-report -- 4 40000 private
@@ -295,7 +310,7 @@ The `energy` column is each core's share of the run's energy: its pipeline struc
 
 ## GPU statistics
 
-`simpipe gpu` prints a summary of the launch. The questions here are different from a CPU's: are enough sub-groups resident to hide latency, do their lanes stay together, and does the memory system move only the bytes the kernel needs? This is the vector add of the [GPU guide](gpu-simt.html):
+`simpipe gpu` prints a summary of the launch. The questions here are different from a CPU's: are enough sub-groups resident to hide latency, do their lanes stay together, and does the memory system move only the bytes the kernel needs? Here is the vector add from the [GPU guide](gpu-simt.html):
 
 ```output
 kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
@@ -307,7 +322,7 @@ L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
 issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
 ```
 
-The GPU runs threads in **Sub-Groups (SGs)** of `warp_size` lanes, groups them into **Work-Groups (WGs)** (the `--block` size), and places each WG on one **Compute Unit (CU)**. `grid` and `WG` in the first line are the launch dimensions. At the end of a launch the L2 writes its dirty lines back to DRAM; the `L2 write-back` line gives that time separately, and its writes are included in `DRAM ... writes`. A kernel with barriers adds a `barriers` line ([below](#work-group-barriers)).
+The GPU runs threads in **sub-groups (SGs)** of `warp_size` lanes, groups them into **work-groups (WGs)** (the `--block` size), and places each WG on one **compute unit (CU)**. `grid` and `WG` in the first line are the launch dimensions. At the end of a launch the L2 writes its dirty lines back to DRAM; the `L2 write-back` line gives that time separately, and its writes are included in `DRAM ... writes`. A kernel with barriers adds a `barriers` line ([below](#work-group-barriers)).
 
 ### IPC and SG instructions
 
@@ -315,7 +330,7 @@ GPU **IPC** counts *SG* instructions per cycle for the whole GPU (all CUs). `SG-
 
 ### SIMD efficiency
 
-The average fraction of an SG's lanes that are active when it issues an instruction. 100% means no divergence and full SGs. It drops when lanes of an SG take different branch paths (the SG runs both paths with some lanes masked), and when the WG size is not a multiple of the SG size. `divergent_branches` counts branches where the lanes disagreed.
+SIMD efficiency is the average fraction of an SG's lanes that are active when it issues an instruction. 100% means no divergence and full SGs. It drops when lanes of an SG take different branch paths (the SG runs both paths with some lanes masked), and when the WG size is not a multiple of the SG size. `divergent_branches` counts branches where the lanes disagreed.
 
 ### Occupancy
 
@@ -360,29 +375,29 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 ```
 
 ```output
-barriers 144  arrival skew mean 68.8 max 462  SG wait 42573 cycles  release latency 0  fence drain 0
+barriers 144  arrival skew mean 81.7 max 876  SG wait 55557 cycles  release latency 0  fence drain 0
 ```
 
-The 16 WGs complete 144 barrier instances between them. The **arrival skew** of an instance is the time from its first SG arriving to its last, a direct measure of load imbalance inside a WG. The **SG wait** adds up, over every waiting SG, the cycles it spent there. The **release latency** is what `barrier.release_latency` added (0 by default), and the **fence drain** is the extra wait of barriers with a memory fence (`bar.sync.dev`, `.sys`, `.wg`) for their WG's global memory operations to complete.
+The 16 WGs complete 144 barrier instances between them. The **arrival skew** of an instance is the time from its first SG arriving to its last, a direct measure of load imbalance inside a WG. The **SG wait** adds up, over every waiting SG, the cycles it spent there. The **release latency** is what `barrier.release_latency` added (0 by default), and the **fence drain** is the extra wait of barriers with a memory fence (`barrier.wait.dev`, `.sys`, `.wg`) for their WG's global memory operations to complete.
 
 `--profile` adds the wait by SG index in the WG and a table of the barrier instructions. Early SGs wait longest:
 
 ```output
-barriers: 144 executed (1152 bar.sync and 0 bar.arrive arrivals); arrival skew mean 68.8 max 462 cycles; release latency 0 cycles; 0 fenced, fence drain 0 cycles; SG wait 42573 cycles; barrier slots 967
-SG wait by SG index in the WG: 1778 8524 6073 8678 3415 6307 2247 5551
+barriers: 144 executed (1152 barrier.wait and 0 barrier.arrive arrivals); arrival skew mean 81.7 max 876 cycles; release latency 0 cycles; 0 fenced, fence drain 0 cycles; SG wait 55557 cycles; barrier slots 972
+SG wait by SG index in the WG: 3238 8936 7092 9114 6934 8183 4926 7134
   pc  line barrier                                SG-insts     slots     SG wait
-  14    37 bar.sync                                    128         0        4535
-  26    52 bar.sync                                   1024       967       38038
+  18    44 barrier.wait                                128        64       11620
+  40    69 barrier.wait                               1024       908       43937
 ```
 
-The barrier inside the reduction loop (pc 26) accounts for almost all of the wait. Waiting SGs leave the ready pool, so a scheduler's slot counts as `barrier` only when every SG it could issue from waits at one; while other SGs have work, the wait costs no issue slots at all. That is why a large SG wait can come with a small `barrier` share.
+The barrier inside the reduction loop (pc 40) accounts for most of the wait. Waiting SGs leave the ready pool, so a scheduler's slot counts as `barrier` only when every SG it could issue from waits at one; while other SGs have work, the wait costs no issue slots at all. That is why a large SG wait can come with a small `barrier` share.
 
 The same numbers are in `barrier` in the JSON (and `GpuStats.barrier` in Python):
 
 | Field | Meaning |
 |---|---|
 | `executed` | Barrier instances completed (equal to `barriers`) |
-| `sync_arrivals`, `arrive_arrivals` | SG arrivals at `bar.sync` (the SG waits) and at `bar.arrive` (it runs on); under MIMD every thread counts as an SG |
+| `sync_arrivals`, `arrive_arrivals` | SG arrivals at `barrier.wait` (the SG waits) and at `barrier.arrive` (it runs on); under MIMD every thread counts as an SG |
 | `wait_total`, `wait_mean`, `wait_max` | Arrival skew of the instances: summed, mean and maximum |
 | `release_latency_cycles` | Release latency added: `barrier.release_latency` once per barrier instance, WG collective and WG leaving the grid barrier |
 | `sync_releases` | Releases of the other synchronization points: WG collectives and WGs leaving the grid barrier |
@@ -407,7 +422,7 @@ With `sim.profile = true` (the CLI's `--profile N`, the GUI's Code tab) the stat
 | `l1d_misses`, `l2_misses`, `l3_misses` | Its committed loads and stores that missed in the L1D, and of those the ones that also missed in the L2 and the L3 |
 | `mispredicts` | How often it was a mispredicted branch |
 | `loads`, `avg_load_latency` | Its committed loads and their mean latency from issue to data, in cycles |
-| `bad_spec_cycles` | Cycles of bad speculation charged to it, as the mispredicted branch (or, out-of-order, the load squashed by a memory-order violation) that caused them. In-order cores: the cycles its thread sat drained after it resolved, until fetch restarted |
+| `bad_spec_cycles` | Cycles of bad speculation charged to it, as the mispredicted branch (or, out-of-order, the load squashed by a memory-order violation) that caused them. In-order cores: the cycles its thread sat drained after it resolved, until fetch restarted and the first instructions fetched after it could issue |
 
 The six stall causes add up to `stall_cycles`. A load with many `stall_dram` cycles is a candidate for prefetching or a better data layout; a branch with many `bad_spec_cycles` costs more than its `mispredicts` count suggests when it resolves late.
 
@@ -425,6 +440,18 @@ The JSON statistics (`--json`, `Stats` in Python) end with a `meta` block that r
 | `config` | The complete configuration, every parameter included: save it as a file and pass it to `-c` to rerun |
 
 A simulation is deterministic: the same binary, configuration, arguments, standard input and environment give bit-identical statistics on every host and with any number of host threads, so there is no random seed to record. Nothing in `meta` depends on the host, the date or the working directory, and the program sees its file name as `argv[0]`, so moving a program to another directory does not change its results either. `host_seconds` and `kips` are the only fields that vary between runs.
+
+### The schema version
+
+Every JSON result starts with `schema_version` (currently `1`): `simpipe run --json`, `run --sample ... --json`, `gpu --json` (one per launch for a model comparison), `gpu --plan ... --json`, `simpoint run --json` and each row of `sweep --json`, and the same documents in Python (`Stats`, `GpuStats`, the record of `run_sampled` and `PlanResult.raw` carry it as `schema_version`). It grows only when a field is removed or changes its meaning; new fields keep it, so a reader should ignore fields it does not know. A document without it comes from simpipe 0.1.7 or earlier, whose fields have the same meaning as version 1 except that the sampled estimates were never `null` (see below). `Record.flat()` leaves it out.
+
+### Sweep rows
+
+`simpipe sweep --json` writes one object per run: `{"schema_version", "program", "params": {key: value}, "stats": {...}}` with the run's complete statistics, or `"error"` instead of `"stats"` for a run that failed. Python's `simpipe.sweep()` returns flat rows instead: the swept keys and the chosen metrics side by side (`{"ooo.rob_size": 64, "cycles": ..., "ipc": ..., "error": None}`), with the statistics under `"stats"` only with `keep_stats=True`. The metrics of a Python row are the CSV columns of `simpipe sweep` (cycles, instructions, IPC, branch MPKI, L1D and L2 miss rates over all cores), so `row["ipc"]` equals `entry["stats"]["ipc"]` of the same point.
+
+### Sampled runs
+
+A sampled run (`--sample UNIT:INTERVAL`, `Simulator.run_sampled`) estimates CPI from its measured units. With fewer than two units there is no variance, hence no confidence interval and no estimate: `ipc_estimate`, `cpi_mean`, `cpi_stddev`, `cpi_ci95`, `rel_error_95` and `cycles_estimate` are `null` (`None` in Python), the report says `no estimate`, and a warning (a `RuntimeWarning` in Python) suggests a smaller interval or detailed warm-up, or more instructions. An interval of 0 is refused when the configuration is checked.
 
 ## A short checklist
 

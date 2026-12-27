@@ -234,7 +234,7 @@ pub struct LaunchStats {
     pub issue_units_per_sm: u32,
     /// Thread contexts per scheduler (simt, its) or core (mimd).
     pub threads_per_issue_unit: u32,
-    /// Warp size of `%laneid`, `%warpsize` and warp collectives.
+    /// Warp size of `%lane`, `%sgsize` and warp collectives.
     pub logical_warp_size: u32,
     /// Issued warp instructions by number of active lanes (index 0 ..= warp
     /// size). Under mimd every issue has exactly one lane.
@@ -248,7 +248,7 @@ pub struct LaunchStats {
     /// its: convergence barriers abandoned so that spinning threads cannot
     /// starve the waiting ones (forward progress).
     pub its_yields: u64,
-    /// mimd: warp collectives (`shfl`, `vote`) evaluated across threads.
+    /// mimd: warp collectives (`sgshuffle`, `sgvote`) evaluated across threads.
     pub collectives: u64,
     /// mimd: global requests merged by `mimd.coalesce_window`.
     pub coalesce_merges: u64,
@@ -326,7 +326,7 @@ pub struct CustomUnitStats {
 /// An instance of a barrier completes at the last arrival of the SGs it
 /// waits for; its waiting SGs resume at `max(completion, drain) + 1 +
 /// release_latency`, where `drain` (only for a barrier with a memory fence,
-/// `bar.sync.wg`, `.dev` or `.sys`) is the completion of the arriving SGs'
+/// `barrier.wait.wg`, `.dev` or `.sys`) is the completion of the arriving SGs'
 /// global memory operations. The WG collectives and the grid barrier are
 /// counted in the SG wait, the release latency and the slot attribution too
 /// (see `sync_releases`).
@@ -335,7 +335,7 @@ pub struct CustomUnitStats {
 pub struct BarrierStats {
     /// Barrier instances completed (equal to `LaunchStats::barriers`).
     pub executed: u64,
-    /// SG arrivals at `bar.sync` (the SG waits) and at `bar.arrive` (it
+    /// SG arrivals at `barrier.wait` (the SG waits) and at `barrier.arrive` (it
     /// runs on). Under mimd every thread is an SG.
     pub sync_arrivals: u64,
     pub arrive_arrivals: u64,
@@ -405,8 +405,10 @@ pub struct BarrierWait {
 }
 
 impl LaunchStats {
+    /// Pretty JSON, with `schema_version` ([`crate::stats::SCHEMA_VERSION`])
+    /// first.
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
+        crate::stats::versioned_json(self)
     }
 
     /// Short human-readable report.

@@ -24,6 +24,8 @@ docs/
   assets/img/arch-*.svg      architecture figures on the landing page (`simpipe arch figure NAME --theme T`)
   tools/poster.html          source of demo-poster.png
   tools/how_it_works.py      generates assets/figures/how-it-works-{light,dark}.svg (README figure)
+  tools/python_figures.py    generates assets/figures/py-*-{light,dark}.svg (the Python figures of the
+                             landing page, the guide and the README; --check verifies them)
   tools/logo.py              generates the logo, wordmarks, favicon and app icon (assets/img)
   tools/optimize_screenshots.py  copies and recompresses GUI screenshots
 
@@ -36,7 +38,8 @@ docs/
   tools/build_docs.py        builds guide/*.html and the search index from guide/src
   tools/config_reference.py  parameter descriptions for the configuration reference
   tools/data/*.json          preset dumps (`simpipe config <preset>`), source of its defaults
-  tools/check_links.py       checks every internal link and anchor of the site
+  tools/check_links.py       checks every internal link and anchor of the site, and stray
+                             quotes in page titles, ledes and descriptions
   tools/check_contrast.py    checks WCAG AA contrast of the colour pairs in both themes
 ```
 
@@ -47,13 +50,15 @@ rebuild and check:
 
 ```bash
 python3 docs/tools/build_docs.py      # writes guide/*.html and guide/search-index.json
-python3 docs/tools/check_links.py     # internal links and #anchors
+python3 docs/tools/check_links.py     # internal links, #anchors, stray quotes in titles and ledes
 python3 docs/tools/check_contrast.py  # colour contrast, both themes
 ```
 
 The sidebar order and section names are the `NAV` list at the top of
 `build_docs.py`. The Markdown dialect is documented in the script's docstring:
-front matter (`title`, `description`, `lede`, `badge`, `wide`), `##`/`###`
+front matter (`title`, `description`, `lede`, `badge`, `wide`; one line each,
+plain or YAML-quoted: a value that starts with a backtick or a quote must be
+single-quoted, with `''` for an apostrophe inside), `##`/`###`
 headings, fenced code with a language and optional `title="..."`, callouts
 (`:::tip`, `:::note`, `:::warning`, `:::new`), pipe tables, `{.steps}` for
 numbered steps, raw HTML blocks for figures and diagrams, and generated

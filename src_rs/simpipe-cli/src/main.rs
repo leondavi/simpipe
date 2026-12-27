@@ -13,13 +13,39 @@ use simpipe_core::sim::{Program, Simulation};
 use simpipe_core::stats::PcProfile;
 use simpipe_core::SimError;
 
-/// Standard output or error has been closed by its reader.
+/// Standard output or error has been closed by its reader, or failed.
 static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
 static STDERR_CLOSED: AtomicBool = AtomicBool::new(false);
+/// A write to standard output or error failed for another reason than a
+/// reader that has gone (a full disk, a file size limit, an I/O error):
+/// the output is incomplete, so the exit status is 2.
+static WRITE_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// Write to stdout or stderr. Once the reader has gone (a closed pipe, as in
-/// `simpipe ... | head`) further output to that stream is dropped quietly
-/// instead of aborting, so the run still finishes and writes its files.
+/// Whether a write error means the reader of a pipe has gone (`EPIPE`; on
+/// Windows `ERROR_BROKEN_PIPE` or `ERROR_NO_DATA`, which Rust also reports
+/// as a broken pipe). Any other error is a failure of the output itself.
+fn reader_gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::BrokenPipe || (cfg!(windows) && matches!(e.raw_os_error(), Some(109 | 232)))
+}
+
+/// Record a failed write to stdout (`err` false) or stderr: once the reader
+/// has gone (a closed pipe, as in `simpipe ... | head`) further output to
+/// that stream is dropped quietly, so the run still finishes and writes its
+/// files; any other error is reported once on stderr and makes the exit
+/// status 2.
+fn write_failed(err: bool, e: &std::io::Error) {
+    let closed = if err { &STDERR_CLOSED } else { &STDOUT_CLOSED };
+    closed.store(true, Ordering::Relaxed);
+    if reader_gone(e) || WRITE_FAILED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if !STDERR_CLOSED.load(Ordering::Relaxed) {
+        let which = if err { "standard error" } else { "standard output" };
+        let _ = writeln!(std::io::stderr(), "simpipe: error writing {which}: {e} (the output is incomplete)");
+    }
+}
+
+/// Write to stdout or stderr (see [`write_failed`] for errors).
 fn write_stream(err: bool, args: std::fmt::Arguments) {
     let closed = if err { &STDERR_CLOSED } else { &STDOUT_CLOSED };
     if closed.load(Ordering::Relaxed) {
@@ -27,13 +53,23 @@ fn write_stream(err: bool, args: std::fmt::Arguments) {
     }
     let res = if err {
         // Program output printed so far comes before simpipe's messages.
-        let _ = std::io::stdout().flush();
+        flush_stdout();
         std::io::stderr().lock().write_fmt(args)
     } else {
         std::io::stdout().lock().write_fmt(args)
     };
-    if res.is_err() {
-        closed.store(true, Ordering::Relaxed);
+    if let Err(e) = res {
+        write_failed(err, &e);
+    }
+}
+
+/// Flush what is buffered for standard output (see [`write_failed`]).
+fn flush_stdout() {
+    if STDOUT_CLOSED.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Err(e) = std::io::stdout().flush() {
+        write_failed(false, &e);
     }
 }
 
@@ -609,13 +645,19 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match real_main(cli) {
+    let code = match real_main(cli) {
         Ok(code) => code,
         Err(e) => {
             errln!("simpipe: {e}");
             ExitCode::from(2)
         }
+    };
+    // Flush here, where a failure can still change the exit status.
+    flush_stdout();
+    if WRITE_FAILED.load(Ordering::Relaxed) {
+        return ExitCode::from(2);
     }
+    code
 }
 
 fn load_program(path: &str) -> Result<Program, SimError> {
@@ -692,7 +734,12 @@ fn print_output_to(to_err: bool, out: &str) {
     }
 }
 
-fn warn_unknown_syscalls(stats: &simpipe_core::stats::SimStats) {
+/// The run's warnings (`meta.warnings`, such as a warm-up that ran the
+/// program to its exit) and its unimplemented system calls, on stderr.
+fn warn_about_run(stats: &simpipe_core::stats::SimStats) {
+    for w in &stats.meta.warnings {
+        errln!("warning: {w}");
+    }
     if !stats.unknown_syscalls.is_empty() {
         let list: Vec<String> = stats.unknown_syscalls.iter().map(|(n, k)| format!("{n} (x{k})")).collect();
         errln!(
@@ -907,11 +954,11 @@ fn parse_dims(s: &str) -> Result<[u32; 3], SimError> {
     Ok([v[0], *v.get(1).unwrap_or(&1), *v.get(2).unwrap_or(&1)])
 }
 
-/// The type and initial values of each `--buffer TYPE:COUNT:INIT`. Every
-/// size is checked against the device's global memory before any buffer is
-/// built, so an impossible count fails at once instead of filling host
-/// memory.
-fn gpu_buffer_values(specs: &[String]) -> Result<Vec<(String, Vec<u32>)>, SimError> {
+/// The parts (`TYPE`, `COUNT`, `INIT`) and element count of each `--buffer
+/// TYPE:COUNT:INIT`. Every size is checked against the device's global
+/// memory before any buffer is built, so an impossible count fails at once
+/// instead of filling host memory.
+fn gpu_buffer_specs(specs: &[String]) -> Result<Vec<BufferSpec>, SimError> {
     let mut counts = Vec::with_capacity(specs.len());
     let mut used = 0u64;
     for b in specs {
@@ -935,65 +982,90 @@ fn gpu_buffer_values(specs: &[String]) -> Result<Vec<(String, Vec<u32>)>, SimErr
             )));
         };
         used = u;
-        let bad_init = match (parts[0], parts[2]) {
-            (_, "iota" | "ones" | "rand" | "zero") => false,
-            ("f32", x) => x.parse::<f32>().is_err(),
-            (_, x) => x.parse::<i64>().is_err(),
+        let elem = match parts[0] {
+            "f32" => gpu::plan::Elem::F32,
+            "u32" => gpu::plan::Elem::U32,
+            "i32" => gpu::plan::Elem::I32,
+            t => return Err(SimError::Config(format!("--buffer `{b}`: bad type `{t}` (f32, u32 or i32)"))),
         };
-        if bad_init {
-            return Err(SimError::Config(format!("bad init `{}`", parts[2])));
-        }
-        counts.push((parts, n as usize));
+        let init =
+            gpu::init::Init::parse(elem, parts[2]).map_err(|e| SimError::Config(format!("--buffer `{b}`: {e}")))?;
+        counts.push(BufferSpec { ty: parts[0].to_string(), elem, n: n as usize, init });
     }
+    Ok(counts)
+}
+
+/// A checked `--buffer TYPE:COUNT:INIT`.
+struct BufferSpec {
+    ty: String,
+    elem: gpu::plan::Elem,
+    n: usize,
+    init: gpu::init::Init,
+}
+
+/// Elements of a `--buffer` generated at a time.
+const BUFFER_CHUNK: usize = 16 << 10;
+
+/// Generate the values of buffer `b` in chunks of at most
+/// [`BUFFER_CHUNK`] elements, calling `out(first_index, chunk)` for each.
+/// `stream` is shared by the buffers in order (see `gpu::init`); the values
+/// do not depend on the chunks.
+fn gpu_buffer_fill(b: &BufferSpec, stream: &mut gpu::init::Stream, mut out: impl FnMut(usize, &[u32])) {
+    let mut chunk = vec![0u32; b.n.min(BUFFER_CHUNK)];
+    let mut first = 0;
+    while first < b.n {
+        let m = (b.n - first).min(BUFFER_CHUNK);
+        stream.fill(b.elem, b.init, first, &mut chunk[..m]);
+        out(first, &chunk[..m]);
+        first += m;
+    }
+}
+
+/// The type, element count and initial contents (little-endian bytes) of
+/// each `--buffer TYPE:COUNT:INIT`, for a run in the Python environment;
+/// the contents of an all-zero buffer are empty (a new buffer reads as
+/// zero).
+fn gpu_buffer_bytes(specs: &[String]) -> Result<Vec<(String, usize, Vec<u8>)>, SimError> {
     let mut bufs = vec![];
-    let mut rng = 0x1234_5678u32;
-    for (parts, n) in counts {
-        let mut vals = vec![0u32; n];
-        for (i, v) in vals.iter_mut().enumerate() {
-            rng ^= rng << 13;
-            rng ^= rng >> 17;
-            rng ^= rng << 5;
-            *v = match (parts[0], parts[2]) {
-                ("f32", "iota") => (i as f32).to_bits(),
-                ("f32", "ones") => 1.0f32.to_bits(),
-                ("f32", "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
-                (_, "iota") => i as u32,
-                (_, "ones") => 1,
-                (_, "rand") => rng % 1000,
-                (_, "zero") => 0,
-                ("f32", x) => x.parse::<f32>().map_err(|_| SimError::Config(format!("bad init `{x}`")))?.to_bits(),
-                (_, x) => x.parse::<i64>().map_err(|_| SimError::Config(format!("bad init `{x}`")))? as u32,
-            };
+    let mut stream = gpu::init::Stream::default();
+    for b in gpu_buffer_specs(specs)? {
+        let mut bytes = Vec::with_capacity(4 * b.n);
+        let mut zero = true;
+        gpu_buffer_fill(&b, &mut stream, |_, c| {
+            zero &= c.iter().all(|&v| v == 0);
+            bytes.extend(c.iter().flat_map(|v| v.to_le_bytes()));
+        });
+        if zero {
+            bytes = Vec::new();
         }
-        bufs.push((parts[0].to_string(), vals));
+        bufs.push((b.ty, b.n, bytes));
     }
     Ok(bufs)
 }
 
 /// Allocate and initialize `--buffer TYPE:COUNT:INIT` buffers; returns
-/// (type, address, count) of each.
+/// (type, address, count) of each. The values go to the device a chunk at
+/// a time (no host copy of a whole buffer), and all-zero chunks are not
+/// written: a new allocation reads as zero.
 fn gpu_buffers(dev: &mut Gpu, specs: &[String]) -> Result<Vec<(String, u64, usize)>, SimError> {
     let mut bufs = vec![];
-    for (ty, vals) in gpu_buffer_values(specs)? {
-        let addr = dev.try_alloc(4 * vals.len() as u64)?;
-        dev.write_u32s(addr, &vals);
-        bufs.push((ty, addr, vals.len()));
+    let mut stream = gpu::init::Stream::default();
+    for b in gpu_buffer_specs(specs)? {
+        let addr = dev.try_alloc(4 * b.n as u64)?;
+        gpu_buffer_fill(&b, &mut stream, |i, c| {
+            if c.iter().any(|&v| v != 0) {
+                dev.write_u32s(addr + 4 * i as u64, c);
+            }
+        });
+        bufs.push((b.ty, addr, b.n));
     }
     Ok(bufs)
 }
 
-/// `--scalar` values: u32, or f32 with a decimal point.
+/// `--scalar` values (see `gpu::init::parse_scalar`): integers (decimal,
+/// negative, `0x` hex) or `f32` (`2.5`, `1e-3`, `2.0f`).
 fn parse_scalars(scalars: &[String]) -> Result<Vec<u32>, SimError> {
-    scalars
-        .iter()
-        .map(|s| {
-            Ok(if s.contains('.') {
-                s.parse::<f32>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))?.to_bits()
-            } else {
-                s.parse::<i64>().map_err(|_| SimError::Config(format!("bad scalar `{s}`")))? as u32
-            })
-        })
-        .collect()
+    scalars.iter().map(|s| gpu::init::parse_scalar(s).map_err(SimError::Config)).collect()
 }
 
 /// The GPU part of a heterogeneous run's report.
@@ -1230,18 +1302,22 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     sim.with_output(|b| print_output_to(to_stdout, &String::from_utf8_lossy(b)));
                 }
                 if quiet {
+                    let f = |v: Option<f64>| v.map_or_else(|| "n/a".to_string(), |v| format!("{v:.4}"));
                     say(
                         to_stdout,
                         &format!(
-                            "{}: sampled ipc={:.4} cpi={:.4}+-{:.4} units={} insts={}\n",
+                            "{}: sampled ipc={} cpi={}+-{} units={} insts={}\n",
                             st.detailed.config_name,
-                            st.ipc_estimate,
-                            st.cpi_mean,
-                            st.cpi_ci95,
+                            f(st.ipc_estimate),
+                            f(st.cpi_mean),
+                            f(st.cpi_ci95),
                             st.units,
                             st.total_insts
                         ),
                     );
+                    if let Some(w) = st.warning() {
+                        errln!("warning: {w}");
+                    }
                 } else {
                     err!("{}", st.report());
                 }
@@ -1249,9 +1325,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     errln!("--- energy of the detailed windows");
                     err!("{}", st.detailed.energy.report());
                 }
-                warn_unknown_syscalls(&st.detailed);
+                warn_about_run(&st.detailed);
                 if let Some(path) = json {
-                    write_output(&path, &serde_json::to_string_pretty(&st).unwrap())?;
+                    write_output(&path, &st.to_json())?;
                 }
                 if let Some(dir) = &io.out_dir {
                     let n = write_out_dir(dir, &sim.written_files())?;
@@ -1313,7 +1389,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                 cores.attach_energy(&stats.energy);
                 err!("{}", cores.report());
             }
-            warn_unknown_syscalls(&stats);
+            warn_about_run(&stats);
             if let Some(n) = profile {
                 let mut prof = stats.profile.clone();
                 PcProfile::sort_by(&mut prof, &profile_sort).map_err(SimError::Config)?;
@@ -1674,7 +1750,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let r = simpipe_core::simpoint::run_plan(std::path::Path::new(&dir), &c, jobs)?;
             say(to_stdout, &r.report());
             if let Some(path) = json {
-                write_output(&path, &serde_json::to_string_pretty(&r).unwrap())?;
+                write_output(&path, &simpipe_core::stats::versioned_json(&r))?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1784,16 +1860,21 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             if let Some(n) = threads {
                 gcfg.host_threads = n;
             }
-            // A bundled kernel by name (`vector_add.simt`, `opencl/saxpy.cl`)
-            // when no such file exists here.
-            let kernel = match std::path::Path::new(&kernel).exists() {
-                true => kernel,
-                false => simpipe_core::examples::resolve(&kernel)
-                    .or_else(|| simpipe_core::examples::resolve(&format!("gpu/{kernel}")))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or(kernel),
-            };
+            // A bundled kernel by name (`vector_add.simt`, `opencl/saxpy.cl`,
+            // `gpu/saxpy.simt`) when no such file exists here.
+            let kernel = simpipe_core::examples::resolve_gpu(&kernel)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(kernel);
             let (k, _) = gpu::Kernel::from_file(&kernel, kernel_name.as_deref())?;
+            // Arguments that do not match the kernel's parameters: say so,
+            // with the launch plan that holds its inputs when there is one.
+            let hint_name = kernel_name.clone();
+            let bind_hint = |e: SimError| -> SimError {
+                match (&e, gpu::plan::PlanFile::kernel_hint(std::path::Path::new(&kernel), hint_name.as_deref())) {
+                    (SimError::Config(m), Some(h)) => SimError::Config(format!("{m}\nhint: {h}")),
+                    _ => e,
+                }
+            };
             if listing {
                 say(to_err, &format!("{}\n", k.disasm()));
             }
@@ -1814,14 +1895,14 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                     let mut dev = Gpu::new(c)?;
                     let bufs = gpu_buffers(&mut dev, &buffers)?;
                     let addrs: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
-                    let params = k.bind_args(&addrs, &parse_scalars(&scalars)?)?;
+                    let params = k.bind_args(&addrs, &parse_scalars(&scalars)?).map_err(bind_hint)?;
                     let st = gpu_launch(&mut dev, &k, &grid, &block, &params, cooperative)?;
                     let mem: Vec<Vec<u32>> = bufs.iter().map(|b| dev.read_u32s(b.1, b.2)).collect();
                     rows.push((st, mem));
                 }
                 say(to_err, &gpu_model_table(&rows));
                 if let Some(p) = json {
-                    let all: Vec<&gpu::LaunchStats> = rows.iter().map(|r| &r.0).collect();
+                    let all: Vec<_> = rows.iter().map(|r| simpipe_core::stats::versioned(&r.0)).collect();
                     write_output(&p, &serde_json::to_string_pretty(&all).unwrap())?;
                 }
                 return Ok(ExitCode::SUCCESS);
@@ -1847,9 +1928,9 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
                         kernel_name,
                         grid: parse_dims(&grid)?,
                         block: parse_dims(&block)?,
-                        buffers: gpu_buffer_values(&buffers)?,
+                        buffers: gpu_buffer_bytes(&buffers)?,
                         scalars: parse_scalars(&scalars)?,
-                        args: k.bind(buffers.len(), scalars.len())?,
+                        args: k.bind(buffers.len(), scalars.len()).map_err(bind_hint)?,
                         show,
                         json,
                         profile,
@@ -1861,7 +1942,7 @@ fn real_main(cli: Cli) -> Result<ExitCode, SimError> {
             let mut dev = Gpu::new(gcfg)?;
             let bufs = gpu_buffers(&mut dev, &buffers)?;
             let addrs: Vec<u32> = bufs.iter().map(|b| b.1 as u32).collect();
-            let params = k.bind_args(&addrs, &parse_scalars(&scalars)?)?;
+            let params = k.bind_args(&addrs, &parse_scalars(&scalars)?).map_err(bind_hint)?;
             if copy_timing {
                 // Upload, launch and download on one stream; the device copy of
                 // each buffer starts zeroed and receives the host data.
@@ -2030,7 +2111,11 @@ fn sweep_entry(
         .iter()
         .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap_or_else(|_| serde_json::Value::String(v.clone()))))
         .collect();
-    let mut e = serde_json::json!({ "program": program, "params": params });
+    let mut e = serde_json::json!({
+        "schema_version": simpipe_core::stats::SCHEMA_VERSION,
+        "program": program,
+        "params": params,
+    });
     match result {
         Ok(st) => e["stats"] = serde_json::to_value(st).unwrap_or(serde_json::Value::Null),
         Err(err) => e["error"] = serde_json::Value::String(err.to_string()),
@@ -2049,6 +2134,101 @@ fn energy_table_text(t: &[simpipe_core::energy::Param]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The values of `--buffer` specs as the whole-buffer generator of
+    /// simpipe 0.1.7 made them.
+    fn reference_values(specs: &[&str]) -> Vec<Vec<u32>> {
+        let mut rng = 0x1234_5678u32;
+        let mut out = vec![];
+        for spec in specs {
+            let p: Vec<&str> = spec.split(':').collect();
+            let n: usize = p[1].parse().unwrap();
+            let mut vals = vec![0u32; n];
+            for (i, v) in vals.iter_mut().enumerate() {
+                rng ^= rng << 13;
+                rng ^= rng >> 17;
+                rng ^= rng << 5;
+                *v = match (p[0], p[2]) {
+                    ("f32", "iota") => (i as f32).to_bits(),
+                    ("f32", "ones") => 1.0f32.to_bits(),
+                    ("f32", "rand") => ((rng % 10000) as f32 / 10000.0).to_bits(),
+                    (_, "iota") => i as u32,
+                    (_, "ones") => 1,
+                    (_, "rand") => rng % 1000,
+                    (_, "zero") => 0,
+                    ("f32", x) => x.parse::<f32>().unwrap().to_bits(),
+                    (_, x) => x.parse::<i64>().unwrap() as u32,
+                };
+            }
+            out.push(vals);
+        }
+        out
+    }
+
+    #[test]
+    fn buffers_made_in_chunks_hold_the_values_of_whole_buffers() {
+        let c = super::BUFFER_CHUNK;
+        let specs = [
+            format!("f32:{}:rand", 2 * c + 7),
+            format!("u32:{}:zero", c + 1),
+            "i32:5:-3".to_string(),
+            format!("u32:{}:rand", c),
+            format!("f32:{}:iota", c + 100),
+            "f32:3:2.5".to_string(),
+            "u32:0:ones".to_string(),
+        ];
+        let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+        let want = reference_values(&refs);
+        let mut dev = super::Gpu::from_preset("edu-tiny").unwrap();
+        let bufs = super::gpu_buffers(&mut dev, &specs).unwrap();
+        for ((_, addr, n), w) in bufs.iter().zip(&want) {
+            assert_eq!(&dev.read_u32s(*addr, *n), w);
+        }
+        // A launch plan's buffer starts the same stream as the first one.
+        let plan = simpipe_core::gpu::plan::PlanFile::parse(
+            &format!(
+                "preset = \"edu-tiny\"\n[buffers]\na = {{ type = \"f32\", count = {}, init = \"rand\" }}\n\
+                 [kernels]\nk = {{ source = \".kernel k\\nexit\" }}\n[[command]]\nlaunch = \"k\"\ngrid = 1\nblock = 32\nargs = []\n",
+                2 * c + 7
+            ),
+            None,
+        )
+        .unwrap();
+        let (_, pbufs) = plan.build(&mut super::Gpu::from_preset("edu-tiny").unwrap()).unwrap();
+        assert_eq!(pbufs[0].host, want[0]);
+        let bytes = super::gpu_buffer_bytes(&specs).unwrap();
+        for ((ty, n, b), (w, spec)) in bytes.iter().zip(want.iter().zip(&specs)) {
+            assert_eq!(*n, w.len());
+            assert!(spec.starts_with(ty.as_str()));
+            if w.iter().all(|&v| v == 0) {
+                assert!(b.is_empty(), "an all-zero buffer sends no contents: {spec}");
+            } else {
+                assert_eq!(b, &w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>(), "{spec}");
+            }
+        }
+    }
+    #[test]
+    fn scalars_take_the_forms_the_app_takes() {
+        let got =
+            super::parse_scalars(&["1e-3".into(), "0x10".into(), "2.0f".into(), "-1".into(), "7".into()]).unwrap();
+        assert_eq!(got, [1e-3f32.to_bits(), 16, 2.0f32.to_bits(), u32::MAX, 7]);
+        assert!(super::parse_scalars(&["x".into()]).is_err());
+    }
+
+    #[test]
+    fn only_a_broken_pipe_means_the_reader_has_gone() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::reader_gone(&Error::from(ErrorKind::BrokenPipe)));
+        for kind in [ErrorKind::StorageFull, ErrorKind::FileTooLarge, ErrorKind::Other, ErrorKind::InvalidInput] {
+            assert!(!super::reader_gone(&Error::from(kind)), "{kind:?}");
+        }
+        // ENOSPC (Unix 28) is a failure of the output, not a closed pipe.
+        #[cfg(unix)]
+        assert!(!super::reader_gone(&Error::from_raw_os_error(28)));
+        // ERROR_NO_DATA: the pipe is being closed.
+        #[cfg(windows)]
+        assert!(super::reader_gone(&Error::from_raw_os_error(232)));
+    }
+
     use super::*;
 
     #[test]

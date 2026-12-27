@@ -20,22 +20,22 @@
  * in[i], in[i + T], in[i + 2T], ... (T = all threads) and stores its sum. */
 static const char *STREAM_SUM =
     ".kernel stream_sum\n"
-    "    ld.param r0, [0]\n"          /* in */
-    "    ld.param r1, [1]\n"          /* out */
-    "    ld.param r2, [2]\n"          /* n */
-    "    ld.param r3, [3]\n"          /* passes */
-    "    mov r4, %ctaid.x\n"
-    "    mov r5, %ntid.x\n"
-    "    mov r6, %tid.x\n"
-    "    mad.lo.u32 r7, r4, r5, r6\n" /* i */
-    "    mov r8, %nctaid.x\n"
-    "    mul.lo.u32 r9, r8, r5\n"     /* T */
+    "    ld.arg r0, [0]\n"            /* in */
+    "    ld.arg r1, [1]\n"            /* out */
+    "    ld.arg r2, [2]\n"            /* n */
+    "    ld.arg r3, [3]\n"            /* passes */
+    "    mov r4, %wgid.x\n"
+    "    mov r5, %wgsize.x\n"
+    "    mov r6, %lid.x\n"
+    "    mad.u32 r7, r4, r5, r6\n"    /* i */
+    "    mov r8, %nwg.x\n"
+    "    mul.u32 r9, r8, r5\n"        /* T */
     "    mov r10, 0\n"
     "    mov r11, 0\n"
     "PASS:\n"
     "    mov r12, r7\n"
     "ELEM:\n"
-    "    setp.ge.u32 p0, r12, r2\n"
+    "    cmp.ge.u32 p0, r12, r2\n"
     "    @p0 bra NEXT\n"
     "    shl r13, r12, 2\n"
     "    add r13, r13, r0\n"
@@ -45,7 +45,7 @@ static const char *STREAM_SUM =
     "    bra ELEM\n"
     "NEXT:\n"
     "    add r11, r11, 1\n"
-    "    setp.lt.u32 p1, r11, r3\n"
+    "    cmp.lt.u32 p1, r11, r3\n"
     "    @p1 bra PASS\n"
     "    shl r15, r7, 2\n"
     "    add r15, r15, r1\n"

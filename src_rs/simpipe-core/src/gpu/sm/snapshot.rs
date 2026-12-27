@@ -267,7 +267,7 @@ impl Rd<'_> {
             }
             return Check::Stall(Reason::Barrier, u64::MAX);
         }
-        // Runnable groups: not waiting at `bar.sync` or at a convergence
+        // Runnable groups: not waiting at `barrier.wait` or at a convergence
         // barrier (when every runnable lane waits, the scheduler gives the
         // convergence barriers up, so they count as runnable then).
         let mut run = v.live & !v.at_bar & !v.waiting;
@@ -496,6 +496,9 @@ impl Stepper<'_> {
                 schedulers: scheds,
                 wgs,
             });
+            // The issue checks above did not issue: the scans they cached
+            // for this cycle must not steer the cycle itself.
+            sm.units.forget_scans();
         }
         pcs.sort_unstable();
         pcs.dedup();

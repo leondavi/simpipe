@@ -10,22 +10,35 @@ mod catalog;
 mod compare;
 mod compare_view;
 mod config_editor;
+mod console;
 mod cores_tab;
 mod cores_widgets;
 mod delegated;
 mod demos;
 mod dialogs;
+mod events;
 mod export;
 mod gpu_cores;
 mod gpu_ipc;
+mod gpu_plan_view;
 mod gpu_profile;
 mod gpu_view;
+mod launch_issue;
 mod machine_picker;
+#[cfg(test)]
+mod perf_tests;
 mod pipeline;
+#[cfg(test)]
+mod program_matrix_tests;
 mod programs;
+mod pyflow;
 mod pymode_ui;
 mod render;
 mod session;
+mod settings;
+#[cfg(test)]
+mod settings_tests;
+mod settings_ui;
 mod shots;
 mod svg;
 mod sweep;

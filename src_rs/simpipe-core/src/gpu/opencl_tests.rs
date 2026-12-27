@@ -1,7 +1,8 @@
 //! Tests of the OpenCL C -> SPIR-V -> SIMT front end.
 //!
 //! Tests that compile OpenCL C need a SPIR-V capable clang (see
-//! `opencl::find_compiler`); they are skipped with a message otherwise. The
+//! `opencl::find_compiler`); they are skipped with a message otherwise, or
+//! fail when `SIMPIPE_REQUIRE_CLANG=1` (see `opencl::test_compiler_gate`). The
 //! checked-in `vector_add.spv` test always runs.
 
 use super::*;
@@ -9,12 +10,7 @@ use super::*;
 const EX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/gpu");
 
 fn have_compiler() -> bool {
-    if opencl::compiler_available() {
-        true
-    } else {
-        eprintln!("skipping OpenCL test: no SPIR-V capable clang (pip install ziglang or set SIMPIPE_CLANG)");
-        false
-    }
+    opencl::test_compiler_gate()
 }
 
 fn example(name: &str) -> String {
@@ -797,7 +793,7 @@ fn opencl_64_bit_high_halves_cost_nothing_when_unused() {
         if (i < n) o[i * 3 + 1] = (uint)((ulong)in[i] * (ulong)in[i + 1]) + (uint)(i << 40 >> 38); }";
     let simt = opencl::to_simt(src, None).unwrap();
     assert!(!simt.contains("mul.hi"), "{simt}");
-    assert_eq!(simt.matches("setp").count(), 1, "{simt}");
+    assert_eq!(simt.matches("cmp.").count(), 1, "{simt}");
 }
 
 #[test]
@@ -1945,7 +1941,7 @@ fn opencl_popcount_clz_ctz_rotate_on_every_width() {
     }
     // The bit counts are single instructions; no SWAR sequences remain.
     let dis = cl(src, None).disasm();
-    assert!(dis.contains("popc.b32") && dis.contains("clz.b32") && dis.contains("brev.b32"), "{dis}");
+    assert!(dis.contains("popcount.b32") && dis.contains("clz.b32") && dis.contains("bitrev.b32"), "{dis}");
     assert!(!dis.contains("0x55555555") && !dis.contains("1431655765"), "{dis}");
 }
 
@@ -2143,7 +2139,15 @@ fn opencl_sub_group_functions_match_reference() {
     }
     let k = cl(SG_SRC, None);
     let dis = k.disasm();
-    for m in ["sgreduce.add", "sgscan.excl.min", "shfl.idx", "shfl.bfly", "shfl.up", "shfl.down", "vote.all"] {
+    for m in [
+        "sgreduce.add",
+        "sgscan.excl.min",
+        "sgshuffle.idx",
+        "sgshuffle.xor",
+        "sgshuffle.up",
+        "sgshuffle.down",
+        "sgvote.all",
+    ] {
         assert!(dis.contains(m), "{m} missing:\n{dis}");
     }
     let mut c8 = config::preset("edu-small").unwrap();
@@ -2194,7 +2198,7 @@ fn opencl_sub_group_barrier_orders_local_memory() {
         sub_group_barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
     }";
     let k = cl(src, None);
-    assert_eq!(k.disasm().matches("membar").count(), 1, "{}", k.disasm());
+    assert_eq!(k.disasm().matches("fence").count(), 1, "{}", k.disasm());
     let n = 100usize;
     let input = rnd(n, 5);
     let vals: Vec<u32> = input
@@ -2248,7 +2252,7 @@ fn opencl_spirv_group_instructions_written_directly() {
     // clang's SPIR-V backend turns `__spirv_*` calls into the instructions
     // other SPIR-V producers write: a control barrier at sub-group scope is
     // a sub-group barrier (a global-memory semantics bit adds a fence), at
-    // work-group scope `bar.sync`.
+    // work-group scope `barrier.wait`.
     let src = "void __attribute__((overloadable)) __spirv_ControlBarrier(int, int, int);
         __kernel void k(__global uint *o, __global const uint *in) {
             __local uint t[64];
@@ -2262,9 +2266,9 @@ fn opencl_spirv_group_instructions_written_directly() {
         }";
     let k = cl(src, None);
     let dis = k.disasm();
-    assert_eq!(dis.matches("vote.any.pred").count(), 2, "{dis}");
-    assert_eq!(dis.matches("membar").count(), 1, "{dis}");
-    assert_eq!(dis.matches("bar.sync").count(), 1, "{dis}");
+    assert_eq!(dis.matches("sgvote.any").count(), 2, "{dis}");
+    assert_eq!(dis.matches("fence").count(), 1, "{dis}");
+    assert_eq!(dis.matches("barrier.wait").count(), 1, "{dis}");
     let input = rnd(64, 11);
     for model in [ExecModel::Simt, ExecModel::Mimd] {
         let mut c = config::preset("edu-small").unwrap();
@@ -2792,4 +2796,33 @@ fn opencl_64_bit_sums_of_extended_values_are_exact() {
         ];
         assert_eq!(&got[9 * i..9 * i + 9], &want, "a={a:#x} b={b:#x}");
     }
+}
+
+/// size_t index arithmetic with a small constant (`get_global_id(0) + 1`)
+/// takes a 64-bit remainder by a work-item function: computed as 32-bit.
+#[test]
+fn opencl_size_t_remainder_of_a_bumped_id() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global uint *o, __global const uint *in) {
+        size_t i = get_global_id(0);
+        o[i] = (get_global_id(0) + 1) % get_local_size(0) + (i + 3) / 2;
+    }";
+    let got = run1(src, &[0], 64, 64);
+    let want: Vec<u32> = (0..64u32).map(|i| (i + 1) % 64 + (i + 3) / 2).collect();
+    assert_eq!(got, want);
+}
+
+/// Half-precision loads and stores are rejected by name, with a workaround.
+#[test]
+fn opencl_half_loads_are_rejected_clearly() {
+    if !have_compiler() {
+        return;
+    }
+    let src = "__kernel void k(__global float *o, __global const half *p) {
+        o[get_global_id(0)] = vload_half(get_global_id(0), p);
+    }";
+    let e = Kernel::from_opencl(src, None).unwrap_err().to_string();
+    assert!(e.contains("`vload_half` (half-precision loads and stores) is not supported"), "{e}");
 }

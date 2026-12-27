@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, 
 from ._pool import Runs, pool_map
 from ._text import read_bytes
 from .config import Config, _kind_first
-from .sim import ProgramLike, Simulator
+from .sim import ProgramLike, Simulator, _argv, _named
 from .stats import Stats
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -39,8 +39,12 @@ DEFAULT_METRICS: Dict[str, Metric] = {
 
 
 def grid(params: Mapping[str, Sequence[Any]]) -> List[Dict[str, Any]]:
-    """Cartesian product of parameter values."""
+    """Cartesian product of parameter values (each a list of values; a
+    single string is refused, as it would be split into characters)."""
     keys = list(params)
+    for k in keys:
+        if isinstance(params[k], (str, bytes)):
+            raise TypeError(f"sweep values of {k!r} must be a list, not a string: {[params[k]]!r}?")
     return [dict(zip(keys, combo)) for combo in itertools.product(*(params[k] for k in keys))]
 
 
@@ -83,6 +87,7 @@ def sweep(
     fields' units (``"1MiB"``), as :meth:`simpipe.arch.CpuArch.sweep`.
     """
     points = grid(params) if isinstance(params, Mapping) else [dict(p) for p in params]
+    args = _argv(args)
     return _run_points(program, points, _config_maker(config), metrics, jobs, keep_stats, args, on_result,
                        stdin, env, files, out_dir)
 
@@ -92,6 +97,8 @@ def _config_maker(
 ) -> Callable[[Dict[str, Any]], Config]:
     """A function from a sweep point to the point's configuration
     (``overrides``: config paths set on every point of an architecture)."""
+    if isinstance(config, str):
+        config = _named(config)  # a preset name, or an architecture's
     if hasattr(config, "_full_tree") and hasattr(config, "evolve"):
         arch = config
 
@@ -184,8 +191,9 @@ def _run_points(
 
 def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str, "Arch"]], jobs: Optional[int] = None, **kw: Any) -> List[Dict[str, Any]]:
     """Run the same program on several named configurations (a
-    :class:`Config`, a preset name, a partial dict or a :mod:`simpipe.arch`
-    architecture each)."""
+    :class:`Config`, a preset or architecture name, a partial dict or a
+    :mod:`simpipe.arch` architecture each), at most ``jobs`` at once
+    (default: one per CPU)."""
     names = list(configs)
     runs = Runs()
 
@@ -195,4 +203,4 @@ def compare(program: ProgramLike, configs: Mapping[str, Union[Config, str, "Arch
         st = runs.run(Simulator(program, c, **kw))
         return {"config": name, **{k: _metric(st, m) for k, m in DEFAULT_METRICS.items()}, "stats": st}
 
-    return pool_map(one, names, jobs or max(len(names), 1), runs)
+    return pool_map(one, names, jobs or min(len(names), os.cpu_count() or 4) or 1, runs)

@@ -45,11 +45,11 @@
 //! misprediction or memory-order violation squashes only its own thread, and
 //! memory disambiguation, forwarding and serialization are per thread.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::bpred::{BranchUnit, Outcome};
 use crate::config::{MemDepPolicy, OooConfig, SmtBpredHistory, SmtFetchPolicy, SmtSharing};
+use crate::cpu::events::{CompletionWheel, WakeWheel};
 use crate::cpu::{
     covers, mem_level, overlaps, CoreMemPorts, FuTable, HwThreadRun, HwThreadState, MissProbe, PcAcc, ThreadCtx,
 };
@@ -301,6 +301,12 @@ impl StoreSets {
     fn set_of(&self, pc: Addr) -> u32 {
         self.ssit[Self::idx(pc)]
     }
+    /// Record that the load at `load_pc` violated against the store at
+    /// `store_pc`. When both already belong to different sets, both join
+    /// the smaller id (the Chrysos & Emer merge rule): moving the store to
+    /// the load's set instead would let two loads that conflict with one
+    /// store take it from each other's set on every violation, so training
+    /// would never converge.
     fn train(&mut self, load_pc: Addr, store_pc: Addr) {
         let (li, si) = (Self::idx(load_pc), Self::idx(store_pc));
         let id = match (self.ssit[li], self.ssit[si]) {
@@ -310,7 +316,8 @@ impl StoreSets {
                 id
             }
             (0, s) => s,
-            (l, _) => l,
+            (l, 0) => l,
+            (l, s) => l.min(s),
         };
         self.ssit[li] = id;
         self.ssit[si] = id;
@@ -355,6 +362,12 @@ struct Hart {
     /// Its renamed micro-ops not yet issued.
     iq_len: usize,
     unissued_stores: usize,
+    /// Scratch of [`OooCore::issue`]: its unissued stores (id, store set or
+    /// 0), oldest first, gathered from `sq` at the cycle's first load that
+    /// the ordering policy has to check, and kept up to date as stores
+    /// issue. A waiting load compares its id (and store set) with these few
+    /// stores instead of walking the store queue.
+    pending_stores: Vec<(u64, u32)>,
     lq: VecDeque<u64>,
     sq: VecDeque<u64>,
     /// Committed stores waiting to write the L1D: (write done, address).
@@ -427,6 +440,7 @@ impl Hart {
             ready_count: 0,
             iq_len: 0,
             unissued_stores: 0,
+            pending_stores: Vec::with_capacity(cfg.sq_size as usize),
             lq: VecDeque::with_capacity(cfg.lq_size as usize),
             sq: VecDeque::with_capacity(cfg.sq_size as usize),
             store_buf: VecDeque::with_capacity(cfg.store_buffer as usize),
@@ -522,11 +536,11 @@ pub struct OooCore {
     ready_bits: Vec<u64>,
     ready_count: usize,
     /// Entries whose operands become ready at a known future cycle.
-    wake_heap: BinaryHeap<Reverse<(Cycle, u64)>>,
+    wake_wheel: WakeWheel,
     /// Waiter overflow (producer, consumer) when an entry has > NWAIT consumers.
     wait_overflow: Vec<(u64, u64)>,
     /// Completion times of issued uops (for idle skipping).
-    completions: BinaryHeap<Reverse<Cycle>>,
+    completions: CompletionWheel,
     st_index: AddrIndex,
     ld_index: AddrIndex,
     sb_last: Cycle,
@@ -579,6 +593,13 @@ pub struct OooCore {
     mem_levels: u8,
     /// The L1D's path through the hierarchy, built at the first load.
     probe: Option<MissProbe>,
+    /// Functional-unit pools found exhausted in this cycle's select: their
+    /// other micro-ops skip the load-ordering checks and `try_issue` (see
+    /// `FuTable::pool_bit`). A field, not a local of [`OooCore::issue`], so
+    /// that it takes no register in the select loop.
+    full_pools: u64,
+    /// Scratch: the threads' ready lists before they are merged.
+    merge_scratch: Vec<u64>,
 }
 
 impl OooCore {
@@ -642,9 +663,9 @@ impl OooCore {
             ages: if smt { vec![0; cap * n] } else { Vec::new() },
             ready_bits: vec![0; (cap * n).div_ceil(64)],
             ready_count: 0,
-            wake_heap: BinaryHeap::with_capacity(cfg.iq_size as usize),
+            wake_wheel: WakeWheel::with_capacity(cfg.iq_size as usize),
             wait_overflow: Vec::new(),
-            completions: BinaryHeap::with_capacity(cfg.rob_size as usize),
+            completions: CompletionWheel::with_capacity(cfg.rob_size as usize),
             st_index: AddrIndex::new(idx_buckets),
             ld_index: AddrIndex::new(idx_buckets),
             sb_last: 0,
@@ -684,6 +705,8 @@ impl OooCore {
             fused_retired: 0,
             mem_levels: 1,
             probe: None,
+            full_pools: 0,
+            merge_scratch: Vec::new(),
             core_id,
             cfg,
             ports,
@@ -902,32 +925,95 @@ impl OooCore {
         let h = &hr!(self, t);
         // (One thread: the core's count is the thread's.)
         let ready = if S { h.ready_count } else { self.ready_count };
-        if ready == 0 {
+        let want = ready.min(max);
+        if want == 0 {
             return;
         }
         let cap = 1usize << self.cap_shift;
         let base = t << self.cap_shift;
         let head = (h.head_id & self.mask) as usize;
         let len = h.rob_len();
-        let mut found = 0;
-        let mut off = 0usize;
-        while off < len && found < ready && found < max {
-            let slot = base + ((head + off) & (cap - 1));
-            let word = self.ready_bits[slot >> 6] >> (slot & 63);
-            if word == 0 {
-                // Skip to the next word boundary.
-                off += 64 - (slot & 63);
-                continue;
-            }
-            let tz = word.trailing_zeros() as usize;
-            off += tz;
-            if off >= len {
-                break;
-            }
-            out.push(h.head_id + off as u64);
-            found += 1;
-            off += 1;
+        out.reserve(want);
+        let end = out.len() + want;
+        // The ring from the head to its end, then from its start.
+        let first = len.min(cap - head);
+        if self.ready_slots(base + head, first, h.head_id, out, end) && len > first {
+            self.ready_slots(base, len - first, h.head_id + first as u64, out, end);
         }
+    }
+
+    /// Append the ids of the ready slots among `from..from + n` (slot
+    /// `from` holds `id`, the next ones `id + 1`, ...) until `out` holds
+    /// `end` entries. Returns whether `out` can take more.
+    #[inline]
+    fn ready_slots(&self, from: usize, n: usize, id: u64, out: &mut Vec<u64>, end: usize) -> bool {
+        let stop = from + n;
+        let mut s = from;
+        while s < stop {
+            let span = (64 - (s & 63)).min(stop - s);
+            let mut w = self.ready_bits[s >> 6] >> (s & 63);
+            if span < 64 {
+                w &= (1u64 << span) - 1;
+            }
+            let at = id + (s - from) as u64;
+            while w != 0 {
+                out.push(at + w.trailing_zeros() as u64);
+                if out.len() == end {
+                    return false;
+                }
+                w &= w - 1;
+            }
+            s += span;
+        }
+        true
+    }
+
+    /// Every thread's ready entries (at most `max` each), oldest first over
+    /// the threads: each thread's list is already in age order and ages are
+    /// unique, so merging the lists gives exactly the sorted order.
+    fn ready_merged(&mut self, out: &mut Vec<u64>, max: usize) {
+        const S: bool = true;
+        let mut runs = std::mem::take(&mut self.merge_scratch);
+        runs.clear();
+        // (start, end) of each thread's run in `runs`.
+        let mut seg = [(0usize, 0usize); 8];
+        let mut k = 0;
+        for t in 0..self.nt::<S>() {
+            let start = runs.len();
+            self.ready_in_age_order::<S>(t, &mut runs, max);
+            if runs.len() > start {
+                seg[k] = (start, runs.len());
+                k += 1;
+            }
+        }
+        match k {
+            0 => {}
+            1 => out.extend_from_slice(&runs),
+            _ => {
+                let age = |id: u64| self.ages[self.slot::<S>(id)];
+                out.reserve(runs.len());
+                loop {
+                    // The run whose next entry is oldest.
+                    let mut best = usize::MAX;
+                    let mut best_age = u64::MAX;
+                    for (r, &(s, e)) in seg[..k].iter().enumerate() {
+                        if s < e {
+                            let a = age(runs[s]);
+                            if a < best_age {
+                                best_age = a;
+                                best = r;
+                            }
+                        }
+                    }
+                    if best == usize::MAX {
+                        break;
+                    }
+                    out.push(runs[seg[best].0]);
+                    seg[best].0 += 1;
+                }
+            }
+        }
+        self.merge_scratch = runs;
     }
 
     /// The store buffer cannot take another store of thread `t`.
@@ -1029,11 +1115,11 @@ impl OooCore {
                     let addr = m.addr.wrapping_add(space);
                     let done = match self.profile.as_mut() {
                         Some(p) => {
-                            let (done, depth) = self.ports.store_depth(mem, addr, pc, start);
+                            let (done, depth) = self.ports.store_depth(mem, addr, m.size as u32, pc, start);
                             p.entry(pc).or_default().miss(depth);
                             done
                         }
-                        None => self.ports.store(mem, addr, pc, start),
+                        None => self.ports.store(mem, addr, m.size as u32, pc, start),
                     };
                     hw!(self, t).store_buf.push_back((done, m));
                 }
@@ -1158,7 +1244,7 @@ impl OooCore {
             c.ready_at = c.ready_at.max(complete);
             if c.pending == 0 {
                 let r = c.ready_at;
-                me.wake_heap.push(Reverse((r, w)));
+                me.wake_wheel.push(r, w);
             }
         };
         for &w in &ws[..n] {
@@ -1178,15 +1264,13 @@ impl OooCore {
     }
 
     fn issue<const S: bool>(&mut self, now: Cycle, mem: &mut MemSystem, scratch: &mut Vec<u64>) -> usize {
-        while let Some(&Reverse((t, id))) = self.wake_heap.peek() {
-            if t > now {
-                break;
-            }
-            self.wake_heap.pop();
+        let mut wheel = std::mem::take(&mut self.wake_wheel);
+        wheel.drain(now, |id| {
             if self.in_rob::<S>(id) && !self.entry::<S>(id).issued {
                 self.set_ready::<S>(id);
             }
-        }
+        });
+        self.wake_wheel = wheel;
         if self.ready_count == 0 {
             return 0;
         }
@@ -1195,23 +1279,26 @@ impl OooCore {
         // size, over all threads.
         let max = self.cfg.iq_size as usize + width;
         scratch.clear();
-        for t in 0..self.nt::<S>() {
-            self.ready_in_age_order::<S>(t, scratch, max);
-        }
         if S {
-            scratch.sort_unstable_by_key(|&id| self.ages[self.slot::<S>(id)]);
+            self.ready_merged(scratch, max);
+        } else {
+            self.ready_in_age_order::<S>(0, scratch, max);
         }
         let mut issued = 0;
         // The oldest memory-order violation of each thread.
         let mut violation: [Option<(u64, Cycle)>; 8] = [None; 8];
+        // Threads whose `Hart::pending_stores` is current in this cycle
+        // (store-set training makes it stale).
+        let mut pending_valid = 0u8;
+        self.full_pools = 0;
         for &id in scratch.iter() {
             if issued >= width {
                 break;
             }
             let t = tid::<S>(id);
-            let (class, serialize, is_load) = {
+            let (class, serialize, is_load, has_addr, pc) = {
                 let e = self.entry::<S>(id);
-                (e.uop.class, e.uop.serialize, e.uop.is_load())
+                (e.uop.class, e.uop.serialize, e.uop.is_load(), e.uop.mem.is_some(), e.uop.pc)
             };
             if (serialize || class == OpClass::Atomic) && id != hr!(self, t).head_id {
                 continue;
@@ -1220,28 +1307,45 @@ impl OooCore {
             // thread has left the store buffer (a locked RMW / AMO is a full
             // barrier for stores on x86-TSO and in common RISC-V
             // implementations).
-            if class == OpClass::Atomic && hr!(self, t).store_buf.iter().any(|&(t, _)| t > now) {
+            if class == OpClass::Atomic && self.store_buffer_busy::<S>(t, now) {
                 continue;
             }
-            let mut fwd = NONE;
-            let mut sb_fwd = false;
-            if is_load && class != OpClass::Atomic {
-                match self.disambiguate::<S>(id) {
-                    Some(f) => fwd = f,
-                    None => continue,
-                }
-                // No older store in the window: committed stores still in the
-                // store buffer forward their data, or block a partially
-                // overlapping load until they have written the L1D.
-                if fwd == NONE && !hr!(self, t).store_buf.is_empty() {
-                    match self.store_buffer_lookup::<S>(id, now) {
-                        Some(true) => sb_fwd = true,
-                        Some(false) => continue,
-                        None => {}
+            let ordered_load = is_load && class != OpClass::Atomic;
+            if ordered_load {
+                // The ordering policy first (a load without an address has
+                // none): an older unissued store holds the load back.
+                if has_addr && hr!(self, t).unissued_stores > 0 && self.cfg.mem_dep != MemDepPolicy::Oracle {
+                    if pending_valid & (1 << t) == 0 {
+                        self.gather_pending_stores::<S>(t);
+                        pending_valid |= 1 << t;
+                    }
+                    let p = &hr!(self, t).pending_stores;
+                    let waits = match self.cfg.mem_dep {
+                        MemDepPolicy::Conservative => p.first().is_some_and(|&(s, _)| s < id),
+                        _ => {
+                            let lset = self.store_sets.set_of(pc);
+                            lset != 0 && p.iter().take_while(|&&(s, _)| s < id).any(|&(_, set)| set == lset)
+                        }
+                    };
+                    if waits {
+                        continue;
                     }
                 }
             }
-            let Some((lat, unit)) = self.fus.try_issue(class, now) else { continue };
+            if self.full_pools != 0 && self.full_pools & self.fus.pool_bit(class) != 0 {
+                continue;
+            }
+            let (mut fwd, mut sb_fwd) = (NONE, false);
+            if ordered_load {
+                match self.load_order::<S>(id, now) {
+                    Some(f) => (fwd, sb_fwd) = f,
+                    None => continue,
+                }
+            }
+            let Some((lat, unit)) = self.fus.try_issue(class, now) else {
+                self.full_pools |= self.fus.pool_bit(class);
+                continue;
+            };
             let uop = self.entry::<S>(id).uop;
             let space = if S { hr!(self, t).ctx.addr_space } else { 0 };
             let mut note_violation = |v: Option<u64>| {
@@ -1281,14 +1385,19 @@ impl OooCore {
                 OpClass::Atomic => {
                     // An AMO also writes memory: younger loads that bypassed
                     // it are memory-order violations.
-                    note_violation(self.check_violation::<S>(id));
+                    let v = self.check_violation::<S>(id);
+                    if v.is_some() {
+                        // The store sets were trained.
+                        pending_valid = 0;
+                    }
+                    note_violation(v);
                     let m = uop.mem.expect("address checked above");
                     let addr = m.addr.wrapping_add(space);
                     let (data, depth) = self.load_depth_x(mem, addr, uop.pc, now + lat as u64, true);
                     self.entry_mut::<S>(id).mem_depth = depth;
                     // The write hits the line just obtained and completes the
                     // read-modify-write in the cache, not via the store buffer.
-                    self.ports.store(mem, addr, uop.pc, data);
+                    self.ports.store(mem, addr, m.size as u32, uop.pc, data);
                     data + 1
                 }
                 OpClass::Prefetch => {
@@ -1307,7 +1416,12 @@ impl OooCore {
                 OpClass::Store => {
                     // Address now known: detect younger loads that already
                     // executed with stale data.
-                    note_violation(self.check_violation::<S>(id));
+                    let v = self.check_violation::<S>(id);
+                    if v.is_some() {
+                        // The store sets were trained.
+                        pending_valid = 0;
+                    }
+                    note_violation(v);
                     now + lat as u64
                 }
                 OpClass::Custom0 | OpClass::Custom1 | OpClass::Custom2 | OpClass::Custom3 => {
@@ -1337,10 +1451,15 @@ impl OooCore {
             let h = &mut hw!(self, t);
             if uop.is_store() {
                 h.unissued_stores -= 1;
+                if pending_valid & (1 << t) != 0 {
+                    if let Some(i) = h.pending_stores.iter().position(|&(s, _)| s == id) {
+                        h.pending_stores.remove(i);
+                    }
+                }
             }
             h.iq_len -= 1;
             self.clear_ready::<S>(id);
-            self.completions.push(Reverse(complete));
+            self.completions.push(complete);
             self.wake_consumers::<S>(id, complete);
             issued += 1;
         }
@@ -1354,6 +1473,50 @@ impl OooCore {
             }
         }
         issued
+    }
+
+    /// Gather thread `t`'s unissued stores into `Hart::pending_stores`.
+    #[inline(never)]
+    fn gather_pending_stores<const S: bool>(&mut self, t: usize) {
+        let sets = self.cfg.mem_dep == MemDepPolicy::StoreSets;
+        let mut out = std::mem::take(&mut hw!(self, t).pending_stores);
+        out.clear();
+        for &s in &hr!(self, t).sq {
+            let e = self.entry::<S>(s);
+            if !e.issued {
+                out.push((s, if sets { self.store_sets.set_of(e.uop.pc) } else { 0 }));
+            }
+        }
+        hw!(self, t).pending_stores = out;
+    }
+
+    /// Thread `t`'s store buffer still holds a store at `now` (out of line:
+    /// only atomics ask, and the select loop of [`OooCore::issue`] stays
+    /// small).
+    #[inline(never)]
+    fn store_buffer_busy<const S: bool>(&self, t: usize, now: Cycle) -> bool {
+        hr!(self, t).store_buf.iter().any(|&(w, _)| w > now)
+    }
+
+    /// The memory-ordering checks of the load `id` at `now`, after its
+    /// ordering policy (see [`OooCore::issue`]): `None` if it must wait,
+    /// else the store it forwards from (`NONE` for none) and whether a
+    /// committed store in the store buffer forwards instead.
+    #[inline]
+    fn load_order<const S: bool>(&self, id: u64, now: Cycle) -> Option<(u64, bool)> {
+        let fwd = self.disambiguate::<S>(id)?;
+        // No older store in the window: committed stores still in the
+        // store buffer forward their data, or block a partially
+        // overlapping load until they have written the L1D.
+        let mut sb_fwd = false;
+        if fwd == NONE && !hr!(self, tid::<S>(id)).store_buf.is_empty() {
+            match self.store_buffer_lookup::<S>(id, now) {
+                Some(true) => sb_fwd = true,
+                Some(false) => return None,
+                None => {}
+            }
+        }
+        Some((fwd, sb_fwd))
     }
 
     /// A load from the L1D, and the number of cache levels it missed.
@@ -1390,35 +1553,14 @@ impl OooCore {
         (t, probe.depth_since(mem, before))
     }
 
-    /// Decide whether a load may issue. `Some(store)` forwards from that
-    /// store, `Some(NONE)` reads the cache, `None` must wait. Only the
-    /// load's own thread's stores are considered.
+    /// Decide whether a load may issue, once its ordering policy lets it
+    /// (see [`OooCore::issue`]). `Some(store)` forwards from that store,
+    /// `Some(NONE)` reads the cache, `None` must wait. Only the load's own
+    /// thread's stores are considered.
     fn disambiguate<const S: bool>(&self, load_id: u64) -> Option<u64> {
         let le = self.entry::<S>(load_id);
         // Without an address (trace input) nothing orders the load.
         let Some(lm) = le.uop.mem else { return Some(NONE) };
-        let h = &hr!(self, tid::<S>(load_id));
-        if h.unissued_stores > 0 {
-            match self.cfg.mem_dep {
-                MemDepPolicy::Conservative => {
-                    if h.sq.iter().take_while(|&&s| s < load_id).any(|&s| !self.entry::<S>(s).issued) {
-                        return None;
-                    }
-                }
-                MemDepPolicy::StoreSets => {
-                    let lset = self.store_sets.set_of(le.uop.pc);
-                    if lset != 0
-                        && h.sq.iter().take_while(|&&s| s < load_id).any(|&s| {
-                            let e = self.entry::<S>(s);
-                            !e.issued && self.store_sets.set_of(e.uop.pc) == lset
-                        })
-                    {
-                        return None;
-                    }
-                }
-                MemDepPolicy::Oracle => {}
-            }
-        }
         // Youngest older store whose bytes overlap the load.
         let mut youngest = NONE;
         self.st_index.for_each(lm, |sid| {
@@ -1636,8 +1778,7 @@ impl OooCore {
             a.topdown.retiring = a.topdown.retiring.saturating_sub(slots);
             a.topdown.bad_speculation += slots;
         }
-        let heap = std::mem::take(&mut self.wake_heap);
-        self.wake_heap = heap.into_iter().filter(|r| !same::<S>(r.0 .1, from_id) || r.0 .1 < from_id).collect();
+        self.wake_wheel.retain(|id| !same::<S>(id, from_id) || id < from_id);
         self.wait_overflow.retain(|&(p, c)| !same::<S>(p, from_id) || (p < from_id && c < from_id));
         h.lq.retain(|&id| id < from_id);
         h.sq.retain(|&id| id < from_id);
@@ -1899,7 +2040,7 @@ impl OooCore {
                 self.stats.wrong_path.renamed += 1;
             }
             if is_nop {
-                self.completions.push(Reverse(now + 1));
+                self.completions.push(now + 1);
             } else {
                 hw!(self, t).iq_len += 1;
                 if pending == 0 {
@@ -1910,7 +2051,7 @@ impl OooCore {
                         // this cycle either way).
                         self.set_ready::<S>(id);
                     } else {
-                        self.wake_heap.push(Reverse((ready_at, id)));
+                        self.wake_wheel.push(ready_at, id);
                     }
                 }
             }
@@ -1937,7 +2078,10 @@ impl OooCore {
                 }
             }
             if fuse_next {
+                // The fused branch shares the slot of the instruction just
+                // renamed but takes its own ROB and issue-queue entry.
                 fuse_next = false;
+                self.act.fused += 1;
             } else {
                 *used += 1;
                 h.renamed += 1;
@@ -2352,9 +2496,7 @@ impl OooCore {
         // Completions at or before `now` can never be a future event: drop
         // them so the heap holds only in-flight micro-ops (otherwise it grows
         // by one entry per micro-op while the core never idles).
-        while self.completions.peek().is_some_and(|&Reverse(c)| c <= now) {
-            self.completions.pop();
-        }
+        self.completions.drop_until(now);
         let mut all_done = true;
         for t in 0..self.nt::<S>() {
             let h = &mut hw!(self, t);
@@ -2377,74 +2519,103 @@ impl OooCore {
     /// Top-down slot accounting for `k` identical cycles (`idle`: skipped
     /// cycles, which rename nothing).
     fn account<const S: bool>(&mut self, now: Cycle, idle: bool, k: u64) {
+        if S {
+            self.account_smt(now, idle, k);
+            return;
+        }
+        let h = &self.hart0;
         let w = self.cfg.rename_width as u64;
-        let renamed = if idle { 0 } else { self.total::<S, _>(|h| h.renamed) as u64 };
+        let renamed = if idle { 0 } else { h.renamed as u64 };
         let td = &mut self.stats.topdown;
         td.slots += w * k;
         td.retiring += renamed * k;
         // Slots lost per cycle.
         let lost = w - renamed;
-        if !S {
-            if lost > 0 {
-                self.classify::<S>(0, now, lost * k, renamed == 0, k);
-            }
-        } else {
-            for h in harts_mut!(self) {
-                let r = if idle { 0 } else { h.renamed as u64 };
-                h.acc.renamed += r * k;
-                h.acc.topdown.slots += r * k;
-                h.acc.topdown.retiring += r * k;
-            }
-            // The lost slots are shared equally by the running threads
-            // (remainder to the lowest-numbered), each share classified by
-            // what holds that thread back.
-            let live = harts!(self).filter(|h| !h.done).count() as u64;
-            if lost > 0 && live > 0 {
-                let (base, rem) = (lost / live, lost % live);
-                let mut i = 0;
-                // Categories some thread lost slots to (the core's stall
-                // counters are cycles: once per cycle per cause).
-                let mut cats = 0u8;
-                for t in 0..self.nt::<S>() {
-                    if hr!(self, t).done {
-                        continue;
-                    }
-                    let share = base + (i < rem) as u64;
-                    i += 1;
-                    if share > 0 {
-                        let starved = idle || hr!(self, t).renamed == 0;
-                        hw!(self, t).acc.topdown.slots += share * k;
-                        cats |= 1 << self.classify::<S>(t, now, share * k, starved, k);
-                    }
-                }
-                let st = &mut self.stats.stalls;
-                if cats & 1 != 0 {
-                    st.mispredict_recovery += k;
-                }
-                if cats & 8 != 0 {
-                    st.fetch_empty += k;
-                }
-            }
+        if lost > 0 {
+            self.classify::<S>(0, now, lost * k, renamed == 0, k);
         }
-        let rob_len = self.total::<S, _>(|h| h.rob_len()) as u64;
-        let iq_len = self.total::<S, _>(|h| h.iq_len) as u64;
-        self.rob_occ_acc += rob_len * k;
-        self.iq_occ_acc += iq_len * k;
-        if S {
-            for h in harts_mut!(self) {
-                h.acc.rob_occ += h.rob_len() as u64 * k;
-                h.acc.iq_occ += h.iq_len as u64 * k;
-            }
-        }
+        let h = &self.hart0;
+        self.rob_occ_acc += h.rob_len() as u64 * k;
+        self.iq_occ_acc += h.iq_len as u64 * k;
         // Cycles accounted so far (the fetch buffer's occupancy is booked
         // per entry, see `Hart::fq_booked`).
         self.accounted = if idle { now + 1 + k } else { now + 1 };
-        let lq = self.total::<S, _>(|h| h.lq.len()) as u64;
-        let sq = self.total::<S, _>(|h| h.sq.len()) as u64;
-        let sb = self.total::<S, _>(|h| h.store_buf.len()) as u64;
-        let int = self.total::<S, _>(|h| h.int_inflight as usize) as u64;
-        let fp = self.total::<S, _>(|h| h.fp_inflight as usize) as u64;
-        let vec = self.total::<S, _>(|h| h.vec_inflight as usize) as u64;
+        let h = &self.hart0;
+        let a = &mut self.act;
+        CoreActivity::bump(&mut a.rename_hist, renamed as usize, k);
+        a.lq_occ += h.lq.len() as u64 * k;
+        a.sq_occ += h.sq.len() as u64 * k;
+        a.store_buffer_occ += h.store_buf.len() as u64 * k;
+        a.int_regs_occ += h.int_inflight as u64 * k;
+        a.fp_regs_occ += h.fp_inflight as u64 * k;
+        a.vec_regs_occ += h.vec_inflight as u64 * k;
+    }
+
+    /// [`OooCore::account`] for simultaneous threads. Every per-thread sum
+    /// is taken in one pass over the threads (classifying slots changes none
+    /// of the summed occupancies). A thread's top-down slots are its own
+    /// renamed micro-ops plus its share of the lost ones.
+    fn account_smt(&mut self, now: Cycle, idle: bool, k: u64) {
+        const S: bool = true;
+        let w = self.cfg.rename_width as u64;
+        let (mut renamed, mut live) = (0u64, 0u64);
+        let (mut rob, mut iq, mut lq, mut sq, mut sb) = (0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut int, mut fp, mut vec) = (0u64, 0u64, 0u64);
+        for h in harts_mut!(self) {
+            let r = if idle { 0 } else { h.renamed as u64 };
+            renamed += r;
+            h.acc.renamed += r * k;
+            h.acc.topdown.slots += r * k;
+            h.acc.topdown.retiring += r * k;
+            live += !h.done as u64;
+            let (hr, hi) = (h.rob_len() as u64, h.iq_len as u64);
+            rob += hr;
+            iq += hi;
+            h.acc.rob_occ += hr * k;
+            h.acc.iq_occ += hi * k;
+            lq += h.lq.len() as u64;
+            sq += h.sq.len() as u64;
+            sb += h.store_buf.len() as u64;
+            int += h.int_inflight as u64;
+            fp += h.fp_inflight as u64;
+            vec += h.vec_inflight as u64;
+        }
+        let td = &mut self.stats.topdown;
+        td.slots += w * k;
+        td.retiring += renamed * k;
+        let lost = w - renamed;
+        // The lost slots are shared equally by the running threads
+        // (remainder to the lowest-numbered), each share classified by what
+        // holds that thread back.
+        if lost > 0 && live > 0 {
+            let (base, rem) = (lost / live, lost % live);
+            let mut i = 0;
+            // Categories some thread lost slots to (the core's stall
+            // counters are cycles: once per cycle per cause).
+            let mut cats = 0u8;
+            for t in 0..self.nt::<S>() {
+                if hr!(self, t).done {
+                    continue;
+                }
+                let share = base + (i < rem) as u64;
+                i += 1;
+                if share > 0 {
+                    let starved = idle || hr!(self, t).renamed == 0;
+                    hw!(self, t).acc.topdown.slots += share * k;
+                    cats |= 1 << self.classify::<S>(t, now, share * k, starved, k);
+                }
+            }
+            let st = &mut self.stats.stalls;
+            if cats & 1 != 0 {
+                st.mispredict_recovery += k;
+            }
+            if cats & 8 != 0 {
+                st.fetch_empty += k;
+            }
+        }
+        self.rob_occ_acc += rob * k;
+        self.iq_occ_acc += iq * k;
+        self.accounted = if idle { now + 1 + k } else { now + 1 };
         let a = &mut self.act;
         CoreActivity::bump(&mut a.rename_hist, renamed as usize, k);
         a.lq_occ += lq * k;
@@ -2574,15 +2745,11 @@ impl OooCore {
                 }
             }
         }
-        while let Some(&Reverse(c)) = self.completions.peek() {
-            if c <= now {
-                self.completions.pop();
-            } else {
-                t = t.min(c);
-                break;
-            }
+        self.completions.drop_until(now);
+        if let Some(c) = self.completions.first() {
+            t = t.min(c);
         }
-        if let Some(&Reverse((c, _))) = self.wake_heap.peek() {
+        if let Some(c) = self.wake_wheel.first() {
             t = t.min(c.max(now + 1));
         }
         if self.ready_count > 0 {

@@ -2,7 +2,7 @@
 # Build the bundled open-source benchmarks as static Linux executables for
 # RISC-V (RV64GC) and x86-64. Results go to ../bin/{riscv,x86}/.
 #
-#   ./build.sh                     uses `zig cc` (pip install ziglang)
+#   ./build.sh                     uses `zig cc`; zig 0.17.1, see ../requirements-build.txt
 #   CC="python -m ziglang cc" ./build.sh
 #   ./build.sh benchmarksgame machsuite      only the suites named
 #
@@ -15,7 +15,8 @@
 # shellcheck disable=SC2086
 set -eu
 cd "$(dirname "$0")"
-CC="${CC:-zig cc}"
+# shellcheck source=../toolchain.sh
+. ../toolchain.sh
 OUT=../bin
 COREMARK_ITERATIONS="${COREMARK_ITERATIONS:-10}"
 SUITES="${*:-coremark dhrystone embench benchmarksgame machsuite}"

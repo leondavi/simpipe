@@ -526,3 +526,34 @@ fn vector_state_is_per_thread() {
         }
     }
 }
+
+/// A deep L2 prefetcher in front of one MSHR per L3 slice: bookings ran
+/// away ahead of time (each far booking delayed the requests simulated after
+/// it, which booked further still) until the run reported a deadlock. The
+/// run must finish close to the same machine with two MSHRs per slice, with
+/// no MSHR cap exceeded.
+#[test]
+fn deep_prefetches_into_single_mshr_slices_do_not_run_away() {
+    let prog = bin("riscv", "mt-psum");
+    let run = |l3_mshrs: &str| {
+        let mut c = mt("ooo-medium", 4);
+        for (k, v) in [
+            ("mem.l2.mshrs", "8"),
+            ("mem.l2.prefetcher", r#"{"kind":"best_offset","degree":8}"#),
+            ("mem.l3.mshrs", l3_mshrs),
+            ("mem.noc.topology", "mesh"),
+        ] {
+            c.set(k, v).unwrap();
+        }
+        c.sim.max_insts = 3_000_000;
+        let argv: Vec<String> = ["prog", "4", "400000"].iter().map(|s| s.to_string()).collect();
+        let st = Simulation::new(c, &prog, &argv).unwrap().run().unwrap_or_else(|e| panic!("{l3_mshrs} L3 MSHRs: {e}"));
+        assert_eq!(st.stop_reason, "max_insts reached", "{l3_mshrs} L3 MSHRs");
+        for cs in &st.caches {
+            assert_eq!(cs.stats.mshr_overruns, 0, "{}", cs.name);
+        }
+        st.cycles
+    };
+    let (one, two) = (run("3"), run("8"));
+    assert!(one < 2 * two, "one MSHR per slice: {one} cycles, two: {two}");
+}

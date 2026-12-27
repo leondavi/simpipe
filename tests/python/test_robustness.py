@@ -148,13 +148,13 @@ def test_locked_simulation_never_holds_the_gil():
     runner.start()
     time.sleep(0.2)
     before = len(ticks)
-    cycle = s.cycle  # waits for the run to finish: with the GIL released
+    cycle = s.cycle  # waits for the lock (one step of the run at most): with the GIL released
     during = len(ticks) - before
     runner.join()
     stop.set()
     t.join()
-    assert s.done and cycle == s.cycle
-    assert during > 5, f"the ticker ran {during} times while sim.cycle waited"
+    assert s.done and 0 < cycle <= s.cycle
+    assert during > 5 or cycle < s.cycle, f"the ticker ran {during} times while sim.cycle waited"
 
 
 def test_ctrl_c_interrupts_run_and_the_results_stay_the_same():

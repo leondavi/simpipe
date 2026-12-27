@@ -65,17 +65,24 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgtk-3-dev
       # An open-source clang with the SPIR-V backend, so the OpenCL and
-      # x86-64 object tests run instead of being skipped.
+      # x86-64 object tests run. SIMPIPE_REQUIRE_CLANG=1 makes them fail,
+      # instead of being skipped, if the compiler is missing or broken.
       - uses: actions/setup-python@v7
-        if: runner.os == 'Linux'
         with:
           python-version: "3.13"
       - name: Install clang for the OpenCL tests
-        if: runner.os == 'Linux'
+        shell: bash
         run: |
           python -m pip install ziglang
+          python -m ziglang version
           echo "SIMPIPE_CLANG=python -m ziglang clang" >> "$GITHUB_ENV"
+          echo "SIMPIPE_REQUIRE_CLANG=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --release
+      # A second run of the fast suites, already built: a test that passes
+      # only sometimes shows up here.
+      - name: Repeat the fast suites
+        if: runner.os == 'Linux'
+        run: cargo test --release -p simpipe-core --test determinism --test presets_outputs --test stats_meta --test elf_programs
 
   msrv:
     name: minimum Rust versions
@@ -199,10 +206,19 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install maturin pytest numpy
+      # ziglang: the OpenCL tests run (and fail without a compiler).
+      - run: python -m pip install maturin pytest numpy ziglang
+      # pandas for the DataFrame tests, in one job.
+      - name: Install pandas
+        if: matrix.python == '3.9'
+        run: python -m pip install pandas
       - run: maturin build -o dist
       - run: python -m pip install dist/*.whl
-      - run: python -m pytest -q
+      - name: pytest
+        env:
+          SIMPIPE_CLANG: python -m ziglang clang
+          SIMPIPE_REQUIRE_CLANG: "1"
+        run: python -m pytest -q -rs
       # The base wheel has no NumPy dependency: import simpipe, run programs,
       # build architectures and define (not run) Python components without
       # it, in a fresh environment that holds only the wheel and pytest.
@@ -285,6 +301,8 @@ jobs:
           fi
       - run: python docs/tools/check_links.py
       - run: python docs/tools/check_contrast.py
+      - name: Python figures are current
+        run: python docs/tools/python_figures.py --check
 
   # Every copy of the release version agrees (Cargo.toml, pyproject.toml,
   # the command line's engine pin, Cargo.lock, CITATION.cff and the citation
@@ -349,7 +367,18 @@ jobs:
           python -m pip install ziglang
           echo "SIMPIPE_CLANG=python -m ziglang clang" >> "$GITHUB_ENV"
       - name: Run the tests with coverage
-        run: cargo llvm-cov --release -p simpipe-core -p simpipe-cli --lcov --output-path lcov.info
+        run: cargo llvm-cov --release -p simpipe-core -p simpipe-cli --no-report
+      # Tests that interrupt or kill a simpipe process on purpose (Ctrl-C,
+      # cancel, a child that outlives its run) can leave a profile the
+      # process never finished writing; drop those before merging the rest.
+      - name: Drop unfinished profiles
+        run: |
+          profdata="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+          for f in target/llvm-cov-target/*.profraw; do
+            "$profdata" show "$f" >/dev/null 2>&1 || { echo "dropping unfinished profile $f"; rm -f "$f"; }
+          done
+      - name: Coverage report
+        run: cargo llvm-cov report --release --lcov --output-path lcov.info
       - name: Summary
         run: |
           cargo llvm-cov report --release --summary-only | tee coverage.txt

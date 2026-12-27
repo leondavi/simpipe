@@ -228,7 +228,11 @@ pub fn pc_profile_card(ui: &mut egui::Ui, s: &LaunchStats) {
     let (visible, instr_chars) = profile_columns(ui.available_width(), &widths, char_w, instr_full, gap);
     // No scroll area of its own: nested in the dashboard's, it showed only
     // its first row. The card grows with its rows and the page scrolls.
-    egui::Grid::new("pc_profile_grid").spacing([gap, 3.0]).min_col_width(0.0).striped(true).show(ui, |ui| {
+    // A grid sizes its columns from the last frame: a new layout (another
+    // width, columns dropped) is a new grid, sized in a discarded pass,
+    // rather than one frame laid out with the old widths.
+    let grid_id = ("pc_profile_grid", instr_chars, visible);
+    egui::Grid::new(grid_id).spacing([gap, 3.0]).min_col_width(0.0).striped(true).show(ui, |ui| {
         for (k, title) in PROFILE_TITLES.iter().enumerate().filter(|(k, _)| visible[*k]) {
             if k > SLOTS {
                 // Numbers and their titles align right, in fixed slots.
@@ -248,7 +252,9 @@ pub fn pc_profile_card(ui: &mut egui::Ui, s: &LaunchStats) {
                         let text = clip_chars(&c[k], instr_chars);
                         let r = ui.label(RichText::new(text).monospace().color(theme::TEXT));
                         // Every column of the row, hidden ones included.
-                        r.on_hover_text(profile_tooltip(c));
+                        r.on_hover_ui(|ui| {
+                            ui.label(profile_tooltip(c));
+                        });
                     }
                     SLOTS => share_bar(ui, slots(p) as f64 / total),
                     _ => right_cell(ui, widths[k], |ui| ui.label(RichText::new(&c[k]).monospace())),

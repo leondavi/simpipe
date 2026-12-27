@@ -78,7 +78,7 @@ pub(crate) fn examples(rel: &str) -> PathBuf {
 }
 
 fn errors(app: &App) -> Vec<String> {
-    app.log.iter().filter(|(_, _, l)| *l == Level::Error).map(|(_, m, _)| m.clone()).collect()
+    app.events.iter().filter(|e| e.level == Level::Error).map(|e| e.text.clone()).collect()
 }
 
 fn last_error(app: &App) -> String {
@@ -517,7 +517,7 @@ fn programs_of_every_kind_open() {
     for (rel, name) in [
         (examples("gpu/saxpy.simt"), "saxpy.simt"),
         (examples("gpu/opencl/vector_add.spv"), "vector_add.spv"),
-        (examples("gpu/plans/overlap.toml"), "overlap.toml (vadd)"),
+        (examples("gpu/plans/overlap.toml"), "overlap.toml"),
     ] {
         a.mode = Mode::Cpu;
         a.open_path(&rel);
@@ -732,7 +732,7 @@ fn import_echo(a: &mut App, ctx: &egui::Context, file: &Path, data: &Path) -> St
     until(a, ctx, |a| a.snap.as_ref().is_some_and(|s| s.done) || a.last_error.is_some());
     assert!(a.last_error.is_none(), "{:?}", a.last_error);
     frame(a, ctx, vec![]);
-    a.console.text.clone()
+    a.console.text()
 }
 
 fn echo_inputs(tag: &str) -> (PathBuf, PathBuf) {
@@ -816,7 +816,7 @@ fn imports_pass_their_inputs_and_save_everything() {
     b.launch_entry(&e, true);
     until(&mut b, &ctx_b, |b| b.snap.as_ref().is_some_and(|s| s.done) || b.last_error.is_some());
     frame(&mut b, &ctx_b, vec![]);
-    assert_eq!(b.console.text, out, "the same output");
+    assert_eq!(b.console.text(), out, "the same output");
     let stats2 = without_host(serde_json::from_str(&b.snap.as_ref().unwrap().stats.to_json()).unwrap());
     assert_eq!(stats1, stats2, "the same statistics");
     // The original file is never needed again: the copy runs.
@@ -1666,7 +1666,7 @@ mod r4 {
             ("R", Box::new(|a, ctx| drop(frame(a, ctx, key(Key::R, Modifiers::NONE))))),
         ];
         for (name, way) in &gpu {
-            b.log.clear();
+            b.events.clear();
             way(&mut b, &ctx);
             assert!(b.gpu_busy, "{name} did not start a launch");
             if b.gpu_running {
@@ -1774,4 +1774,407 @@ fn no_view_overflows_its_width() {
         }
     }
     assert!(found.is_empty(), "{} overflows:\n{}", found.len(), found.join("\n"));
+}
+
+/// One frame at `size` points; returns the shapes it painted.
+fn frame_shapes(app: &mut App, ctx: &egui::Context, size: Vec2) -> Vec<egui::epaint::ClippedShape> {
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+    let mut f = eframe::Frame::_new_kittest();
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut f));
+    out.textures_delta.clear();
+    out.shapes
+}
+
+/// No two texts of a view are painted over each other (a painter-drawn
+/// label under a right-aligned value, for example): every CPU tab of an
+/// 8-core pthreads run (the Cores tab with a core selected) and every GPU
+/// tab, at 1100x700, 1280x800 and 1600x900.
+#[test]
+fn no_texts_overlap_in_a_row() {
+    let (mut a, ctx) = app();
+    a.set_preset("ooo-medium");
+    a.cfg_value["cores"] = 8.into();
+    a.cfg_value["sim"]["multithreaded"] = true.into();
+    let prog = simpipe_core::sim::Program::from_file(&examples("bin/riscv/mt-stencil").to_string_lossy()).unwrap();
+    let args = ["mt-stencil", "8", "16384", "200"].map(String::from).to_vec();
+    a.load_source_pub(crate::worker::Source::Program { prog, name: "mt-stencil".into(), args, io: Default::default() });
+    a.set_speed(0);
+    a.toggle_run();
+    until(&mut a, &ctx, |a| {
+        a.snap.as_ref().and_then(|s| s.cores.process.as_ref()).is_some_and(|p| p.threads.len() >= 8)
+    });
+    a.toggle_run();
+    until(&mut a, &ctx, |a| a.snap.as_ref().is_some_and(|s| !s.running));
+    a.toasts.clear();
+    let mut found = Vec::new();
+    let mut check = |a: &mut App, view: String| {
+        for (w, h) in [(1100.0, 700.0), (1280.0, 800.0), (1600.0, 900.0)] {
+            let mut shapes = Vec::new();
+            for _ in 0..4 {
+                shapes = frame_shapes(a, &ctx, vec2(w, h));
+            }
+            for o in crate::widgets::text_overlaps(&shapes) {
+                found.push(format!("{w}x{h}: {view}: {:?} and {:?} at {:?}", o.a, o.b, o.rect));
+            }
+        }
+    };
+    for t in Tab::CPU {
+        a.mode = Mode::Cpu;
+        a.tab = t;
+        check(&mut a, t.label().to_string());
+    }
+    a.cores.selected = Some(5);
+    a.tab = Tab::Cores;
+    check(&mut a, "Cores, core 5".into());
+    a.mode = Mode::Gpu;
+    a.launch_gpu();
+    until(&mut a, &ctx, |a| a.gpu_result.is_some() && !a.gpu_busy);
+    a.toasts.clear();
+    for t in Tab::GPU {
+        a.tab = t;
+        check(&mut a, format!("GPU {}", t.label()));
+    }
+    assert!(found.is_empty(), "{} text overlaps:\n{}", found.len(), found.join("\n"));
+}
+
+/// A program that never ends.
+fn endless() -> crate::worker::Source {
+    crate::worker::Source::Program {
+        prog: simpipe_core::sim::Program::RiscvAsm(".text\n_start:\n1:\n  addi t0, t0, 1\n  j 1b\n".into()),
+        name: "endless.s".into(),
+        args: vec![],
+        io: Default::default(),
+    }
+}
+
+/// Compare runs of a program that never ends (no instruction limit) stop
+/// with Stop, when another program loads, and when the app shuts down.
+#[test]
+fn compare_runs_of_an_endless_program_stop() {
+    let (mut a, ctx) = app();
+    a.load_source_pub(endless());
+    until(&mut a, &ctx, |a| a.snap.is_some());
+    a.compare.max_insts = 0;
+    a.tab = Tab::Compare;
+    a.compare_start();
+    for _ in 0..20 {
+        frame(&mut a, &ctx, vec![]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(a.compare.busy(), "{:?}", errors(&a));
+    a.compare_stop(None);
+    assert!(!a.compare.busy() && a.compare.runner.is_none());
+    assert_eq!(a.compare.stopped, [0, 1]);
+    assert!(a.events.iter().any(|e| e.text == "comparison stopped: A and B did not finish"));
+    frame(&mut a, &ctx, vec![]);
+    // A new comparison starts over; loading another program stops it.
+    a.compare_start();
+    assert!(a.compare.busy() && a.compare.stopped.is_empty());
+    a.load_demo(0);
+    assert!(!a.compare.busy());
+    assert!(a.events.iter().any(|e| e.text.contains("comparison stopped (another program was loaded)")));
+    // The app closing stops it too.
+    a.load_source_pub(endless());
+    a.compare_start();
+    assert!(a.compare.busy());
+    a.shutdown();
+    assert!(!a.compare.busy() && a.compare.runner.is_none());
+}
+
+// ============================================================ console and events
+
+/// One frame at `size`: (ui ms, tessellation ms, vertices).
+fn timed(a: &mut App, ctx: &egui::Context, size: Vec2) -> (f64, f64, usize) {
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+    let mut f = eframe::Frame::_new_kittest();
+    let t0 = Instant::now();
+    let mut out = ctx.run_ui(input, |ui| eframe::App::ui(a, ui, &mut f));
+    let t1 = Instant::now();
+    let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+    let t2 = Instant::now();
+    out.textures_delta.clear();
+    let verts = prims
+        .iter()
+        .map(|p| match &p.primitive {
+            egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+            _ => 0,
+        })
+        .sum();
+    ((t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3, verts)
+}
+
+/// Median ui and tessellation times and the largest vertex count of `n` frames.
+fn steady(a: &mut App, ctx: &egui::Context, size: Vec2, n: usize) -> (f64, f64, usize) {
+    let (mut ui, mut tess, mut verts) = (Vec::new(), Vec::new(), 0);
+    for _ in 0..n {
+        let (u, t, v) = timed(a, ctx, size);
+        ui.push(u);
+        tess.push(t);
+        verts = verts.max(v);
+    }
+    (median(&mut ui), median(&mut tess), verts)
+}
+
+/// Feed `lines` lines of program output to the Console in snapshots of
+/// `per` lines, with a frame after each (a chatty program in a live run).
+fn flood(a: &mut App, ctx: &egui::Context, size: Vec2, lines: u64, per: u64) -> Vec<f64> {
+    let mut times = Vec::new();
+    let mut n = 0u64;
+    let mut first = true;
+    while n < lines {
+        let mut s = String::with_capacity(per as usize * 48);
+        for _ in 0..per.min(lines - n) {
+            use std::fmt::Write;
+            let _ = writeln!(s, "[step {n:07}]  residual 0x{:08x}  converging", (n * 2_654_435_761) & 0xffff_ffff);
+            n += 1;
+        }
+        let mut snap = crate::worker::test_snapshot(&s, first, 0);
+        first = false;
+        a.console.take(&mut snap);
+        times.push(timed(a, ctx, size).0);
+    }
+    times
+}
+
+fn median(v: &mut [f64]) -> f64 {
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// A million lines of output, and a line of a million characters: the
+/// Console keeps a bounded ring, cuts long lines into rows, and frames
+/// stay fast because only the rows and columns on screen are laid out.
+#[test]
+fn console_flood_stays_bounded_with_fast_frames() {
+    let (mut a, ctx) = app();
+    a.tab = Tab::Console;
+    let size = vec2(1600.0, 900.0);
+    for _ in 0..3 {
+        timed(&mut a, &ctx, size);
+    }
+    // A program that never writes a newline: 1M characters in writes of 60.
+    let chunk = "x".repeat(60);
+    let mut first = true;
+    for _ in 0..(1_000_000 / 6000) {
+        let mut snap = crate::worker::test_snapshot(&chunk.repeat(100), first, 0);
+        first = false;
+        a.console.take(&mut snap);
+        timed(&mut a, &ctx, size);
+    }
+    let b = &a.console.buf;
+    assert!(b.len() >= 1_000_000 / crate::console::MAX_LINE, "the long line is cut into rows");
+    assert!((0..b.len()).all(|i| b.row(i).text.len() <= crate::console::MAX_LINE));
+    assert_eq!(b.last_no(), 1, "one line");
+    assert_eq!(a.console.text().len(), 996_000, "copy and save keep the whole line");
+    let (lu, lt, lv) = steady(&mut a, &ctx, size, 30);
+    // Then a million short lines.
+    let t0 = Instant::now();
+    let mut feed = flood(&mut a, &ctx, size, 1_000_000, 10_000);
+    let total = t0.elapsed().as_secs_f64();
+    let b = &a.console.buf;
+    assert_eq!(b.len(), crate::console::MAX_LINES);
+    assert_eq!(b.last_no(), 1_000_000);
+    assert!(b.store_bytes() <= 2 * crate::console::MAX_BYTES, "{} bytes", b.store_bytes());
+    assert!(a.console.follow, "following the newest output");
+    let (su, st, sv) = steady(&mut a, &ctx, size, 40);
+    // Search the whole ring, and frames with matches highlighted and wrapped rows.
+    a.console.query = "0x0000".into();
+    timed(&mut a, &ctx, size);
+    let hits = a.console.search.count();
+    assert!(hits > 0 && hits <= crate::console::MAX_HITS);
+    a.console.prefs.wrap = true;
+    let (wu, wt, wv) = steady(&mut a, &ctx, size, 20);
+    let f = median(&mut feed);
+    eprintln!(
+        "console flood: one 1M-character line: ui {lu:.2} ms, tess {lt:.2} ms, {lv} vertices; 1M lines in \
+         {total:.2} s, median frame while flooding {f:.2} ms; steady ui {su:.2} ms, tess {st:.2} ms, {sv} \
+         vertices; wrapped with search ui {wu:.2} ms, tess {wt:.2} ms, {wv} vertices"
+    );
+    // Generous budgets (shared CI machines); debug builds are much slower.
+    let budget = if cfg!(debug_assertions) { 400.0 } else { 40.0 };
+    assert!(lu < budget && su < budget && wu < budget, "ui {lu:.2} / {su:.2} / {wu:.2} ms");
+    assert!(lv < 200_000 && sv < 200_000 && wv < 200_000, "vertices {lv} / {sv} / {wv}");
+}
+
+/// A full event log costs only the rows on screen.
+#[test]
+fn events_tab_frames_stay_fast_with_a_full_log() {
+    let (mut a, ctx) = app();
+    let size = vec2(1600.0, 900.0);
+    a.tab = Tab::Events;
+    for _ in 0..3 {
+        timed(&mut a, &ctx, size);
+    }
+    let (eu, _, _) = steady(&mut a, &ctx, size, 30);
+    for i in 0..crate::events::MAX_EVENTS + 500 {
+        let level = [Level::Info, Level::Info, Level::Warn, Level::Error][i % 4];
+        let src = crate::events::EventSource::ALL[i % 5];
+        let text = if i % 50 == 0 {
+            format!("event {i}: a failure with details\nline one of the details\nline two")
+        } else {
+            format!("event {i}: loaded program number {i} from a folder with a fairly long name")
+        };
+        a.events.push(level, src, text, i as f64 * 0.01, Some(i as u64 * 1000));
+    }
+    assert_eq!(a.events.len(), crate::events::MAX_EVENTS);
+    let (fu, ft, fv) = steady(&mut a, &ctx, size, 40);
+    a.events.query = "details".into();
+    let (qu, _, _) = steady(&mut a, &ctx, size, 20);
+    eprintln!(
+        "events tab: empty log ui {eu:.2} ms; full log ({}) ui {fu:.2} ms, tess {ft:.2} ms, {fv} vertices; \
+         searching ui {qu:.2} ms",
+        crate::events::MAX_EVENTS
+    );
+    let budget = if cfg!(debug_assertions) { 60.0 } else { 1.5 + eu };
+    assert!(fu < budget && qu < budget, "full log {fu:.2} ms, search {qu:.2} ms (empty {eu:.2} ms)");
+}
+
+/// Follow mode: the newest output stays in view until the user scrolls up;
+/// then the rows on screen keep still while more arrive, "Jump to latest"
+/// appears, and End follows again.
+#[test]
+fn console_follows_until_scrolled_up() {
+    let (mut a, ctx) = app();
+    a.tab = Tab::Console;
+    let size = SIZE;
+    for _ in 0..2 {
+        frame_at(&mut a, &ctx, size, vec![]);
+    }
+    flood(&mut a, &ctx, size, 3000, 500);
+    assert!(a.console.follow);
+    let out = a.marks["console:out"];
+    let at = out.center();
+    // Scroll up with the wheel over the output.
+    frame_at(&mut a, &ctx, size, vec![Event::PointerMoved(at)]);
+    for _ in 0..3 {
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 400.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        };
+        frame_at(&mut a, &ctx, size, vec![Event::PointerMoved(at), wheel]);
+    }
+    for _ in 0..20 {
+        frame_at(&mut a, &ctx, size, vec![]);
+    }
+    assert!(!a.console.follow, "scrolling up stops following");
+    let top = a.console_anchor().expect("a top row");
+    // More output: the same rows stay on screen.
+    flood_more(&mut a, &ctx, size, 2000);
+    for _ in 0..3 {
+        frame_at(&mut a, &ctx, size, vec![]);
+    }
+    assert_eq!(a.console_anchor().map(|t| t.0), Some(top.0), "the view keeps still");
+    assert_eq!(a.console.new_rows(), 2000);
+    assert!(a.marks.contains_key("console:jump"), "Jump to latest is offered");
+    // End follows again.
+    frame_at(&mut a, &ctx, size, key(Key::End, Modifiers::NONE));
+    frame_at(&mut a, &ctx, size, vec![]);
+    assert!(a.console.follow);
+    assert!(!a.marks.contains_key("console:jump"));
+}
+
+fn flood_more(a: &mut App, ctx: &egui::Context, size: Vec2, lines: u64) {
+    let mut s = String::new();
+    for i in 0..lines {
+        s.push_str(&format!("more {i}\n"));
+    }
+    let mut snap = crate::worker::test_snapshot(&s, false, 0);
+    a.console.take(&mut snap);
+    frame_at(a, ctx, size, vec![]);
+}
+
+/// Search from the toolbar: Enter steps to the next match and brings it
+/// into view; copy and save write the output.
+#[test]
+fn console_search_copy_and_save() {
+    let (mut a, ctx) = app();
+    a.tab = Tab::Console;
+    flood(&mut a, &ctx, SIZE, 5000, 5000);
+    a.console.query = "step 0001234".into();
+    frame(&mut a, &ctx, vec![]);
+    assert_eq!(a.console.search.count(), 1);
+    a.console.step_match(true);
+    frame(&mut a, &ctx, vec![]);
+    frame(&mut a, &ctx, vec![]);
+    assert!(!a.console.follow, "a match away from the end stops following");
+    let (seq, _) = a.console_anchor().unwrap();
+    assert!(seq <= 1234 && 1234 - seq < 40, "the match is in view (top row {seq})");
+    // Save writes every line kept.
+    let dir = scratch("console-save");
+    let p = dir.join("out.txt");
+    answer(Some(p.clone()));
+    a.save_console();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(text.lines().count(), 5000);
+    assert!(text.starts_with("[step 0000000]"));
+    let (purpose, d) = asked().pop().unwrap();
+    assert_eq!(purpose, Purpose::Save);
+    assert!(d.file_name.unwrap().ends_with("-output.txt"));
+}
+
+/// Warnings and errors raise the Events tab's badge until it is shown; a
+/// click on an error's toast opens the tab at that event.
+#[test]
+fn events_badge_and_toast_open_the_event() {
+    let (mut a, ctx) = app();
+    a.tab = Tab::Dashboard;
+    frame(&mut a, &ctx, vec![]);
+    let base = a.events.counts();
+    a.log(Level::Warn, "assembler: line 3: unknown instruction");
+    a.log(Level::Error, "inputs/matrix.bin: no such file or folder");
+    assert_eq!(a.events.unread(), [1, 1]);
+    assert_eq!(a.events.counts(), [base[0], base[1] + 1, base[2] + 1]);
+    let err = a.events.last_error().unwrap();
+    assert_eq!(a.events.get(err).unwrap().source, crate::events::EventSource::Files);
+    // The toasts' area takes its size and place in the first frames.
+    for _ in 0..3 {
+        frame(&mut a, &ctx, vec![]);
+    }
+    // The newest toast is the error's: click it.
+    let r = a.marks["toast:1"];
+    for events in click(r.center()) {
+        frame(&mut a, &ctx, events);
+    }
+    frame(&mut a, &ctx, vec![]);
+    assert_eq!(a.tab, Tab::Events);
+    assert_eq!(a.events.unread(), [0, 0], "shown: read");
+    assert!(a.toasts.iter().all(|t| t.event != Some(err)), "the toast is gone");
+    // Filters that hid it are turned on.
+    a.events.prefs.levels = [true, false, false];
+    a.open_event(err);
+    assert!(a.events.prefs.levels[2]);
+}
+
+/// The frames of a click at `at`: move, press, release.
+fn click(at: Pos2) -> [Vec<Event>; 3] {
+    let b = |pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    [vec![Event::PointerMoved(at)], vec![b(true)], vec![b(false)]]
+}
+
+/// Every message of a run lands in the Events tab with its source and
+/// cycle; the program's output goes to the Console only.
+#[test]
+fn run_messages_go_to_events_and_output_to_the_console() {
+    let (mut a, ctx) = app();
+    a.load_demo(0);
+    until(&mut a, &ctx, |a| a.snap.is_some());
+    a.toggle_run();
+    until(&mut a, &ctx, |a| a.snap.as_ref().is_some_and(|s| s.done));
+    frame(&mut a, &ctx, vec![]);
+    assert!(a.events.iter().any(|e| e.text.starts_with("demo:") && e.source == crate::events::EventSource::Files));
+    assert!(a.events.iter().all(|e| !e.text.contains("[simpipe:")), "no program output among the events");
+    a.mode = Mode::Gpu;
+    a.launch_gpu();
+    until(&mut a, &ctx, |a| a.gpu_result.is_some() && !a.gpu_busy);
+    let done = a.events.iter().rev().find(|e| e.text.starts_with("kernel ")).expect("the launch's end");
+    assert_eq!(done.source, crate::events::EventSource::Gpu);
+    assert!(done.cycle.is_some_and(|c| c > 0), "stamped with the launch's cycle");
 }

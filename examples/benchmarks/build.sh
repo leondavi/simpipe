@@ -2,7 +2,7 @@
 # Build the memory and loop-kernel benchmarks as static Linux executables for
 # RISC-V (RV64GC) and x86-64. Results go to ../bin/{riscv,x86}/.
 #
-#   ./build.sh                     uses `zig cc` (pip install ziglang)
+#   ./build.sh                     uses `zig cc`; zig 0.17.1, see ../requirements-build.txt
 #   CC="python -m ziglang cc" ./build.sh
 #
 # -ffp-contract=off keeps the compiler from fusing multiplies and adds, so
@@ -10,7 +10,8 @@
 # the kernel loops as written instead of turning them into library calls.
 set -eu
 cd "$(dirname "$0")"
-CC="${CC:-zig cc}"
+# shellcheck source=../toolchain.sh
+. ../toolchain.sh
 OUT=../bin
 
 # binary-name:source

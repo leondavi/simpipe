@@ -1364,6 +1364,9 @@ impl SimConfig {
         if sp.unit_insts == 0 {
             errs.push("sim.sampling.unit_insts must be >= 1".into());
         }
+        if sp.interval_insts == 0 {
+            errs.push("sim.sampling.interval_insts must be >= 1".into());
+        }
         if self.sim.multithreaded {
             for (k, set) in [
                 ("sim.warmup_insts", self.sim.warmup_insts > 0),

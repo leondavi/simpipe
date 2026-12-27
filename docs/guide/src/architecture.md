@@ -4,9 +4,11 @@ description: How simpipe is built - the crates, the simulation loop, ISA fronten
 lede: A map of the source code for anyone who wants to change simpipe. It follows a simulation from the program file to the statistics, names the file behind each step, and ends with recipes for the changes people make most often.
 ---
 
+If you only want to try a new branch predictor, replacement policy or prefetcher, you may not need this page at all: [Extending simpipe](extending.html) shows how to add one in a single file. Read on when you want to know how the pieces fit together.
+
 ## The big picture
 
-simpipe is a Rust workspace of four crates plus a Python package. Everything that simulates lives in one library, `simpipe-core`; the other crates are thin front ends over it, so a model you change there shows up in the CLI, Python and the GUI at once.
+simpipe is a Rust workspace of four crates plus a Python package. Everything that simulates lives in one library, `simpipe-core`. The other crates are thin front ends over it, so a model you change there shows up in the CLI, Python and the GUI at once.
 
 | Crate | Path | What it is |
 |---|---|---|
@@ -18,8 +20,8 @@ simpipe is a Rust workspace of four crates plus a Python package. Everything tha
 Four design rules shape the code. Keep them in mind when you change it: most of the code's structure follows from them.
 
 1. **Functional first.** An ISA frontend executes the program exactly, one instruction at a time, and describes each instruction to the timing model as micro-ops on the correct path. The timing model decides *when* things happen, never *what* happens, so architectural results are exact on every configuration.
-2. **Deterministic.** The same binary and configuration give the same cycles on any host and with any number of host threads. Nothing reads the clock, host files after start-up, or host randomness; parallel code merges its results in a fixed order.
-3. **Latency-returning memory.** A memory access made at cycle `t` returns the cycle at which its data is ready. Contention is modelled with per-cycle reservation calendars instead of an event queue, which keeps the core models simple and fast.
+2. **Deterministic.** The same binary and configuration give the same cycles on any host and with any number of host threads. Nothing reads the host clock, host files after start-up, or host randomness, and parallel code merges its results in a fixed order.
+3. **Latency-returning memory.** A memory access made at cycle `t` returns the cycle at which its data is ready. Contention is modelled with per-cycle reservation calendars (tables of which cycles a port, bank or bus is already booked for) instead of an event queue, which keeps the core models simple and fast.
 4. **One configuration tree.** Every parameter is a field of a serde structure. The CLI's `-s key=value`, TOML and JSON files, the Python API and the GUI's configuration editor all edit that same tree by dotted path, so a new field is available everywhere at once.
 
 ## A tour of simpipe-core
@@ -70,9 +72,10 @@ Build the API documentation of the crate with `python3 docs/tools/build_api.py` 
 - In heterogeneous mode the attached GPU first runs its cycles up to `now`, on the same clock and DRAM.
 - `mem.advance(now)` tells the memory system that no future request will be made before `now`, so its calendars can forget the past.
 - In a multithreaded run, the timed waits, sleeps and operating-system work that end at `now` are expired, and the cores whose contexts get a thread back are woken.
-- Each core whose wake-up cycle has come is ticked: `core.tick(now, &mut mem)` advances its pipeline by one cycle and returns whether it did anything. An idle core reports `next_event(now)`, the next cycle at which it can make progress, and is not ticked until then; the cycles it skips are accounted later with `skip_idle`, exactly as idle ticks would have been. `set_idle_skip(false)` turns skipping off, and the tests check that both give identical statistics.
+- Each core whose wake-up cycle has come is ticked: `core.tick(now, &mut mem)` advances its pipeline by one cycle and returns whether it did anything. An idle core reports `next_event(now)`, the next cycle at which it can make progress, and isn't ticked until then. The cycles it skips are accounted for later with `skip_idle`, exactly as idle ticks would have been. `set_idle_skip(false)` turns skipping off, and the tests check that both give identical statistics.
 - Errors raised by a frontend (an illegal instruction, an unsupported system call in strict mode) stop the run with a message naming the instruction.
-- Samples are taken every `sim.sample_interval` cycles (at most `sim.max_samples` of them: adjacent samples merge in pairs and the interval doubles when the series is full); the run stops at `sim.max_cycles`, `sim.max_insts`, or when no instruction commits for `sim.deadlock_cycles` (threads asleep or in a timed wait do not count as a deadlock). The bookkeeping behind these checks is incremental, so a cycle costs host time only for the cores it ticks, which keeps many-core runs fast.
+- Samples are taken every `sim.sample_interval` cycles, at most `sim.max_samples` of them: when the series is full, adjacent samples merge in pairs and the interval doubles.
+- The run stops at `sim.max_cycles`, at `sim.max_insts`, or when no instruction commits for `sim.deadlock_cycles` (threads asleep or in a timed wait don't count as a deadlock). The bookkeeping behind these checks is incremental, so a cycle costs host time only for the cores it ticks, which keeps many-core runs fast.
 - `now` jumps to the earliest wake-up cycle of any core, so phases where every core waits for memory cost almost nothing to simulate.
 
 `Simulation::run` steps until every program has exited, and `stats()` collects a `SimStats`. `run_sampled` implements SMARTS-style statistical sampling on top of the same loop.
@@ -102,17 +105,25 @@ A `MicroOp` (`types.rs`) is a fixed-size record with no heap allocation:
 | `branch` | Kind (conditional, call, return, indirect, ...), outcome and target |
 | `serialize` | Must execute alone at the head of the window (CSR access, system call, fence) |
 
-Because the stream is the correct path, the timing models never undo architectural state. A branch misprediction is charged as fetch blocked until the branch resolves plus a redirect penalty. The one exception is optional wrong-path execution (`ooo.wrong_path`): the out-of-order core then asks the frontend to enter a wrong path (the `spec_*` methods of `Frontend`), the frontend saves its state (`spec.rs`) and executes with its stores in an overlay, and `spec_exit` puts everything back when the branch resolves. `tests/microop_contract.rs` runs every frontend over the bundled programs and checks the invariants the models rely on, so a new instruction that emits a malformed micro-op fails there.
+Because the stream is the correct path, the timing models never undo architectural state. A branch misprediction is charged as fetch blocked until the branch resolves, plus a redirect penalty.
 
-System calls go to `LinuxEnv` in `syscall.rs`, which emulates Linux in user mode with the asm-generic numbering (x86-64 maps its numbers onto it). Time comes from the simulated clock (`guest_time.rs`): in timed runs programs read the simulated cycles of the timing model and the time they make at `freq_ghz`, while untimed runs (`simpipe exec`) count one instruction as one nanosecond, and the untimed phases of a timed run (warm-up, fast-forward) one cycle per instruction. Randomness comes from a fixed seed, and the only files a program can open are snapshots taken before the run (`--file`, `--mount`).
+The one exception is optional wrong-path execution (`ooo.wrong_path`). The out-of-order core then asks the frontend to enter a wrong path (the `spec_*` methods of `Frontend`). The frontend saves its state (`spec.rs`) and executes with its stores in an overlay, and `spec_exit` puts everything back when the branch resolves.
+
+`tests/microop_contract.rs` runs every frontend over the bundled programs and checks the invariants the models rely on, so a new instruction that emits a malformed micro-op fails there.
+
+System calls go to `LinuxEnv` in `syscall.rs`, which emulates Linux in user mode with the asm-generic numbering (x86-64 maps its numbers onto it).
+
+Time comes from the simulated clock (`guest_time.rs`). In timed runs, programs read the timing model's simulated cycles, and the time those cycles make at `freq_ghz`. Untimed runs (`simpipe exec`) count one instruction as one nanosecond, and the untimed phases of a timed run (warm-up, fast-forward) count one cycle per instruction. Randomness comes from a fixed seed, and the only files a program can open are snapshots taken before the run (`--file`, `--mount`).
 
 ## Core models
 
 `ThreadCtx` (`cpu/mod.rs`) is the bridge between a frontend and a core. It pulls micro-ops from the frontend on demand (`peek`, `pop`) and lets the core push squashed micro-ops back (`replay`) so they are fetched again exactly, which is how the out-of-order core re-executes loads after a memory-order violation.
 
-**In-order** (`cpu/inorder.rs`, presets `inorder-scalar`, `inorder-dual`, `simpipe-mt`): the original simpipe pipeline. Several hardware threads share a fetch port under a thread policy (round robin, event, coarse-grained or ICOUNT); issue is in order, optionally superscalar, with a per-register scoreboard (read-after-write, and write-after-write: a writer waits until its result cannot land before an older pending write of the same register), an optional bypass network and functional-unit structural hazards; branches resolve at a configurable stage.
+**In-order** (`cpu/inorder.rs`, presets `inorder-scalar`, `inorder-dual`, `simpipe-mt`): the original simpipe pipeline. Several hardware threads share a fetch port under a thread policy (round robin, event, coarse-grained or ICOUNT). Fetch reads the L1I through a fetch line buffer: a fetch group in the 64-byte line fetched last doesn't access the cache again, as in the out-of-order core. Issue is in order, optionally superscalar, with a per-register scoreboard, an optional bypass network and functional-unit structural hazards. The scoreboard tracks read-after-write and write-after-write hazards: a writer waits until its result can't land before an older pending write of the same register. Branches resolve at a configurable stage.
 
-**Out-of-order** (`cpu/ooo.rs`, presets `ooo-small` to `ooo-large` and `ideal`): fetch with a two-level BTB and the branch predictors, a fixed-latency decode pipe, rename and dispatch into the reorder buffer (ROB), a unified issue queue and load/store queues with physical-register limits, oldest-first issue to functional-unit pools, memory disambiguation (conservative, store sets or oracle) with store-to-load forwarding, and in-order commit with a store buffer. The module comment lists its simplifications. The ROB is a power-of-two ring and wake-up is event-driven, so the cost per cycle does not grow with the window size. With `ooo.threads` > 1 (simultaneous multithreading) each hardware thread has its own `Hart` (stream, rename map, fetch buffer, ROB ring, load/store queues, store buffer); micro-op ids carry the thread in their top bits, so the shared wake-up heap, ready bitmap and address indexes serve every thread. The hot functions are generic over a `const S: bool` that is false for a single thread, so the one-thread core compiles without the thread bookkeeping. `Simulation::hw_threads` reports every hardware thread's PC, state and occupancy for live views.
+**Out-of-order** (`cpu/ooo.rs`, presets `ooo-small` to `ooo-large` and `ideal`): fetch with a two-level BTB and the branch predictors, a fixed-latency decode pipe, rename and dispatch into the reorder buffer (ROB), a unified issue queue and load/store queues with physical-register limits, oldest-first issue to functional-unit pools, memory disambiguation (conservative, store sets or oracle) with store-to-load forwarding, and in-order commit with a store buffer. The module comment lists its simplifications. The ROB is a power-of-two ring and wake-up is event-driven, so the cost per cycle doesn't grow with the window size.
+
+With `ooo.threads` > 1 (simultaneous multithreading), each hardware thread has its own `Hart` (stream, rename map, fetch buffer, ROB ring, load/store queues, store buffer). Micro-op ids carry the thread in their top bits, so the shared wake-up heap, ready bitmap and address indexes serve every thread. The hot functions are generic over a `const S: bool` that is false for a single thread, so the one-thread core compiles without the thread bookkeeping. `Simulation::hw_threads` reports every hardware thread's PC, state and occupancy for live views.
 
 Both models share the branch unit (`bpred/`), the functional-unit tables (`FuTable`, built from the `fus` pools of the configuration) and the pipeline recorder (`pipeview.rs`), which feeds the GUI's pipeline view and the Kanata export.
 
@@ -123,15 +134,23 @@ There are two separate memories:
 - `GuestMemory` (`mem/guest.rs`) holds the program's data. It is functional only: sparse pages allocated on first write, a small software TLB, the address-space layout and the optional protections (`sim.strict_memory`, `sim.max_guest_mem_mb`).
 - `MemSystem` (`mem/cache.rs`) is the timing model. It holds no data, only tags and timing state. `access(node, addr, kind, pc, now)` returns the cycle the data is ready.
 
-The caches are nodes in a vector, each pointing at the next level, with DRAM at the bottom. A cache models its sets and replacement policy, MSHRs (a miss allocates at the first cycle at which fewer than `mshrs` entries are live, counting the entries booked ahead of it; a later miss to the same line merges; a miss simulated after misses booked ahead of its cycle waits for a stretch with a free MSHR as long as its latency, so at most `mshrs` entries are ever live (`mshr_peak_live`; `mshr_overruns` stays 0), see [MSHR merges](results.html#mshr-merges)), port bandwidth, write-back of dirty victims and prefetchers. Because requests can arrive out of time order (a miss that waited for an MSHR is booked later than a younger hit), ports, banks and buses are booked in reservation calendars (`mem/calendar.rs`). In a multithreaded run on several cores, a MESI or MOESI directory (`mem/coherence.rs`) keeps the cores' private caches coherent; it decides only timing, since `GuestMemory` holds the single copy of every value. `mem/noc.rs` models the crossbar, ring or mesh between the cores and the address-interleaved L3 slices. Two options extend this for many-core studies: with `mem.coherence.directory_entries` the directory is bounded (`mem/directory.rs` keeps its entries in sets, and a full set evicts an entry and back-invalidates the copies it tracked), and with `mem.noc.mc_placement` the memory controllers sit on the network, so a miss to DRAM pays the hops to the controller of its channel.
+The caches are nodes in a vector, each pointing at the next level, with DRAM at the bottom. A cache models its sets and replacement policy, its MSHRs (miss status holding registers, which track outstanding misses), port bandwidth, write-back of dirty victims and prefetchers.
 
-The DRAM controller (`mem/dram.rs`) books *row epochs* per bank (activate, the column commands served while the row is open, precharge) and places each request against them, which yields FR-FCFS scheduling with a starvation cap, open, closed and timeout page policies, refresh, write draining and the main timing constraints (tRCD, tRP, tRAS, tCCD, tRRD, tFAW, tWTR, tRTW, tRTP, tWR, CWL) without a cycle-by-cycle queue. A conventional cycle-by-cycle controller in `mem/dram_ref.rs`, compiled only for tests, checks that the two agree.
+The MSHRs follow three rules. A miss allocates at the first cycle at which fewer than `mshrs` entries are live, counting the entries booked ahead of it. A later miss to the same line merges. A miss simulated after misses booked ahead of its cycle waits for a stretch with a free MSHR as long as its latency. So at most `mshrs` entries are ever live (`mshr_peak_live`; `mshr_overruns` stays 0); see [MSHR merges](results.html#mshr-merges).
+
+Requests can arrive out of time order: a miss that waited for an MSHR is booked later than a younger hit. That's why ports, banks and buses are booked in reservation calendars (`mem/calendar.rs`).
+
+In a multithreaded run on several cores, a MESI or MOESI directory (`mem/coherence.rs`) keeps the cores' private caches coherent. It decides only timing, since `GuestMemory` holds the single copy of every value. `mem/noc.rs` models the crossbar, ring or mesh between the cores and the address-interleaved L3 slices. Two options extend this for many-core studies: with `mem.coherence.directory_entries` the directory is bounded (`mem/directory.rs` keeps its entries in sets, and a full set evicts an entry and back-invalidates the copies it tracked), and with `mem.noc.mc_placement` the memory controllers sit on the network, so a miss to DRAM pays the hops to the controller of its channel.
+
+The DRAM controller (`mem/dram.rs`) books *row epochs* per bank (activate, the column commands served while the row is open, precharge) and places each request against them. This yields FR-FCFS (first-ready, first-come-first-served) scheduling with a starvation cap, open, closed and timeout page policies, refresh, write draining and the main timing constraints (tRCD, tRP, tRAS, tCCD, tRRD, tFAW, tWTR, tRTW, tRTP, tWR, CWL) without a cycle-by-cycle queue. A conventional cycle-by-cycle controller in `mem/dram_ref.rs`, compiled only for tests, checks that the two agree.
 
 The GPU builds its own `MemSystem` from the same parts.
 
 ## The GPU
 
-The GPU (`gpu/`) is an open, vendor-neutral design. It is organised in **Compute Units (CUs)**; a CU runs **Work-Groups (WGs)** of threads, split into **Sub-Groups (SGs)** that issue one instruction for all their lanes, and gives each WG a banked **local memory**. The code and the configuration keep their historical identifiers for compatibility: the CU model is the type `Sm` in `gpu/sm.rs` (`num_sms` in the configuration), an SG is a `Warp` (`warp_size`, `max_warps_per_sm`), a WG is a `Block` (`max_blocks_per_sm`), and local memory is `shared_mem_per_sm` with `shared_banks`.
+The GPU (`gpu/`) is an open, vendor-neutral design. It's organised in **Compute Units (CUs)**. A CU runs **Work-Groups (WGs)** of threads, split into **Sub-Groups (SGs)** that issue one instruction for all their lanes, and it gives each WG a banked **local memory**.
+
+The code and the configuration keep their historical identifiers for compatibility: the CU model is the type `Sm` in `gpu/sm.rs` (`num_sms` in the configuration), an SG is a `Warp` (`warp_size`, `max_warps_per_sm`), a WG is a `Block` (`max_blocks_per_sm`), and local memory is `shared_mem_per_sm` with `shared_banks`.
 
 | File | Role |
 |---|---|
@@ -153,9 +172,9 @@ The GPU (`gpu/`) is an open, vendor-neutral design. It is organised in **Compute
 | `gpu/stats.rs` | `LaunchStats`, stall breakdown, barrier statistics, timeline |
 | `gpu/snapshot.rs`, `gpu/sm/snapshot.rs` | `LaunchRun::cores_snapshot`: what every CU holds between two steps (WGs and barriers, SGs with PC, lanes, state and recent PCs, pipelines, L1), read without changing the launch |
 
-SGs issue in order, so an instruction executes functionally when it issues; its timing is tracked with a per-SG register scoreboard and per-scheduler ALU, SFU and load/store pipelines. Local memory accesses pay for bank conflicts. Global accesses are coalesced into sectors and go through the CU's L1, the L2 (one cache, or address-interleaved slices behind a crossbar) and DRAM. As on the CPU, cycles in which no CU can make progress are skipped in one step.
+SGs issue in order, so an instruction executes functionally when it issues. Its timing is tracked with a per-SG register scoreboard and per-scheduler ALU, SFU (special function unit) and load/store pipelines. Local memory accesses pay for bank conflicts. Global accesses are coalesced into sectors and go through the CU's L1, the L2 (one cache, or address-interleaved slices behind a crossbar) and DRAM. As on the CPU, cycles in which no CU can make progress are skipped in one step.
 
-Large GPUs simulate their CUs on several host threads (`host_threads`). Each CU computes its cycle independently; the functional effect and the timing of its global memory instructions are deferred and applied after the cycle, CU by CU in index order, which is exactly the order of a sequential simulation. `tests/determinism.rs` checks that the thread count never changes a result.
+Large GPUs simulate their CUs on several host threads (`host_threads`). Each CU computes its cycle independently. The functional effect and the timing of its global memory instructions are deferred and applied after the cycle, CU by CU in index order, which is exactly the order of a sequential simulation. `tests/determinism.rs` checks that the thread count never changes a result.
 
 ## Statistics and results
 
@@ -171,14 +190,20 @@ New fields carry `#[serde(default)]` so result files written by older versions s
 
 **Command line** (`simpipe-cli/src/main.rs`): a clap `Cmd` enum with one variant per subcommand (`run`, `exec`, `sweep`, `checkpoint`, `simpoint`, `trace`, `legacy` (in `legacy.rs`, with its own subcommands), `asm`, `disasm`, `gpu`, `opencl`, `presets`, `config`, `arch` (in `arch.rs`), `python` (in `python.rs`; `delegate.rs` hands runs of architectures with Python components to Python mode), `completions`, `manpage`). Shared options such as `-p`, `-c` and `-s key=value` build a `SimConfig`; the rest calls `Simulation` or `Gpu`.
 
-**Python** (`simpipe-py/src/lib.rs` and `src_py/simpipe/`): the extension module `simpipe._core` exposes the classes `Simulation`, `Kernel`, `Gpu` and `GpuLaunch` (a stepped launch, which `stepped.rs` keeps alive next to the device and kernel it borrows) and a few functions (the `legacy_*` ones, in `legacy.rs`, back `simpipe.legacy`). Configurations cross the boundary as JSON text, so the Python `Config` class edits the same tree as the CLI. Long calls release the interpreter lock (`py.detach`), which lets sweeps run on several threads. The Python modules add the convenient API: `sim.py` (`run`, `Simulator`), `config.py`, `stats.py`, `sweep.py`, `multicore.py` (thread and core tables, `sweep_cores`), `simpoint.py`, `gpu.py` (`Device`), `legacy.py` (the v1 parameters, on the engine's `legacy` module) and `cli.py`, plus `arch/` (the architecture builder, pure Python over the same configuration tree) and `hw/` (Python hardware components: the base classes, the per-component runtime with its stability checks, the provider handed to `_core`, and `_delegate.py`, the child side of Python mode's delegation). `simpipe-py/src/hw.rs` adapts Python components to the engine's `ext` traits: it gathers ports into buffers the Python side owns, calls the component with the interpreter lock held, and writes outputs back. `_core.pyi` types the extension; keep it in step with `lib.rs`.
+**Python** (`simpipe-py/src/lib.rs` and `src_py/simpipe/`): the extension module `simpipe._core` exposes the classes `Simulation`, `Kernel`, `Gpu` and `GpuLaunch` (a stepped launch, which `stepped.rs` keeps alive next to the device and kernel it borrows) and a few functions (the `legacy_*` ones, in `legacy.rs`, back `simpipe.legacy`). Configurations cross the boundary as JSON text, so the Python `Config` class edits the same tree as the CLI. Long calls release the interpreter lock (`py.detach`), which lets sweeps run on several threads.
+
+The Python modules add the convenient API: `sim.py` (`run`, `Simulator`), `config.py`, `stats.py`, `sweep.py`, `multicore.py` (thread and core tables, `sweep_cores`), `simpoint.py`, `gpu.py` (`Device`), `legacy.py` (the v1 parameters, on the engine's `legacy` module) and `cli.py`, plus `arch/` (the architecture builder, pure Python over the same configuration tree) and `hw/` (Python hardware components: the base classes, the per-component runtime with its stability checks, the provider handed to `_core`, and `_delegate.py`, the child side of Python mode's delegation).
+
+`simpipe-py/src/hw.rs` adapts Python components to the engine's `ext` traits: it gathers ports into buffers the Python side owns, calls the component with the interpreter lock held, and writes outputs back. `_core.pyi` types the extension; keep it in step with `lib.rs`.
 
 **Desktop app** (`simpipe-ui/src/`): the UI never touches a `Simulation`. `worker.rs` runs it on a background thread, receives `Cmd` messages and sends back `Event`s with `Snapshot`s (statistics, pipeline records, registers, output, the cores view). The rest of the crate draws:
 
 | File | What it draws or does |
 |---|---|
 | `app.rs` | Application state, layout and command routing |
-| `views.rs` | The CPU tabs: dashboard, pipeline, code, registers, memory, console, sweep |
+| `views.rs` | The CPU tabs: dashboard, pipeline, code, registers, memory, sweep |
+| `console.rs` | The Console tab: the bounded output buffer, search, follow mode and the virtualized view |
+| `events.rs` | The Events tab: the event log, its filters, the tab's badge |
 | `cores_tab.rs`, `gpu_cores.rs`, `cores_widgets.rs` | The Cores tab in CPU and GPU mode, and the visuals they share |
 | `gpu_view.rs`, `gpu_profile.rs` | The GPU tabs (kernel editor, launch setup, dashboard, buffers) and the profile cards (roofline, per-instruction table) |
 | `pipeline.rs` | The pipeline diagram |
@@ -203,7 +228,7 @@ New fields carry `#[serde(default)]` so result files written by older versions s
 
 ## How to add things
 
-The recipes below cover the changes that touch several layers. A new branch predictor, cache replacement policy or prefetcher is simpler still: it is one file plus one registration line, as [Extending simpipe](extending.html) shows.
+The recipes below cover the changes that touch several layers. A new branch predictor, cache replacement policy or prefetcher is simpler still: it's one file plus one registration line, as [Extending simpipe](extending.html) shows.
 
 ### An instruction
 
@@ -242,7 +267,7 @@ The build fails while any parameter has no description, and CI fails if the comm
 ### A GUI view
 
 1. Add a variant to `Tab` in `simpipe-ui/src/app.rs`, its `label`, and place it in `Tab::CPU` or `Tab::GPU`.
-2. Route it in the tab `match` of `App` (next to `Tab::Console => self.console_tab(ui)`) and implement the view as an `App` method in `views.rs` (CPU) or `gpu_view.rs` (GPU).
+2. Route it in the tab `match` of `App` (next to `Tab::Events => self.events_tab(ui)`) and implement the view as an `App` method in `views.rs` (CPU) or `gpu_view.rs` (GPU).
 3. If it needs data the UI does not have yet, add it to `Snapshot` in `worker.rs` and fill it in on the worker thread: the UI thread never calls the engine.
 4. Check it with the screenshot mode, which captures every tab: `SIMPIPE_UI_SHOTS=/tmp/shots cargo run --release -p simpipe-ui` (see the [GUI tour](gui.html)), and document it there.
 

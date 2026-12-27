@@ -75,6 +75,30 @@ pub fn command(program: &Path) -> Command {
     c
 }
 
+/// [`command`] for a child that does not get the console's Ctrl-C: on Unix
+/// it leads a process group of its own (the terminal signals the
+/// foreground group only), on Windows it starts a new process group (which
+/// has Ctrl-C disabled). The caller turns an interrupt into a request to
+/// stop (the delegation protocol's cancel); a child whose parent dies still
+/// sees the end of its standard input.
+pub fn command_without_ctrl_c(program: &Path) -> Command {
+    let mut c = command(program);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let no_window = if NO_CONSOLE.load(Ordering::Relaxed) { CREATE_NO_WINDOW } else { 0 };
+        c.creation_flags(CREATE_NEW_PROCESS_GROUP | no_window);
+    }
+    c
+}
+
 /// A line of child output, from standard output or standard error.
 pub enum Line {
     Out(String),

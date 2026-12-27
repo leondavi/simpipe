@@ -1,7 +1,9 @@
 # Custom units (`cx`)
 
-Examples of CPU custom units: hardware blocks reached by the RISC-V custom-0
-instruction `cx` (see the guide's chapter on custom architectures).
+These examples show CPU custom units: hardware blocks that a program reaches
+through the RISC-V custom-0 instruction `cx`. The guide's chapter on
+[custom architectures](https://leondavi.github.io/simpipe/guide/custom-architectures.html)
+explains them in full.
 
 | File | What |
 |---|---|
@@ -10,6 +12,8 @@ instruction `cx` (see the guide's chapter on custom architectures).
 | `mac_soc.toml`, `dot_unit.toml` | architectures that run them |
 | `simpipe_cx.h` | `SIMPIPE_CX`, `SIMPIPE_CX_SETARG`, `SIMPIPE_CX_FENCE` for C, with the `SIMPIPE_CX` system call for x86-64 |
 | `matmul_cx.c` | a tiled matrix multiply in C (needs a RISC-V toolchain with `.insn`) |
+
+To run the two assembly examples on their architectures:
 
 ```
 simpipe run examples/accel/matmul_cx.s -c examples/accel/mac_soc.toml

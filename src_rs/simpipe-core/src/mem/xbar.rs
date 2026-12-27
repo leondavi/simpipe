@@ -338,7 +338,7 @@ impl MemSystem {
         let req = if write { bytes.max(CTRL_BYTES) } else { CTRL_BYTES };
         let arrive = x.request(port, slice, req, now, floor);
         let ready = self.access_inner(node, addr, kind, pc, arrive, false, upper_prefetch);
-        if write {
+        if write || self.pf_dropped {
             return ready;
         }
         let x = self.xbar.as_mut().expect("crossbar");

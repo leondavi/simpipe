@@ -125,6 +125,32 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_style_of(Theme::Light, s);
 }
 
+thread_local! {
+    /// Reduce motion (Settings > Appearance): animations jump to their end.
+    static REDUCED_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Turn animations off (or on again) for the app on this thread's context.
+pub fn set_reduced_motion(ctx: &egui::Context, on: bool) {
+    REDUCED_MOTION.with(|r| r.set(on));
+    let t = if on { 0.0 } else { Style::default().animation_time };
+    ctx.all_styles_mut(|s| s.animation_time = t);
+}
+
+/// Whether animations are off.
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.with(|r| r.get())
+}
+
+/// The duration of an animation of `secs` seconds (0 with reduced motion).
+pub fn motion(secs: f32) -> f32 {
+    if reduced_motion() {
+        0.0
+    } else {
+        secs
+    }
+}
+
 /// The frame of dialog windows (Settings, About): the window look with
 /// room around the content.
 pub fn dialog_frame() -> egui::Frame {

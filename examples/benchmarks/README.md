@@ -1,9 +1,10 @@
 # Memory and loop-kernel benchmarks
 
-Small C benchmarks written for simpipe, for studying the memory hierarchy
-and dense loop nests. They are short enough to simulate in seconds, check
-their own answers, and each one isolates a single behaviour, so a change to
-the caches, the prefetchers or the DRAM shows up clearly in the numbers.
+These small C benchmarks were written for simpipe, to help you study the
+memory hierarchy and dense loop nests. They're short enough to simulate in
+seconds and they check their own answers. Each one isolates a single
+behaviour, so a change to the caches, the prefetchers or the DRAM shows up
+clearly in the numbers.
 
 Four of them stress memory in different ways (`mem-*`): bandwidth, latency,
 a sparse gather and a graph traversal. The other four are dense kernels
@@ -85,11 +86,10 @@ setup and the self-check are outside the region. With
 of the program functionally, so the output and the exit code are those of a
 full run.
 
-- The header emits the marker on RISC-V only, so the x86-64 builds have no
-  markers and `sim.roi_only` stops with an error on them; use
-  `--fast-forward` and `--max-insts` there instead. (simpipe itself also
-  understands the marker on x86-64, as a `syscall` with `rax = 0x5150`;
-  the parallel suite in [`../multicore`](../multicore) emits it that way.)
+- The header emits the marker on both ISAs: an `ecall` with `a7 = 0x5150`
+  on RISC-V and a `syscall` with `rax = 0x5150` on x86-64, with the flag
+  (1 = begin, 0 = end) in `a0` or `rdi`. `sim.roi_only` works the same on
+  the RISC-V and the x86-64 builds.
 - The code before the region runs functionally and does not warm the caches,
   so the region starts with cold caches (`--warmup N` instead warms them
   with the region's first N instructions, which are then not timed). For
@@ -98,27 +98,29 @@ full run.
 
 ## Measured instruction counts
 
-RISC-V and x86-64 builds on the default `ooo-medium` preset (full runs; the
-ROI column is the RISC-V region of interest):
+RISC-V and x86-64 builds on the default `ooo-medium` preset: full runs, and
+the region of interest alone (`-s sim.roi_only=true`, the ROI columns):
 
-| Program | small, RISC-V | small, ROI | small, x86-64 | medium, RISC-V | medium, ROI | medium, x86-64 |
-|---|---|---|---|---|---|---|
-| `mem-stream` | 690 k | 459 k | 415 k | 18.29 M | 14.68 M | 9.18 M |
-| `mem-chase` | 257 k | 49 k | 212 k | 7.22 M | 786 k | 6.23 M |
-| `mem-spmv` | 2.04 M | 846 k | 2.02 M | 45.83 M | 18.59 M | 45.18 M |
-| `mem-bfs` | 3.52 M | 680 k | 3.21 M | 83.27 M | 21.76 M | 77.23 M |
-| `loop-matmul` | 1.84 M | 795 k | 935 k | 32.73 M | 14.83 M | 15.30 M |
-| `loop-stencil2d` | 1.33 M | 507 k | 934 k | 33.32 M | 13.47 M | 22.60 M |
-| `loop-lu` | 520 k | 337 k | 460 k | 14.28 M | 12.34 M | 11.23 M |
-| `loop-trisolv` | 1.30 M | 475 k | 1.01 M | 34.82 M | 14.81 M | 24.06 M |
+| Program | small, RISC-V | ROI | small, x86-64 | ROI | medium, RISC-V | ROI | medium, x86-64 | ROI |
+|---|---|---|---|---|---|---|---|---|
+| `mem-stream` | 690 k | 459 k | 415 k | 164 k | 18.29 M | 14.68 M | 9.18 M | 5.24 M |
+| `mem-chase` | 257 k | 49 k | 212 k | 21 k | 7.22 M | 786 k | 6.23 M | 328 k |
+| `mem-spmv` | 2.04 M | 846 k | 2.02 M | 530 k | 45.83 M | 18.59 M | 45.18 M | 10.88 M |
+| `mem-bfs` | 3.52 M | 680 k | 3.21 M | 556 k | 83.27 M | 21.76 M | 77.23 M | 17.79 M |
+| `loop-matmul` | 1.84 M | 795 k | 935 k | 475 k | 32.73 M | 14.83 M | 15.30 M | 8.62 M |
+| `loop-stencil2d` | 1.33 M | 507 k | 934 k | 188 k | 33.32 M | 13.47 M | 22.60 M | 4.74 M |
+| `loop-lu` | 520 k | 337 k | 460 k | 272 k | 14.28 M | 12.34 M | 11.23 M | 9.22 M |
+| `loop-trisolv` | 1.30 M | 475 k | 1.01 M | 273 k | 34.82 M | 14.81 M | 24.06 M | 8.08 M |
 
 ## Building
 
 `build.sh` rebuilds all sixteen executables from the sources here with
-`zig cc` (`pip install ziglang`):
+zig 0.17.1 (clang 22.1.8), the version that built the committed ones; the
+script checks it, so a rebuild reproduces them byte for byte:
 
 ```shell
-CC="python -m ziglang cc" ./build.sh
+python3 -m pip install -r ../requirements-build.txt    # ziglang==0.17.1
+CC="python3 -m ziglang cc" ./build.sh
 ```
 
 It uses the same flags as the other bundled programs

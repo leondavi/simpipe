@@ -27,27 +27,27 @@ BODY = 64
 
 
 def divergent_kernel(k: int, body: int) -> gpu.Kernel:
-    lines = [".kernel kway", "ld.param r0, [0]", "mov r1, %laneid", f"rem.u32 r2, r1, {k}"]
+    lines = [".kernel kway", "ld.arg r0, [0]", "mov r1, %lane", f"rem.u32 r2, r1, {k}"]
     for p in range(k):
-        lines += [f"setp.ne.u32 p0, r2, {p}", f"@p0 bra SKIP{p}"]
+        lines += [f"cmp.ne.u32 p0, r2, {p}", f"@p0 bra SKIP{p}"]
         lines += [f"add r{10 + i % 8}, r{10 + i % 8}, {p + 1}" for i in range(body)]
         lines.append(f"SKIP{p}:")
     lines += ["mov r3, 0"] + [f"add r3, r3, r{r}" for r in range(10, 18)]
-    lines += ["mov r4, %tid.x", "shl r4, r4, 2", "add r4, r4, r0", "st.global.u32 [r4], r3"]
+    lines += ["mov r4, %lid.x", "shl r4, r4, 2", "add r4, r4, r0", "st.global.u32 [r4], r3"]
     return gpu.Kernel("\n".join(lines))
 
 
 STRIDED = gpu.Kernel(
     """
     .kernel strided
-    ld.param r0, [0]
-    ld.param r1, [1]
-    ld.param r2, [2]
-    mov r3, %ctaid.x
-    mov r4, %ntid.x
-    mov r5, %tid.x
-    mad.lo.u32 r6, r3, r4, r5
-    mul.lo.u32 r7, r6, r2
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    ld.arg r2, [2]
+    mov r3, %wgid.x
+    mov r4, %wgsize.x
+    mov r5, %lid.x
+    mad.u32 r6, r3, r4, r5
+    mul.u32 r7, r6, r2
     shl r7, r7, 2
     add r7, r7, r0
     ld.global.u32 r8, [r7]

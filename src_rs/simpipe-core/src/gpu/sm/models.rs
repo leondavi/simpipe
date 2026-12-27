@@ -27,11 +27,16 @@ pub(super) struct WarpExt {
     /// its result (None when the thread's guard is false) is written when
     /// the thread issues it.
     pub(super) coll: Option<Option<u32>>,
+    /// MIMD: the warp slot of the thread that kept the last evaluation
+    /// attempt of this thread's pending collective from firing (`u32::MAX`:
+    /// none).
+    pub(super) coll_wait: u32,
 }
 
 impl WarpExt {
     pub(super) fn reset(&mut self, model: ExecModel, mask: u64) {
         self.coll = None;
+        self.coll_wait = u32::MAX;
         if model == ExecModel::Its {
             match &mut self.its {
                 Some(l) => l.reset(mask),

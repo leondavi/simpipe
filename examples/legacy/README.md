@@ -1,8 +1,8 @@
 # Legacy simpipe (v1) experiments
 
-The original simpipe was a Python model of a multithreaded in-order
-pipeline that replays instruction traces sampled from gem5 (FlexCPU running
-RISC-V code), by David Leon and Yossi Eni. Its sources and history are at
+The original simpipe, built by David Leon and Yossi Eni, was a Python model
+of a multithreaded in-order pipeline. It replays instruction traces sampled
+from gem5 (FlexCPU running RISC-V code). Its sources and history are at
 [leondavi/legacy_simpipe](https://github.com/leondavi/legacy_simpipe).
 
 This folder lets you rerun those experiments on today's engine.
@@ -62,8 +62,8 @@ NUM_THREADS,ISSUE_POLICY,BP_EN,IPC,TICKS,COMMITTED_INSTS,MISPREDICTS
 4,COARSE,true,0.966,203,196,16
 ```
 
-The trace paths work from any directory once simpipe is installed: a path
-that does not exist is looked up among the bundled examples.
+Once simpipe is installed, these trace paths work from any directory: a path
+that doesn't exist is looked up among the bundled examples.
 
 The same functions are in Python as `simpipe.legacy`
 (`legacy.run`, `legacy.regression`, `legacy.to_config`); see

@@ -1,26 +1,37 @@
-//! Settings > Python components: the opt-in, its consent sheet, the
-//! install flow (on a worker thread, with progress and cancel), and turning
-//! the mode off with an offer to remove the environment.
+//! Settings > Python components: the opt-in switch, the status of the
+//! environment, and the guided install sheet (what will be installed, the
+//! steps with live progress, then success or a failure with its likely
+//! cause and fixes), plus turning the mode off.
 //!
-//! Nothing here runs unless the user ticks the box: the app reads one small
-//! state file when the Settings window opens, and starts no process.
+//! Nothing here runs unless the user turns the switch on and confirms: the
+//! app reads one small state file when the Settings window opens, and
+//! starts no process. The install runs on a worker thread; its progress is
+//! followed by [`crate::pyflow::Progress`].
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
-use eframe::egui::{self, pos2, vec2, CornerRadius, Margin, Rect, RichText, Sense, Stroke};
+use eframe::egui::{self, pos2, vec2, CornerRadius, FontId, Margin, Rect, RichText, Sense, Stroke, StrokeKind};
 use simpipe_core::pymode::{self, EnableOpts, FindError, PyModeState, Step, SystemPython};
 
 use crate::app::{App, Level};
+use crate::pyflow::{self, Failure, Packages, Phase, Progress, StepState};
 use crate::theme;
 use crate::widgets::{self, Icon, Kind};
 
 impl App {
     /// Screenshot mode: put Settings > Python components into state `k` of
-    /// [`crate::shots::PY_SHOTS`] with sample data (nothing is installed).
+    /// [`crate::shots::PY_SHOTS`] (or an extra state, see
+    /// [`crate::shots::PY_EXTRA_SHOTS`]) with sample data (nothing is
+    /// installed).
     pub(crate) fn py_shot_state(&mut self, k: usize) {
+        let shot = crate::shots::PY_SHOTS[k];
+        self.py_shot_named(shot);
+    }
+
+    pub(crate) fn py_shot_named(&mut self, shot: &str) {
         let root = std::path::Path::new(if cfg!(windows) {
             r"C:\Users\you\AppData\Local\simpipe-python"
         } else if cfg!(target_os = "macos") {
@@ -40,49 +51,109 @@ impl App {
             created: 0,
             env_bytes: 61_400_000,
         };
+        let pkgs = Packages { numpy: Some("2.2.1".into()), torch: None };
         self.py.refreshed = true;
         self.py.scroll_to = true;
         self.py.shown_root = Some(root.to_path_buf());
         self.py.torch = false;
+        self.py.details = false;
         self.py.state = PyModeState::default();
+        self.py.pkgs = Some((installed.env.clone(), pkgs.clone()));
         self.session.settings.python_components = false;
-        let shot = crate::shots::PY_SHOTS[k];
-        if k >= 7 {
-            self.py_shot_machine(shot, &installed);
-            return;
-        }
+        // The sample install: three steps done, pip downloading.
+        let sample = |torch: bool| {
+            let mut p = Progress::new(torch);
+            for s in [
+                Step::FindPython,
+                Step::CreateVenv,
+                Step::Install { line: format!("installing simpipe[components]=={}", pymode::VERSION) },
+                Step::Install { line: "Collecting numpy>=1.22".into() },
+                Step::Install { line: "  Downloading numpy-2.2.1-cp312-cp312-macosx_14_0_arm64.whl (5.1 MB)".into() },
+                Step::Install {
+                    line: format!("  Downloading simpipe-{}-cp39-abi3-macosx_11_0_arm64.whl (8.4 MB)", pymode::VERSION),
+                },
+            ] {
+                p.apply(&s);
+            }
+            p
+        };
+        let fail = |msg: &str, p: Option<Progress>| {
+            let mut p = p.unwrap_or_else(|| sample(false));
+            p.fail();
+            let failure = pyflow::classify(msg, &p.log);
+            Sheet::Failed { msg: msg.to_string(), failure, progress: Some(p), candidates: Vec::new() }
+        };
+        self.py.started = Instant::now().checked_sub(std::time::Duration::from_secs(42));
         self.py.sheet = match shot {
             "consent" => Some(Sheet::Consent { found, update: None }),
-            "installing" => Some(Sheet::Installing {
-                phases: vec![Phase::Find, Phase::Venv, Phase::Install],
-                current: Phase::Install,
-                line: "Downloading numpy-2.2.1-cp312-cp312-macosx_14_0_arm64.whl (5.1 MB)".into(),
-                torch: false,
-            }),
+            "installing" => Some(Sheet::Installing(sample(false))),
+            "details" => {
+                self.py.details = true;
+                Some(Sheet::Installing(sample(true)))
+            }
             "installed" => {
                 self.py.state = installed.clone();
                 self.session.settings.python_components = true;
-                Some(Sheet::Installed(installed))
+                let mut p = sample(false);
+                p.apply(&Step::Verify);
+                p.apply(&Step::Done);
+                Some(Sheet::Installed { state: installed.clone(), progress: p, pkgs: pkgs.clone() })
             }
-            "on" => {
-                self.py.state = installed;
+            "on" | "status-update" => {
+                let mut s = installed.clone();
+                if shot == "status-update" {
+                    s.simpipe_version = "0.1.7".into();
+                }
+                self.py.state = s;
                 self.session.settings.python_components = true;
                 None
             }
-            "error" => Some(Sheet::Failed(format!(
-                "no simpipe {v} wheels are published yet for this Python; use `simpipe python enable --wheel FILE` \
-                 (pip said:\nERROR: Could not find a version that satisfies the requirement simpipe=={v}\nERROR: No \
-                 matching distribution found for simpipe=={v})",
-                v = pymode::VERSION
-            ))),
-            "nopython" => Some(Sheet::NoPython(FindError {
+            "turnoff" => {
+                self.py.state = installed.clone();
+                self.session.settings.python_components = true;
+                Some(Sheet::TurnOff { remove: true })
+            }
+            "error" => Some(fail(
+                &format!(
+                    "no simpipe {v} wheels are published yet for this Python; use `simpipe python enable --wheel FILE` \
+                     (pip said:\nERROR: Could not find a version that satisfies the requirement simpipe=={v}\nERROR: \
+                     No matching distribution found for simpipe=={v})",
+                    v = pymode::VERSION
+                ),
+                None,
+            )),
+            "network" => Some(fail(
+                "pip could not install simpipe (exit status: 1):\nWARNING: Retrying (Retry(total=4)) after connection \
+                 broken by 'NewConnectionError: Failed to establish a new connection: [Errno 8] nodename nor servname \
+                 provided, or not known'\nERROR: Could not find a version that satisfies the requirement simpipe",
+                None,
+            )),
+            "proxy" => Some(fail(
+                "pip could not install simpipe (exit status: 1):\nWARNING: Retrying after connection broken by \
+                 'ProxyError('Cannot connect to proxy.', OSError('Tunnel connection failed: 407 Proxy Authentication \
+                 Required'))'",
+                None,
+            )),
+            "disk" => Some(fail(
+                "pip could not install simpipe (exit status: 1):\nERROR: Could not install packages due to an \
+                 OSError: [Errno 28] No space left on device",
+                None,
+            )),
+            "cancelled" => Some(fail(pymode::CANCELLED, None)),
+            "nopython" => Some(Sheet::Failed {
+                msg: "no usable Python 3.9 or newer (64-bit, with venv) was found".into(),
+                failure: Failure::NoPython,
+                progress: None,
                 candidates: vec![
                     ("/usr/local/bin/python3".into(), "Python 3.8.18 is too old (3.9 or newer is needed)".into()),
                     ("python3".into(), "cannot run \"python3\": No such file or directory".into()),
                 ],
-                hints: pymode::find_hints(),
-            })),
-            _ => None,
+            }),
+            "off" => None,
+            other => {
+                self.py_shot_machine(other, &installed);
+                None
+            }
         };
     }
 }
@@ -269,28 +340,6 @@ impl App {
     }
 }
 
-/// The steps of an install, as the sheet's checklist shows them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Find,
-    Venv,
-    Install,
-    Torch,
-    Verify,
-}
-
-impl Phase {
-    fn label(self) -> String {
-        match self {
-            Phase::Find => "Find Python".into(),
-            Phase::Venv => "Create the environment".into(),
-            Phase::Install => format!("Install simpipe {} and NumPy", pymode::VERSION),
-            Phase::Torch => "Install PyTorch (CPU)".into(),
-            Phase::Verify => "Verify".into(),
-        }
-    }
-}
-
 /// What the sheet shows.
 pub enum Sheet {
     /// Probing for a system Python (a thread).
@@ -298,20 +347,41 @@ pub enum Sheet {
     /// What will be installed; Install or Cancel. `update`: the environment
     /// holds another simpipe version.
     Consent { found: SystemPython, update: Option<(String, String)> },
-    /// No usable Python.
-    NoPython(FindError),
-    /// Installing: the phases seen so far and the last pip line.
-    Installing { phases: Vec<Phase>, current: Phase, line: String, torch: bool },
+    /// Installing: the steps and pip's output.
+    Installing(Progress),
     /// Done.
-    Installed(PyModeState),
-    /// Failed or cancelled; nothing was installed.
-    Failed(String),
+    Installed { state: PyModeState, progress: Progress, pkgs: Packages },
+    /// Failed or cancelled; nothing was installed. `candidates`: the
+    /// interpreters tried, when no Python was found.
+    Failed { msg: String, failure: Failure, progress: Option<Progress>, candidates: Vec<(String, String)> },
+    /// Turning the mode off: also remove the environment?
+    TurnOff { remove: bool },
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Found(Result<SystemPython, FindError>),
     Step(Step),
-    Finished(Result<PyModeState, String>),
+    Finished(Result<(PyModeState, Packages), String>),
+}
+
+/// An install as asked (kept for Retry).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Request {
+    pub python: Option<PathBuf>,
+    pub upgrade: bool,
+    pub wheel: Option<PathBuf>,
+}
+
+/// Tests: the backend replaced, so no thread, process or file is touched.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Fake {
+    /// The sender of the messages a real thread would send.
+    pub tx: Option<mpsc::Sender<Msg>>,
+    /// What was asked of the backend, in order.
+    pub calls: Vec<String>,
+    /// The state file's content.
+    pub state: PyModeState,
 }
 
 /// Python-mode state of the app.
@@ -327,9 +397,10 @@ pub struct PyUi {
     install: Option<std::thread::JoinHandle<()>>,
     /// The Settings window was just opened: refresh the state.
     pub refreshed: bool,
-    /// Screenshot mode: scroll Settings to this section.
+    /// Show Settings > Python components (Settings opens there).
     pub scroll_to: bool,
-    pub opened: Option<Instant>,
+    /// When the install started (the elapsed time).
+    pub started: Option<Instant>,
     /// Screenshot mode: the environments folder shown instead of the real one.
     pub shown_root: Option<PathBuf>,
     /// Python units waiting for the user's trust (the per-file sheet).
@@ -340,6 +411,15 @@ pub struct PyUi {
     pub pending_enable: bool,
     /// Screenshot mode: close open popups on the next frame.
     pub close_popups: bool,
+    /// The last install asked for (Retry repeats it).
+    pub last: Option<Request>,
+    /// The sheet's details (pip's output) are shown.
+    pub details: bool,
+    /// The packages of the environment (by its path), once read.
+    pub pkgs: Option<(String, Packages)>,
+    pkgs_rx: Option<mpsc::Receiver<(String, Packages)>>,
+    #[cfg(test)]
+    pub fake: Option<Fake>,
 }
 
 impl Default for PyUi {
@@ -353,12 +433,18 @@ impl Default for PyUi {
             install: None,
             refreshed: false,
             scroll_to: false,
-            opened: None,
+            started: None,
             shown_root: None,
             untrusted: None,
             session_trust: Vec::new(),
             pending_enable: false,
             close_popups: false,
+            last: None,
+            details: false,
+            pkgs: None,
+            pkgs_rx: None,
+            #[cfg(test)]
+            fake: None,
         }
     }
 }
@@ -368,20 +454,111 @@ impl PyUi {
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }
+
+    /// Whether the switch is working (searching, installing).
+    pub fn working(&self) -> bool {
+        matches!(self.sheet, Some(Sheet::Searching | Sheet::Installing(_)))
+    }
+
+    /// Whether a cancel was asked and the install is stopping.
+    pub fn cancelling(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) && self.busy()
+    }
 }
 
 fn mb(bytes: u64) -> String {
     format!("{:.0} MB", bytes as f64 / 1e6)
 }
 
+/// The latest lines of an install's output, for the Events tab.
+fn log_tail(p: &Progress, n: usize) -> String {
+    let k = p.log.len().saturating_sub(n);
+    p.log[k..].join("\n")
+}
+
 impl App {
+    // ------------------------------------------------------------- backend
+    // Every call that touches the disk or starts a process goes through
+    // these, so tests replace them (`PyUi::fake`).
+
+    fn py_backend_state(&mut self) -> PyModeState {
+        #[cfg(test)]
+        if let Some(f) = &mut self.py.fake {
+            f.calls.push("state".into());
+            return f.state.clone();
+        }
+        pymode::state()
+    }
+
+    fn py_backend_disable(&mut self, remove: bool) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(f) = &mut self.py.fake {
+            f.calls.push(format!("disable(remove={remove})"));
+            f.state.enabled = false;
+            if remove {
+                f.state = PyModeState::default();
+            }
+            return Ok(());
+        }
+        pymode::disable(remove)
+    }
+
+    /// Switch on an environment that is there already.
+    fn py_backend_switch_on(&mut self) -> Result<PyModeState, String> {
+        #[cfg(test)]
+        if let Some(f) = &mut self.py.fake {
+            f.calls.push("switch-on".into());
+            f.state.enabled = true;
+            return Ok(f.state.clone());
+        }
+        pymode::enable(&EnableOpts::default(), &mut |_| {}, &AtomicBool::new(false))
+    }
+
+    /// Tests: a channel stands in for the thread; true if it did.
+    #[allow(unused_variables)]
+    fn py_fake_thread(&mut self, what: &str) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &mut self.py.fake {
+            let (tx, rx) = mpsc::channel();
+            f.tx = Some(tx);
+            f.calls.push(what.to_string());
+            self.py.rx = Some(rx);
+            return true;
+        }
+        false
+    }
+
     /// Read the Python-mode state file (cheap; no process).
     pub(crate) fn py_refresh(&mut self) {
         if self.session.capture {
             return;
         }
-        self.py.state = pymode::state();
+        self.py.state = self.py_backend_state();
         self.session.settings.python_components = self.py.state.enabled;
+    }
+
+    // ---------------------------------------------------------------- flow
+
+    /// The switch was flipped.
+    pub(crate) fn py_toggle(&mut self, on: bool, ctx: &egui::Context) {
+        if self.py.working() {
+            return;
+        }
+        if !on {
+            self.py.sheet = Some(Sheet::TurnOff { remove: !self.py.state.env.is_empty() });
+            return;
+        }
+        let s = self.py.state.clone();
+        if s.simpipe_version == pymode::VERSION && (s.python().is_some() || self.py.faked()) {
+            // The environment is there: switch it on.
+            match self.py_backend_switch_on() {
+                Ok(_) => self.log(Level::Info, "Python components are on"),
+                Err(e) => self.log(Level::Error, e),
+            }
+            self.py_refresh();
+        } else {
+            self.py_begin_enable(ctx);
+        }
     }
 
     /// Start looking for a system Python, then show the consent sheet.
@@ -390,7 +567,11 @@ impl App {
             return;
         }
         self.py.sheet = Some(Sheet::Searching);
-        self.py.opened = Some(Instant::now());
+        self.py.details = false;
+        self.py.cancel = Arc::new(AtomicBool::new(false));
+        if self.py_fake_thread("find") {
+            return;
+        }
         let hint = Some(self.session.settings.python_path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from);
         let (tx, rx) = mpsc::channel();
         self.py.rx = Some(rx);
@@ -403,17 +584,25 @@ impl App {
     }
 
     /// Run the install on a worker thread.
-    fn py_install(&mut self, ctx: &egui::Context, python: PathBuf, upgrade: bool) {
+    fn py_install(&mut self, ctx: &egui::Context, req: Request) {
+        if self.py.busy() {
+            return;
+        }
         let torch = self.py.torch;
-        self.py.sheet =
-            Some(Sheet::Installing { phases: vec![Phase::Find], current: Phase::Find, line: String::new(), torch });
+        self.py.last = Some(req.clone());
+        self.py.sheet = Some(Sheet::Installing(Progress::new(torch)));
+        self.py.started = Some(Instant::now());
         self.py.cancel = Arc::new(AtomicBool::new(false));
+        if self.py_fake_thread(&format!("install(torch={torch}, upgrade={}, wheel={:?})", req.upgrade, req.wheel)) {
+            return;
+        }
         let cancel = self.py.cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.py.rx = Some(rx);
         let ctx = ctx.clone();
         self.py.install = Some(std::thread::spawn(move || {
-            let o = EnableOpts { python: Some(python), torch, upgrade, ..Default::default() };
+            let o =
+                EnableOpts { python: req.python, torch, upgrade: req.upgrade, wheel: req.wheel, ..Default::default() };
             let tx2 = tx.clone();
             let c2 = ctx.clone();
             let r = pymode::enable(
@@ -424,6 +613,11 @@ impl App {
                 },
                 &cancel,
             );
+            // What the environment holds, for the success view.
+            let r = r.map(|s| {
+                let pk = s.python().map(|p| pyflow::probe_packages(&p)).unwrap_or_default();
+                (s, pk)
+            });
             let _ = tx.send(Msg::Finished(r));
             ctx.request_repaint();
         }));
@@ -441,28 +635,29 @@ impl App {
         }
     }
 
-    /// Turn the mode off at once (the environment stays).
-    fn py_disable(&mut self) {
-        match pymode::disable(false) {
+    /// Turn the mode off (and remove the environment if asked).
+    fn py_turn_off(&mut self, remove: bool) {
+        let freed = self.py.state.env_bytes;
+        match self.py_backend_disable(remove) {
+            Ok(()) if remove && freed > 0 => {
+                self.log(Level::Info, format!("Python components are off; environment removed ({} freed)", mb(freed)))
+            }
             Ok(()) => self.log(Level::Info, "Python components are off"),
             Err(e) => self.log(Level::Error, e),
         }
-        self.py_refresh();
-    }
-
-    fn py_remove(&mut self) {
-        let freed = self.py.state.env_bytes;
-        match pymode::disable(true) {
-            Ok(()) => self.toast(Level::Info, format!("Python environment removed ({} freed)", mb(freed))),
-            Err(e) => self.log(Level::Error, e),
-        }
+        self.py.pkgs = None;
         self.py_refresh();
     }
 
     /// Messages from the find/install thread.
-    fn py_poll(&mut self) {
+    pub(crate) fn py_poll(&mut self) {
+        if let Some(rx) = &self.py.pkgs_rx {
+            if let Ok(p) = rx.try_recv() {
+                self.py.pkgs = Some(p);
+                self.py.pkgs_rx = None;
+            }
+        }
         let Some(rx) = &self.py.rx else { return };
-        let mut done = false;
         let mut finished = None;
         let mut msgs = Vec::new();
         let gone = loop {
@@ -478,39 +673,26 @@ impl App {
                 "internal error: the Python setup stopped unexpectedly; nothing was installed".into(),
             )));
         }
+        let mut done = false;
         for m in msgs {
             match m {
                 Msg::Found(Ok(found)) => {
-                    let update = pymode::needs_upgrade();
+                    let update = if !self.py.faked() { pymode::needs_upgrade() } else { None };
                     self.py.sheet = Some(Sheet::Consent { found, update });
                     done = true;
                 }
                 Msg::Found(Err(e)) => {
-                    self.py.sheet = Some(Sheet::NoPython(e));
+                    self.py.sheet = Some(Sheet::Failed {
+                        msg: e.to_string(),
+                        failure: Failure::NoPython,
+                        progress: None,
+                        candidates: e.candidates.clone(),
+                    });
                     done = true;
                 }
                 Msg::Step(s) => {
-                    if let Some(Sheet::Installing { phases, current, line, .. }) = &mut self.py.sheet {
-                        let p = match s {
-                            Step::FindPython => Some(Phase::Find),
-                            Step::CreateVenv => Some(Phase::Venv),
-                            Step::Install { line: l } => {
-                                *line = l;
-                                Some(Phase::Install)
-                            }
-                            Step::InstallTorch { line: l } => {
-                                *line = l;
-                                Some(Phase::Torch)
-                            }
-                            Step::Verify => Some(Phase::Verify),
-                            Step::Done => None,
-                        };
-                        if let Some(p) = p {
-                            if !phases.contains(&p) {
-                                phases.push(p);
-                            }
-                            *current = p;
-                        }
+                    if let Some(Sheet::Installing(p)) = &mut self.py.sheet {
+                        p.apply(&s);
                     }
                 }
                 Msg::Finished(r) => finished = Some(r),
@@ -518,128 +700,238 @@ impl App {
         }
         if let Some(r) = finished {
             done = true;
+            let mut progress = match self.py.sheet.take() {
+                Some(Sheet::Installing(p)) => p,
+                _ => Progress::new(self.py.torch),
+            };
             match r {
-                Ok(s) => {
+                Ok((s, pkgs)) => {
+                    progress.apply(&Step::Done);
+                    let numpy = pkgs.numpy.as_deref().map(|v| format!(", NumPy {v}")).unwrap_or_default();
                     self.log(
                         Level::Info,
-                        format!("Python components are on: Python {}, environment {}", s.python_version, s.env),
+                        format!(
+                            "Python components are on: Python {}{numpy}, environment {}\n{}",
+                            s.python_version,
+                            s.env,
+                            log_tail(&progress, 200)
+                        ),
                     );
-                    self.py.sheet = Some(Sheet::Installed(s));
+                    self.py.pkgs = Some((s.env.clone(), pkgs.clone()));
+                    self.py.sheet = Some(Sheet::Installed { state: s, progress, pkgs });
                 }
-                Err(e) => self.py.sheet = Some(Sheet::Failed(e)),
+                Err(e) => {
+                    progress.fail();
+                    let failure = pyflow::classify(&e, &progress.log);
+                    if failure == Failure::Cancelled {
+                        self.log(Level::Info, "Python components: the install was cancelled; nothing was installed");
+                    } else {
+                        self.log(
+                            Level::Error,
+                            format!(
+                                "Python components were not installed: {}\n{e}\n{}",
+                                failure.title(),
+                                log_tail(&progress, 200)
+                            ),
+                        );
+                    }
+                    self.py.sheet =
+                        Some(Sheet::Failed { msg: e, failure, progress: Some(progress), candidates: Vec::new() });
+                }
             }
             self.py_refresh();
         }
         if done {
             self.py.rx = None;
+            self.py.install = None;
         }
     }
 
-    /// The Python components section of the Settings window.
-    pub(crate) fn python_settings_section(&mut self, ui: &mut egui::Ui) {
+    /// Read the environment's packages in the background (once per
+    /// environment, only while the mode is on).
+    fn py_want_packages(&mut self) {
+        let env = self.py.state.env.clone();
+        if self.session.capture
+            || env.is_empty()
+            || self.py.pkgs_rx.is_some()
+            || self.py.pkgs.as_ref().is_some_and(|(e, _)| *e == env)
+            || self.py.faked()
+        {
+            return;
+        }
+        let Some(py) = self.py.state.python() else { return };
+        let (tx, rx) = mpsc::channel();
+        self.py.pkgs_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send((env, pyflow::probe_packages(&py)));
+        });
+    }
+
+    // ------------------------------------------------------------ Settings
+
+    /// The switch row of Settings > Python components.
+    pub(crate) fn python_switch(&mut self, ui: &mut egui::Ui) {
         if !self.py.refreshed {
             self.py.refreshed = true;
             self.py_refresh();
         }
-        let r = ui.label(theme::caption("Python components"));
-        if self.py.scroll_to {
-            r.scroll_to_me(Some(egui::Align::TOP));
-            self.py.scroll_to = false;
+        if std::mem::take(&mut self.py.scroll_to) {
+            ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
-        let mut on = self.session.settings.python_components;
-        let resp = ui.checkbox(&mut on, "Python components (development mode)");
-        ui.label(theme::hint(
-            "Run custom hardware components written in Python. Slower simulation; installs a private Python \
-             environment on first use.",
-        ));
+        let working = self.py.working() || self.py.cancelling();
+        let mut on = self.session.settings.python_components || working;
+        let state = if working {
+            "Setting up"
+        } else if on {
+            "On"
+        } else {
+            "Off"
+        };
+        let resp = widgets::switch_large(ui, &mut on, working);
+        self.marks.insert("python:switch".into(), resp.rect);
+        ui.label(RichText::new(state).size(12.5).family(theme::semibold()).color(if on {
+            theme::SUCCESS
+        } else {
+            theme::TEXT_3
+        }));
         if resp.changed() {
-            if on {
-                if self.py.state.simpipe_version == pymode::VERSION && self.py.state.python().is_some() {
-                    // The environment is there: switch it on.
-                    match pymode::enable(&EnableOpts::default(), &mut |_| {}, &AtomicBool::new(false)) {
-                        Ok(_) => self.log(Level::Info, "Python components are on"),
-                        Err(e) => self.log(Level::Error, e),
-                    }
-                    self.py_refresh();
-                } else {
-                    self.py_begin_enable(ui.ctx());
-                }
-            } else {
-                self.py_disable();
-            }
+            self.py_toggle(on, ui.ctx());
         }
+    }
+
+    /// Settings > Python components > Environment: its status and actions.
+    pub(crate) fn python_env_block(&mut self, ui: &mut egui::Ui) {
         let s = self.py.state.clone();
-        if s.enabled && s.simpipe_version != pymode::VERSION && !s.simpipe_version.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                widgets::icon(ui, Icon::Warn, 14.0, theme::WARN);
-                ui.label(
-                    RichText::new(format!(
-                        "The environment was set up for simpipe {}; this is {}.",
-                        s.simpipe_version,
-                        pymode::VERSION
-                    ))
-                    .color(theme::WARN),
-                );
-                if widgets::button(ui, None, "Update", Kind::Primary).clicked() {
-                    self.py_begin_enable(ui.ctx());
-                }
+        let present = s.python().is_some() || self.session.capture || self.py.faked();
+        if s.enabled {
+            self.py_want_packages();
+        }
+        if s.enabled && present {
+            let pk = self.py.pkgs.as_ref().filter(|(e, _)| *e == s.env).map(|(_, p)| p.clone());
+            let fact = |ui: &mut egui::Ui, k: &str, v: &str, c: egui::Color32| {
+                ui.label(RichText::new(k).size(12.5).color(theme::TEXT_3));
+                ui.label(RichText::new(v).size(13.0).family(theme::semibold()).color(c));
+                ui.end_row();
+            };
+            egui::Grid::new("py-status").num_columns(2).spacing([22.0, 7.0]).show(ui, |ui| {
+                fact(ui, "Python", &s.python_version, theme::TEXT);
+                let numpy = pk.as_ref().map_or("...".to_string(), |p| p.numpy.clone().unwrap_or("missing".into()));
+                fact(ui, "NumPy", &numpy, theme::TEXT);
+                let torch = match (&pk, s.torch) {
+                    (Some(Packages { torch: Some(v), .. }), _) => (v.clone(), theme::TEXT),
+                    (_, true) => ("installed".into(), theme::TEXT),
+                    _ => ("not installed".into(), theme::TEXT_3),
+                };
+                fact(ui, "PyTorch", &torch.0, torch.1);
+                let ver_c = if s.simpipe_version == pymode::VERSION { theme::TEXT } else { theme::WARN };
+                fact(ui, "simpipe", &s.simpipe_version, ver_c);
+                fact(ui, "Size", &mb(s.env_bytes), theme::TEXT);
             });
-        } else if s.enabled && (s.python().is_some() || self.session.capture) {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                widgets::stat_pill(ui, "Python", &s.python_version, theme::TEXT);
-                widgets::stat_pill(ui, "simpipe", &s.simpipe_version, theme::TEXT);
-                widgets::stat_pill(
-                    ui,
-                    "PyTorch",
-                    if s.torch { "yes" } else { "no" },
-                    if s.torch { theme::SUCCESS } else { theme::TEXT_2 },
-                );
-                widgets::stat_pill(ui, "Size", &mb(s.env_bytes), theme::TEXT);
-            });
-            ui.label(theme::hint(format!("Environment: {}", s.env)));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if !s.torch && widgets::button(ui, None, "Add PyTorch", Kind::Secondary).clicked() {
+                ui.label(RichText::new(&s.env).monospace().size(11.5).color(theme::TEXT_3));
+            });
+            ui.add_space(10.0);
+            let outdated = s.simpipe_version != pymode::VERSION;
+            if outdated {
+                ui.horizontal_wrapped(|ui| {
+                    widgets::icon(ui, Icon::Warn, 14.0, theme::WARN);
+                    ui.label(
+                        RichText::new(format!(
+                            "Set up for simpipe {}; this is {}. Update it to run Python components.",
+                            s.simpipe_version,
+                            pymode::VERSION
+                        ))
+                        .color(theme::WARN),
+                    );
+                });
+                ui.add_space(8.0);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if outdated {
+                    if widgets::button(ui, Some(Icon::Upload), &format!("Update to {}", pymode::VERSION), Kind::Primary)
+                        .clicked()
+                    {
+                        self.py_begin_enable(ui.ctx());
+                    }
+                } else if !s.torch
+                    && widgets::button(ui, Some(Icon::Plus), "Add PyTorch", Kind::Secondary)
+                        .on_hover_text("Install PyTorch (CPU) into the environment")
+                        .clicked()
+                {
                     self.py.torch = true;
                     self.py_begin_enable(ui.ctx());
                 }
-                if widgets::button(ui, Some(Icon::Open), "Open folder", Kind::Ghost).clicked() {
-                    open_in_file_manager(&pymode::python_root());
+                if widgets::button(ui, Some(Icon::Reset), "Repair", Kind::Secondary)
+                    .on_hover_text("Build the environment again from scratch (the current one stays until it works)")
+                    .clicked()
+                {
+                    self.py.last = Some(Request { upgrade: true, ..Default::default() });
+                    self.py_begin_enable(ui.ctx());
+                }
+                if widgets::button(ui, Some(Icon::Open), "Open folder", Kind::Ghost).clicked() && !self.session.capture
+                {
+                    open_in_file_manager(std::path::Path::new(&s.env));
+                }
+                if widgets::button(ui, Some(Icon::Close), "Remove...", Kind::Ghost)
+                    .on_hover_text("Turn Python components off and delete the environment")
+                    .clicked()
+                {
+                    self.py.sheet = Some(Sheet::TurnOff { remove: true });
                 }
             });
         } else if s.enabled {
-            ui.label(
-                RichText::new("Its environment is missing: tick the box again to reinstall it.").color(theme::WARN),
-            );
-        } else if !s.env.is_empty() {
             ui.horizontal_wrapped(|ui| {
-                ui.label(theme::hint(format!("The Python environment is kept ({}).", mb(s.env_bytes))));
-                if widgets::button(
-                    ui,
-                    None,
-                    &format!("Remove the Python environment (frees {})", mb(s.env_bytes)),
-                    Kind::Secondary,
-                )
-                .clicked()
-                {
-                    self.py_remove();
+                widgets::icon(ui, Icon::Warn, 14.0, theme::WARN);
+                ui.label(RichText::new("The environment is missing.").color(theme::WARN));
+                if widgets::button(ui, Some(Icon::Reset), "Repair", Kind::Primary).clicked() {
+                    self.py_begin_enable(ui.ctx());
                 }
             });
+        } else if !s.env.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::dim(format!(
+                    "Kept on disk ({}), so turning the switch on again is instant.",
+                    mb(s.env_bytes)
+                )));
+            });
+            ui.add_space(8.0);
+            if widgets::button(
+                ui,
+                Some(Icon::Close),
+                &format!("Remove it (frees {})", mb(s.env_bytes)),
+                Kind::Secondary,
+            )
+            .clicked()
+            {
+                self.py_turn_off(true);
+            }
+        } else {
+            ui.label(theme::dim(format!(
+                "Not installed. Turning the switch on shows what will be installed (about {} MB) and asks first.",
+                pymode::BASE_SIZE_MB
+            )));
         }
-        ui.horizontal_wrapped(|ui| {
-            let path = self.session.settings.python_path.clone();
-            ui.label(theme::hint(if path.is_empty() {
-                "Interpreter: found automatically".to_string()
-            } else {
-                format!("Interpreter: {path}")
-            }));
-            if widgets::button(ui, None, "Choose interpreter...", Kind::Ghost).clicked() {
-                self.py_choose_interpreter();
-            }
-            if !path.is_empty() && widgets::button(ui, None, "Automatic", Kind::Ghost).clicked() {
-                self.session.settings.python_path.clear();
-            }
-        });
+    }
+
+    /// Settings > Python components > Interpreter.
+    pub(crate) fn python_interpreter_control(&mut self, ui: &mut egui::Ui) {
+        let path = self.session.settings.python_path.clone();
+        if !path.is_empty() && widgets::icon_button(ui, Icon::Close, "Find it automatically again").clicked() {
+            self.session.settings.python_path.clear();
+        }
+        if widgets::button(ui, None, "Choose...", Kind::Secondary).clicked() {
+            self.py_choose_interpreter();
+        }
+        let font = FontId::proportional(12.5);
+        let shown = if path.is_empty() { "Found automatically".to_string() } else { path.clone() };
+        let (txt, _) = crate::app::elide(ui, &shown, &font, ui.available_width() - 4.0);
+        let r =
+            ui.label(RichText::new(txt).font(font).color(if path.is_empty() { theme::TEXT_3 } else { theme::TEXT }));
+        if !path.is_empty() {
+            r.on_hover_text(path);
+        }
     }
 
     fn py_choose_interpreter(&mut self) {
@@ -651,7 +943,20 @@ impl App {
         }
     }
 
-    /// The consent / install sheet, above Settings.
+    fn py_choose_wheel(&mut self) -> Option<PathBuf> {
+        if self.session.capture {
+            return None;
+        }
+        crate::dialogs::FileDialog::new()
+            .set_title("Choose a simpipe wheel file")
+            .add_filter("Python wheel", &["whl"])
+            .pick_file()
+    }
+
+    // --------------------------------------------------------------- sheet
+
+    /// The guided install sheet (and the turn-off confirmation), above
+    /// Settings.
     pub(crate) fn python_sheet(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.py.close_popups) {
             egui::Popup::close_all(ctx);
@@ -663,24 +968,25 @@ impl App {
         if self.py.sheet.is_none() {
             return;
         }
-        if matches!(self.py.sheet, Some(Sheet::Searching | Sheet::Installing { .. })) {
+        if self.py.working() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         let title = match &self.py.sheet {
             Some(Sheet::Consent { update: Some(_), .. }) => "Update Python components",
-            Some(Sheet::Installing { .. }) => "Installing Python components",
-            Some(Sheet::Installed(_)) => "Python components are on",
-            Some(Sheet::Failed(_)) | Some(Sheet::NoPython(_)) => "Python components",
+            Some(Sheet::Installing(_)) => "Setting up Python components",
+            Some(Sheet::Installed { .. }) => "Python components",
+            Some(Sheet::Failed { .. }) => "Python components",
+            Some(Sheet::TurnOff { .. }) => "Turn off Python components?",
             _ => "Turn on Python components",
         };
         let mut action: Option<SheetAction> = None;
-        let width = 540.0f32.min(ctx.content_rect().width() - 80.0).max(300.0);
-        let busy = matches!(self.py.sheet, Some(Sheet::Installing { .. }));
+        let width = 560.0f32.min(ctx.content_rect().width() - 80.0).max(320.0);
+        let busy = self.py.working();
         let resp = sheet_modal(ctx, "python-sheet", title, width, |ui| {
             action = self.python_sheet_body(ui);
         });
-        // Escape or a click outside closes it, except while installing.
-        if resp.should_close() && !busy && action.is_none() && !matches!(self.py.sheet, Some(Sheet::Searching)) {
+        // Escape or a click outside closes it, except while working.
+        if resp.should_close() && !busy && action.is_none() {
             action = Some(SheetAction::Close);
         }
         if let Some(a) = action {
@@ -688,23 +994,53 @@ impl App {
         }
     }
 
-    fn py_sheet_action(&mut self, ctx: &egui::Context, a: SheetAction) {
+    pub(crate) fn py_sheet_action(&mut self, ctx: &egui::Context, a: SheetAction) {
         match a {
             SheetAction::Close => {
+                if matches!(self.py.sheet, Some(Sheet::Searching)) {
+                    // The search thread ends on its own; its answer is dropped.
+                    self.py.rx = None;
+                }
                 self.py.sheet = None;
                 self.py.torch = false;
+                self.py.details = false;
                 self.py_refresh();
             }
-            SheetAction::Cancel => {
-                self.py.cancel.store(true, Ordering::Relaxed);
-            }
-            SheetAction::Install(python, upgrade) => self.py_install(ctx, python, upgrade),
-            SheetAction::Retry => self.py_begin_enable(ctx),
+            SheetAction::Cancel => self.py.cancel.store(true, Ordering::Relaxed),
+            SheetAction::Install(req) => self.py_install(ctx, req),
+            SheetAction::Retry(failure) => match (&self.py.last, failure) {
+                (Some(req), f) if f != Failure::NoPython => {
+                    let req = req.clone();
+                    self.py_install(ctx, req);
+                }
+                _ => self.py_begin_enable(ctx),
+            },
             SheetAction::Choose => {
                 self.py_choose_interpreter();
                 if !self.session.settings.python_path.is_empty() {
                     self.py_begin_enable(ctx);
                 }
+            }
+            SheetAction::Wheel => {
+                if let Some(w) = self.py_choose_wheel() {
+                    let python = self.py.last.as_ref().and_then(|r| r.python.clone());
+                    self.py_install(ctx, Request { python, upgrade: false, wheel: Some(w) });
+                }
+            }
+            SheetAction::TurnOff(remove) => {
+                self.py.sheet = None;
+                self.py_turn_off(remove);
+            }
+            SheetAction::TryExample => {
+                self.py.sheet = None;
+                self.session.settings_open = false;
+                self.set_arch("mac-soc-py", None);
+                self.tab = crate::app::Tab::Home;
+                self.toast(Level::Info, "mac-soc-py is the machine: pick a program to run it");
+            }
+            SheetAction::Copy(text) => {
+                ctx.copy_text(text);
+                self.toast(Level::Info, "Details copied to the clipboard");
             }
         }
     }
@@ -713,11 +1049,12 @@ impl App {
         let mut act = None;
         match &self.py.sheet {
             Some(Sheet::Searching) => {
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
-                    ui.label(theme::dim("Looking for Python on this computer..."));
+                    ui.label(theme::dim("Looking for Python 3.9 or newer on this computer..."));
                 });
-                ui.add_space(6.0);
+                ui.add_space(14.0);
                 buttons_right(ui, |ui| {
                     if widgets::button(ui, None, "Cancel", Kind::Secondary).clicked() {
                         act = Some(SheetAction::Close);
@@ -725,208 +1062,46 @@ impl App {
                 });
             }
             Some(Sheet::Consent { found, update }) => {
-                warning_card(
-                    ui,
-                    &[
-                        "Components written in Python run inside the simulation. Expect 1.2x to several times slower \
-                     runs, depending on how often programs call them.",
-                        "Only run architectures you trust: a component runs Python code.",
-                    ],
-                );
+                let (found, update) = (found.clone(), update.clone());
+                act = self.consent_body(ui, &found, update.as_ref());
+            }
+            Some(Sheet::Installing(p)) => {
+                let p = p.clone();
+                act = self.installing_body(ui, &p);
+            }
+            Some(Sheet::Installed { state, progress, pkgs }) => {
+                let (state, progress, pkgs) = (state.clone(), progress.clone(), pkgs.clone());
+                act = self.installed_body(ui, &state, &progress, &pkgs);
+            }
+            Some(Sheet::Failed { msg, failure, progress, candidates }) => {
+                let (msg, failure, progress, candidates) =
+                    (msg.clone(), *failure, progress.clone(), candidates.clone());
+                act = self.failed_body(ui, &msg, failure, progress.as_ref(), &candidates);
+            }
+            Some(Sheet::TurnOff { remove }) => {
+                let mut remove = *remove;
+                let s = self.py.state.clone();
+                ui.label(theme::dim("Architectures with Python components will not run until you turn this on again."));
                 ui.add_space(10.0);
-                if let Some((env, bin)) = update {
-                    ui.label(theme::dim(format!(
-                        "The environment was set up for simpipe {env}. Updating installs simpipe {bin} beside it, \
-                         then removes the old one."
-                    )));
-                    ui.add_space(6.0);
+                if !s.env.is_empty() || self.session.capture {
+                    ui.checkbox(
+                        &mut remove,
+                        format!("Also remove the Python environment (frees {})", mb(s.env_bytes.max(1))),
+                    );
+                    ui.label(theme::hint("Keeping it makes turning on again instant."));
                 }
-                ui.label(theme::caption("What will be installed"));
-                let root = self.py.shown_root.clone().unwrap_or_else(pymode::python_root);
-                let loc = root.join(format!("env-{}", pymode::VERSION));
-                let font = egui::FontId::proportional(13.5);
-                let label_w = ["Interpreter", "Location", "Source", "Size"]
-                    .iter()
-                    .map(|l| ui.painter().layout_no_wrap(l.to_string(), font.clone(), theme::TEXT_3).size().x)
-                    .fold(0.0f32, f32::max);
-                egui::Grid::new("py-consent").num_columns(2).spacing([16.0, 6.0]).min_col_width(label_w + 2.0).show(
-                    ui,
-                    |ui| {
-                        row(
-                            ui,
-                            "Interpreter",
-                            &format!("Python {}", found.version),
-                            Some(&found.path.display().to_string()),
-                        );
-                        row(ui, "Location", &loc.display().to_string(), None);
-                        row(
-                            ui,
-                            "Source",
-                            &format!("GitHub release v{} (simpipe and NumPy)", pymode::VERSION),
-                            Some(&pymode::release_assets_url(pymode::VERSION)),
-                        );
-                        let (lo, hi) = pymode::TORCH_SIZE_MB;
-                        let size = if self.py.torch {
-                            format!("about {} MB, plus {lo} to {hi} MB for PyTorch", pymode::BASE_SIZE_MB)
-                        } else {
-                            format!("about {} MB", pymode::BASE_SIZE_MB)
-                        };
-                        row(ui, "Size", &size, None);
-                    },
-                );
-                ui.add_space(4.0);
-                ui.label(theme::hint("pip uses your pip configuration (proxies, mirrors)."));
-                ui.add_space(8.0);
-                let (lo, hi) = pymode::TORCH_SIZE_MB;
-                ui.checkbox(&mut self.py.torch, format!("Also install PyTorch (CPU, about {lo} to {hi} MB)"));
-                ui.add_space(10.0);
-                let (exe, upd) = (found.path.clone(), update.is_some());
+                if let Some(Sheet::TurnOff { remove: r }) = &mut self.py.sheet {
+                    *r = remove;
+                }
+                ui.add_space(14.0);
                 buttons_right(ui, |ui| {
-                    let label = if upd { "Update" } else { "Install" };
-                    if widgets::button(ui, None, label, Kind::Primary).clicked() {
-                        act = Some(SheetAction::Install(exe.clone(), upd));
+                    let label = if remove { "Turn off and remove" } else { "Turn off" };
+                    let ok = widgets::button(ui, None, label, Kind::Reset);
+                    self.marks.insert("python:turnoff".into(), ok.rect);
+                    if ok.clicked() {
+                        act = Some(SheetAction::TurnOff(remove));
                     }
                     if widgets::button(ui, None, "Cancel", Kind::Secondary).clicked() {
-                        act = Some(SheetAction::Close);
-                    }
-                });
-            }
-            Some(Sheet::NoPython(e)) => {
-                status_line(ui, Icon::Warn, theme::WARN, "No usable Python was found");
-                ui.label(theme::dim("Python components need Python 3.9 or newer (64-bit, standard build)."));
-                ui.add_space(6.0);
-                for h in e.hints.iter().filter(|h| !h.starts_with("Or name an interpreter")) {
-                    ui.label(theme::hint(h.replace("`", "")));
-                }
-                ui.hyperlink_to("python.org/downloads", "https://www.python.org/downloads/");
-                if !e.candidates.is_empty() {
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(theme::hint(format!("{} interpreters tried", e.candidates.len())))
-                        .id_salt("py-tried")
-                        .show(ui, |ui| {
-                            for (c, why) in &e.candidates {
-                                ui.label(
-                                    RichText::new(format!("{c}: {why}")).monospace().size(11.5).color(theme::TEXT_3),
-                                );
-                            }
-                        });
-                }
-                ui.add_space(10.0);
-                buttons_right(ui, |ui| {
-                    if widgets::button(ui, None, "Choose interpreter...", Kind::Primary).clicked() {
-                        act = Some(SheetAction::Choose);
-                    }
-                    if widgets::button(ui, None, "Close", Kind::Secondary).clicked() {
-                        act = Some(SheetAction::Close);
-                    }
-                });
-            }
-            Some(Sheet::Installing { phases, current, line, torch }) => {
-                let mut all = vec![Phase::Find, Phase::Venv, Phase::Install];
-                if *torch {
-                    all.push(Phase::Torch);
-                }
-                all.push(Phase::Verify);
-                for p in &all {
-                    let state = if p == current {
-                        Check::Current
-                    } else if phases.contains(p) {
-                        Check::Done
-                    } else {
-                        Check::Pending
-                    };
-                    check_line(ui, &p.label(), state);
-                }
-                ui.add_space(8.0);
-                indeterminate_bar(ui);
-                ui.add_space(4.0);
-                let l: String = line.chars().take(110).collect();
-                ui.label(
-                    RichText::new(if l.is_empty() { " ".into() } else { l })
-                        .monospace()
-                        .size(11.5)
-                        .color(theme::TEXT_3),
-                );
-                ui.add_space(8.0);
-                let cancelling = self.py.cancel.load(Ordering::Relaxed);
-                buttons_right(ui, |ui| {
-                    ui.add_enabled_ui(!cancelling, |ui| {
-                        if widgets::button(
-                            ui,
-                            None,
-                            if cancelling { "Cancelling..." } else { "Cancel" },
-                            Kind::Secondary,
-                        )
-                        .clicked()
-                        {
-                            act = Some(SheetAction::Cancel);
-                        }
-                    });
-                });
-            }
-            Some(Sheet::Installed(s)) => {
-                status_line(ui, Icon::Check, theme::SUCCESS, "Python components are ready");
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    widgets::stat_pill(ui, "Python", &s.python_version, theme::TEXT);
-                    widgets::stat_pill(ui, "simpipe", &s.simpipe_version, theme::TEXT);
-                    widgets::stat_pill(
-                        ui,
-                        "PyTorch",
-                        if s.torch { "yes" } else { "no" },
-                        if s.torch { theme::SUCCESS } else { theme::TEXT_2 },
-                    );
-                    widgets::stat_pill(ui, "Size", &mb(s.env_bytes), theme::TEXT);
-                });
-                if self.py.torch && !s.torch {
-                    ui.label(
-                        RichText::new(
-                            "PyTorch could not be installed; the rest is ready. See the log for pip's message.",
-                        )
-                        .color(theme::WARN),
-                    );
-                }
-                ui.label(theme::hint(
-                    "Architectures with Python components now run from the machine picker. They run in this \
-                     environment, at full speed: pausing and stepping are not available for them.",
-                ));
-                ui.add_space(10.0);
-                buttons_right(ui, |ui| {
-                    if widgets::button(ui, None, "Done", Kind::Primary).clicked() {
-                        act = Some(SheetAction::Close);
-                    }
-                });
-            }
-            Some(Sheet::Failed(msg)) => {
-                let cancelled = msg == pymode::CANCELLED;
-                status_line(
-                    ui,
-                    Icon::Warn,
-                    if cancelled { theme::WARN } else { theme::ERROR },
-                    if cancelled { "Cancelled" } else { "The installation failed" },
-                );
-                ui.label(theme::dim("Nothing was installed."));
-                if !cancelled {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(theme::BG)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(6)
-                        .inner_margin(Margin::same(10))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(msg).monospace().size(11.5).color(theme::TEXT_2));
-                            });
-                        });
-                }
-                ui.add_space(10.0);
-                buttons_right(ui, |ui| {
-                    if widgets::button(ui, None, "Try again", Kind::Primary).clicked() {
-                        act = Some(SheetAction::Retry);
-                    }
-                    if widgets::button(ui, None, "Close", Kind::Secondary).clicked() {
                         act = Some(SheetAction::Close);
                     }
                 });
@@ -935,21 +1110,487 @@ impl App {
         }
         act
     }
+
+    fn consent_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        found: &SystemPython,
+        update: Option<&(String, String)>,
+    ) -> Option<SheetAction> {
+        let mut act = None;
+        if let Some((env, bin)) = update {
+            ui.label(theme::dim(format!(
+                "The environment was set up for simpipe {env}. Updating installs simpipe {bin} beside it, then \
+                 removes the old one."
+            )));
+            ui.add_space(10.0);
+        }
+        ui.label(theme::caption("simpipe will set up"));
+        ui.add_space(8.0);
+        let root = self.py.shown_root.clone().unwrap_or_else(pymode::python_root);
+        let loc = root.join(format!("env-{}", pymode::VERSION));
+        let (lo, hi) = pymode::TORCH_SIZE_MB;
+        egui::Frame::new()
+            .fill(theme::BG)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(14, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 10.0;
+                plan_row(
+                    ui,
+                    Icon::Code,
+                    &format!("Python {}", found.version),
+                    &format!("Found at {}", found.path.display()),
+                );
+                plan_row(
+                    ui,
+                    Icon::Open,
+                    "A private environment",
+                    &format!("In {}. Nothing else on this computer changes.", loc.display()),
+                );
+                plan_row(
+                    ui,
+                    Icon::Upload,
+                    &format!("simpipe {} components and NumPy", pymode::VERSION),
+                    &format!("About {} MB, from the simpipe v{} release", pymode::BASE_SIZE_MB, pymode::VERSION),
+                );
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let r = ui.checkbox(&mut self.py.torch, "");
+                    self.marks.insert("python:torch".into(), r.rect);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("PyTorch (CPU), optional").family(theme::semibold()).color(theme::TEXT));
+                        ui.label(
+                            RichText::new(format!("{lo} to {hi} MB more, for components written with PyTorch"))
+                                .size(12.0)
+                                .color(theme::TEXT_3),
+                        );
+                    });
+                });
+            });
+        ui.add_space(8.0);
+        let total = if self.py.torch {
+            format!("In all: about {} to {} MB", pymode::BASE_SIZE_MB + lo, pymode::BASE_SIZE_MB + hi)
+        } else {
+            format!("In all: about {} MB", pymode::BASE_SIZE_MB)
+        };
+        ui.horizontal(|ui| {
+            ui.label(theme::hint("pip uses your pip configuration (proxies, mirrors)."));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(total).size(12.5).family(theme::semibold()).color(theme::TEXT_2));
+            });
+        });
+        ui.add_space(10.0);
+        warning_card(
+            ui,
+            &[
+                "Simulations with Python components run slower: from 1.2x to several times, depending on how often \
+                 programs call them.",
+                "Only run architectures you trust: a component runs Python code.",
+            ],
+        );
+        ui.add_space(14.0);
+        let exe = found.path.clone();
+        let upd = update.is_some();
+        ui.horizontal(|ui| {
+            if widgets::button(ui, None, "Install from a wheel file...", Kind::Ghost)
+                .on_hover_text("Offline: install simpipe from a .whl file you downloaded")
+                .clicked()
+            {
+                act = Some(SheetAction::Wheel);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if upd { "Update" } else { "Install" };
+                let ok = widgets::button(ui, None, label, Kind::Primary);
+                self.marks.insert("python:install".into(), ok.rect);
+                if ok.clicked() {
+                    let upgrade = upd || self.py.last.as_ref().is_some_and(|r| r.upgrade);
+                    act = Some(SheetAction::Install(Request { python: Some(exe.clone()), upgrade, wheel: None }));
+                }
+                if widgets::button(ui, None, "Cancel", Kind::Secondary).clicked() {
+                    act = Some(SheetAction::Close);
+                }
+            });
+        });
+        act
+    }
+
+    fn installing_body(&mut self, ui: &mut egui::Ui, p: &Progress) -> Option<SheetAction> {
+        let mut act = None;
+        for ph in p.phases() {
+            let detail = match (ph, p.state(ph)) {
+                (Phase::Install, StepState::Current | StepState::Done) if p.downloaded > 0 => {
+                    format!("{:.1} MB downloaded", p.downloaded as f64 / 1e6)
+                }
+                (Phase::Torch, StepState::Warned) => "not installed".to_string(),
+                _ => String::new(),
+            };
+            step_row(ui, &ph.label(), p.state(ph), &detail);
+        }
+        ui.add_space(12.0);
+        progress_bar(ui, p.fraction());
+        ui.add_space(6.0);
+        let elapsed = self.py.started.map_or(0, |t| t.elapsed().as_secs());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(p.step_text()).size(12.0).color(theme::TEXT_2));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{}:{:02} elapsed", elapsed / 60, elapsed % 60))
+                        .size(12.0)
+                        .color(theme::TEXT_3),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        let l = if p.last.is_empty() { " ".to_string() } else { p.last.clone() };
+        let font = FontId::monospace(11.5);
+        let (txt, _) = crate::app::elide(ui, &l, &font, ui.available_width());
+        ui.label(RichText::new(txt).font(font).color(theme::TEXT_3));
+        ui.add_space(8.0);
+        if let Some(a) = self.details_view(ui, &p.log_text()) {
+            act = Some(a);
+        }
+        ui.add_space(12.0);
+        let cancelling = self.py.cancel.load(Ordering::Relaxed);
+        ui.horizontal(|ui| {
+            ui.label(theme::hint(if cancelling {
+                "Stopping pip and removing what was installed so far..."
+            } else {
+                "Cancel at any time: nothing is left behind."
+            }));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!cancelling, |ui| {
+                    let c =
+                        widgets::button(ui, None, if cancelling { "Cancelling..." } else { "Cancel" }, Kind::Secondary);
+                    self.marks.insert("python:cancel".into(), c.rect);
+                    if c.clicked() {
+                        act = Some(SheetAction::Cancel);
+                    }
+                });
+            });
+        });
+        act
+    }
+
+    fn installed_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &PyModeState,
+        p: &Progress,
+        pkgs: &Packages,
+    ) -> Option<SheetAction> {
+        let mut act = None;
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            status_disc(ui, Icon::Check, theme::SUCCESS);
+            ui.add_space(10.0);
+            ui.label(RichText::new("Python components are on").size(17.0).family(theme::semibold()).color(theme::TEXT));
+            ui.add_space(4.0);
+            let mut what = Vec::new();
+            if let Some(v) = &pkgs.numpy {
+                what.push(format!("NumPy {v}"));
+            }
+            if let Some(v) = &pkgs.torch {
+                what.push(format!("PyTorch {v}"));
+            }
+            what.push(format!("Python {}", s.python_version));
+            ui.label(theme::dim(format!("{}, in {}.", what.join(", "), mb(s.env_bytes))));
+        });
+        ui.add_space(12.0);
+        if let Some(why) = &p.torch_error {
+            ui.horizontal_wrapped(|ui| {
+                widgets::icon(ui, Icon::Warn, 14.0, theme::WARN);
+                ui.label(RichText::new("PyTorch could not be installed; everything else is ready.").color(theme::WARN));
+            });
+            ui.label(RichText::new(why).monospace().size(11.0).color(theme::TEXT_3));
+            ui.add_space(6.0);
+        }
+        ui.label(theme::hint(
+            "Architectures with Python components now run from the machine picker. They run in this environment at \
+             full speed: pausing and stepping are not available for them.",
+        ));
+        ui.add_space(8.0);
+        if !p.log.is_empty() {
+            if let Some(a) = self.details_view(ui, &p.log_text()) {
+                act = Some(a);
+            }
+            ui.add_space(8.0);
+        }
+        ui.add_space(4.0);
+        buttons_right(ui, |ui| {
+            let t = widgets::button(ui, Some(Icon::ArrowRight), "Try an example", Kind::Primary)
+                .on_hover_text("Load mac-soc-py: an SoC with a MAC array written in Python");
+            self.marks.insert("python:try".into(), t.rect);
+            if t.clicked() {
+                act = Some(SheetAction::TryExample);
+            }
+            if widgets::button(ui, None, "Done", Kind::Secondary).clicked() {
+                act = Some(SheetAction::Close);
+            }
+        });
+        act
+    }
+
+    fn failed_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        msg: &str,
+        f: Failure,
+        p: Option<&Progress>,
+        candidates: &[(String, String)],
+    ) -> Option<SheetAction> {
+        let mut act = None;
+        let cancelled = f == Failure::Cancelled;
+        ui.horizontal(|ui| {
+            status_disc(
+                ui,
+                if cancelled { Icon::Info } else { Icon::Warn },
+                if cancelled { theme::TEXT_2 } else { theme::ERROR },
+            );
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(RichText::new(f.title()).size(15.5).family(theme::semibold()).color(theme::TEXT));
+                ui.label(theme::dim(f.cause()));
+            });
+        });
+        ui.add_space(12.0);
+        if let Some(p) = p.filter(|p| !p.reached.is_empty() && !cancelled) {
+            for ph in p.phases() {
+                step_row(ui, &ph.label(), p.state(ph), "");
+            }
+            ui.add_space(10.0);
+        }
+        ui.label(theme::caption(if cancelled { "Next" } else { "What to try" }));
+        ui.add_space(6.0);
+        for fix in f.fixes() {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
+                ui.painter().circle_filled(pos2(r.center().x, r.top() + 9.0), 2.5, theme::ACCENT);
+                ui.label(RichText::new(*fix).size(13.0).color(theme::TEXT_2));
+            });
+        }
+        if f == Failure::NoPython {
+            ui.add_space(4.0);
+            ui.hyperlink_to("python.org/downloads", "https://www.python.org/downloads/");
+        }
+        if f.offers_interpreter() || f.offers_wheel() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if f.offers_interpreter() && widgets::button(ui, None, "Choose Python...", Kind::Secondary).clicked() {
+                    act = Some(SheetAction::Choose);
+                }
+                if f.offers_wheel()
+                    && widgets::button(ui, None, "Install from a wheel file...", Kind::Secondary).clicked()
+                {
+                    act = Some(SheetAction::Wheel);
+                }
+            });
+        }
+        if !candidates.is_empty() {
+            ui.add_space(8.0);
+            egui::CollapsingHeader::new(theme::hint(format!("{} interpreters tried", candidates.len())))
+                .id_salt("py-tried")
+                .show(ui, |ui| {
+                    for (c, why) in candidates {
+                        ui.label(RichText::new(format!("{c}: {why}")).monospace().size(11.5).color(theme::TEXT_3));
+                    }
+                });
+        }
+        let details = match p {
+            Some(p) if !p.log.is_empty() => format!("{msg}\n\n{}", p.log_text()),
+            _ => msg.to_string(),
+        };
+        if !cancelled {
+            ui.add_space(10.0);
+            if let Some(a) = self.details_view(ui, &details) {
+                act = Some(a);
+            }
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            if !cancelled && widgets::button(ui, Some(Icon::Copy), "Copy details", Kind::Ghost).clicked() {
+                act = Some(SheetAction::Copy(details.clone()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = widgets::button(ui, Some(Icon::Reset), "Retry", Kind::Primary);
+                self.marks.insert("python:retry".into(), r.rect);
+                if r.clicked() {
+                    act = Some(SheetAction::Retry(f));
+                }
+                if widgets::button(ui, None, "Close", Kind::Secondary).clicked() {
+                    act = Some(SheetAction::Close);
+                }
+            });
+        });
+        act
+    }
+
+    /// "Show details": pip's output, selectable, with Copy.
+    fn details_view(&mut self, ui: &mut egui::Ui, text: &str) -> Option<SheetAction> {
+        let mut act = None;
+        let open = self.py.details;
+        let label = if open { "Hide details" } else { "Show details" };
+        let r = ui.add(egui::Button::new(RichText::new(label).size(12.5).color(theme::ACCENT)).frame(false));
+        let p = ui.painter();
+        let chev = Rect::from_center_size(pos2(r.rect.right() + 8.0, r.rect.center().y), vec2(9.0, 9.0));
+        if open {
+            widgets::paint_icon(p, chev, Icon::Chevron, theme::ACCENT);
+        } else {
+            widgets::paint_icon(p, chev.translate(vec2(0.0, 0.0)), Icon::ArrowRight, theme::ACCENT);
+        }
+        if r.clicked() {
+            self.py.details = !open;
+        }
+        if open {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(theme::BG)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(8)
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical().max_height(150.0).stick_to_bottom(true).show(ui, |ui| {
+                        let mut t = if text.is_empty() { "(no output yet)".to_string() } else { text.to_string() };
+                        ui.add(
+                            egui::TextEdit::multiline(&mut t)
+                                .font(FontId::monospace(11.0))
+                                .text_color(theme::TEXT_2)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .interactive(true),
+                        );
+                    });
+                });
+            ui.add_space(4.0);
+            if widgets::button(ui, Some(Icon::Copy), "Copy", Kind::Ghost).clicked() {
+                act = Some(SheetAction::Copy(text.to_string()));
+            }
+        }
+        act
+    }
 }
 
-enum SheetAction {
+pub(crate) enum SheetAction {
     Close,
     Cancel,
-    Install(PathBuf, bool),
-    Retry,
+    Install(Request),
+    Retry(Failure),
     Choose,
+    Wheel,
+    TurnOff(bool),
+    TryExample,
+    Copy(String),
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Check {
-    Done,
-    Current,
-    Pending,
+impl PyUi {
+    /// Tests: the backend is replaced (see [`Fake`]).
+    fn faked(&self) -> bool {
+        #[cfg(test)]
+        return self.fake.is_some();
+        #[cfg(not(test))]
+        false
+    }
+}
+
+/// One line of the consent sheet's plan: an icon tile, a title and a hint.
+fn plan_row(ui: &mut egui::Ui, icon: Icon, title: &str, sub: &str) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::same(7), theme::mix(theme::BG, theme::ACCENT, 0.14));
+        widgets::paint_icon(ui.painter(), r.shrink(8.0), icon, theme::ACCENT);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).family(theme::semibold()).color(theme::TEXT));
+            ui.label(RichText::new(sub).size(12.0).color(theme::TEXT_3));
+        });
+    });
+}
+
+/// A round tile with a status icon.
+fn status_disc(ui: &mut egui::Ui, icon: Icon, c: egui::Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+    let p = ui.painter();
+    p.circle_filled(r.center(), 21.0, theme::mix(theme::CARD, c, 0.16));
+    p.circle_stroke(r.center(), 21.0, Stroke::new(1.0, theme::mix(theme::CARD, c, 0.4)));
+    widgets::paint_icon(p, Rect::from_center_size(r.center(), vec2(20.0, 20.0)), icon, c);
+}
+
+/// One step of the install: its state icon, label and a detail at the right.
+fn step_row(ui: &mut egui::Ui, label: &str, state: StepState, detail: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let (r, _) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::hover());
+        let c = r.center();
+        let p = ui.painter();
+        match state {
+            StepState::Done => {
+                p.circle_filled(c, 9.0, theme::mix(theme::CARD, theme::SUCCESS, 0.2));
+                widgets::paint_icon(p, Rect::from_center_size(c, vec2(11.0, 11.0)), Icon::Check, theme::SUCCESS);
+            }
+            StepState::Current => {
+                p.circle_stroke(c, 8.0, Stroke::new(2.0, theme::mix(theme::CARD, theme::ACCENT, 0.25)));
+                egui::Spinner::new()
+                    .size(18.0)
+                    .color(theme::ACCENT)
+                    .paint_at(ui, Rect::from_center_size(c, vec2(18.0, 18.0)));
+            }
+            StepState::Pending => {
+                p.circle_stroke(c, 7.5, Stroke::new(1.2, theme::BORDER_STRONG));
+            }
+            StepState::Warned => {
+                p.circle_filled(c, 9.0, theme::mix(theme::CARD, theme::WARN, 0.2));
+                widgets::paint_icon(p, Rect::from_center_size(c, vec2(11.0, 11.0)), Icon::Warn, theme::WARN);
+            }
+            StepState::Failed => {
+                p.circle_filled(c, 9.0, theme::mix(theme::CARD, theme::ERROR, 0.22));
+                widgets::paint_icon(p, Rect::from_center_size(c, vec2(10.0, 10.0)), Icon::Close, theme::ERROR);
+            }
+        }
+        let tc = match state {
+            StepState::Current => theme::TEXT,
+            StepState::Pending => theme::TEXT_3,
+            StepState::Failed => theme::ERROR,
+            _ => theme::TEXT_2,
+        };
+        let font = if state == StepState::Current { theme::semibold() } else { egui::FontFamily::Proportional };
+        ui.label(RichText::new(label).size(13.5).family(font).color(tc));
+        if !detail.is_empty() {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(detail).size(12.0).color(theme::TEXT_3));
+            });
+        }
+    });
+}
+
+/// The install's progress: a filled track with a soft moving sheen while
+/// it works.
+fn progress_bar(ui: &mut egui::Ui, frac: f32) {
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect(r, CornerRadius::same(4), theme::BG, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    let fw = (w * frac.clamp(0.0, 1.0)).max(8.0);
+    let fill = Rect::from_min_size(r.min, vec2(fw, r.height()));
+    p.rect_filled(fill, CornerRadius::same(4), theme::ACCENT_FILL);
+    if frac < 1.0 && !theme::reduced_motion() {
+        let t = ui.input(|i| i.time) as f32;
+        let seg = (fw * 0.35).min(90.0);
+        let x = (t * 0.6).fract() * (fw + seg) - seg;
+        let s = Rect::from_min_max(
+            pos2(fill.left() + x.max(0.0), fill.top()),
+            pos2((fill.left() + x + seg).min(fill.right()), fill.bottom()),
+        );
+        if s.width() > 0.0 {
+            p.rect_filled(s, CornerRadius::same(4), theme::mix(theme::ACCENT_FILL, theme::ACCENT, 0.55));
+        }
+    }
 }
 
 /// A focused dialog over a dimmed window (as the import wizard): the
@@ -1024,64 +1665,6 @@ pub(crate) fn warning_card(ui: &mut egui::Ui, lines: &[&str]) {
                 });
             });
         });
-}
-
-/// A label / value row of the consent grid, with an optional hint below the value.
-fn row(ui: &mut egui::Ui, label: &str, value: &str, sub: Option<&str>) {
-    ui.vertical(|ui| ui.add(egui::Label::new(theme::hint(label)).wrap_mode(egui::TextWrapMode::Extend)));
-    ui.vertical(|ui| {
-        ui.label(RichText::new(value).color(theme::TEXT));
-        if let Some(s) = sub {
-            ui.label(RichText::new(s).monospace().size(11.0).color(theme::TEXT_3));
-        }
-    });
-    ui.end_row();
-}
-
-fn status_line(ui: &mut egui::Ui, icon: Icon, color: egui::Color32, text: &str) {
-    ui.horizontal(|ui| {
-        widgets::icon(ui, icon, 16.0, color);
-        ui.label(theme::h(text));
-    });
-}
-
-/// One checklist row: done (check), current (spinner) or pending (dot).
-fn check_line(ui: &mut egui::Ui, label: &str, state: Check) {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(16.0, 18.0), Sense::hover());
-        match state {
-            Check::Done => widgets::paint_icon(ui.painter(), r.shrink(1.0), Icon::Check, theme::SUCCESS),
-            Check::Current => {
-                egui::Spinner::new().size(13.0).color(theme::ACCENT).paint_at(ui, r.shrink(1.5));
-            }
-            Check::Pending => {
-                ui.painter().circle_stroke(r.center(), 4.0, Stroke::new(1.2, theme::TEXT_3));
-            }
-        }
-        let c = match state {
-            Check::Done => theme::TEXT_2,
-            Check::Current => theme::TEXT,
-            Check::Pending => theme::TEXT_3,
-        };
-        ui.label(RichText::new(label).color(c));
-    });
-}
-
-/// A thin progress track with a sliding segment (the install has no
-/// reliable percentage).
-fn indeterminate_bar(ui: &mut egui::Ui) {
-    let w = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(3), theme::BG);
-    let t = ui.input(|i| i.time) as f32;
-    let seg = w * 0.28;
-    let x = ((t * 0.55).fract() * (w + seg)) - seg;
-    let s =
-        Rect::from_min_max(pos2(r.left() + x.max(0.0), r.top()), pos2((r.left() + x + seg).min(r.right()), r.bottom()));
-    if s.width() > 0.0 {
-        p.rect_filled(s, CornerRadius::same(3), theme::ACCENT_FILL);
-    }
 }
 
 /// Show a folder in the system file manager (created first if missing).

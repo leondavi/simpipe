@@ -44,46 +44,47 @@ fn xorshift(n: usize, seed: u32) -> Vec<u32> {
 #[test]
 fn mismatched_barrier_thread_counts_are_an_error() {
     let src =
-        "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 1, 64\nbra J\nA:\nbar.sync 1, 128\nJ:\nexit\n";
+        "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 1, 64\nbra J\nA:\nbarrier.wait 1, 128\nJ:\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 128);
     assert!(e.contains("barrier 1 is waiting for 128 threads") && e.contains("gives 64 threads"), "{e}");
     assert!(e.contains("WG (0,0,0) SG 1") && e.contains("line 4"), "{e}");
     // A thread count and none on one barrier are mismatched too.
-    let src = "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 2\nbra J\nA:\nbar.sync 2, 64\nJ:\nexit\n";
+    let src =
+        "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 2\nbra J\nA:\nbarrier.wait 2, 64\nJ:\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 64);
     assert!(e.contains("every live SG of the WG (no thread count)"), "{e}");
 }
 
 #[test]
 fn guarded_barriers_are_rejected() {
-    for src in ["@p0 bar.sync 0", "@!p1 bar.arrive 1, 64", "@p2 grid.sync"] {
+    for src in ["@p0 barrier.wait 0", "@!p1 barrier.arrive 1, 64", "@p2 grid.sync"] {
         let e = Gpu::assemble(src).unwrap_err().to_string();
         assert!(e.contains("cannot be guarded") && e.contains("branch around"), "{src}: {e}");
     }
 }
 
-/// SG 0 runs `bar.arrive 1, 64` on both sides of a divergent branch before
-/// SG 1 (which first spins) arrives with `bar.sync 1, 64`.
+/// SG 0 runs `barrier.arrive 1, 64` on both sides of a divergent branch before
+/// SG 1 (which first spins) arrives with `barrier.wait 1, 64`.
 const DOUBLE_ARRIVE: &str = "
-    mov r1, %tid.x
-    setp.ge.u32 p0, r1, 32
+    mov r1, %lid.x
+    cmp.ge.u32 p0, r1, 32
     @p0 bra CONSUMER
     and r2, r1, 1
-    setp.eq.u32 p1, r2, 0
+    cmp.eq.u32 p1, r2, 0
     @p1 bra EVEN
-    bar.arrive 1, 64
+    barrier.arrive 1, 64
     bra DONE
 EVEN:
-    bar.arrive 1, 64
+    barrier.arrive 1, 64
 DONE:
     exit
 CONSUMER:
     mov r3, 0
 SPIN:
     add r3, r3, 1
-    setp.lt.u32 p2, r3, 100
+    cmp.lt.u32 p2, r3, 100
     @p2 bra SPIN
-    bar.sync 1, 64
+    barrier.wait 1, 64
     exit
 ";
 
@@ -96,7 +97,7 @@ fn a_second_arrival_in_one_barrier_phase_is_an_error_under_simt() {
 #[test]
 fn its_counts_a_diverged_sg_once_at_bar_arrive() {
     // Under ITS the SG arrives once all of its lanes have executed a
-    // bar.arrive (on either side), as MIMD counts each thread once: the
+    // barrier.arrive (on either side), as MIMD counts each thread once: the
     // consumer passes its one barrier.
     for model in [ExecModel::Its, ExecModel::Mimd] {
         let mut g = Gpu::new(cfg(model, 32)).unwrap();
@@ -104,7 +105,8 @@ fn its_counts_a_diverged_sg_once_at_bar_arrive() {
         assert_eq!(s.barriers, 1, "{model:?}");
     }
     // A consumer that waits for a second phase deadlocks: nobody arrives.
-    let two = DOUBLE_ARRIVE.replace("bar.sync 1, 64\n    exit", "bar.sync 1, 64\n    bar.sync 1, 64\n    exit");
+    let two =
+        DOUBLE_ARRIVE.replace("barrier.wait 1, 64\n    exit", "barrier.wait 1, 64\n    barrier.wait 1, 64\n    exit");
     for model in [ExecModel::Its, ExecModel::Mimd] {
         let e = launch_err(cfg(model, 32), &two, 64);
         assert!(e.contains("deadlocked") && e.contains("barrier 1 (line 21)"), "{model:?}: {e}");
@@ -113,7 +115,7 @@ fn its_counts_a_diverged_sg_once_at_bar_arrive() {
 
 #[test]
 fn its_lanes_at_different_barriers_are_an_error() {
-    let src = "mov r1, %tid.x\nand r2, r1, 1\nsetp.eq.u32 p1, r2, 0\n@p1 bra EVEN\nbar.sync 1\nbra DONE\nEVEN:\nbar.sync 2\nDONE:\nexit\n";
+    let src = "mov r1, %lid.x\nand r2, r1, 1\ncmp.eq.u32 p1, r2, 0\n@p1 bra EVEN\nbarrier.wait 1\nbra DONE\nEVEN:\nbarrier.wait 2\nDONE:\nexit\n";
     let e = launch_err(cfg(ExecModel::Its, 32), src, 32);
     assert!(
         e.contains("wait at barrier 1 (line 5) while others reach barrier 2 (line 8)") && e.contains("SG 0"),
@@ -124,7 +126,7 @@ fn its_lanes_at_different_barriers_are_an_error() {
 #[test]
 fn deadlocks_name_the_wg_the_barriers_and_the_sgs() {
     // SG 0 waits at barrier 1, SGs 1-3 at barrier 0: neither completes.
-    let src = "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 0\nexit\nA:\nbar.sync 1\nexit\n";
+    let src = "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 0\nexit\nA:\nbarrier.wait 1\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 128);
     assert!(e.contains("kernel `kernel` deadlocked at cycle"), "{e}");
     assert!(e.contains("WG (0,0,0) on CU 0"), "{e}");
@@ -134,18 +136,19 @@ fn deadlocks_name_the_wg_the_barriers_and_the_sgs() {
     let e = launch_err(cfg(ExecModel::Mimd, 32), src, 64);
     assert!(e.contains("waits for 64 threads, 32 arrived (waiting: threads 32-63)"), "{e}");
     // A barrier with a thread count no SG can reach, and an SG that passed
-    // with bar.arrive.
-    let src = "mov r1, %tid.x\nsetp.ge.u32 p1, r1, 64\n@p1 exit\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 3, 128\n\
-               exit\nA:\nbar.arrive 3, 128\nexit\n";
+    // with barrier.arrive.
+    let src =
+        "mov r1, %lid.x\ncmp.ge.u32 p1, r1, 64\n@p1 exit\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 3, 128\n\
+               exit\nA:\nbarrier.arrive 3, 128\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 128);
     assert!(e.contains("barrier 3 (line 6) waits for 4 SGs, 2 arrived (waiting: SGs 1)"), "{e}");
-    assert!(e.contains("passed with bar.arrive: SGs 0"), "{e}");
+    assert!(e.contains("passed with barrier.arrive: SGs 0"), "{e}");
 }
 
 #[test]
 fn max_cycles_errors_list_the_waiting_sgs() {
     // SG 1 spins forever while SG 0 waits at the barrier: not a deadlock.
-    let src = "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nS:\nbra S\nA:\nbar.sync 0\nexit\n";
+    let src = "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nS:\nbra S\nA:\nbarrier.wait 0\nexit\n";
     let mut c = cfg(ExecModel::Simt, 32);
     c.max_cycles = 2000;
     let e = launch_err(c, src, 64);
@@ -156,36 +159,36 @@ fn max_cycles_errors_list_the_waiting_sgs() {
     );
 }
 
-/// if/else with a `bar.sync` on each side, for 64 threads (lanes alternate
+/// if/else with a `barrier.wait` on each side, for 64 threads (lanes alternate
 /// between the sides).
 const SPLIT_BARRIER: &str = "
-    ld.param r0, [0]
-    mov r1, %tid.x
+    ld.arg r0, [0]
+    mov r1, %lid.x
     and r2, r1, 1
     shl r3, r1, 2
-    st.shared.u32 [r3], r1
-    setp.eq.u32 p0, r2, 0
+    st.local.u32 [r3], r1
+    cmp.eq.u32 p0, r2, 0
     @p0 bra EVEN
-    bar.sync 0
+    barrier.wait 0
     bra JOIN
 EVEN:
-    bar.sync 0
+    barrier.wait 0
 JOIN:
     xor r4, r1, 63
     shl r4, r4, 2
-    ld.shared.u32 r5, [r4]
+    ld.local.u32 r5, [r4]
     add r6, r0, r3
     st.global.u32 [r6], r5
 ";
 
 #[test]
 fn divergent_barrier_semantics_of_each_execution_model() {
-    // SIMT: the SG arrives when its first path reaches a bar.sync, and again
+    // SIMT: the SG arrives when its first path reaches a barrier.wait, and again
     // on the second path: two barrier phases. ITS: the SG arrives once all
     // of its live lanes wait at barrier 0, at either instruction: one phase.
     // MIMD: every thread arrives once: one phase. Under ITS and MIMD every
     // thread then reads what the others wrote before the barrier.
-    let src = format!(".shared 256\n{SPLIT_BARRIER}");
+    let src = format!(".local 256\n{SPLIT_BARRIER}");
     for (model, phases) in [(ExecModel::Simt, 2), (ExecModel::Its, 1), (ExecModel::Mimd, 1)] {
         let mut g = Gpu::new(cfg(model, 32)).unwrap();
         let out = g.alloc(256);
@@ -204,10 +207,10 @@ fn divergent_barrier_semantics_of_each_execution_model() {
 
 #[test]
 fn scopes_and_orderings_assemble() {
-    let k = asm("membar\nmembar.cta\nmembar.gl\nmembar.sys\nmembar.acquire.wg\nmembar.release.dev\nmembar.sg\n\
-         atom.global.add.acq_rel.dev.u32 r1, [r2], 1\nred.global.add.release.sys.u32 [r2], 1\n\
-         ld.global.acquire.wg.u32 r1, [r2]\nst.global.release.sg.u32 [r2], r1\nbar.sync.gl 0\nbar.arrive.wg 1, 32\n\
-         atom.shared.cas.sc.u32 r1, [r2], 1, 2");
+    let k = asm("fence\nfence.wg\nfence.dev\nfence.sys\nfence.acquire.wg\nfence.release.dev\nfence.sg\n\
+         atom.global.add.acq_rel.dev.u32 r1, [r2], 1\natom.noret.global.add.release.sys.u32 [r2], 1\n\
+         ld.global.acquire.wg.u32 r1, [r2]\nst.global.release.sg.u32 [r2], r1\nbarrier.wait.dev 0\nbarrier.arrive.wg 1, 32\n\
+         atom.local.cas.sc.u32 r1, [r2], 1, 2");
     let f = |i: usize| (k.instrs[i].scope(), k.instrs[i].acquires(), k.instrs[i].releases());
     assert_eq!(f(0), (MemScope::Dev, true, true));
     assert_eq!(f(1), (MemScope::Wg, true, true));
@@ -225,17 +228,17 @@ fn scopes_and_orderings_assemble() {
     assert!(k.instrs[13].flags & isa::MEM_SC != 0);
     // Plain forms keep their v0.1.4 meaning: a relaxed atomic, a barrier
     // without a fence.
-    let k = asm("atom.global.add.u32 r1, [r2], 1\nbar.sync 0");
+    let k = asm("atom.global.add.u32 r1, [r2], 1\nbarrier.wait 0");
     assert!(!k.instrs[0].acquires() && !k.instrs[0].releases());
     assert_eq!(k.instrs[1].flags & isa::MEM_FENCE, 0);
     for (src, want) in [
         ("ld.global.wg.u32 r1, [r2]", "a scope applies to an ordering"),
         ("st.global.dev.u32 [r2], r1", "a scope applies to an ordering"),
-        ("bar.sync.sg 0", "unsupported modifier `.sg`"),
-        ("membar.relaxed", "unsupported modifier `.relaxed`"),
-        ("red.global.add.acquire.u32 [r2], 1", "unsupported modifier `.acquire`"),
-        ("membar.wg.dev", "conflicting modifiers"),
-        ("ld.shared.acquire.u32 r1, [r2]", ".acquire is for ld.global"),
+        ("barrier.wait.sg 0", "unsupported modifier `.sg`"),
+        ("fence.relaxed", "unsupported modifier `.relaxed`"),
+        ("atom.noret.global.add.acquire.u32 [r2], 1", "unsupported modifier `.acquire`"),
+        ("fence.wg.dev", "conflicting modifiers"),
+        ("ld.local.acquire.u32 r1, [r2]", ".acquire is for ld.global"),
         ("grid", "grid.sync"),
     ] {
         let e = Gpu::assemble(src).unwrap_err().to_string();
@@ -248,22 +251,22 @@ fn scopes_and_orderings_assemble() {
 fn message_passing(poll: &str, acquire: &str) -> String {
     format!(
         ".kernel mp
-    ld.param r0, [0]
-    ld.param r1, [1]
-    ld.param r2, [2]
-    mov r4, %tid.x
-    setp.ne.u32 p0, r4, 0
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    ld.arg r2, [2]
+    mov r4, %lid.x
+    cmp.ne.u32 p0, r4, 0
     @p0 exit
-    mov r5, %ctaid.x
-    setp.ne.u32 p0, r5, 0
+    mov r5, %wgid.x
+    cmp.ne.u32 p0, r5, 0
     @p0 bra CONSUMER
     mov r6, 0
 WAIT:
     add r6, r6, 1
-    setp.lt.u32 p1, r6, 200
+    cmp.lt.u32 p1, r6, 200
     @p1 bra WAIT
     st.global.u32 [r0], 42
-    membar.gl
+    fence.dev
     st.global.u32 [r1], 1
     exit
 CONSUMER:
@@ -271,7 +274,7 @@ CONSUMER:
     st.global.u32 [r2+4], r7
 SPIN:
     {poll}
-    setp.eq.u32 p2, r8, 0
+    cmp.eq.u32 p2, r8, 0
     @p2 bra SPIN
     {acquire}
     ld.global.u32 r9, [r0]
@@ -300,23 +303,23 @@ fn fence_scopes_decide_what_the_consumer_sees_under_the_relaxed_model() {
     // fence, a relaxed atomic or a barrier without a device fence does not,
     // and the stale copy is read.
     let cases: [(&str, u32); 17] = [
-        ("membar", 42),
-        ("membar.gl", 42),
-        ("membar.dev", 42),
-        ("membar.sys", 42),
-        ("membar.acquire.dev", 42),
-        ("membar.acq_rel.dev", 42),
-        ("membar.sc.sys", 42),
+        ("fence", 42),
+        ("fence.dev", 42),
+        ("fence.dev", 42),
+        ("fence.sys", 42),
+        ("fence.acquire.dev", 42),
+        ("fence.acq_rel.dev", 42),
+        ("fence.sc.sys", 42),
         ("atom.global.add.acquire.dev.u32 r20, [r1], 0", 42),
-        ("bar.sync.dev 0", 42),
-        ("membar.cta", 0),
-        ("membar.wg", 0),
-        ("membar.sg", 0),
-        ("membar.release.dev", 0),
+        ("barrier.wait.dev 0", 42),
+        ("fence.wg", 0),
+        ("fence.wg", 0),
+        ("fence.sg", 0),
+        ("fence.release.dev", 0),
         ("atom.global.add.u32 r20, [r1], 0", 0),
         ("atom.global.add.acquire.wg.u32 r20, [r1], 0", 0),
-        ("bar.sync 0", 0),
-        ("bar.sync.wg 0", 0),
+        ("barrier.wait 0", 0),
+        ("barrier.wait.wg 0", 0),
     ];
     for (acq, want) in cases {
         assert_eq!(run_message_passing(MemoryModel::Relaxed, POLL, acq).unwrap(), want, "relaxed: {acq}");
@@ -337,7 +340,7 @@ fn fence_scopes_decide_what_the_consumer_sees_under_the_relaxed_model() {
 /// after it, when a global load that misses all caches is outstanding.
 fn fence_wait(fence: &str, mm: MemoryModel) -> u32 {
     let src = format!(
-        ".shared 4\nld.param r0, [0]\nld.global.u32 r1, [r0]\nmov r5, %clock\n{fence}\nmov r6, %clock\n\
+        ".local 4\nld.arg r0, [0]\nld.global.u32 r1, [r0]\nmov r5, %clock\n{fence}\nmov r6, %clock\n\
          sub r7, r6, r5\nst.global.u32 [r0+4], r7\n"
     );
     let mut c = cfg(ExecModel::Simt, 32);
@@ -353,17 +356,17 @@ fn fences_wait_for_outstanding_accesses_except_at_sg_scope() {
     for mm in [MemoryModel::Coherent, MemoryModel::Relaxed] {
         // An SG-scope fence and a plain barrier cost an issue slot; a fence
         // at WG scope or wider, and a barrier with a fence, wait for the
-        // load (a DRAM access: hundreds of cycles). A fenced `bar.arrive`
+        // load (a DRAM access: hundreds of cycles). A fenced `barrier.arrive`
         // never waits: the barrier it completes waits for the drain (the
         // fence drain of `barrier`), which only waiting SGs observe.
-        for f in ["membar.sg", "bar.sync 0", "nop", "bar.arrive.wg 1"] {
+        for f in ["fence.sg", "barrier.wait 0", "nop", "barrier.arrive.wg 1"] {
             assert_eq!(fence_wait(f, mm), 2, "{mm:?} {f}");
         }
-        for f in ["membar.wg", "membar", "membar.release.dev", "bar.sync.wg 0", "bar.sync.dev 0"] {
+        for f in ["fence.wg", "fence", "fence.release.dev", "barrier.wait.wg 0", "barrier.wait.dev 0"] {
             assert!(fence_wait(f, mm) > 200, "{mm:?} {f}: {}", fence_wait(f, mm));
         }
         // The same wait for each of them: the load's completion.
-        assert_eq!(fence_wait("membar.wg", mm), fence_wait("bar.sync.dev 0", mm), "{mm:?}");
+        assert_eq!(fence_wait("fence.wg", mm), fence_wait("barrier.wait.dev 0", mm), "{mm:?}");
     }
     // Releases on stores and atomics: beyond the CU under the relaxed model
     // only (within the CU every store is visible at once; under the
@@ -374,7 +377,7 @@ fn fences_wait_for_outstanding_accesses_except_at_sg_scope() {
         ("st.global.release.wg.u32 [r0+4], 1", false),
         ("atom.global.add.release.sys.u32 r10, [r0+4], 1", true),
         ("atom.global.add.acquire.dev.u32 r10, [r0+4], 1", false),
-        ("red.global.add.release.wg.u32 [r0+4], 1", false),
+        ("atom.noret.global.add.release.wg.u32 [r0+4], 1", false),
     ] {
         assert_eq!(rel(f, MemoryModel::Relaxed) > 200, waits, "relaxed {f}");
         assert!(rel(f, MemoryModel::Coherent) < 10, "coherent {f}");
@@ -491,24 +494,24 @@ fn coll_kernel(op: Coll, ty: Ty, active: u32, guarded: bool) -> Kernel {
     let guard = if guarded { "@p1 " } else { "" };
     asm(&format!(
         ".kernel coll
-    ld.param r0, [0]
-    ld.param r1, [1]
-    ld.param r12, [2]
-    mad.lo.u32 r3, %ntid.y, %tid.z, %tid.y
-    mad.lo.u32 r3, %ntid.x, r3, %tid.x
-    mul.lo.u32 r9, %ntid.x, %ntid.y
-    mul.lo.u32 r9, r9, %ntid.z
-    mad.lo.u32 r9, r9, %ctaid.x, r3
+    ld.arg r0, [0]
+    ld.arg r1, [1]
+    ld.arg r12, [2]
+    mad.u32 r3, %wgsize.y, %lid.z, %lid.y
+    mad.u32 r3, %wgsize.x, r3, %lid.x
+    mul.u32 r9, %wgsize.x, %wgsize.y
+    mul.u32 r9, r9, %wgsize.z
+    mad.u32 r9, r9, %wgid.x, r3
     shl r4, r9, 2
     add r5, r0, r4
     add r8, r1, r4
     mov r7, 0xdeadbeef
     st.global.u32 [r8], r7
-    setp.ge.u32 p0, r3, {active}
+    cmp.ge.u32 p0, r3, {active}
     @p0 exit
     ld.global.u32 r6, [r5]
     and r10, r3, 1
-    setp.eq.u32 p1, r10, 0
+    cmp.eq.u32 p1, r10, 0
     {guard}{instr}
     st.global.u32 [r8], r7
 "
@@ -642,22 +645,22 @@ fn wg_float_sums_follow_the_two_level_order() {
 #[test]
 fn wg_collective_errors() {
     // SGs reaching different collectives.
-    let src = "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nwgreduce.add.u32 r2, r1\nbra J\nA:\nwgreduce.add.u32 r3, r1\nJ:\nexit\n";
+    let src = "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nwgreduce.add.u32 r2, r1\nbra J\nA:\nwgreduce.add.u32 r3, r1\nJ:\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 64);
     assert!(e.contains("every SG of the WG must reach the same collective"), "{e}");
     // A broadcast source outside the WG, and one that did not take part.
-    let e = launch_err(cfg(ExecModel::Simt, 32), "mov r1, %tid.x\nwgbcast.b32 r2, r1, 64\n", 64);
+    let e = launch_err(cfg(ExecModel::Simt, 32), "mov r1, %lid.x\nwgbcast.b32 r2, r1, 64\n", 64);
     assert!(e.contains("wgbcast source work-item 64 is outside the WG (64 work-items)"), "{e}");
-    let src = "mov r1, %tid.x\nsetp.ge.u32 p0, r1, 10\n@p0 exit\nwgbcast.b32 r2, r1, 20\n";
+    let src = "mov r1, %lid.x\ncmp.ge.u32 p0, r1, 10\n@p0 exit\nwgbcast.b32 r2, r1, 20\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 64);
     assert!(e.contains("wgbcast reads work-item 20, which did not execute it"), "{e}");
     // A collective that waits for an SG stuck at a barrier: a deadlock.
     let src =
-        "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 0\nexit\nA:\nwgreduce.add.u32 r2, r1\nexit\n";
+        "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 0\nexit\nA:\nwgreduce.add.u32 r2, r1\nexit\n";
     let e = launch_err(cfg(ExecModel::Simt, 32), src, 64);
     assert!(e.contains("the WG collective at line 7 waits for 2 SGs, 1 arrived (waiting: SGs 0)"), "{e}");
     // ITS: lanes of one SG at a collective and at a barrier.
-    let src = "mov r1, %tid.x\nand r2, r1, 1\nsetp.eq.u32 p1, r2, 0\n@p1 bra EVEN\nwgreduce.add.u32 r3, r1\nbra DONE\nEVEN:\nbar.sync 0\nDONE:\nexit\n";
+    let src = "mov r1, %lid.x\nand r2, r1, 1\ncmp.eq.u32 p1, r2, 0\n@p1 bra EVEN\nwgreduce.add.u32 r3, r1\nbra DONE\nEVEN:\nbarrier.wait 0\nDONE:\nexit\n";
     let e = launch_err(cfg(ExecModel::Its, 32), src, 32);
     assert!(e.contains("must reach the same barrier, collective or grid.sync"), "{e}");
 }
@@ -668,7 +671,7 @@ fn wg_collective_latency_is_closed_form() {
     // clock read) and its result is ready 2 * shared_latency + shfl_latency
     // * (log2 32 + 1) cycles later, when the dependent add reads the clock.
     let src = "mov r0, 1\nnop\nnop\nnop\nmov r5, %clock\nwgreduce.add.u32 r1, r0\nadd r6, r1, %clock\n\
-               sub r6, r6, r1\nsub r7, r6, r5\nld.param r8, [0]\nst.global.u32 [r8], r7\nst.global.u32 [r8+4], r1\n";
+               sub r6, r6, r1\nsub r7, r6, r5\nld.arg r8, [0]\nst.global.u32 [r8], r7\nst.global.u32 [r8+4], r1\n";
     let c = cfg(ExecModel::Simt, 32);
     let lat = 2 * c.shared_latency + c.shfl_latency * (5 + 1);
     let mut g = Gpu::new(c).unwrap();
@@ -764,7 +767,7 @@ fn grid_barrier_timing_is_closed_form() {
     // `atomic_serialize_cycles` apart after a round trip L, and they
     // continue a round trip after the last: 2L + N * serialize + 2 cycles
     // between the clock reads around grid.sync.
-    let src = "ld.param r0, [0]\nmov r1, %clock\ngrid.sync\nmov r2, %clock\nsub r3, r2, r1\nmov r4, %ctaid.x\n\
+    let src = "ld.arg r0, [0]\nmov r1, %clock\ngrid.sync\nmov r2, %clock\nsub r3, r2, r1\nmov r4, %wgid.x\n\
                shl r4, r4, 2\nadd r4, r4, r0\nst.global.u32 [r4], r3\n";
     let c = cfg(ExecModel::Simt, 32);
     let lat = c.l1.hit_latency + 2 * c.xbar.latency + c.l2.hit_latency;
@@ -781,8 +784,8 @@ fn grid_barrier_timing_is_closed_form() {
 #[test]
 fn grid_barriers_repeat_and_exited_wgs_do_not_count() {
     // Three grid barriers in a loop; WG 1 exits before the first.
-    let src = "ld.param r0, [0]\nmov r1, %ctaid.x\nsetp.eq.u32 p0, r1, 1\n@p0 exit\nmov r2, 0\nL:\ngrid.sync\n\
-               add r2, r2, 1\nsetp.lt.u32 p1, r2, 3\n@p1 bra L\nshl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2\n";
+    let src = "ld.arg r0, [0]\nmov r1, %wgid.x\ncmp.eq.u32 p0, r1, 1\n@p0 exit\nmov r2, 0\nL:\ngrid.sync\n\
+               add r2, r2, 1\ncmp.lt.u32 p1, r2, 3\n@p1 bra L\nshl r3, r1, 2\nadd r3, r3, r0\nst.global.u32 [r3], r2\n";
     for model in MODELS {
         let mut g = Gpu::new(cfg(model, 32)).unwrap();
         let d = g.alloc(16);
@@ -808,7 +811,7 @@ fn cooperative_launch_errors() {
     let e = g.launch_cooperative(&k, [cap + 1, 1, 1], [64, 1, 1], &p).unwrap_err().to_string();
     assert!(e.contains(&format!("the grid has {} WGs and at most {cap} fit", cap + 1)) && e.contains(&lim), "{e}");
     // A grid barrier that one SG of a WG never reaches.
-    let src = "mov r1, %tid.x\nsetp.lt.u32 p0, r1, 32\n@p0 bra A\nbar.sync 0\nexit\nA:\ngrid.sync\nexit\n";
+    let src = "mov r1, %lid.x\ncmp.lt.u32 p0, r1, 32\n@p0 bra A\nbarrier.wait 0\nexit\nA:\ngrid.sync\nexit\n";
     let e = g.launch_cooperative(&asm(src), [2, 1, 1], [64, 1, 1], &[]).unwrap_err().to_string();
     assert!(e.contains("grid.sync at line 7 waits for 2 SGs, 1 arrived"), "{e}");
     assert!(e.contains("grid barrier: 0 of 2 WGs arrived"), "{e}");
@@ -819,12 +822,7 @@ fn cooperative_launch_errors() {
 // ---------------------------------------------------------------------------
 
 fn have_compiler() -> bool {
-    if opencl::compiler_available() {
-        true
-    } else {
-        eprintln!("skipping OpenCL test: no SPIR-V capable clang (pip install ziglang or set SIMPIPE_CLANG)");
-        false
-    }
+    opencl::test_compiler_gate()
 }
 
 fn cl(src: &str) -> Kernel {
@@ -860,23 +858,23 @@ fn opencl_fences_and_barriers_map_to_scoped_instructions() {
     let mn: Vec<&str> = d
         .lines()
         .filter_map(|l| l.split_whitespace().nth(1))
-        .filter(|m| m.starts_with("bar.") || m.starts_with("membar") || m.starts_with("atom"))
+        .filter(|m| m.starts_with("barrier.") || m.starts_with("fence") || m.starts_with("atom"))
         .collect();
     assert_eq!(
         mn,
         [
-            "bar.sync",
-            "bar.sync.wg",
-            "bar.sync.wg",
-            "bar.sync.dev",
-            "bar.sync",
-            "membar.acq_rel.wg",
-            "membar.acquire.wg",
-            "membar.release.wg",
-            "membar.release.dev",
-            "membar.acquire.wg",
-            "membar.sc.sys",
-            "membar.acq_rel.sg",
+            "barrier.wait",
+            "barrier.wait.wg",
+            "barrier.wait.wg",
+            "barrier.wait.dev",
+            "barrier.wait",
+            "fence.acq_rel.wg",
+            "fence.acquire.wg",
+            "fence.release.wg",
+            "fence.release.dev",
+            "fence.acquire.wg",
+            "fence.sc.sys",
+            "fence.acq_rel.sg",
             "atom.global.add.u32",
         ],
         "{d}"

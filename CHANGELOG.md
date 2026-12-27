@@ -1,5 +1,463 @@
 # Changelog
 
+## v0.1.8 (2026-12-26)
+
+This release is about stability, accuracy and speed. Every program the
+desktop app lists now starts with one click, launch plans run whole in the
+app, and the GPU assembly language speaks simpipe's own vendor-neutral
+terms (the older spellings still work). The app gains a full-height
+Console, an Events tab and a Settings window that sets up Python
+components step by step. Several CPU, GPU and memory models were corrected
+(see "Results that change"), and simulation got faster across the board:
+GPU kernels under ITS and MIMD take 13 to 41% fewer host instructions,
+CPU runs 1 to 21% fewer, and release packages are built with
+profile-guided optimization.
+
+### New
+- **Vendor-neutral GPU assembly names (old spellings still accepted).** The
+  `.simt` language now spells its names in simpipe's own terms: special
+  registers `%lid %wgsize %wgid %nwg %lane %sgid %sgsize %cuid` (and the new
+  `%gid`, the global index `%wgid * %wgsize + %lid`, read with one `mov`),
+  and instructions `cmp`, `sel`, `mad`, `ld.arg`, `.local` (state space and
+  directive), `barrier.wait`, `barrier.arrive`, `fence`, `atom.noret`,
+  `sgvote`, `sgshuffle`, `exp2`, `log2`, `popcount` and `bitrev`. Every older
+  spelling (`%tid`, `%ctaid`, `setp`, `selp`, `mad.lo`, `ld.param`,
+  `.shared`, `bar.sync`, `membar`, `red`, `vote`, `shfl`, `ex2`, ...) is
+  still accepted, with no warning, and assembles to exactly the same
+  program. Listings, the profile, the app's Kernel tab, error messages and
+  the OpenCL/SPIR-V translator show the new names. Semantics, timing and
+  results are unchanged. The mapping is in the guide's
+  [legacy spellings table](https://leondavi.github.io/simpipe/guide/gpu-simt.html#legacy-spellings)
+  and `examples/gpu/README.md`; the examples, the translated third-party
+  kernels and the docs use the new names.
+- **Desktop app: a full-height Console.** The program's output fills the
+  tab: standard error is marked in the gutter, lines are numbered, long
+  lines can wrap, and a multithreaded program's lines name the thread that
+  wrote them. The view follows new output until you scroll up, then keeps
+  still and offers *Jump to latest* (End follows again). Search highlights,
+  counts and steps through matches; lines can be selected, copied and
+  saved; the footer names the program's standard input. The Console keeps
+  the latest 200,000 lines (it kept 1 MiB) and lays out only the rows on
+  screen, so a program that prints a million lines stays smooth. What
+  Python components print appears in place among the program's lines. The
+  engine records where standard error and other threads' output start
+  (`Simulation::output_segs_between`), at no cost for programs that write
+  only standard output from the main thread.
+- **Desktop app: an Events tab.** Every message of the app and the
+  simulator (programs loaded, runs and launches, files, configuration,
+  Python mode, warnings and errors) is listed in CPU and GPU mode with its
+  wall time, simulated cycle, severity and source. Severity chips with
+  counts, a source menu and a search filter the list; events with details
+  (a Python traceback, a long error) expand; the events shown can be copied
+  or saved. New warnings and errors put a count on the tab's label, and
+  clicking a notification or the status bar's error opens the tab at that
+  event.
+- **Desktop app: a Settings button and a Settings window.** A gear at the
+  right of the top bar, next to More, opens Settings (also Cmd/Ctrl+,),
+  with sections (Appearance, Simulation, Console and Events, Files, Python
+  components, Keyboard, Data and privacy, About) and a search box that
+  filters every setting. Each setting has a one-line description and says
+  when it applies if not at once. Sections, and the whole set, reset to
+  their defaults after a confirmation. New settings: reduce motion, the
+  Console and Events text size, digit grouping, the CPU and GPU machines at
+  start, the CPU speed and step, the GPU cycles per step, launch speed and
+  host threads, whether picked programs run at once, the import wizard's
+  instruction limit, the Console and Events history sizes, switching to
+  Events on errors, the folders file dialogs use, the number of recent
+  files, the folders simpipe uses (with Open), forgetting the session
+  history, and the citation. Settings are versioned: sessions of earlier
+  versions load with their settings, unknown keys are ignored, and a bad
+  value falls back to its default alone.
+- **Desktop app: Python components set up step by step.** A switch in
+  Settings turns Python mode on. A sheet shows what will be set up (the
+  Python found, the private environment, simpipe's components with NumPy
+  and their size, PyTorch as an option with its size), then each step of
+  the install with its state, a progress bar with the elapsed time and the
+  size downloaded, and pip's output under Show details (also sent to the
+  Events tab). Cancel is always available and leaves nothing behind. A
+  failure names its likely cause (no suitable Python, no network, a proxy
+  or certificate, a full disk, no wheel for this Python) with what to do,
+  Retry and Copy details; installing from a local wheel file is offered.
+  Try an example then loads `mac-soc-py`. While Python mode is on, Settings
+  shows the Python, NumPy, PyTorch and simpipe versions, the size and the
+  folder, with Update, Add PyTorch, Repair and Remove; turning it off asks
+  first and can remove the environment.
+- **Whole launch plans in the desktop app.** A plan opened from the PROGRAM
+  menu, Home, File > Open or Your programs runs every copy, launch and
+  event on its streams, not only its first kernel, with Launch, Step, Pause
+  and Reset as for single launches. Its buffers are read by the engine's
+  plan parser, so plans with inline values (SHOC MD and the other
+  third-party plans) no longer fail with `bad f32 initializer`. The GPU
+  Dashboard shows the plan's total cycles, commands, launches, copy time
+  and host-link traffic, a timeline of its commands on their streams, and
+  the statistics of any of its launches; the Launch tab lists the plan's
+  buffers, commands, grids and arguments, and the Buffers tab names them.
+  In Rust, `Gpu::begin_plan` and `PlanRun` advance a plan step by step with
+  live progress, and `PlanFile` gains `buffers`, `kernels`, `launches`,
+  `steps`, `set_kernel_source` and `bundled_for_kernel`.
+- **Profile-guided release builds.** Release packages for Linux x86-64 and
+  ARM64, Windows x86-64 and the Apple silicon half of the macOS universal
+  binaries are built with profile-guided optimization (`scripts/pgo.sh`,
+  with the fixed training set `scripts/pgo-train.sh`), and fall back to a
+  normal build if any step fails. Results are identical; see Performance.
+- **The GPU guide in sub-tabs.** The GPU programming guide is split into
+  nine tabs (Getting started, Indexing and memory, Synchronization,
+  Divergence and atomics, Performance, Matrix and custom units, Profiling
+  and L2, Streams and plans, Reference), with previous and next links,
+  keyboard navigation, and search results and links that open the right
+  tab. Any long guide page can opt in (`tabs: true` and `<!-- tab: Label
+  -->` markers); without JavaScript and in print every section shows in
+  order.
+- **Python in simpipe, in figures.** A section of the website, and figures
+  in the guide and the README, light and dark, show how Python fits into
+  the simulator (custom-unit slots, built-in Rust units and Python
+  components, the Rust/Python boundary, in-process and delegated runs),
+  Python mode off and on, one component call with its stability checks,
+  and the builder's path from Python to the command line and the app. They
+  say where NumPy and the optional PyTorch come in. The figures are made by
+  `docs/tools/python_figures.py`, which checks the contrast and fit of
+  every text; CI checks that they are current.
+- **Bundled kernels and plans by name, from any folder.** `simpipe gpu
+  --plan gpu/plans/tp-md.toml`, `--plan overlap.toml`, `simpipe gpu
+  gpu/saxpy.simt`, and in Python `Kernel.from_file("gpu/vector_add.simt")`
+  and `Device.run_plan_file("gpu/plans/tp-md.toml")` find the installed
+  examples, as `simpipe run coremark` does. Arguments that do not match a
+  kernel whose inputs a bundled plan holds get a hint naming the plan.
+- **Configurations by architecture name in Python.** `Simulator`, `run`,
+  `sweep` and `compare` take the name of a library architecture
+  (`"server-16c-mesh"`) wherever they take a preset name, as `simpipe run
+  -c` does, and `gpu.Device` takes GPU architecture names; an unknown name
+  lists the presets and points to `simpipe.arch.library`.
+- **`schema_version` in JSON results.** Every JSON result (`run`, `gpu`,
+  `sweep` rows, sampled runs, plans, `simpoint run`; `Stats`, `GpuStats`
+  and `PlanResult.raw` in Python) starts with `schema_version` (1). The
+  guide documents it and how `simpipe sweep --json` rows differ from
+  Python `sweep()` rows.
+- **Warm-up warnings.** A warm-up or fast-forward that runs the program to
+  its exit (also after a checkpoint restore) is reported instead of giving
+  a silent result of zero instructions: a `warning:` line on stderr, an
+  entry in the JSON's new `meta.warnings`, a line in the report (which no
+  longer shows a top-down breakdown of zero instructions), and a
+  `RuntimeWarning` in Python.
+
+### Results that change
+Results differ from v0.1.7 where these models changed:
+- **Store sets converge.** When a load and the store it violated against
+  belong to different store sets, both now join the smaller set (the
+  Chrysos and Emer merge rule). Two loads that conflict with one store used
+  to take it from each other's set, one memory-order violation per
+  iteration. Such programs run faster with `ooo.mem_dep = "store_sets"`:
+  RISC-V mach-radix on `ooo-large` goes from 634 to 17 violations (IPC 3.09
+  to 3.90), x86 bg-fannkuch on `ooo-large` from 1,221 to 30 (IPC 1.62 to
+  1.82); CoreMark is unchanged.
+- **In-order fetch line buffer.** A fetch group in the 64-byte line the
+  core fetched last reads the line buffer instead of the L1I, as on the
+  out-of-order core. Cycles and misses are unchanged; L1I accesses, and
+  their energy, drop to one per line change (8.9x fewer on
+  `inorder-scalar` CoreMark, 9.6% less total energy).
+- **In-order top-down after a misprediction.** The refill until the first
+  instruction fetched after the redirect can issue is bad speculation (and
+  `mispredict_recovery` cycles, and the branch's `bad_spec_cycles`), as on
+  the out-of-order core, instead of front-end latency.
+- **Macro-fused branches in the activity counters and the energy model.**
+  `activity.renamed` counts rename slots (a fused compare-and-branch pair
+  takes one), and the new `activity.fused` counts the fused branches, which
+  keep their own ROB and issue-queue entries. ROB and issue-queue energy
+  include them: about 7% more of each on x86 CoreMark (out-of-order
+  presets), about 1% more total energy.
+- **GPU, MIMD: shared scalar units go round robin.** When a CU has fewer
+  units of a kind than cores (the scalar SFU and LD/ST units of most
+  presets), the first cores won them every cycle and the starved cores
+  finished in a slow tail. Cores are now visited starting after the last
+  one granted a shared unit: 8 threads of independent divides on edu-tiny
+  take 4.0 cycles per divide (4.96 before). MIMD cycle counts change where
+  cores contend for shared units (example kernels and plans: -10% to
+  +2.5%, such as hotspot on research-medium, 20,502 to 18,384 cycles); SIMT
+  and ITS are unchanged.
+- **Prefetches no longer book the memory system far ahead.** A level
+  applies its 8-entry prefetch queue to the prefetch requests of the levels
+  above as well as to its own, and drops a prefetch that would wait more
+  than 2048 cycles for an MSHR (or a directory transaction); a prefetch
+  dropped below installs nothing and holds no MSHR above, and counts in
+  `dropped_prefetches` of the level that issued it. Before, a deep L2
+  prefetcher in front of an L3 with one or two MSHRs per slice booked the
+  slices millions of cycles ahead and the run stopped with a deadlock
+  error. No bundled example on any CPU preset, and no GPU example or plan,
+  changes.
+- **DRAM banks serve an access in the idle time before bookings far
+  ahead.** An access that arrives while its bank is booked more than 4096
+  cycles ahead, for accesses that arrived after it, opens its row in an
+  idle stretch between those bookings (as a controller that saw it first
+  would) instead of after all of them. Only runs with backlogs that large
+  change.
+- **Partial writes keep their bytes on the way down.** A store forwarded by
+  a `no_allocate` cache, and a partly valid line written back by a
+  `validate` cache, carry the bytes they write, and the next level applies
+  its own `write_miss` (a `fetch` level reads the rest of the line, a
+  `validate` level keeps it partly valid, a `no_allocate` level forwards
+  it). CPU stores tell the L1 how many bytes they write, so a `validate` or
+  `no_allocate` L1 no longer treats an 8-byte store as a whole line. Before,
+  reads of bytes never written hit one level down without the line ever
+  being read (a write-then-read microbenchmark read 2 lines from DRAM
+  instead of 2050). Configurations whose caches all use `fetch` (every
+  preset) are unchanged.
+- **The app's `rand` buffers match the command line.** `rand` buffers come
+  from one generator in the engine, used by `simpipe gpu --buffer`, the
+  app's GPU launches and launch plans. The app used a per-buffer seed of
+  its own, so the same launch gave different inputs, and results, in the
+  app and on the command line; it now draws the command line's values,
+  which are unchanged.
+- **No estimate from too few sample units.** A sampled run that measured
+  fewer than two units reports its estimates (`ipc_estimate`, `cpi_mean`,
+  `cpi_ci95`, `rel_error_95`, ...) as `null` (`None` in Python) with a
+  warning, instead of `IPC 0.0000 ±0.00%`; `sim.sampling.interval_insts =
+  0` is refused.
+- **`--sample` honours `--max-insts`** (each thread's detailed and warmed
+  instructions together), and reports `max_insts reached` when it stops
+  there.
+- Stricter GPU checks: under SIMT, WG collectives in divergent code stop
+  the launch ("every SG of the WG must reach the same collective") as under
+  ITS and MIMD, instead of completing one collective per path; MIMD barrier
+  thread counts must be a multiple of the (logical) SG size, as under SIMT
+  and ITS, instead of deadlocking; `host_link.bandwidth_gbs` below 10^-6
+  bytes per GPU cycle is refused (copy times wrapped).
+
+### CPU model
+- **x86 `int3`** ends the program with exit status 133 (128 + SIGTRAP), as
+  Linux does and as RISC-V `ebreak` already did, instead of stopping the
+  simulator as an unsupported instruction.
+- **Strict memory holds the stack to its limit.** With
+  `sim.strict_memory=true`, a stack that grows past the 8 MiB that
+  `getrlimit(RLIMIT_STACK)` reports stops with a `stack overflow` memory
+  fault naming the address and the instruction, as Linux raises `SIGSEGV`;
+  before, it could grow 4 GiB. Without strict memory nothing changes. Every
+  bundled program runs with strict memory on both ISAs. The guide also
+  states that signal handlers are not supported.
+- **The x86-64 benchmarks carry their region-of-interest markers.** The
+  bundled x86-64 builds of Dhrystone, the 17 Embench programs and the
+  `mem-*` and `loop-*` kernels predated the x86-64 marker of
+  `simpipe_roi.h`, so `-s sim.roi_only=true` stopped with an error on them.
+  They are rebuilt from the current sources (same output and self-checks, 5
+  to 7 more instructions each), and every bundled program with markers is
+  tested with `sim.roi_only` on both ISAs. The build scripts check for zig
+  0.17.1, pinned in `examples/requirements-build.txt`, so a rebuild
+  reproduces every committed executable byte for byte.
+- RVV fault-only-first segment loads (`vlseg<nf>e<eew>ff`) are documented
+  and tested: the fields of the trimmed element before the faulting field
+  are written, as RVV 1.0 allows.
+
+### GPU model
+- **A barrier or WG collective could release SGs of another WG.** An SG
+  (or a MIMD thread) that exits early frees its slot while its WG goes on,
+  and a WG dispatched later may take the slot. Completing the first WG's
+  barrier released the new WG's SG early (a stale local-memory read), and
+  a WG collective wrote the first WG's result into it, under every
+  execution model, whenever more WGs ran than fit at once. Barriers, WG
+  collectives, the grid barrier and the deadlock report now only touch the
+  SGs that still belong to the WG.
+- The serialization points of global atomics are dropped once free, so a
+  launch with millions of distinct atomic addresses no longer keeps one
+  entry per address (318 MB for 4M addresses with `atomic_unit =
+  "address"`).
+- OpenCL: `get_global_id(0) + 1` and similar size_t sums with a small
+  constant are known to fit 32 bits, so `%` and `/` on them compile;
+  half-precision loads and stores (`vload_half`, `vstore_half`, ...) are
+  refused by name with a workaround instead of a message about 64-bit
+  integers.
+- `examples/gpu/sg_shuffle_reduce.simt` gave wrong sums when the SG size is
+  not a power of two or the last SG of a WG is partial, and
+  `reduce_shared.simt` for WG sizes that are not a power of two. Both are
+  exact for any SG size and any WG size up to 256, tested over SG sizes 8,
+  24, 32, 48 and 64, odd WG sizes and the three execution models.
+  `message_passing.simt` notes that the stale read needs two CUs.
+
+### Memory system
+- Reservation calendars never move their window past the floor: a booking
+  far ahead no longer delays every reservation at the current cycle on that
+  port, link, bank or bus (an interconnect showed 20 million cycles of
+  contention over 76 messages). Runs that never booked 4 million cycles
+  ahead are unchanged.
+- Memory no longer grows with the number of misses: the completions kept
+  for MSHR waits are freed once behind the floor, and kept at all only
+  while a cache's MSHRs may fill. Results are unchanged.
+
+### Desktop app
+- **Every program the app lists starts with one click.** The third-party
+  GPU kernels whose inputs are structured data (Rodinia BFS, SHOC MD,
+  Parboil SPMV and TPACF, and the other kernels with a launch plan) failed
+  with a raw `config error` about their parameters: they now run from
+  their launch plan. The OpenCL suite's BFS, SpMV and Needleman-Wunsch get
+  launch plans of their own (`examples/gpu/plans/suite-*.toml`, written by
+  `examples/gpu/opencl/suite/make_plans.py`), and `grid_reduce.simt` a
+  cooperative launch. A regression test starts every listed program
+  through the app's own start path and checks its results against the
+  engine; the full matrix is `cargo test --release -p simpipe-ui --
+  --ignored program_matrix`.
+- **Clear launch problems.** A launch that cannot run says what is wrong
+  and how to fix it, with the engine's message as the details: arguments
+  that do not match the kernel's parameters name them and offer the
+  kernel's launch plan, arguments of the right kinds, or the Launch tab; a
+  kernel opened without a launch gets arguments of the kinds it declares.
+- **Compare runs can be stopped.** A Stop button replaces *Run A and B*
+  while they run, and they also stop when another program is loaded and
+  when the app closes, so a program that never ends no longer keeps two
+  threads busy until the app quits.
+- **No text runs under another.** The Cores tab shortens "context N ·
+  hardware thread M", and the Code tab the operands, to the room left of
+  their counts. Screenshot mode and the layout tests now report texts
+  painted over each other (`overlap: ...`), alongside the overflow checks.
+- The Memory tab's caches table has one row per cache level, summing the
+  cores' private caches, with a disclosure chevron that opens a row per
+  cache in core order.
+- **The pointer-chase demo is bound by memory latency.** Its ring fit in
+  the L2 and was caught by the stride prefetcher (about 6 cycles per load).
+  It now links 2048 nodes, one every 16 KiB over 32 MiB, in a scrambled
+  order: every load misses every cache, about 150 cycles per load on
+  `inorder-scalar` and 200 on `ooo-medium`.
+- The catalog's sizes of `mt-counter`, `mt-pingpong` and `mt-pthreads` were
+  14 to 20% off; they are now measured on `ooo-medium`, with the range over
+  the other presets (their threads spin while they wait).
+- An outlined eight-tooth gear for Settings, and the profile table starts a
+  fresh grid when its layout changes instead of drawing one frame 2 points
+  past its card.
+- Screenshot mode finds the bundled examples as the app does, so it works
+  in an installed app.
+
+### Python and CLI
+- **Ctrl-C stops long Python calls within half a second.** `Simulator.run`,
+  `Simulator.step(n)`, `Device.launch`, `Device.run_plan`,
+  `Device.run_plan_file`, `LaunchRun.step` and `LaunchRun.finish` simulate
+  in steps of about 50 ms of host time and check for Ctrl-C between them
+  (`run()` used to check every 2^20 cycles, about 9 s on
+  `server-16c-mesh`; the others never did). The results do not depend on
+  the steps. An interrupted run or step can go on; an interrupted launch or
+  plan is abandoned and frees the device.
+- **Other threads can read a running simulation.** `Simulator.run` holds
+  the simulation's lock for one step at a time, so `sim.cycle` or
+  `sim.stats` from a monitor thread answers at once.
+- **Ctrl-C during a delegated run** (an architecture with Python
+  components, run by `simpipe run` or `simpipe gpu`) sends the protocol's
+  cancel to the Python environment, which stops at its next step, and
+  stops it after a 2-second grace period otherwise; the status is 130.
+- **The command line reports failed writes.** A write to standard output
+  that fails for another reason than a closed pipe (a full disk, a file
+  size limit) is reported once (`simpipe: error writing standard output`)
+  and makes the exit status 2.
+- **OpenCL from Python finds the environment's ziglang.** The compiler
+  search tries the running interpreter's `-m ziglang` before `python3` on
+  PATH, so a virtual environment with ziglang works without being
+  activated.
+- `simpipe gpu --scalar` takes `1e-3`, `0x10` and `2.0f`, as the app does
+  (one parser for both); out-of-range integers are refused.
+- `compare()` runs at most one configuration per CPU at once (or `jobs`),
+  as `sweep()` does. `simpipe-py exec` passes program arguments (after
+  `--`), and `simpipe-py sweep` exits with status 2 when a run fails.
+- `Stats.from_json` parses straight into records; the Python guide spells
+  out that `args=` is the complete `argv`, program name first.
+
+### Robustness
+- **Bad inputs are refused instead of converted.** `args` given as a
+  string, `stdin` other than bytes or text, `env` entries without `=`,
+  grids or WG sizes with more than three dimensions, sweep values given as
+  a string and `run_until(chunk=0)` (which looped for ever) raise
+  `TypeError` or `ValueError`; `execute()` of a checkpoint says to use
+  `Simulator`.
+- The examples folder is searched once per process, and an architecture
+  name (`-c server-16c-mesh`) is resolved by parsing only the entries that
+  can carry it, keeping a library entry once found.
+
+### Tests and CI
+- `SIMPIPE_REQUIRE_CLANG=1` turns a missing OpenCL compiler into a test
+  failure instead of a silent skip; CI installs the compiler and sets it on
+  Linux, macOS and Windows and in the pytest jobs. Skipped tests print a
+  visible `skipped` line locally.
+- New tests: every CPU preset on both ISAs against the functional run
+  (output, exit code, instruction count), sampling against full detail on
+  the kernel suite, every listed program through the app and the command
+  line, the warm-up warning, the Settings window and every setting's
+  effect. The `hello` and `bench_mix` ELF tests run by default from
+  committed, reproducible builds (`tests/data/build_elf.sh`). One pytest
+  job installs pandas, so the DataFrame tests run, and the Linux job runs
+  the fast determinism suites a second time.
+- Frame-time benchmarks of the app's heavier views (ignored tests that
+  report the median, 95th percentile and maximum of a frame).
+- Screenshot mode's overlap check no longer counts texts hidden under a
+  window, a menu or a sheet: the full screenshot plan reports no overflow
+  and no overlap at 1600x900 and 1280x800.
+
+### Docs
+- Accuracy claims agree with their tests: the load-to-use latency is
+  checked exactly, GPU streaming copies within 1.8 times the DRAM bound
+  plus 2,000 cycles, sampling on the kernel suite within 0.2% (measured
+  0.08%, now tested), bank-group streams at 75% of the bus within 15%, and
+  the sampling bias with the default detailed warm-up is given as measured
+  (mean 2.1% on CoreMark and three short programs, not 0.5%).
+- Friendlier, clearer prose in the README, the website and every guide
+  chapter; the guide's front-matter values are parsed as YAML scalars (the
+  custom architectures page showed its lede in quotes), and the link check
+  fails on titles and ledes that start or end with a quote.
+- The guide describes the Console, the Events tab, the Settings window and
+  the Python components setup, with new screenshots; registers are
+  `r0`..`r254` on every preset (the launch error names the range and the
+  setting); OpenCL arguments bind by kind on the command line; the GPU DRAM
+  model's bank groups and booking are described.
+
+### Performance
+Host instructions, results unchanged unless listed above:
+- **GPU:** ITS issue checks (converged fast path, no allocation per check),
+  cached scans of units shared by schedulers or MIMD cores, cheaper SIMT
+  scheduler cycles, MIMD collective polls and held-unit wakeups, a
+  conflict-free fast path for local-memory bank conflicts, and ALU and
+  compare lanes with the operation resolved once per instruction. On
+  research-medium (matmul_tiled, reduce_shared, histogram_atomic,
+  divergence_demo and the hotspot, lud and tpacf plans): SIMT -2% to -14%,
+  ITS -9% to -40%, MIMD -13% to -41%.
+- **GPU host threads:** with `host_threads = 0`, a launch measures parallel
+  and serial cycles from time to time and uses the host threads only while
+  they are at least 1.2x faster in wall time, so memory-bound kernels no
+  longer spend twice the CPU time for nothing; idle threads park instead of
+  spinning.
+- **CPU:** the out-of-order core keeps wake-ups and completions in timing
+  wheels, reads its ready micro-ops a bitmap word at a time, checks waiting
+  loads against the few unissued stores of the cycle instead of walking
+  the store queue, skips the load-ordering checks of micro-ops whose
+  functional units are all taken for the cycle, finds level-0 BTB entries
+  through an index, and merges the ready lists of SMT threads. The
+  in-order core reads the L1I once per line and checks the readiness of
+  hardware threads only as far as its thread policy needs. Against v0.1.7:
+  CoreMark -5.4% on `ooo-medium`, -9.5% on `ooo-large`, -21% on
+  `inorder-scalar`; mt-psum on 4 cores -4.5%, par-stream on 8 cores -5%,
+  server-16c-mesh par-matmul -1.5% (-6% with `ooo.mem_dep =
+  "conservative"`); loops bound by load ports up to -33%; `simpipe-mt`
+  with 64 threads -66% and with 256 threads -72%.
+- **Functional runs:** `exec --multithreaded` runs plain instructions in
+  bursts under one lock: -65% on bg-binarytrees.
+- **Memory system:** MSHR bookkeeping with identical results (hits skip the
+  in-flight lookup when nothing is in flight, prefetch misses find their
+  slot once, the occupancy tree finds suffix maxima in one descent).
+- **Memory footprint:** par-stream on 8 cores at 400 million instructions
+  peaks at 35 MB instead of 186 MB; mem-chase, matmul_tiled on
+  research-large and a 4M-element vector add on edu-small use 10 to 40 MB
+  less; `simpipe gpu --buffer` fills buffers a chunk at a time straight into
+  device memory and skips all-zero chunks (69 MB instead of 117 MB for
+  three 4M-element buffers).
+- **Python:** `Simulator(path)` on an existing file opens it without
+  searching for the examples (56 ms to 0.5 ms per call). `Buffer.write`,
+  `Device.array` and `Plan.upload` copy NumPy arrays and other
+  buffer-protocol objects whole, and `Buffer.read` and `LaunchRun.read`
+  decode device memory in one step: a million f32 values write in 0.44 ms
+  (33.4 ms before) and read in 0.31 ms (29.3 ms). Lists work as before.
+- **Desktop app:** heavier views lay out only what is in view: the Buffers
+  tab at 4096 elements (11.8 ms to 1.4 ms a frame, median), the Memory tab
+  of a 64-core machine (5.7 ms to 2.2 ms), GPU Dashboard cards and
+  configuration rows scrolled out of view, and the Timeline, Dashboard
+  series and profile hover texts, now built once per snapshot or on hover.
+- **Profile-guided optimization** of the release CLI and app, measured on
+  Apple silicon against a normal release build: CoreMark -9.5% to -12.2%,
+  mt-psum on 4 cores -2.6%, par-stream on 8 cores -2.3%, server-16c-mesh
+  par-matmul -3.9%, GPU vector add 4M -4.5%, tiled matmul -7.7%, `exec`
+  bg-binarytrees -32% and mem-chase -27%, with identical results.
+
 ## v0.1.7 (2026-12-26)
 
 This release lets you design your own CPUs and GPUs in Python and put
