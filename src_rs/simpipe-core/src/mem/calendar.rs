@@ -363,6 +363,21 @@ impl Calendar {
         c
     }
 
+    /// The cycle [`Calendar::reserve_amount`] would return for the same
+    /// request, without reserving anything.
+    #[inline]
+    pub(crate) fn amount_end(&self, now: Cycle, mut amount: u32) -> Cycle {
+        debug_assert!(now >= self.floor, "calendar queried at {now} below its floor {}", self.floor);
+        let cap = self.cap as u32;
+        let mut c = now;
+        while amount > 0 {
+            c = self.next_free(c);
+            amount -= (cap - self.get(c) as u32).min(amount);
+            c += 1;
+        }
+        c
+    }
+
     /// First start >= `now` of `len` consecutive cycles with spare capacity
     /// (no reservation).
     pub(crate) fn first_span(&self, now: Cycle, len: u32) -> Cycle {

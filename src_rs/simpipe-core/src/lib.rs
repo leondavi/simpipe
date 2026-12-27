@@ -35,6 +35,7 @@ pub mod loader;
 pub mod mem;
 pub mod meta;
 pub mod multicore;
+pub mod opencl_env;
 pub mod pace;
 pub mod par;
 pub mod pipeview;

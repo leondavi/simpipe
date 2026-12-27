@@ -27,6 +27,7 @@ __all__ = [
     "checkpoint",
     "checkpoint_simpoints",
     "config_to_toml",
+    "cpu_config_arg",
     "disasm_riscv",
     "dram_presets",
     "gpu_config_to_toml",
@@ -399,6 +400,9 @@ def arch_discover() -> str:
 def arch_resolve(arg: str) -> str:
     """Resolve a path or architecture name; JSON object with ``kind``,
     ``value`` (the partial tree), ``meta`` and ``file``."""
+def cpu_config_arg(arg: str, base: str) -> str:
+    """The complete CPU configuration (JSON) of ``-c ARG``: a file merged
+    over ``base``, else a library or user architecture by name."""
 def toml_to_json(text: str) -> str:
     """A TOML document as JSON."""
 def arch_user_dirs() -> str:

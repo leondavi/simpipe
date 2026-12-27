@@ -58,10 +58,10 @@ Want to drive simpipe from Python or a notebook? Install the package from the re
 
 ```shell
 python3 -m venv .venv && source .venv/bin/activate
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9
 ```
 
-You'll write a first script with it in step 7. To build your own architectures, see [Custom architectures in Python](custom-architectures.html). For hardware components written in Python, add NumPy with the `components` extra: `pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8`.
+You'll write a first script with it in step 7. To build your own architectures, see [Custom architectures in Python](custom-architectures.html). For hardware components written in Python, add NumPy with the `components` extra: `pip install "simpipe[components]==0.1.9" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9`.
 
 ### Python mode (optional)
 
@@ -76,6 +76,14 @@ $env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases
 ```
 
 It needs Python 3.9 or newer on the machine and takes about 60 MB (`--torch` or `SIMPIPE_WITH_TORCH=1` adds PyTorch). If it can't be set up, simpipe itself is still installed. [Python mode](python-mode.html) has the details.
+
+### OpenCL support (optional)
+
+OpenCL C kernels (`.cl`) need a compiler, and simpipe sets one up the first time you open such a kernel (it asks first). To have it ready from the start, add `--with-opencl` to the installer (`SIMPIPE_WITH_OPENCL=1` in PowerShell); it installs the open-source `ziglang` package, about 400 MB. SIMT and precompiled `.spv` kernels need nothing. See [OpenCL setup](opencl.html#setup).
+
+```shell
+curl -fsSL https://github.com/leondavi/simpipe/releases/latest/download/install.sh | sh -s -- --with-opencl
+```
 
 ### Download an installer yourself
 
@@ -101,13 +109,13 @@ To update, run a newer setup program: it replaces the old version in place and k
 For scripts and lab machines, the setup program runs without any window:
 
 ```powershell
-.\simpipe-0.1.8-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
-.\simpipe-0.1.8-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
-.\simpipe-0.1.8-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
+.\simpipe-0.1.9-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES                          # for the current user
+.\simpipe-0.1.9-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /MERGETASKS="desktopicon"  # with a desktop shortcut
+.\simpipe-0.1.9-windows-x86_64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /ALLUSERS                  # for every user (administrator prompt)
 & "$env:LOCALAPPDATA\Programs\simpipe\unins000.exe" /VERYSILENT                                  # uninstall
 ```
 
-`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.8-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
+`/DIR="D:\Tools\simpipe"` picks another folder. `/TASKS="addtopath,desktopicon"` sets the tasks outright (leave `addtopath` out to keep PATH unchanged), while `/MERGETASKS` changes only the ones it names (`/MERGETASKS="!addtopath"` turns PATH off). `/LOG="setup.log"` writes a log. PowerShell doesn't wait for a setup program to finish; in a script, run it with `Start-Process -Wait -FilePath .\simpipe-0.1.9-windows-x86_64-setup.exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES'` and check the process's `ExitCode`. An install for all users goes onto the system PATH; run the newer setup program the same way to update it.
 
 For a container, `docker build -t simpipe .` in a checkout builds an image with the CLI and the examples (`docker run --rm simpipe simpipe run coremark`).
 

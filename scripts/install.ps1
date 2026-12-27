@@ -20,11 +20,21 @@
 #   & ([scriptblock]::Create((irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1))) -WithPython
 #   $env:SIMPIPE_WITH_PYTHON = "1"; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
 #
+# With OpenCL support (the compiler that opens OpenCL C kernels; optional,
+# see https://leondavi.github.io/simpipe/guide/opencl.html#setup):
+#
+#   & ([scriptblock]::Create((irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1))) -WithOpenCL
+#   $env:SIMPIPE_WITH_OPENCL = "1"; irm https://github.com/leondavi/simpipe/releases/latest/download/install.ps1 | iex
+#
 # Options (when the script is run as a file or a script block):
 #   -WithPython   after installing, set up Python mode: a private Python
 #                 environment with NumPy and the simpipe package, made by
 #                 `simpipe python enable` (needs Python 3.9+ and network)
 #   -Torch        with -WithPython: also install PyTorch (CPU build)
+#   -WithOpenCL   after installing, set up OpenCL support: a private Python
+#                 environment with ziglang (an open-source clang with the
+#                 SPIR-V backend, about 400 MB), made by `simpipe opencl
+#                 enable` (needs Python 3.9+ and network)
 #
 # Settings (environment variables):
 #   SIMPIPE_VERSION=0.1.4       install this version instead of the latest
@@ -35,15 +45,18 @@
 #                               GitHub releases (a mirror, or a local test server)
 #   SIMPIPE_WITH_PYTHON=1       the same as -WithPython (also yes or true)
 #   SIMPIPE_WITH_TORCH=1        the same as -Torch (also yes or true)
+#   SIMPIPE_WITH_OPENCL=1       the same as -WithOpenCL (also yes or true)
 #
 # Uninstall: powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\simpipe\uninstall.ps1"
 # (installed with the setup program: Settings > Apps > simpipe > Uninstall)
-# The uninstaller also removes the Python environment of Python mode.
+# The uninstaller also removes the Python environment of Python mode and
+# the OpenCL support environment.
 # Source: https://github.com/leondavi/simpipe/blob/master/scripts/install.ps1
 
 param(
     [switch]$WithPython,
-    [switch]$Torch
+    [switch]$Torch,
+    [switch]$WithOpenCL
 )
 
 & {
@@ -72,6 +85,7 @@ param(
     function Test-Yes([string]$Value) { @("1", "yes", "true") -contains "$Value".Trim().ToLowerInvariant() }
     $withTorch = [bool](Get-Variable Torch -ValueOnly -ErrorAction SilentlyContinue) -or (Test-Yes $env:SIMPIPE_WITH_TORCH)
     $withPython = [bool](Get-Variable WithPython -ValueOnly -ErrorAction SilentlyContinue) -or (Test-Yes $env:SIMPIPE_WITH_PYTHON) -or $withTorch
+    $withOpenCL = [bool](Get-Variable WithOpenCL -ValueOnly -ErrorAction SilentlyContinue) -or (Test-Yes $env:SIMPIPE_WITH_OPENCL)
 
     # Set up Python mode with the installed simpipe.exe. Asking for it is the
     # consent, hence --yes. A failure (no suitable Python, no network) leaves
@@ -105,6 +119,36 @@ param(
         } else {
             Write-Host "  Python mode is on: architectures with hardware components written in"
             Write-Host "  Python run from the command line and the desktop app."
+        }
+    }
+
+    # Set up OpenCL support with the installed simpipe.exe (asking for it is
+    # the consent, hence --yes); a failure leaves the base install as it is.
+    function Enable-OpenCL([string]$Exe) {
+        if (-not $withOpenCL) { return }
+        Write-Host ""
+        Step "Setting up OpenCL support (simpipe opencl enable)"
+        $why = $null
+        try {
+            if (-not ($Exe -and (Test-Path $Exe))) {
+                $cmd = Get-Command simpipe -ErrorAction SilentlyContinue
+                if (-not $cmd) { throw "the simpipe command was not found" }
+                $Exe = $cmd.Source
+            }
+            & $Exe opencl enable --yes
+            if ($LASTEXITCODE -ne 0) { $why = "``simpipe opencl enable`` exited with status $LASTEXITCODE" }
+        } catch {
+            $why = $_.Exception.Message
+        }
+        Write-Host ""
+        if ($why) {
+            $global:LASTEXITCODE = 0
+            Write-Host "  OpenCL support was not set up ($why)." -ForegroundColor Yellow
+            Write-Host "  simpipe itself is installed and works. To try again later:"
+            Write-Host "    simpipe opencl enable"
+        } else {
+            Write-Host "  OpenCL support is on: OpenCL C kernels (.cl) open from the command line,"
+            Write-Host "  Python and the desktop app."
         }
     }
 
@@ -209,6 +253,7 @@ param(
         Write-Host ""
         Write-Host "Open a new terminal, then try:  simpipe run coremark"
         Enable-PythonMode $(if ($setupDir) { Join-Path $setupDir "simpipe.exe" } else { "" })
+        Enable-OpenCL $(if ($setupDir) { Join-Path $setupDir "simpipe.exe" } else { "" })
         return
     }
 
@@ -287,11 +332,21 @@ $dir = $PSScriptRoot
 $exe = Join-Path $dir "simpipe.exe"
 if ($env:SIMPIPE_HOME) {
     $pyRoot = Join-Path $env:SIMPIPE_HOME "python"
+    $oclRoot = Join-Path $env:SIMPIPE_HOME "opencl"
     $home_ = $env:SIMPIPE_HOME
 } else {
     $pyRoot = Join-Path $env:LOCALAPPDATA "simpipe-python"
+    $oclRoot = Join-Path $env:LOCALAPPDATA "simpipe-opencl"
     $home_ = Join-Path $env:APPDATA "simpipe"
 }
+if (Test-Path $exe) {
+    try { & $exe opencl disable --remove --yes *> $null } catch { }
+}
+if (Test-Path $oclRoot) {
+    Write-Host "Removing the OpenCL environment in $oclRoot"
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $oclRoot
+}
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $home_ "opencl-state.json")
 if (-not $KeepPython) {
     if (Test-Path $exe) {
         try { & $exe python disable --remove --yes *> $null } catch { }
@@ -334,4 +389,5 @@ Write-Host "simpipe is uninstalled."
     Write-Host "Try:  simpipe run coremark      (a bundled benchmark on a 4-wide out-of-order core)"
     Write-Host "      simpipe-ui                 (the desktop app)"
     Enable-PythonMode (Join-Path $Dir "simpipe.exe")
+    Enable-OpenCL (Join-Path $Dir "simpipe.exe")
 }

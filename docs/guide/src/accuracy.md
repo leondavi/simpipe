@@ -81,7 +81,7 @@ The GPU suite works the same way, against results you can compute on paper:
 
 SMARTS-style sampling measures short units in detail and warms the caches and predictors functionally in between. Each unit is preceded by 5,000 instructions of detailed, unmeasured warm-up that refills the pipeline.
 
-On the kernel suite (`examples/riscv/kernels.c`, 35 million instructions), sampling 10,000-instruction units every 200,000 instructions on `ooo-medium` estimates an IPC of 1.2900, against 1.2911 for the full detailed run. That's 0.08% low. `tests/sampling_accuracy.rs` requires the error to stay within 0.2%, and the full run to fall inside the reported interval.
+On the kernel suite (`examples/riscv/kernels.c`, 35 million instructions), sampling 10,000-instruction units every 200,000 instructions on `ooo-medium` estimates an IPC of 1.2908, against 1.2911 for the full detailed run. That's 0.03% low. `tests/sampling_accuracy.rs` requires the error to stay within 0.2%, and the full run to fall inside the reported interval.
 
 The reported 95% confidence interval (plus or minus 15.6% of CPI here) is a conservative statistical bound. It's wide because the suite has strong program phases; take more units to tighten it. The interval doesn't cover the bias left by warming in between units, which is larger on some programs: see the [bias note](cli.html#statistical-sampling).
 

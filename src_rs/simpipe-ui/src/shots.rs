@@ -41,7 +41,9 @@
 //!   starts the GPU launch paused and steps it this far (default 3000)
 //!   before the capture; `SIMPIPE_UI_CORES_CU=<n>` selects the CU it shows,
 //!   and `SIMPIPE_UI_LIVE_TAB=dashboard` captures the GPU dashboard instead.
-//!   The live GPU Dashboard shot (`dashboard-live`) pauses there too.
+//!   The live GPU Dashboard shot (`dashboard-live`) pauses there too. With
+//!   a launch plan as the kernel (`SIMPIPE_UI_GPU_KERNEL=plan.toml`) the
+//!   cycles are the plan's.
 //! * `SIMPIPE_UI_GPU_DASH_SCROLL=<card>`: the GPU Dashboard scrolls this card
 //!   into view (`issue`, `occupancy`, `mix`, `barrier`, `timeline`, `exec`,
 //!   `roofline`, `ipc`, `memory`, `profile`). In screenshot mode every GPU
@@ -131,7 +133,31 @@ enum Shot {
     Python(usize),
     /// The file workflows (see [`FILE_SHOTS`]).
     Files(usize),
+    /// OpenCL support's sheets and Settings states (see [`OCL_SHOTS`]).
+    OpenCl(usize),
 }
+
+/// OpenCL support's states (`SIMPIPE_UI_SHOTS_ONLY=opencl`): the sheet for a
+/// kernel without a compiler (over the GPU window), then Settings.
+pub const OCL_SHOTS: [&str; 17] = [
+    "needed",
+    "myself",
+    "myself-copied",
+    "off",
+    "consent",
+    "installing",
+    "details",
+    "installed",
+    "on",
+    "found",
+    "chosen",
+    "turnoff",
+    "network",
+    "proxy",
+    "disk",
+    "nowheel",
+    "nopython",
+];
 
 /// The file-workflow states captured by [`Shot::Files`] (`SIMPIPE_UI_SHOTS_ONLY=files`).
 pub const FILE_SHOTS: [&str; 12] = [
@@ -151,8 +177,19 @@ pub const FILE_SHOTS: [&str; 12] = [
 
 /// The Settings views captured by [`Shot::Settings`]: each section, a
 /// search, and a reset waiting for its confirmation.
-pub const SETTINGS_SHOTS: [&str; 10] =
-    ["appearance", "simulation", "console", "files", "python", "keyboard", "data", "about", "search", "confirm"];
+pub const SETTINGS_SHOTS: [&str; 11] = [
+    "appearance",
+    "simulation",
+    "console",
+    "files",
+    "python",
+    "opencl",
+    "keyboard",
+    "data",
+    "about",
+    "search",
+    "confirm",
+];
 
 /// More Python components states (`SIMPIPE_UI_SHOTS_ONLY=python`), named
 /// after the others so their numbers stay.
@@ -228,6 +265,7 @@ impl Shots {
         plan.push(Shot::DashLive);
         plan.extend((0..FILE_SHOTS.len()).map(Shot::Files));
         plan.extend((0..PY_EXTRA_SHOTS.len()).map(Shot::PyExtra));
+        plan.extend((0..OCL_SHOTS.len()).map(Shot::OpenCl));
         // File numbers follow the full plan, with the shots added later (the
         // Architecture tab, Compare, Settings) numbered after everything
         // else, so that adding them kept the names of the other screenshots.
@@ -244,6 +282,7 @@ impl Shots {
                     | Shot::Python(_)
                     | Shot::DashLive
                     | Shot::Files(_)
+                    | Shot::OpenCl(_)
             )
         };
         let regular = plan.iter().filter(|s| !late(s)).count();
@@ -267,6 +306,7 @@ impl Shots {
                 Shot::Tab(Mode::Gpu, Tab::Events) => regular + 11 + PY_SHOTS.len() + FILE_SHOTS.len(),
                 Shot::Tab(Mode::Gpu, Tab::Console) => regular + 12 + PY_SHOTS.len() + FILE_SHOTS.len(),
                 Shot::PyExtra(k) => regular + 13 + PY_SHOTS.len() + FILE_SHOTS.len() + k,
+                Shot::OpenCl(k) => regular + 13 + PY_SHOTS.len() + FILE_SHOTS.len() + PY_EXTRA_SHOTS.len() + k,
                 _ => {
                     k += 1;
                     k - 1
@@ -291,6 +331,7 @@ impl Shots {
                 Shot::DashLive => keep.iter().any(|k| k == "dashboard-live"),
                 Shot::Python(_) => keep.iter().any(|k| k == "python"),
                 Shot::Files(_) => keep.iter().any(|k| k == "files"),
+                Shot::OpenCl(_) => keep.iter().any(|k| k == "opencl"),
             });
         }
         let (plan, numbers) = numbered.into_iter().unzip();
@@ -330,6 +371,7 @@ fn shot_name(i: usize, shot: Shot) -> String {
         Shot::DashLive => format!("{i:02}-gpu-dashboard-live.png"),
         Shot::Python(k) => format!("{i:02}-settings-python-{}.png", PY_SHOTS[k]),
         Shot::Files(k) => format!("{i:02}-files-{}.png", FILE_SHOTS[k]),
+        Shot::OpenCl(k) => format!("{i:02}-opencl-{}.png", OCL_SHOTS[k]),
     }
 }
 
@@ -734,6 +776,7 @@ impl App {
         self.session.ui.query.clear();
         self.py.sheet = None;
         self.py.untrusted = None;
+        self.ocl.sheet = None;
         let (mode, tab) = match s.plan[s.idx] {
             Shot::Tab(Mode::Cpu, Tab::Cores) if s.cores_loaded == 0 => {
                 // The showcase paused part-way, so the window is full.
@@ -852,6 +895,25 @@ impl App {
                 self.tab = Tab::Dashboard;
                 self.session.settings_open = k < 7;
                 self.py_shot_state(k);
+                self.toasts.clear();
+                return Phase::Settle(30);
+            }
+            Shot::OpenCl(k) => {
+                if self.running {
+                    self.toggle_run();
+                }
+                let over_window = k < 3;
+                if over_window && self.mode != Mode::Gpu {
+                    self.enter_gpu_showcase(false);
+                }
+                self.mode = if over_window { Mode::Gpu } else { Mode::Cpu };
+                self.tab = if over_window { Tab::Kernel } else { Tab::Dashboard };
+                self.session.settings_open = !over_window;
+                self.session.ui.section = crate::settings::Section::OpenCl;
+                self.ocl_shot_named(OCL_SHOTS[k]);
+                if over_window {
+                    self.ocl.scroll_to = false;
+                }
                 self.toasts.clear();
                 return Phase::Settle(30);
             }
@@ -984,6 +1046,10 @@ impl App {
 
     /// The paused launch's snapshot has reached cycle `at` (or the end).
     fn gpu_paused_past(&self, at: u64) -> bool {
+        // A plan: its cycle, whatever it runs at that point.
+        if let Some(p) = self.gpu_result.as_ref().and_then(|r| r.plan.as_ref()) {
+            return !self.gpu_busy || (!self.gpu_running && p.cycle >= at);
+        }
         let cores = self.gpu_result.as_ref().and_then(|r| r.cores.as_deref());
         match cores {
             Some(c) if self.gpu_busy => !self.gpu_running && c.cycle >= at,

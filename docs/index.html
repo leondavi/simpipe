@@ -88,7 +88,7 @@
     <nav class="nav__links" id="nav-links" aria-label="Primary">
       <a href="#film">Film</a>
       <a href="#demo">Demo</a>
-      <a href="#whatsnew">New in 0.1.8</a>
+      <a href="#whatsnew">New in 0.1.9</a>
       <a href="#features">Features</a>
       <a href="#architecture">Architecture</a>
       <a href="#start">Get started</a>
@@ -117,7 +117,7 @@
 <section class="hero" aria-labelledby="hero-title">
   <div class="hero__ribbon" aria-hidden="true" data-pipeline-ribbon></div>
   <div class="container hero__inner">
-    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.8 &middot; open source &middot; GPL-3.0-or-later</p>
+    <p class="eyebrow eyebrow--pill"><span class="dot" aria-hidden="true"></span>Version 0.1.9 &middot; open source &middot; GPL-3.0-or-later</p>
     <h1 id="hero-title" class="hero__title">Cycle-level simulation <span class="grad">for CPU and GPU research.</span></h1>
     <p class="hero__lede">
       simpipe shows you how fast a program would run on a given machine, and why. Hand it an
@@ -203,7 +203,7 @@
   <span class="t-k">top-down:</span> <span class="td-ret">retiring 31.3%</span>  <span class="td-bad">bad-spec 49.6%</span>  <span class="td-fe">frontend 4.7%</span>  <span class="td-mem">backend-mem 10.2%</span>  <span class="td-core">backend-core 4.2%</span>
   <span class="t-k">avg ROB occ</span> 56.7  <span class="t-k">IQ occ</span> 27.9  <span class="t-k">avg load latency</span> 5.6  <span class="t-k">store-&gt;load forwards</span> 4061
 <span class="t-k">l1d</span>   accesses     919474  miss rate  17.29%  MPKI   45.19  mshr-merge 90240  prefetch 24091/6872 useful
-<span class="t-k">l2</span>    accesses     111892  miss rate   1.80%  MPKI    0.57  mshr-merge 264  prefetch 971/848 useful
+<span class="t-k">l2</span>    accesses     113244  miss rate   1.78%  MPKI    0.57  mshr-merge 264  prefetch 971/848 useful
 <span class="t-k">dram</span>  reads 6972  writes 0  row-hit 66.8%  avg latency 113.6</code></pre>
       <div class="term__foot">
         <span class="term__foot-label">Top-down slots</span>
@@ -264,53 +264,53 @@
   </div>
 </section>
 
-<!-- ============================== NEW IN 0.1.8 ============================== -->
+<!-- ============================== NEW IN 0.1.9 ============================== -->
 <section class="section" id="whatsnew" aria-labelledby="whatsnew-title">
   <div class="container">
     <header class="section__head">
-      <p class="eyebrow">New in 0.1.8</p>
-      <h2 id="whatsnew-title">Steadier, more accurate, faster</h2>
-      <p class="section__lede">Every program the desktop app lists now starts with one click, and launch plans run whole. The app gains a full-height Console, an Events tab and a Settings window, GPU assembly speaks simpipe's own vendor-neutral terms, several models got more accurate, and simulation got faster across the board.</p>
+      <p class="eyebrow">New in 0.1.9</p>
+      <h2 id="whatsnew-title">Plans you can watch, OpenCL in one click</h2>
+      <p class="section__lede">The GPU views follow launch plans, live, down to every SG. An OpenCL C kernel offers to install its compiler when you open it. The memory system no longer loses stores that merge into a replaced line and keeps the DRAM timing rules, and the command line checks its outputs before a run starts.</p>
     </header>
     <div class="features">
       <article class="feature">
         <span class="feature__icon c-blue" aria-hidden="true"><svg class="icon"><use href="#i-gpu"/></svg></span>
-        <h3>Every listed program runs</h3>
-        <p>Third-party GPU kernels with structured inputs run from their launch plans, and a plan runs every copy, launch and event on its streams in the app.</p>
-        <ul class="feature__list"><li>Plan totals and a stream timeline on the GPU Dashboard</li><li>Launch problems explained, with a fix to apply</li><li>Bundled kernels and plans found by name from any folder</li></ul>
+        <h3>The Cores tab during plans</h3>
+        <p>The CUs, WGs and SGs of the launch a plan is running, live and in full detail, under a bar that names the launch and a strip of the plan's launches.</p>
+        <ul class="feature__list"><li>The final state of each finished launch</li><li>Dashboard, top bar and Architecture follow the plan</li><li>Short launches show their work, not empty CUs</li></ul>
       </article>
       <article class="feature">
-        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-window"/></svg></span>
-        <h3>Console and Events</h3>
-        <p>The program's output fills its own tab, and every message of the app and the simulator lands in an Events tab with its cycle, severity and source.</p>
-        <ul class="feature__list"><li>Search, wrap, line numbers, standard error marks</li><li>A million lines of output stay smooth</li><li>Warnings and errors counted on the tab</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-sliders"/></svg></span>
-        <h3>Settings, and Python step by step</h3>
-        <p>A Settings window with search gathers every option, and a switch sets up Python components with each step shown, cancellable at any time.</p>
-        <ul class="feature__list"><li>Machines, speeds and folders at start</li><li>Clear causes and Retry when an install fails</li><li>Update, add PyTorch, repair or remove later</li></ul>
-      </article>
-      <article class="feature">
-        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
-        <h3>Vendor-neutral GPU assembly</h3>
-        <p>Kernels read <code>%lid</code>, <code>%wgid</code> and the new <code>%gid</code>, and use <code>cmp</code>, <code>barrier.wait</code> and <code>.local</code>. Every older spelling still assembles to the same program.</p>
-        <ul class="feature__list"><li>Listings, profiles and errors use the new names</li><li>A legacy spellings table in the guide</li><li>Semantics and timing unchanged</li></ul>
+        <span class="feature__icon c-teal" aria-hidden="true"><svg class="icon"><use href="#i-download"/></svg></span>
+        <h3>OpenCL support on demand</h3>
+        <p>Open an OpenCL C kernel without a compiler and simpipe offers to install one, the open-source ziglang in a private environment, or shows the commands to copy.</p>
+        <ul class="feature__list"><li>A switch in Settings, with Repair and Remove</li><li><code>simpipe opencl enable</code>, <code>status</code>, <code>disable</code></li><li><code>--with-opencl</code> for the installers</li></ul>
       </article>
       <article class="feature">
         <span class="feature__icon c-rose" aria-hidden="true"><svg class="icon"><use href="#i-layers"/></svg></span>
-        <h3>More accurate models</h3>
-        <p>Store sets converge, the in-order core has a fetch line buffer, MIMD shares scalar units fairly, and prefetches no longer book the memory system far ahead.</p>
-        <ul class="feature__list"><li>GPU barriers release only their own WG</li><li>Partial writes keep their bytes</li><li>Fused branches counted in the energy model</li></ul>
+        <h3>A more accurate memory system</h3>
+        <p>Stores that merge into a replaced line are written back, DRAM write recovery counts from the end of the data, and GPU CUs take turns at the crossbar and the L2.</p>
+        <ul class="feature__list"><li>Column slots always settle</li><li>Row hits stay hits behind far bookings</li><li>A DRAM timing checker in the tests</li></ul>
       </article>
       <article class="feature">
-        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
-        <h3>Faster everywhere</h3>
-        <p>GPU kernels under ITS and MIMD take 13 to 41% fewer host instructions and CPU runs 1 to 21% fewer, with identical results.</p>
-        <ul class="feature__list"><li>Profile-guided release builds</li><li><code>exec --multithreaded</code>: 65% fewer instructions</li><li>NumPy buffers copied about 75 times faster</li></ul>
+        <span class="feature__icon c-amber" aria-hidden="true"><svg class="icon"><use href="#i-code"/></svg></span>
+        <h3>A steadier command line</h3>
+        <p>Every output path is checked before a run starts, so a typo no longer costs a long sweep, and options that did nothing are refused with a hint.</p>
+        <ul class="feature__list"><li><code>disasm</code> streams and stops at the end of the code</li><li><code>simpipe-py</code> reads configurations as <code>simpipe</code> does</li><li>Clearer messages for presets and files of the wrong kind</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-violet" aria-hidden="true"><svg class="icon"><use href="#i-sample"/></svg></span>
+        <h3>Exact sampling</h3>
+        <p>Each sampled unit measures exactly its instructions, from 100 to 10,000 per unit, and the estimate holds the full run's CPI within its confidence interval.</p>
+        <ul class="feature__list"><li>A raised unit or interval is reported</li><li>The values asked for kept in the JSON</li><li>The in-order line buffer waits for its fill</li></ul>
+      </article>
+      <article class="feature">
+        <span class="feature__icon c-green" aria-hidden="true"><svg class="icon"><use href="#i-cpu"/></svg></span>
+        <h3>Faster conservative ordering</h3>
+        <p>With conservative memory dependence, a waiting load checks only the oldest unissued store of its thread, with identical results.</p>
+        <ul class="feature__list"><li>mach-radix on ooo-large: 15% fewer host instructions</li><li>server-16c-mesh par-matmul: 8.5% fewer</li><li>Results unchanged</li></ul>
       </article>
     </div>
-    <p class="section__foot">Some results differ from 0.1.7 on purpose, where a model was corrected. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
+    <p class="section__foot">Some results differ from 0.1.8 on purpose, where a model was corrected. The <a href="https://github.com/leondavi/simpipe/blob/master/CHANGELOG.md">changelog</a> lists every change.</p>
   </div>
 </section>
 
@@ -870,12 +870,18 @@ simpipe python disable --remove</code></pre></div>
         <p class="tour__group">GPU mode</p>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/08-gpu-kernel.png" data-alt="GPU kernel editor with syntax highlighting and live assembly listing showing reconvergence points">
           <span class="tour__name">Kernel editor</span><span class="tour__desc">Live assembly with reconvergence points</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/32-opencl-needed.png" data-alt="The OpenCL support sheet over the GPU window: an OpenCL C kernel needs a compiler, what Install OpenCL support sets up (ziglang in a private environment, about 400 MB), and the choices I'll install it myself, Not now and Install OpenCL support">
+          <span class="tour__name">OpenCL support</span><span class="tour__desc">An OpenCL C kernel offers to install its compiler</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/33-settings-opencl.png" data-alt="Settings, OpenCL support section: the switch on, and the compiler's ziglang and Python versions, size and folder, with Repair, Open folder and Remove, and Use a compiler you have">
+          <span class="tour__name">Settings: OpenCL</span><span class="tour__desc">One switch, the compiler's status, repair or remove</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/09-gpu-launch.png" data-alt="GPU launch setup with grid, work-group size, buffers and scalars">
           <span class="tour__name">Launch</span><span class="tour__desc">Grid, work-group size, buffers and scalars</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/10-gpu-gpudashboard.png" data-alt="GPU dashboard with occupancy, SIMD efficiency, coalescing, stall breakdown and per-CU IPC">
           <span class="tour__name">GPU dashboard</span><span class="tour__desc">Occupancy, SIMD efficiency, stall breakdown</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/30-gpu-plan-dashboard.png" data-alt="GPU dashboard of a launch plan, the Rodinia hotspot benchmark: the plan's total cycles, commands, launches, copy time and host-link traffic, a timeline of its uploads, launches and downloads on stream 0, chips to pick either launch, and that launch's statistics">
           <span class="tour__name">Launch plan</span><span class="tour__desc">A whole plan: copies and launches on their streams, then each launch</span></button>
+        <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/31-gpu-plan-cores.png" data-alt="Cores tab during the SHOC prefix-sum launch plan: a plan bar naming the launch running, launch 1 of 3, with a strip of the plan's launches, and below it four full compute units whose work-groups gather at barrier 0">
+          <span class="tour__name">Cores, during a plan</span><span class="tour__desc">The launch a plan is running, live, with every launch of the plan</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/26-gpu-ipc-per-cu.png" data-alt="GPU dashboard's IPC per CU card for a tiled matrix multiply on 16 CUs: each CU's IPC against its peak, coloured by utilization, with the mean, minimum, maximum and a 28 percent imbalance">
           <span class="tour__name">IPC per CU</span><span class="tour__desc">Each CU against its peak, with mean, min, max and imbalance</span></button>
         <button role="tab" class="tour__tab" aria-selected="false" data-src="assets/screenshots/gpu-cores-barrier.png" data-alt="Cores tab in GPU mode during a paused launch of a reduction: four CUs, the selected CU's work-groups with one gathering at barrier 0 (7 of 8 SGs arrived), its schedulers, and a table of its sub-groups with their instructions, active lanes and what each waits on">
@@ -964,7 +970,7 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
         <h3 class="dl-heading">Python</h3>
         <div class="code">
           <div class="code__bar"><span class="code__lang">Python 3.9+ &middot; Linux, macOS, Windows</span><button class="copy-btn" type="button" aria-label="Copy the pip install command"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
-<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8</code></pre>
+<pre tabindex="0"><code>pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9</code></pre>
         </div>
         <h3 class="dl-heading">Python mode (optional)</h3>
         <div class="code">
@@ -981,33 +987,33 @@ simpipe-ui                  <span class="c"># the desktop app (on macOS you can 
           <div class="dl-card" data-os="mac">
             <h4 class="dl-card__title">macOS <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">macOS 11 or newer, Apple silicon and Intel</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-macos-universal.dmg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Disk image (.dmg)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-macos-universal.pkg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (.pkg)</a>
             <p class="dl-card__note">Drag <code>simpipe.app</code> into Applications, or run the installer, which also adds the <code>simpipe</code> command. Downloaded files are not notarized: open once, then click <strong>Open Anyway</strong> in System Settings &rsaquo; Privacy &amp; Security.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Debian and Ubuntu <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Debian 12 or newer, Ubuntu 22.04 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe_0.1.8-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe_0.1.8-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
-            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.8-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe_0.1.9-1_amd64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.deb)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe_0.1.9-1_arm64.deb"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.deb)</a>
+            <p class="dl-card__note">Install with <code>sudo apt install ./simpipe_0.1.9-1_amd64.deb</code>. You get <code>simpipe</code>, <code>simpipe-ui</code>, a menu entry and the examples in <code>/usr/share/simpipe/examples</code>.</p>
           </div>
           <div class="dl-card" data-os="linux">
             <h4 class="dl-card__title">Other Linux <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Fedora, Arch, openSUSE and others with glibc 2.35 or newer</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
-            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.8-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-linux-x86_64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>x86-64 (.tar.gz)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-linux-aarch64.tar.gz"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>ARM64 (.tar.gz)</a>
+            <p class="dl-card__note">Unpack into a prefix: <code>tar -xzf simpipe-0.1.9-linux-x86_64.tar.gz -C ~/.local --strip-components=1</code>. You get <code>bin/simpipe</code>, <code>bin/simpipe-ui</code>, a menu entry, the manual page, shell completions and the examples.</p>
           </div>
           <div class="dl-card" data-os="windows">
             <h4 class="dl-card__title">Windows <span class="dl-card__badge" hidden>Your system</span></h4>
             <p class="dl-card__meta">Windows 10 or newer, x86-64</p>
-            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
-            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.8/simpipe-0.1.8-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
+            <a class="btn btn--primary btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-windows-x86_64-setup.exe"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Installer (setup.exe)</a>
+            <a class="btn btn--ghost btn--sm" href="https://github.com/leondavi/simpipe/releases/download/v0.1.9/simpipe-0.1.9-windows-x86_64.zip"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Portable (.zip)</a>
             <p class="dl-card__note">Double-click the installer: it installs simpipe for you, with no administrator rights (or for all users), adds it to your PATH and the Start menu, and lists it in Settings &rsaquo; Apps for a clean uninstall. Or unzip the portable folder anywhere and run <code>simpipe.exe</code> or <code>simpipe-ui.exe</code>. Neither is signed yet, so SmartScreen says &ldquo;Windows protected your PC&rdquo; the first time: click <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
           </div>
         </div>
-        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.8">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
+        <p class="tabs__note">Every file and its checksum is on the <a href="https://github.com/leondavi/simpipe/releases/tag/v0.1.9">release page</a>. On any other system, or to change simpipe, build it <a href="#start" data-open-tab="tab-src">from source</a>.</p>
       </div>
 
       <div role="tabpanel" id="panel-cli" aria-labelledby="tab-cli" class="tabs__panel" hidden>
@@ -1036,7 +1042,7 @@ simpipe gpu vector_add.simt --grid 4 --block 256 \
         <div class="code">
           <div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy Python install snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
 <pre tabindex="0"><code><span class="c"># Python 3.9+, on Linux (x86-64, ARM64), macOS and Windows (x86-64)</span>
-pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8</code></pre>
+pip install simpipe -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9</code></pre>
         </div>
         <div class="code">
           <div class="code__bar"><span class="code__lang">python</span><button class="copy-btn" type="button" aria-label="Copy Python example"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div>
@@ -1272,7 +1278,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <p class="eyebrow">Cite simpipe</p>
       <h2 id="cite-title">Using simpipe in a paper or a course?</h2>
       <p>Please cite it. The repository ships a <a href="https://github.com/leondavi/simpipe/blob/master/CITATION.cff"><code>CITATION.cff</code></a> file, so GitHub's <em>Cite this repository</em> button gives you APA and BibTeX as well.</p>
-      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.8) [Computer software]. https://github.com/leondavi/simpipe</p>
+      <p class="cite__apa">Leon, D., &amp; Eni, Y. (2026). <em>simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture Simulator</em> (Version 0.1.9) [Computer software]. https://github.com/leondavi/simpipe</p>
       <p class="cite__credits"><strong>Author, main developer and maintainer:</strong> <a href="https://github.com/leondavi">David Leon</a>.<br>
       <strong>Co-author and credits:</strong> <a href="https://www.linkedin.com/in/yossi-eni-b2aa96133/" rel="noopener">Yossi Eni</a> co-developed the original simpipe (v1) pipeline model, which this version grew out of.<br>
       <strong>Bundled benchmarks:</strong> CoreMark (EEMBC), Dhrystone 2.1, Embench-IoT, the Computer Language Benchmarks Game and MachSuite on the CPU; Rodinia, SHOC, Parboil and the Khronos OpenCL SDK on the GPU. Each keeps its own license, listed in <a href="https://github.com/leondavi/simpipe/tree/master/examples/third_party"><code>examples/third_party</code></a> and <a href="https://github.com/leondavi/simpipe/tree/master/examples/gpu/thirdparty"><code>examples/gpu/thirdparty</code></a>.</p>
@@ -1283,7 +1289,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
   author  = {<span class="s">Leon, David and Eni, Yossi</span>},
   title   = {<span class="s">simpipe: A Fast, Flexible and Accurate {CPU/GPU} Micro-architecture Simulator</span>},
   year    = {<span class="s">2026</span>},
-  version = {<span class="s">0.1.8</span>},
+  version = {<span class="s">0.1.9</span>},
   license = {<span class="s">GPL-3.0-or-later</span>},
   url     = {<span class="s">https://github.com/leondavi/simpipe</span>}
 }</code></pre>
@@ -1345,7 +1351,7 @@ df = sp.to_dataframe(rows)       <span class="c"># with pandas installed</span><
       <a href="#film">The film</a>
       <a href="#demo">Demo</a>
       <a href="#heatmap">Heat map</a>
-      <a href="#whatsnew">New in 0.1.8</a>
+      <a href="#whatsnew">New in 0.1.9</a>
       <a href="#start">Get started</a>
       <a href="#accuracy">Accuracy</a>
       <a href="#limitations">Limitations</a>

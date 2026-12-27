@@ -48,6 +48,7 @@ pub const LAYOUT: &[(Section, Groups)] = &[
         ("History", &["recent_max"]),
     ]),
     (Section::Python, &[("", &["python"]), ("Environment", &["python_env", "python_interpreter"])]),
+    (Section::OpenCl, &[("", &["opencl"]), ("Compiler", &["opencl_env", "opencl_compiler"])]),
     (Section::Keyboard, &[("", &["shortcuts"])]),
     (Section::Data, &[("Folders", &["folders"]), ("Privacy", &["history", "reset_all"])]),
     (Section::About, &[("", &["version", "credits", "links"])]),
@@ -55,7 +56,7 @@ pub const LAYOUT: &[(Section, Groups)] = &[
 
 /// Settings drawn as a block under their title rather than beside it.
 fn is_block(key: &str) -> bool {
-    matches!(key, "python_env" | "shortcuts" | "folders" | "version" | "credits")
+    matches!(key, "python_env" | "opencl_env" | "shortcuts" | "folders" | "version" | "credits")
 }
 
 /// Docs and website.
@@ -201,8 +202,9 @@ impl App {
     /// The Settings window.
     pub(crate) fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.session.settings_open {
-            // Read the Python-mode state again next time Settings opens.
+            // Read the Python-mode and OpenCL state again next time Settings opens.
             self.py.refreshed = false;
+            self.ocl.refreshed = false;
             self.session.ui.was_open = false;
             return;
         }
@@ -210,6 +212,10 @@ impl App {
         // machine that needs them, screenshot mode).
         if self.py.scroll_to {
             self.session.ui.section = Section::Python;
+            self.session.ui.query.clear();
+        }
+        if self.ocl.scroll_to {
+            self.session.ui.section = Section::OpenCl;
             self.session.ui.query.clear();
         }
         if !self.session.ui.was_open {
@@ -250,7 +256,7 @@ impl App {
             });
         // Escape or a click outside closes it (not while a sheet above it
         // is open: the sheet takes them).
-        if resp.should_close() && self.py.sheet.is_none() {
+        if resp.should_close() && self.py.sheet.is_none() && self.ocl.sheet.is_none() {
             close = true;
         }
         if close {
@@ -721,6 +727,8 @@ impl App {
             }
             "python" => self.python_switch(ui),
             "python_interpreter" => self.python_interpreter_control(ui),
+            "opencl" => self.opencl_switch(ui),
+            "opencl_compiler" => self.opencl_compiler_control(ui),
             "links" => {
                 link_button(ui, "Source code", SOURCE_URL);
                 link_button(ui, "Website", SITE_URL);
@@ -736,6 +744,10 @@ impl App {
     fn setting_block(&mut self, ui: &mut egui::Ui, key: &str) {
         match key {
             "python_env" => self.python_env_block(ui),
+            "opencl_env" => {
+                self.opencl_env_block(ui);
+                self.opencl_note(ui);
+            }
             "shortcuts" => shortcuts_block(ui),
             "folders" => self.folders_block(ui),
             "version" => {
@@ -782,6 +794,7 @@ impl App {
                 ("Your programs", home.join("programs")),
                 ("Your architectures", home.join("architectures")),
                 ("Python environments", home.join("python")),
+                ("OpenCL support", home.join("opencl")),
                 ("Saved session", home.clone()),
             ]
         } else {
@@ -791,6 +804,7 @@ impl App {
                 ("Your programs", self.programs_dir.clone()),
                 ("Your architectures", paths.architectures()),
                 ("Python environments", paths.python_root.clone()),
+                ("OpenCL support", simpipe_core::opencl_env::Paths::from_env().root),
             ];
             if let Some(d) = eframe::storage_dir("simpipe") {
                 v.push(("Saved session", d));
@@ -1016,6 +1030,7 @@ fn icon_of(s: Section) -> Icon {
         Section::Console => Icon::Terminal,
         Section::Files => Icon::Open,
         Section::Python => Icon::Code,
+        Section::OpenCl => Icon::Gpu,
         Section::Keyboard => Icon::Keyboard,
         Section::Data => Icon::Shield,
         Section::About => Icon::Info,

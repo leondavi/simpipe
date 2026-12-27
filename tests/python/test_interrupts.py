@@ -236,3 +236,32 @@ def test_opencl_finds_ziglang_of_an_environment_that_is_not_activated() -> None:
     )
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, env=env)
     assert r.returncode == 0 and r.stdout.strip() == "k", r.stdout + r.stderr
+
+
+def test_opencl_without_a_compiler_explains_both_ways(tmp_path) -> None:
+    # No compiler in reach (no SIMPIPE_CLANG, an empty PATH, a fresh
+    # simpipe home): the error says why a compiler is needed and gives both
+    # ways to get one, as the command line and the app do.
+    import importlib.util
+
+    if importlib.util.find_spec("ziglang") is not None:
+        pytest.skip("ziglang is installed in this environment (the search would find it)")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    env = {k: v for k, v in os.environ.items() if k not in ("SIMPIPE_CLANG", "VIRTUAL_ENV")}
+    env["PATH"] = str(empty)
+    env["SIMPIPE_HOME"] = str(tmp_path / "home")
+    code = (
+        "from simpipe import gpu\n"
+        "assert not gpu.opencl_available()\n"
+        "try:\n"
+        "    gpu.Kernel.from_opencl('__kernel void k(__global int *p) { p[get_global_id(0)] = 1; }')\n"
+        "except Exception as e:\n"
+        "    print(e)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300, env=env)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out
+    assert "no compiler for OpenCL C to SPIR-V was found" in out
+    assert "simpipe opencl enable" in out
+    assert "ziglang==0.17.1" in out and "--use" in out

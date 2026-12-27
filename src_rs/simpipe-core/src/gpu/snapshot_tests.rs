@@ -500,3 +500,38 @@ fn snapshots_do_not_change_a_launch_on_shared_units() {
     assert_eq!(got.to_json(), want.to_json());
     assert_eq!(g1.read_u32s(o1, 512), g2.read_u32s(o2, 512));
 }
+
+/// With fewer units than schedulers, every SG that could issue on a free
+/// unit shows Ready: the issue checks of a snapshot do not take the units
+/// for the SGs checked after them. Taking snapshots changes nothing.
+#[test]
+fn shared_units_do_not_make_later_sgs_look_stalled() {
+    let mut cfg = config::preset("edu-small").unwrap();
+    cfg.num_sms = 1;
+    cfg.schedulers_per_sm = 4;
+    cfg.alu.units = 1;
+    let k = straight(64);
+    let reference = {
+        let mut gpu = Gpu::new(cfg.clone()).unwrap();
+        gpu.launch(&k, [1, 1, 1], [512, 1, 1], &[]).unwrap().to_json()
+    };
+    let mut gpu = Gpu::new(cfg.clone()).unwrap();
+    let mut run = gpu.begin_launch(&k, [1, 1, 1], [512, 1, 1], &[]).unwrap();
+    let mut most_ready = 0;
+    loop {
+        let s = run.cores_snapshot();
+        let ready = all_sgs(&s).iter().filter(|g| g.state == SgState::Ready).count();
+        most_ready = most_ready.max(ready);
+        // A pipeline stall always says when the unit frees.
+        for g in all_sgs(&s) {
+            if g.stall == Some(SgStall::Pipeline) {
+                assert!(g.ready_in.is_some(), "cycle {}: SG {} stalled on a free pipeline", s.cycle, g.slot);
+            }
+        }
+        if !run.step(1).unwrap() {
+            break;
+        }
+    }
+    assert!(most_ready > cfg.alu.units as usize, "{most_ready} SGs ready at most, on one ALU");
+    assert_eq!(run.finish().unwrap().to_json(), reference, "snapshots change nothing");
+}

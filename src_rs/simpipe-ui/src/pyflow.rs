@@ -59,6 +59,8 @@ pub const LOG_MAX: usize = 4000;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     pub torch: bool,
+    /// The OpenCL support install (ziglang) rather than Python components.
+    pub opencl: bool,
     /// Steps reached, in order; the last is the current one.
     pub reached: Vec<Phase>,
     /// The install finished (every reached step is done).
@@ -81,6 +83,7 @@ impl Progress {
     pub fn new(torch: bool) -> Self {
         Progress {
             torch,
+            opencl: false,
             reached: Vec::new(),
             finished: false,
             failed_at: None,
@@ -89,6 +92,23 @@ impl Progress {
             downloaded: 0,
             stage: 0.0,
             torch_error: None,
+        }
+    }
+
+    /// The OpenCL support install: ziglang into its own environment.
+    pub fn opencl() -> Self {
+        Progress { opencl: true, ..Progress::new(false) }
+    }
+
+    /// The label of step `p` for this install.
+    pub fn label(&self, p: Phase) -> String {
+        if !self.opencl {
+            return p.label();
+        }
+        match p {
+            Phase::Install => format!("Install ziglang {}", simpipe_core::opencl_env::ZIGLANG_VERSION),
+            Phase::Verify => "Compile a test kernel".into(),
+            p => p.label(),
         }
     }
 
@@ -299,7 +319,12 @@ pub fn classify(msg: &str, log: &[String]) -> Failure {
         "could not fetch url",
     ]) {
         Failure::Network
-    } else if any(&["wheels are published yet", "no matching distribution found for simpipe"]) {
+    } else if any(&[
+        "wheels are published yet",
+        "no matching distribution found for simpipe",
+        "package is published for this platform",
+        "no matching distribution found for ziglang",
+    ]) {
         Failure::NoWheels
     } else if any(&["no usable python", "python 3.9 or newer", "is too old", "no python"]) {
         Failure::NoPython
@@ -443,16 +468,16 @@ mod tests {
         run(
             &mut p,
             &[
-                Step::Install { line: "installing simpipe[components]==0.1.8".into() },
+                Step::Install { line: "installing simpipe[components]==0.1.9".into() },
                 Step::Install { line: "Collecting numpy".into() },
                 Step::Install { line: "  Downloading numpy-2.2.1-cp312-cp312-macosx_14_0_arm64.whl (5.1 MB)".into() },
-                Step::Install { line: "  Downloading simpipe-0.1.8-cp39-abi3-macosx_11_0_arm64.whl (812 kB)".into() },
+                Step::Install { line: "  Downloading simpipe-0.1.9-cp39-abi3-macosx_11_0_arm64.whl (812 kB)".into() },
             ],
         );
         let f2 = p.fraction();
         assert!(f2 > f1, "pip's milestones move the bar: {f1} -> {f2}");
         assert_eq!(p.downloaded, 5_100_000 + 812_000);
-        run(&mut p, &[Step::Install { line: "Successfully installed numpy-2.2.1 simpipe-0.1.8".into() }]);
+        run(&mut p, &[Step::Install { line: "Successfully installed numpy-2.2.1 simpipe-0.1.9".into() }]);
         assert!(p.fraction() > f2);
         run(&mut p, &[Step::Verify, Step::Done]);
         assert!(p.phases().iter().all(|ph| p.state(*ph) == StepState::Done));
@@ -539,7 +564,7 @@ mod tests {
             Failure::Network
         );
         assert_eq!(
-            c("no simpipe 0.1.8 wheels are published yet for this Python; use `simpipe python enable --wheel FILE`"),
+            c("no simpipe 0.1.9 wheels are published yet for this Python; use `simpipe python enable --wheel FILE`"),
             Failure::NoWheels
         );
         assert_eq!(c("no usable Python 3.9 or newer was found"), Failure::NoPython);

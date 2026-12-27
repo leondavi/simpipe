@@ -1,5 +1,320 @@
 # Changelog
 
+## v0.1.9 (2026-12-27)
+
+This release makes the GPU views follow launch plans, sets up OpenCL
+support on demand, and corrects the memory system. The Cores tab now shows
+the compute units of every launch of a plan, live, and a launch shorter
+than a step shows its work instead of empty CUs. Opening an OpenCL C kernel
+without a compiler offers to install one, from the app, the command line or
+the installers. Stores that merged into a replaced line are written back,
+DRAM write recovery and column timing follow the device rules (checked by a
+new DRAM timing checker in the tests), and GPU CUs take turns at the memory
+system. The command line checks its outputs before a run, sampling measures
+every unit exactly, and conservative memory dependence runs up to 15%
+faster. Some results change on purpose: see "Results that change".
+
+### New
+- **The GPU Cores tab during launch plans.** A program that runs a launch
+  plan (such as Reduction, Prefix sum or LU decomposition from the catalog)
+  showed "No launch yet", or waited for ever on "Starting the launch", in
+  the Cores tab, because the plan's live snapshots carried no compute
+  units. The tab now shows the CUs, WGs and SGs of the launch running, live
+  and with the same detail as a single launch, under a plan bar that names
+  it ("Launch 4 of 10: lud_diagonal"), shows a strip of the plan's launches
+  (done, running, queued) and offers a picker to inspect a finished
+  launch's final state. Between launches it says what the plan is doing
+  ("Copying buffers (stream 0)", the copies in flight and the next launch);
+  Step advances the plan and the view follows; at the end it shows the last
+  launch's final state, with the last live view as for a single launch. The
+  final states of the last 64 launches of a plan are kept.
+- **The other GPU views follow the plan.** The GPU Dashboard, the top bar,
+  the status bar and the Architecture tab's live activity follow the launch
+  running instead of staying on the launch of the kernel the Kernel tab
+  shows (the Dashboard's "Follow the plan" chip returns to following after
+  a launch is picked); the Launch tab shows where each command stands; the
+  Kernel tab marks the live SGs only on a launch of the kernel it lists and
+  names the launch running; the status bar's progress counts the plan's
+  cycles; and the "first issue" step no longer appears for plans, whose
+  launches start when their streams reach them.
+- **OpenCL support, set up on demand.** OpenCL C kernels need a clang with
+  the SPIR-V backend. Opening a `.cl` kernel without one (the PROGRAM menu,
+  Home, File > Open, Your programs, the import wizard) now shows a sheet
+  instead of an error: **Install OpenCL support** sets up the open-source
+  `ziglang` package (0.17.1; about 100 MB to download, 400 MB on disk) in a
+  private Python environment in the simpipe home, with the same guided
+  steps, progress, cancel and failure help as Python components, then opens
+  and launches the kernel; **I'll install it myself** shows the commands to
+  copy and how to point simpipe at the result. A new **Settings > OpenCL
+  support** section has the switch (it asks first; declining leaves it off
+  with a notice), the compiler's status with Repair and Remove, and **Use a
+  compiler you have**. When `SIMPIPE_CLANG` is set or simpipe finds ziglang
+  or a SPIR-V capable clang by itself, the switch reads on, marked *Found*.
+- **`simpipe opencl enable|status|disable`.** The command line sets up,
+  shows and removes the same environment (`enable --use PATH` records a
+  compiler you already have). The compiler search uses it after
+  `SIMPIPE_CLANG` and before the compilers found on `PATH`, from the
+  command line, Python and the app, and notices a compiler set up while a
+  process runs.
+- **`--with-opencl` for the installers** (`-WithOpenCL`, or
+  `SIMPIPE_WITH_OPENCL=1`): off by default, so the default install is
+  unchanged. The uninstallers remove the environment too.
+- **Plan engine API.** `PlanRun` gains `cores_snapshots` (the compute units
+  of every launch running, with each launch's own L1 counters),
+  `keep_final_cores` / `take_final_cores` (the final compute units of each
+  launch as it finishes; off by default), `stop_at_first_issue` and
+  `command_states`. None of them changes a plan's results.
+
+### Results that change
+Results differ from v0.1.8 where these models changed:
+- **A store merging into a miss whose line was already replaced is
+  written back.** A miss installs its line at once, so a later fill of the
+  set can replace it while its data is still in flight. A store that then
+  merged into the miss found no line to mark dirty, and its data was never
+  written back. The line, as the fill brings it and the merged stores
+  write it, is now written back to the next level when the data arrives,
+  once per miss while that level keeps it dirty. A GPU atomic whose L2 line
+  is gone writes its sector to DRAM the same way. Write-backs, writes at
+  the next levels and DRAM write traffic and energy rise where this
+  happens; cycles move only where the extra write-backs meet contention.
+  RISC-V loop-stencil2d on `ooo-medium` (5M instructions) writes back
+  13,458 L1D lines instead of 13,021, in the same cycles. x86 par-stream on
+  `ooo-small` with 4 cores writes back 30,709 L1D lines instead of 24,655
+  and takes 2.5% more cycles.
+- **DRAM: write recovery counts from the end of the data on the bus.** A
+  busy bus can deliver write data later than CWL plus the burst after its
+  column. The precharge after a write (tWR), the precharge before a
+  refresh and reads booked after the write now count from the actual end
+  of the data. A read booked before such a write keeps its slot, as it was
+  already answered; the DRAM timing checker in the tests reports these
+  reads separately.
+- **DRAM: column slots always settle.** The search for a column slot
+  (bank and bank-group spacing, read/write turnaround) gave up after 64
+  rounds and could return a slot it had not checked: two columns in one
+  bank in one cycle, and tCCD_L, tRTW and tWTR violations on `ddr4-3200`
+  and `ddr5-6400` under heavy load. It now runs until no constraint moves
+  the slot, which always ends.
+- **DRAM: row hits stay hits while their bank is booked far ahead.** Since
+  v0.1.8, a request to a bank booked more than 4,096 cycles ahead is served
+  in an idle stretch before those bookings. That service ran first and
+  turned a request whose row was open on arrival into a conflict: a
+  precharge and an activate of the same row, 164 cycles of latency instead
+  of 80. Such a request now joins the open row.
+- **DRAM: requests no longer queue behind a bank's far bookings.** The
+  idle-stretch service looked only between two remembered row activations
+  of the bank. When the only one left was the far booking, earlier
+  requests waited behind it. With few MSHRs, those waits pushed bookings
+  further ahead, and the delays fed on themselves: `par-stream` on
+  `ooo-large` with 8 cores of 8 threads, `mem.l2.mshrs = 1` and
+  `mem.l3.mshrs = 2` (with 600 physical registers of each kind and a
+  2-entry issue queue) stopped with "deadlock: no instruction committed for
+  1000000 cycles" (in v0.1.7 too). The stretch before the oldest
+  remembered activation is now used as well. That run now completes
+  200,000 instructions in 1,462,882 cycles; its average DRAM read latency
+  is 615 cycles instead of about 17,000.
+- **GPU: the CU whose memory requests go first rotates every cycle.** The
+  CUs' memory requests of each cycle were made in CU order, so CU 0 always
+  won a contended crossbar port, L2 port or MSHR. With 4 CUs, 4 L2 slices
+  and 8-byte ports, a streaming kernel's CUs finished at 64,492, 65,020,
+  65,932 and 66,124 cycles, in CU order. The first CU is now `cycle % CUs`
+  (deterministic, independent of host threads): the same run finishes at
+  66,088, 66,073, 65,129 and 66,505 cycles (66,706 in all instead of
+  66,325).
+- **How much the memory changes move results.** Each bundled program was
+  run on every CPU preset on both ISAs (400,000 instructions; the
+  multithreaded ones on 4 cores), and each GPU plan and kernel on every GPU
+  preset. 616 of the 777 runs give the same statistics as in v0.1.8.
+  - 111 CPU runs write back more lines. 13 of them also change cycles, by
+    -1.0% to +2.5%.
+  - 10 more multithreaded CPU runs change cycles through DRAM timing, by
+    -4.7% (x86 par-workqueue on `ooo-small`) to +0.5%.
+  - 15 CPU runs change only cache or coherence counters.
+  - 18 GPU runs change cycles, by -1.6% to +2.0%, and 7 change only DRAM or
+    occupancy statistics.
+- **In-order line buffer under `--multithreaded`.** The fetch line buffer
+  is shared by a core's hardware threads, and threads of one process share
+  an address space, so a thread could read a line another thread's L1I
+  miss was still bringing in, at the hit latency. It now waits for that
+  miss, as it would merging into the L1I's MSHR. Only multithreaded runs on
+  in-order cores with more than one hardware thread change: RISC-V
+  mt-pthreads on `inorder-dual` with 2 threads takes 3,773,835 cycles
+  instead of 3,771,258, as in v0.1.7. Other such runs move by up to 2.4%
+  either way, as the threads interleave differently (x86 par-firsttouch on
+  `inorder-scalar` with 2 threads takes 2.4% fewer cycles). Single-threaded
+  and multi-program runs are unchanged.
+- **Sampling measures every unit whole, and only the unit.** The detailed
+  warm-up before each sampled unit ended at the next 64-cycle step after
+  its last instruction committed, so each unit lost the instructions
+  committed in between, and units shorter than a step's commits were
+  dropped: `--sample 100:5100 --max-insts 200000` on `ooo-medium` CoreMark
+  kept 7 of 39 units, averaging 83 instructions each. A unit also ran
+  until the pipeline had drained, which on in-order cores (which count
+  instructions at issue) added the pipeline depth to every unit: CPI came
+  out 3% high with 100-instruction units. The warm-up and the unit now end
+  at the exact cycle their last instruction is counted: every planned unit
+  is kept and measures its instructions, and over 2 million instructions of
+  CoreMark the estimate holds the full run's CPI within its confidence
+  interval on `ooo-medium`, `ooo-large` and `inorder-scalar` for units of
+  100 to 10,000 instructions. With the default 10,000-instruction units
+  estimates change slightly: the kernel suite with `--sample 10000:200000`
+  gives IPC 1.2908 instead of 1.2900 (1.2911 in full detail). The guide's
+  sampling figures are updated, and it now explains how units are counted.
+- **Sampling reports a raised unit or interval.** A unit below 100
+  instructions, or an interval shorter than the unit plus the detailed
+  warm-up, was raised to that minimum without a word (`--sample 100:1000`
+  ran as `100:5100`). The report and `-q` now warn, Python raises a
+  `RuntimeWarning`, and the JSON keeps the values asked for as
+  `requested_unit_insts` and `requested_interval_insts` next to the
+  `unit_insts` and `interval_insts` used.
+- **Correction to v0.1.8's in-order line buffer entry.** "Cycles and misses
+  are unchanged" holds only while the L1I keeps the code. Reads from the
+  line buffer don't refresh the line's place in the L1I's LRU order (as on
+  the out-of-order core and in hardware line buffers), and next-line
+  prefetch fills then reorder it, so configurations whose code doesn't fit
+  in a small L1I can change slightly: x86 embench-slre on `inorder-scalar`
+  with `mem.l1i.size_kb = 1` takes 1.5% more cycles than in v0.1.7. The
+  presets with the bundled programs are unaffected.
+
+### Desktop app
+- **Launches shorter than a step show their WGs and SGs.** The first
+  snapshot of a launch came before its first WG was dispatched and none was
+  taken when a step ended the launch, so a launch shorter than one step
+  (vector_add on one WG takes 709 cycles; a step is 1,000) only ever showed
+  empty CUs. The worker now takes a view where a launch first issues
+  whenever a step crosses that cycle (for every launch of a plan too, which
+  `PlanRun::stop_at_first_issue` makes a step end at), and a launch that
+  ended opens on its last live view instead of the drained final state
+  (the Final state / Last live view switch is still there).
+- **SG states in Cores snapshots with shared pipelines.** With fewer units
+  of a pipeline than schedulers, the snapshot's issue checks took the free
+  units for the SGs checked first, so only as many SGs as free units showed
+  Ready and the others showed a pipeline stall with no end. Each SG is now
+  judged on the units as the cycle starts. Display only: results and timing
+  are unchanged (a test steps a launch with a snapshot every cycle and
+  compares it with a straight run).
+- **A clearer message without an OpenCL compiler.** The error explains why
+  a compiler is needed and gives both ways to get one (`simpipe opencl
+  enable`, or the commands to install ziglang yourself); the command line,
+  Python's `simpipe.gpu` and the app show the same text.
+
+### Command line and Python
+- **Output paths are checked before anything runs.** Every file and
+  directory a command writes (`--json`, `--csv`, `--kanata`, `--out-dir`,
+  `--bbv`, `checkpoint -o`, `arch figure -o`, for `run`, `sweep`, `trace`,
+  `exec`, `checkpoint`, `simpoint`, `gpu`, `arch figure` and `legacy`) is
+  checked first: a folder that does not exist, a folder that cannot be
+  written or a directory given as a file stops the command at once with
+  exit code 2, instead of failing after a long run or sweep. A write that
+  still fails after the run no longer loses the other outputs: they are all
+  written, then the error names each output that failed.
+- **`simpipe disasm` streams its listing and stops at the end of the
+  code.** `-n` no longer buffers every line, nor lists past the code
+  section it starts in (a large `-n` filled gigabytes of memory with
+  `.half 0x0000` lines); a note on standard error says where the code ends,
+  and `-n` lists at most 1048576 instructions.
+- **`simpipe-py` reads configurations as `simpipe` does.** `-c` takes every
+  JSON or TOML file the Rust command line takes, including TOML that
+  removes a cache level (`l2 = false`), and architecture names from the
+  library and your architectures folder; a GPU configuration is refused
+  with the command that runs it. `sweep --param` splits values at the
+  commas outside JSON objects, arrays and strings, so a prefetcher sweep
+  with JSON values runs one point per value, and an empty value, a missing
+  name, a parameter given twice or an unknown parameter is refused before
+  anything runs. `run --json -` writes the statistics to standard output
+  (program output moves to standard error) instead of a file named `-`.
+  Error messages drop Python's quotes, `-s KEY` without `=` says so, and
+  the error column of a sweep is empty for runs that worked.
+- **Clearer refusals.** `sweep`, `trace` and `simpoint` on an architecture
+  with Python components say that these commands do not run Python
+  components and point to `simpipe run` or the Python API (the advice to
+  turn on Python mode could not help). A GPU configuration file given to
+  `run -c` (or a CPU file to `gpu -c`) is named as such, with the command
+  that runs it, instead of a 2 KB list of unknown keys. A GPU preset given
+  to `-p` or `config`, a CPU preset given to `gpu -p` or `config --gpu`,
+  and an architecture name given to `-p` get a hint that names the right
+  option; an unknown preset lists the presets of its kind.
+- **Options that were silently ignored are refused:** `gpu --plan` with
+  `KERNEL`, `--kernel`, `--grid`, `--block` or `--listing`; `arch figure`
+  of a GPU architecture with `-p`; `config --energy-table --toml`; and
+  `-j 0` for `sweep`, `simpoint` and `legacy regression`.
+- **Launch plans take their kernels from their own examples tree.** A
+  bundled plan names kernels of `examples/gpu` (`vector_add.simt`,
+  `saxpy.simt`) that are not next to the plan, so they were looked up in
+  the current directory and the examples root first. Run from another
+  simpipe checkout, `overlap.toml` and `serial.toml` took that version's
+  `saxpy.simt`, whose parameters come in another order, and stopped with an
+  out-of-bounds access (in v0.1.8 too). A plan's kernels now come from the
+  examples tree that holds the plan before those places, on the command
+  line, in Python and in the app.
+- `arch figure -o -` writes the SVG to standard output instead of a file
+  named `-`.
+- `run --profile 0` lists every PC, as `gpu --profile 0` does (it printed
+  an empty table).
+- `legacy regression --json` rows carry `schema_version`, like every other
+  JSON result.
+- The manual page no longer has 18 empty `COMMAND: help` sections. Help
+  texts name their values (`<N>`, `<FILE>`, `<PRESET>`, `<X[,Y[,Z]]>`)
+  instead of generic names such as `<MAX_INSTS>`, `--scalar` describes the
+  forms it takes and how it binds, and two outputs on standard output are
+  reported as "cannot both write". A heterogeneous configuration's GPU
+  error no longer repeats `config error:`.
+
+### Memory system
+- **The LRU clock no longer wraps into wrong victims.** The LRU recency
+  clock ticks once per touch of any line of the cache. After 2^32 touches
+  it wrapped, and a line left untouched that long looked like the newest.
+  The stamps are now rebased before the clock wraps. Runs that never reach
+  2^32 touches are unchanged.
+- **128-byte stores keep their byte mask.** A store of exactly 128 bytes
+  was treated as a whole-line store. That is wrong for longer lines and
+  for unaligned stores.
+- **`write_miss = "validate"` needs `line_bytes` of at most 128.** A
+  write-validate level tracks the valid bytes of each line in a 128-bit
+  mask, and longer lines lost theirs on eviction. Such configurations are
+  now rejected with a message that names the limit and the other
+  policies.
+
+### Tests and CI
+- **A DRAM timing checker.** It rebuilds every command of a bank and
+  channel and checks them against the device rules: tRCD, tRC, tRRD and
+  tRRD_L, tFAW, tCCD and tCCD_L, tRTW, tWTR and tWTR_L, tWR, tRTP,
+  refreshes and open rows. It finds no violation over every DRAM and GPU
+  preset under random, streaming and row-conflict traffic, in simulated
+  CPU programs and GPU kernels. Two effects of answering requests when
+  they are booked are reported separately.
+- App tests step launch plans through the Cores tab (each launch shows its
+  CUs, the views fit and never overlap, a step stops where each launch
+  first issues), and start the catalog's OpenCL entries without a compiler
+  to check that they offer the setup sheet.
+
+### Docs
+- The OpenCL chapter, the desktop app guide, the command-line reference,
+  the quick start and the FAQ describe OpenCL support and its setup; the
+  desktop app guide describes the Cores tab during launch plans.
+- `--allow-python` is listed for `run` and `gpu`, the only commands that
+  take it (not for `exec` or the shared configuration options).
+- Output samples and measured tables are updated to this release, and
+  the website and the guide have screenshots of the Cores tab during a
+  plan and of OpenCL support.
+
+### Performance
+Host instructions, results unchanged unless listed above:
+- **Conservative memory dependence:** with `ooo.mem_dep = "conservative"`
+  a waiting load only needs the oldest unissued store of its thread, so the
+  out-of-order core gathers that one store instead of every unissued store
+  in the store queue, with identical results. RISC-V mach-radix on
+  `ooo-large` takes 14.6% fewer host instructions than in v0.1.8 (21% with
+  a 1024-entry store queue), server-16c-mesh par-matmul 8.5% fewer.
+- **Cost of the corrections.** Host instructions against v0.1.8 (median
+  of 3 runs; the GPU runs use one host thread): +0.2% to +0.4% on CPU runs
+  (CoreMark on `ooo-medium`, `ooo-large` and `inorder-scalar`, mt-psum on
+  4 cores, par-stream on 8 cores, server-16c-mesh), from the cache
+  corrections (the LRU clock, merged-store write-backs); +0.7% and +0.5% on a
+  4M-element vector_add on `research-medium` and `edu-small` and +0.2% on
+  matmul_tiled on `research-large`, mostly because the corrected DRAM
+  timing and CU order change the simulated schedule (vector_add on
+  `research-medium` simulates 0.5% more cycles). Peak memory is unchanged.
+
 ## v0.1.8 (2026-12-26)
 
 This release is about stability, accuracy and speed. Every program the

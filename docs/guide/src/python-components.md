@@ -97,8 +97,8 @@ print(st.cycles, st.custom_units)
 Python components need NumPy. In your own environment:
 
 ```shell
-pip install "simpipe[components]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8
-pip install "simpipe[torch]==0.1.8" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8   # with PyTorch
+pip install "simpipe[components]==0.1.9" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9
+pip install "simpipe[torch]==0.1.9" -f https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9   # with PyTorch
 ```
 
 The `-f` option points pip at the wheels of the GitHub release; keep it while simpipe isn't published on PyPI. The base `simpipe` package doesn't depend on NumPy: `import simpipe`, `simpipe.arch` and `simpipe.hw` work without it, and only binding a component needs it.

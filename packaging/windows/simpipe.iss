@@ -369,6 +369,9 @@ begin
   if not FileExists(Exe) then Exit;
   if not Exec(Exe, 'python disable --remove --yes', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
     Log('the Python environment could not be removed (code ' + IntToStr(Code) + ')');
+  // The OpenCL support environment (`simpipe opencl enable`) goes too.
+  if not Exec(Exe, 'opencl disable --remove --yes', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+    Log('the OpenCL environment could not be removed (code ' + IntToStr(Code) + ')');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

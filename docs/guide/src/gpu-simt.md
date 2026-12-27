@@ -92,7 +92,7 @@ occupancy achieved 22.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
 L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
-issue slots: issued 7.6% scoreboard 2.6% memory 60.1% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.8%
+issue slots: issued 7.6% scoreboard 2.6% memory 61.0% pipeline 3.9% mem_throttle 0.0% barrier 0.0% idle 20.9% drained 4.0%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
@@ -186,9 +186,9 @@ simpipe gpu examples/gpu/matmul_tiled.simt --grid 4,4 --block 16,16 \
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
 | `matmul_naive` | 16,384 | 32,768 | 47.2% | 24,024 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,608 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,653 |
 
-Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size, the L1 cache rescues the naive version, so it takes only 17% more cycles. The traffic difference is what grows, with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
+Tiling cuts global load instructions by 16 times and sector transactions by 8 times. At this small size, the L1 cache rescues the naive version, so it takes only 16% more cycles. The traffic difference is what grows, with the matrix size and on GPUs with smaller caches. Try `-p edu-tiny`, or a larger matrix.
 
 <!-- tab: Synchronization -->
 
@@ -232,19 +232,19 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 
 ```output
 kernel reduce_shared  grid [16, 1, 1] WG [256, 1, 1]
-cycles 2557  SG-insts 11440  IPC 4.474  SIMD eff 96.2%
-occupancy achieved 70.1% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+cycles 2463  SG-insts 11440  IPC 4.645  SIMD eff 96.2%
+occupancy achieved 71.6% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 128/0  transactions 512/0  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 2.3%  DRAM reads 513 writes 1
 L2 write-back at end: 1 lines in 98 cycles (not in the cycle count)
-barriers 144  arrival skew mean 81.7 max 876  SG wait 55557 cycles  release latency 0  fence drain 0
-issue slots: issued 55.9% scoreboard 13.3% memory 6.1% pipeline 5.1% mem_throttle 0.0% barrier 4.8% idle 10.6% drained 4.2%
+barriers 144  arrival skew mean 88.4 max 622  SG wait 58943 cycles  release latency 0  fence drain 0
+issue slots: issued 58.1% scoreboard 13.9% memory 6.2% pipeline 5.3% mem_throttle 0.0% barrier 4.5% idle 11.1% drained 0.9%
 
 buffer 0 (u32[4096]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 1 (u32[1]): [4096]
 ```
 
-The sum is 4096, as expected. The `barriers` line says how the synchronization went. The 16 WGs passed 144 barrier instances (9 each). On average 81.7 cycles separate the first and the last SG arriving at an instance (the *arrival skew*), and the SGs spent 55,557 SG-cycles waiting in total. Yet only 4.8% of the issue slots are lost to barriers. That's because a slot counts as a barrier stall only when every SG its scheduler could issue from waits at a barrier. While some SGs wait, the others keep the schedulers busy.
+The sum is 4096, as expected. The `barriers` line says how the synchronization went. The 16 WGs passed 144 barrier instances (9 each). On average 88.4 cycles separate the first and the last SG arriving at an instance (the *arrival skew*), and the SGs spent 58,943 SG-cycles waiting in total. Yet only 4.5% of the issue slots are lost to barriers. That's because a slot counts as a barrier stall only when every SG its scheduler could issue from waits at a barrier. While some SGs wait, the others keep the schedulers busy.
 
 ### Barrier timing
 
@@ -256,7 +256,7 @@ resume = max(t, drain) + 1 + barrier.release_latency
 
 Two terms can delay the release:
 
-- `barrier.release_latency` (default 0) is the cost of the barrier unit's release signal, paid once per instance. Set it to see how sensitive a kernel is to barrier cost: with `-s barrier.release_latency=20`, `reduce_shared` adds 2,880 cycles of release latency over its 144 instances and takes 2,639 cycles instead of 2,557.
+- `barrier.release_latency` (default 0) is the cost of the barrier unit's release signal, paid once per instance. Set it to see how sensitive a kernel is to barrier cost: with `-s barrier.release_latency=20`, `reduce_shared` adds 2,880 cycles of release latency over its 144 instances and takes 2,616 cycles instead of 2,463.
 - `drain` only counts for a barrier with a memory fence, such as `barrier.wait.dev` (or `barrier.arrive` with a scope). The SGs arrive at once, and the barrier then also waits until the global memory operations its SGs issued before arriving have completed, as a `fence` would. The profile reports that wait as the *fence drain*. Local memory never needs a fence.
 
 `barrier.arrive id` arrives without waiting: it is the producer side of a producer/consumer pair on a named barrier (ids 0 to 15). WG collectives (`wgreduce`, `wgscan`, `wgbcast`) and `grid.sync`, described below, count in the SG wait and pay the release latency too.
@@ -318,19 +318,19 @@ simpipe gpu examples/gpu/grid_reduce.simt --cooperative --grid 8 --block 128 \
 
 ```output
 kernel grid_reduce  grid [8, 1, 1] WG [128, 1, 1]
-cycles 2935  SG-insts 1990  IPC 0.678  SIMD eff 98.1%
+cycles 2944  SG-insts 1990  IPC 0.676  SIMD eff 98.1%
 occupancy achieved 24.4% / theoretical 100.0% (limited by SGs, 8 WGs/CU)
 global ld/st 158/9  transactions 626/9  coalescing 98.8%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 1.3%  DRAM reads 625 writes 2
 L2 write-back at end: 2 lines in 98 cycles (not in the cycle count)
-issue slots: issued 8.5% scoreboard 9.2% memory 47.6% pipeline 2.2% mem_throttle 0.0% barrier 15.2% idle 7.4% drained 10.0%
+issue slots: issued 8.4% scoreboard 7.4% memory 49.2% pipeline 2.2% mem_throttle 0.0% barrier 15.4% idle 7.3% drained 9.9%
 
 buffer 0 (u32[5000]): [1, 1, 1, 1, 1, 1, 1, 1, ...]
 buffer 1 (u32[8]): [640, 640, 640, 640, 640, 640, 640, 520]
 buffer 2 (u32[1]): [5000]
 ```
 
-The eight partials add up to 5,000. The 15.2% *barrier* slots are the SGs waiting at the collectives and at the grid barrier.
+The eight partials add up to 5,000. The 15.4% *barrier* slots are the SGs waiting at the collectives and at the grid barrier.
 
 The grid barrier is timed as an arrival counter at the L2. Each WG's arrival is an atomic there, and the WGs continue one round trip after the last arrival was counted. It is also a device-scope release and acquire: an SG waits for its own memory operations before it arrives, and under the relaxed memory model every CU's L1 is invalidated when the grid continues, so every WG sees the others' stores. A grid that doesn't fit on the device at once is rejected before it starts, with an error that says how many WGs fit:
 
@@ -519,7 +519,7 @@ REDUCED:
     exit
 ```
 
-On the same 4096 values it needs 7,808 SG instructions and 2,236 cycles, against 11,440 instructions and 2,557 cycles for the local-memory tree, and it uses no barriers at all.
+On the same 4096 values it needs 7,808 SG instructions and 2,275 cycles, against 11,440 instructions and 2,463 cycles for the local-memory tree, and it uses no barriers at all.
 
 ## Atomics
 
@@ -559,11 +559,11 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 ```
 
 ```output
-cycles 3039  SG-insts 11440  IPC 3.764  SIMD eff 96.2%
+cycles 3102  SG-insts 11440  IPC 3.688  SIMD eff 96.2%
 occupancy achieved 41.4% / theoretical 50.0% (limited by registers, 2 WGs/CU)
 ```
 
-Half the occupancy costs 19% more cycles here. Small WGs hit another limit. With 64-thread WGs, `divergence_demo` reports *limited by WGs, 8 WGs/CU*: 8 WGs of 2 SGs fill only half of the 32 SG slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
+Half the occupancy costs 26% more cycles here. Small WGs hit another limit. With 64-thread WGs, `divergence_demo` reports *limited by WGs, 8 WGs/CU*: 8 WGs of 2 SGs fill only half of the 32 SG slots. In Python, `dev.occupancy(kernel, block)` answers the question without launching.
 
 :::tip Occupancy is a means, not a goal
 Higher occupancy helps when SGs stall on latency. A kernel with plenty of independent work per thread can run at full speed with modest occupancy, and using more registers or local memory per thread can be worth a lower occupancy.
@@ -581,7 +581,7 @@ simpipe gpu docs/guide/kernels/strided_copy.simt --grid 16 --block 256 \
 | Stride (words) | Load transactions | Coalescing (loads and stores) | Cycles |
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
-| 2 | 1,024 | 66.7% | 1,432 |
+| 2 | 1,024 | 66.7% | 1,452 |
 | 32 | 4,096 | 22.2% | 3,338 |
 
 The loads alone go from 4 to 32 sectors per SG at stride 32 (12.5% efficiency); the stores stay coalesced. The fix is almost always in the data layout: store arrays of structures as structures of arrays, or stage a tile through local memory and read it transposed there.
@@ -632,7 +632,7 @@ occupancy achieved 12.4% / theoretical 25.0% (limited by WGs, 8 WGs/CU)
 global ld/st 128/32  transactions 2048/1024  coalescing 83.3%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 22.2%  DRAM reads 512 writes 512
 L2 write-back at end: 512 lines in 372 cycles (not in the cycle count)
-issue slots: issued 6.7% scoreboard 4.3% memory 68.3% pipeline 9.6% mem_throttle 0.0% barrier 0.0% idle 9.9% drained 1.3%
+issue slots: issued 6.7% scoreboard 4.3% memory 68.5% pipeline 9.6% mem_throttle 0.0% barrier 0.0% idle 9.9% drained 1.1%
 
 buffer 0 (u32[2048]): [1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, ...]
 buffer 1 (u32[2048]): [1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, 1006648320, ...]
@@ -698,7 +698,7 @@ operations: fp32 0  fp16 0  bf16 0  int8 0  matrix fp16 524288  matrix int8 0  (
 bytes: local 0  L1 65536  L2 73728  DRAM 32768
 roofline: matrix_fp16 305.5 GOP/s of 2867.2 peak (218.18 op/cycle of 2048); DRAM 19.1 GB/s of 89.6; intensity 16.000 op/B (ridge 32.00): memory bound, 21.3% of attainable
   pc  line instruction                            slots% SG-insts  lanes   scorebd    memory  pipeline  throttle   barrier sectors  bankc
-  32    52 tmac.m16n16k16.f32.f16 {r16..r23}, {r~  69.1%       64   32.0         0      9912         0         0         0       0      0
+  32    52 tmac.m16n16k16.f32.f16 {r16..r23}, {r~  69.2%       64   32.0         0      9940         0         0         0       0      0
   43    64 exit                                     8.3%       16   32.0         0      1184         0         0         0       0      0
   31    51 ld.global.v4.b32 {r28, r29, r30, r31}~   6.3%       64   32.0         0         0       840         0         0    1024      0
   37    57 @p0 bra STEP                             1.8%       64   24.0       192         0         0         0         0       0      0
@@ -736,11 +736,11 @@ stats = run.finish()
 ```output
 0 []
 4 []
-8 [('barrier', 1, 8)]
-12 [('barrier', 6, 8)]
+8 [('barrier', 7, 8)]
+12 [('barrier', 5, 8)]
 ```
 
-At cycle 1,300 two of CU 0's four WGs are gathering at a barrier, with 1 and 6 of their 8 SGs arrived. Each SG in `snap["cus"][0]["schedulers"]` carries its state, stall reason, PC and instruction text; `help(gpu.LaunchRun.cores)` lists every field.
+At cycle 1,300 two of CU 0's four WGs are gathering at a barrier, with 7 and 5 of their 8 SGs arrived. Each SG in `snap["cus"][0]["schedulers"]` carries its state, stall reason, PC and instruction text; `help(gpu.LaunchRun.cores)` lists every field.
 
 ## L2 slices and the crossbar
 
@@ -754,16 +754,16 @@ simpipe gpu examples/gpu/vector_add.simt --grid 64 --block 256 \
 
 ```output
 kernel vector_add  grid [64, 1, 1] WG [256, 1, 1]
-cycles 3392  SG-insts 9728  IPC 2.868  SIMD eff 100.0%
-occupancy achieved 87.4% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+cycles 3475  SG-insts 9728  IPC 2.799  SIMD eff 100.0%
+occupancy achieved 87.3% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 1024/512  transactions 4096/2048  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 4096 writes 2048
-L2 slices 4  accesses per slice 1536..1536  port stalls 0  crossbar contention 13265
+L2 slices 4  accesses per slice 1536..1536  port stalls 0  crossbar contention 12472
 L2 write-back at end: 2048 lines in 1140 cycles (not in the cycle count)
-issue slots: issued 35.8% scoreboard 9.1% memory 27.4% pipeline 14.2% mem_throttle 5.5% barrier 0.0% idle 6.1% drained 1.8%
+issue slots: issued 35.0% scoreboard 9.4% memory 26.2% pipeline 14.3% mem_throttle 7.6% barrier 0.0% idle 5.9% drained 1.7%
 ```
 
-The `L2 slices` line shows the accesses spread evenly (1,536 per slice) and 13,265 cycles in which packets waited for a busy crossbar port. The kernel takes 3,392 cycles, against 3,258 with the default ideal L2.
+The `L2 slices` line shows the accesses spread evenly (1,536 per slice) and 12,472 cycles in which packets waited for a busy crossbar port. The kernel takes 3,475 cycles, against 3,417 with the default ideal L2.
 
 * The L1s and the L2 (each slice) cap their outstanding misses at `l1.mshrs` and `l2.mshrs`: a miss allocates at the first cycle at which fewer entries are live and otherwise waits, however many requests of a burst are queued ahead of it (`mshr_stall_cycles`). `LaunchStats.l1` and `LaunchStats.l2` report `mshr_peak_live`, the most entries live at once (the largest over the CUs or slices), and `mshr_overruns`, always 0: misses resolved after bookings ahead of their cycle wait for a free MSHR for their whole latency ([MSHR merges](results.html#mshr-merges) explains the rule).
 * `l2_slices = N` makes N address-interleaved slices. Consecutive `xbar.interleave_bytes` (256) bytes belong to one slice, the next 256 to the next slice, and so on. `l2.size_kb`, `l2.ports` and `l2.mshrs` stay totals: each slice gets a share and has its own ports and miss registers.
@@ -858,18 +858,18 @@ simpipe gpu --plan overlap.toml
 ```
 
 ```output
-plan: 8 commands, 11612 cycles
+plan: 8 commands, 11656 cycles
   [  0] stream 0  upload   0x10000000 (16384 B)              0 .. 2838       (2838 cycles, 16384 bytes)
   [  1] stream 0  upload   0x10004100 (16384 B)           2838 .. 5714       (2876 cycles, 16384 bytes)
-  [  2] stream 0  launch   vector_add                     5714 .. 7336       (1622 cycles)
-  [  3] stream 0  download 0x10008200 (16384 B)           7336 .. 10174      (2838 cycles, 16384 bytes)
+  [  2] stream 0  launch   vector_add                     5714 .. 7380       (1666 cycles)
+  [  3] stream 0  download 0x10008200 (16384 B)           7380 .. 10218      (2838 cycles, 16384 bytes)
   [  4] stream 1  upload   0x1000c300 (16384 B)              0 .. 4276       (4276 cycles, 16384 bytes)
   [  5] stream 1  upload   0x10010400 (16384 B)           4276 .. 7152       (2876 cycles, 16384 bytes)
-  [  6] stream 1  launch   saxpy                          7152 .. 8739       (1587 cycles)
-  [  7] stream 1  download 0x10010400 (16384 B)           8739 .. 11612      (2873 cycles, 16384 bytes)
+  [  6] stream 1  launch   saxpy                          7152 .. 8705       (1553 cycles)
+  [  7] stream 1  download 0x10010400 (16384 B)           8705 .. 11656      (2951 cycles, 16384 bytes)
 host link: 4 uploads (65536 B), 2 downloads (32768 B)
-kernel vector_add: 1622 cycles, IPC 1.499, L2 hit 0.0%
-kernel saxpy: 1587 cycles, IPC 1.452, L2 hit 33.1%
+kernel vector_add: 1666 cycles, IPC 1.460, L2 hit 0.0%
+kernel saxpy: 1553 cycles, IPC 1.484, L2 hit 32.8%
 c (f32[4096]): [1, 2, 3, 4, 5, 6, 7, 8, ...]
 y (f32[4096]): [2.7674, 1.9382, 2.8727999, 2.1984, 1.2416, 1.7674, 2.4234, 1.5234001, ...]
 ```

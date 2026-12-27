@@ -8,8 +8,12 @@
 //! schedulers, and a table of its SGs with PC, instruction, active lanes,
 //! state, stall reason and recent PCs. Under MIMD the SGs are threads and
 //! the schedulers are scalar cores.
+//!
+//! A launch plan shows the launch it is running (or the one picked), with
+//! the plan's progress above it (see `gpu_plan_view`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
@@ -24,7 +28,7 @@ use crate::app::{App, Tab};
 use crate::cores_widgets as cw;
 use crate::theme;
 use crate::widgets::{self, fmt_count, fmt_sep, Icon, Kind};
-use crate::worker::{Cmd, GpuCmd};
+use crate::worker::{Cmd, GpuCmd, PlanView};
 
 // ------------------------------------------------------------------ colours
 
@@ -143,12 +147,16 @@ pub struct CoresView {
     /// Only the SGs of this WG (slot) in the table.
     pub wg_filter: Option<u32>,
     pub order: SgOrder,
-    /// The last live snapshot of a launch that ended, and whether it is shown
-    /// instead of the final state.
-    pub last_live: Option<Box<GpuCoresSnapshot>>,
-    pub show_last_live: bool,
-    /// Cycle of `last_live`, and the CUs it holds the WGs and SGs of
-    /// (`None`: all).
+    /// The last live snapshot (with resident WGs) of a single launch that
+    /// ended.
+    pub last_live: Option<Arc<GpuCoresSnapshot>>,
+    /// A launch that ended shows its final state instead of its last live
+    /// view (which it shows by default: the final state is drained).
+    pub show_final: bool,
+    /// The plan launch the selection belongs to.
+    launch: Option<usize>,
+    /// The last live view the launch shown offers this frame: its cycle,
+    /// and the CUs it holds the WGs and SGs of (`None`: all).
     last_live_at: Option<(u64, Option<Vec<u32>>)>,
     /// The CU whose detail the worker was asked for.
     sent_detail: Option<u32>,
@@ -165,22 +173,45 @@ impl CoresView {
             self.epoch = epoch;
             self.last_live = None;
             self.last_live_at = None;
-            self.show_last_live = false;
+            self.show_final = false;
             self.sent_detail = None;
+            self.selected_sg = None;
+            self.wg_filter = None;
+            self.launch = None;
+        }
+    }
+
+    /// The plan shows launch `cmd`: an SG or WG picked in another launch
+    /// does not carry over (the CU does).
+    pub fn sync_launch(&mut self, cmd: Option<usize>) {
+        if self.launch != cmd {
+            self.launch = cmd;
             self.selected_sg = None;
             self.wg_filter = None;
         }
     }
 
-    /// The launch of `epoch` ended; `prev` is its last live snapshot.
-    pub fn launch_done(&mut self, epoch: u64, prev: Option<Box<GpuCoresSnapshot>>) {
+    /// The single launch of `epoch` ended; `prev` is its last live snapshot.
+    pub fn launch_done(&mut self, epoch: u64, prev: Option<Arc<GpuCoresSnapshot>>) {
         self.sync_epoch(epoch);
-        self.last_live = prev.filter(|p| !p.done && p.cus.iter().any(|c| c.resident_wgs > 0));
-        self.last_live_at = self.last_live.as_ref().map(|l| {
+        self.last_live = prev.filter(|p| is_live_view(p));
+    }
+
+    /// Offer `last` (a launch's last live view) this frame; whether it is
+    /// shown.
+    fn offer(&mut self, last: Option<&GpuCoresSnapshot>) -> bool {
+        self.last_live_at = last.map(|l| {
             let all = l.cus.iter().all(|c| c.detailed);
             (l.cycle, (!all).then(|| l.cus.iter().filter(|c| c.detailed).map(|c| c.id).collect()))
         });
+        self.last_live_at.is_some() && !self.show_final
     }
+}
+
+/// A snapshot worth keeping as a launch's last live view: taken while it
+/// ran, with WGs resident.
+pub fn is_live_view(s: &GpuCoresSnapshot) -> bool {
+    !s.done && s.cus.iter().any(|c| c.resident_wgs > 0)
 }
 
 // ------------------------------------------------------------- components
@@ -408,7 +439,7 @@ fn stalls_text(c: &StateCounts) -> String {
 
 /// What the tab shows.
 #[derive(Clone, Copy, PartialEq)]
-enum Showing {
+pub(crate) enum Showing {
     /// A running or paused launch.
     Live,
     /// The final state of a launch that ended.
@@ -420,35 +451,81 @@ enum Showing {
 impl App {
     pub(crate) fn gpu_cores_tab(&mut self, ui: &mut egui::Ui) {
         self.gpu_cores.sync_epoch(self.gpu_epoch);
-        let live = self.gpu_result.as_ref().and_then(|r| r.cores.as_deref());
-        let Some(cur) = live else {
-            empty_state(ui, self.gpu_busy);
+        if let Some(view) = self.gpu_result.as_ref().and_then(|r| r.plan.clone()) {
+            return self.plan_cores_tab(ui, &view);
+        }
+        // Shared, so holding it while the tab draws costs no copy.
+        let Some(cur) = self.gpu_result.as_ref().and_then(|r| r.cores.clone()) else {
+            empty_state(ui, self.gpu_busy, self.gpu_plan.is_some());
             return;
         };
+        self.gpu_cores.sync_launch(None);
         let ended = cur.done && !self.gpu_busy;
+        let last = self.gpu_cores.last_live.clone();
         let showing = if !ended {
+            self.gpu_cores.offer(None);
             Showing::Live
-        } else if self.gpu_cores.show_last_live && self.gpu_cores.last_live.is_some() {
+        } else if self.gpu_cores.offer(last.as_deref()) {
             Showing::LastLive
         } else {
             Showing::Final
         };
-        // The snapshot is taken out of `self` while the tab draws (and put
-        // back after), so that it needs no copy.
-        let taken = match showing {
-            Showing::LastLive => self.gpu_cores.last_live.take(),
-            _ => self.gpu_result.as_mut().and_then(|r| r.cores.take()),
+        let snap = match showing {
+            Showing::LastLive => self.gpu_cores.last_live.clone().unwrap_or(cur),
+            _ => cur,
         };
-        let Some(snap) = taken else { return };
         self.cores_body(ui, &snap, showing);
-        match showing {
-            Showing::LastLive => self.gpu_cores.last_live = Some(snap),
-            _ => {
-                if let Some(r) = self.gpu_result.as_mut() {
-                    r.cores = Some(snap);
-                }
+    }
+
+    /// The Cores tab of a launch plan: its progress, then the compute units
+    /// of the launch shown (see `PlanView::focus`): live while it runs, its
+    /// final state once it finished.
+    fn plan_cores_tab(&mut self, ui: &mut egui::Ui, view: &PlanView) {
+        use simpipe_core::gpu::stream::CommandState;
+        let focus = view.focus(self.gpu_plan_sel);
+        self.gpu_cores.sync_launch(focus);
+        self.plan_cores_bar(ui, view, focus);
+        ui.add_space(10.0);
+        let Some(cmd) = focus else {
+            plan_empty(
+                ui,
+                "Waiting for the first launch",
+                "Its compute units appear here as soon as the plan's inputs are on the device.",
+            );
+            return;
+        };
+        let running = view.state(cmd) == CommandState::Running;
+        let Some(cur) = view.cores_of(cmd).cloned() else {
+            if running {
+                plan_empty(ui, "Starting the launch", "The compute units appear with the next snapshot.");
+            } else {
+                plan_empty(
+                    ui,
+                    &format!("{} finished", view.launch_title(cmd)),
+                    &format!(
+                        "Its final state is no longer kept (the app keeps the last {} launches); \
+                         its statistics are on the GPU Dashboard.",
+                        crate::worker::PLAN_FINAL_CORES_KEPT
+                    ),
+                );
             }
-        }
+            return;
+        };
+        // A finished launch offers its last live view (shown by default).
+        let last = view.last_live_of(cmd).cloned();
+        let showing = if running && !view.done {
+            self.gpu_cores.offer(None);
+            Showing::Live
+        } else if self.gpu_cores.offer(last.as_deref()) {
+            Showing::LastLive
+        } else {
+            Showing::Final
+        };
+        let snap = match (showing, last) {
+            (Showing::LastLive, Some(l)) => l,
+            _ => cur,
+        };
+        self.cores_body(ui, &snap, showing);
     }
 
     fn cores_body(&mut self, ui: &mut egui::Ui, snap: &GpuCoresSnapshot, showing: Showing) {
@@ -573,9 +650,9 @@ impl App {
             if let Some((ll, _)) = last_live {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let items = ["Final state", "Last live view"];
-                    let sel = if self.gpu_cores.show_last_live { 1 } else { 0 };
+                    let sel = if self.gpu_cores.show_final { 0 } else { 1 };
                     if let Some(i) = widgets::segmented(ui, "cores_final", &items, sel, 26.0) {
-                        self.gpu_cores.show_last_live = i == 1;
+                        self.gpu_cores.show_final = i == 0;
                     }
                     let hint = format!("last live view at cycle {}", fmt_sep(ll));
                     if ui.available_width() >= cw::text_w(ui.painter(), &hint, &FontId::proportional(11.5)) + 12.0 {
@@ -1909,20 +1986,38 @@ fn wg_tile(ui: &mut egui::Ui, wg: &WgSnapshot, w: f32, sel: bool, mimd: bool) ->
     })
 }
 
-fn empty_state(ui: &mut egui::Ui, busy: bool) {
+fn empty_state(ui: &mut egui::Ui, busy: bool, plan: bool) {
     ui.add_space(70.0);
     ui.vertical_centered(|ui| {
         widgets::icon(ui, Icon::Gpu, 34.0, theme::TEXT_3);
         if busy {
-            ui.label(theme::h1("Starting the launch"));
+            ui.label(theme::h1(if plan { "Starting the launch plan" } else { "Starting the launch" }));
             ui.label(theme::dim("The compute units appear with the first snapshot."));
+        } else if plan {
+            ui.label(theme::h1("No launch yet"));
+            ui.label(theme::dim(format!(
+                "Run the launch plan ({}), or Step to start it paused, to watch the compute units, \
+                 work-groups and sub-groups of each of its launches.",
+                crate::session::sc("Enter")
+            )));
         } else {
             ui.label(theme::h1("No launch yet"));
-            ui.label(theme::dim(
-                "Launch a kernel (Cmd+Enter), or Step to start it paused, to watch its compute units, \
+            ui.label(theme::dim(format!(
+                "Launch a kernel ({}), or Step to start it paused, to watch its compute units, \
                  work-groups and sub-groups.",
-            ));
+                crate::session::sc("Enter")
+            )));
         }
+    });
+}
+
+/// The body of the plan's Cores tab when it has no compute units to show.
+fn plan_empty(ui: &mut egui::Ui, title: &str, text: &str) {
+    ui.add_space(40.0);
+    ui.vertical_centered(|ui| {
+        widgets::icon(ui, Icon::Gpu, 30.0, theme::TEXT_3);
+        ui.label(theme::h1(title));
+        ui.add(egui::Label::new(theme::dim(text)).wrap());
     });
 }
 
@@ -1980,13 +2075,24 @@ pub(crate) fn kernel_listing(
 }
 
 impl App {
+    /// The live snapshot of the kernel the Kernel tab shows: the launch's,
+    /// or of a plan the launch shown if it runs that kernel, else another
+    /// launch of it that runs.
+    fn listing_snapshot(&self) -> Option<&GpuCoresSnapshot> {
+        if !self.gpu_busy {
+            return None;
+        }
+        let r = self.gpu_result.as_ref()?;
+        let Some(p) = &r.plan else { return r.cores.as_deref() };
+        let name = self.kernel.as_ref().ok()?.name.as_str();
+        let focus = p.focus(self.gpu_plan_sel);
+        p.live_cores.iter().filter(|c| c.1.kernel == name).min_by_key(|c| Some(c.0) != focus).map(|c| &*c.1)
+    }
+
     /// The live PCs of the selected CU's SGs (for the Kernel listing).
     pub(crate) fn cores_pc_counts(&self) -> BTreeMap<u32, u32> {
         let mut m = BTreeMap::new();
-        if !self.gpu_busy {
-            return m;
-        }
-        let Some(s) = self.gpu_result.as_ref().and_then(|r| r.cores.as_deref()) else { return m };
+        let Some(s) = self.listing_snapshot() else { return m };
         if let Some(cu) = s.cus.iter().find(|c| c.id == self.gpu_cores.selected_cu) {
             for g in cu.schedulers.iter().flat_map(|sc| &sc.sgs) {
                 if let (Some(pc), true) = (g.pc, g.state != SgState::Done) {
@@ -2051,13 +2157,17 @@ mod tests {
         let mut v = CoresView::default();
         let live =
             GpuCoresSnapshot { cus: vec![CuSnapshot { resident_wgs: 1, ..Default::default() }], ..Default::default() };
-        v.launch_done(3, Some(Box::new(live.clone())));
+        v.launch_done(3, Some(Arc::new(live.clone())));
         assert!(v.last_live.is_some());
-        // A new launch drops it.
+        // Shown by default once the launch ended.
+        assert!(v.offer(v.last_live.clone().as_deref()));
+        v.show_final = true;
+        assert!(!v.offer(v.last_live.clone().as_deref()));
+        // A new launch drops it, and shows the last live view again.
         v.sync_epoch(4);
-        assert!(v.last_live.is_none());
+        assert!(v.last_live.is_none() && !v.show_final);
         let fin = GpuCoresSnapshot { done: true, ..live };
-        v.launch_done(4, Some(Box::new(fin)));
+        v.launch_done(4, Some(Arc::new(fin)));
         assert!(v.last_live.is_none());
     }
 }

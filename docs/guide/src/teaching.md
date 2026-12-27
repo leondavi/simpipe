@@ -146,10 +146,10 @@ History-based predictors learn the periodic branch, but nothing can learn the ra
 
 | L1D prefetcher | Cycles | IPC | Average load latency |
 |---|---|---|---|
-| stride (default) | 1,945,531 | 0.052 | 83.4 cycles |
-| none | 2,821,981 | 0.036 | 126.4 cycles |
+| stride (default) | 1,950,693 | 0.052 | 83.3 cycles |
+| none | 2,823,661 | 0.036 | 126.4 cycles |
 
-Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead: it saves 31% of the cycles and cuts the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,612 of 5,670 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
+Top-down shows 97-98% *backend memory*, and the L1D misses almost every access. The constant 4 KiB stride lets the prefetcher fetch ahead: it saves 31% of the cycles and cuts the average load latency from 126 to 83 cycles. But almost every useful prefetch is *late* (5,603 of 5,659 in `late_prefetches` in the `--json` output): the prefetch is only one node ahead, so the walk is still bound by DRAM latency.
 
 **Discussion questions.**
 
@@ -320,13 +320,13 @@ The listing says `@p0 bra EVEN  // reconverge at JOIN (pc 26)`: both 8-instructi
 | Stride | Load transactions | Coalescing | Cycles |
 |---|---|---|---|
 | 1 | 512 | 100.0% | 1,234 |
-| 2 | 1,024 | 66.7% | 1,432 |
+| 2 | 1,024 | 66.7% | 1,452 |
 | 32 | 4,096 | 22.2% | 3,338 |
 
 | Kernel | Global loads | Load transactions | L1 hit rate | Cycles |
 |---|---|---|---|---|
 | `matmul_naive` | 16,384 | 32,768 | 47.2% | 24,024 |
-| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,608 |
+| `matmul_tiled` | 1,024 | 4,096 | 34.4% | 20,653 |
 
 Every result element is 64 (a row of ones times a column of ones), in both versions.
 

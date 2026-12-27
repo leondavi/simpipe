@@ -155,11 +155,11 @@ pub fn explain(raw: &str) -> Issue {
             vec![Action::OpenLaunchTab],
         );
     }
-    if lower.contains("clang") || lower.contains("spir-v capable") || lower.contains("opencl c compiler") {
+    if lower.contains("simpipe_clang=") {
         return issue(
-            "An OpenCL C compiler is needed",
-            "OpenCL C kernels are compiled to SPIR-V with clang. Install one (pip install ziglang) or set \
-             SIMPIPE_CLANG to a clang with SPIR-V support, then open the kernel again."
+            "The OpenCL C compiler does not work",
+            "SIMPIPE_CLANG names a compiler that cannot compile OpenCL C to SPIR-V. Point it at a clang with the \
+             SPIR-V target, or unset it so that simpipe uses OpenCL support (Settings > OpenCL support)."
                 .into(),
             vec![],
         );
@@ -232,6 +232,15 @@ impl App {
     /// Show `issue`: an event (the engine's message in its details), a
     /// toast, and the sheet with its actions.
     pub(crate) fn report_issue(&mut self, issue: Issue) {
+        // An OpenCL C kernel without a compiler: the sheet that sets one up.
+        if issue.detail.contains(simpipe_core::gpu::opencl::NO_COMPILER) {
+            self.log(
+                Level::Warn,
+                format!("OpenCL C needs a compiler: set up OpenCL support to open this kernel\n{}", issue.detail),
+            );
+            self.ocl_needed();
+            return;
+        }
         // One clear line as the event and the toast; the engine's message
         // in the event's details.
         let text = if issue.detail.is_empty() || issue.detail == issue.summary {

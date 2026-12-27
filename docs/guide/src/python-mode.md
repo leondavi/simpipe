@@ -55,8 +55,8 @@ Add `--torch` (`SIMPIPE_WITH_TORCH=1`, `-Torch`) to include PyTorch. The script 
 
 ```text
 <python> -m pip install --only-binary=:all: \
-    --find-links https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.8 \
-    "simpipe[components]==0.1.8"
+    --find-links https://github.com/leondavi/simpipe/releases/expanded_assets/v0.1.9 \
+    "simpipe[components]==0.1.9"
 ```
 
 The simpipe wheels (prebuilt packages) come from the GitHub release of your version. NumPy and PyTorch come from PyPI, with PyTorch from its CPU index on Linux. pip uses your usual pip configuration, so proxies and mirrors work, and nothing is ever built from source.
@@ -74,7 +74,7 @@ Here is roughly how much disk space to expect, and where everything goes:
 | Linux | `~/.local/share/simpipe/python` (or under `$XDG_DATA_HOME`) | `~/.local/share/simpipe` |
 | Windows | `%LOCALAPPDATA%\simpipe-python` | `%APPDATA%\simpipe` |
 
-Set `SIMPIPE_HOME` to move both, along with the app's saved programs. Keep it out of a git checkout; to point simpipe at a checkout's examples, use `SIMPIPE_EXAMPLES` instead. For scripts, `simpipe python status --json` prints the paths. Each simpipe version gets its own environment (`env-0.1.7`), and older ones are deleted once a new one works.
+Set `SIMPIPE_HOME` to move both, along with the app's saved programs. Keep it out of a git checkout; to point simpipe at a checkout's examples, use `SIMPIPE_EXAMPLES` instead. For scripts, `simpipe python status --json` prints the paths. Each simpipe version gets its own environment (`env-0.1.9`), and older ones are deleted once a new one works.
 
 ### Which Python
 
@@ -105,7 +105,7 @@ Behind the scenes, the command hands the run to the Python environment (`python 
 
 Ctrl-C stops it cleanly. The child doesn't get the console's Ctrl-C itself: simpipe sends it the protocol's cancel, so it stops at its next step and ends, and simpipe stops it after a 2-second grace period if it hasn't. simpipe then says `simpipe: interrupted` and exits with 130. A second Ctrl-C ends simpipe at once, and the child then ends as its input closes.
 
-A few options need the live engine inside the command, so they're refused for these architectures, with a message saying so: `--pipeview`, `--kanata`, `--cores-report`, `checkpoint` and `simpoint`. For those, use the [Python API](python.html) (`Simulator.pipeview`, `cores`, `regs`, `read_mem`).
+A few options need the live engine inside the command, so they're refused for these architectures, with a message saying so: `--pipeview`, `--kanata`, `--cores-report`, `--profile` and `--sample` of `run`, and `--plan`, `--model all` and `--copy-timing` of `gpu`. `sweep`, `trace` and `simpoint` simulate in simpipe's own process and don't run Python components at all. For those, run each configuration with `simpipe run`, or use the [Python API](python.html) (`Arch.sweep`, `Simulator.pipeview`, `cores`, `regs`, `read_mem`).
 
 In the **desktop app**, a machine with Python components shows a *Python environment* badge next to the transport controls. Run starts it at full speed and turns into Stop, while Pause, Step and the speed picker are disabled. The Dashboard and the Architecture tab update live from the streamed statistics. The Console shows the program's output, with anything the components print marked in place among its lines.
 
@@ -130,7 +130,7 @@ A run in the environment imports only the components that passed this check, and
 The environment matches one simpipe version. After you update simpipe, the first run that needs the environment either offers to update it (in a terminal) or tells you how:
 
 ```text
-Python mode was set up for simpipe 0.1.7; update it to 0.1.8 now? [Y/n]
+Python mode was set up for simpipe 0.1.9; update it to 0.1.9 now? [Y/n]
 ```
 
 `simpipe python enable --upgrade` does the same at any time, and the app shows its install sheet in an *Update* form.
@@ -149,7 +149,7 @@ The uninstallers remove the environment too: `install.sh --uninstall` and the `u
 Normally `enable` installs from the release of your version. For a build of your own, or a machine without network access, you can give it the files yourself:
 
 ```shell
-simpipe python enable --wheel dist/simpipe-0.1.8-cp39-abi3-macosx_11_0_arm64.whl
+simpipe python enable --wheel dist/simpipe-0.1.9-cp39-abi3-macosx_11_0_arm64.whl
 simpipe python enable --find-links /media/usb/wheels --no-index    # a folder with the simpipe and NumPy wheels
 ```
 

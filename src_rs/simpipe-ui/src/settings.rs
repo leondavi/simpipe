@@ -289,7 +289,7 @@ impl Settings {
                 self.save_dir = d.save_dir;
                 self.recent_max = d.recent_max;
             }
-            Section::Python | Section::Keyboard | Section::Data | Section::About => {}
+            Section::Python | Section::OpenCl | Section::Keyboard | Section::Data | Section::About => {}
         }
     }
 
@@ -332,18 +332,20 @@ pub enum Section {
     Console,
     Files,
     Python,
+    OpenCl,
     Keyboard,
     Data,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Appearance,
         Section::Simulation,
         Section::Console,
         Section::Files,
         Section::Python,
+        Section::OpenCl,
         Section::Keyboard,
         Section::Data,
         Section::About,
@@ -356,6 +358,7 @@ impl Section {
             Section::Console => "Console and Events",
             Section::Files => "Files",
             Section::Python => "Python components",
+            Section::OpenCl => "OpenCL support",
             Section::Keyboard => "Keyboard",
             Section::Data => "Data and privacy",
             Section::About => "About",
@@ -369,6 +372,7 @@ impl Section {
             Section::Console => "What the Console and the Events tab keep and show.",
             Section::Files => "Where file dialogs open, and the recent files.",
             Section::Python => "Custom hardware components written in Python.",
+            Section::OpenCl => "The compiler that opens OpenCL C kernels (.cl).",
             Section::Keyboard => "Every keyboard shortcut of the app.",
             Section::Data => "The folders simpipe uses, and what it remembers.",
             Section::About => "Version, licence, credits and how to cite simpipe.",
@@ -388,6 +392,7 @@ impl Section {
             Section::Console => "console",
             Section::Files => "files",
             Section::Python => "python",
+            Section::OpenCl => "opencl",
             Section::Keyboard => "keyboard",
             Section::Data => "data",
             Section::About => "about",
@@ -476,8 +481,11 @@ pub const ITEMS: &[Item] = &[
     it("python", S::Python, "Python components", "Run hardware components written in Python (development mode). Simulations run slower; the first use installs about 60 MB.", "numpy pytorch venv development mode install enable toggle"),
     it("python_env", S::Python, "Environment", "The private Python environment the components run in.", "venv numpy pytorch update repair remove size location folder"),
     it("python_interpreter", S::Python, "Interpreter", "The Python the environment is created from.", "python path executable choose"),
+    it("opencl", S::OpenCl, "OpenCL support", "Lets simpipe open OpenCL C kernels, by compiling them to SPIR-V with an open-source clang (ziglang). The first use installs about 400 MB.", "opencl cl kernel clang ziglang spir-v spirv compiler gpu install enable toggle"),
+    it("opencl_env", S::OpenCl, "Compiler", "The compiler simpipe uses for OpenCL C, and where it came from.", "clang ziglang status repair remove size location folder found"),
+    it("opencl_compiler", S::OpenCl, "Use a compiler you have", "A clang with the SPIR-V target, a Python with ziglang, or its environment folder.", "clang path executable choose venv simpipe_clang existing"),
     it("shortcuts", S::Keyboard, "Keyboard shortcuts", "Every shortcut of the app.", "keys hotkeys keyboard"),
-    it("folders", S::Data, "Folders", "Your programs, architectures, the Python environments and the saved session.", "home data directory finder explorer location"),
+    it("folders", S::Data, "Folders", "Your programs and architectures, the Python and OpenCL environments, and the saved session.", "home data directory finder explorer location"),
     it("history", S::Data, "Session history", "Forget the recent files, the last program and the view options.", "clear privacy recent forget"),
     it("reset_all", S::Data, "Reset all settings", "Every setting back to its default. Python mode stays as it is.", "defaults restore factory"),
     it("version", S::About, "Version", "simpipe's version and licence.", "about licence license version"),

@@ -99,10 +99,11 @@ fn run_gpu(e: &Entry, preset: &str, model: &'static str) -> Result<String, Strin
     a.launch_entry(e, true);
     frame(&mut a, &ctx, vec![]);
     if e.isa == "OpenCL" && !clang() {
-        // Without a compiler the entry must explain, not fail raw.
-        return match &a.launch_issue {
-            Some(i) if i.title.contains("compiler") => Ok("needs clang (explained)".into()),
-            other => Err(format!("no clang, and no clear message: {other:?} {:?}", errors(&a))),
+        // Without a compiler the entry offers to set up OpenCL support,
+        // never a raw failure.
+        return match (&a.ocl.sheet, &a.launch_issue) {
+            (Some(crate::opencl_ui::OclSheet::Needed { .. }), None) => Ok("needs clang (OpenCL setup offered)".into()),
+            (_, other) => Err(format!("no clang, and no OpenCL setup sheet: {other:?} {:?}", errors(&a))),
         };
     }
     if let Some(i) = &a.launch_issue {

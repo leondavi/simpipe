@@ -52,25 +52,55 @@ SPIR-V is a binary intermediate language for GPU programs, defined by the Khrono
 
 ## Setup
 
-simpipe needs a clang that can produce SPIR-V. The simplest way to get one on any platform is the `ziglang` Python package, which bundles a full clang:
+OpenCL C kernels are compiled to SPIR-V by clang, so simpipe needs a clang with the SPIR-V backend. It uses the open-source `ziglang` Python package, which bundles one (about 100 MB to download, 400 MB on disk). There are three easy ways to get it, and you only need one.
+
+**Let simpipe set it up.** It asks first, then creates a private Python environment with `ziglang` 0.17.1 in the simpipe home. Nothing else on your computer changes.
+
+- In the desktop app, open an OpenCL kernel and choose **Install OpenCL support** on the sheet that appears, or turn on **Settings > OpenCL support**. Once the setup is done, the kernel opens and launches.
+- On the command line:
 
 ```shell
-pip install ziglang
+simpipe opencl enable      # shows what it installs, where and the size, then asks
+simpipe opencl status      # which compiler simpipe uses, and where it came from
+simpipe opencl disable --remove
 ```
 
-simpipe finds it automatically (it runs `python3 -m ziglang clang`). It looks for a compiler in this order and uses the first one it finds:
+- With the installers: add `--with-opencl` to `install.sh` (or `-WithOpenCL` to `install.ps1`, or set `SIMPIPE_WITH_OPENCL=1`). It is off by default.
+
+**Install it yourself.** Any Python 3.9 or newer works:
+
+```shell
+python3 -m venv ~/.simpipe-opencl && ~/.simpipe-opencl/bin/pip install ziglang==0.17.1
+simpipe opencl enable --use ~/.simpipe-opencl
+```
+
+On Windows (PowerShell):
+
+```powershell
+py -3 -m venv $HOME\.simpipe-opencl; & $HOME\.simpipe-opencl\Scripts\pip.exe install ziglang==0.17.1
+simpipe opencl enable --use $HOME\.simpipe-opencl
+```
+
+`--use` also takes a Python interpreter that has `ziglang`, or a clang executable. In the app, the same is **Settings > OpenCL support > Use a compiler you have**.
+
+**Already have one?** simpipe finds `pip install ziglang` in the Python you run simpipe from, and a clang with the SPIR-V target on your `PATH`, by itself. The Settings switch then reads on, marked *Found*, and nothing needs installing.
+
+simpipe looks for a compiler in this order and uses the first one that compiles a test kernel:
 
 1. the `SIMPIPE_CLANG` environment variable: a clang executable, or a command such as `python3 -m ziglang clang`;
-2. `clang` on your `PATH`, if it can target SPIR-V;
-3. `zig clang`, if `zig` is on your `PATH`;
-4. `python3 -m ziglang clang`.
+2. OpenCL support set up by simpipe (`simpipe opencl enable`, or the compiler chosen with `--use`);
+3. `clang` on your `PATH`, if it can target SPIR-V;
+4. `zig clang`, if `zig` is on your `PATH`;
+5. `python -m ziglang clang` with the Python running simpipe (from Python), then `python3 -m ziglang clang`.
 
 ```shell
 export SIMPIPE_CLANG=/opt/llvm/bin/clang        # any clang built with the SPIR-V target
 ```
 
+Without a compiler, simpipe says why one is needed and gives both ways to get it, on the command line, in Python (the exception's message) and in the app.
+
 :::warning Apple's clang has no SPIR-V target
-The `clang` that ships with Xcode on macOS cannot produce SPIR-V. simpipe skips it and uses zig instead, so on a Mac `pip install ziglang` is all you need. On Linux, an LLVM release from your distribution or llvm.org works as well.
+The `clang` that ships with Xcode on macOS cannot produce SPIR-V. simpipe skips it, so on a Mac use OpenCL support (or `ziglang`). On Linux, an LLVM release from your distribution or llvm.org works as well.
 :::
 
 Already have a `.spv` file? Precompiled SPIR-V needs no compiler at all.
@@ -100,11 +130,11 @@ simpipe gpu examples/gpu/opencl/vector_add.cl --grid 4 --block 256 \
 ```output
 kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
 cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
-occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+occupancy achieved 22.2% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
 L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
-issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
+issue slots: issued 6.2% scoreboard 2.5% memory 63.4% pipeline 2.9% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 3.3%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]

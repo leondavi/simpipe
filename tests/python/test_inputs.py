@@ -183,6 +183,90 @@ def test_python_cli_exec_passes_arguments_and_sweep_failures_fail(tmp_path: Path
     assert "1 of 2 runs failed" in bad.stderr
 
 
+def test_python_cli_reads_configs_as_the_simpipe_cli_does(tmp_path: Path) -> None:
+    """``-c`` takes every file and architecture name ``simpipe -c`` takes:
+    TOML that removes cache levels, library architectures by name, and GPU
+    configurations are refused with the command that runs them."""
+    from simpipe import cli
+    from simpipe.arch import library
+
+    prog = tmp_path / "exit0.s"
+    prog.write_text(EXIT0)
+    toml = tmp_path / "s.toml"
+    toml.write_text(simpipe.Config.preset("inorder-scalar").to_toml())
+    assert "l2 = false" in toml.read_text() or "l3 = false" in toml.read_text()
+    assert cli._config(_args(config=str(toml))) == simpipe.Config.preset("inorder-scalar")
+    for name in library.names("cpu"):
+        cfg = cli._config(_args(config=name))
+        assert cfg == simpipe.Config.from_dict(_library_tree(name)), name
+        saved = tmp_path / f"{name}.toml"
+        saved.write_text(library.load(name).to_toml())
+        assert cli._config(_args(config=str(saved))) == cfg, name
+    r = _cli("run", str(prog), "-c", "edge-dual")
+    assert r.returncode == 0 and "edge-dual" in r.stderr, r.stderr
+    r = _cli("run", str(prog), "-c", "tile-mma-gpu")
+    assert r.returncode == 2 and "is a GPU architecture" in r.stderr, r.stderr
+    bad = tmp_path / "bad.json"
+    bad.write_text("{oops")
+    r = _cli("run", str(prog), "-c", str(bad))
+    assert r.returncode == 2 and str(bad) in r.stderr, r.stderr
+    r = _cli("run", str(prog), "-s", "ooo.rob_size")
+    assert r.returncode == 2 and "--set expects KEY=VALUE, got `ooo.rob_size`" in r.stderr, r.stderr
+    r = _cli("run", str(prog), "-s", "ooo.bogus=1")
+    assert r.returncode == 2 and r.stderr.startswith("simpipe-py: unknown config key `bogus`"), r.stderr
+
+
+def _args(**kw: Any) -> Any:
+    import argparse
+
+    return argparse.Namespace(**{"preset": "ooo-medium", "config": None, "set": None, "max_insts": None, **kw})
+
+
+def _library_tree(name: str) -> Any:
+    """The partial tree of library architecture ``name``, over ooo-medium
+    unless it names its own preset."""
+    from simpipe import _core
+
+    tree = json.loads(_core.arch_resolve(name))["value"]
+    tree.setdefault("preset", "ooo-medium")
+    return tree
+
+
+def test_python_cli_sweep_splits_values_as_the_simpipe_cli_does(tmp_path: Path) -> None:
+    from simpipe import cli
+
+    assert cli._split_values('64, 128,{"kind":"stride","degree":4,"table":32},[1,2],"a,b",none') == [
+        "64", "128", '{"kind":"stride","degree":4,"table":32}', "[1,2]", '"a,b"', "none"]
+    for bad in ('{"kind":"stride",', "1],2", '"open'):
+        with pytest.raises(ValueError):
+            cli._split_values(bad)
+    prog = tmp_path / "exit0.s"
+    prog.write_text(EXIT0)
+    r = _cli("sweep", str(prog), "-p", "ooo-small", "--param",
+             'mem.l1d.prefetcher={"kind":"none"},{"kind":"stride","degree":4,"table":64}')
+    assert r.returncode == 0, r.stdout + r.stderr
+    rows = r.stdout.splitlines()[2:]
+    assert len(rows) == 2 and '{"kind":"stride","degree":4,"table":64}' in rows[1], r.stdout
+    assert "None" not in r.stdout
+    for param, needle in [("ooo.rob_size=64,", "empty value"), ("=1,2", "no parameter name"),
+                          ("ooo.rob_size", "expects KEY=V1,V2"), ("ooo.bogus=1", "unknown config key `bogus`")]:
+        r = _cli("sweep", str(prog), "--param", param)
+        assert r.returncode == 2 and needle in r.stderr and "simulating" not in r.stderr, (param, r.stderr)
+    r = _cli("sweep", str(prog), "--param", "ooo.rob_size=64", "--param", "ooo.rob_size=96")
+    assert r.returncode == 2 and "given twice" in r.stderr
+
+
+def test_python_cli_json_dash_is_standard_output(tmp_path: Path) -> None:
+    prog = tmp_path / "hello.s"
+    prog.write_text((ROOT / "examples/riscv/hello.s").read_text())
+    r = subprocess.run([sys.executable, "-m", "simpipe", "run", str(prog), "--json", "-"], capture_output=True,
+                       text=True, timeout=120, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout)["exit_code"] == 0
+    assert "Hello" in r.stderr
+    assert not (tmp_path / "-").exists()
+
+
 def test_sampling_with_too_few_units_has_no_estimate() -> None:
     s = simpipe.Simulator(ROOT / "examples/riscv/mlp.s", "inorder-scalar", sim__max_insts=150)
     with warnings.catch_warnings(record=True) as w:

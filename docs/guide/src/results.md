@@ -375,7 +375,7 @@ simpipe gpu examples/gpu/reduce_shared.simt --grid 16 --block 256 \
 ```
 
 ```output
-barriers 144  arrival skew mean 81.7 max 876  SG wait 55557 cycles  release latency 0  fence drain 0
+barriers 144  arrival skew mean 88.4 max 622  SG wait 58943 cycles  release latency 0  fence drain 0
 ```
 
 The 16 WGs complete 144 barrier instances between them. The **arrival skew** of an instance is the time from its first SG arriving to its last, a direct measure of load imbalance inside a WG. The **SG wait** adds up, over every waiting SG, the cycles it spent there. The **release latency** is what `barrier.release_latency` added (0 by default), and the **fence drain** is the extra wait of barriers with a memory fence (`barrier.wait.dev`, `.sys`, `.wg`) for their WG's global memory operations to complete.
@@ -452,6 +452,8 @@ Every JSON result starts with `schema_version` (currently `1`): `simpipe run --j
 ### Sampled runs
 
 A sampled run (`--sample UNIT:INTERVAL`, `Simulator.run_sampled`) estimates CPI from its measured units. With fewer than two units there is no variance, hence no confidence interval and no estimate: `ipc_estimate`, `cpi_mean`, `cpi_stddev`, `cpi_ci95`, `rel_error_95` and `cycles_estimate` are `null` (`None` in Python), the report says `no estimate`, and a warning (a `RuntimeWarning` in Python) suggests a smaller interval or detailed warm-up, or more instructions. An interval of 0 is refused when the configuration is checked.
+
+`unit_insts` and `interval_insts` are the unit and interval the run used: a unit is at least 100 instructions, and an interval at least the unit plus the detailed warm-up. A shorter one is raised to that minimum with a warning (a `RuntimeWarning` in Python), and `requested_unit_insts` and `requested_interval_insts` keep the values asked for: `--sample 100:1000` with the default warm-up runs as `100:5100`. `units` counts the units measured, one per interval (see [statistical sampling](cli.html#statistical-sampling)); `unit_samples` lists each unit's instructions and cycles, and `measured_insts` and `measured_cycles` are their sums.
 
 ## A short checklist
 

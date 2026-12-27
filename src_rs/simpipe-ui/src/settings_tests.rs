@@ -409,7 +409,7 @@ fn python_install_failures_explain_their_cause_and_retry() {
         ("pip could not install simpipe:\nNewConnectionError: Failed to establish a new connection", Failure::Network),
         ("pip could not install simpipe:\nProxyError('Cannot connect to proxy.')", Failure::Proxy),
         ("pip could not install simpipe:\nOSError: [Errno 28] No space left on device", Failure::Disk),
-        ("no simpipe 0.1.8 wheels are published yet for this Python", Failure::NoWheels),
+        ("no simpipe 0.1.9 wheels are published yet for this Python", Failure::NoWheels),
         ("the new environment does not import simpipe and NumPy", Failure::Other),
     ] {
         let (mut a, ctx) = fake_app();

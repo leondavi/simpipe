@@ -131,8 +131,11 @@ class Kernel:
     * SIMT assembly: ``Kernel(source)`` or ``Kernel.from_file("k.simt")``
       (see ``examples/gpu/README.md`` for the ISA);
     * OpenCL C: ``Kernel.from_opencl(source)`` or ``Kernel.from_file("k.cl")``.
-      The kernel is compiled to SPIR-V with an open-source clang
-      (``pip install ziglang``, or set ``SIMPIPE_CLANG``) and translated to SIMT;
+      The kernel is compiled to SPIR-V with an open-source clang and
+      translated to SIMT. ``simpipe opencl enable`` sets the compiler up (the
+      ziglang package, in a private environment); ``pip install ziglang`` in
+      this environment, or ``SIMPIPE_CLANG``, work too. Without one, the
+      error says why it is needed and how to get it;
     * SPIR-V: ``Kernel.from_spirv(data)`` or ``Kernel.from_file("k.spv")``.
 
     ``simt_source`` returns the SIMT assembly that actually runs, and
@@ -242,7 +245,10 @@ class Kernel:
 
 
 def opencl_available() -> bool:
-    """Whether an OpenCL C compiler (clang with SPIR-V support) was found."""
+    """Whether an OpenCL C compiler (clang with SPIR-V support) was found.
+
+    ``simpipe opencl enable`` (or the app's Settings > OpenCL support) sets
+    one up; ``simpipe opencl status`` shows which one is used."""
     return bool(_core.opencl_available())
 
 

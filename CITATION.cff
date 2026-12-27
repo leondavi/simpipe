@@ -9,8 +9,8 @@ authors:
   - family-names: Eni
     given-names: Yossi
     website: "https://www.linkedin.com/in/yossi-eni-b2aa96133/"
-version: 0.1.8
-date-released: 2026-12-26
+version: 0.1.9
+date-released: 2026-12-27
 license: GPL-3.0-or-later
 repository-code: "https://github.com/leondavi/simpipe"
 url: "https://leondavi.github.io/simpipe"

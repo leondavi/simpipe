@@ -16,13 +16,22 @@
 #   curl -fsSL .../install.sh | sh -s -- --with-python [--torch]
 #   curl -fsSL .../install.sh | SIMPIPE_WITH_PYTHON=1 sh
 #
+# With OpenCL support (the compiler that opens OpenCL C kernels; optional,
+# see https://leondavi.github.io/simpipe/guide/opencl.html#setup):
+#
+#   curl -fsSL .../install.sh | sh -s -- --with-opencl
+#
 # Options:
 #   --with-python   after installing, set up Python mode: a private Python
 #                   environment with NumPy and the simpipe package, made by
 #                   `simpipe python enable` (needs Python 3.9+ and network)
 #   --torch         with --with-python: also install PyTorch (CPU build)
-#   --uninstall     remove simpipe and its Python environment (your saved
-#                   architectures are kept)
+#   --with-opencl   after installing, set up OpenCL support: a private Python
+#                   environment with ziglang (an open-source clang with the
+#                   SPIR-V backend, about 400 MB), made by `simpipe opencl
+#                   enable` (needs Python 3.9+ and network)
+#   --uninstall     remove simpipe and its Python and OpenCL environments
+#                   (your saved architectures are kept)
 #   -h, --help      print this help
 #
 # Settings (environment variables):
@@ -36,6 +45,7 @@
 #                           GitHub releases (a mirror, or a local test server)
 #   SIMPIPE_WITH_PYTHON=1   the same as --with-python
 #   SIMPIPE_WITH_TORCH=1    the same as --torch
+#   SIMPIPE_WITH_OPENCL=1   the same as --with-opencl
 #
 # Source: https://github.com/leondavi/simpipe/blob/master/scripts/install.sh
 set -eu
@@ -89,18 +99,20 @@ as_root() {
 # --- Options.
 WITH_PYTHON=${SIMPIPE_WITH_PYTHON:-0}
 WITH_TORCH=${SIMPIPE_WITH_TORCH:-0}
+WITH_OPENCL=${SIMPIPE_WITH_OPENCL:-0}
 UNINSTALL=0
 while [ $# -gt 0 ]; do
     case $1 in
         --with-python) WITH_PYTHON=1 ;;
         --torch) WITH_TORCH=1 ;;
+        --with-opencl) WITH_OPENCL=1 ;;
         --uninstall) UNINSTALL=1 ;;
         -h|--help)
             # The comment block at the top of this file.
             if case $0 in *install.sh) [ -f "$0" ] ;; *) false ;; esac; then
                 sed -n '2,/^# Source:/s/^# \{0,1\}//p' "$0"
             else
-                say "usage: install.sh [--with-python [--torch]] [--uninstall]"
+                say "usage: install.sh [--with-python [--torch]] [--with-opencl] [--uninstall]"
                 say "See https://github.com/leondavi/simpipe/blob/master/scripts/install.sh"
             fi
             exit 0 ;;
@@ -110,6 +122,7 @@ while [ $# -gt 0 ]; do
 done
 case $WITH_PYTHON in 1|yes|true) WITH_PYTHON=1 ;; *) WITH_PYTHON=0 ;; esac
 case $WITH_TORCH in 1|yes|true) WITH_TORCH=1; WITH_PYTHON=1 ;; *) WITH_TORCH=0 ;; esac
+case $WITH_OPENCL in 1|yes|true) WITH_OPENCL=1 ;; *) WITH_OPENCL=0 ;; esac
 
 # The `simpipe` command this script installed (set by the install_* functions).
 INSTALLED_CLI=
@@ -174,6 +187,45 @@ enable_python() {
     fi
 }
 
+# Set up OpenCL support with the installed simpipe. Passing --with-opencl is
+# the consent, hence --yes. A failure leaves the base install as it is.
+enable_opencl() {
+    say ""
+    if [ -z "$INSTALLED_CLI" ] || [ ! -x "$INSTALLED_CLI" ]; then
+        INSTALLED_CLI=$(command -v simpipe 2>/dev/null || true)
+    fi
+    if [ -z "$INSTALLED_CLI" ]; then
+        say "  OpenCL support was not set up: the simpipe command was not found."
+        say "  Run \`simpipe opencl enable\` later to set it up."
+        return 0
+    fi
+    step "Setting up OpenCL support (simpipe opencl enable)"
+    if as_user "$INSTALLED_CLI" opencl enable --yes; then
+        say ""
+        say "  OpenCL support is on: OpenCL C kernels (.cl) open from the command line,"
+        say "  Python and the desktop app."
+    else
+        rc=$?
+        say ""
+        say "  OpenCL support was not set up (\`simpipe opencl enable\` exited with status $rc)."
+        say "  simpipe itself is installed and works. To try again later:"
+        say "    simpipe opencl enable"
+    fi
+}
+
+# Remove OpenCL support's environment and state.
+remove_opencl() {
+    cli=$(command -v simpipe 2>/dev/null || true)
+    if [ -n "$cli" ]; then
+        as_user "$cli" opencl disable --remove --yes >/dev/null 2>&1 || true
+    fi
+    home=$(simpipe_home)
+    if [ -d "$home/opencl" ] || [ -f "$home/opencl-state.json" ]; then
+        step "Removing the OpenCL environment in $home/opencl"
+        rm -rf "$home/opencl" "$home/opencl-state.json"
+    fi
+}
+
 # Remove Python mode's environments and state; keep the user's architectures.
 remove_python() {
     cli=$(command -v simpipe 2>/dev/null || true)
@@ -197,6 +249,7 @@ remove_path() {
 }
 
 uninstall() {
+    remove_opencl
     remove_python
     case $(uname -s) in
         Darwin)
@@ -471,4 +524,7 @@ esac
 
 if [ "$WITH_PYTHON" = 1 ]; then
     enable_python
+fi
+if [ "$WITH_OPENCL" = 1 ]; then
+    enable_opencl
 fi

@@ -498,17 +498,31 @@ pub fn versioned_json<T: Serialize>(inner: &T) -> String {
 /// says why.
 pub const MIN_SAMPLE_UNITS: u64 = 2;
 
+/// The shortest sampled unit, in instructions: `sim.sampling.unit_insts`
+/// below it is raised to it (and the run warns).
+pub const MIN_SAMPLE_UNIT: u64 = 100;
+
 /// Results of a sampled (SMARTS-style) simulation. The estimates are
 /// `None` (`null` in JSON) when fewer than [`MIN_SAMPLE_UNITS`] units were
 /// measured.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SampledStats {
     pub units: u64,
+    /// The unit used: `sim.sampling.unit_insts`, at least [`MIN_SAMPLE_UNIT`].
     pub unit_insts: u64,
     /// Detailed, unmeasured instructions before each unit.
     #[serde(default)]
     pub detail_warmup_insts: u64,
+    /// The interval used: `sim.sampling.interval_insts`, at least the unit
+    /// plus the detailed warm-up.
     pub interval_insts: u64,
+    /// The unit asked for (`sim.sampling.unit_insts`), before the minimum.
+    #[serde(default)]
+    pub requested_unit_insts: u64,
+    /// The interval asked for (`sim.sampling.interval_insts`), before the
+    /// minimum.
+    #[serde(default)]
+    pub requested_interval_insts: u64,
     /// All instructions executed (functionally warmed + detailed).
     pub total_insts: u64,
     pub measured_insts: u64,
@@ -542,6 +556,29 @@ impl SampledStats {
         })
     }
 
+    /// How the unit or interval asked for was raised to its minimum (a unit
+    /// of [`MIN_SAMPLE_UNIT`] instructions, an interval of the unit plus the
+    /// detailed warm-up), or None if both were used as given.
+    pub fn adjustment(&self) -> Option<String> {
+        // Statistics saved before these fields existed read them as 0.
+        let unit = self.requested_unit_insts != 0 && self.requested_unit_insts != self.unit_insts;
+        let interval = self.requested_interval_insts != 0 && self.requested_interval_insts != self.interval_insts;
+        let mut parts = Vec::new();
+        if unit {
+            parts.push(format!(
+                "unit {} raised to {} instructions (the minimum)",
+                self.requested_unit_insts, self.unit_insts
+            ));
+        }
+        if interval {
+            parts.push(format!(
+                "interval {} raised to {} instructions (the unit plus {} detailed warm-up instructions)",
+                self.requested_interval_insts, self.interval_insts, self.detail_warmup_insts
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("sampling {}", parts.join("; ")))
+    }
+
     /// Pretty JSON, with `schema_version` ([`SCHEMA_VERSION`]) first.
     pub fn to_json(&self) -> String {
         versioned_json(self)
@@ -567,6 +604,9 @@ impl SampledStats {
             self.measured_insts,
             self.host_seconds
         );
+        if let Some(w) = self.adjustment() {
+            s.push_str(&format!("  warning: {w}\n"));
+        }
         if let Some(w) = self.warning() {
             s.push_str(&format!("  warning: {w}\n"));
         }

@@ -279,6 +279,8 @@ pub struct App {
     pub(crate) side_user: Option<bool>,
     /// Settings > Python components and its sheet.
     pub(crate) py: crate::pymode_ui::PyUi,
+    /// Settings > OpenCL support and its sheets.
+    pub(crate) ocl: crate::opencl_ui::OclUi,
     /// The architecture file the CPU machine came from (the trust rule of
     /// Python components).
     pub(crate) arch_file: Option<std::path::PathBuf>,
@@ -303,7 +305,9 @@ pub struct App {
     /// The launch plan the GPU program runs (a plan, or a kernel whose
     /// inputs a plan holds): Launch runs the whole plan.
     pub(crate) gpu_plan: Option<Box<crate::programs::PlanSetup>>,
-    /// The plan launch (command index) the GPU Dashboard shows.
+    /// The plan launch (command index) the GPU tabs show, picked in the
+    /// GPU Dashboard or the Cores tab; `None` follows the plan (see
+    /// `PlanView::focus`).
     pub(crate) gpu_plan_sel: Option<usize>,
     /// The file of the kernel in the Kernel tab and the kernel picked in it.
     pub(crate) gpu_kernel_file: Option<(std::path::PathBuf, Option<String>)>,
@@ -435,6 +439,7 @@ impl App {
             cores: Default::default(),
             side_user: None,
             py: Default::default(),
+            ocl: Default::default(),
             arch_file: None,
             picker: Default::default(),
             picker_open_shot: false,
@@ -621,6 +626,17 @@ impl App {
     /// Load a catalog entry (with its arguments, machine overrides or GPU
     /// launch) and start it at its demo speed.
     pub(crate) fn launch_entry(&mut self, e: &Entry, autorun: bool) {
+        // A GPU kernel opens again from here once OpenCL support is set up.
+        let held = self.ocl.hold;
+        if e.is_gpu() {
+            self.ocl.opening(crate::opencl_ui::Reopen::Entry(Box::new(e.clone()), autorun));
+            self.ocl.hold = true;
+        }
+        self.launch_entry_held(e, autorun);
+        self.ocl.hold = held;
+    }
+
+    fn launch_entry_held(&mut self, e: &Entry, autorun: bool) {
         // The previous entry's machine overrides end with it.
         self.drop_entry_overrides();
         if let Some(meta) = &e.saved {
@@ -735,6 +751,7 @@ impl App {
             return;
         }
         if crate::programs::is_gpu_file(path) {
+            self.ocl.opening(crate::opencl_ui::Reopen::Path(path.to_path_buf()));
             match crate::programs::load_gpu_file(path, None) {
                 Ok(g) => {
                     self.open_gpu_program(g);
@@ -806,8 +823,7 @@ impl App {
                 self.block = l.block;
             }
         }
-        self.gpu_plan_sel =
-            g.plan.as_ref().and_then(|p| p.launches.iter().find(|l| l.kernel == p.kernel_key)).map(|l| l.command);
+        self.gpu_plan_sel = None;
         self.gpu_plan = g.plan;
         self.gpu_kernel_file = g.file;
         self.kernel_src = g.simt;
@@ -916,7 +932,12 @@ impl App {
         let snap = self.snap.as_ref();
         self.arch.panel.push_cpu(now, snap.map(|s| &s.stats), snap.map_or(0, |s| s.cycle), self.snap_epoch);
         let g = self.gpu_result.as_ref().map(|r| &*r.stats);
-        self.arch.panel.push_gpu(now, g, self.gpu_result_epoch);
+        // Each launch of a plan has a history of its own.
+        let key = match self.plan_focus() {
+            Some(c) => (self.gpu_result_epoch << 20) | (c as u64 + 1),
+            None => self.gpu_result_epoch << 20,
+        };
+        self.arch.panel.push_gpu(now, g, key);
     }
 
     /// Show the registers and code of another hardware thread.
@@ -1077,6 +1098,8 @@ impl App {
         self.gpu_running = run;
         self.gpu_started = run;
         self.gpu_epoch += 1;
+        // The GPU tabs follow the plan from launch to launch.
+        self.gpu_plan_sel = None;
         let epoch = self.gpu_epoch;
         self.gpu_launch_from_kernel = self.tab == Tab::Kernel;
         self.gpu_launch_started = Some(Instant::now());
@@ -1098,19 +1121,33 @@ impl App {
         true
     }
 
-    /// A plan's result shows the statistics of the launch the GPU Dashboard
-    /// selected (the status bar, the top bar and the other GPU tabs read
-    /// them).
+    /// A plan's result shows the statistics and compute units of the launch
+    /// the GPU tabs show (see [`App::plan_focus`]): the status bar, the top
+    /// bar and the other GPU tabs read them.
     pub(crate) fn sync_plan_stats(&mut self) {
         let sel = self.gpu_plan_sel;
         if let Some(r) = self.gpu_result.as_mut() {
             if let Some(p) = &r.plan {
-                let i = sel.and_then(|c| p.kernels.iter().position(|k| k.0 == c)).or_else(|| p.default_kernel());
-                if let Some(i) = i {
+                let focus = p.focus(sel);
+                if let Some(i) = focus.and_then(|c| p.kernels.iter().position(|k| k.0 == c)) {
                     r.stats = Arc::clone(&p.kernels[i].1);
                 }
+                r.cores = focus.and_then(|c| p.cores_of(c)).cloned();
             }
         }
+    }
+
+    /// The plan launch (command index) the GPU tabs show: the one picked,
+    /// else the one running, else the last to start (see
+    /// `PlanView::focus`).
+    pub(crate) fn plan_focus(&self) -> Option<usize> {
+        self.gpu_result.as_ref()?.plan.as_ref()?.focus(self.gpu_plan_sel)
+    }
+
+    /// Show plan launch `cmd` in the GPU tabs (`None`: follow the plan).
+    pub(crate) fn pick_plan_launch(&mut self, cmd: Option<usize>) {
+        self.gpu_plan_sel = cmd;
+        self.sync_plan_stats();
     }
 
     /// Launch / pause / resume the GPU launch (the split button's action).
@@ -1149,7 +1186,9 @@ impl App {
     /// not reached it yet: until then no SG issues, so a step of a few
     /// cycles changes nothing visible.
     pub(crate) fn gpu_first_issue_pending(&self) -> Option<u64> {
-        if !self.gpu_busy {
+        // A plan starts with its copies, and its launches start when their
+        // streams reach them.
+        if !self.gpu_busy || self.gpu_plan.is_some() {
             return None;
         }
         let cfg = self.gpu_launch_cfg.as_ref()?;
@@ -1390,6 +1429,7 @@ impl App {
                             stats: sn.stats,
                             buffers: sn.buffers,
                             cores: sn.cores,
+                            last_live: None,
                             plan: sn.plan,
                         }));
                         self.gpu_result_epoch = self.gpu_epoch;
@@ -1416,8 +1456,12 @@ impl App {
                             r.stats.kernel, r.stats.cycles, r.stats.ipc, dt
                         ),
                     };
-                    // The Cores tab keeps the last live view of the launch.
-                    let prev = self.gpu_result.take().and_then(|g| g.cores);
+                    // The Cores tab keeps the last live view of the launch:
+                    // the worker's (taken where the launch first issued, if
+                    // a step ran it whole), else the last one shown. A
+                    // plan's launches keep theirs in its view.
+                    let shown = self.gpu_result.take().and_then(|g| g.cores);
+                    let prev = r.last_live.clone().or(shown);
                     self.gpu_cores.launch_done(self.gpu_epoch, prev);
                     self.gpu_result = Some(r);
                     self.gpu_result_epoch = self.gpu_epoch;
@@ -2408,7 +2452,7 @@ impl App {
         let pct = |x: f64| format!("{:.1}%", x * 100.0);
         let progress = match self.mode {
             Mode::Cpu => self.snap.as_ref().map_or(0, |s| s.cycle),
-            Mode::Gpu => self.gpu_result.as_ref().map_or(0, |r| r.stats.cycles),
+            Mode::Gpu => self.gpu_result.as_ref().map_or(0, |r| r.plan.as_ref().map_or(r.stats.cycles, |p| p.cycle)),
         };
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -3194,6 +3238,7 @@ impl App {
         };
         if ins.kind.is_gpu() {
             let ImportSource::File(path) = &src else { return };
+            self.ocl.opening(crate::opencl_ui::Reopen::Path(path.to_path_buf()));
             match crate::programs::load_gpu_file(path, None) {
                 Ok(mut g) => {
                     let gp = self.wizard.gpu_preset.clone();
@@ -3306,14 +3351,14 @@ pub(crate) const YOSSI_URL: &str = "https://www.linkedin.com/in/yossi-eni-b2aa96
 
 pub(crate) const CITE_APA: &str =
     "Leon, D., & Eni, Y. (2026). simpipe: A Fast, Flexible and Accurate CPU/GPU Micro-architecture \
-                        Simulator (Version 0.1.8) [Computer software]. https://github.com/leondavi/simpipe";
+                        Simulator (Version 0.1.9) [Computer software]. https://github.com/leondavi/simpipe";
 
 pub(crate) const CITE_BIBTEX: &str = "@software{leon_simpipe_2026,
   author  = {Leon, David and Eni, Yossi},
   title   = {simpipe: A Fast, Flexible and Accurate {CPU/GPU}
              Micro-architecture Simulator},
   year    = {2026},
-  version = {0.1.8},
+  version = {0.1.9},
   url     = {https://github.com/leondavi/simpipe},
   license = {GPL-3.0-or-later}
 }";
@@ -3509,7 +3554,7 @@ fn top_group_gap(d: usize) -> f32 {
 }
 
 /// A field-like button: caption on top, value below, chevron on the right.
-fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> egui::Response {
+pub(crate) fn picker_button(ui: &mut egui::Ui, value: &str, caption: &str, width: f32) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
     // The value never runs under the chevron: long ones end in an ellipsis
     // (the tooltip has all of it).
@@ -3752,11 +3797,16 @@ impl eframe::App for App {
         self.settings_window(&ctx);
         self.python_sheet(&ctx);
         self.python_trust_sheet(&ctx);
+        self.opencl_sheet(&ctx);
         self.import_sheet(&ctx);
         self.programs_sheets(&ctx);
         self.launch_issue_sheet(&ctx);
         let act = self.wizard.show(&ctx);
         self.wizard_action(act);
+        if std::mem::take(&mut self.wizard.opencl_setup) {
+            self.ocl.reopen = Some(crate::opencl_ui::Reopen::Wizard);
+            self.ocl_needed();
+        }
         self.toasts(&ctx);
         if self.running || self.gpu_busy || self.sweep.running || self.compare.busy() || !self.reg_changed.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
@@ -3794,6 +3844,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let asked = self.worker.tx.send(worker::Cmd::Shutdown(tx)).is_ok();
         self.py_shutdown(worker::SHUTDOWN_WAIT);
+        self.ocl_shutdown(worker::SHUTDOWN_WAIT);
         if asked {
             let _ = rx.recv_timeout(worker::SHUTDOWN_WAIT + std::time::Duration::from_secs(1));
         }

@@ -518,3 +518,108 @@ fn a_plan_run_in_steps_stops_when_asked() {
     blocked.wait(0, "never");
     assert!(g.run_plan_paced(&blocked, &mut crate::pace::Pacer::fixed(64), &mut || false).is_err());
 }
+
+/// The compute units of a plan in steps: a snapshot of every launch
+/// running (its own L1 counters), the final state of each launch kept, the
+/// commands' states; none of it changes the results.
+#[test]
+fn a_plan_in_steps_shows_the_compute_units_of_its_launches() {
+    use super::stream::{CommandState, PlanScratch};
+    let whole = {
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let (plan, _) = busy_plan(&mut g);
+        g.run_plan(&plan).unwrap().to_json()
+    };
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let (plan, _) = busy_plan(&mut g);
+    let mut scratch = PlanScratch::new(&plan);
+    let mut run = g.begin_plan(&plan, &mut scratch).unwrap();
+    run.keep_final_cores(None);
+    let launches: Vec<usize> = run.timings().iter().enumerate().filter(|t| t.1.kind == "launch").map(|t| t.0).collect();
+    assert_eq!(launches, [2, 4, 6]);
+    let (mut seen_live, mut seen_between, mut finals) = (vec![], 0, vec![]);
+    loop {
+        let states = run.command_states();
+        assert_eq!(states.len(), run.commands());
+        let cores = run.cores_snapshots(None);
+        let running: Vec<usize> = launches.iter().copied().filter(|&i| states[i] == CommandState::Running).collect();
+        assert_eq!(cores.iter().map(|c| c.0).collect::<Vec<_>>(), running, "a snapshot per running launch");
+        for (i, s) in &cores {
+            assert_eq!(s.kernel, "work");
+            assert!(!s.done && s.cus.iter().all(|c| c.detailed));
+            assert!(s.cycle <= run.cycle() - run.timings()[*i].start);
+            seen_live.push(*i);
+        }
+        if cores.is_empty() && states.contains(&CommandState::Running) {
+            seen_between += 1;
+        }
+        finals.extend(run.take_final_cores());
+        if !run.step(150).unwrap() {
+            finals.extend(run.take_final_cores());
+            break;
+        }
+    }
+    assert!(run.command_states().iter().all(|s| *s == CommandState::Done));
+    for l in &launches {
+        assert!(seen_live.contains(l), "launch {l} seen live");
+    }
+    assert!(seen_between > 0, "copies with no launch running");
+    let r = run.finish().unwrap();
+    assert_eq!(r.to_json(), whole, "snapshots do not change the plan");
+    let mut ids: Vec<usize> = finals.iter().map(|f| f.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, launches, "one final state per launch");
+    for (i, s) in &finals {
+        let st = r.launch_stats(*i);
+        assert!(s.done && s.wgs_done == s.wgs_total as u64 && s.wgs_total == st.grid[0]);
+        assert_eq!(s.cycle, st.cycles);
+        let l1: u64 = s.cus.iter().map(|c| c.l1.accesses).sum();
+        assert_eq!(l1, st.l1.accesses, "launch {i}: the L1 counters are its own");
+    }
+    // Off by default: nothing is kept.
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let (plan, _) = busy_plan(&mut g);
+    let mut scratch = PlanScratch::new(&plan);
+    let mut run = g.begin_plan(&plan, &mut scratch).unwrap();
+    while run.step(1000).unwrap() {}
+    assert!(run.take_final_cores().is_empty());
+}
+
+/// Stepping a plan in steps longer than its launches, with
+/// `stop_at_first_issue`, ends a step where each launch first issues: every
+/// launch is seen running with resident WGs, and the results are those of
+/// a whole run.
+#[test]
+fn a_plan_stepped_past_its_launches_stops_where_each_first_issues() {
+    use super::stream::PlanScratch;
+    let whole = {
+        let mut g = Gpu::from_preset("edu-small").unwrap();
+        let (plan, _) = busy_plan(&mut g);
+        g.run_plan(&plan).unwrap().to_json()
+    };
+    let mut g = Gpu::from_preset("edu-small").unwrap();
+    let (plan, _) = busy_plan(&mut g);
+    let cfg = g.cfg.clone();
+    let mut scratch = PlanScratch::new(&plan);
+    let mut run = g.begin_plan(&plan, &mut scratch).unwrap();
+    run.stop_at_first_issue(true);
+    let mut resident = std::collections::BTreeSet::new();
+    loop {
+        for (i, s) in run.cores_snapshots(None) {
+            if s.cus.iter().any(|c| c.resident_wgs > 0) {
+                resident.insert(i);
+            }
+            let start = run.timings()[i].start;
+            assert!(
+                run.cycle() - start <= (cfg.kernel_launch_latency + cfg.block_launch_latency + 1) as u64
+                    || resident.contains(&i)
+            );
+        }
+        // Steps far longer than any launch.
+        if !run.step(1_000_000).unwrap() {
+            break;
+        }
+    }
+    assert_eq!(resident.into_iter().collect::<Vec<_>>(), [2, 4, 6], "every launch seen with resident WGs");
+    assert_eq!(run.finish().unwrap().to_json(), whole);
+}

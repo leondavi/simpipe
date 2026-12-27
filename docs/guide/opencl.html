@@ -126,12 +126,26 @@
 <ol><li><strong>Compile.</strong> simpipe runs clang with the <code>spirv64</code> target to turn your OpenCL C kernel into a SPIR-V module.</li><li><strong>Translate.</strong> simpipe reads the SPIR-V and emits an equivalent kernel in its SIMT assembly language.</li><li><strong>Assemble and run.</strong> The SIMT assembler computes reconvergence points and the kernel runs on the GPU model exactly like a hand-written <code>.simt</code> kernel, with the same statistics.</li></ol>
 <aside class="callout callout--note" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-note"/></svg>What is SPIR-V?</p><p>SPIR-V is a binary intermediate language for GPU programs, defined by the Khronos Group (the consortium behind OpenCL and Vulkan). Compilers translate kernels written in high-level languages into SPIR-V, and drivers or tools translate SPIR-V into the instructions of a specific GPU. simpipe's "SPIR-V front end" is exactly that last step, for simpipe's own GPU.</p></aside>
 <h2 id="setup">Setup<a class="anchor" href="#setup" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
-<p>simpipe needs a clang that can produce SPIR-V. The simplest way to get one on any platform is the <code>ziglang</code> Python package, which bundles a full clang:</p>
-<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>pip install ziglang</code></pre></div>
-<p>simpipe finds it automatically (it runs <code>python3 -m ziglang clang</code>). It looks for a compiler in this order and uses the first one it finds:</p>
-<ol><li>the <code>SIMPIPE_CLANG</code> environment variable: a clang executable, or a command such as <code>python3 -m ziglang clang</code>;</li><li><code>clang</code> on your <code>PATH</code>, if it can target SPIR-V;</li><li><code>zig clang</code>, if <code>zig</code> is on your <code>PATH</code>;</li><li><code>python3 -m ziglang clang</code>.</li></ol>
+<p>OpenCL C kernels are compiled to SPIR-V by clang, so simpipe needs a clang with the SPIR-V backend. It uses the open-source <code>ziglang</code> Python package, which bundles one (about 100 MB to download, 400 MB on disk). There are three easy ways to get it, and you only need one.</p>
+<p><strong>Let simpipe set it up.</strong> It asks first, then creates a private Python environment with <code>ziglang</code> 0.17.1 in the simpipe home. Nothing else on your computer changes.</p>
+<ul><li>In the desktop app, open an OpenCL kernel and choose <strong>Install OpenCL support</strong> on the sheet that appears, or turn on <strong>Settings &gt; OpenCL support</strong>. Once the setup is done, the kernel opens and launches.</li><li>On the command line:</li></ul>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>simpipe opencl enable      <span class="c"># shows what it installs, where and the size, then asks</span>
+simpipe opencl status      <span class="c"># which compiler simpipe uses, and where it came from</span>
+simpipe opencl disable --remove</code></pre></div>
+<ul><li>With the installers: add <code>--with-opencl</code> to <code>install.sh</code> (or <code>-WithOpenCL</code> to <code>install.ps1</code>, or set <code>SIMPIPE_WITH_OPENCL=1</code>). It is off by default.</li></ul>
+<p><strong>Install it yourself.</strong> Any Python 3.9 or newer works:</p>
+<div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>python3 -m venv ~/.simpipe-opencl &amp;&amp; ~/.simpipe-opencl/bin/pip install ziglang==0.17.1
+simpipe opencl enable --use ~/.simpipe-opencl</code></pre></div>
+<p>On Windows (PowerShell):</p>
+<div class="code"><div class="code__bar"><span class="code__lang">powershell</span><button class="copy-btn" type="button" aria-label="Copy powershell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>py -3 -m venv $HOME\.simpipe-opencl; &amp; $HOME\.simpipe-opencl\Scripts\pip.exe install ziglang==0.17.1
+simpipe opencl enable --use $HOME\.simpipe-opencl</code></pre></div>
+<p><code>--use</code> also takes a Python interpreter that has <code>ziglang</code>, or a clang executable. In the app, the same is <strong>Settings &gt; OpenCL support &gt; Use a compiler you have</strong>.</p>
+<p><strong>Already have one?</strong> simpipe finds <code>pip install ziglang</code> in the Python you run simpipe from, and a clang with the SPIR-V target on your <code>PATH</code>, by itself. The Settings switch then reads on, marked <em>Found</em>, and nothing needs installing.</p>
+<p>simpipe looks for a compiler in this order and uses the first one that compiles a test kernel:</p>
+<ol><li>the <code>SIMPIPE_CLANG</code> environment variable: a clang executable, or a command such as <code>python3 -m ziglang clang</code>;</li><li>OpenCL support set up by simpipe (<code>simpipe opencl enable</code>, or the compiler chosen with <code>--use</code>);</li><li><code>clang</code> on your <code>PATH</code>, if it can target SPIR-V;</li><li><code>zig clang</code>, if <code>zig</code> is on your <code>PATH</code>;</li><li><code>python -m ziglang clang</code> with the Python running simpipe (from Python), then <code>python3 -m ziglang clang</code>.</li></ol>
 <div class="code"><div class="code__bar"><span class="code__lang">shell</span><button class="copy-btn" type="button" aria-label="Copy shell snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>export SIMPIPE_CLANG=/opt/llvm/bin/clang        <span class="c"># any clang built with the SPIR-V target</span></code></pre></div>
-<aside class="callout callout--warning" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>Apple's clang has no SPIR-V target</p><p>The <code>clang</code> that ships with Xcode on macOS cannot produce SPIR-V. simpipe skips it and uses zig instead, so on a Mac <code>pip install ziglang</code> is all you need. On Linux, an LLVM release from your distribution or llvm.org works as well.</p></aside>
+<p>Without a compiler, simpipe says why one is needed and gives both ways to get it, on the command line, in Python (the exception's message) and in the app.</p>
+<aside class="callout callout--warning" role="note"><p class="callout__title"><svg class="icon" aria-hidden="true"><use href="#i-warning"/></svg>Apple's clang has no SPIR-V target</p><p>The <code>clang</code> that ships with Xcode on macOS cannot produce SPIR-V. simpipe skips it, so on a Mac use OpenCL support (or <code>ziglang</code>). On Linux, an LLVM release from your distribution or llvm.org works as well.</p></aside>
 <p>Already have a <code>.spv</code> file? Precompiled SPIR-V needs no compiler at all.</p>
 <h2 id="your-first-opencl-kernel">Your first OpenCL kernel<a class="anchor" href="#your-first-opencl-kernel" aria-label="Link to this section"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></a></h2>
 <p>This is <code>examples/gpu/opencl/vector_add.cl</code>:</p>
@@ -148,11 +162,11 @@
     --buffer f32:1024:iota --buffer f32:1024:ones --buffer f32:1024:zero --scalar 1024</code></pre></div>
 <div class="code code--output"><div class="code__bar"><span class="code__lang">output</span><button class="copy-btn" type="button" aria-label="Copy output snippet"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span class="copy-btn__label">Copy</span></button></div><pre tabindex="0"><code>kernel vector_add  grid [4, 1, 1] WG [256, 1, 1]
 cycles 965  SG-insts 480  IPC 0.497  SIMD eff 100.0%
-occupancy achieved 22.5% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
+occupancy achieved 22.2% / theoretical 100.0% (limited by SGs, 4 WGs/CU)
 global ld/st 64/32  transactions 256/128  coalescing 100.0%  local bank conflicts 0
 L1 hit 0.0%  L2 hit 0.0%  DRAM reads 256 writes 128
 L2 write-back at end: 128 lines in 222 cycles (not in the cycle count)
-issue slots: issued 6.2% scoreboard 2.1% memory 62.3% pipeline 2.8% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 5.0%
+issue slots: issued 6.2% scoreboard 2.5% memory 63.4% pipeline 2.9% mem_throttle 0.0% barrier 0.0% idle 21.7% drained 3.3%
 
 buffer 0 (f32[1024]): [0, 1, 2, 3, 4, 5, 6, 7, ...]
 buffer 1 (f32[1024]): [1, 1, 1, 1, 1, 1, 1, 1, ...]

@@ -250,3 +250,97 @@ fn a_plan_runs_under_the_execution_model_of_model() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("--model all"));
 }
+
+/// Every output a command names is checked before anything is simulated: a
+/// missing folder, a directory given as a file or an output directory below
+/// a file fails at once, and the outputs that could be written are not
+/// created either (nothing ran).
+#[test]
+fn bad_output_paths_fail_before_anything_runs() {
+    let dep = repo("examples/riscv/dep_chain.s");
+    let hello = repo("examples/riscv/hello.s");
+    let kernel = repo("examples/gpu/vector_add.simt");
+    let dir = scratch("bad-paths");
+    let d = dir.to_string_lossy().into_owned();
+    let missing = dir.join("nodir/x.out").to_string_lossy().into_owned();
+    let good = dir.join("good.json").to_string_lossy().into_owned();
+    let file = write(&dir, "plain.txt", "");
+    let below_file = format!("{file}/sub");
+    let ckpt = dir.join("nodir/c-{at}.ckpt").to_string_lossy().into_owned();
+    let trace = repo("examples/legacy/traces/histtab_tid_0_ctr_0.csv");
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (vec!["run", &dep, "-q", "--json", &missing, "--kanata", &good], "--json"),
+        (vec!["run", &dep, "-q", "--json", &good, "--kanata", &d], "--kanata"),
+        (vec!["run", &hello, "-q", "--out-dir", &below_file], "--out-dir"),
+        (vec!["run", &dep, "-q", "--sample", "1000:10000", "--json", &missing], "--json"),
+        (vec!["sweep", &dep, "--param", "ooo.rob_size=64,128", "--csv", &missing, "--json", &good], "--csv"),
+        (vec!["sweep", &dep, "--json", &d], "--json"),
+        (vec!["trace", &trace, "--json", &missing], "--json"),
+        (vec!["exec", &hello, "--bbv", &missing, "--bbv-interval", "100"], "--bbv"),
+        (vec!["exec", &hello, "--out-dir", &below_file], "--out-dir"),
+        (vec!["checkpoint", &dep, "--at", "100,200", "-o", &ckpt], "--output"),
+        (vec!["simpoint", &d, "--json", &missing], "--json"),
+        (vec!["gpu", &kernel, "--json", &missing], "--json"),
+        (vec!["arch", "figure", "edge-dual", "-o", &missing], "--output"),
+        (vec!["legacy", "regression", &trace, "-P", "NUM_THREADS=1,2", "--csv", &missing], "--csv"),
+        (vec!["legacy", "run", &trace, "--json", &d], "--json"),
+    ];
+    for (args, flag) in cases {
+        let out = simpipe(&args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains(&format!("cannot write {flag} ")), "{args:?}: {err}");
+        assert!(!err.contains("cycles") && !err.contains("simulating"), "nothing ran: {args:?}: {err}");
+        assert!(!Path::new(&good).exists(), "{args:?} wrote {good}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A write that fails after the run (a full device) does not lose the other
+/// outputs: they are written, and the error names the one that failed.
+#[test]
+fn a_failed_write_keeps_the_other_outputs() {
+    if !Path::new("/dev/full").exists() {
+        return eprintln!("skipped: no /dev/full");
+    }
+    let dep = repo("examples/riscv/dep_chain.s");
+    let dir = scratch("dev-full");
+    let good = dir.join("good.json").to_string_lossy().into_owned();
+    let out = simpipe(&["sweep", &dep, "--param", "ooo.rob_size=64,128", "--csv", "/dev/full", "--json", &good]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("/dev/full"), "{err}");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&good).unwrap()).unwrap();
+    assert_eq!(v.as_array().map(Vec::len), Some(2));
+    let kanata = dir.join("k.txt").to_string_lossy().into_owned();
+    let out = simpipe(&["run", &dep, "-q", "--json", "/dev/full", "--kanata", &kanata]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(std::fs::read_to_string(&kanata).unwrap().starts_with("Kanata"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn arch_figure_writes_standard_output_for_a_dash() {
+    let dir = scratch("figure-dash");
+    let out = Command::new(env!("CARGO_BIN_EXE_simpipe"))
+        .args(["arch", "figure", "edge-dual", "-o", "-"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).starts_with("<svg"));
+    assert!(!dir.join("-").exists(), "no file named `-`");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_regression_rows_carry_the_schema_version() {
+    let trace = repo("examples/legacy/traces/histtab_tid_0_ctr_0.csv");
+    let (out, _) = ok(&["legacy", "regression", &trace, "-P", "NUM_THREADS=1,2", "--json", "-"]);
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        assert_eq!(r["schema_version"], 1, "{r}");
+        assert!(r["IPC"].is_number(), "{r}");
+    }
+}

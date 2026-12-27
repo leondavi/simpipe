@@ -476,13 +476,13 @@ impl LaunchRun<'_> {
     /// (see the [module documentation](self)). Taking it does not change
     /// the launch.
     pub fn cores_snapshot(&self) -> GpuCoresSnapshot {
-        self.run.cores_snapshot(None)
+        self.run.cores_snapshot(None, None)
     }
 
     /// Like [`LaunchRun::cores_snapshot`], with the WGs and SGs of the CUs
     /// in `detail` only (the others carry their counts, pipelines, L1 and
     /// totals). Cheaper on large GPUs, where a viewer shows one CU at a time.
     pub fn cores_snapshot_for(&self, detail: &[u32]) -> GpuCoresSnapshot {
-        self.run.cores_snapshot(Some(detail))
+        self.run.cores_snapshot(Some(detail), None)
     }
 }

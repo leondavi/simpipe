@@ -129,7 +129,11 @@ pub struct DramConfig {
     pub t_rrd_l: u32,
     /// Window in which at most four activates may be issued per channel.
     pub t_faw: u32,
-    /// Minimum spacing of column commands to the same bank (tCCD_S).
+    /// Minimum spacing of column commands to the same bank (tCCD_S). Column
+    /// commands to different banks are spaced by their data bursts on the
+    /// channel bus, which is the channel-wide tCCD_S of the JEDEC devices
+    /// (one burst, BL/2 clocks, in DDR4, DDR5 and GDDR6); with bank groups,
+    /// `t_ccd_l` spaces the columns of a group.
     pub t_ccd: u32,
     /// Column command spacing within one bank group (tCCD_L; 0 = `t_ccd`).
     pub t_ccd_l: u32,
@@ -375,8 +379,23 @@ struct Epoch {
 #[derive(Clone)]
 struct Bank {
     epochs: VecDeque<Epoch>,
+    /// The bank is precharged (ready for an activate) from this cycle on
+    /// before its oldest remembered epoch: the precharge of the epochs
+    /// forgotten so far, plus tRP.
+    free: Cycle,
     /// Column command slots (`max(tCCD, burst)` each).
     cols: Calendar,
+}
+
+impl Bank {
+    /// Forget the oldest epoch (one with a younger one: its precharge is
+    /// booked).
+    #[inline]
+    fn forget_oldest(&mut self, rp: Cycle) {
+        if let Some(e) = self.epochs.pop_front() {
+            self.free = self.free.max(e.close.saturating_add(rp));
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -448,16 +467,15 @@ impl Timing {
             self.cas
         }
     }
-    /// Earliest precharge after a column at `c` moving `xfer` cycles of
-    /// data (the data is assumed to follow the column at once).
-    #[inline]
-    fn pre_after(&self, c: Cycle, write: bool, xfer: Cycle) -> Cycle {
-        if write {
-            c + self.cwl + xfer + self.wr
-        } else {
-            c + self.rtp
-        }
-    }
+}
+
+/// The data of one column access: its column slot (`max(tCCD, burst)`),
+/// its burst at the bus bandwidth, and its bus capacity units.
+#[derive(Clone, Copy)]
+struct Burst {
+    len: Cycle,
+    xfer: Cycle,
+    units: u32,
 }
 
 #[derive(Clone)]
@@ -484,6 +502,15 @@ pub struct Dram {
     pub(crate) peak_storage: usize,
     #[cfg(test)]
     columns: u64,
+    /// Every command booked, for the timing checker (`None`: not kept).
+    #[cfg(test)]
+    pub(crate) log: Option<Vec<check::Cmd>>,
+    /// Activate of the epoch the latest column was booked in (for `log`).
+    #[cfg(test)]
+    last_act: Cycle,
+    /// Address of every posted write (`None`: not kept).
+    #[cfg(test)]
+    pub(crate) wlog: Option<Vec<Addr>>,
 }
 
 #[inline]
@@ -493,7 +520,13 @@ fn mix(x: u64) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Bus calendar capacity for `bytes_per_cycle` (see [`BUS_SCALE`]).
+/// Bus calendar capacity for `bytes_per_cycle` (see [`BUS_SCALE`]),
+/// rounded to the nearest unit. (Rounding down would keep the sustained
+/// bandwidth at or below the configured one, at most 1/16 byte per cycle
+/// lower instead of at most 1/32 higher, but then every burst that fits a
+/// whole number of cycles exactly takes a cycle more: a 64-byte line of
+/// `ddr4-3200` behind a 2 GHz core, 12.8 bytes per cycle, 6 cycles instead
+/// of 5.)
 #[inline]
 fn bus_cap(bytes_per_cycle: f64) -> u32 {
     (bytes_per_cycle.max(1.0 / BUS_SCALE as f64) * BUS_SCALE as f64).round() as u32
@@ -569,7 +602,7 @@ impl Dram {
         let per_group = if bg > 1 { bg } else { 0 };
         Dram {
             tm,
-            banks: (0..nb).map(|_| Bank { epochs: VecDeque::new(), cols: Calendar::new(1) }).collect(),
+            banks: (0..nb).map(|_| Bank { epochs: VecDeque::new(), free: 0, cols: Calendar::new(1) }).collect(),
             chans: (0..ch)
                 .map(|_| Channel {
                     acts_g: vec![Vec::new(); per_group],
@@ -587,6 +620,12 @@ impl Dram {
             peak_storage: 0,
             #[cfg(test)]
             columns: 0,
+            #[cfg(test)]
+            log: None,
+            #[cfg(test)]
+            last_act: 0,
+            #[cfg(test)]
+            wlog: None,
             cfg,
         }
     }
@@ -780,16 +819,45 @@ impl Dram {
         c.min(e.limit)
     }
 
+    /// End of the data of a column at `c` on channel `ch`: CL (CWL for a
+    /// write) after the column, then the burst, or later where the bus is
+    /// already booked (the slot [`Dram::column`] reserves for it).
+    #[inline]
+    fn data_end(&self, ch: usize, c: Cycle, write: bool, bu: Burst) -> Cycle {
+        let start = c + self.tm.data_lat(write);
+        (start + bu.xfer).max(self.bus[ch].amount_end(start, bu.units))
+    }
+
+    /// Earliest precharge after a column at `c`: tRTP after a read column,
+    /// tWR after the end of a write's data on the bus.
+    #[inline]
+    fn pre_after(&self, ch: usize, c: Cycle, write: bool, bu: Burst) -> Cycle {
+        if write {
+            self.data_end(ch, c, true, bu) + self.tm.wr
+        } else {
+            c + self.tm.rtp
+        }
+    }
+
     /// Earliest free column slot of bank `b` at or after `from`, after the
     /// read/write turnaround of channel `ch`. Returns the slot and whether a
     /// turnaround delayed it.
-    fn col_slot(&self, ch: usize, b: usize, from: Cycle, write: bool, len: Cycle, xfer: Cycle) -> (Cycle, bool) {
+    ///
+    /// Each constraint (the bank's and the group's column calendars, the
+    /// turnaround against the booked columns) maps `c` to the earliest cycle
+    /// at or after it where that constraint holds, and the loop applies them
+    /// until none moves `c`. It ends: `c` only grows, every move lands on
+    /// the end of a booking (a calendar's booked span, a read column plus
+    /// tRTW, the end of write data plus tWTR), of which there are finitely
+    /// many, and past all of them every constraint holds.
+    fn col_slot(&self, ch: usize, b: usize, from: Cycle, write: bool, bu: Burst) -> (Cycle, bool) {
+        let Burst { len, .. } = bu;
         let s = &self.chans[ch];
         let (rtw, wtr) = (self.tm.rtw, self.tm.wtr);
         let g = self.group(b);
         let mut c = from;
         let mut turned = false;
-        for _ in 0..64 {
+        loop {
             c = self.banks[b].cols.first_span(c, len as u32);
             if self.tm.group_ccd() {
                 // tCCD_L after every column of the bank group.
@@ -803,8 +871,14 @@ impl Dram {
             // each earlier read, and each later read needs tWTR after its
             // data; a read likewise against the booked writes.
             let t = if write {
-                // Skip to the first gap between booked reads that fits.
-                let span = self.tm.cwl + xfer + wtr;
+                // Skip to the first gap between booked reads that fits: a
+                // read after the write needs tWTR after the end of its data,
+                // taken as CWL plus the burst. (Reads are answered when they
+                // are booked: one booked before this write keeps its slot
+                // even where the bus delays the write's data past it, see
+                // `check`. Moving the write past such reads instead made
+                // the model slower and further from the reference.)
+                let span = self.tm.cwl + bu.xfer + wtr;
                 let mut t = c;
                 let mut i = s.rd.partition_point(|&r| r + rtw <= t);
                 while let Some(&r) = s.rd.get(i) {
@@ -817,7 +891,7 @@ impl Dram {
                 if self.tm.group_wtr() {
                     // Reads of the same bank group need tWTR_L after the
                     // data: move past every one closer than that.
-                    let span_l = self.tm.cwl + xfer + self.tm.wtr_l;
+                    let span_l = self.tm.cwl + bu.xfer + self.tm.wtr_l;
                     let rd = &s.rd_g[g];
                     let mut i = rd.partition_point(|&r| r + rtw <= t);
                     while let Some(&r) = rd.get(i) {
@@ -863,6 +937,8 @@ impl Dram {
         let tm = self.tm;
         let xfer = (bytes as f64 / self.cfg.bytes_per_cycle.max(0.01)).ceil() as Cycle;
         let len = tm.ccd.max(xfer).max(1);
+        let units = bytes.max(1).saturating_mul(BUS_SCALE);
+        let bu = Burst { len, xfer, units };
         let floor = self.floor;
         let g = self.group(b);
         // A write drained into idle time that began in the past still
@@ -901,23 +977,34 @@ impl Dram {
                 forget_reads(&mut s.rd_g[g]);
                 forget_writes(&mut s.wr_g[g], s.wr_span + tm.wtr_l, floor);
             }
-            let ep = &mut self.banks[b].epochs;
-            while ep.len() > 1 && ep[0].close <= floor {
-                ep.pop_front();
+            let bank = &mut self.banks[b];
+            while bank.epochs.len() > 1 && bank.epochs[0].close <= floor {
+                bank.forget_oldest(tm.rp);
             }
         }
         // A bank booked far ahead for later arrivals serves this one in an
-        // idle stretch before them, if one fits.
+        // idle stretch before them, if one fits, unless its row is open
+        // when it arrives: then it is a row hit of that epoch first.
         let far = self.banks[b].epochs.back().is_some_and(|e| e.act > t.saturating_add(GAP_WAIT));
-        let gap = if far { self.open_in_gap(ch, b, row, write, t, len, xfer) } else { None };
+        let hit_first = far && self.row_open_at(b, row, t, len);
+        let gap = if far && !hit_first { self.open_in_gap(ch, b, row, write, t, bu) } else { None };
         let c = match gap {
             Some(c) => c,
-            None => match self.join(ch, b, row, write, t, len, xfer) {
+            None => match self.join(ch, b, row, write, t, bu) {
                 Some(c) => c,
-                None => self.open_row(ch, b, row, write, t, len, xfer),
+                None => match if hit_first { self.open_in_gap(ch, b, row, write, t, bu) } else { None } {
+                    Some(c) => c,
+                    None => self.open_row(ch, b, row, write, t, bu),
+                },
             },
         };
-        let done = self.bus[ch].reserve_amount(c + tm.data_lat(write), bytes.max(1).saturating_mul(BUS_SCALE));
+        // (The slot `data_end` predicted when the column was chosen.)
+        let done = self.bus[ch].reserve_amount(c + tm.data_lat(write), units);
+        #[cfg(test)]
+        if let Some(log) = self.log.as_mut() {
+            let burst = c + tm.data_lat(write) + xfer;
+            log.push(check::Cmd::Col { bank: b, at: c, done, burst, write, row, act: self.last_act });
+        }
         let s = &mut self.chans[ch];
         if write {
             insert_write(&mut s.wr, c, done);
@@ -952,10 +1039,21 @@ impl Dram {
         (c, done)
     }
 
+    /// Whether an epoch of `row` in bank `b` has its row open at `t`
+    /// (activated by then and not yet precharged).
+    fn row_open_at(&self, b: usize, row: u64, t: Cycle, len: Cycle) -> bool {
+        let ep = &self.banks[b].epochs;
+        let n = ep.len();
+        ep.iter().enumerate().any(|(k, e)| {
+            e.row == row && e.act <= t && t < if k + 1 == n { self.policy_close(e, len) } else { e.close }
+        })
+    }
+
     /// Serve the access in an epoch of its row that is still open (or
     /// booked to open) when it arrives. Returns the column cycle.
     #[allow(clippy::too_many_arguments)]
-    fn join(&mut self, ch: usize, b: usize, row: u64, write: bool, t: Cycle, len: Cycle, xfer: Cycle) -> Option<Cycle> {
+    fn join(&mut self, ch: usize, b: usize, row: u64, write: bool, t: Cycle, bu: Burst) -> Option<Cycle> {
+        let len = bu.len;
         let n = self.banks[b].epochs.len();
         let fcfs = self.cfg.scheduler == DramScheduler::Fcfs;
         let cap = self.cfg.frfcfs_cap;
@@ -974,8 +1072,9 @@ impl Dram {
             if reorder && (fcfs || (cap > 0 && e.served >= cap)) {
                 continue;
             }
-            let (c, turned) = self.col_slot(ch, b, t.max(e.act + self.tm.rcd), write, len, xfer);
-            let pre = (c + len).max(self.tm.pre_after(c, write, xfer));
+            let (c, turned) = self.col_slot(ch, b, t.max(e.act + self.tm.rcd), write, bu);
+            let pre_ok = self.pre_after(ch, c, write, bu);
+            let pre = (c + len).max(pre_ok);
             // An older epoch keeps its booked precharge: the younger ones
             // have answered their requests already.
             if pre > e.limit {
@@ -989,7 +1088,12 @@ impl Dram {
                 // requests those epochs already answered keep their times
                 // (a latency-returning model cannot revise them; the
                 // comparison with the cycle-level reference bounds the
-                // error).
+                // error). The moved activates are not checked again against
+                // the channel's other activates: refusing the moves that
+                // would break tRRD or tFAW makes the model pessimistic (16
+                // DDR4-3200 streams at half the bus with a third writes:
+                // +34% read latency against the reference, from +13%), as
+                // more requests then wait for a conflict.
                 let d = pre - e.close;
                 let ep = &self.banks[b].epochs;
                 let fits = ep.range(k + 1..).all(|y| {
@@ -1003,6 +1107,10 @@ impl Dram {
                 let moved: Vec<Cycle> = ep.range(k + 1..).map(|y| y.act).collect();
                 for a in moved {
                     self.rebook_act(ch, g, a, a + d);
+                    #[cfg(test)]
+                    if let Some(log) = self.log.as_mut() {
+                        log.push(check::Cmd::Move { bank: b, from: a, to: a + d });
+                    }
                 }
                 let ep = &mut self.banks[b].epochs;
                 ep[k].close += d;
@@ -1015,9 +1123,13 @@ impl Dram {
                     }
                 }
             }
+            #[cfg(test)]
+            {
+                self.last_act = e.act;
+            }
             let e = &mut self.banks[b].epochs[k];
             e.last_col = e.last_col.max(c);
-            e.pre_ok = e.pre_ok.max(self.tm.pre_after(c, write, xfer));
+            e.pre_ok = e.pre_ok.max(pre_ok);
             e.served += 1;
             if reorder {
                 self.stats.reordered_hits += 1;
@@ -1033,8 +1145,9 @@ impl Dram {
     /// Open `row` in a new epoch after the bank's newest one. Returns the
     /// column cycle.
     #[allow(clippy::too_many_arguments)]
-    fn open_row(&mut self, ch: usize, b: usize, row: u64, write: bool, t: Cycle, len: Cycle, xfer: Cycle) -> Cycle {
+    fn open_row(&mut self, ch: usize, b: usize, row: u64, write: bool, t: Cycle, bu: Burst) -> Cycle {
         let tm = self.tm;
+        let len = bu.len;
         let last = self.banks[b].epochs.back().copied();
         let (mut ready, conflict) = match last {
             None => (t, false),
@@ -1056,13 +1169,14 @@ impl Dram {
         let mut refreshed = false;
         let g = self.group(b);
         let mut windows = 0;
-        let (act, c, turned) = loop {
+        let (act, c, turned, pre_ok) = loop {
             let (act, r) = self.act_slot(ch, g, ready);
             refreshed |= r;
-            let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, len, xfer);
+            let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, bu);
             let limit = self.refresh_limit(ch, act);
-            if (c + len).max(tm.pre_after(c, write, xfer)) <= limit {
-                break (act, c, turned);
+            let pre_ok = self.pre_after(ch, c, write, bu);
+            if (c + len).max(pre_ok) <= limit {
+                break (act, c, turned, pre_ok);
             }
             // A validated configuration fits a row cycle in every refresh
             // interval (`config::dram_row_cycle`); timings that do not
@@ -1070,19 +1184,19 @@ impl Dram {
             windows += 1;
             if windows >= MAX_REFRESH_WINDOWS {
                 debug_assert!(false, "no refresh window fits the row cycle: t_refi is too short for the timings");
-                break (act, c, turned);
+                break (act, c, turned, pre_ok);
             }
             // The column would run into the next refresh.
             ready = limit + tm.rp + tm.rfc;
             refreshed = true;
         };
         self.book_act(ch, g, act);
+        self.note_act(b, act, row);
         let limit = self.refresh_limit(ch, act);
         let bank = &mut self.banks[b];
-        let pre_ok = tm.pre_after(c, write, xfer);
         bank.epochs.push_back(Epoch { row, opened_at: t, act, last_col: c, close: NONE, limit, pre_ok, served: 1 });
         if bank.epochs.len() > MAX_EPOCHS {
-            bank.epochs.pop_front();
+            bank.forget_oldest(tm.rp);
         }
         self.reserve_col(ch, b, c, len);
         if conflict {
@@ -1101,58 +1215,76 @@ impl Dram {
     /// of after all of them. Returns the column cycle, or None if no
     /// stretch before the bookings ahead fits a row cycle.
     #[allow(clippy::too_many_arguments)]
-    fn open_in_gap(
-        &mut self,
-        ch: usize,
-        b: usize,
-        row: u64,
-        write: bool,
-        t: Cycle,
-        len: Cycle,
-        xfer: Cycle,
-    ) -> Option<Cycle> {
+    fn open_in_gap(&mut self, ch: usize, b: usize, row: u64, write: bool, t: Cycle, bu: Burst) -> Option<Cycle> {
         let tm = self.tm;
+        let len = bu.len;
         let g = self.group(b);
-        for k in 1..self.banks[b].epochs.len() {
-            let (prev, next) = (self.banks[b].epochs[k - 1], self.banks[b].epochs[k]);
+        for k in 0..self.banks[b].epochs.len() {
+            let next = self.banks[b].epochs[k];
             if next.act <= t {
                 continue;
             }
             // The previous row closes for this access as for any conflict
-            // (only the newest epoch has no precharge booked yet).
-            let pre = if t >= prev.close {
-                prev.close
-            } else {
-                t.max(prev.act + tm.ras).max(prev.last_col + len).max(prev.pre_ok)
+            // (only the newest epoch has no precharge booked yet); before
+            // the oldest epoch remembered, the bank is precharged once the
+            // forgotten ones are.
+            let prev = k.checked_sub(1).map(|i| self.banks[b].epochs[i]);
+            let pre = match prev {
+                Some(prev) if t >= prev.close => prev.close,
+                Some(prev) => t.max(prev.act + tm.ras).max(prev.last_col + len).max(prev.pre_ok),
+                None => 0,
             };
-            let from = (pre + tm.rp).max(t);
-            if from + tm.ras + tm.rp > next.act {
+            let from = match prev {
+                Some(_) => (pre + tm.rp).max(t),
+                None => self.banks[b].free.max(t),
+            };
+            if from.saturating_add(tm.ras + tm.rp) > next.act {
                 continue;
             }
             let (act, refreshed) = self.act_slot(ch, g, from);
-            let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, len, xfer);
+            let (c, turned) = self.col_slot(ch, b, act + tm.rcd, write, bu);
             debug_assert!(c > t);
-            let pre_ok = tm.pre_after(c, write, xfer);
+            let pre_ok = self.pre_after(ch, c, write, bu);
             let close = (act + tm.ras).max(c + len).max(pre_ok);
             let limit = self.refresh_limit(ch, act);
             if close + tm.rp > next.act || close > limit {
                 continue;
             }
             self.book_act(ch, g, act);
+            self.note_act(b, act, row);
             let e = Epoch { row, opened_at: t, act, last_col: c, close, limit, pre_ok, served: 1 };
             let bank = &mut self.banks[b];
-            bank.epochs[k - 1].close = pre;
+            if prev.is_some() {
+                bank.epochs[k - 1].close = pre;
+            }
             bank.epochs.insert(k, e);
             if bank.epochs.len() > MAX_EPOCHS {
-                bank.epochs.pop_front();
+                bank.forget_oldest(tm.rp);
             }
             self.reserve_col(ch, b, c, len);
-            self.stats.row_conflicts += 1;
+            if prev.is_some() {
+                self.stats.row_conflicts += 1;
+            } else {
+                self.stats.row_misses += 1;
+            }
             self.stats.turnarounds += turned as u64;
             self.stats.refresh_delays += refreshed as u64;
             return Some(c);
         }
         None
+    }
+
+    /// Record an activate for the timing checker (tests only).
+    #[inline(always)]
+    #[allow(unused_variables)]
+    fn note_act(&mut self, b: usize, act: Cycle, row: u64) {
+        #[cfg(test)]
+        {
+            self.last_act = act;
+            if let Some(log) = self.log.as_mut() {
+                log.push(check::Cmd::Act { bank: b, at: act, row });
+            }
+        }
     }
 
     /// Book the column slot `c` of bank `b` (and of its bank group).
@@ -1216,6 +1348,10 @@ impl Dram {
     /// Post a write without asking when it is accepted (a flush of every
     /// dirty line at the end of a run): its channel and arrival.
     pub fn post(&mut self, addr: Addr, bytes: u32, now: Cycle) -> (usize, Cycle) {
+        #[cfg(test)]
+        if let Some(w) = self.wlog.as_mut() {
+            w.push(addr);
+        }
         self.stats.writes += 1;
         let ch = self.map(addr).0;
         bump_channel(&mut self.stats.channel_writes, ch, self.chans.len(), 1);
@@ -1340,11 +1476,21 @@ impl Dram {
     pub fn reset_timing_at(&mut self, t: Cycle) {
         let bw = bus_cap(self.cfg.bytes_per_cycle);
         let banks = self.cfg.banks.max(1) as usize;
+        // The bookings of the old timeline are gone.
+        #[cfg(test)]
+        if let Some(log) = self.log.as_mut() {
+            log.clear();
+        }
         for i in 0..self.banks.len() {
             let row = self.banks[i].epochs.back().map(|e| e.row);
+            #[cfg(test)]
+            if let (Some(row), Some(log)) = (row, self.log.as_mut()) {
+                log.push(check::Cmd::Open { bank: i, at: t, row });
+            }
             let limit = self.refresh_limit(i / banks, t);
             let bank = &mut self.banks[i];
             bank.epochs.clear();
+            bank.free = 0;
             bank.cols = Calendar::new(1);
             if let Some(row) = row {
                 bank.epochs.push_back(Epoch {
@@ -2109,3 +2255,7 @@ mod tests {
         assert!(max > 0.75 * peak, "{bws:?} of {peak} B/cycle");
     }
 }
+
+#[cfg(test)]
+#[path = "dram_check.rs"]
+pub(crate) mod check;

@@ -306,6 +306,10 @@ class Simulator:
         With fewer than two measured units there is no estimate: those
         fields are ``None`` and a ``RuntimeWarning`` says how to get more
         units (a smaller interval or detailed warm-up, or more instructions).
+        A unit below 100 instructions, or an interval shorter than the unit
+        plus the detailed warm-up, is raised to that minimum with a
+        ``RuntimeWarning``; ``requested_unit_insts`` and
+        ``requested_interval_insts`` keep the values asked for.
         """
         if unit is not None or interval is not None or warmup is not None:
             if unit is not None:
@@ -316,9 +320,21 @@ class Simulator:
                 self.config["sim.sampling.detail_warmup_insts"] = int(warmup)
             self._sim = self._build()
         res: Record = json.loads(_hw_call(self._hw, self._sim.run_sampled), object_hook=Record)
-        if res.get("ipc_estimate") is None:
-            import warnings
+        import warnings
 
+        raised = [
+            f"{name} {res[f'requested_{key}']} raised to {res[key]} instructions"
+            for name, key in (("unit", "unit_insts"), ("interval", "interval_insts"))
+            if res.get(f"requested_{key}", 0) not in (0, res.get(key))
+        ]
+        if raised:
+            warnings.warn(
+                "sampling " + "; ".join(raised) + " (a unit is at least 100 instructions, an interval at least the "
+                "unit plus the detailed warm-up)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if res.get("ipc_estimate") is None:
             warnings.warn(
                 f"too few sample units for an estimate: {res.get('units', 0)} measured, at least 2 needed; lower the "
                 "interval (sim.sampling.interval_insts) or the detailed warm-up (sim.sampling.detail_warmup_insts), "

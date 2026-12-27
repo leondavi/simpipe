@@ -26,8 +26,13 @@ mod gpu_view;
 mod launch_issue;
 mod machine_picker;
 #[cfg(test)]
+mod opencl_tests;
+mod opencl_ui;
+#[cfg(test)]
 mod perf_tests;
 mod pipeline;
+#[cfg(test)]
+mod plan_cores_tests;
 #[cfg(test)]
 mod program_matrix_tests;
 mod programs;
